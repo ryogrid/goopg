@@ -244,6 +244,12 @@ func hasMoreRTEs(stmt parser.Stmt, cat catalog.Catalog) bool {
 	return slices.ContainsFunc(parser.SchemaRefs(stmt), func(n parser.ObjectName) bool { return hasOwn(n.Schema, n.Name) })
 }
 
+// hasModifyingCTE is Query.hasModifyingCTE; the parser allows such a WITH at the top
+// of a statement only.
+func hasModifyingCTE(w *parser.WithClause) bool {
+	return w != nil && slices.ContainsFunc(w.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -265,11 +271,15 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	switch s := stmt.(type) {
 	case *parser.SelectStmt:
 		// The one shape that keeps the flag, unless it locks rows on any level
-		// (max_parallel_hazard_walker: rowMarks). A Gather would also lose the
-		// ctid that LockRows needs.
-		if selectTreeHasLocking(s) {
+		// (max_parallel_hazard_walker: rowMarks) or has a WITH that changes data
+		// (standard_planner). A Gather would also lose the ctid that LockRows needs.
+		if selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
 			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 		}
+	case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
+		// No part of a statement that changes data is parallel (standard_planner).
+		// A Gather would lose the ctid of the rows to change, too.
+		plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 	case *parser.ExplainStmt:
 		// TRANSPARENT, and this is not a convenience. EXPLAIN plans its
 		// inner statement through a recursive `PlanWithSettings` call
@@ -2179,6 +2189,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if change != nil {
 		if err := change.bind(node, ctx); err != nil {
 			return nil, err
+		}
+		if change.cursor != "" {
+			node = currentRowScans(node, ctx.bindings[0].rtid, rtableScopeFrom(ctx), change.cursor)
 		}
 		if change.viewQual != nil {
 			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
@@ -16634,7 +16647,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	tbl = d.tbl
 	viewQual, viewCheckQual, viewCheckNames := d.qual, d.check, d.checkNames
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning, options: s.ReturningOptions,
-		currentOf: s.CurrentOf != "", dmlTarget: d}
+		cursor: s.CurrentOf, dmlTarget: d}
 	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignUpdate); err != nil {
 		return nil, err
 	} else if foreign != nil {
@@ -16758,11 +16771,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		} else if ok {
 			node = idxNode
 			// See planDelete's identical comment: merge into a single
-			// Filter layer, extractScan only unwraps one — updateViaIndex
-			// (operators_storage.go) now evaluates the combined predicate
-			// (index key AND this Filter) on its initial scan pass, so the
-			// view's own WHERE qual is enforced without giving up the
-			// index probe.
+			// Filter layer, extractScan only unwraps one.
 			if viewQual != nil {
 				node = withQual(node, viewQual)
 			}
@@ -16832,7 +16841,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	tbl, d.check = d.tbl, nil
 	viewQual := d.qual
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning, options: s.ReturningOptions,
-		currentOf: s.CurrentOf != "", dmlTarget: d}
+		cursor: s.CurrentOf, dmlTarget: d}
 	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignDelete); err != nil {
 		return nil, err
 	} else if foreign != nil {

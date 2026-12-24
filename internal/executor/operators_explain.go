@@ -3304,8 +3304,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(filt, reg, qualify))})
 		}
 	case *optimizer.TidScan:
-		cond := qualifyForeignColumns(p.TidQual(), p, reg)
-		*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
+		} else {
+			cond := qualifyForeignColumns(p.TidQual(), p, reg)
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}

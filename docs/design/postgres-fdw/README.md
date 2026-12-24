@@ -88,10 +88,8 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
    evaluated locally, so the failure mode is a slower plan, never a wrong one.
    This only holds if type information survives until then; today constant
    folding erases it, so preserving it is a prerequisite (07 §2).
-2. **Foreign UPDATE/DELETE are planned as an internal SELECT (06).** goopg's
-   local UPDATE/DELETE operators scan the heap themselves and have no child
-   plan. A foreign target takes a separate path that produces the PostgreSQL
-   shape (scan with `ctid` + modify) and leaves the local operators untouched.
+2. **Foreign UPDATE/DELETE are planned as an internal SELECT (06).** Local
+   targets are planned the same way since P16-11 (12 §6).
 3. **Transaction hooks fire from one object on the connection state (04)**,
    not from `CommitTransaction`, because aborts and some commits bypass it.
 4. **No local storage behind a foreign table.** Until a code path supports
@@ -105,7 +103,7 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
 
 | Area | PostgreSQL | goopg | Reason |
 |---|---|---|---|
-| EvalPlanQual | re-runs the plan for the new row, a foreign join through its outer path | done for `SELECT … FOR UPDATE/SHARE` (06 §7), not for UPDATE and DELETE with FROM/USING, nor for the plans 06 §7 names; there the local join subtree under the `Foreign Scan` is missing in EXPLAIN too | goopg's UPDATE and DELETE check a changed row with their own code |
+| EvalPlanQual | re-runs the plan for the new row, a foreign join through its outer path | done (06 §7), but not for the plans 06 §7 names; there the local join subtree under the `Foreign Scan` is missing in EXPLAIN too | goopg's UPDATE and DELETE check a changed row with their own code |
 | Partitionwise aggregate over foreign partitions | supported | not produced | goopg has no partitionwise aggregate at all |
 | GSSAPI connections | supported | refused with a clear error | the oracle build has no GSS either |
 

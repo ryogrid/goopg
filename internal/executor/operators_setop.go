@@ -290,7 +290,9 @@ func (o *setOp) nextStreaming() (TupleSlot, error) {
 		slot, err := o.left.Next()
 		if err == EOF {
 			o.leftDone = true
-			o.left.Close()
+			if err := closeDrained(o.left); err != nil {
+				return nil, err
+			}
 		} else if err != nil {
 			return nil, err
 		} else {
@@ -311,7 +313,9 @@ func (o *setOp) nextStreaming() (TupleSlot, error) {
 		slot, err := o.right.Next()
 		if err == EOF {
 			o.rightDone = true
-			o.right.Close()
+			if err := closeDrained(o.right); err != nil {
+				return nil, err
+			}
 		} else if err != nil {
 			return nil, err
 		} else {
@@ -319,6 +323,19 @@ func (o *setOp) nextStreaming() (TupleSlot, error) {
 		}
 	}
 	return nil, EOF
+}
+
+// closeDrained frees what a branch without further rows holds. A remote cursor
+// stays until the end of the statement, as in ExecEndAppend. An Append of more than
+// two members is a chain, and its lower links have freed their branches.
+func closeDrained(op Operator) error {
+	if rescansItself(op) {
+		return nil
+	}
+	if s, ok := belowFilters(op).(*setOp); ok && s.streaming && len(s.plan.MergeKeys) == 0 {
+		return nil
+	}
+	return op.Close()
 }
 
 // computeBuffered drains both children and materialises the output rows for

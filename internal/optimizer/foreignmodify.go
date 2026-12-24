@@ -254,6 +254,7 @@ type foreignChange struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
+	cursor    string // of WHERE CURRENT OF
 
 	bound     bool
 	outExprs  []Expr // of RETURNING
@@ -294,7 +295,7 @@ type foreignChangeInput struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
-	currentOf bool
+	cursor    string // of WHERE CURRENT OF
 
 	dmlTarget
 }
@@ -303,12 +304,12 @@ type foreignChangeInput struct {
 // into an ordinary query, so that joins and conditions are planned as for a
 // SELECT; what the query returns is replaced by foreignChange.targets.
 func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *foreignChange, error) {
-	if in.currentOf {
+	if in.cursor != "" && (t.tree == nil || t.tree.foreign) {
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options}
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor}
 	if ch.alias == "" {
 		ch.alias = t.Table.Name
 		if t.View != nil {
@@ -578,6 +579,9 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 			// The row can have moved from the only member of the plan to another one:
 			// the executor puts the member in the place of the target.
 			ctx.bindings[0].singleLeafOID = 0
+			// Its ctid is that of the row after the change, not that of the plan.
+			defer func(at int) { ctx.bindings[0].ctidColIdx = at }(ctx.bindings[0].ctidColIdx)
+			ctx.bindings[0].ctidColIdx = 0
 		}
 		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ch.options, ctx); err != nil {
 			return nil, nil, err
@@ -727,9 +731,9 @@ func hasForeignTarget(n Node) bool {
 	case *Insert:
 		return x.Foreign != nil
 	case *Update:
-		return x.Foreign != nil || x.Tree != nil
+		return x.Foreign != nil || x.Tree != nil && x.Tree.foreign
 	case *Delete:
-		return x.Foreign != nil || x.Tree != nil
+		return x.Foreign != nil || x.Tree != nil && x.Tree.foreign
 	}
 	return false
 }

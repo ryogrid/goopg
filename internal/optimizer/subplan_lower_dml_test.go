@@ -23,7 +23,7 @@ import (
 // param slots and its inner plan is rewritten to read them.
 func TestLowerUpdateWhereExists(t *testing.T) {
 	cat := threeTablesCatalog(t)
-	node, err := Plan(parseOne(t, `update t1 set x = 0 where exists (select 1 from t2 where t2.y = t1.x)`), cat)
+	node, err := Plan(parseOne(t, `update t1 set x = 0 where x = 7 or exists (select 1 from t2 where t2.y = t1.x)`), cat)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestLowerUpdateWhereExists(t *testing.T) {
 // TestLowerDeleteWhereIn pins the same for DELETE with a correlated IN.
 func TestLowerDeleteWhereIn(t *testing.T) {
 	cat := threeTablesCatalog(t)
-	node, err := Plan(parseOne(t, `delete from t2 where t2.y in (select t3.a from t3 where t3.b = t2.z)`), cat)
+	node, err := Plan(parseOne(t, `delete from t2 where t2.y = 7 or t2.y in (select t3.a from t3 where t3.b = t2.z)`), cat)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -69,45 +69,6 @@ func TestLowerDeleteWhereIn(t *testing.T) {
 	}
 	if execParam == 0 {
 		t.Fatalf("inner plan has no ExecParamRef — the rewrite phase did not run")
-	}
-}
-
-// TestUpdateFromPredicateStaysUnlowered pins the deliberate scope limit:
-// UPDATE … FROM keeps its predicate in FromPred, which the wrapper does
-// NOT descend into, so that sublink stays on the legacy stack path. This
-// is the guard on the exclusion, not an aspiration — if a later change
-// starts lowering it, the combined-schema SourceTableIdx question must be
-// answered first and this test is where that conversation starts.
-func TestUpdateFromPredicateStaysUnlowered(t *testing.T) {
-	cat := threeTablesCatalog(t)
-	node, err := Plan(parseOne(t,
-		`update t1 set x = t2.y from t2 where t1.x = t2.y and exists (select 1 from t3 where t3.a = t2.z)`), cat)
-	if err != nil {
-		t.Skipf("UPDATE … FROM with a sublink did not plan here: %v", err)
-	}
-	upd, ok := node.(*Update)
-	if !ok {
-		t.Skipf("plan root = %T, want *Update", node)
-	}
-	if upd.FromPred == nil {
-		t.Skipf("predicate did not land in FromPred; shape changed")
-	}
-	// Any sublink reachable only through FromPred must be unlowered.
-	var sawSublink, sawLowered bool
-	walkExprTreeForDMLTest(upd.FromPred, func(e Expr) {
-		if x, ok := e.(*ExistsExpr); ok && x.Plan != nil {
-			sawSublink = true
-			if len(x.ParParam) > 0 {
-				sawLowered = true
-			}
-		}
-	})
-	if !sawSublink {
-		t.Skipf("no sublink found in FromPred; shape changed")
-	}
-	if sawLowered {
-		t.Fatalf("FROM-clause sublink was lowered — R3-5 deliberately excludes FromPred/UsingPred " +
-			"until lowered Args carry combined-schema SourceTableIdx values")
 	}
 }
 
@@ -156,24 +117,4 @@ func findInExprInDML(node Node) *InExpr {
 		}
 	})
 	return found
-}
-
-// walkExprTreeForDMLTest visits an expression tree's nodes. Kept local to
-// the test so it cannot drift into production traversal semantics.
-func walkExprTreeForDMLTest(e Expr, fn func(Expr)) {
-	if e == nil {
-		return
-	}
-	fn(e)
-	switch x := e.(type) {
-	case *BinaryOp:
-		walkExprTreeForDMLTest(x.Left, fn)
-		walkExprTreeForDMLTest(x.Right, fn)
-	case *UnaryOp:
-		walkExprTreeForDMLTest(x.Operand, fn)
-	case *FuncCall:
-		for _, a := range x.Args {
-			walkExprTreeForDMLTest(a, fn)
-		}
-	}
 }

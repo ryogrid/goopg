@@ -342,7 +342,8 @@ func waitRemote(t *testing.T, c *pgcluster.Cluster, sql, want string) {
 			return
 		}
 		if time.Now().After(end) {
-			t.Fatalf("%s = %q, want %q", sql, got, want)
+			t.Fatalf("%s = %q, want %q; the backends: %s", sql, got, want,
+				remotePG(c, "SELECT string_agg(concat_ws(' ', pid, application_name, state, wait_event, state_change - now(), query), '; ') FROM pg_stat_activity WHERE backend_type = 'client backend'"))
 		}
 	}
 }
@@ -491,13 +492,13 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 	if oracle {
 		l.must("CREATE ROLE alice")
 	}
-	// The order in which connections commit is that of a hash table over the OIDs
-	// of the user mappings: p1 has to come before p2.
-	for _, srv := range [][2]string{
+	// Always in this order: the OIDs of the user mappings decide which connection
+	// commits first, and p2 is closed only if p1 fails before it.
+	for _, s := range [][2]string{
 		{"s1", ""}, {"gone", ""}, {"k", ", keep_connections 'off'"},
 		{"p1", ", parallel_commit 'true', parallel_abort 'true'"}, {"p2", ", parallel_commit 'true', parallel_abort 'true'"},
 	} {
-		createServer(l, remote.Port(), srv[0], srv[1], oracle)
+		createServer(l, remote.Port(), s[0], s[1], oracle)
 	}
 	createServer(l, remote.Port(), "nodb", "", oracle)
 	l.must("ALTER SERVER nodb OPTIONS (SET dbname 'nosuch')")

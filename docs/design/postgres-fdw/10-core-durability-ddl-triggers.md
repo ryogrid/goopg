@@ -352,6 +352,8 @@ As built, RETURNING of MERGE also sees the columns of the source relation, which
 
 ## 13. UPDATE ... FROM and DELETE ... USING through the planner
 
+**Done** (12 §6); the target rows are not collected first, as the scan does not see the changes of its own command.
+
 **Symptom.** FROM items are read into memory and combined with every row of the target (`updateWithFrom`, `deleteWithUsing`): quadratic (13 §1: 2055 ms against 13), no join in EXPLAIN, LATERAL references to the target's neighbours fail (`missing FROM-clause entry`).
 `planForeignChange` (`optimizer/foreignmodify.go:250`) already plans the same statement for a foreign target as an internal SELECT.
 

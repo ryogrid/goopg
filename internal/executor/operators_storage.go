@@ -2619,8 +2619,7 @@ func (o *insertOp) Close() error {
 // its typed Datum. Skips NULL values and array-typed columns (an array
 // column's value is a "{...}" text literal, not a scalar — coercing it to
 // the element type would misparse it; M0118-0002). Shared by insertOp.Next
-// and every UPDATE new-row construction site (updateViaIndex, updateOp.Next,
-// updateRow — main path and EPQ retry); pattern_sibling_paths_must_agree.
+// and every UPDATE new-row construction site (updateOp.newVersion); pattern_sibling_paths_must_agree.
 // isTextLikeColumnType reports a string column type (text, varchar,
 // bpchar / char(n), name): the targets of PG's automatic I/O conversion
 // assignment cast.
@@ -3667,8 +3666,8 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 
 	case len(ix.SAOPKeys) != 0:
 		// B-14 (P2-09a): ScalarArrayOp probe — rebuild `col IN (keys)`
-		// so the SeqScan fallback (updateViaIndex requires Key and
-		// declines this shape) still filters exactly the probed rows.
+		// so the SeqScan fallback (of targets
+		// without a ModifyTree) still filters exactly the probed rows.
 		// The reconstructed InExpr carries ANY (OR) semantics by its
 		// zero value, matching the probe's union-of-descents.
 		// M0148-0001c3a4 (b): an equality prefix (RangePrefix) puts the
@@ -4619,12 +4618,6 @@ type updateOp struct {
 	rowsAffected int64
 	done         bool
 
-	// idxScan, when non-nil, is the IndexScan from the child plan.
-	// updateOp uses the B-tree to find matching tuples (O(log n))
-	// instead of the full SeqScan path (O(n)). Set by newUpdateOp
-	// when the planner produced an IndexScan.
-	idxScan *optimizer.IndexScan
-
 	// retRows / retIdx: collected RETURNING rows; iterated via Next()
 	// after all updates are applied (M0100-0005).
 	retRows []Row
@@ -4656,11 +4649,11 @@ func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
 	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
-	scan, pred, idxScan, err := extractScan(p.Child)
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &updateOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &updateOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 func (o *updateOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
@@ -5077,7 +5070,6 @@ type deleteOp struct {
 	ctx          *Context
 	rowsAffected int64
 	done         bool
-	idxScan      *optimizer.IndexScan
 	retRows      []Row
 	retIdx       int
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
@@ -5097,11 +5089,11 @@ func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
 	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
-	scan, pred, idxScan, err := extractScan(p.Child)
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &deleteOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &deleteOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
@@ -5780,7 +5772,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 
 // maintainUniqueIndexesForInsert updates all unique/primary btree indexes
 // on tbl after a heap row has been inserted at ptr. Ensures that subsequent
-// index scans (updateViaIndex, planIndexScanFromWhere) can locate the row.
+// index scans (planIndexScanFromWhere) can locate the row.
 // M0100-0005. A row that cannot be filed in one of them fails the statement, as
 // in PG: an index without an entry for a visible row gives wrong results and
 // lets duplicates in. M0149-0098.
