@@ -8,6 +8,8 @@ with t as (update fb set x = default, y = 'z' where id = 1 returning *) select *
 with t as (insert into fb values (1) on conflict (id) do update set y = default returning *) select * from t;
 with t as (insert into fb values (1, 2, 'x', 4, 5)) select 1;
 with t as (insert into fb (id, x) values (1, 2, 3)) select 1;
+with t as (insert into fb (id, x) values (1)) select 1;
+with t as (insert into fb values (1, 2), (3)) select 1;
 with a as (insert into fb values (20, 1) returning id), b as (insert into fb values (21) returning x) select * from a, b;
 prepare p(int) as with t as (insert into fb values ($1, default) returning *) select * from t;
 execute p(30); execute p(31);

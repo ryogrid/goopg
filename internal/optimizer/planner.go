@@ -16282,12 +16282,21 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if len(s.Rows) == 0 {
 			return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "INSERT requires at least one row"}
 		}
+		// The analyzer has refused such rows, except in WITH, where it does not run.
+		for _, r := range s.Rows {
+			if len(r) != len(s.Rows[0]) && len(r) > 0 {
+				return nil, &PlanError{Pos: r[0].Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
+			}
+		}
 		rows := make([][]Expr, 0, len(s.Rows))
 		joined := colIndex
 		for _, r := range s.Rows {
 			// Short rows padded with DefaultMarker in rewriteInsertDefaultMarkers.
-			if len(r) != len(colIndex) {
-				return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
+			switch n := len(colIndex); {
+			case len(r) > n:
+				return nil, &PlanError{Pos: r[n].Pos(), Code: "42601", Message: "INSERT has more expressions than target columns"}
+			case len(r) < n:
+				return nil, &PlanError{Pos: posOf(s.ColumnPos, len(r), s.Pos()), Code: "42601", Message: "INSERT has more target columns than expressions"}
 			}
 			row := make([]Expr, 0, len(r))
 			for i, e := range r {
