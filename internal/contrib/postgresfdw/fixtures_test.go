@@ -71,6 +71,11 @@ func newFixture(t *testing.T) *fixture {
 			members[r.OID] = true
 		}
 	}
+	for _, a := range mem.ListUserAggregates() {
+		if strings.HasSuffix(a.Name, "_ext") {
+			members[a.OID] = true
+		}
+	}
 	operators := map[uint32]bool{}
 	for _, o := range mem.ListUserOperators() {
 		operators[o.OID] = o.Name == "==="

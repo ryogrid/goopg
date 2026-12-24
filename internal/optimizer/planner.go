@@ -677,6 +677,9 @@ type resolveContext struct {
 	// range table, for foreign scans (annotateForeignLeaves).
 	foreignNeed  *foreignNeed
 	foreignRTLen int
+	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
+	foreignBodies []foreignRTBody
+
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
 	// to the body context it was resolved in (M0146-0028f). The jointree
@@ -1222,7 +1225,7 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 		// to narrow away — so this arm passes no keep (full-width, same as
 		// before the sweep).
 		node = createOrderedPaths(upper, node, keys, s.Pos(), ps.costParams(),
-			tupleFraction, limitTuplesForOrderedSort(s, ctx), nil)
+			tupleFraction, limitTuplesForOrderedSort(s), nil)
 	}
 
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
@@ -2593,7 +2596,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// stages replace it. -1 unless the statement carries a constant
 	// LIMIT (+ optional constant OFFSET) without WITH TIES; the SRF
 	// post-sort arm always passes -1 (`have_postponed_srfs`, planner.c:1856).
-	orderLimitTuples := limitTuplesForOrderedSort(s, ctx)
+	orderLimitTuples := limitTuplesForOrderedSort(s)
 	if rewritten, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
 		return nil, err
 	} else if ok {
@@ -12784,20 +12787,13 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		outType = catalog.Type{Name: "float8"}
 	// Ordered-set aggregates (M0097-0035).
 	case "percentile_cont":
-		// percentile_cont always returns float8 for numeric/float inputs because
-		// linear interpolation produces a float8 value. For float4 ORDER BY,
-		// PG upcasts to float8 internally. M0097-0115.
-		if len(withinGroupKeys) > 0 {
-			wgType := exprType(withinGroupKeys[0].Expr)
-			if isFloat4TypeName(wgType.Name) {
-				outType = catalog.Type{Name: "float8"}
-			} else if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
-			} else {
-				outType = catalog.Type{Name: "float8"}
-			}
-		} else {
-			outType = catalog.Type{Name: "float8"}
+		// (float8, float8) or (float8, interval), or an array of fractions.
+		outType = catalog.Type{Name: "float8"}
+		if len(withinGroupKeys) > 0 && strings.EqualFold(exprType(withinGroupKeys[0].Expr).Name, "interval") {
+			outType = catalog.Type{Name: "interval"}
+		}
+		if directArgIsArray(argExpr) {
+			outType.Name += "[]"
 		}
 	case "percentile_disc":
 		if len(withinGroupKeys) > 0 {
@@ -12809,6 +12805,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}
 		} else {
 			outType = catalog.Type{Name: "numeric"}
+		}
+		if directArgIsArray(argExpr) && !outType.IsArray {
+			outType = catalog.Type{Name: outType.Name + "[]"}
 		}
 	case "rank", "dense_rank":
 		outType = catalog.Type{Name: "int8"}
@@ -12894,7 +12893,10 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					}
 					extraArgs = append(extraArgs, ea)
 				}
+				transOps, finalOps := userAggOps(ua, cat)
 				return AggregateCall{
+					userTransOps:       transOps,
+					userFinalOps:       finalOps,
 					pos:                fc.Pos(),
 					Name:               name,
 					Arg:                argExpr,
@@ -12982,6 +12984,15 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		WithinGroup:        len(withinGroupKeys) > 0,
 		WithinGroupOrderBy: withinGroupKeys,
 	}, nil
+}
+
+// directArgIsArray tells the forms of percentile_cont and percentile_disc apart.
+func directArgIsArray(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	t := exprType(e)
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 func parserExprKey(e parser.Expr) string {

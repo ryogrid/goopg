@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -14,12 +15,17 @@ type foreignRTable struct {
 	pulled []*pulledDerivedRel
 	slots  []foreignRTSlot
 	n      int
+	kept   []foreignRTBody
 }
 
 type foreignRTSlot struct {
 	name  string
 	index int
 }
+
+// foreignRTBody says that the entries first to last are from a subquery of FROM
+// that was not pulled up here. PostgreSQL would do that if it is simple.
+type foreignRTBody struct{ first, last int }
 
 // list numbers the relations of a FROM list, and returns the bodies of its
 // subqueries, whose entries come later, by the slot where their relations are.
@@ -71,13 +77,18 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 			slots = append(slots, more...)
 		}
 	}
+	pulled := t.pulled
 	if depth > 0 {
 		t.pulled = nil
 	}
 	var out []foreignRTSlot
 	for i, slot := range slots {
 		if body := bodies[i]; body != nil && depth < 16 {
+			first := t.n + 1
 			out = append(out, t.query(body, depth+1)...)
+			if depth == 0 && !slices.ContainsFunc(pulled, func(r *pulledDerivedRel) bool { return r.body == body }) {
+				t.kept = append(t.kept, foreignRTBody{first, t.n})
+			}
 		} else {
 			out = append(out, slot)
 		}
@@ -86,8 +97,8 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 }
 
 // numberForeignLeaves sets RTIndex of the leaves, which are in FROM order. It
-// returns the length of the range table.
-func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*pulledDerivedRel) int {
+// returns the length of the range table and what is in it of the subqueries.
+func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*pulledDerivedRel) (int, []foreignRTBody) {
 	t := &foreignRTable{pulled: pulled}
 	slots := t.query(s, 0)
 	used := map[int]bool{}
@@ -113,7 +124,7 @@ func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*
 	for _, l := range leaves {
 		l.rtableLen = t.n
 	}
-	return t.n
+	return t.n, t.kept
 }
 
 // numberPulledSublinks appends the range tables of sublinks that became joins.

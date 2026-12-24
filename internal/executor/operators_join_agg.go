@@ -5698,7 +5698,7 @@ func aggDatumToFloat64(d Datum) float64 {
 func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (Datum, error) {
 	// Handle ordered-set aggregates (WITHIN GROUP) before regular handling. M0097-0035.
 	if call.WithinGroup {
-		return finishWithinGroupAgg(*st, *call, o.ctx), nil
+		return finishWithinGroupAgg(*st, *call, o.ctx)
 	}
 	// Handle user-defined aggregates first.
 	if call.UserAgg != nil {
@@ -6745,7 +6745,7 @@ func formatAvgInt8(sum, count int64) string {
 // The st.withinGroupElems slice contains one []Datum per input row,
 // where each entry holds the sort-key value(s) from WithinGroupOrderBy.
 // For single-key cases (most common), each inner slice has one element.
-func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context) Datum {
+func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context) (Datum, error) {
 	name := strings.ToLower(call.Name)
 	elems := st.withinGroupElems
 	if len(elems) == 0 {
@@ -6753,13 +6753,13 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		// the hypothetical row is alone so rank=1, percent_rank=0, cume_dist=1.
 		switch name {
 		case "rank", "dense_rank":
-			return NewIntDatum(1)
+			return NewIntDatum(1), nil
 		case "percent_rank":
-			return NewStringDatum("0")
+			return NewStringDatum("0"), nil
 		case "cume_dist":
-			return NewStringDatum("1")
+			return NewStringDatum("1"), nil
 		}
-		return NullDatum
+		return NullDatum, nil
 	}
 
 	// Sort the elements according to WithinGroupOrderBy direction.
@@ -6840,14 +6840,26 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 	case "percentile_cont":
 		// Use direct arg stored during applyAgg from the first row of the group.
 		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		p := st.withinGroupDirectArg
 		n := len(orderedVals)
 		if n == 0 {
-			return NullDatum
+			return NullDatum, nil
 		}
 		float4Input := isFloat4TypeName(call.WithinGroupKeyType.Name)
+		var lerpErr error
+		one := func(pf float64) string { return percentileContOneFloat(orderedVals, n, pf, float4Input) }
+		isInterval := strings.EqualFold(call.WithinGroupKeyType.Name, "interval")
+		if isInterval {
+			one = func(pf float64) string {
+				d, err := percentileContInterval(orderedVals, pf, call.Pos())
+				if lerpErr == nil {
+					lerpErr = err
+				}
+				return fieldText(ctx, call.WithinGroupKeyType, d)
+			}
+		}
 		// Array form: percentile_cont(array[p1,p2,...]) WITHIN GROUP (ORDER BY x)
 		// returns an array of interpolated values. M0097-0035.
 		if fracs, ok := tryParseFloatArray(p); ok {
@@ -6861,25 +6873,28 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					results[i] = "NULL"
 					continue
 				}
-				results[i] = percentileContOneFloat(orderedVals, n, pf, float4Input)
+				results[i] = one(pf)
 			}
-			return NewStringDatum(formatTextArray(results))
+			return NewStringDatum(formatTextArray(results)), lerpErr
 		}
 		pf := aggDatumToFloat64(p)
 		if math.IsNaN(pf) || pf < 0 || pf > 1 {
-			return NullDatum
+			return NullDatum, nil
 		}
-		return floatTextDatum(percentileContOneFloat(orderedVals, n, pf, float4Input))
+		if isInterval {
+			return percentileContInterval(orderedVals, pf, call.Pos())
+		}
+		return floatTextDatum(one(pf)), nil
 
 	case "percentile_disc":
 		// Use direct arg stored during applyAgg from the first row of the group.
 		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		p := st.withinGroupDirectArg
 		n := len(orderedVals)
 		if n == 0 {
-			return NullDatum
+			return NullDatum, nil
 		}
 		// Array form: percentile_disc(array[p1,p2,...]) WITHIN GROUP (ORDER BY x)
 		// returns an array of discrete values. 2D arrays preserve structure. M0097-0125.
@@ -6900,7 +6915,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					}
 				}
 			}
-			return NewStringDatum(format2DTextArray(result2D))
+			return NewStringDatum(format2DTextArray(result2D)), nil
 		}
 		if fracs, ok := tryParseFloatArray(p); ok {
 			results := make([]string, len(fracs))
@@ -6920,18 +6935,18 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					results[i] = fieldText(ctx, call.WithinGroupKeyType, d)
 				}
 			}
-			return NewStringDatum(formatTextArray(results))
+			return NewStringDatum(formatTextArray(results)), nil
 		}
 		pf := aggDatumToFloat64(p)
 		if math.IsNaN(pf) || pf < 0 || pf > 1 {
-			return NullDatum
+			return NullDatum, nil
 		}
-		return percentileDiscOneFloat(orderedVals, n, pf)
+		return percentileDiscOneFloat(orderedVals, n, pf), nil
 
 	case "rank":
 		// rank(v) WITHIN GROUP (ORDER BY x): count values strictly less than v, +1.
 		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		rank := int64(1)
 		if len(st.withinGroupDirectArgs) > 1 {
@@ -6956,12 +6971,12 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				}
 			}
 		}
-		return NewIntDatum(rank)
+		return NewIntDatum(rank), nil
 
 	case "dense_rank":
 		// dense_rank(v) WITHIN GROUP (ORDER BY x): count distinct values strictly less than v, +1.
 		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		seen := map[string]struct{}{}
 		if len(st.withinGroupDirectArgs) > 1 {
@@ -6990,12 +7005,12 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				}
 			}
 		}
-		return NewIntDatum(int64(len(seen)) + 1)
+		return NewIntDatum(int64(len(seen)) + 1), nil
 
 	case "cume_dist":
 		// cume_dist(v) WITHIN GROUP (ORDER BY x): fraction of rows <= v (including hypothetical row).
 		if !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		v := st.withinGroupDirectArg
 		totalWithHypothetical := int64(len(orderedVals)) + 1
@@ -7013,18 +7028,17 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			}
 		}
 		lessOrEqual++ // count the hypothetical row itself
-		result := float64(lessOrEqual) / float64(totalWithHypothetical)
-		return floatAggDatum(result)
+		return floatTextDatum(PGFloatOut(float64(lessOrEqual) / float64(totalWithHypothetical), 64)), nil
 
 	case "percent_rank":
 		// percent_rank(v) WITHIN GROUP (ORDER BY x): (rank-1) / (total-1).
 		if !st.withinGroupDirectArgSet {
-			return NullDatum
+			return NullDatum, nil
 		}
 		v := st.withinGroupDirectArg
 		totalWithHypothetical := int64(len(orderedVals)) + 1
 		if totalWithHypothetical <= 1 {
-			return NewStringDatum("0")
+			return NewStringDatum("0"), nil
 		}
 		rank := int64(1)
 		for _, val := range orderedVals {
@@ -7039,8 +7053,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				rank++
 			}
 		}
-		result := float64(rank-1) / float64(totalWithHypothetical-1)
-		return floatAggDatum(result)
+		return floatTextDatum(PGFloatOut(float64(rank-1) / float64(totalWithHypothetical-1), 64)), nil
 
 	case "mode":
 		// mode() WITHIN GROUP (ORDER BY x): most frequent value (lowest if tie).
@@ -7059,7 +7072,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			freq[k]++
 		}
 		if len(order) == 0 {
-			return NullDatum
+			return NullDatum, nil
 		}
 		maxFreq := 0
 		best := order[0]
@@ -7069,10 +7082,10 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				best = k
 			}
 		}
-		return vals[best]
+		return vals[best], nil
 	}
 
-	return NullDatum
+	return NullDatum, nil
 }
 
 // evalExprFromRow evaluates a planner expression against a fixed (possibly empty) row.
@@ -7214,7 +7227,7 @@ func percentileContOneFloat(orderedVals []Datum, n int, pf float64, float4Input 
 		if float4Input {
 			lo = float64(float32(lo))
 		}
-		return strconv.FormatFloat(lo, 'g', 15, 64)
+		return PGFloatOut(lo, 64)
 	}
 	frac := pos - float64(lower)
 	lo := aggDatumToFloat64(orderedVals[lower])
@@ -7224,7 +7237,25 @@ func percentileContOneFloat(orderedVals []Datum, n int, pf float64, float4Input 
 		hi = float64(float32(hi))
 	}
 	result := lo + frac*(hi-lo)
-	return strconv.FormatFloat(result, 'g', 15, 64)
+	return PGFloatOut(result, 64)
+}
+
+// percentileContInterval is percentile_cont over intervals (interval_lerp).
+func percentileContInterval(vals []Datum, pf float64, pos int) (Datum, error) {
+	at := pf * float64(len(vals)-1)
+	first := math.Floor(at)
+	lo, hi := vals[int(first)], vals[int(math.Ceil(at))]
+	if first == math.Ceil(at) {
+		return lo, nil
+	}
+	d, err := addIntervalInterval(hi, lo, true, pos)
+	if err != nil {
+		return NullDatum, err
+	}
+	if d, err = intervalMul(d, at-first, pos); err != nil {
+		return NullDatum, err
+	}
+	return addIntervalInterval(d, lo, false, pos)
 }
 
 // percentileDiscOneFloat computes percentile_disc for a single fraction pf

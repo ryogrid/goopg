@@ -606,6 +606,9 @@ func costAggClause(cp costParams, strategy AggStrategy, inputRows, inputStartup,
 		startup += groupCmpPerTuple * tuples
 	}
 	total := startup + finalPerGroup*groups + cp.cpuTupleCost*groups
+	if numGroupCols == 0 {
+		startup += finalPerGroup // AGG_PLAIN has its one row done then
+	}
 
 	// SPILL ARM (R3, plan-parity-fix-take2) — `cost_agg`'s AGG_HASHED tail
 	// (costsize.c:2783-2840). This arm used to be absent, and the comment
