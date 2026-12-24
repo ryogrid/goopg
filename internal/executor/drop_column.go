@@ -83,18 +83,44 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 }
 
 // dropColumnUsers is what DROP COLUMN does to the views, triggers and policies
-// that name the column: an error, or with CASCADE they go.
-func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.DropBehavior) error {
+// that name the column: an error, or with CASCADE they go. With recurse the
+// columns of the children go with it.
+func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, recurse bool, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil // such a catalog has none
 	}
-	var users []*dropObject
+	used := false
+	var columns []*dropObject
+	var add func(tbl *catalog.Table, at int)
+	add = func(tbl *catalog.Table, at int) {
+		if recurse {
+			for _, child := range append(d.im.PartitionChildren(tbl.OID, d.dbOid), d.im.InheritanceChildren(tbl.OID, d.dbOid)...) {
+				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) {
+					add(child, i)
+				}
+			}
+		}
+		users := d.columnUsers(o, tbl, at)
+		used = used || len(users) > 0
+		columns = append(columns, &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
+			desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
+			deps: func() []*dropObject { return users }})
+	}
+	add(tbl, at)
+	if !used {
+		return nil
+	}
+	return o.performDeletions(columns, behavior)
+}
+
+func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []*dropObject) {
 	for _, v := range viewsUsingColumn(o.ctx, d.im, tbl, at) {
 		users = append(users, d.dropTableObject(o, v))
 	}
 	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
+		// A copy goes with its original.
+		if t := &tbl.Triggers[i]; t.ParentOID == 0 && triggerUsesColumn(tbl, t, at) {
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
@@ -105,13 +131,7 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.Drop
 			}
 		}
 	}
-	if len(users) == 0 {
-		return nil
-	}
-	column := &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
-		desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
-		deps: func() []*dropObject { return users }}
-	return o.performDeletions([]*dropObject{column}, behavior)
+	return users
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column

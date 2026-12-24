@@ -8594,6 +8594,12 @@ func fkActionClause(a parser.FKAction) string {
 // or REFERENCING transition-table clauses, so neither is emitted.
 // DU-002 slice 319.
 func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
+	return triggerDef(tbl, trig, nil, nil)
+}
+
+// triggerDef is buildTriggerDefString with a table or a function without its
+// schema if the schema is on the search path given for it.
+func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string) string {
 	var b strings.Builder
 	// A CONSTRAINT TRIGGER deparses as `CREATE CONSTRAINT TRIGGER` (ruleutils.c
 	// pg_get_triggerdef_worker, gated on a valid tgconstraint). DU-002 slice 327.
@@ -8656,8 +8662,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(pgQuoteIdent(schema))
-	b.WriteByte('.')
+	if !slices.Contains(tablePath, schema) {
+		b.WriteString(pgQuoteIdent(schema))
+		b.WriteByte('.')
+	}
 	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
@@ -8717,8 +8725,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		if fnSchema == "" {
 			fnSchema = "public"
 		}
-		b.WriteString(pgQuoteIdent(fnSchema))
-		b.WriteByte('.')
+		if !slices.Contains(functionPath, fnSchema) {
+			b.WriteString(pgQuoteIdent(fnSchema))
+			b.WriteByte('.')
+		}
 	}
 	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
@@ -13790,6 +13800,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			v, _ := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32)
 			targetOID = uint32(v)
 		}
+		pretty := 0 // with it, the table has its schema only if it needs one
+		if len(x.Args) > 1 {
+			d, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || d.IsNull() {
+				return NullDatum, err
+			}
+			if d.BoolValue() {
+				pretty = 1
+			}
+		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
@@ -13799,7 +13819,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
 						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
-					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
+					path := searchPathSchemas(ctx)
+					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path))), nil
 				}
 			}
 		}

@@ -31,6 +31,7 @@ Potential Optimisations).
 User guides:
 
 - [Using `postgres_fdw`](postgres-fdw.md): access tables of another PostgreSQL or goopg server
+- [Sharding with `postgres_fdw`](postgres-fdw-sharding.md): divide a table over several servers
 - [Partitioned tables of older versions](partition-upgrade.md) and [tables, indexes and triggers of older versions](upgrade-notes-part-two.md): what to check and repair after an upgrade
 
 Total: 23 planned, 23 completed (as of 2026-05-01).

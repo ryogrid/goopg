@@ -137,8 +137,7 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 		}
 		m = readThrough(in.tbl, m)
 		members[m.OID] = m
-		t := withPartitionTriggers(cat, m)
-		tree.oldRow = tree.oldRow || HasRowTrigger(t, catalog.TriggerBefore, "delete") || HasRowTrigger(t, catalog.TriggerAfter, "delete")
+		tree.oldRow = tree.oldRow || HasRowTrigger(m, catalog.TriggerBefore, "delete") || HasRowTrigger(m, catalog.TriggerAfter, "delete")
 	}
 	root := &ForeignTarget{Op: op, Table: in.tbl, OldRow: -1, tree: tree}
 	node, ch, err := planForeignChange(root, in, cat, ps, scope)
@@ -449,41 +448,6 @@ func identity(n int) []int {
 	out := make([]int, n)
 	for i := range out {
 		out[i] = i
-	}
-	return out
-}
-
-// withPartitionTriggers returns tbl with the row-level triggers of the
-// partitioned tables above it. PostgreSQL has a copy of them on each partition
-// (CloneRowTriggersToPartition).
-func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Table {
-	im := inMemoryCat(cat)
-	if im == nil {
-		return tbl
-	}
-	out := tbl
-	oid := tbl.OID
-	for range 64 {
-		parentOID, ok := im.PartitionParentOf(oid)
-		if !ok {
-			break
-		}
-		parent, ok := im.LookupTableByOID(parentOID, catalog.NamespaceDBOid(tbl.DBOid))
-		if !ok {
-			break
-		}
-		for _, trig := range parent.Triggers {
-			if !trig.ForEachRow || slices.ContainsFunc(out.Triggers, func(t catalog.Trigger) bool { return t.Name == trig.Name }) {
-				continue
-			}
-			if out == tbl {
-				merged := *tbl
-				merged.Triggers = slices.Clone(tbl.Triggers)
-				out = &merged
-			}
-			out.Triggers = append(out.Triggers, trig)
-		}
-		oid = parentOID
 	}
 	return out
 }

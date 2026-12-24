@@ -2884,7 +2884,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
-	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -2973,35 +2972,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := o.route.flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 
-		// BEFORE INSERT triggers (M0096-0012).
-		if len(o.plan.Table.Triggers) > 0 {
+		// BEFORE INSERT triggers (M0096-0012). Those for a partition are its own,
+		// below.
+		if !isPartitioned && len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
-			}
-			row = newRow
-			if err := o.route.localStays(row); err != nil {
-				return nil, err
-			}
-		}
-
-		if parts != nil {
-			newRow, ok, err := parts.beforeRow(row, o.route.flush)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
 			}
 			row = newRow
 		}
@@ -3063,6 +3044,13 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			partRow, ok, err := beforeInsertInPartition(o.ctx, partTable, partRow, o.route.flush)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 			// The partition may have another generation expression.
 			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
@@ -3073,7 +3061,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
+			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return nil, cerr
 			}
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
@@ -3126,11 +3114,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 				return nil, err
-			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
-				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {

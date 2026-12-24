@@ -827,6 +827,10 @@ func NewCreateTriggerStmt(pos int, name string, table ObjectName, isConstraint b
 	return &CreateTriggerStmt{pos: pos, Name: name, Table: table, IsConstraint: isConstraint}
 }
 
+func NewAlterTriggerRenameStmt(pos int, name string, table ObjectName, newName string) *AlterTriggerRenameStmt {
+	return &AlterTriggerRenameStmt{pos: pos, Name: name, Table: table, NewName: newName}
+}
+
 func NewDropTriggerStmt(pos int, name string, table ObjectName, ifExists bool) *DropTriggerStmt {
 	return &DropTriggerStmt{pos: pos, Name: name, Table: table, IfExists: ifExists}
 }
