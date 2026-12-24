@@ -12171,7 +12171,7 @@ func isUserAggregateFunc(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	if cat == nil {
 		return false
 	}
-	_, ok := cat.LookupUserAggregateByName(fc.Name.Name)
+	_, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name))
 	return ok
 }
 
@@ -12304,7 +12304,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			// Also allow user-defined ordered-set aggregates (e.g. test_rank, test_percentile_disc).
 			isUserOSA := false
 			if cat != nil {
-				if _, ok := cat.LookupUserAggregateByName(name); ok {
+				if _, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 					isUserOSA = true
 				}
 			}
@@ -12337,7 +12337,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		// User-defined star aggregates (e.g. newcnt(*)).
 		if name != "count" {
 			if cat != nil {
-				if ua, ok := cat.LookupUserAggregateByName(name); ok {
+				if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 					return AggregateCall{
 						pos:      fc.Pos(),
 						Name:     name,
@@ -12408,7 +12408,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			// the executor's finishWithinGroupAgg routes based on UserAgg.FinalFunc.
 			isUserOrderedSet := false
 			if cat != nil {
-				if _, ok := cat.LookupUserAggregateByName(name); ok {
+				if _, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 					isUserOrderedSet = true
 				}
 			}
@@ -12488,7 +12488,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			isHypotheticalSet = true
 		default:
 			if cat != nil {
-				if ua, ok := cat.LookupUserAggregateByName(name); ok {
+				if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 					switch strings.ToLower(ua.FinalFunc) {
 					case "rank_final", "dense_rank_final", "percent_rank_final", "cume_dist_final":
 						isHypotheticalSet = true
@@ -12677,7 +12677,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	default:
 		// Check for user-defined aggregate in catalog.
 		if cat != nil {
-			if ua, ok := cat.LookupUserAggregateByName(name); ok {
+			if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 				// Determine return type: for ordered-set aggregates with known finalfuncs,
 				// use the same type as the corresponding built-in.
 				switch strings.ToLower(ua.FinalFunc) {

@@ -156,6 +156,7 @@ var undoJournalExempt = map[string]string{
 	"pendingAttachXID":   "transaction-status marks of the deferred ATTACH PARTITION",
 	"predefinedRoles":    "constant",
 	"supersededIndexes":  "written at start only",
+	"tempLeftovers":      "written at start only",
 	"tempNamespaces":     "owned by the session, not by a transaction",
 	"objectACLs":         "noteEntry",
 	"roleACLDisplay":     "role spelling, not catalog state",

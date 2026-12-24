@@ -125,6 +125,7 @@ func regoperIn(raw string, ctx *Context, pos int) (Datum, error) {
 	if !ok {
 		return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 	}
+	schema = realTempSchema(ctx, schema)
 	if err := checkSchemaUsage(ctx, schema, pos); err != nil {
 		return NullDatum, err
 	}
@@ -165,6 +166,9 @@ func regParseNameAndArgTypes(s string, allowNone bool, ctx *Context, pos int) (s
 	var ok bool
 	if schema, name, ok = splitRegQualifiedName(s[:open]); !ok {
 		return "", "", nil, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
+	}
+	if ctx != nil {
+		schema = realTempSchema(ctx, schema)
 	}
 	rest := s[open+1:]
 	end := len(rest) - 1

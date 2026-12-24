@@ -721,6 +721,10 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 
+	if err := s.dropTempLeftovers(); err != nil {
+		return fmt.Errorf("drop objects of ended temporary schemas: %w", err)
+	}
+
 	close(s.ready)
 	s.cfg.Logger.Info("goopg listener bound", "address", ln.Addr().String())
 
@@ -2135,9 +2139,9 @@ func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry, connTx *c
 	}
 	owner := "s" + strconv.FormatUint(id, 10)
 	dbOid := resolveConnDBOid(s.cfg.Catalog, connTx.DBName)
-	if len(im.SessionTempRelations(owner, catalog.NamespaceDBOid(dbOid))) > 0 {
+	if im.TempNamespaceOID(owner) != 0 {
 		if err := s.dropTempRelations(sess, connTx, dbOid); err != nil && logger != nil {
-			logger.Warn("could not drop the temporary relations of a session", "err", err)
+			logger.Warn("could not drop the temporary objects of a session", "err", err)
 		}
 	}
 	im.DropSessionTempObjects(owner, catalog.NamespaceDBOid(dbOid))
@@ -2208,7 +2212,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			return nil
 		}
 		dbOid := resolveConnDBOid(s.cfg.Catalog, dbName)
-		return func(schema string) bool { return executor.SchemaUsable(s.cfg.Catalog, role, dbOid, schema) }
+		return func(schema string) bool { return executor.SchemaUsable(s.sessionCatalog(sess), role, dbOid, schema) }
 	}
 	// PostgresMain reports STATE_IDLE before it reads the first command
 	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
