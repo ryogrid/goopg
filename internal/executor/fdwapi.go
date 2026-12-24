@@ -191,7 +191,7 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			if verbose {
 				rel = schemaQualify(rel)
 			}
-			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + rel + " " + sqlkeywords.QuoteIdentifier(m.Alias))})
+			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + scanTargetRef(rel, m.Alias))})
 			if m.Node != nil {
 				foreignExplainLines(m.Node, indent+"  ", verbose, rows, nm)
 			}
