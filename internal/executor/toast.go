@@ -641,7 +641,7 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 // KindString/KindBytes payloads): bytea columns come back as KindBytes,
 // every other toastable type as KindString.
 func detoastedDatumForType(col catalog.Column, data []byte) Datum {
-	if col.Type.Name == "bytea" {
+	if col.Type.Name == "bytea" && !col.Type.IsArray {
 		return NewBytesDatum(data)
 	}
 	return NewStringDatum(string(data))
