@@ -185,7 +185,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-50 DROP SCHEMA ignores aggregates and leaves sequences behind with CASCADE; its DETAIL lacks the schema names
 - [ ] P14-37 Heap `t_ctid` has the halves of the block number in the wrong order; stale HEAP_HOT_UPDATED; no decoding of non-HOT updates from a PostgreSQL primary; `wal_receiver_status_interval` ignored; per-role settings not applied to workers; `autovacuum_naptime = 1s` rejected
 - [x] P14-40 USAGE on a schema is not checked: a role with a privilege on the object can use it without USAGE on its schema (PostgreSQL: 42501, and the schema is skipped in the search path)
-- [ ] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
+- [x] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
 - [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
@@ -200,11 +200,13 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-59 DROP OWNED drops a function but leaves the operators that use it; CREATE FUNCTION does not check the operators in a SQL body
 - [ ] P14-60 A view with `pg_relation_size('s.t')` asks the reader for USAGE on s
 - [ ] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
+- [ ] P14-63 The registry of user aggregates has one entry per name: CREATE AGGREGATE replaces an aggregate of this name in any schema and database without an error, also another user's; overloads replace each other
 - [ ] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
-- [ ] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
-- [ ] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
+- [x] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
+- [x] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
 - [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
+- [x] P14-62 An UPDATE or DELETE that waited for a non-HOT update of the row could change nothing and report success (about 1 of 50000 with 25 clients on one row)
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
@@ -305,8 +307,10 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-48 The support functions of a user-defined operator family are used by no sort, merge or hash; `ORDER BY ... USING` such an operator is 0A000
 - [ ] P16-49 An index on an expression is never used for WHERE (`(id+1) = 77`), nor one on a user's function for ORDER BY
 - [ ] P16-50 PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables do not check their length
-- [x] P16-52 Rows lost without an error: a nested loop, LockRows or hash join that notes ctids switched off the read-ahead of a filter below a hash join only after it had been opened (since `ffe1d020f`)
 - [ ] P16-51 `TestTPCHScaleLoadAndQueryRun` cannot finish Q20: give its tables the indexes of the TPC-H schema, or compare the plan and the time with PostgreSQL on the same tables
+- [x] P16-52 Rows lost without an error: a nested loop or LockRows over a hash join switched off the read-ahead of a filter below only after opening it (since `ffe1d020f`)
+- [x] P16-53 The body of a view sees the CTEs and columns of the statement that uses it: `WITH t AS (...) SELECT ... FROM view_over_t` reads the CTE, and a DELETE deletes the wrong rows
+- [x] P16-54 A view that reads itself made every statement over it plan without end since views are pulled up (wave 3 only); 42P17 now
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)

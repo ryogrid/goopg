@@ -16,12 +16,12 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 	for _, name := range dc.DatabaseNames {
 		oc.Objects = append(oc.Objects, parser.ObjectName{Name: strings.Trim(name, `"`)})
 	}
-	return o.execObjectACLChange(oc)
+	return o.execObjectACLChange(oc, nil)
 }
 
 func databaseACLTarget(im *catalog.InMemory, name string) (aclTarget, bool) {
 	oid, ok := im.ResolveDatabaseOid(name)
-	return aclTarget{obj: ACLObject{Kind: ACLDatabase, OID: oid}, kind: catalog.ACLKindDatabase, name: name,
+	return aclTarget{obj: ACLObject{Kind: ACLDatabase, OID: oid}, name: name,
 		owner: aclOwnerOrBootstrap(im.DatabaseOwner(name)), allowed: "CTc", worldPrivs: "Tc"}, ok && oid != 0
 }
 
@@ -52,26 +52,7 @@ func resyncDatabaseACLHeapRow(ctx *Context, im *catalog.InMemory, dbOid uint32) 
 	if err != nil || !found {
 		return err
 	}
-	// Fill datacl (the final pg_database column) from the projected ACL text.
-	// PG keeps datacl NULL until the array is non-empty; an owner-side
-	// REVOKE ALL yields the non-NULL empty array "{}" (encoded as an empty
-	// _aclitem).
-	aclText := im.DatabaseACLText(dbOid)
-	daclIdx := len(row) - 1
-	if aclText == "" {
-		row[daclIdx] = NullDatum
-	} else {
-		blob, encErr := encodeAclItemArrayText(aclText, func(roleName string) uint32 {
-			if roid, ok := im.RoleOID(roleName); ok {
-				return roid
-			}
-			return 0
-		})
-		if encErr != nil {
-			return encErr
-		}
-		row[daclIdx] = NewBytesDatum(blob)
-	}
+	row[len(row)-1] = storedACLDatum(im, catalog.ACLKey{OID: dbOid})
 	// Stamp the stale row's xmax with this txn's writer XID, then append the
 	// rebuilt row as a fresh MVCC version.
 	if err := ctx.MaterializeWriterXID(); err != nil {

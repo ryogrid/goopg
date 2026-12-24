@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
 
 // DROP of foreign-data wrappers, servers and foreign tables: RemoveObjects
@@ -155,8 +156,7 @@ func (d *foreignDDL) forget(class, oid uint32) {
 	if _, ok := d.im.GetComment(class, oid, 0, commentDBOid(d.ctx)); ok {
 		d.im.SetComment(class, oid, 0, "", commentDBOid(d.ctx))
 	}
-	recordCatalogUndo(d.ctx, d.im.SnapshotACLEntry(oid))
-	d.im.ForgetACL(oid)
+	d.im.ForgetACL(catalog.ObjectACLKey(d.dbOid, oid))
 }
 
 func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) *dropObject {
@@ -358,8 +358,7 @@ func (d *foreignDDL) dropForeignTableRoot(o *ddlOp, n parser.ObjectName, missing
 	if err := dropWrongRelkind(tbl, "foreign table"); err != nil {
 		return nil, err
 	}
-	owner, _ := d.im.RoleOID(tbl.Owner)
-	if !d.owns(owner) && !d.owns(d.im.SchemaOwnerOID(tbl.Schema, d.dbOid)) {
+	if !d.owns(tbl.OwnerOID()) && !d.owns(d.im.SchemaOwnerOID(tbl.Schema, d.dbOid)) {
 		return nil, insufficientPrivilege("", "must be owner of foreign table %s", tbl.Name)
 	}
 	return d.dropTableObject(o, tbl), nil
@@ -459,9 +458,6 @@ func (d *foreignDDL) revokeFrom(o *ddlOp, dep catalog.SharedDependency, roles []
 		if !ok {
 			return nil
 		}
-		if dep.Sub != 0 {
-			return o.revokeFromColumns(d.im, tbl, names, aclColumnBits)
-		}
 		t = aclRelationTarget(d.im, tbl)
 	case describeClassNamespace:
 		t = schemaACLTarget(d.im, d.im.SchemaNameForOID(dep.Obj), d.dbOid)
@@ -481,12 +477,15 @@ func (d *foreignDDL) revokeFrom(o *ddlOp, dep catalog.SharedDependency, roles []
 	default:
 		return fmt.Errorf("revokeFrom: class %d", dep.Class)
 	}
-	all, _ := aclModeFromPrivLetters(t.allowed)
-	spec.privs, spec.objName, spec.class = all, t.name, aclClassName(t.kind)
-	if t.obj.Kind == ACLRelation {
+	spec.privs, spec.objName, spec.class = aclitem.MustMode(t.allowed), t.name, t.className()
+	if t.table != nil {
 		if err := o.lockPgClassRowForACL(d.im, t.obj.OID); err != nil {
 			return err
 		}
 	}
-	return o.changeACL(d.im, t, all, spec)
+	before := t.items(d.ctx, d.im)
+	if err := o.changeACL(d.im, t, spec); err != nil || t.table == nil {
+		return err
+	}
+	return o.changeColumnACLs(d.im, t, before, nil, spec)
 }

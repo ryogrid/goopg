@@ -663,7 +663,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i, info := range infos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && info.sourceIdx >= 0 && info.table != nil {
 			baseRows[info.sourceIdx] = rel.Rows
-			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.table, tuples: float64(info.baseRows), rows: rel.Rows}
+			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.statistics(), tuples: float64(info.baseRows), rows: rel.Rows}
 		}
 		for k, v := range info.subproblemBaseRows {
 			baseRows[k] = v
@@ -873,10 +873,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				}
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
-				if neededColumnNamedFor(prob.outputCols, qual, col.Name) {
-					return SchemaColumn{}, false
+				// Either set can hold a name for the sake of another relation,
+				// so the column is read only if both have it.
+				if !neededColumnNamedFor(prob.outputCols, qual, col.Name) {
+					return col, true
 				}
-				return col, true
 			}
 			if neededColumnNamedFor(prob.neededCols, qual, col.Name) {
 				return SchemaColumn{}, false

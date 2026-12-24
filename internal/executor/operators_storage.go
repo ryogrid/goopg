@@ -652,7 +652,7 @@ type seqScanOp struct {
 	// grant is checked against tbl: set when this scan sits inside an inlined,
 	// non-security_invoker view (planner.SeqScan.PrivilegeCheckRole/Set).
 	// M0122-0008 (view-owner privilege gap).
-	privilegeCheckRole    string
+	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
 	// inheritParentOID is the inheritance parent this child scan was expanded
@@ -2410,40 +2410,12 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 }
 
 // dmlPrivilegePermitted reports whether the session's effective role may run
-// an INSERT/UPDATE/DELETE against tbl. Mirrors PostgreSQL's ExecCheckRTPerms:
-// the bootstrap superuser — a session that has NOT done SET ROLE/SET SESSION
-// AUTHORIZATION to a non-superuser — always passes; a non-superuser role must
-// own tbl (Table.Owner, case-insensitive) or hold the named privilege via
-// GRANT (internal/catalog's tableACLs, the same store TRUNCATE/MAINTAIN
-// already consult). Checked before any lock is acquired, matching
-// PostgreSQL's pre-lock ACL check (M0118-0008 truncate-conflict precedent).
-// M0097-0040.
+// a command that needs priv on tbl (ExecCheckOneRelPerms); a superuser always
+// may. Checked before any lock is acquired, as in PostgreSQL.
 func dmlPrivilegePermitted(ctx *Context, tbl *catalog.Table, priv string) bool {
-	return dmlPrivilegePermittedAs(ctx, tbl, priv, ctx.NonSuperuserRole)
+	return dmlPrivilegePermittedAs(ctx, tbl, priv, privilegeRole(ctx))
 }
 
-// dmlPrivilegePermittedAs is dmlPrivilegePermitted with an explicit
-// checkRole: the three SELECT-gated scan operators (seqScanOp, indexScanOp,
-// indexOnlyScanOp) pass the *view owner* here instead of ctx.NonSuperuserRole
-// when the scan sits inside an inlined, non-security_invoker view —
-// PostgreSQL runs a view's underlying-table reads as the view owner, not the
-// querying role (planner.tagViewOwnerScans stamps the override at plan
-// time), so `GRANT SELECT ON view TO role` alone (no matching base-table
-// grant) still lets role query through it. The querying session's own
-// superuser bypass always wins regardless of checkRole — a superuser
-// session runs everything as itself, view-owner semantics or not.
-// M0122-0008 (view-owner privilege gap).
-//
-// The owner bypass below is conditional, not unconditional: PostgreSQL's
-// object-owner privilege is a revocable implicit aclitem materialized by
-// acldefault() at creation time, not a hard-coded bypass in aclcheck
-// (postgres/src/backend/utils/adt/acl.c pg_class_aclcheck never
-// special-cases "is this role the owner" — only the *_ownercheck functions
-// used for DDL like ALTER/DROP hard-code an owner bypass, and those are
-// untouched here). So once an explicit REVOKE has touched the owner's
-// implicit default ACL (IsOwnerACLRevoked), the owner's remaining rights
-// come from the materialized owner ACL entry instead of an automatic true.
-// M0134-0069 bucket 7.
 // publicRevokedCatalogs are the system tables PG's initdb strips PUBLIC's
 // SELECT from: pg_authid (initdb.c setup_auth), pg_largeobject
 // (setup_privileges), and system_views.sql's REVOKE ALL ... FROM public on
@@ -2535,84 +2507,31 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 	if !ok {
 		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: procACLText(im, procOID, ""),
-		letters: "X", defaultOwner: "X"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, procOID), aclObject{owner: catalog.BootstrapSuperuserOID, defaultOwner: "X"})
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
 	}
 	return nil
 }
 
-// roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.
-const roleOIDPgReadAllData = 6181
 const roleOIDPgReadAllStats = 3375
 
-func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole string) bool {
+// dmlPrivilegePermittedAs is dmlPrivilegePermitted for another role: the
+// owner of the view that the scan belongs to. The owner of tbl has no bypass,
+// only an entry in its privileges, which can be revoked.
+func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv string, role uint32) bool {
 	if ctx.NonSuperuserRole == "" {
 		return true // bootstrap superuser session: full privileges
 	}
-	if checkRole == "" {
-		return true // effective role is the bootstrap superuser (e.g. a superuser-owned view)
-	}
-	if checkRole != ctx.NonSuperuserRole {
-		// A view owned by a superuser other than the bootstrap one.
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if oid, found := im.RoleOID(checkRole); found && im.IsSuperuser(oid) {
-				return true
-			}
-		}
-	}
-	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
-		return false
-	}
-	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
-		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
-		// catalogs (pg_authid's password hashes, pg_largeobject's data,
-		// pg_statistic's sampled values, ...). Only an explicit grant, the
-		// owner (the bootstrap superuser) or pg_read_all_data
-		// (pg_class_aclmask_ext) reads them.
-		if ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv) {
-			return true
-		}
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if m, ok := im.RoleOID(checkRole); ok {
-				return im.HasPrivsOfRole(m, roleOIDPgReadAllData) ||
-					statsReadableViews[tbl.Name] && im.HasPrivsOfRole(m, roleOIDPgReadAllStats)
-			}
-		}
-		return false
-	}
-	if priv == "SELECT" && tbl != nil && catalog.IsSystemRelation(tbl.OID) {
-		// PostgreSQL seeds every system catalog/view with an implicit PUBLIC
-		// SELECT grant at initdb time (pg_init_privs) so any role can read
-		// pg_catalog/information_schema for introspection (psql \d, pg_dump,
-		// driver metadata queries). goopg has no per-catalog default-ACL
-		// seeding, so mirror that outcome by always permitting SELECT on
-		// relations below FirstNormalObjectId. M0097-0040 SELECT follow-up.
-		return true
-	}
-	if tbl.Owner != "" && (strings.EqualFold(tbl.Owner, checkRole) || roleHasPrivsOfOwner(ctx, checkRole, tbl.Owner)) {
-		if !ctx.Catalog.IsOwnerACLRevoked(tbl.OID) {
-			return true
-		}
-		// The owner's remaining aclitem, or a privilege the owner's own role
-		// reaches through PUBLIC / its memberships (aclmask over relacl).
-		return ctx.Catalog.HasOwnerPrivilege(tbl.OID, priv) || ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-}
-
-// roleHasPrivsOfOwner is pg_class_aclmask's owner test for a non-owner:
-// has_privs_of_role(role, owner) — a member through INHERIT memberships holds
-// the owner's implicit privileges (M0149-0058a, 033_run_as_table_owner).
-func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return false
 	}
-	r, ok1 := im.RoleOID(role)
-	o, ok2 := im.RoleOID(owner)
-	return ok1 && ok2 && r != o && !im.IsSuperuser(r) && im.HasPrivsOfRole(r, o)
+	letter := tablePrivNames[priv]
+	if priv == "USAGE" {
+		letter = 'U' // of a sequence
+	}
+	return aclAnyHeld(im, role, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: letter}})
 }
 
 // dmlPrivilegePermittedAsAny is dmlPrivilegePermittedAs but ORs the check
@@ -2621,7 +2540,7 @@ func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 // lastval's ACL_SELECT | ACL_USAGE). Delegates to dmlPrivilegePermittedAs for
 // each privilege so the owner/bootstrap-superuser-bypass/HasTablePrivilege
 // core logic is never duplicated. M0134-0069 bucket 5.
-func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole string, privs ...string) bool {
+func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole uint32, privs ...string) bool {
 	for _, priv := range privs {
 		if dmlPrivilegePermittedAs(ctx, tbl, priv, checkRole) {
 			return true
@@ -2634,11 +2553,22 @@ func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole stri
 // operator should check: the view owner when the scan was tagged by
 // planner.tagViewOwnerScans (roleSet), otherwise the querying session's own
 // role. M0122-0008 (view-owner privilege gap).
-func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
+func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role uint32) uint32 {
 	if roleSet {
-		return role
+		return aclOwnerOrBootstrap(role)
 	}
-	return ctx.NonSuperuserRole
+	return privilegeRole(ctx)
+}
+
+// privilegeRole is the current user. Without a privilege check to make, for a
+// superuser, nobody asks for the role.
+func privilegeRole(ctx *Context) uint32 {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.NonSuperuserRole == "" {
+		return catalog.BootstrapSuperuserOID
+	}
+	oid, _ := im.RoleOID(ctx.NonSuperuserRole)
+	return oid // aclPublicRole if it was dropped under the session
 }
 
 // storedForeign takes a row that was routed to foreign table leaf.

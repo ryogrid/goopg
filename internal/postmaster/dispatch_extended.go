@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -453,6 +452,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
+	s.wireServerDDL(ectx, sess)
 	// ON COMMIT DROP at COMMIT changes the catalog with no DDL statement to
 	// trip the per-statement invalidation (sibling of the simple-query wiring
 	// in dispatch.go); runOnCommit calls this hook so a plan cached before the
@@ -711,22 +711,6 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint, Detail: detail}, true
 		}
 		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice}, nil, true
-	}
-	if handled, herr := s.tryHandleRoleDDL(query, dbName, resolveCurrentGUC, actingRole, st.sessionUser()); handled {
-		if herr != nil {
-			return nil, &extendedQueryError{Code: roleErrorSQLState(herr), Message: herr.Error(), Detail: roleErrorDetail(herr), Hint: roleErrorHint(herr), Position: roleErrorPos(herr)}, true
-		}
-		norm := normalizeCompatSQL(query)
-		var tag string
-		switch {
-		case strings.HasPrefix(norm, "create "):
-			tag = "CREATE ROLE"
-		case strings.HasPrefix(norm, "alter "):
-			tag = "ALTER ROLE"
-		default:
-			tag = "DROP ROLE"
-		}
-		return &extendedQueryResult{CommandTag: tag}, nil, true
 	}
 	return nil, nil, false
 }

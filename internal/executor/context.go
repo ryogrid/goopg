@@ -851,6 +851,8 @@ type Context struct {
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
 
+	// RoleDDL runs CREATE / ALTER ROLE in the statement's transaction.
+	RoleDDL func(c *Context, s *parser.RoleStmt) error
 	// CompatDDL runs the statements the grammar does not have and the server
 	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
 	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is

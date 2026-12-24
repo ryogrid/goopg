@@ -1799,18 +1799,13 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 		if !r.set {
 			continue
 		}
-		// The ACL store is keyed by the namespace oid every runtime reader
-		// resolves; the heap row by the pg_database oid (template1: 2 vs 1).
-		r.oid = catalog.NamespaceOidForPgDatabaseRow(r.oid)
-		entries, derr := executor.DecodeACLItemArray(r.acl, cat.RoleNameForOID)
+		items, derr := executor.DecodeACLItems(r.acl)
 		if derr != nil {
 			return fmt.Errorf("pg_database datacl for oid %d: %w", r.oid, derr)
 		}
-		acl := make([]catalog.ACLEntry, len(entries))
-		for i, e := range entries {
-			acl[i] = catalog.ACLEntry{Grantee: e.Grantee, Grantor: e.Grantor, Privileges: e.Privileges}
-		}
-		cat.RestoreObjectACL(r.oid, catalog.ACLKindDatabase, cat.DatabaseOwnerName(r.oid), acl)
+		// The store has the oid every runtime reader resolves; the heap row
+		// has the pg_database oid (template1: 2 vs 1).
+		cat.SetObjectACL(catalog.ACLKey{OID: catalog.NamespaceOidForPgDatabaseRow(r.oid)}, items)
 	}
 	return nil
 }

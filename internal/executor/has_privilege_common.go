@@ -2,15 +2,15 @@ package executor
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
 
 // Shared machinery for acl.c's has_*_privilege family (M0149-0001h /
 // M0149-0001h1): role resolution, privilege-string parsing and aclmask
-// evaluation over goopg's rendered ACL texts.
+// evaluation.
 
 // aclPublicRole stands for ACL_ID_PUBLIC as a role argument: it matches only
 // PUBLIC entries and is never a superuser or a member of anything.
@@ -78,11 +78,11 @@ func privilegeArgs(fn string, args []Datum, im *catalog.InMemory, ctx *Context, 
 
 // aclObject is one object's privilege state as aclmask sees it.
 type aclObject struct {
-	owner   uint32
-	aclText string // rendered aclitem[]; "" = NULL (acldefault)
+	owner  uint32
+	acl    []aclItem
+	stored bool // acl is not NULL, which stands for acldefault
 	// defaultOwner / defaultPublic are acldefault's letters for the kind.
 	defaultOwner, defaultPublic string
-	letters                     string // every privilege letter of the kind
 	// implied are privileges granted by membership in a predefined role
 	// (aclmask's pg_read_all_data / pg_write_all_data / pg_maintain arms).
 	// Those under key 0 are PUBLIC's.
@@ -92,76 +92,38 @@ type aclObject struct {
 	superuserOnly string
 }
 
+// storedACLObject is obj with the ACL that the catalog has under k.
+func storedACLObject(im *catalog.InMemory, k catalog.ACLKey, obj aclObject) aclObject {
+	obj.acl, obj.stored = im.ObjectACL(k)
+	return obj
+}
+
 // aclAnyHeld is object_aclcheck with ACLMASK_ANY: true when role holds any
-// wanted privilege. A superuser holds everything; a role with the owner's
-// privileges holds every grant option; privileges come from the entries for
-// PUBLIC, the role and the roles it has the privileges of.
+// wanted privilege. A superuser holds everything.
 func aclAnyHeld(im *catalog.InMemory, role uint32, obj aclObject, want []privWant) bool {
 	if role != aclPublicRole && im.IsSuperuser(role) {
 		return true
 	}
-	if obj.superuserOnly != "" {
-		want = slices.DeleteFunc(slices.Clone(want), func(w privWant) bool {
-			return !w.gopt && strings.IndexByte(obj.superuserOnly, w.letter) >= 0
-		})
-	}
-	held, gopts := map[byte]bool{}, map[byte]bool{}
-	if role != aclPublicRole && (role == obj.owner || im.HasPrivsOfRole(role, obj.owner)) {
-		for i := 0; i < len(obj.letters); i++ {
-			gopts[obj.letters[i]] = true
+	bit := func(letter byte) uint64 { return 1 << strings.IndexByte(aclRightsChars, letter) }
+	var mask uint64
+	for _, w := range want {
+		switch {
+		case w.gopt:
+			mask |= bit(w.letter) << aclGrantOptionShift
+		case strings.IndexByte(obj.superuserOnly, w.letter) < 0:
+			mask |= bit(w.letter)
 		}
 	}
 	for pre, letters := range obj.implied {
-		if pre == 0 || role != aclPublicRole && im.HasPrivsOfRole(role, pre) {
-			for i := 0; i < len(letters); i++ {
-				held[letters[i]] = true
-			}
-		}
-	}
-	text := obj.aclText
-	if text == "" {
-		ownerName := aclPutid(im.RoleNameForOID(obj.owner))
-		items := []string{}
-		if obj.defaultPublic != "" {
-			items = append(items, "="+obj.defaultPublic+"/"+ownerName)
-		}
-		if obj.defaultOwner != "" {
-			items = append(items, ownerName+"="+obj.defaultOwner+"/"+ownerName)
-		}
-		text = "{" + strings.Join(items, ",") + "}"
-	}
-	body := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "{"), "}")
-	for _, item := range splitTopLevelAclItems(body) {
-		grantee, mode, _, perr := parseAclItemText(item)
-		if perr != nil {
-			continue
-		}
-		applies := grantee == ""
-		if !applies && role != aclPublicRole {
-			if goid, ok := im.RoleOID(grantee); ok {
-				applies = goid == role || im.HasPrivsOfRole(role, goid)
-			}
-		}
-		if !applies {
-			continue
-		}
-		for i := 0; i < len(obj.letters); i++ {
-			l := obj.letters[i]
-			bit := uint64(1) << uint(strings.IndexByte(aclRightsChars, l))
-			if mode&bit != 0 {
-				held[l] = true
-			}
-			if mode&(bit<<aclGrantOptionShift) != 0 {
-				gopts[l] = true
-			}
-		}
-	}
-	for _, w := range want {
-		if (w.gopt && gopts[w.letter]) || (!w.gopt && held[w.letter]) {
+		if mask&aclitem.MustMode(letters) != 0 && (pre == 0 || role != aclPublicRole && im.HasPrivsOfRole(role, pre)) {
 			return true
 		}
 	}
-	return false
+	items := obj.acl
+	if !obj.stored {
+		items = aclDefault(obj.owner, aclitem.MustMode(obj.defaultOwner), aclitem.MustMode(obj.defaultPublic))
+	}
+	return aclMaskOf(im, items, role, obj.owner, mask) != 0
 }
 
 // privilegeCatalog returns the session's in-memory catalog.
@@ -265,12 +227,11 @@ func evalHasSchemaPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 	if err != nil {
 		return Datum{}, err
 	}
-	return NewBoolDatum(aclAnyHeld(im, role, schemaACLObject(im, name, oid), want)), nil
+	return NewBoolDatum(aclAnyHeld(im, role, schemaACLObject(im, name, oid, ctxSeqDBOid(ctx)), want)), nil
 }
 
 // schemaACLObject is pg_namespace_aclmask's view of a schema.
-func schemaACLObject(im *catalog.InMemory, name string, oid uint32, dbOid ...uint32) aclObject {
-	owner := im.SchemaOwnerOID(name, dbOid...)
-	return aclObject{owner: owner, aclText: im.NamespaceACLText(oid, im.RoleNameForOID(owner)), letters: "UC",
-		defaultOwner: "UC", implied: map[uint32]string{roleReadAllData: "U", roleWriteAllData: "U"}}
+func schemaACLObject(im *catalog.InMemory, name string, oid uint32, dbOid uint32) aclObject {
+	return storedACLObject(im, catalog.ObjectACLKey(dbOid, oid), aclObject{owner: im.SchemaOwnerOID(name, dbOid), defaultOwner: "UC",
+		implied: map[uint32]string{roleReadAllData: "U", roleWriteAllData: "U"}})
 }

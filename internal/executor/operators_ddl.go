@@ -447,6 +447,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterTablespace(s)
 	case *parser.CompatNoopStmt:
 		return nil, o.execCompatNoop(s)
+	case *parser.RoleStmt:
+		return nil, o.execRoleStmt(s)
 	case *parser.CreateFdwStmt, *parser.AlterFdwStmt, *parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
 		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt, *parser.ImportForeignSchemaStmt:
 		return nil, o.execForeignDDL(s)
@@ -1095,20 +1097,6 @@ func (o *ddlOp) checkCommentObjectOwnerOID(ownerOID uint32, kind, name string) e
 			Message: fmt.Sprintf("must be owner of %s %s", kind, name)}
 	}
 	return nil
-}
-
-// checkCommentObjectOwner is checkCommentObjectOwnerOID's sibling for
-// catalog.Table.Owner, which is stored as a role NAME string (empty means
-// "owned by the bootstrap superuser") rather than an OID — see
-// catalog.Table.Owner's doc comment and the CREATE TABLE owner-stamping site
-// (currentDDLOwnerName's counterpart). M0134-0005ai.
-func (o *ddlOp) checkCommentObjectOwner(ownerName, kind, name string) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	ownerOID, _ := im.RoleOID(ownerName)
-	return o.checkCommentObjectOwnerOID(ownerOID, kind, name)
 }
 
 // execCreatePublication / execDropPublication / execCreateSubscription
@@ -5457,16 +5445,8 @@ afterExistsCheck:
 			}
 		}
 	}()
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE (including CREATE TEMP TABLE, which shares this
-	// construction point) doesn't get "permission denied" on itself. The
-	// bootstrap superuser leaves Owner at its zero-value sentinel
-	// (catalog.go:611-621) so every existing table's behavior is unchanged.
-	// M0134-0004 S2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -6502,15 +6482,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE ... AS SELECT doesn't get "permission denied"
-	// on itself. The bootstrap superuser leaves Owner at its zero-value
-	// sentinel (catalog.go:611-621) so every existing table's behavior is
-	// unchanged. M0134-0004 S2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -6726,15 +6699,8 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	} else if terr := o.touchHeapMainForkFile(tbl); terr != nil {
 		return terr
 	}
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE ... PARTITION OF doesn't get "permission
-	// denied" on itself. The bootstrap superuser leaves Owner at its
-	// zero-value sentinel (catalog.go:611-621) so every existing table's
-	// behavior is unchanged. M0134-0004 S2 round 2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -7490,7 +7456,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		// PostgreSQL, not a replacing CREATE OR REPLACE) rather than
 		// re-stamping the replacing role's identity.
 		if replaced == nil {
-			vt.Owner = o.ctx.ActingRole()
+			vt.Owner = o.currentDDLOwnerOID()
 		}
 		vt.ViewDef = s.RawDef
 		// A temporary view — declared TEMP, or implicitly temporary over a
@@ -10099,13 +10065,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			return err
 		}
-		// The parser sentinel "current_user" covers SESSION_USER and
-		// CURRENT_ROLE too.
-		owner := s.OwnerTo
-		if strings.EqualFold(owner, "current_user") {
-			owner = o.ctx.ActingRole()
-		} else if _, found := o.ctx.Catalog.RoleOID(owner); !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", owner)}
+		owner, err := o.resolveNewOwnerOID(s.OwnerTo, s.Pos())
+		if err != nil {
+			return err
 		}
 		return o.changeTableOwner(tbl, owner)
 	}
@@ -10768,7 +10730,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if d, err := o.foreignDDL(); err != nil {
 				return err
-			} else if !d.owns(uint32(tableOwnerOID(o.ctx.Catalog, childTbl))) {
+			} else if !d.owns(uint32(int64(childTbl.OwnerOID()))) {
 				return insufficientPrivilege("", "must be owner of %s %s", kind, childTbl.Name)
 			}
 			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && im.IsPartitionChild(childTbl.OID) {
@@ -17218,13 +17180,13 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// counts, truncate_check_perms). This runs BEFORE any lock is acquired so
 	// an unprivileged TRUNCATE fails immediately instead of waiting for a
 	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
-	if role := o.ctx.NonSuperuserRole; role != "" {
+	if o.ctx.NonSuperuserRole != "" {
 		for _, name := range s.Names {
 			tbl, ok := o.lookupTableWithSearch(name)
 			if !ok {
 				continue
 			}
-			if !dmlPrivilegePermittedAs(o.ctx, tbl, "TRUNCATE", role) {
+			if !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
 				kind := "table"
 				if tbl.ForeignServerName != "" {
 					kind = "foreign table"
@@ -18675,7 +18637,13 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 			}
 			ownerOID = oid
 		}
+		im, _ := underlyingInMemory(o.ctx.Catalog)
 		for _, r := range routines {
+			if im != nil {
+				if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(r.DBOid, r.OID), r.OwnerOrDefault(), ownerOID); err != nil {
+					return err
+				}
+			}
 			r.Owner = ownerOID
 			if o.ctx.Pool != nil {
 				if err := updateRoutineCatalogHeapRow(o.ctx, r); err != nil {
@@ -19672,7 +19640,7 @@ func fillTypeACL(ctx *Context, row Row) {
 	if !ok || len(row) < 5 {
 		return
 	}
-	row[len(row)-1] = aclDatum(im, im.TypeACLText(uint32(row[0].Int), im.RoleNameForOID(uint32(row[3].Int))))
+	row[len(row)-1] = storedACLDatum(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, uint32(row[0].Int)))
 }
 
 // writeTypeHeapRowWithIndexes writes one pg_type heap row and maintains
@@ -20139,7 +20107,8 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// M0149-0001e: the six system attributes (ctid … tableoid) every
 	// table-like relation carries in PG (heap.c AddNewAttributeTuples).
 	if relKindHasSystemAttributes(tbl) {
-		for _, row := range buildUserPGSystemAttributeRows(tbl.OID) {
+		im, _ := underlyingInMemory(ctx.Catalog)
+		for _, row := range buildUserPGSystemAttributeRows(im, tbl) {
 			attrTID, err := writeHeapRowCanonical(ctx, attrRel, pgAttributeColumnsPG18(), row)
 			if err != nil {
 				return fmt.Errorf("pg_attribute system column %s: %w", row[1].StringValue(), err)
@@ -21469,7 +21438,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	// a 'p' and a 'u' row for the same relation, and a PG standby resolved
 	// the name to the 'p' one and tried to read the unlogged sequence's
 	// missing main fork during recovery (M0149-0077e).
-	if err := o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged, o.ctx.ActingRole()); err != nil {
+	if err := o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged, o.currentDDLOwnerOID()); err != nil {
 		return err
 	}
 	// Restart persistence: WAL-log the full sequence definition (no-op for
@@ -21486,7 +21455,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 // schema-qualified; SequenceRowData resolves both). Shared by the explicit
 // CREATE SEQUENCE path and the implicit IDENTITY-column registration so an
 // identity sequence is discoverable by pg_dump. M0110-0001 (DU-002 slice 120).
-func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool, owner string) error {
+func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool, owner uint32) error {
 	CreateSequenceCatalogRelation(o.ctx.Catalog, seqObjName, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	// B1.3b: the sequence's pg_class row is the reload's ONLY source of its
 	// name/schema (the retired kind-65 carried them before). Write it like
@@ -21501,18 +21470,7 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		if unlogged {
 			seqTbl.Unlogged = true
 		}
-		// Stamp the creating role as owner, mirroring CREATE TABLE's owner
-		// stamp (tablecmds.c DefineRelation -> heap_create_with_catalog
-		// ownerId = GetUserId(), see the CREATE TABLE call site above) — a
-		// non-superuser role's CREATE SEQUENCE otherwise leaves Owner at the
-		// zero-value sentinel (= bootstrap superuser), which made the new
-		// nextval/currval/setval/lastval ACL checks (M0134-0069 bucket 5)
-		// deny the creating role immediate, ungranted use of its own
-		// sequence — a pre-existing gap this brief's ACL enforcement
-		// exposed rather than one it introduced.
-		if owner != "" {
-			seqTbl.Owner = owner
-		}
+		seqTbl.Owner = owner
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
 		if err := applyRelationDefaultACL(o.ctx, seqTbl); err != nil {
@@ -21675,10 +21633,10 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		// RangeVarCallbackOwnsRelation shared with ALTER TABLE →
 		// object_ownercheck → aclcheck_error). Reuses the COMMENT-path owner
 		// checker (checkCommentObjectOwner), the only "must be owner of"
-		// idiom already landed for goopg's Table.Owner string field — no ALTER
+		// idiom already landed for goopg's Table.Owner field — no ALTER
 		// TABLE owner-check idiom exists yet to mirror instead (grepped,
 		// M0134-0069 bucket 5).
-		if err := o.checkCommentObjectOwner(tbl.Owner, "sequence", tbl.Name); err != nil {
+		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "sequence", tbl.Name); err != nil {
 			if ee, ok := err.(*ExecError); ok {
 				ee.Pos = s.Pos()
 			}
@@ -21882,9 +21840,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	tbl.IsMatView = true
 	tbl.IsPopulated = !s.WithNoData
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	tbl.Owner = o.currentDDLOwnerOID()
 	if temp {
 		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -21989,9 +21945,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
 	// The query runs as the owner (RefreshMatViewByOid).
-	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && tbl.Owner != "" {
-		if oid, ok := im.RoleOID(tbl.Owner); ok {
-			defer enterRole(o.ctx, im, oid, tbl.Owner)()
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if name, ok := im.RoleNameAtOID(tbl.OwnerOID()); ok {
+			defer enterRole(o.ctx, im, tbl.OwnerOID(), name)()
 		}
 	}
 	var selectPlan optimizer.Node
@@ -23747,17 +23703,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			return err
 		}
 	}
-	// A column-level GRANT/REVOKE — `GRANT <priv>(<col>) ON [TABLE] <name> …` —
-	// changes pg_attribute.attacl, which is heap-backed exactly like pg_type.typacl,
-	// so it must update the (relOID, attnum)-keyed column ACL store AND re-sync the
-	// affected pg_attribute heap rows. The server excludes a parenthesised-column
-	// GRANT from its fast path (isHeapACLObject in query.go) so it reaches the
-	// executor here with an *executor.Context in scope. M0119-0004-ACLHEAP.
-	if s.AttrACL != nil {
-		if err := o.execAttrACLChange(s.AttrACL); err != nil {
-			return err
-		}
-	}
 	// A GRANT/REVOKE … ON DATABASE … changes pg_database.datacl, also
 	// heap-backed (a SHARED cluster-wide catalog). query.go's isHeapACLObject
 	// excludes it from the server's virtual-ACL fast path so it reaches the
@@ -23778,7 +23723,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		}
 	}
 	if s.ObjectACL != nil {
-		if err := o.execObjectACLChange(s.ObjectACL); err != nil {
+		var columns []parser.ColumnPrivilege
+		if s.AttrACL != nil {
+			columns = s.AttrACL.Privileges
+		}
+		if err := o.execObjectACLChange(s.ObjectACL, columns); err != nil {
 			return err
 		}
 	}
@@ -24983,160 +24932,23 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 		class = "domain"
 	}
 	return o.execObjectACLChange(&parser.ObjectACLChange{Revoke: tc.Revoke, Privileges: tc.Privileges, ObjClass: class, Objects: tc.TypeNames,
-		Grantees: tc.Grantees, WithGrantOption: tc.WithGrantOption, GrantOptionFor: tc.GrantOptionFor, Cascade: tc.Cascade, GrantedBy: tc.GrantedBy})
+		Grantees: tc.Grantees, WithGrantOption: tc.WithGrantOption, GrantOptionFor: tc.GrantOptionFor, Cascade: tc.Cascade, GrantedBy: tc.GrantedBy}, nil)
 }
 
-// attrACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] (cols) ON a TABLE:
-// the column-grantable privilege subset, in PostgreSQL's canonical attacl bit
-// order (INSERT/SELECT/UPDATE/REFERENCES). DELETE/TRUNCATE/TRIGGER/MAINTAIN are
-// table-only and never appear in attacl. M0119-0004-ACLHEAP (attacl half).
-var attrACLAllPrivs = []string{"INSERT", "SELECT", "UPDATE", "REFERENCES"}
-
-// expandColumnPrivs maps a parsed column-privilege keyword to the concrete
-// privilege set it grants. "ALL"/"ALL PRIVILEGES" fans out to the full
-// column-grantable subset; any single recognised keyword passes through; an
-// unrecognised keyword yields nil (a no-op grant). M0119-0004-ACLHEAP.
-func expandColumnPrivs(priv string) []string {
-	switch strings.ToUpper(strings.TrimSpace(priv)) {
-	case "ALL", "ALL PRIVILEGES":
-		return attrACLAllPrivs
-	case "INSERT", "SELECT", "UPDATE", "REFERENCES":
-		return []string{strings.ToUpper(priv)}
-	default:
-		return nil
-	}
-}
-
-// columnAttNum resolves a column name (case-insensitive) to its 1-based
+// columnAttNum resolves a column name (the exact one before one in another case) to its 1-based
 // pg_attribute.attnum on tbl, or 0 when the column does not exist. attnum is
 // Ordinal+1 (the same mapping buildUserPGAttributeRow writes). M0119-0004-ACLHEAP.
 func columnAttNum(tbl *catalog.Table, colName string) int16 {
+	folded := int16(0)
 	for _, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, colName) {
+		if c.Name == colName {
 			return int16(c.Ordinal + 1)
 		}
-	}
-	return 0
-}
-
-// execAttrACLChange applies a column-level GRANT/REVOKE to the (relOID, attnum)-
-// keyed column ACL store and re-syncs the heap-backed pg_attribute.attacl for each
-// touched column. A column has no acldefault('c', owner) entry, so — unlike
-// execTypeACLChange — there is no implicit owner/PUBLIC seeding: a plain GRANT
-// adds exactly the granted grantee→priv entries and a REVOKE removes exactly
-// them, with attacl returning to NULL once the last column privilege is revoked.
-// Unknown table/column names are a successful no-op. The grantor stamped on
-// each grant is the session's current effective role (o.ctx.NonSuperuserRole,
-// empty meaning the bootstrap superuser), mirroring aclApplyGrant's
-// grantor attribution for relacl/nspacl/proacl/typacl/datacl. An explicit
-// GRANTED BY clause naming a role other than the acting one is rejected 0A000
-// (checkGrantedByCurrentUser), mirroring execTypeACLChange's table/type/
-// database/parameter check. M0119-0004-ACLHEAP (attacl grantor half).
-func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
-	if err := checkGrantOptionToPublic(ac.Revoke, ac.WithGrantOption, ac.Grantees); err != nil {
-		return err
-	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	if err := aclCheckGrantedBy(o.ctx, im, ac.GrantedBy); err != nil {
-		return err
-	}
-	grantees, err := aclRoleNames(o.ctx, im, ac.Grantees)
-	if err != nil {
-		return err
-	}
-	for _, tn := range ac.TableNames {
-		tbl, ok := o.lookupTableWithSearch(tn)
-		if !ok || tbl == nil {
-			continue
-		}
-		touched := make(map[int16]bool)
-		for _, cp := range ac.Privileges {
-			privs := expandColumnPrivs(cp.Privilege)
-			if tbl.IsSequence && slices.ContainsFunc(privs, func(p string) bool { return p != "SELECT" }) {
-				o.ctx.AddWarningWithHint("0LP01", fmt.Sprintf("sequence \"%s\" only supports SELECT column privileges", tbl.Name), "")
-				privs = slices.DeleteFunc(slices.Clone(privs), func(p string) bool { return p != "SELECT" })
-			}
-			if len(privs) == 0 {
-				continue
-			}
-			for _, colName := range cp.Columns {
-				attNum := columnAttNum(tbl, colName)
-				if attNum == 0 {
-					continue
-				}
-				privs, err := grantableColumnPrivs(o.ctx, im, tbl, attNum, colName, privs, ac.Revoke)
-				if err != nil {
-					return err
-				}
-				if !touched[attNum] {
-					recordCatalogUndo(o.ctx, im.SnapshotColumnACL(tbl.OID, attNum))
-				}
-				touched[attNum] = true
-				for _, role := range grantees {
-					for _, priv := range privs {
-						if ac.Revoke {
-							im.RevokeColumnPrivilege(tbl.OID, attNum, role, priv)
-						} else {
-							im.GrantColumnPrivilegeAs(tbl.OID, attNum, role, priv, ac.WithGrantOption, o.ctx.ActingRole())
-						}
-					}
-				}
-			}
-		}
-		for attNum := range touched {
-			col, ok := columnByAttNum(tbl, attNum)
-			if !ok {
-				continue
-			}
-			if err := o.resyncAttrACLHeapRow(im, tbl, col, attNum); err != nil {
-				return err
-			}
+		if strings.EqualFold(c.Name, colName) {
+			folded = int16(c.Ordinal + 1)
 		}
 	}
-	return nil
-}
-
-// grantableColumnPrivs is restrict_and_check_grant for a column: the privileges
-// of privs that the current user can grant or revoke, by a grant option on the
-// table or on the column.
-func grantableColumnPrivs(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, attNum int16, col string, privs []string, revoke bool) ([]string, error) {
-	if ctx.NonSuperuserRole == "" {
-		return privs, nil
-	}
-	role, known := im.RoleOID(ctx.NonSuperuserRole)
-	table := relationACLObject(im, tbl, tbl.OID)
-	column := columnACLObject(im, table, tbl.OID, attNum)
-	held := func(want ...privWant) bool {
-		return known && (aclAnyHeld(im, role, table, want) || aclAnyHeld(im, role, column, want))
-	}
-	var out []string
-	for _, p := range privs {
-		if held(privWant{letter: tablePrivNames[p], gopt: true}) {
-			out = append(out, p)
-		}
-	}
-	col = strings.ToLower(col)
-	verb := "were granted"
-	if revoke {
-		verb = "could be revoked"
-	}
-	switch {
-	case len(out) == 0:
-		any := false
-		for _, l := range []byte("arwx") {
-			any = any || held(privWant{letter: l}, privWant{letter: l, gopt: true})
-		}
-		if !any {
-			return nil, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for column %q of relation %q", col, tbl.Name)}
-		}
-		ctx.AddWarning(fmt.Sprintf("no privileges %s for column %q of relation %q", verb, col, tbl.Name))
-	case len(out) < len(privs) && len(privs) < len(attrACLAllPrivs):
-		ctx.AddWarning(fmt.Sprintf("not all privileges %s for column %q of relation %q", verb, col, tbl.Name))
-	}
-	return out, nil
+	return folded
 }
 
 // columnByAttNum returns the catalog column at the given 1-based attnum on tbl.
@@ -25175,7 +24987,12 @@ func (o *ddlOp) resyncAttrACLHeapRow(im *catalog.InMemory, tbl *catalog.Table, c
 		RelOid: catalog.AttributeRelationId,
 		Fork:   storage.MainFork,
 	}
-	row := buildUserPGAttributeRow(im, tbl, col)
+	var row Row
+	if attNum > 0 {
+		row = buildUserPGAttributeRow(im, tbl, col)
+	} else {
+		row = buildUserPGSystemAttributeRows(im, tbl)[-attNum-1]
+	}
 	attrTID, err := writeHeapRowCanonical(ctx, attrRel, pgAttributeColumnsPG18(), row)
 	if err != nil {
 		return err
@@ -25490,7 +25307,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// BEFORE pg_description is touched. Superusers bypass. goopg's
 		// COMMENT ON otherwise performs no ownership check for any object kind
 		// (out of scope here — M0134-0005ai; see deferral candidate in report).
-		if err := o.checkCommentObjectOwner(tbl.Owner, "relation", tbl.Name); err != nil {
+		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "relation", tbl.Name); err != nil {
 			return err
 		}
 		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
@@ -28445,20 +28262,21 @@ func (o *ddlOp) recordAddColumnUndo(tbl *catalog.Table) {
 	})
 }
 
-// changeTableOwner is ATExecChangeOwner: it sets tbl's owner ("" is the
-// bootstrap superuser) and rewrites its pg_class row, then does the same for
-// the sequences its columns own (change_owner_recurse_to_sequences). Both are
-// undone when the transaction or savepoint rolls back. M0146-0162.
-func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
-	if strings.EqualFold(owner, "postgres") {
-		owner = ""
-	}
-	if strings.EqualFold(tbl.Owner, owner) {
+// changeTableOwner is ATExecChangeOwner: it sets tbl's owner and rewrites its
+// pg_class row, then does the same for the sequences its columns own
+// (change_owner_recurse_to_sequences). Both are undone when the transaction or
+// savepoint rolls back. M0146-0162.
+func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner uint32) error {
+	from := tbl.OwnerOID()
+	if from == owner {
 		return nil
 	}
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-		old := tbl.Owner
-		sess.RecordSavepointUndo(func() { tbl.Owner = old })
+	old := tbl.Owner
+	o.ctx.OnRollback(func() { tbl.Owner = old })
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID), from, owner); err != nil {
+			return err
+		}
 	}
 	tbl.Owner = owner
 	// The owner is in the pg_type rows of the row type, too.

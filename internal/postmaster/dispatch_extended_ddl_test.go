@@ -458,8 +458,7 @@ func TestSimpleQueryMultiStatementCompatNoopBatchRejectsLaterSyntaxError(t *test
 // statement is a genuine parser-gap compatNoopCommandTag form (CREATE
 // SCHEMA, which the parser has no grammar for at all, unlike GRANT) followed
 // by a well-formed second statement must still run BOTH statements — the
-// splitLeadingCompatNoopDDL split-first-handle-recurse-rest path (mirroring
-// splitLeadingRoleDDL, M0118-0008) must keep working for the case it exists
+// splitLeadingCompatNoopDDL split-first-handle-recurse-rest path must keep working for the case it exists
 // for, not just reject everything multi-statement.
 func TestSimpleQueryMultiStatementCompatNoopDDLStillRecurses(t *testing.T) {
 	addr, _, stop := startCopyExecServer(t)

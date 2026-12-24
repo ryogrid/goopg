@@ -30,7 +30,7 @@ import (
 // The registries with an entry per relation (tables, indexes, comments, type
 // row TIDs) would make each statement cost the size of the schema; their
 // mutators name the entries they are about to change with noteTable and its
-// siblings instead. The ACL maps have their own undo (SnapshotACLEntry).
+// siblings instead.
 
 // catalogLock is the lock of one handle of a registry store. With a nil
 // record it is the store's RWMutex and nothing more.
@@ -157,17 +157,8 @@ var undoJournalExempt = map[string]string{
 	"predefinedRoles":    "constant",
 	"supersededIndexes":  "written at start only",
 	"tempNamespaces":     "owned by the session, not by a transaction",
-	"tableACLs":          "SnapshotACLEntry",
-	"tableACLGrantor":    "SnapshotACLEntry",
-	"tableACLOrder":      "SnapshotACLEntry",
+	"objectACLs":         "noteEntry",
 	"roleACLDisplay":     "role spelling, not catalog state",
-	"aclItems":           "SnapshotACLEntry",
-	"relACLEmptied":      "SnapshotACLEntry",
-	"relACLOwnerRevoked": "SnapshotACLEntry",
-	"aclOwnerDisplay":    "SnapshotACLEntry",
-	"attrACLs":           "SnapshotColumnACL",
-	"attrACLOrder":       "SnapshotColumnACL",
-	"attrACLGrantor":     "SnapshotColumnACL",
 	"tableACLChangeXID":  "transaction-status marks",
 	"aclWriterXID":       "transaction-status marks",
 	"tablePendingDropXID": "transaction-status marks",

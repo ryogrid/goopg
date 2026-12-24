@@ -1067,7 +1067,7 @@ type SeqScan struct {
 	// querying role). Unset (PrivilegeCheckRoleSet == false) means "use the
 	// querying session's own role", the direct-table-scan default. M0122-0008
 	// (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge
@@ -1261,7 +1261,7 @@ type IndexScan struct {
 	schema   Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name. M0122-0008 (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SmallDim — see SeqScan's field of the same name (M0125-0043). An
 	// IndexScan substituted for a SeqScan by a later pass copies it from the
@@ -1560,7 +1560,7 @@ type IndexOnlyScan struct {
 	schema   Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name. M0122-0008 (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1).
 	// Field exists for the §4 minimal set; stamping of IndexOnlyScan
@@ -3270,7 +3270,7 @@ type Insert struct {
 	Foreign *ForeignTarget
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows that are routed
 	// to foreign partitions.
-	CheckRole    string
+	CheckRole    uint32
 	CheckRoleSet bool
 }
 
@@ -4290,7 +4290,7 @@ type BitmapHeapScan struct {
 	schema        Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name.
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge

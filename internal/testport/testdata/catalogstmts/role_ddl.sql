@@ -1,0 +1,57 @@
+-- CREATE and ALTER ROLE are statements like others: in a transaction, in a
+-- query string, in a function.
+create role base1; create role adm createrole; grant create on database postgres to adm;
+begin;
+create role t1 login password 'x'; create user t2 in role base1; alter role base1 createdb; alter role base1 set work_mem = '1MB'; alter role base1 rename to base2;
+select rolname, rolcreatedb, rolcanlogin, rolconfig from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+savepoint a;
+alter role t1 rename to t3; create role t4; alter group base2 add user t3; drop role t2;
+select rolname from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+rollback to a;
+select rolname from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+select roleid::regrole, member::regrole from pg_auth_members where member >= 16384 or roleid >= 16384 order by 1, 2;
+create role t1;
+select 1;
+create role t9;
+rollback;
+select rolname, rolcreatedb, rolcanlogin, rolconfig from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+select count(*) from pg_auth_members where member >= 16384;
+create role x1; create table xt (a int); create role x1; create role x2;
+select rolname from pg_roles where rolname like 'x%';
+create role y1\; create table yt (a int)\; create role y1\; select 1;
+select rolname from pg_roles where rolname like 'y%'; select count(*) from pg_class where relname = 'yt';
+create role y1\; create table yt (a int)\; alter role y1 login\; drop role y1;
+select count(*) from pg_class where relname = 'yt';
+begin read only; create role z; rollback;
+alter role base1 rename foo;
+alter role base1 rename to;
+alter role base1 rename to pg_foo;
+alter role pg_monitor rename to foo;
+alter role base1 rename to adm;
+alter role base1 set;
+alter role base1 foo;
+create role;
+create role a b;
+create user mapping for base1 server nope;
+create role q password '';
+alter role q password 'md501234567890123456789012345678901';
+alter role q password '01234567890123456789';
+set password_encryption = md5; alter role q password 'abc'; alter role q rename to q2; select rolpassword from pg_authid where rolname = 'q2';
+set role adm; create role mine; alter role mine rename to mine2; alter role base1 rename to nope; alter role adm rename to ad2;
+create role withmem role base1 admin q2;
+select roleid::regrole, member::regrole, grantor::regrole, admin_option, inherit_option, set_option from pg_auth_members where member >= 16384 or roleid >= 16384 order by 1, 2, 3;
+reset role;
+alter role base1 in database postgres set work_mem = '2MB'; alter role base1 in database nodb set work_mem = '2MB'; alter role all set work_mem = '3MB'; alter role nobody set work_mem = '2MB';
+begin; alter role base1 in database postgres reset all; alter role all reset work_mem; rollback;
+select setrole::regrole, setconfig from pg_db_role_setting order by 1;
+create function mk(n text) returns void language plpgsql as $$ begin execute 'create role ' || n; execute 'alter role ' || n || ' rename to ' || n || '_r'; create role static1; if n = 'bad' then raise exception 'no'; end if; end $$;
+\set VERBOSITY terse
+select mk('good'); drop role static1; select mk('bad'); select rolname from pg_roles where rolname ~ '^(good|bad|stat)' order by 1;
+prepare p as select 1; /* c */ create role "quoted one" with login; select rolname from pg_roles where rolname like 'quoted%';
+\restart
+select rolname, rolcreatedb, rolcanlogin, rolconfig from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+select setrole::regrole, setconfig from pg_db_role_setting order by 1;
+alter role base1 rename to base3;
+create role base1;
+select rolname, rolcreatedb, rolcanlogin, rolconfig from pg_roles where rolname !~ '^pg_' and not rolsuper order by 1;
+select datname, d.setrole::regrole, d.setconfig from pg_db_role_setting d left join pg_database b on b.oid = d.setdatabase order by 1, 2;

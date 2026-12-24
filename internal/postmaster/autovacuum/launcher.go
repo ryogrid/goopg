@@ -385,6 +385,12 @@ func (l *Launcher) runAnalyze(log *slog.Logger, tbl *catalog.Table,
 	if tbl.Stats != nil {
 		ts.InhColumns = tbl.Stats.InhColumns
 	}
+	inh, err := executor.AnalyzeTreeSampled(l.Pool, l.TxnMgr, l.Cat, tbl)
+	if err != nil {
+		log.Error("autovacuum: analyze of the inheritance tree failed", "table", key, "error", err)
+	} else if inh != nil {
+		ts.InhColumns = inh
+	}
 	tbl.Stats = ts
 	l.lastAnalyze[key] = now
 	executor.ResetAnalyzeTriggers(tbl.OID)

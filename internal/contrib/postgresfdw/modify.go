@@ -612,7 +612,7 @@ func (Routine) ExecForeignTruncate(ctx *executor.Context, srv *catalog.ForeignSe
 			return &executor.ExecError{Code: "55000", Message: fmt.Sprintf("foreign table \"%s\" does not allow truncates", tbl.Name)}
 		}
 	}
-	conn, err := GetConnectionFor(ctx, srv.OID, ctx.FdwUserOID("", false), false)
+	conn, err := GetConnectionFor(ctx, srv.OID, ctx.FdwUserOID(0, false), false)
 	if err != nil {
 		return err
 	}

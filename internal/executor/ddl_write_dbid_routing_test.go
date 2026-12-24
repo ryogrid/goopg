@@ -231,7 +231,7 @@ func TestExecCreateStatisticsFindsOwnDistinctDBOidTable(t *testing.T) {
 }
 
 // TestExecAttrACLChangeFindsOwnDistinctDBOidTable covers M0122-0007 slice
-// 4d-ii-part-2 item (1): execAttrACLChange's im.LookupTable(tn) call
+// 4d-ii-part-2 item (1): a column GRANT's im.LookupTable(tn) call
 // previously carried no dbOid argument, so a column-level GRANT issued on a
 // connection bound to a genuinely distinct dbOid silently found nothing
 // (continue, no error) and recorded no privilege at all.
@@ -257,7 +257,7 @@ func TestExecAttrACLChangeFindsOwnDistinctDBOidTable(t *testing.T) {
 	if !ok {
 		t.Fatal("LookupTable(otherDBOid) did not find the table")
 	}
-	acl := im.AttrACLText(tbl.OID, 1)
+	acl := im.ObjectACLText(catalog.ColumnACLKey(tbl.DBOid, tbl.OID, 1))
 	if acl == "" {
 		t.Fatal("AttrACLText is empty after GRANT SELECT (id) ON base TO alice — the column privilege was not recorded")
 	}

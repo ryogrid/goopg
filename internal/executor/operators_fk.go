@@ -467,7 +467,7 @@ func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
 	}
 	for _, name := range cols {
 		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
-		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref.OID, int16(ref.Columns[i].Ordinal+1)), want) {
+		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref, int16(ref.Columns[i].Ordinal+1)), want) {
 			return permissionDeniedFor("table", ref.Name)
 		}
 	}

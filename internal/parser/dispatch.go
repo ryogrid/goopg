@@ -211,6 +211,9 @@ func routeBatch(src string, toks []Token) ([]Stmt, bool, error) {
 // fragment — the compat token scanners for the classes the grammar
 // deliberately does not own (see the playbook §12.4).
 func parseOneLegacyFragment(src string, frag []Token) (Stmt, error) {
+	if st := roleStmtOf(src, frag); st != nil {
+		return st, nil
+	}
 	var p parser
 	p.tokens = frag
 	p.idx = 0
@@ -484,6 +487,26 @@ func secondKeywordRouted(frag []Token, key string) bool {
 func userMappingRouted(frag []Token) bool {
 	return len(frag) > 3 && eqFold(frag[1].Value, "user") && eqFold(frag[2].Value, "mapping") &&
 		(eqFold(frag[3].Value, "for") || eqFold(frag[3].Value, "if"))
+}
+
+// roleStmtOf returns a CREATE or ALTER ROLE / USER / GROUP as its text, which
+// the server reads (postmaster/role_stmt.go), and nil for anything else.
+func roleStmtOf(src string, frag []Token) Stmt {
+	if len(frag) < 2 || !isWordTok(frag[0]) || !isWordTok(frag[1]) || userMappingRouted(frag) {
+		return nil
+	}
+	alter := eqFold(frag[0].Value, "alter")
+	if !alter && !eqFold(frag[0].Value, "create") {
+		return nil
+	}
+	if o := frag[1].Value; !eqFold(o, "role") && !eqFold(o, "user") && !eqFold(o, "group") {
+		return nil
+	}
+	pos, end := frag[0].Pos, fragEndPos(src, frag)
+	if end < len(src) && src[end] == ';' {
+		end++ // a syntax error is at the semicolon
+	}
+	return &RoleStmt{pos: pos, Alter: alter, Text: src[pos:end]}
 }
 
 // commentRouted gates COMMENT ON by its object kind. parseCommentOnTail's

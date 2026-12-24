@@ -22,6 +22,7 @@ package executor
 // (oid/datname/datdba/datistemplate/datallowconn) are overwritten.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 
@@ -114,7 +115,16 @@ func RenamePgDatabaseCatalogRow(ctx *Context, rowOid uint32, newName string) err
 // SetPgDatabaseOwnerCatalogRow gives the pg_database row of rowOid a new
 // datdba (AlterDatabaseOwner's CatalogTupleUpdate).
 func SetPgDatabaseOwnerCatalogRow(ctx *Context, rowOid, owner uint32) error {
-	return rewritePgDatabaseRow(ctx, rowOid, func(row Row) { row[pgDatabaseDatdbaOrdinal] = NewIntDatum(int64(owner)) })
+	var bad error
+	err := rewritePgDatabaseRow(ctx, rowOid, func(row Row) {
+		if acl := row[len(row)-1]; !acl.IsNull() {
+			var items []aclItem
+			items, bad = DecodeACLItems(acl.BytesValue())
+			row[len(row)-1] = aclItemsDatum(catalog.ACLNewOwner(items, uint32(row[pgDatabaseDatdbaOrdinal].Int), owner))
+		}
+		row[pgDatabaseDatdbaOrdinal] = NewIntDatum(int64(owner))
+	})
+	return cmp.Or(err, bad)
 }
 
 func rewritePgDatabaseRow(ctx *Context, rowOid uint32, change func(Row)) error {

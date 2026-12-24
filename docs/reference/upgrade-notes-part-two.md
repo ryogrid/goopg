@@ -643,6 +643,29 @@ Do this before anything else is done with the directory in PostgreSQL: its VACUU
 removes the marked rows, and the table can then only come from a backup. `pg_dump` from
 goopg and a restore in PostgreSQL avoids the problem altogether.
 
+## Updates and rows that were lost under load
+
+Older versions had two defects that gave no error. The results cannot be corrected
+afterwards; compare with another source if the numbers matter:
+
+- An `UPDATE` or `DELETE` that waited for another transaction's `UPDATE` of the same row
+  could change nothing and report `UPDATE 0`, about once in 50000 updates of a row that
+  25 clients change all the time. Counters and balances can be too low or too high.
+- A query with a nested loop over a hash join over a filtered subquery could leave out
+  up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
+  Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
+
+Two more gave wrong rows whenever a statement had a certain form:
+
+- `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
+  the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
+  rows of the table.
+- A list of column aliases that uses the name of another column of the table, as in
+  `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
+  an `UPDATE` through a view of this form could change the wrong column.
+
+Look for such statements in applications and views, and check what they have written.
+
 ## DDL waits for open transactions
 
 `DROP TABLE`, `CREATE INDEX`, `TRUNCATE` and the like now take PostgreSQL's locks outside

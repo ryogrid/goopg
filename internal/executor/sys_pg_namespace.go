@@ -31,12 +31,12 @@ func PGNamespaceColumnsPG18() []catalog.Column {
 // buildPGNamespaceRow builds one pg_namespace row. nspacl is NULL until a
 // GRANT or REVOKE, as PostgreSQL's NamespaceCreate stores it: an explicit
 // empty ACL would deny the owner USAGE on a PG node (M0149-0001g slice 11).
-func buildPGNamespaceRow(im *catalog.InMemory, oid uint32, name string, owner uint32) Row {
+func buildPGNamespaceRow(im *catalog.InMemory, dbOid, oid uint32, name string, owner uint32) Row {
 	return Row{
 		NewIntDatum(int64(oid)),   // oid
 		NewStringDatum(name),      // nspname (name, 63-byte clip in EncodeRowPG)
 		NewIntDatum(int64(owner)), // nspowner
-		aclDatum(im, im.NamespaceACLText(oid, im.RoleNameForOID(owner))), // nspacl (M0146-0161)
+		storedACLDatum(im, catalog.ObjectACLKey(dbOid, oid)), // nspacl (M0146-0161)
 	}
 }
 
@@ -101,7 +101,7 @@ func SyncCompatSchemaToCatalogHeap(pool *storage.Pool, im *catalog.InMemory, cur
 // operation inside the DDL (doc 02a §6); on heap failure the caller unwinds
 // the registry.
 func syncSchemaToCatalogHeap(ctx *Context, im *catalog.InMemory, name string, oid, owner uint32) error {
-	tid, err := writeHeapRowCanonical(ctx, pgNamespaceRel(ctx), PGNamespaceColumnsPG18(), buildPGNamespaceRow(im, oid, name, owner))
+	tid, err := writeHeapRowCanonical(ctx, pgNamespaceRel(ctx), PGNamespaceColumnsPG18(), buildPGNamespaceRow(im, ctx.CurrentDatabaseOid, oid, name, owner))
 	if err != nil {
 		return fmt.Errorf("pg_namespace: %w", err)
 	}
@@ -132,7 +132,7 @@ func updateSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, oldName, new
 		return syncSchemaToCatalogHeap(ctx, im, newName, oid, owner)
 	}
 	oldTID := storage.ItemPointer{Block: storage.BlockNumber(tid.Block), Offset: tid.Offset}
-	newTID, err := updateHeapRowCanonicalPG(ctx, pgNamespaceRel(ctx), PGNamespaceColumnsPG18(), oldTID, buildPGNamespaceRow(im, oid, newName, owner))
+	newTID, err := updateHeapRowCanonicalPG(ctx, pgNamespaceRel(ctx), PGNamespaceColumnsPG18(), oldTID, buildPGNamespaceRow(im, ctx.CurrentDatabaseOid, oid, newName, owner))
 	if err != nil {
 		return fmt.Errorf("pg_namespace update: %w", err)
 	}

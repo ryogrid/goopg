@@ -469,15 +469,16 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 		// has never been ANALYZEd or is all-fixed-width — both are
 		// correct for hash sizing (M0128-P3.1).
 		ri := relInfos[i]
-		if ri.table != nil && ri.table.Stats != nil && len(ri.table.Stats.Columns) > 0 {
+		st := ri.statistics()
+		if st != nil && st.Stats != nil && len(st.Stats.Columns) > 0 {
 			var sum float64
-			for _, cs := range ri.table.Stats.Columns {
+			for _, cs := range st.Stats.Columns {
 				sum += cs.AvgWidth
 			}
 			rel.AvgVarBytes = sum
 			// The same widths unsummed, for the build-side narrowing
 			// (see RelOptInfo.ColVarBytes).
-			rel.ColVarBytes = tableColVarBytes(ri.table)
+			rel.ColVarBytes = tableColVarBytes(st)
 		}
 		// `rel->consider_startup = (root->tuple_fraction > 0)`
 		// (relnode.c:211): a fast start is worth keeping paths for exactly when

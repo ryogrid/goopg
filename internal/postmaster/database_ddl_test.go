@@ -368,8 +368,8 @@ func TestTryHandleDatabaseDDLDropRequiresOwnership(t *testing.T) {
 	im := s.cfg.Catalog.(*catalog.InMemory)
 
 	for _, role := range []string{"alice", "bob"} {
-		if handled, err := s.tryHandleRoleDDL("CREATE ROLE "+role+" LOGIN CREATEDB", "postgres", nil); !handled || err != nil {
-			t.Fatalf("CREATE ROLE %s: handled=%v err=%v", role, handled, err)
+		if err := s.runRoleDDL("CREATE ROLE "+role+" LOGIN CREATEDB", "postgres", nil); err != nil {
+			t.Fatalf("CREATE ROLE %s: %v", role, err)
 		}
 	}
 	aliceOID, ok := im.RoleOID("alice")

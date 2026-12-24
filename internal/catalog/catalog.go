@@ -25,7 +25,6 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
-	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -962,17 +961,9 @@ type Table struct {
 	// 0118-0036 (RELATION_IS_OTHER_TEMP inheritance exclusion).
 	TempOwner string
 
-	// Owner records the table's owning role NAME, as set by
-	// `ALTER TABLE ... OWNER TO role`. Empty means the bootstrap superuser (OID
-	// 10) — goopg's default for every freshly created relation. It drives the
-	// ownership half of the VACUUM/ANALYZE/CLUSTER maintenance-privilege check
-	// (vacuum_is_permitted_to_vacuum): a non-superuser session (SET ROLE) may
-	// only run those commands on a relation it owns (or holds MAINTAIN on),
-	// otherwise the command skips the relation with a WARNING. Stored as the role
-	// name (case-insensitive) to compare against Context.NonSuperuserRole. The
-	// pg_class.relowner OID column is still rendered as the bootstrap superuser
-	// (catalog/dump output unaffected). M0118-0008 (vacuum-conflict / cluster-conflict).
-	Owner string
+	// Owner is the role that owns the relation (pg_class.relowner), 0 the
+	// bootstrap superuser. An index has the owner of its table.
+	Owner uint32
 
 	// Fillfactor stores the table's `WITH (fillfactor=N)` storage parameter
 	// (10–100). Zero means unset (PG's default 100 / no reloptions). pg_class's
@@ -2390,8 +2381,7 @@ type TableStats struct {
 	AvgWidth float64       `json:"avg_width,omitempty"`
 	Columns  []ColumnStats `json:"columns,omitempty"`
 	// InhColumns are the statistics of the inheritance tree below the relation
-	// (pg_statistic.stainherit). ANALYZE takes them only of a tree with a
-	// foreign member; nothing but pg_stats reads them.
+	// (pg_statistic.stainherit), which a scan with the children uses.
 	InhColumns []ColumnStats `json:"-"`
 	// Analyzed records that a VACUUM or ANALYZE cycle has run on this
 	// relation, i.e. that RowCount/Pages are MEASURED values (possibly a
@@ -2946,64 +2936,6 @@ type Catalog interface {
 	// "pg_*" predefined roles (pg_authid.dat) — a fixed, install-time fact,
 	// not the user-created `roles` registry. M0119-0004-ACLHEAP.
 	IsPredefinedRole(name string) bool
-	// GrantTablePrivilege records that role may exercise priv on the relation
-	// identified by relOID. priv is an upper-cased keyword ("TRUNCATE", …); role
-	// is matched case-insensitively. Minimal ACL store for the *-conflict
-	// isolation specs. M0118-0008 (design 0118-0039).
-	GrantTablePrivilege(relOID uint32, role, priv string)
-	// GrantTablePrivilegeWithGrantOption is GrantTablePrivilege plus a grant-
-	// option flag: when withGrantOption is true the privilege is recorded as
-	// GRANT … WITH GRANT OPTION, so the materialized relacl renders the privilege
-	// letter with a trailing `*` and pg_dump re-emits the WITH GRANT OPTION
-	// clause. DU-002 slice 332.
-	GrantTablePrivilegeWithGrantOption(relOID uint32, role, priv string, withGrantOption bool)
-	// GrantTablePrivilegeAs is GrantTablePrivilegeWithGrantOption plus an
-	// explicit grantor role name, recorded as the aclitem's true "/grantor"
-	// component (default "postgres", the object owner, when grantor is empty)
-	// instead of always attributing the grant to the owner. M0119-0004-ACLHEAP
-	// (grantor half).
-	GrantTablePrivilegeAs(relOID uint32, role, priv string, withGrantOption bool, grantor string)
-	// RevokeTablePrivilege removes a single privilege (priv, upper-cased keyword)
-	// for role on relOID from the ACL store. When the role's privilege set
-	// becomes empty its entry is dropped entirely, so the materialized relacl no
-	// longer lists that grantee — matching PostgreSQL, which removes an aclitem
-	// once its mask is empty and lets the relacl fall back to the owner default.
-	// A revoke of a privilege the role never held is a no-op. DU-002 slice 338.
-	RevokeTablePrivilege(relOID uint32, role, priv string)
-	// MaterializeOwnerACL records an explicit owner aclitem for relOID holding
-	// exactly ownerPrivs (the owner's full default privilege set for the object
-	// type), but only when no explicit owner entry exists yet. PostgreSQL leaves
-	// relacl NULL while the owner holds its implicit default privileges; the
-	// first owner-side REVOKE materializes the owner's default set so the
-	// remaining privileges can be stored explicitly. Calling this before a
-	// RevokeTablePrivilege against the owner therefore yields the PG-accurate
-	// materialized relacl (owner default minus the revoked bits) instead of a
-	// NULL fallback. A no-op once an owner entry exists. DU-002 slice 340.
-	MaterializeOwnerACL(relOID uint32, owner string, ownerPrivs []string)
-	// HasTablePrivilege reports whether role was granted priv on relOID.
-	HasTablePrivilege(relOID uint32, role, priv string) bool
-	// IsOwnerACLRevoked reports whether relOID's owner has had its implicit
-	// default ACL touched by an explicit REVOKE — i.e. relACLEmptied or
-	// relACLOwnerRevoked is set for relOID. M0134-0069 bucket 7.
-	IsOwnerACLRevoked(relOID uint32) bool
-	// HasOwnerPrivilege reports whether relOID's materialized owner ACL entry
-	// (stored under the internal owner sentinel role) grants priv. Only
-	// meaningful once IsOwnerACLRevoked is true; callers should fall back to
-	// the unconditional owner bypass otherwise. M0134-0069 bucket 7.
-	HasOwnerPrivilege(relOID uint32, priv string) bool
-	// ProcACLText renders the materialized pg_proc.proacl text for a routine OID,
-	// or "" when proacl is still NULL (no GRANT/REVOKE recorded). The function
-	// REVOKE recorder uses the NULL result to decide whether to expand the
-	// implicit acldefault('f', …) on the first mutation. DU-002 slice 347.
-	ProcACLText(procOID uint32, owner ...string) string
-	// TypeACLText renders the materialized pg_type.typacl text for a type/domain
-	// OID, or "" when typacl is still NULL (no GRANT/REVOKE recorded). A type's
-	// acldefault('T', owner) grants USAGE to BOTH the owner and PUBLIC, exactly
-	// like a function's EXECUTE default, so the projection is identical to
-	// ProcACLText with the USAGE privilege. Unlike proacl, pg_type is heap-backed
-	// (M0097-0022), so the GRANT path must re-sync this text into the heap row;
-	// this renderer supplies the canonical aclitem[] text. M0119-0004-ACLHEAP.
-	TypeACLText(typeOID uint32, owner ...string) string
 	// ForeignServerOID returns the stable OID of the named foreign server
 	// (CREATE SERVER) under dbOid (variadic, defaults to DefaultDBOid), or 0
 	// if not found. Used by the FOREIGN SERVER GRANT recorder
@@ -3017,24 +2949,6 @@ type Catalog interface {
 	// in `GRANT … ON FOREIGN DATA WRAPPER <name> TO …` to the OID-keyed ACL
 	// store key. DU-002 slice 428.
 	ForeignDataWrapperOID(name string, dbOid ...uint32) uint32
-	// GrantColumnPrivilege / GrantColumnPrivilegeWithGrantOption record a
-	// column-level (pg_attribute.attacl) GRANT of priv on column attNum of
-	// relOID to role. RevokeColumnPrivilege removes one. AttrACLText renders the
-	// materialized attacl text for a column, or "" when it is still NULL. Unlike
-	// relacl/typacl/proacl a column has an empty acldefault, so attacl carries no
-	// owner/PUBLIC default entry and returns to NULL once the last column
-	// privilege is revoked. M0119-0004-ACLHEAP (attacl half).
-	GrantColumnPrivilege(relOID uint32, attNum int16, role, priv string)
-	GrantColumnPrivilegeWithGrantOption(relOID uint32, attNum int16, role, priv string, withGrantOption bool)
-	// GrantColumnPrivilegeAs is GrantColumnPrivilegeWithGrantOption plus an
-	// explicit grantor, the column analogue of GrantTablePrivilegeAs.
-	// M0119-0004-ACLHEAP (attacl grantor half).
-	GrantColumnPrivilegeAs(relOID uint32, attNum int16, role, priv string, withGrantOption bool, grantor string)
-	RevokeColumnPrivilege(relOID uint32, attNum int16, role, priv string)
-	AttrACLText(relOID uint32, attNum int16) string
-	// DropTableACL forgets all privileges recorded for relOID (called when the
-	// relation is dropped so a recycled OID does not inherit stale grants).
-	DropTableACL(relOID uint32)
 	IndexesOnTable(table *Table, dbOid ...uint32) []*Index
 	// AllIndexes returns every index in the catalog, sorted by OID. M0097-0023.
 	AllIndexes(dbOid ...uint32) []*Index
@@ -3236,6 +3150,7 @@ type inMemoryState struct {
 	version atomic.Uint64
 	// partitionDescs caches the descriptors of package partition by table OID.
 	partitionDescs sync.Map
+	rights         rightsCache
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
 	// the O(1) in-memory counter read that answers PostgreSQL's
 	// RelationGetNumberOfBlocks(), not a statistics lookup and not a scan.
@@ -3586,49 +3501,6 @@ type inMemoryState struct {
 	// (no credential, LOGIN defaulting per registration path). root-0021.
 	roleAttrs map[string]*RoleAttrs
 
-	// tableACLs records per-relation privileges granted to non-owner roles, the
-	// minimal ACL store the *-conflict isolation specs need (currently only
-	// TRUNCATE — truncate-conflict, design 0118-0039). Keyed relOID →
-	// lower-cased role name → upper-cased privilege keyword ("TRUNCATE",
-	// "SELECT", …) → grant-option flag (true = GRANT … WITH GRANT OPTION, so
-	// aclitemout renders the privilege letter with a trailing `*`). The owning
-	// superuser bypasses this map entirely; an empty/absent entry means "no
-	// privilege granted". M0118-0008; grant-option DU-002 slice 332.
-	tableACLs map[uint32]map[string]map[string]bool
-
-	// tableACLGrantor records, per relOID, the grantor role that performed each
-	// non-owner grantee's most recent GRANT — the real PostgreSQL aclitem's
-	// trailing "/grantor" component, which goopg otherwise hardcodes to the
-	// object owner ("postgres") in relaclTextLockedFor. A role reachable only
-	// via SET ROLE / SET SESSION AUTHORIZATION (connTx.NonSuperuserRole) can
-	// legitimately GRANT a privilege it holds WITH GRANT OPTION to a further
-	// grantee, and real PG's pg_dump wraps that grant in `SET SESSION
-	// AUTHORIZATION <grantor>; GRANT ...; RESET SESSION AUTHORIZATION;`
-	// (dumputils.c buildACLCommands) once the aclitem's grantor differs from
-	// the owner — but that only round-trips if goopg's own relacl string
-	// carries the true grantor to begin with. Keyed like tableACLs (lower-cased
-	// role name); an absent entry means "granted by the object owner", the
-	// pre-existing default. Does not model PostgreSQL's full grant-option
-	// delegation chain (select_best_grantor, acl.c) — the recorded grantor is
-	// simply whichever role executed the GRANT statement, not the specific
-	// upstream role whose grant option was exercised. M0119-0004-ACLHEAP
-	// (grantor half).
-	tableACLGrantor map[uint32]map[string]string
-
-	// tableACLOrder records, per relOID, the order in which non-owner grantee
-	// roles first appeared in a GRANT — PostgreSQL appends a new grantee's
-	// aclitem to the end of pg_class.relacl (aclupdate in src/backend/utils/adt/
-	// acl.c modifies an existing aclitem in place but appends a brand-new one),
-	// so the array preserves grant order, NOT alphabetical order. relacl
-	// rendering must follow this list rather than sorting role names, or a
-	// reverse-order GRANT (TO z_role before a_role) would emit pg_dump GRANT
-	// lines in the wrong order vs real PostgreSQL. Each role appears at most once
-	// (first-grant position); a re-GRANT to an existing grantee does not move it.
-	// A role is removed when its privilege set is fully revoked. Keyed by the
-	// lower-cased role name to match tableACLs. The owner ("postgres") is omitted
-	// (it is always rendered first, separately). DU-002 slice 354.
-	tableACLOrder map[uint32][]string
-
 	// roleACLDisplay preserves the original-case spelling of a grantee role
 	// name recorded in tableACLs (which is keyed by the lower-cased name so
 	// privilege lookups stay case-insensitive). Key: lower-cased role name →
@@ -3640,66 +3512,9 @@ type inMemoryState struct {
 	// different, nonexistent role). DU-002 slice 337.
 	roleACLDisplay map[string]string
 
-	// aclItems is the same ACL as its exact aclitem list, which the maps above
-	// cannot express (two grantors for one grantee, the order of the owner's
-	// entry). RestoreObjectACL sets it and any other writer drops it; while it
-	// is set, the ACL columns are rendered from it. M0146-0161a.
-	aclItems map[uint32][]aclExactItem
-
-	// relACLEmptied records relations whose ACL was explicitly materialized to an
-	// empty aclitem array {} — the state PostgreSQL leaves pg_class.relacl in after
-	// a `REVOKE ALL ON TABLE t FROM <owner>` (the owner's implicit default
-	// privileges are stripped, leaving a non-NULL but empty array). This is
-	// distinct from NULL (no GRANT ever recorded): pg_dump's buildACLCommands
-	// emits a bare `REVOKE ALL … FROM <owner>;` for {} but nothing for NULL. A
-	// later GRANT or owner re-materialize clears the flag. Key: relOID → present.
-	// DU-002 slice 341.
-	relACLEmptied map[uint32]bool
-
-	// relACLOwnerRevoked records relations whose owner's implicit default aclitem
-	// was explicitly revoked, regardless of whether other grantees survive. This
-	// is the broader signal relACLEmptied is a special case of: relACLEmptied
-	// fires only when the owner revoke also empties the array, but an object whose
-	// acldefault grants a *non-owner* implicit privilege (a function's PUBLIC
-	// EXECUTE) leaves a surviving aclitem after the owner is revoked
-	// (`REVOKE EXECUTE ON FUNCTION f FROM <owner>` → {=X/owner}). In that case
-	// relaclTextLockedFor must still suppress the leading owner entry (the owner is
-	// absent from the array) even though it is non-empty. An owner-side GRANT
-	// re-materializes the owner and clears the flag. Key: relOID → present.
-	// DU-002 slice 347.
-	relACLOwnerRevoked map[uint32]bool
-	// aclOwnerDisplay names the owner role an object's ACL renders when it is
-	// not the bootstrap superuser the ACL store assumes: schema public is
-	// owned by pg_database_owner (pg_namespace.dat). Grants recorded with the
-	// default grantor render it too — PG's select_best_grantor makes a
-	// superuser grant as the owner. M0149-0001g slice 23.
-	aclOwnerDisplay map[uint32]string
-
-	// attrACLs records column-level (pg_attribute.attacl) privileges granted to
-	// non-owner roles, keyed by (relOID, attnum) → lower-cased role name →
-	// upper-cased privilege keyword ("SELECT"/"INSERT"/"UPDATE"/"REFERENCES") →
-	// grant-option flag. Unlike relacl/typacl/proacl, a column has an EMPTY
-	// acldefault ('c': columns grant no implicit privilege to the owner or
-	// PUBLIC), so attacl stays NULL until the first column GRANT and returns to
-	// NULL once every column privilege is revoked — there is no owner or PUBLIC
-	// default entry to materialize, so the relACLEmptied/relACLOwnerRevoked
-	// machinery the table/type/function stores need does not apply here. This is
-	// why column ACLs live in their own composite-keyed store rather than the
-	// OID-keyed tableACLs map. M0119-0004-ACLHEAP (attacl half).
-	attrACLs map[attrACLKey]map[string]map[string]bool
-
-	// attrACLOrder records, per column, the order in which grantee roles first
-	// appeared in a column GRANT, so attacl preserves grant order (PostgreSQL
-	// appends a new grantee's aclitem to the end of the array) rather than
-	// alphabetical order — the column analogue of tableACLOrder. A role is removed
-	// when its column privilege set is fully revoked. M0119-0004-ACLHEAP.
-	attrACLOrder map[attrACLKey][]string
-
-	// attrACLGrantor records, per column, the grantor role that performed each
-	// grantee's most recent column-level GRANT — the column analogue of
-	// tableACLGrantor. An absent entry means "granted by the object owner", the
-	// pre-existing default. M0119-0004-ACLHEAP (attacl grantor half).
-	attrACLGrantor map[attrACLKey]map[string]string
+	// objectACLs holds the ACLs that are not NULL. A list is never changed in
+	// place.
+	objectACLs map[ACLKey][]ACLItem
 
 	// parameterACLs is pg_parameter_acl by parname, defaultACLs is
 	// pg_default_acl of every database. M0119-0004-ACLHEAP, M0110-0001, P14-38.
@@ -3854,7 +3669,7 @@ type inMemoryState struct {
 	// PRIMARY KEY wait on it (mvcc.WaitForXID). Design 0118-0109
 	// (intra-grant-inplace).
 	tableACLChangeXID   map[uint32]uint32
-	aclWriterXID        map[uint32]uint32 // see ClaimACLChange; same mutex
+	aclWriterXID        map[ACLKey]uint32 // see ClaimACLChange; same mutex
 	tableACLChangeXIDMu sync.Mutex
 
 	// tablePendingDropXID maps a table OID → the XID of the in-flight transaction
@@ -4007,6 +3822,14 @@ type StatisticsObject struct {
 	// TO`. 0 means "unset, defaults to the bootstrap superuser" — see
 	// OwnerOrDefault. DU-002 slice 441.
 	Owner uint32
+}
+
+// OwnerOID is the owner, the bootstrap superuser if none was recorded.
+func (t *Table) OwnerOID() uint32 {
+	if t.Owner == 0 {
+		return BootstrapSuperuserOID
+	}
+	return t.Owner
 }
 
 // OwnerOrDefault returns s.Owner, falling back to the bootstrap superuser OID
@@ -5052,17 +4875,8 @@ func NewInMemory() *InMemory {
 		predefinedRoles:    newPredefinedRoleMap(),
 		roleAttrs:          make(map[string]*RoleAttrs),
 		tempNamespaces:     make(map[string]uint32),
-		tableACLs:          make(map[uint32]map[string]map[string]bool),
-		tableACLGrantor:    make(map[uint32]map[string]string),
-		tableACLOrder:      make(map[uint32][]string),
-		aclItems:           make(map[uint32][]aclExactItem),
 		roleACLDisplay:     make(map[string]string),
-		relACLEmptied:      make(map[uint32]bool),
-		relACLOwnerRevoked: make(map[uint32]bool),
-		aclOwnerDisplay:    map[uint32]string{publicSchemaOID: "pg_database_owner"},
-		attrACLs:           make(map[attrACLKey]map[string]map[string]bool),
-		attrACLOrder:       make(map[attrACLKey][]string),
-		attrACLGrantor:     make(map[attrACLKey]map[string]string),
+		objectACLs:         make(map[ACLKey][]ACLItem),
 		parameterACLs:      make(map[string]ParameterACL),
 		defaultACLs:        make(map[defaultACLKey]DefaultACL),
 		comments:           defaultInitdbComments(),
@@ -5075,17 +4889,6 @@ func NewInMemory() *InMemory {
 	// M0148-0001j4.
 	c.routines.shareOIDCounter(c.AllocOID, c.AdvanceNextOIDPast)
 	c.registerSystemTables()
-	// initdb's setup_privileges() runs GRANT USAGE ON SCHEMA pg_catalog, public
-	// TO PUBLIC and information_schema.sql grants USAGE too, so a PG 18.3
-	// cluster's nspacl for pg_catalog / information_schema is {B=UC/B,=U/B},
-	// equal to their pg_init_privs rows; without the seed pg_dump diffs NULL
-	// against initprivs and emits REVOKE USAGE … FROM PUBLIC (M0149-0001g
-	// slice 22).
-	// public's ACL is {pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
-	// (owner rendered through aclOwnerDisplay, slice 23).
-	for _, nsp := range []uint32{11, 13273, publicSchemaOID} {
-		c.GrantTablePrivilege(nsp, publicPseudoRole, "USAGE")
-	}
 	return c
 }
 
@@ -6619,6 +6422,7 @@ func (c *InMemory) DropDatabase(name string) error {
 		c.amOpMembers = slices.DeleteFunc(c.amOpMembers, func(m *AmOpMember) bool { return m.DBOid == db })
 		c.amProcMembers = slices.DeleteFunc(c.amProcMembers, func(m *AmProcMember) bool { return m.DBOid == db })
 		c.dropDatabaseForeignLocked(db)
+		c.dropDatabaseACLsLocked(db)
 	}
 	c.dropDatabaseExtensionsLocked(name, NamespaceDBOid(c.databaseOid[name]))
 	delete(c.databases, name)
@@ -6685,6 +6489,9 @@ func (c *InMemory) DatabaseOwner(name string) uint32 {
 func (c *InMemory) SetDatabaseOwner(name string, owner uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if oid := c.databaseOIDsLocked()[name]; oid != 0 {
+		c.changeACLOwnerLocked(ACLKey{OID: oid}, max(c.databaseOwner[name], BootstrapSuperuserOID), owner)
+	}
 	c.databaseOwner[name] = owner
 }
 
@@ -8457,10 +8264,7 @@ func (c *InMemory) PGTablesRowsForDBOid(dbOid uint32) [][]string {
 		if schema == "" {
 			schema = "public"
 		}
-		owner := "postgres"
-		if t.Owner != "" {
-			owner = t.Owner
-		}
+		owner := c.roleTextLocked(t.OwnerOID())
 		out = append(out, []string{schema, t.Name, owner})
 	}
 	return out
@@ -9166,6 +8970,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		reltuples := "-1"
 		if t.Stats != nil && t.Stats.Analyzed {
 			relpages = strconv.Itoa(t.Stats.Pages)
+			if t.PartitionMethod != "" {
+				relpages = "-1" // do_analyze_rel: it has no storage
+			}
 			reltuples = strconv.FormatInt(t.Stats.RowCount, 10)
 		}
 		replIdent := ReplIdentOrDefault(t.ReplicaIdentity) // relreplident (DU-002 slice 305)
@@ -9202,16 +9009,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// relowner: the creating role (heap_create_with_catalog's ownerId =
 		// GetUserId(), so SET ROLE counts) or ALTER ... OWNER TO's target.
 		// M0149-0001h1a26.
-		relOwner := "10"
-		if t.Owner != "" {
-			if oid, ok := c.roleOIDLocked(t.Owner); ok {
-				relOwner = strconv.Itoa(int(oid))
-			}
-		}
-		relacl := c.relaclTextLocked(t.OID, t.Owner)
-		if t.IsSequence {
-			relacl = c.relaclTextLockedSeq(t.OID, t.Owner)
-		}
+		relOwner := strconv.FormatUint(uint64(t.OwnerOID()), 10)
+		relacl := c.objectACLTextLocked(ObjectACLKey(dbOid, t.OID))
 		frozenXID, minMXID := "0", "0"
 		if strings.Contains("rmt", relkind) {
 			frozenXID = strconv.FormatUint(uint64(max(t.RelFrozenXID, storage.FirstNormalTransactionID)), 10)
@@ -9477,10 +9276,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		idxFilenode := RelfilenodeForRelkind(idxRelkind, idx.FileOID())
 		// relowner: an index is owned by its table's owner (index_create).
 		idxOwner := "10"
-		if idx.Table != nil && idx.Table.Owner != "" {
-			if oid, ok := c.roleOIDLocked(idx.Table.Owner); ok {
-				idxOwner = strconv.Itoa(int(oid))
-			}
+		if idx.Table != nil {
+			idxOwner = strconv.FormatUint(uint64(idx.Table.OwnerOID()), 10)
 		}
 		out = append(out, []string{
 			strconv.Itoa(int(idx.OID)),  // 0:  oid
@@ -10395,7 +10192,7 @@ func (c *InMemory) registerSystemTables() {
 			// have stored a datacl that pg_database could never show.
 			datacl := VirtualNull
 			if aclOID, found := c.ResolveDatabaseOid(n); found && aclOID != 0 {
-				if aclText := c.DatabaseACLText(aclOID); aclText != "" {
+				if aclText := c.ObjectACLText(ACLKey{OID: aclOID}); aclText != "" {
 					datacl = aclText
 				}
 			}
@@ -10668,15 +10465,18 @@ func (c *InMemory) registerSystemTables() {
 	// pg_roles projects pg_authid's rows (oid, rolname, rolsuper, rolinherit,
 	// rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls,
 	// rolconnlimit, rolpassword, rolvaliduntil) into the view's column order.
-	// rolconfig is NULL: per-role settings (ALTER ROLE ... SET) are not
-	// recorded in a pg_db_role_setting goopg exposes here.
 	pgRoles.VirtualRows = func() [][]string {
 		src := pgAuthid.VirtualRows()
 		out := make([][]string, 0, len(src))
 		for _, r := range src {
+			config := VirtualNull
+			oid, _ := strconv.ParseUint(r[0], 10, 32)
+			if entries := c.RoleConfigEntries(uint32(oid), 0); len(entries) > 0 {
+				config = ArrayTextLiteral(entries)
+			}
 			out = append(out, []string{
 				r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[9],
-				"********", r[11], r[8], VirtualNull, r[0],
+				"********", r[11], r[8], config, r[0],
 			})
 		}
 		return out
@@ -15289,6 +15089,7 @@ func (c *InMemory) CopyUserSchemas(src, dst uint32) []string {
 	names := make([]string, 0, len(from.schemas))
 	for name, oid := range from.schemas {
 		to.schemas[name] = oid
+		c.copyACLLocked(ObjectACLKey(src, oid), ObjectACLKey(dst, oid))
 		if owner, ok := from.schemaOwners[name]; ok {
 			to.schemaOwners[name] = owner
 		}
@@ -15371,6 +15172,10 @@ func (c *InMemory) BootstrapSchemas() map[string]uint32 {
 func (c *InMemory) SchemaOwnerOID(name string, dbOid ...uint32) uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.schemaOwnerOIDLocked(name, dbOid)
+}
+
+func (c *InMemory) schemaOwnerOIDLocked(name string, dbOid []uint32) uint32 {
 	if oid, ok := c.ns(c.schemaOwnerDBLocked(name, dbOid)).schemaOwners[name]; ok {
 		return oid
 	}
@@ -15406,15 +15211,13 @@ func (c *InMemory) schemaOwnerDBLocked(name string, dbOid []uint32) uint32 {
 func (c *InMemory) SetSchemaOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.schemaOIDLocked(name, dbOid); !ok {
+	oid, ok := c.schemaOIDLocked(name, dbOid)
+	if !ok {
 		return false
 	}
-	c.getOrCreateNS(c.schemaOwnerDBLocked(name, dbOid)).schemaOwners[name] = ownerOID
-	if name == "public" && ownerOID != pgDatabaseOwnerRoleOID {
-		// The ACL store renders a non-pg_database_owner owner as the bootstrap
-		// superuser (PG's aclnewowner rewrites the items for any new owner).
-		delete(c.aclOwnerDisplay, publicSchemaOID)
-	}
+	db := c.schemaOwnerDBLocked(name, dbOid)
+	c.changeACLOwnerLocked(ObjectACLKey(db, oid), c.schemaOwnerOIDLocked(name, dbOid), ownerOID)
+	c.getOrCreateNS(db).schemaOwners[name] = ownerOID
 	return true
 }
 
@@ -18265,7 +18068,7 @@ func (c *InMemory) PGNamespaceRowsForDBOid(dbOid uint32) [][]string {
 			strconv.Itoa(int(s.oid)), // oid
 			s.name,                   // nspname
 			strconv.Itoa(int(c.SchemaOwnerOID(s.name, db))), // nspowner (ALTER SCHEMA ... OWNER TO, DU-002 slice 440 resume point (3); defaults to bootstrap superuser)
-			c.NamespaceACLText(s.oid, c.RoleNameForOID(c.SchemaOwnerOID(s.name, db))),                       // nspacl (NULL until a schema GRANT, slice 335)
+			c.ObjectACLText(ObjectACLKey(db, s.oid)),        // nspacl (NULL until a schema GRANT, slice 335)
 		})
 	}
 	return out
@@ -18356,10 +18159,12 @@ func (c *InMemory) RoleExists(name string) bool {
 // internal/executor/pg_authid_sync.go's `pgAuthidPredefined` (heap resync) —
 // internal/catalog cannot import either (would create an import cycle), so
 // this is a third, deliberately independent copy; keep all three in sync.
-var predefinedRoleSeeds = []struct {
+type predefinedRoleSeed struct {
 	oid  uint32
 	name string
-}{
+}
+
+var predefinedRoleSeeds = []predefinedRoleSeed{
 	{6171, "pg_database_owner"},
 	{6181, "pg_read_all_data"},
 	{6182, "pg_write_all_data"},
@@ -18408,6 +18213,7 @@ func (c *InMemory) RegisterRole(name string) {
 	}
 	c.roles[key] = c.nextOID
 	c.nextOID++
+	c.noteRoleSpellingLocked(name)
 }
 
 // RoleAttrs carries a registered role's pg_authid-shaped attributes: the
@@ -18569,6 +18375,7 @@ func (c *InMemory) RenameRole(oldName, newName string) bool {
 	}
 	delete(c.roles, oldKey)
 	c.roles[newKey] = oid
+	c.noteRoleSpellingLocked(newName)
 	if a, ok := c.roleAttrs[oldKey]; ok {
 		delete(c.roleAttrs, oldKey)
 		c.roleAttrs[newKey] = a
@@ -18589,6 +18396,15 @@ func (c *InMemory) RoleOID(name string) (uint32, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.roleOIDLocked(name)
+}
+
+// HasRole reports a role that is not one of the predefined ones.
+func (c *InMemory) HasRole(name string) bool {
+	key := strings.ToLower(name)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.roles[key]
+	return ok || key == "postgres"
 }
 
 // IndexRelkind is pg_class.relkind for an index: 'I' (partitioned index)
@@ -18680,14 +18496,18 @@ func (c *InMemory) roleNameForOIDLocked(oid uint32) (string, bool) {
 // pg_type typacl heap-decode path so a goopg-served `SELECT typacl FROM pg_type`
 // returns role NAMES, not OIDs (M0119-0004-ACLHEAP).
 func (c *InMemory) RoleNameForOID(oid uint32) string {
-	if oid == 0 {
-		return ""
-	}
-	if oid == 10 {
-		return "postgres"
-	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.roleTextLocked(oid)
+}
+
+func (c *InMemory) roleTextLocked(oid uint32) string {
+	switch oid {
+	case 0:
+		return ""
+	case BootstrapSuperuserOID:
+		return "postgres"
+	}
 	if name, ok := c.roleNameForOIDLocked(oid); ok {
 		return name
 	}
@@ -18731,711 +18551,12 @@ func (c *InMemory) RoleNameForOIDOrUnknown(oid uint32) string {
 	return fmt.Sprintf("unknown (OID=%d)", oid)
 }
 
-// GrantTablePrivilege records that role may exercise priv on relOID. See the
-// Catalog interface doc. Role names are stored lower-cased and privilege
-// keywords upper-cased so lookups are case-insensitive. M0118-0008.
-func (c *InMemory) GrantTablePrivilege(relOID uint32, role, priv string) {
-	c.GrantTablePrivilegeWithGrantOption(relOID, role, priv, false)
-}
-
-// GrantTablePrivilegeWithGrantOption records priv for role on relOID, tracking
-// whether it was granted WITH GRANT OPTION. The grant-option flag is OR-ed in:
-// once a privilege carries the option a later plain GRANT does not clear it
-// (matching PostgreSQL, which retains the grant option until REVOKE GRANT
-// OPTION FOR). See the Catalog interface doc. DU-002 slice 332.
-func (c *InMemory) GrantTablePrivilegeWithGrantOption(relOID uint32, role, priv string, withGrantOption bool) {
-	c.GrantTablePrivilegeAs(relOID, role, priv, withGrantOption, aclOwnerRole)
-}
-
-// GrantTablePrivilegeAs is GrantTablePrivilegeWithGrantOption plus an explicit
-// grantor — the role that executed the GRANT (aclOwnerRole/"postgres" for the
-// common owner/superuser case, or a SET ROLE-impersonated role's name).
-// Recorded in tableACLGrantor so relaclTextLockedFor renders the true
-// "grantee=privs/grantor" aclitem instead of hardcoding the owner. A later
-// GRANT to the same grantee (with any grantor, including the default) always
-// overwrites the stored grantor — matching PostgreSQL, where re-granting
-// updates the existing aclitem's grantor to whoever issued that GRANT.
-// M0119-0004-ACLHEAP (grantor half).
-func (c *InMemory) GrantTablePrivilegeAs(relOID uint32, role, priv string, withGrantOption bool, grantor string) {
-	display := strings.TrimSpace(role)
-	role = strings.ToLower(display)
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	if role == "" || priv == "" {
-		return
-	}
-	grantorDisplay := strings.TrimSpace(grantor)
-	grantor = strings.ToLower(grantorDisplay)
-	if grantor == "" {
-		grantor = aclOwnerRole
-		grantorDisplay = aclOwnerRole
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Remember the exact case the grantee was spelled with so relacl renders
-	// the role's true name (PostgreSQL role names are case-significant when
-	// double-quoted). Only record a non-identity spelling; the common
-	// all-lowercase case needs no override. DU-002 slice 337.
-	if display != role {
-		c.roleACLDisplay[role] = display
-	}
-	if grantorDisplay != grantor {
-		c.roleACLDisplay[grantor] = grantorDisplay
-	}
-	// A GRANT to the owner re-materializes an explicit owner aclitem, so the
-	// owner is no longer the zero-privilege (absent) entry an earlier owner-side
-	// REVOKE ALL produced — clear the emptied flag. A GRANT to a *grantee*,
-	// however, leaves the owner at zero: PostgreSQL keeps relacl as
-	// `{grantee=…/postgres}` with NO owner entry, and pg_dump must still emit the
-	// owner's `REVOKE ALL …`. So only clear the flag for an owner-side GRANT;
-	// otherwise the owner stays absent and coexists with the grantee. DU-002
-	// slices 341 / 344.
-	if role == aclOwnerRole {
-		delete(c.relACLEmptied, relOID)
-		delete(c.relACLOwnerRevoked, relOID)
-	}
-	delete(c.aclItems, relOID)
-	byRole := c.tableACLs[relOID]
-	if byRole == nil {
-		byRole = make(map[string]map[string]bool)
-		c.tableACLs[relOID] = byRole
-	}
-	privs := byRole[role]
-	if privs == nil {
-		privs = make(map[string]bool)
-		byRole[role] = privs
-		// First grant to this role on this relation: record its position so
-		// relacl renders grantees in grant order, matching PostgreSQL's append
-		// semantics. The owner is rendered first separately, so it is never
-		// recorded here. DU-002 slice 354.
-		if role != aclOwnerRole {
-			c.tableACLOrder[relOID] = append(c.tableACLOrder[relOID], role)
-		}
-	}
-	privs[priv] = privs[priv] || withGrantOption
-	// Every GRANT to this grantee — even a repeat one carrying the default
-	// owner grantor — restamps the grantor: PostgreSQL's aclupdate updates an
-	// existing aclitem's grantor to whoever issued the latest GRANT.
-	if role != aclOwnerRole {
-		grantors := c.tableACLGrantor[relOID]
-		if grantors == nil {
-			grantors = make(map[string]string)
-			c.tableACLGrantor[relOID] = grantors
-		}
-		grantors[role] = grantor
-	}
-}
-
-// dropTableACLOrderRole removes role from relOID's grant-order list, keeping the
-// remaining grantees in their original order. Caller must hold c.mu. DU-002
-// slice 354.
-func (c *InMemory) dropTableACLOrderRole(relOID uint32, role string) {
-	order := c.tableACLOrder[relOID]
-	for i, r := range order {
-		if r == role {
-			c.tableACLOrder[relOID] = append(order[:i], order[i+1:]...)
-			break
-		}
-	}
-	if len(c.tableACLOrder[relOID]) == 0 {
-		delete(c.tableACLOrder, relOID)
-	}
-}
-
-// RevokeTablePrivilege removes priv for role on relOID. If the role's privilege
-// set becomes empty its entry is dropped (so relaclTextLockedFor no longer
-// emits that grantee), and if the relation has no grantees left the whole entry
-// is removed (relacl returns to NULL, matching acldefault → pg_dump emits
-// nothing). A revoke of a privilege never held is a no-op. The grantee's
-// display-case override is intentionally retained: it is keyed by lower-cased
-// role and consulted only when that role still appears in some relacl, so a
-// stale entry is harmless and a later re-GRANT reuses it. DU-002 slice 338.
-func (c *InMemory) RevokeTablePrivilege(relOID uint32, role, priv string) {
-	role = strings.ToLower(strings.TrimSpace(role))
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	if role == "" || priv == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	byRole := c.tableACLs[relOID]
-	if byRole == nil {
-		return
-	}
-	privs := byRole[role]
-	if privs == nil {
-		return
-	}
-	delete(c.aclItems, relOID)
-	delete(privs, priv)
-	if len(privs) == 0 {
-		delete(byRole, role)
-		c.dropTableACLOrderRole(relOID, role)
-		if grantors := c.tableACLGrantor[relOID]; grantors != nil {
-			delete(grantors, role)
-			if len(grantors) == 0 {
-				delete(c.tableACLGrantor, relOID)
-			}
-		}
-		if role == aclOwnerRole {
-			// The owner's implicit default aclitem has been fully revoked. Record
-			// this regardless of whether other grantees survive: an object whose
-			// acldefault grants a non-owner implicit privilege (a function's PUBLIC
-			// EXECUTE) leaves a surviving aclitem (`{=X/owner}`) after the owner
-			// revoke, and relaclTextLockedFor must still suppress the leading owner
-			// entry there. relACLEmptied (set below) is the narrower case where the
-			// owner revoke also empties the array. DU-002 slice 347.
-			c.relACLOwnerRevoked[relOID] = true
-		}
-	}
-	if len(byRole) == 0 {
-		// If the relation's last remaining aclitem was the owner's own entry, the
-		// owner has just revoked all of its implicit default privileges
-		// (REVOKE ALL … FROM owner). PostgreSQL leaves relacl as a non-NULL empty
-		// array {} in that case (distinct from NULL); record the emptied state so
-		// relaclTextLockedFor renders "{}" and pg_dump re-emits the bare
-		// `REVOKE ALL …`. A trailing grantee revoke (slice 338) instead returns
-		// relacl to NULL, which is what dropping the entry without this flag does.
-		// DU-002 slice 341.
-		if role == aclOwnerRole {
-			c.relACLEmptied[relOID] = true
-		}
-		delete(c.tableACLs, relOID)
-		delete(c.tableACLOrder, relOID)
-	}
-}
-
-// GrantColumnPrivilege records that role may exercise the column-level priv
-// ("SELECT"/"INSERT"/"UPDATE"/"REFERENCES", upper-cased) on column attNum of
-// the relation relOID. role is matched case-insensitively; "PUBLIC" is the
-// pseudo-role. The column analogue of GrantTablePrivilege. M0119-0004-ACLHEAP.
-func (c *InMemory) GrantColumnPrivilege(relOID uint32, attNum int16, role, priv string) {
-	c.GrantColumnPrivilegeWithGrantOption(relOID, attNum, role, priv, false)
-}
-
-// GrantColumnPrivilegeWithGrantOption is GrantColumnPrivilege plus a grant-
-// option flag, OR-ed in exactly as GrantTablePrivilegeWithGrantOption does (a
-// later plain GRANT does not clear a previously set option). M0119-0004-ACLHEAP.
-func (c *InMemory) GrantColumnPrivilegeWithGrantOption(relOID uint32, attNum int16, role, priv string, withGrantOption bool) {
-	c.GrantColumnPrivilegeAs(relOID, attNum, role, priv, withGrantOption, aclOwnerRole)
-}
-
-// GrantColumnPrivilegeAs is GrantColumnPrivilegeWithGrantOption plus an
-// explicit grantor — the role that executed the GRANT (aclOwnerRole/"postgres"
-// for the common owner/superuser case, or a SET ROLE-impersonated role's
-// name). Recorded in attrACLGrantor so AttrACLText renders the true
-// "grantee=privs/grantor" aclitem instead of hardcoding the owner. The column
-// analogue of GrantTablePrivilegeAs. M0119-0004-ACLHEAP (attacl grantor half).
-func (c *InMemory) GrantColumnPrivilegeAs(relOID uint32, attNum int16, role, priv string, withGrantOption bool, grantor string) {
-	display := strings.TrimSpace(role)
-	role = strings.ToLower(display)
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	if role == "" || priv == "" {
-		return
-	}
-	grantorDisplay := strings.TrimSpace(grantor)
-	grantor = strings.ToLower(grantorDisplay)
-	if grantor == "" {
-		grantor = aclOwnerRole
-		grantorDisplay = aclOwnerRole
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Preserve the grantee's original-case spelling so attacl renders the role's
-	// true name (shared with the relacl store; DU-002 slice 337).
-	if display != role {
-		c.roleACLDisplay[role] = display
-	}
-	if grantorDisplay != grantor {
-		c.roleACLDisplay[grantor] = grantorDisplay
-	}
-	key := attrACLKey{relOID: relOID, attNum: attNum}
-	byRole := c.attrACLs[key]
-	if byRole == nil {
-		byRole = make(map[string]map[string]bool)
-		c.attrACLs[key] = byRole
-	}
-	privs := byRole[role]
-	if privs == nil {
-		privs = make(map[string]bool)
-		byRole[role] = privs
-		c.attrACLOrder[key] = append(c.attrACLOrder[key], role)
-	}
-	privs[priv] = privs[priv] || withGrantOption
-	// Every GRANT to this grantee — even a repeat one carrying the default
-	// owner grantor — restamps the grantor: PostgreSQL's aclupdate updates an
-	// existing aclitem's grantor to whoever issued the latest GRANT.
-	grantors := c.attrACLGrantor[key]
-	if grantors == nil {
-		grantors = make(map[string]string)
-		c.attrACLGrantor[key] = grantors
-	}
-	grantors[role] = grantor
-}
-
-// RevokeColumnPrivilege removes a single column-level priv for role on column
-// attNum of relOID. When the role's column privilege set becomes empty its entry
-// is dropped (so AttrACLText no longer lists it); when the column has no
-// grantees left the whole entry is removed and attacl returns to NULL (a column
-// has no owner default to fall back to). A revoke of a privilege never held is a
-// no-op. The column analogue of RevokeTablePrivilege. M0119-0004-ACLHEAP.
-func (c *InMemory) RevokeColumnPrivilege(relOID uint32, attNum int16, role, priv string) {
-	role = strings.ToLower(strings.TrimSpace(role))
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	if role == "" || priv == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := attrACLKey{relOID: relOID, attNum: attNum}
-	byRole := c.attrACLs[key]
-	if byRole == nil {
-		return
-	}
-	privs := byRole[role]
-	if privs == nil {
-		return
-	}
-	delete(privs, priv)
-	if len(privs) == 0 {
-		delete(byRole, role)
-		if order := c.attrACLOrder[key]; len(order) > 0 {
-			for i, r := range order {
-				if r == role {
-					c.attrACLOrder[key] = append(order[:i], order[i+1:]...)
-					break
-				}
-			}
-			if len(c.attrACLOrder[key]) == 0 {
-				delete(c.attrACLOrder, key)
-			}
-		}
-		if grantors := c.attrACLGrantor[key]; grantors != nil {
-			delete(grantors, role)
-			if len(grantors) == 0 {
-				delete(c.attrACLGrantor, key)
-			}
-		}
-	}
-	if len(byRole) == 0 {
-		delete(c.attrACLs, key)
-		delete(c.attrACLOrder, key)
-		delete(c.attrACLGrantor, key)
-	}
-}
-
-// MaterializeOwnerACL records an explicit owner aclitem for relOID holding
-// exactly ownerPrivs, but only if no explicit owner entry exists yet. See the
-// Catalog interface doc. The owner privileges are stored without the grant
-// option (PostgreSQL prints the owner's self-grant with no "*" markers), so a
-// subsequent RevokeTablePrivilege against the owner renders the remaining
-// privileges as a plain letter string. DU-002 slice 340.
-func (c *InMemory) MaterializeOwnerACL(relOID uint32, owner string, ownerPrivs []string) {
-	owner = strings.ToLower(strings.TrimSpace(owner))
-	if owner == "" || len(ownerPrivs) == 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
-		return // owner already revoked its implicit default; do not resurrect it
-	}
-	byRole := c.tableACLs[relOID]
-	if byRole == nil {
-		byRole = make(map[string]map[string]bool)
-		c.tableACLs[relOID] = byRole
-	}
-	if _, ok := byRole[owner]; ok {
-		return // owner entry already materialized; do not clobber a prior revoke
-	}
-	delete(c.aclItems, relOID)
-	privs := make(map[string]bool, len(ownerPrivs))
-	for _, p := range ownerPrivs {
-		p = strings.ToUpper(strings.TrimSpace(p))
-		if p != "" {
-			privs[p] = false
-		}
-	}
-	byRole[owner] = privs
-}
-
-// HoldsGrantOption reports whether role's own aclitem on oid carries priv
-// WITH GRANT OPTION (the stored flag GrantTablePrivilegeAs records). Used by
-// GRANT/REVOKE's restrict_and_check_grant for a non-owner grantor
-// (M0148-0001j3).
-func (c *InMemory) HoldsGrantOption(oid uint32, role, priv string) bool {
-	role = strings.ToLower(strings.TrimSpace(role))
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.tableACLs[oid][role][priv]
-}
-
-// HasTablePrivilege reports whether role holds priv on relOID. M0118-0008.
-//
-// This is goopg's aclmask() (postgres/src/backend/utils/adt/acl.c:1389), and
-// it matches grantees exactly the way that function's two loops do:
-//
-//  1. an aclitem whose grantee is `role` itself, OR whose grantee is PUBLIC
-//     (`aidata->ai_grantee == ACL_ID_PUBLIC || aidata->ai_grantee == roleid`),
-//     counts directly;
-//  2. any *other* aclitem counts too when `has_privs_of_role(roleid,
-//     aidata->ai_grantee)` — i.e. privileges reach a role indirectly through
-//     the INHERIT-marked role memberships it holds.
-//
-// Only step 1's direct-grantee half existed before M0134-0163, so
-// `GRANT ... TO PUBLIC` and `GRANT ... TO <group>` both parsed, both landed in
-// relacl, and neither granted anything: the recorded aclitem was keyed under
-// publicPseudoRole / the group's name and the lookup only ever probed the
-// querying role's own key.
-//
-// Locking note: HasPrivsOfRole and RoleOID take c.mu themselves, so the
-// indirect grantees are collected under the read lock and adjudicated after it
-// is dropped. That also mirrors aclmask's own ordering rationale ("we do this
-// in a separate pass to minimize expensive indirect membership tests") — the
-// `privs[priv]` pre-filter below is aclmask's `aidata->ai_privs & remaining`
-// guard, which skips the membership test for aclitems that could not help.
-func (c *InMemory) HasTablePrivilege(relOID uint32, role, priv string) bool {
-	role = strings.ToLower(strings.TrimSpace(role))
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-
-	var indirect []string
-	c.mu.RLock()
-	byRole := c.tableACLs[relOID]
-	if byRole == nil {
-		c.mu.RUnlock()
-		return false
-	}
-	for _, grantee := range [2]string{role, publicPseudoRole} {
-		if privs := byRole[grantee]; privs != nil {
-			if _, ok := privs[priv]; ok {
-				c.mu.RUnlock()
-				return true
-			}
-		}
-	}
-	for grantee, privs := range byRole {
-		if grantee == role || grantee == publicPseudoRole {
-			continue // already checked it
-		}
-		if _, ok := privs[priv]; !ok {
-			continue
-		}
-		indirect = append(indirect, grantee)
-	}
-	c.mu.RUnlock()
-
-	if len(indirect) == 0 || role == "" {
-		return false
-	}
-	memberOid, ok := c.RoleOID(role)
-	if !ok {
-		return false
-	}
-	// Deterministic order: map iteration is randomised, and an unknown
-	// grantee name must never make the answer depend on which entry was
-	// visited first.
-	sort.Strings(indirect)
-	for _, grantee := range indirect {
-		granteeOid, ok := c.RoleOID(grantee)
-		if !ok {
-			continue
-		}
-		if c.HasPrivsOfRole(memberOid, granteeOid) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsOwnerACLRevoked reports whether relOID's owner has had its implicit
-// default ACL touched by an explicit REVOKE. Mirrors the inline check used by
-// MaterializeOwnerACL and relaclTextLockedFor. M0134-0069 bucket 7.
-//
-// It is also true once the owner's aclitem has been materialized (a partial
-// REVOKE from the owner leaves it holding only the remaining privileges):
-// the owner's implicit privileges are then exactly that entry. Before, only a
-// fully emptied entry counted, so after `REVOKE SELECT, INSERT ON t FROM
-// owner` the owner still had every privilege (pg_class_aclcheck never
-// special-cases the owner) — 027_nosuperuser, M0149-0057f.
-func (c *InMemory) IsOwnerACLRevoked(relOID uint32) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
-		return true
-	}
-	_, materialized := c.tableACLs[relOID][aclOwnerRole]
-	return materialized
-}
-
-// HasOwnerPrivilege reports whether relOID's materialized owner ACL entry
-// grants priv. Equivalent to HasTablePrivilege(relOID, aclOwnerRole, priv).
-// M0134-0069 bucket 7.
-//
-// Only the owner's own aclitem and PUBLIC count. The owner entry is kept
-// under the bookkeeping key "postgres", and HasTablePrivilege's indirect step
-// (has_privs_of_role) would let that key — the bootstrap superuser — inherit
-// every other grantee's privileges, so a role GRANTed SELECT made a revoked
-// owner hold SELECT again (027_nosuperuser, M0149-0057f). Privileges the
-// actual owner reaches through its memberships are checked by the caller
-// against the owner's real role.
-func (c *InMemory) HasOwnerPrivilege(relOID uint32, priv string) bool {
-	priv = strings.ToUpper(strings.TrimSpace(priv))
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	byRole := c.tableACLs[relOID]
-	for _, grantee := range [2]string{aclOwnerRole, publicPseudoRole} {
-		if _, ok := byRole[grantee][priv]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// DropTableACL forgets all privileges recorded for relOID. M0118-0008.
-func (c *InMemory) DropTableACL(relOID uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.forgetACLLocked(relOID)
-}
-
-// aclPrivLetter pairs a privilege keyword (as stored upper-cased in tableACLs)
-// with the single letter aclitemout prints for it.
-type aclPrivLetter struct {
-	keyword string
-	letter  byte
-}
-
-// tableACLPrivOrder lists the table privileges in PostgreSQL's canonical
-// aclitemout order for relkind 'r' (the bit order in src/include/utils/acl.h).
-// Rendering grantee privilege sets in this order matches the aclitem[] text
-// PostgreSQL stores in pg_class.relacl, so pg_dump's client-side
-// buildACLCommands re-emits GRANTs byte-identically.
-var tableACLPrivOrder = []aclPrivLetter{
-	{"INSERT", 'a'},
-	{"SELECT", 'r'},
-	{"UPDATE", 'w'},
-	{"DELETE", 'd'},
-	{"TRUNCATE", 'D'},
-	{"REFERENCES", 'x'},
-	{"TRIGGER", 't'},
-	{"MAINTAIN", 'm'},
-}
-
-// sequenceACLPrivOrder lists the sequence privileges (USAGE/SELECT/UPDATE) in
-// the same canonical aclitemout bit order: SELECT('r'), UPDATE('w'), USAGE('U').
-// pg_dump diffs a sequence's relacl against acldefault('s', owner) and re-emits
-// `GRANT … ON SEQUENCE …` for the grantee. DU-002 slice 333.
-var sequenceACLPrivOrder = []aclPrivLetter{
-	{"SELECT", 'r'},
-	{"UPDATE", 'w'},
-	{"USAGE", 'U'},
-}
-
-// ownerTableACLString is the privilege-letter string for the owner's full set
-// of table privileges (every bit in tableACLPrivOrder), i.e. "arwdDxtm". It
-// matches acldefault('r', owner), the baseline pg_dump diffs relacl against, so
-// the owner's own entry produces no GRANT/REVOKE on round-trip.
-const ownerTableACLString = "arwdDxtm"
-
-// ownerSequenceACLString is the owner's full set of sequence privileges, i.e.
-// "rwU". It matches acldefault('s', owner) so the owner's own entry produces no
-// GRANT/REVOKE on round-trip. DU-002 slice 333.
-const ownerSequenceACLString = "rwU"
-
-// publicPseudoRole is the lower-cased name goopg records a GRANT … TO PUBLIC
-// under (PostgreSQL reserves PUBLIC, so no real role can carry this name). It is
-// rendered as the empty grantee in the materialized aclitem[]. DU-002 slice 334.
-// aclWorldDefault reports whether an object class's `acldefault` carries a
-// non-zero world (PUBLIC) default, which is what decides where a PUBLIC
-// aclitem sits in the rendered array. Upstream's switch is
-// `acldefault`, postgres/src/backend/utils/adt/acl.c:804: DATABASE, FUNCTION,
-// LANGUAGE and TYPE have one; TABLE, SEQUENCE, SCHEMA, COLUMN, TABLESPACE,
-// LARGE OBJECT and PARAMETER_ACL do not.
-type aclWorldDefault bool
-
-const (
-	aclHasWorldDefault aclWorldDefault = true
-	aclNoWorldDefault  aclWorldDefault = false
-)
-
-const publicPseudoRole = "public"
-
 // publicSchemaOID / pgDatabaseOwnerRoleOID: PG_PUBLIC_NAMESPACE (2200) and
 // ROLE_PG_DATABASE_OWNER (6171), pg_namespace.dat / pg_authid.dat.
 const (
 	publicSchemaOID        = 2200
 	pgDatabaseOwnerRoleOID = 6171
 )
-
-// schemaACLPrivOrder lists the schema (namespace) privileges in PostgreSQL's
-// canonical aclitemout bit order, taken from ACL_ALL_RIGHTS_STR ("arwdDxtXUCTc…"):
-// USAGE('U') precedes CREATE('C'). pg_dump diffs a namespace's nspacl against
-// acldefault('n', owner) client-side and re-emits `GRANT … ON SCHEMA …`, so
-// projecting the privilege set in this order matches the aclitem[] text PG
-// stores in pg_namespace.nspacl. DU-002 slice 335.
-var schemaACLPrivOrder = []aclPrivLetter{
-	{"USAGE", 'U'},
-	{"CREATE", 'C'},
-}
-
-// ownerSchemaACLString is the privilege-letter string for the owner's full set
-// of schema privileges, i.e. "UC". It matches acldefault('n', owner)
-// (ACL_ALL_RIGHTS_SCHEMA = USAGE|CREATE; schemas grant PUBLIC nothing by
-// default) so the owner's own entry produces no GRANT/REVOKE on round-trip.
-// DU-002 slice 335.
-const ownerSchemaACLString = "UC"
-
-// largeObjectACLPrivOrder lists the large-object privileges in aclitemout
-// order: SELECT ('r') and UPDATE ('w'), ACL_ALL_RIGHTS_LARGEOBJECT.
-var largeObjectACLPrivOrder = []aclPrivLetter{
-	{"SELECT", 'r'},
-	{"UPDATE", 'w'},
-}
-
-// ownerLargeObjectACLString is acldefault('L', owner)'s owner item, "rw".
-const ownerLargeObjectACLString = "rw"
-
-// functionACLPrivOrder lists the function (pg_proc) privileges in PostgreSQL's
-// canonical aclitemout order. A function has a single privilege, EXECUTE('X').
-// pg_dump's getFuncs diffs a routine's proacl against acldefault('f', proowner)
-// client-side in buildACLCommands and re-emits `GRANT … ON FUNCTION …`, so
-// projecting the privilege set in this order matches the aclitem[] text PG
-// stores in pg_proc.proacl. DU-002 slice 345.
-var functionACLPrivOrder = []aclPrivLetter{
-	{"EXECUTE", 'X'},
-}
-
-// ownerFunctionACLString is the privilege-letter string for the owner's full
-// set of function privileges, i.e. "X". The owner half of acldefault('f',
-// owner) is "postgres=X/postgres"; the other half is the implicit PUBLIC
-// EXECUTE grant ("=X/postgres"), which the function GRANT recorder seeds
-// explicitly so a materialized proacl reproduces both default entries. DU-002
-// slice 345.
-const ownerFunctionACLString = "X"
-
-// typeACLPrivOrder lists the type/domain (pg_type) privileges in PostgreSQL's
-// canonical aclitemout order. A type has a single privilege, USAGE('U').
-// pg_dump's getTypes diffs a type's typacl against acldefault('T', typowner)
-// client-side in buildACLCommands and re-emits `GRANT … ON TYPE …`, so
-// projecting the privilege set in this order matches the aclitem[] text PG
-// stores in pg_type.typacl. M0119-0004-ACLHEAP.
-var typeACLPrivOrder = []aclPrivLetter{
-	{"USAGE", 'U'},
-}
-
-// ownerTypeACLString is the privilege-letter string for the owner's full set of
-// type privileges, i.e. "U". The owner half of acldefault('T', owner) is
-// "postgres=U/postgres"; the other half is the implicit PUBLIC USAGE grant
-// ("=U/postgres"), which the type GRANT recorder seeds explicitly so a
-// materialized typacl reproduces both default entries — structurally identical
-// to the function EXECUTE default (ownerFunctionACLString). M0119-0004-ACLHEAP.
-const ownerTypeACLString = "U"
-
-// foreignServerACLPrivOrder lists the foreign-server (pg_foreign_server)
-// privileges in PostgreSQL's canonical aclitemout order. A foreign server has
-// a single privilege, USAGE('U'). pg_dump's getForeignServers diffs a server's
-// srvacl against acldefault('S', srvowner) client-side in buildACLCommands and
-// re-emits `GRANT … ON FOREIGN SERVER …`, so projecting the privilege set in
-// this order matches the aclitem[] text PG stores in pg_foreign_server.srvacl.
-// DU-002 slice 427.
-var foreignServerACLPrivOrder = []aclPrivLetter{
-	{"USAGE", 'U'},
-}
-
-// ownerForeignServerACLString is the privilege-letter string for the owner's
-// full set of foreign-server privileges, i.e. "U". Unlike a function/type, a
-// foreign server's world default is ACL_NO_RIGHTS (acldefault('S', owner) =
-// "{postgres=U/postgres}" — PUBLIC gets nothing), so the FOREIGN SERVER GRANT
-// recorder does NOT seed an implicit PUBLIC entry — the owner-only default
-// mirrors ownerSchemaACLString/ownerTableACLString, not the dual owner+PUBLIC
-// shape of ownerFunctionACLString/ownerTypeACLString. DU-002 slice 427.
-const ownerForeignServerACLString = "U"
-
-// ForeignServerACLText renders the materialized pg_foreign_server.srvacl text
-// for the foreign server identified by srvOID, or "" (SQL NULL) when no
-// privileges have been granted away. Foreign servers share the OID-keyed ACL
-// store with relations, schemas, routines, and types (goopg mints foreign-
-// server OIDs from the same nextOID counter, so there is no collision).
-// pg_dump's getForeignServers diffs srvacl against acldefault('S', srvowner)
-// client-side in buildACLCommands, so projecting the correct aclitem[] text is
-// sufficient for the `GRANT … ON FOREIGN SERVER …` round-trip. DU-002 slice 427.
-func (c *InMemory) ForeignServerACLText(srvOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(srvOID, foreignServerACLPrivOrder, ownerForeignServerACLString, aclNoWorldDefault, owner...)
-}
-
-// foreignDataWrapperACLPrivOrder lists the foreign-data-wrapper
-// (pg_foreign_data_wrapper) privileges in PostgreSQL's canonical aclitemout
-// order. Like a foreign server, an FDW has a single privilege, USAGE('U')
-// (ACL_ALL_RIGHTS_FDW == ACL_USAGE, acl.h) — projecting the privilege set in
-// this order matches the aclitem[] text PG stores in
-// pg_foreign_data_wrapper.fdwacl. DU-002 slice 428.
-var foreignDataWrapperACLPrivOrder = []aclPrivLetter{
-	{"USAGE", 'U'},
-}
-
-// ownerForeignDataWrapperACLString is the privilege-letter string for the
-// owner's full set of foreign-data-wrapper privileges, i.e. "U". An FDW's
-// world default is ACL_NO_RIGHTS (acldefault('F', owner) =
-// "{postgres=U/postgres}" — PUBLIC gets nothing, same as OBJECT_FOREIGN_SERVER
-// right below OBJECT_FDW in acl.c's acldefault switch), so the FOREIGN DATA
-// WRAPPER GRANT recorder does NOT seed an implicit PUBLIC entry — mirrors
-// ownerForeignServerACLString. DU-002 slice 428.
-const ownerForeignDataWrapperACLString = "U"
-
-// ForeignDataWrapperACLText renders the materialized
-// pg_foreign_data_wrapper.fdwacl text for the FDW identified by fdwOID, or ""
-// (SQL NULL) when no privileges have been granted away. FDWs share the
-// OID-keyed ACL store with relations, schemas, routines, types, and foreign
-// servers (goopg mints FDW OIDs from the same nextOID counter, so there is no
-// collision). pg_dump's getForeignDataWrappers diffs fdwacl against
-// acldefault('F', fdwowner) client-side in buildACLCommands, so projecting
-// the correct aclitem[] text is sufficient for the `GRANT … ON FOREIGN DATA
-// WRAPPER …` round-trip. DU-002 slice 428.
-func (c *InMemory) ForeignDataWrapperACLText(fdwOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(fdwOID, foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString, aclNoWorldDefault, owner...)
-}
-
-// databaseACLPrivOrder lists the database (pg_database) privileges in
-// PostgreSQL's canonical aclitemout bit order: CREATE('C'), TEMPORARY('T'),
-// CONNECT('c') (ACL_ALL_RIGHTS_DATABASE, acl.h). pg_dump's getDatabases diffs
-// datacl against acldefault('d', datdba) client-side in buildACLCommands, so
-// projecting the privilege set in this order matches the aclitem[] text PG
-// stores in pg_database.datacl. M0119-0004-ACLHEAP (datacl half).
-var databaseACLPrivOrder = []aclPrivLetter{
-	{"CREATE", 'C'},
-	{"TEMPORARY", 'T'},
-	{"CONNECT", 'c'},
-}
-
-// ownerDatabaseACLString is the privilege-letter string for the owner's full
-// set of database privileges, i.e. "CTc". Unlike a type/function (whose
-// world default equals the owner default), a database's world_default is
-// ACL_CREATE_TEMP | ACL_CONNECT — PUBLIC gets TEMPORARY+CONNECT but NOT
-// CREATE — so the DATABASE GRANT recorder seeds PUBLIC's reduced default
-// explicitly rather than reusing this owner string. M0119-0004-ACLHEAP
-// (datacl half).
-const ownerDatabaseACLString = "CTc"
-
-// DatabaseACLText renders the materialized pg_database.datacl text for the
-// database identified by dbOID, or "" (SQL NULL) when no privileges have been
-// granted away. Databases share the OID-keyed ACL store with relations,
-// schemas, routines, types, and foreign objects (goopg mints database OIDs
-// from a disjoint range at initdb, so there is no collision). pg_dump's
-// getDatabases diffs datacl against acldefault('d', datdba) client-side in
-// buildACLCommands, so projecting the correct aclitem[] text is the renderer
-// half of the `GRANT … ON DATABASE …` round-trip; the GRANT path must
-// additionally re-sync this text into the heap-backed pg_database row
-// (M0119-0004-ACLHEAP, pg_database is a SHARED catalog — a single relfilenode,
-// not duplicated per connected database like pg_type/pg_attribute).
-func (c *InMemory) DatabaseACLText(dbOID uint32) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(dbOID, databaseACLPrivOrder, ownerDatabaseACLString, aclHasWorldDefault, c.databaseOwnerNameLocked(dbOID))
-}
 
 func (c *InMemory) databaseOwnerNameLocked(dbOID uint32) string {
 	for name, oid := range c.databaseOIDsLocked() {
@@ -19466,393 +18587,11 @@ func (c *InMemory) DatabaseOwnerName(dbOID uint32) string {
 	return c.databaseOwnerNameLocked(dbOID)
 }
 
-// attrACLKey identifies one table column for column-level (pg_attribute.attacl)
-// privilege tracking: the owning relation's OID plus the column's 1-based
-// attribute number. Real table OIDs routinely exceed 2^16, so a packed
-// (relOID<<16 | attnum) uint32 would overflow — a struct key is used instead.
-// M0119-0004-ACLHEAP (attacl half).
-type attrACLKey struct {
-	relOID uint32
-	attNum int16
-}
-
-// attrACLPrivOrder lists the column (pg_attribute.attacl) privileges in
-// PostgreSQL's canonical aclitemout bit order. Column-level GRANT supports only
-// the subset INSERT(a)/SELECT(r)/UPDATE(w)/REFERENCES(x) — the remaining table
-// privilege letters (DELETE/TRUNCATE/TRIGGER/MAINTAIN) never appear in attacl.
-// Unlike a table/type/function there is NO owner-default privilege string: a
-// column's acldefault('c', owner) is empty, so attacl renders grantees only
-// (AttrACLText). M0119-0004-ACLHEAP.
-var attrACLPrivOrder = []aclPrivLetter{
-	{"INSERT", 'a'},
-	{"SELECT", 'r'},
-	{"UPDATE", 'w'},
-	{"REFERENCES", 'x'},
-}
-
-// relaclTextLocked renders the materialized pg_class.relacl text — an aclitem[]
-// array literal such as `{postgres=arwdDxtm/postgres,grantee_role=r/postgres}` —
-// for relOID from the in-memory GRANT store, or "" (SQL NULL) when no
-// privileges have been granted away. PostgreSQL leaves relacl NULL until the
-// first GRANT, at which point it materializes the array with the owner's full
-// default privileges first (grantor = owner), followed by each grantee's
-// entry. goopg has the single bootstrap superuser "postgres" (OID 10) as every
-// table's owner and grantor, so the owner entry and each grantor are
-// "postgres". Grantee roles are emitted in a stable (sorted) order so the
-// projection is deterministic. Caller must hold c.mu (read or write).
-//
-// DU-002 slice 331 (GRANT/ACL relacl round-trip in pg_dump). pg_dump's
-// getTables selects c.relacl directly and parses the aclitem[] text
-// client-side in buildACLCommands (src/bin/pg_dump/dumputils.c) — no
-// server-side aclexplode/aclitemout is involved — so projecting the correct
-// text is sufficient for the round-trip.
-func (c *InMemory) relaclTextLocked(relOID uint32, owner ...string) string {
-	return c.relaclTextLockedFor(relOID, tableACLPrivOrder, ownerTableACLString, aclNoWorldDefault, owner...)
-}
-
-// RelaclText renders the materialized pg_class.relacl text for the table
-// identified by relOID, or "" (SQL NULL) when no privileges have been granted
-// away. Exported for callers outside the virtual pg_class row builder (which
-// calls relaclTextLocked directly while already holding c.mu), such as tests
-// that need to inspect relacl without executing a full pg_class SELECT.
-func (c *InMemory) RelaclText(relOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLocked(relOID, owner...)
-}
-
-// SequenceRelaclText is RelaclText for a sequence (relkind 'S'), rendered with
-// the sequence privilege order and owner default (relaclTextLockedSeq). Used by
-// the pg_class heap row builder (M0149-0001g slice 12).
-func (c *InMemory) SequenceRelaclText(relOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedSeq(relOID, owner...)
-}
-
-// relaclTextLockedSeq is relaclTextLocked for a sequence (relkind 'S'): it
-// renders with the sequence privilege order (USAGE/SELECT/UPDATE) and the
-// sequence owner-default string "rwU", which is what pg_dump diffs against via
-// acldefault('s', owner). DU-002 slice 333. Caller must hold c.mu.
-func (c *InMemory) relaclTextLockedSeq(relOID uint32, owner ...string) string {
-	return c.relaclTextLockedFor(relOID, sequenceACLPrivOrder, ownerSequenceACLString, aclNoWorldDefault, owner...)
-}
-
-// NamespaceACLText renders the materialized pg_namespace.nspacl text for the
-// schema identified by schemaOID, or "" (SQL NULL) when no privileges have been
-// granted away. Schemas share the OID-keyed ACL store with relations (goopg
-// mints schema OIDs from the same nextOID counter, so there is no collision),
-// and pg_dump diffs nspacl against acldefault('n', owner) client-side in
-// buildACLCommands, so projecting the correct aclitem[] text is sufficient for
-// the `GRANT … ON SCHEMA …` round-trip. DU-002 slice 335.
-func (c *InMemory) NamespaceACLText(schemaOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(schemaOID, schemaACLPrivOrder, ownerSchemaACLString, aclNoWorldDefault, owner...)
-}
-
-// ProcACLText renders the materialized pg_proc.proacl text for the routine
-// identified by procOID, or "" (SQL NULL) when no privileges have been granted
-// away. Routines share the OID-keyed ACL store with relations and schemas
-// (goopg mints routine OIDs from a disjoint range, so there is no collision).
-// A function's acldefault is "{=X/postgres,postgres=X/postgres}" — owner AND
-// PUBLIC both hold EXECUTE — so the function GRANT recorder seeds the PUBLIC
-// entry explicitly and the owner entry is supplied here by ownerFunctionACLString
-// (the owner branch of relaclTextLockedFor). pg_dump's getFuncs diffs proacl
-// against acldefault('f', proowner) client-side in buildACLCommands, so
-// projecting the correct aclitem[] text is sufficient for the
-// `GRANT … ON FUNCTION …` round-trip. DU-002 slice 345.
-func (c *InMemory) ProcACLText(procOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(procOID, functionACLPrivOrder, ownerFunctionACLString, aclHasWorldDefault, owner...)
-}
-
-// TypeACLText renders the materialized pg_type.typacl text for the type/domain
-// identified by typeOID, or "" (SQL NULL) when no privileges have been granted
-// away. Types share the OID-keyed ACL store with relations, schemas, and
-// routines (goopg mints type OIDs from a disjoint range, so there is no
-// collision). A type's acldefault('T', owner) is "{=U/owner,owner=U/owner}" —
-// owner AND PUBLIC both hold USAGE — so the type GRANT recorder seeds the PUBLIC
-// entry explicitly and the owner entry is supplied here by ownerTypeACLString
-// (the owner branch of relaclTextLockedFor), exactly as ProcACLText does for the
-// function EXECUTE default. pg_dump's getTypes diffs typacl against
-// acldefault('T', typowner) client-side in buildACLCommands, so projecting the
-// correct aclitem[] text is the renderer half of the `GRANT … ON TYPE …`
-// round-trip; the GRANT path must additionally re-sync this text into the
-// heap-backed pg_type row (M0119-0004-ACLHEAP, see design 0119-0004).
-func (c *InMemory) TypeACLText(typeOID uint32, owner ...string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(typeOID, typeACLPrivOrder, ownerTypeACLString, aclHasWorldDefault, owner...)
-}
-
-// AttrACLText renders the materialized pg_attribute.attacl text for the column
-// identified by (relOID, attNum), or "" (SQL NULL) when no column-level
-// privilege has been granted away. Unlike relacl/typacl/proacl, a column's
-// acldefault('c', owner) is EMPTY — the owner and PUBLIC hold no implicit
-// column privilege — so attacl has no leading owner aclitem and no implicit
-// PUBLIC entry: it renders the grantees only, in grant order, and returns to
-// NULL once the last column privilege is revoked. This is the column analogue of
-// TypeACLText; pg_dump's getTableAttrs selects attacl directly and diffs it
-// against the empty default client-side in buildACLCommands, re-emitting
-// `GRANT <priv>(<col>) ON TABLE … TO …`, so projecting the correct aclitem[]
-// text is the renderer half of the column-GRANT round-trip (the GRANT path must
-// additionally re-sync this text into the heap-backed pg_attribute row).
-// M0119-0004-ACLHEAP (attacl half).
-func (c *InMemory) AttrACLText(relOID uint32, attNum int16) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	key := attrACLKey{relOID: relOID, attNum: attNum}
-	byRole := c.attrACLs[key]
-	if len(byRole) == 0 {
-		return "" // NULL attacl — empty acldefault, so pg_dump emits no column GRANT
-	}
-	// Render grantees in grant order (the order roles first appeared in a column
-	// GRANT), matching PostgreSQL's append semantics for the aclitem[] array. Fall
-	// back to a sorted snapshot only for any role present in byRole but missing
-	// from the order list (defensive — never silently drop a grant).
-	roles := make([]string, 0, len(byRole))
-	seen := make(map[string]bool, len(byRole))
-	for _, role := range c.attrACLOrder[key] {
-		if seen[role] {
-			continue
-		}
-		if _, ok := byRole[role]; !ok {
-			continue // stale order entry (role fully revoked)
-		}
-		seen[role] = true
-		roles = append(roles, role)
-	}
-	var missing []string
-	for role := range byRole {
-		if seen[role] {
-			continue
-		}
-		missing = append(missing, role)
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		roles = append(roles, missing...)
-	}
-	var items []string
-	for _, role := range roles {
-		letters := renderACLLetters(byRole[role], attrACLPrivOrder)
-		if letters == "" {
-			continue // role holds only non-column privileges
-		}
-		// PUBLIC renders as an empty grantee ("=<privs>/grantor"); a mixed-case
-		// role restores its original spelling; an unsafe name is double-quoted —
-		// identical to relaclTextLockedFor's grantee handling.
-		grantee := role
-		if grantee == publicPseudoRole {
-			grantee = ""
-		} else if disp, ok := c.roleACLDisplay[role]; ok {
-			grantee = disp
-		}
-		// The grantor defaults to the object owner absent an explicit stamp —
-		// identical fallback to relaclTextLockedFor's grantor handling.
-		// M0119-0004-ACLHEAP (attacl grantor half).
-		grantor := aclOwnerRole
-		if g, ok := c.attrACLGrantor[key][role]; ok && g != "" {
-			grantor = g
-		}
-		if disp, ok := c.roleACLDisplay[grantor]; ok {
-			grantor = disp
-		}
-		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
-	}
-	return aclitem.Array(items)
-}
-
-// relaclTextLockedFor is the object-type-agnostic core of relaclTextLocked: it
-// renders the materialized aclitem[] for relOID using the given privilege order
-// and owner-default privilege-letter string. Caller must hold c.mu.
-func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter, ownerString string,
-	worldDefault aclWorldDefault, ownerRole ...string) string {
-	byRole := c.tableACLs[relOID]
-	// The owner's name: the store keeps the owner's own entry and its grants
-	// under the key "postgres", whoever the owner is. M0146-0161.
-	ownerName, ownerNamed := c.aclOwnerDisplay[relOID]
-	if len(ownerRole) > 0 && ownerRole[0] != "" {
-		ownerName, ownerNamed = ownerRole[0], true
-	}
-	if items, ok := c.aclItems[relOID]; ok {
-		if !ownerNamed {
-			ownerName = aclOwnerRole
-		}
-		return renderExactACL(items, ownerName, privOrder)
-	}
-	if len(byRole) == 0 {
-		if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
-			// Owner revoked all of its implicit default privileges
-			// (REVOKE ALL … FROM owner): PostgreSQL stores a non-NULL empty
-			// aclitem array {} and pg_dump emits a bare `REVOKE ALL …`. DU-002
-			// slice 341. relACLOwnerRevoked also covers revoking every grantee
-			// of a multi-default object (function owner + PUBLIC) in one
-			// statement, which empties the array with a non-owner last revoke
-			// so relACLEmptied stays unset. DU-002 slice 347.
-			return "{}"
-		}
-		return "" // NULL relacl — matches acldefault, pg_dump emits no GRANT
-	}
-	// The owner aclitem is normally listed first. PostgreSQL leaves relacl NULL
-	// while the owner holds its implicit default set, rendering "postgres=<full>"
-	// once any grant materializes the array. An owner-side REVOKE materializes an
-	// explicit owner entry with a reduced privilege set (DU-002 slice 340); when
-	// present, render the owner's actual remaining privileges instead of the
-	// constant default, and skip the owner in the grantee loop below.
-	//
-	// When the owner has been zeroed by a full REVOKE ALL (relACLEmptied set) and
-	// a later GRANT to a grantee re-materialized the array, the owner is absent
-	// entirely: PostgreSQL stores `{grantee=…/postgres}` with no owner entry, and
-	// pg_dump diffs that against acldefault to re-emit the owner's `REVOKE ALL …`.
-	// Suppress the leading owner entry in that case. DU-002 slice 344.
-	var items []string
-	// acldefault() writes the world (PUBLIC) aclitem BEFORE the owner's, but
-	// ONLY for the object classes whose world default is non-zero
-	// (`acldefault`, postgres/src/backend/utils/adt/acl.c:804 — DATABASE
-	// CONNECT|TEMP, FUNCTION EXECUTE, LANGUAGE USAGE, TYPE USAGE). For every
-	// other class the world default is ACL_NO_RIGHTS, so a PUBLIC entry can
-	// only come from an explicit GRANT, and `aclupdate` (same file) APPENDS a
-	// new grantee to the end of the array without sorting — PUBLIC is then an
-	// ordinary grantee in grant order.
-	//
-	// Measured against PG 18.3 on a private cluster, same statement order:
-	//   table    {postgres=arwdDxtm/postgres,bob=r/postgres,=r/postgres}
-	//   database {=Tc/postgres,postgres=CTc/postgres,bob=c/postgres}
-	// aclitem[] is visible text that pg_dump compares, so hoisting PUBLIC for
-	// a table would be a new divergence, not a fix.
-	if publicPrivs := byRole[publicPseudoRole]; worldDefault && len(publicPrivs) > 0 {
-		if letters := renderACLLetters(publicPrivs, privOrder); letters != "" {
-			grantor := aclOwnerRole
-			if g, ok := c.tableACLGrantor[relOID][publicPseudoRole]; ok && g != "" {
-				grantor = g
-			}
-			if disp, ok := c.roleACLDisplay[grantor]; ok {
-				grantor = disp
-			}
-			items = append(items, "="+letters+"/"+aclQuoteName(grantor))
-		}
-	}
-	if !c.relACLEmptied[relOID] && !c.relACLOwnerRevoked[relOID] {
-		ownerLetters := ownerString
-		if ownerPrivs, ok := byRole[aclOwnerRole]; ok {
-			ownerLetters = renderACLLetters(ownerPrivs, privOrder)
-		}
-		owner := aclOwnerRole
-		if ownerNamed {
-			owner = aclQuoteName(ownerName)
-		}
-		items = append(items, owner+"="+ownerLetters+"/"+owner)
-	}
-	// Render grantees in grant order (the order roles first appeared in a GRANT),
-	// matching PostgreSQL's append semantics for pg_class.relacl — NOT alphabetical
-	// order. tableACLOrder is the authoritative sequence; fall back to a sorted
-	// snapshot only if the order list is somehow out of sync with byRole (defensive,
-	// e.g. a role present in byRole but missing from the list), so every grantee is
-	// still emitted deterministically. DU-002 slice 354.
-	roles := make([]string, 0, len(byRole))
-	seen := make(map[string]bool, len(byRole))
-	for _, role := range c.tableACLOrder[relOID] {
-		if role == aclOwnerRole || seen[role] {
-			continue
-		}
-		if role == publicPseudoRole && worldDefault {
-			continue // already rendered as acldefault's leading world item
-		}
-		if _, ok := byRole[role]; !ok {
-			continue // stale order entry (role fully revoked)
-		}
-		seen[role] = true
-		roles = append(roles, role)
-	}
-	// Append any grantees present in byRole but missing from the order list
-	// (defensive — should not happen, but never silently drop a grant). They go
-	// in sorted order for determinism.
-	var missing []string
-	for role := range byRole {
-		if role == aclOwnerRole || seen[role] {
-			continue
-		}
-		if role == publicPseudoRole && worldDefault {
-			continue // already rendered as acldefault's leading world item
-		}
-		missing = append(missing, role)
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		roles = append(roles, missing...)
-	}
-	for _, role := range roles {
-		privs := byRole[role]
-		if len(privs) == 0 {
-			continue
-		}
-		letters := renderACLLetters(privs, privOrder)
-		if letters == "" {
-			continue
-		}
-		// PUBLIC is a pseudo-role: PostgreSQL stores its grant with an empty
-		// grantee in the aclitem ("=<privs>/postgres"), and pg_dump's
-		// buildACLCommands renders an empty grantee as the keyword PUBLIC.
-		// goopg records the grant under the reserved role name "public" (no real
-		// role may be named that), so map it back to the empty grantee here.
-		// DU-002 slice 334.
-		grantee := role
-		if grantee == publicPseudoRole {
-			grantee = ""
-		} else if disp, ok := c.roleACLDisplay[role]; ok {
-			// Restore the original-case spelling so a quoted mixed-case role
-			// renders its true name in the aclitem (PostgreSQL stores the
-			// role's actual name, not a case-folded one). DU-002 slice 337.
-			grantee = disp
-		}
-		// A grantee name with characters outside [A-Za-z0-9_] (e.g. a hyphen, a
-		// space, or a multibyte char) must be double-quoted in the aclitem text,
-		// exactly as PostgreSQL's aclitemout/putid renders it, or pg_dump's getid
-		// parser stops at the first unsafe char and mis-reads the grantee. The
-		// empty PUBLIC grantee and the all-alnum common case are returned
-		// unchanged. DU-002 slice 336.
-		grantor := aclOwnerRole
-		if g, ok := c.tableACLGrantor[relOID][role]; ok && g != "" {
-			grantor = g
-		}
-		if ownerNamed && grantor == aclOwnerRole {
-			grantor = ownerName
-		}
-		if disp, ok := c.roleACLDisplay[grantor]; ok {
-			grantor = disp
-		}
-		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
-	}
-	return aclitem.Array(items)
-}
-
 // aclOwnerRole is the lower-cased name of the object owner in goopg's single
 // bootstrap-superuser model. The owner aclitem is always listed first in a
 // materialized relacl/nspacl and, absent an explicit owner-side REVOKE, renders
 // the owner's full default privilege set. DU-002 slice 340.
 const aclOwnerRole = "postgres"
-
-// renderACLLetters renders a privilege set as the aclitemout letter string in
-// the given canonical bit order, appending "*" after each privilege held WITH
-// GRANT OPTION (DU-002 slice 332). Privileges absent from privOrder are skipped.
-func renderACLLetters(privs map[string]bool, privOrder []aclPrivLetter) string {
-	var letters strings.Builder
-	for _, p := range privOrder {
-		if withGrantOpt, ok := privs[p.keyword]; ok {
-			letters.WriteByte(p.letter)
-			if withGrantOpt {
-				letters.WriteByte('*')
-			}
-		}
-	}
-	return letters.String()
-}
-
-// aclQuoteName is putid (acl.c).
-func aclQuoteName(s string) string { return aclitem.Putid(s) }
 
 // RegisterCompatObject records a noop-created object (e.g. CREATE CONVERSION as noop).
 // Used so that DROP X (without IF EXISTS) can succeed when CREATE X was also a noop.
@@ -22963,9 +21702,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	}
 	c.noteTable(ns, k)
 	delete(ns.tables, k)
-	delete(c.tableACLs, tbl.OID) // forget any granted privileges (M0118-0008)
-	delete(c.tableACLOrder, tbl.OID)
-	delete(c.aclItems, tbl.OID)
+	c.forgetACLLocked(ObjectACLKey(resolveDBOid(dbOid), tbl.OID))
 	return nil
 }
 
@@ -22997,9 +21734,7 @@ func (c *InMemory) DropSessionTempObjects(owner string, dbOid ...uint32) int {
 			delete(ns.byTable, tbl.OID)
 		}
 		delete(ns.tables, k)
-		delete(c.tableACLs, tbl.OID)
-		delete(c.tableACLOrder, tbl.OID)
-		delete(c.aclItems, tbl.OID)
+		c.forgetACLLocked(ObjectACLKey(resolveDBOid(dbOid), tbl.OID))
 	}
 	return len(victims)
 }
@@ -23761,20 +22496,20 @@ func (c *InMemory) TableACLChangeXID(oid uint32) storage.TransactionID {
 	return storage.TransactionID(c.tableACLChangeXID[oid])
 }
 
-// ClaimACLChange makes xid the writer of object oid's ACL and returns 0, or,
+// ClaimACLChange makes xid the writer of the ACL k and returns 0, or,
 // when running says the last writer is another transaction still in progress,
 // returns that one's XID. PG's lock here is the catalog tuple's xmax.
 // M0146-0161a.
-func (c *InMemory) ClaimACLChange(oid, xid uint32, running func(xid uint32) bool) uint32 {
+func (c *InMemory) ClaimACLChange(k ACLKey, xid uint32, running func(xid uint32) bool) uint32 {
 	c.tableACLChangeXIDMu.Lock()
 	defer c.tableACLChangeXIDMu.Unlock()
-	if prev := c.aclWriterXID[oid]; prev != 0 && prev != xid && running(prev) {
+	if prev := c.aclWriterXID[k]; prev != 0 && prev != xid && running(prev) {
 		return prev
 	}
 	if c.aclWriterXID == nil {
-		c.aclWriterXID = make(map[uint32]uint32)
+		c.aclWriterXID = make(map[ACLKey]uint32)
 	}
-	c.aclWriterXID[oid] = xid
+	c.aclWriterXID[k] = xid
 	return 0
 }
 
@@ -24295,6 +23030,7 @@ func (c *InMemory) SetEnumOwner(name string, ownerOID uint32, dbOid ...uint32) b
 	if !ok {
 		return false
 	}
+	c.changeACLOwnerLocked(ObjectACLKey(et.DBOid, et.OID), et.OwnerOrDefault(), ownerOID)
 	et.Owner = ownerOID
 	return true
 }
@@ -24339,6 +23075,7 @@ func (c *InMemory) SetCompositeTypeOwner(name string, ownerOID uint32, dbOid ...
 	if !ok {
 		return false
 	}
+	c.changeACLOwnerLocked(ObjectACLKey(ct.DBOid, ct.OID), ct.OwnerOrDefault(), ownerOID)
 	ct.Owner = ownerOID
 	return true
 }
@@ -24382,6 +23119,7 @@ func (c *InMemory) SetRangeTypeOwner(name string, ownerOID uint32, dbOid ...uint
 	if !ok {
 		return false
 	}
+	c.changeACLOwnerLocked(ObjectACLKey(rt.DBOid, rt.OID), rt.OwnerOrDefault(), ownerOID)
 	rt.Owner = ownerOID
 	return true
 }
@@ -25808,6 +24546,7 @@ func (c *InMemory) SetDomainOwner(name string, ownerOID uint32, dbOid ...uint32)
 	if !ok {
 		return false
 	}
+	c.changeACLOwnerLocked(ObjectACLKey(d.DBOid, d.OID), d.OwnerOrDefault(), ownerOID)
 	d.Owner = ownerOID
 	return true
 }

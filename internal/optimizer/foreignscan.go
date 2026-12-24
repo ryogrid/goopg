@@ -54,7 +54,7 @@ type ForeignScan struct {
 	LockParentOID         uint32
 	SkipIfVanished        bool
 	InheritParentOID      uint32
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
 	// none of its columns.
@@ -213,14 +213,32 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		return func() {}
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	restoreScope := hideStatementScope(cat)
 	restoreUsage := ignoreSchemaUsage(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
-		st.viewOwner, st.viewOwnerSet = "", false
+		st.viewOwner, st.viewOwnerSet = 0, false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier; restoreUsage() }
+	return func() {
+		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
+		restoreScope()
+		restoreUsage()
+	}
+}
+
+// hideStatementScope hides the CTEs and columns of the statement until the
+// returned function is called. The query of a view was parsed alone, and a name
+// in it never means one of the statement that uses the view.
+func hideStatementScope(cat catalog.Catalog) func() {
+	st := planStateOf(cat)
+	if st == nil {
+		return func() {}
+	}
+	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
+	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
+	return func() { st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a
@@ -259,9 +277,10 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	// The conditions of a security barrier come first, whatever their cost.
 	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
-		len(rv.Columns) > len(view.Columns) {
+		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
+	cat = ViewCatalog(cat, view)
 	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
 			return false
