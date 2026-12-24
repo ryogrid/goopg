@@ -3,14 +3,14 @@ package testport
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/cluster"
 )
 
-// lockedByJoin starts a server with two tables that are large enough for a parallel
-// scan, and returns how many rows of the table big a statement locks.
-func lockedByJoin(t *testing.T, name string) (locked func(sql string) int) {
+// largeTables starts a server with two tables that are large enough for a parallel scan.
+func largeTables(t *testing.T, name string) *sql.DB {
 	t.Helper()
 	c := newCluster(t, name)
 	if err := c.Init(); err != nil {
@@ -39,6 +39,13 @@ func lockedByJoin(t *testing.T, name string) (locked func(sql string) int) {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
+	return db
+}
+
+// lockedByJoin returns how many rows of the table big a statement locks.
+func lockedByJoin(t *testing.T, name string) (locked func(sql string) int) {
+	t.Helper()
+	db := largeTables(t, name)
 	return func(stmt string) int {
 		t.Helper()
 		tx, err := db.BeginTx(context.Background(), &sql.TxOptions{})
@@ -108,5 +115,62 @@ func TestPort_LockRowsWithSublinkInJoin(t *testing.T) {
 	}
 	if want := "(2,2) (3,3)"; got != want {
 		t.Errorf("rows %s, want %s", got, want)
+	}
+}
+
+// TestPort_ChangeByJoinOfLargeTables: the plan of an UPDATE or DELETE is not parallel
+// either, and its rows bring their ctid.
+func TestPort_ChangeByJoinOfLargeTables(t *testing.T) {
+	db := largeTables(t, "changebyjoin")
+	for _, c := range []struct {
+		sql      string
+		parallel bool
+	}{
+		{"SELECT count(*) FROM big2", true},
+		{"SELECT count(*) FROM big2 s JOIN big b USING (a) WHERE s.a <= 5", true},
+		{"UPDATE big b SET c = 'y' FROM big2 s WHERE b.a = s.a AND s.a <= 5", false},
+		{"UPDATE big SET c = (SELECT max(c) FROM big2) WHERE a < 5", false},
+		{"DELETE FROM big b USING big2 s WHERE b.a = s.a AND s.a <= 5", false},
+		{"DELETE FROM big WHERE a IN (SELECT a FROM big2 WHERE c = 'z')", false},
+		{"MERGE INTO big b USING (SELECT * FROM big2 WHERE a <= 5) s ON b.a = s.a WHEN MATCHED THEN UPDATE SET c = 'y'", false},
+		{"INSERT INTO big SELECT s.* FROM big b JOIN big2 s ON b.a = s.a WHERE s.a <= 5", false},
+		{"INSERT INTO big VALUES ((SELECT count(*) FROM big2), '')", false},
+		{"WITH w AS (INSERT INTO big VALUES (1, '') RETURNING a) SELECT count(*) FROM big2", false},
+		{"WITH w AS (SELECT count(*) AS n FROM big2) UPDATE big SET c = 'y' FROM w WHERE a = n", false},
+	} {
+		rows, err := db.Query("EXPLAIN " + c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		gather := false
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			gather = gather || strings.Contains(line, "Gather")
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if gather != c.parallel {
+			t.Errorf("the plan is parallel: %v, want %v: %s", gather, c.parallel, c.sql)
+		}
+	}
+	for _, c := range []struct {
+		sql  string
+		rows int64
+	}{
+		{"UPDATE big b SET c = 'y' FROM big2 s WHERE b.a = s.a AND s.a <= 5", 5},
+		{"DELETE FROM big b USING big2 s WHERE b.a = s.a AND b.a <= 100 AND s.a % 20 = 0", 5},
+		{"UPDATE big b SET c = s.c FROM big2 s WHERE b.a = s.a", 11995},
+	} {
+		r, err := db.Exec(c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		if n, _ := r.RowsAffected(); n != c.rows {
+			t.Errorf("%d rows, want %d: %s", n, c.rows, c.sql)
+		}
 	}
 }

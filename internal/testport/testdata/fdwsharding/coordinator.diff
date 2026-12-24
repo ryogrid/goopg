@@ -5,88 +5,6 @@
 -        Output: g.g, (g.g % 200), chr((65 + (g.g % 5))), ('01-01-2026'::date + (g.g % 365)), (g.g % 977)
 +        Output: g
          Function Call: generate_series(0, 1999)
-#### 110 traffic
-# SELECT tableoid::regclass, count(*) FROM ev GROUP BY 1 ORDER BY 1;
- ev_a1|61
- ev_a2|61
- ev_b1|60
- ev_b2|62
- ev_c1|60
- ev_c2|61
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM public.ev_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM public.ev_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT NULL FROM public.ev_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT NULL FROM public.ev_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT NULL FROM public.ev_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
-#### 111 traffic
-# SELECT tableoid::regclass, count(*) FROM ev2 GROUP BY 1 ORDER BY 1;
- ev2_a1|61
- ev2_a2|61
- ev2_b1|60
- ev2_b2|62
- ev2_c1|60
- ev2_c2|61
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev2_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM public.ev2_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM public.ev2_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT NULL FROM public.ev2_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT NULL FROM public.ev2_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT NULL FROM public.ev2_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
 #### 128 analyze
 # ANALYZE;
  
@@ -1943,10 +1861,10 @@
 +s1 < prepare: DECLARE c1 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
- s1 < CLOSE c1
 +s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s1 < bind: 
 +s1 < FETCH 100 FROM c4
+ s1 < CLOSE c1
 +s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -1954,10 +1872,10 @@
 +s2 < prepare: DECLARE c2 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
- s2 < CLOSE c2
 +s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s2 < bind: 
 +s2 < FETCH 100 FROM c5
+ s2 < CLOSE c2
 +s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -1965,10 +1883,10 @@
 +s3 < prepare: DECLARE c3 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
- s3 < CLOSE c3
 +s3 < prepare: DECLARE c6 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s3 < bind: 
 +s3 < FETCH 100 FROM c6
+ s3 < CLOSE c3
 +s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 176 output
@@ -2273,22 +2191,22 @@
 -s1 < FETCH 100 FROM c2
 -s1 < prepare: DECLARE c3 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
 +s1 < FETCH 100 FROM c7
-+s1 < CLOSE c7
 +s1 < prepare: DECLARE c8 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
  s1 < bind: 
 -s1 < FETCH 100 FROM c3
 -s1 < prepare: DECLARE c4 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
 +s1 < FETCH 100 FROM c8
++s1 < CLOSE c7
 +s1 < CLOSE c8
-+s1 < CLOSE c1
 +s1 < prepare: DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
  s1 < bind: 
 -s1 < FETCH 100 FROM c4
+-s1 < CLOSE c2
 +s1 < FETCH 100 FROM c2
- s1 < CLOSE c2
--s1 < CLOSE c1
+ s1 < CLOSE c1
 -s1 < CLOSE c4
 -s1 < CLOSE c3
++s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c5 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
@@ -2297,19 +2215,18 @@
 -s2 < FETCH 100 FROM c5
 -s2 < prepare: DECLARE c6 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
 +s2 < FETCH 100 FROM c9
-+s2 < CLOSE c9
 +s2 < prepare: DECLARE c10 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
  s2 < bind: 
 -s2 < FETCH 100 FROM c6
 -s2 < prepare: DECLARE c7 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
 +s2 < FETCH 100 FROM c10
++s2 < CLOSE c9
 +s2 < CLOSE c10
 +s2 < prepare: DECLARE c3 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
  s2 < bind: 
 -s2 < FETCH 100 FROM c7
 -s2 < prepare: DECLARE c8 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
 +s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
 +s2 < prepare: DECLARE c4 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
  s2 < bind: 
 -s2 < FETCH 100 FROM c8
@@ -2318,6 +2235,7 @@
 -s2 < CLOSE c8
 -s2 < CLOSE c7
 +s2 < FETCH 100 FROM c4
++s2 < CLOSE c3
 +s2 < CLOSE c4
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -2331,21 +2249,21 @@
 +s3 < prepare: DECLARE c11 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
  s3 < bind: 
  s3 < FETCH 100 FROM c11
-+s3 < CLOSE c11
  s3 < prepare: DECLARE c12 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
  s3 < bind: 
  s3 < FETCH 100 FROM c12
 -s3 < CLOSE c10
 -s3 < CLOSE c9
- s3 < CLOSE c12
--s3 < CLOSE c11
+-s3 < CLOSE c12
+ s3 < CLOSE c11
++s3 < CLOSE c12
 +s3 < prepare: DECLARE c5 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
 +s3 < bind: 
 +s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
 +s3 < prepare: DECLARE c6 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
 +s3 < bind: 
 +s3 < FETCH 100 FROM c6
++s3 < CLOSE c5
 +s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 181 output,partitionwise
@@ -2882,35 +2800,6 @@
                      ->  Foreign Scan on public.orders_3 o_3
                            Output: o_3.oid, o_3.cust
                            Remote SQL: SELECT oid, cust FROM public.orders WHERE ((oid < 5))
-#### 197 traffic
-# SELECT o.oid, r.name FROM orders o JOIN ref1 r ON r.id = o.cust WHERE o.oid < 5 ORDER BY 1;
- 1|ref 1
- 2|ref 2
- 3|ref 3
- 4|ref 4
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT id, name FROM public.ref
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
-+s1 < CLOSE c1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s2 < bind: 
- s2 < FETCH 100 FROM c3
- s2 < CLOSE c3
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s3 < bind: 
- s3 < FETCH 100 FROM c4
- s3 < CLOSE c4
- s3 < COMMIT TRANSACTION
 #### 198 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty, r.name FROM orders o JOIN items i USING (oid) JOIN regions r USING (region) WHERE o.cust = 5 AND i.line = 1 ORDER BY 1;
  Sort
@@ -3862,44 +3751,6 @@
 +              ->  Foreign Scan on public.ev_c2 ev_6
 +                    Output: ev_6.tenant, ev_6.v
 +                    Remote SQL: SELECT tenant, v FROM public.ev_2
-#### 223 traffic
-# SELECT tenant, sum(v) FROM ev GROUP BY tenant ORDER BY 1;
- a|22143
- b|22265
- c|22022
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT tenant, v FROM public.ev_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT tenant, v FROM public.ev_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT tenant, v FROM public.ev_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT tenant, v FROM public.ev_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT tenant, v FROM public.ev_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT tenant, v FROM public.ev_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
 #### 224 group,output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT DISTINCT oid FROM items WHERE sku < 5 ORDER BY 1;
 -Unique
@@ -5165,8 +5016,8 @@
 +s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s1 < bind: 
 +s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
  s1 < CLOSE c1
++s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3)))) ORDER BY r5.b ASC NULLS LAST
@@ -5176,8 +5027,8 @@
 +s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s2 < bind: 
 +s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
  s2 < CLOSE c2
++s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3)))) ORDER BY r6.b ASC NULLS LAST
@@ -5187,8 +5038,8 @@
 +s3 < prepare: DECLARE c6 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
 +s3 < bind: 
 +s3 < FETCH 100 FROM c6
-+s3 < CLOSE c6
  s3 < CLOSE c3
++s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 284 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.a, v, w FROM pair p JOIN pair2 q ON p.a = q.a;
@@ -5424,17 +5275,16 @@
 -s1 < prepare: DECLARE c2 CURSOR FOR SELECT r6.v, r15.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r15 ON (((r6.tenant = r15.tenant)) AND ((r6.day = r15.day))))
 +s1 < prepare: DECLARE c7 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
  s1 < bind: 
--s1 < FETCH 100 FROM c2
 +s1 < FETCH 100 FROM c7
-+s1 < CLOSE c7
 +s1 < prepare: DECLARE c8 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
 +s1 < bind: 
 +s1 < FETCH 100 FROM c8
++s1 < CLOSE c7
 +s1 < CLOSE c8
- s1 < CLOSE c1
 +s1 < prepare: DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
 +s1 < bind: 
-+s1 < FETCH 100 FROM c2
+ s1 < FETCH 100 FROM c2
+ s1 < CLOSE c1
  s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -5442,20 +5292,19 @@
 +s2 < prepare: DECLARE c9 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
  s2 < bind: 
 +s2 < FETCH 100 FROM c9
-+s2 < CLOSE c9
 +s2 < prepare: DECLARE c10 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
 +s2 < bind: 
 +s2 < FETCH 100 FROM c10
++s2 < CLOSE c9
 +s2 < CLOSE c10
 +s2 < prepare: DECLARE c3 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
 +s2 < bind: 
  s2 < FETCH 100 FROM c3
 -s2 < prepare: DECLARE c4 CURSOR FOR SELECT r9.v, r18.w FROM (public.ev_2 r9 INNER JOIN public.ev2_2 r18 ON (((r9.tenant = r18.tenant)) AND ((r9.day = r18.day))))
-+s2 < CLOSE c3
 +s2 < prepare: DECLARE c4 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
  s2 < bind: 
  s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
+ s2 < CLOSE c3
  s2 < CLOSE c4
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -5463,20 +5312,19 @@
 +s3 < prepare: DECLARE c11 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
  s3 < bind: 
 +s3 < FETCH 100 FROM c11
-+s3 < CLOSE c11
 +s3 < prepare: DECLARE c12 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
 +s3 < bind: 
 +s3 < FETCH 100 FROM c12
++s3 < CLOSE c11
 +s3 < CLOSE c12
 +s3 < prepare: DECLARE c5 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
 +s3 < bind: 
  s3 < FETCH 100 FROM c5
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r12.day = r21.day))))
-+s3 < CLOSE c5
 +s3 < prepare: DECLARE c6 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
  s3 < bind: 
  s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
+ s3 < CLOSE c5
  s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 289 output,partitionwise
@@ -8082,8 +7930,8 @@
 # EXPLAIN (VERBOSE, COSTS OFF) EXECUTE upd(42, 7);
  Update on public.orders
    Foreign Update on public.orders_1
-+  Foreign Update on public.orders_2
-+  Foreign Update on public.orders_3
++  Foreign Update on public.orders_2 orders
++  Foreign Update on public.orders_3 orders
    ->  Append
          Subplans Removed: 2
          ->  Foreign Update on public.orders_1
@@ -8217,46 +8065,6 @@
                Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
 -              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
-#### 432 traffic
-# UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < prepare p1: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s1 < bind p1: "(0,3)", "b"
- s1 < bind p1: "(0,64)", "b"
- s1 < bind p1: "(0,138)", "b"
- s1 < bind p1: "(1,99)", "b"
- s1 < bind p1: "(2,80)", "b"
--s1 < DEALLOCATE p1
- s1 < CLOSE c1
-+s1 < DEALLOCATE p1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s2 < bind: 
- s2 < FETCH 100 FROM c2
- s2 < prepare p2: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s2 < bind p2: "(1,42)", "b"
- s2 < bind p2: "(2,24)", "b"
- s2 < bind p2: "(3,1)", "b"
- s2 < bind p2: "(3,135)", "b"
--s2 < DEALLOCATE p2
- s2 < CLOSE c2
-+s2 < DEALLOCATE p2
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s3 < bind: 
- s3 < FETCH 100 FROM c3
- s3 < prepare p3: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s3 < bind p3: "(3,56)", "b"
--s3 < DEALLOCATE p3
- s3 < CLOSE c3
-+s3 < DEALLOCATE p3
- s3 < COMMIT TRANSACTION
 #### 435 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.cust = 5;
  Delete on public.items i
@@ -8326,10 +8134,9 @@
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
--s1 < DEALLOCATE p1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
 -s1 < CLOSE c4
-+s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
@@ -8381,10 +8188,9 @@
  s2 < bind p2: "(11,155)"
  s2 < FETCH 100 FROM c2
  s2 < FETCH 100 FROM c2
--s2 < DEALLOCATE p2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
@@ -8420,10 +8226,9 @@
  s3 < FETCH 100 FROM c3
  s3 < bind p3: "(12,15)"
  s3 < FETCH 100 FROM c3
--s3 < DEALLOCATE p3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 437 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE items i SET qty = 0 FROM orders o WHERE o.oid = i.oid AND o.cust = 6 AND i.line = 1;
@@ -8490,7 +8295,6 @@
 +s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
  s1 < bind: 
  s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
  s1 < prepare p1: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s1 < bind p1: "(0,3)", "0"
 -s1 < FETCH 100 FROM c4
@@ -8506,13 +8310,12 @@
  s1 < bind p1: "(1,99)", "0"
 +s1 < FETCH 100 FROM c1
  s1 < bind p1: "(2,80)", "0"
--s1 < DEALLOCATE p1
 +s1 < FETCH 100 FROM c1
 +s1 < FETCH 100 FROM c1
 +s1 < FETCH 100 FROM c1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
--s1 < CLOSE c4
-+s1 < DEALLOCATE p1
+ s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
@@ -8526,7 +8329,6 @@
 -s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s2 < CLOSE c5
 +s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s2 < bind: 
  s2 < FETCH 100 FROM c2
@@ -8540,11 +8342,10 @@
  s2 < bind p2: "(3,1)", "0"
 +s2 < FETCH 100 FROM c2
  s2 < bind p2: "(3,135)", "0"
--s2 < DEALLOCATE p2
 +s2 < FETCH 100 FROM c2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
--s2 < CLOSE c5
-+s2 < DEALLOCATE p2
+ s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
@@ -8558,7 +8359,6 @@
 -s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s3 < CLOSE c6
 +s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s3 < bind: 
  s3 < FETCH 100 FROM c3
@@ -8569,11 +8369,10 @@
 +s3 < FETCH 100 FROM c3
  s3 < prepare p3: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s3 < bind p3: "(3,56)", "0"
--s3 < DEALLOCATE p3
 +s3 < FETCH 100 FROM c3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
--s3 < CLOSE c6
-+s3 < DEALLOCATE p3
+ s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 439 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
@@ -8641,10 +8440,9 @@
  s1 < prepare p1: DELETE FROM public.notes WHERE ctid = $1
  s1 < bind p1: "(0,6)"
  s1 < bind p1: "(0,12)"
--s1 < DEALLOCATE p1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
 -s1 < CLOSE c4
-+s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
@@ -8657,10 +8455,9 @@
  s2 < prepare p2: DELETE FROM public.notes WHERE ctid = $1
  s2 < bind p2: "(0,1)"
  s2 < bind p2: "(0,20)"
--s2 < DEALLOCATE p2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
@@ -8672,51 +8469,9 @@
  s3 < FETCH 100 FROM c3
  s3 < prepare p3: DELETE FROM public.notes WHERE ctid = $1
  s3 < bind p3: "(0,34)"
--s3 < DEALLOCATE p3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < DEALLOCATE p3
- s3 < COMMIT TRANSACTION
-#### 453 traffic
-# SELECT tableoid::regclass, count(*), sum(v) FROM ev GROUP BY 1 ORDER BY 1;
- ev_a1|61|5490
- ev_a2|61|16653
- ev_b1|60|5370
- ev_b2|62|16895
- ev_c1|60|5430
- ev_c2|61|16592
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT v FROM public.ev_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT v FROM public.ev_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT v FROM public.ev_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT v FROM public.ev_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT v FROM public.ev_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT v FROM public.ev_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 457 single
 # SELECT count(*) FROM rb;
@@ -9235,37 +8990,4 @@
 -s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
 -s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
-#### 520 traffic
-# INSERT INTO notes SELECT oid, 'n' FROM orders WHERE cust = 8;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare p1: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4), ($5, $6), ($7, $8), ($9, $10), ($11, $12)
- s1 < bind p1: "8", "n", "408", "n", "1008", "n", "1208", "n", "1608", "n", "1808", "n"
- s1 < DEALLOCATE p1
--s1 < CLOSE c1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s2 < bind: 
- s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
- s2 < prepare p2: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4)
- s2 < bind p2: "808", "n", "1408", "n"
- s2 < DEALLOCATE p2
--s2 < CLOSE c2
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s3 < bind: 
- s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
- s3 < prepare p3: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4)
- s3 < bind p3: "208", "n", "608", "n"
- s3 < DEALLOCATE p3
--s3 < CLOSE c3
  s3 < COMMIT TRANSACTION

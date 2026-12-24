@@ -226,6 +226,12 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	return node, size, nil
 }
 
+// hasModifyingCTE is Query.hasModifyingCTE; the parser allows such a WITH at the top
+// of a statement only.
+func hasModifyingCTE(w *parser.WithClause) bool {
+	return w != nil && slices.ContainsFunc(w.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -247,11 +253,15 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	switch s := stmt.(type) {
 	case *parser.SelectStmt:
 		// The one shape that keeps the flag, unless it locks rows on any level
-		// (max_parallel_hazard_walker: rowMarks). A Gather would also lose the
-		// ctid that LockRows needs.
-		if selectTreeHasLocking(s) {
+		// (max_parallel_hazard_walker: rowMarks) or has a WITH that changes data
+		// (standard_planner). A Gather would also lose the ctid that LockRows needs.
+		if selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
 			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 		}
+	case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
+		// No part of a statement that changes data is parallel (standard_planner).
+		// A Gather would lose the ctid of the rows to change, too.
+		plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 	case *parser.ExplainStmt:
 		// TRANSPARENT, and this is not a convenience. EXPLAIN plans its
 		// inner statement through a recursive `PlanWithSettings` call

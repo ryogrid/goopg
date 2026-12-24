@@ -138,11 +138,11 @@ partitions only).
 `Update.Tree`/`Delete.Tree` (`ModifyTree`) has the members that are left (`List`) and says where a plan row has the new values, the columns for RETURNING, `tableoid`, `ctid` and the
 old row of a foreign member. There is no `LockRows` in the plan; it is kept in the tree (`Locked`), because EvalPlanQual and EXPLAIN need what it knows of the row marks.
 
-One loop (`foreignTree.change`) reads the plan and gives each row to its member by `tableoid`: a local member is changed by the row functions of the loops for local tables, a foreign one by
+One loop (`changeTree.change`) reads the plan and gives each row to its member by `tableoid`: a local member is changed by the row functions of the loops for local tables, a foreign one by
 `foreignChangeOp`. Row counts, RETURNING, triggers and remote commands so come in PostgreSQL's order. A foreign member whose rows need nothing else is changed directly, member by member: its scan in
 the Append runs the statement at its first row. A row of a local member that was changed meanwhile is computed again with the newest version (§7); one that was moved to another partition is an error 40001.
 
-Trees without a foreign member still have the loops of their own (P16-11). `WHERE CURRENT OF` is refused before a scan starts, and children are not excluded by their CHECK constraints.
+Every UPDATE and DELETE of a table goes this way, also of one table alone; only system catalogs and views with triggers do not. `WHERE CURRENT OF` of a foreign table is refused before a scan starts, and children are not excluded by their CHECK constraints.
 
 **Which partitions are members** matters, because moving a row into a foreign partition that the statement also changes is an error (`cannot route tuples into foreign table to be
 updated`, `postgresBeginForeignInsert` :2162). A partition that was excluded when the statement was planned is no member. A foreign row never moves: the server's CHECK decides.
