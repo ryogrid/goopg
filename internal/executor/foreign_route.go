@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -29,7 +28,6 @@ type foreignRouter struct {
 	leaves    map[uint32]*foreignLeaf
 	all       []*foreignLeaf
 	queue     []*foreignLeaf // with rows not yet sent
-	at        *catalog.Table // the partition of the last row
 	processed int64
 }
 
@@ -39,7 +37,6 @@ type foreignLeaf struct {
 	columns []int // the parent's, as indexes into the leaf's
 	batch   int
 	rows    []Row
-	clone   string // a BEFORE ROW trigger that is the parent's
 }
 
 // newForeignRouter returns nil if parent has no foreign partition. event is the
@@ -51,7 +48,7 @@ func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returni
 	}
 	r := &foreignRouter{ctx: ctx, parent: parent, leaves: map[uint32]*foreignLeaf{}, captures: optimizer.CapturesNewRows(parent, event)}
 	r.opts.HasReturning, r.opts.CheckOptions = len(returning) > 0, check != nil
-	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt, false)
+	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt)
 	exprs := returning
 	if check != nil {
 		exprs = append(exprs[:len(exprs):len(exprs)], check)
@@ -84,11 +81,6 @@ func (r *foreignRouter) leaf(tbl *catalog.Table) (*foreignLeaf, error) {
 	t, err := optimizer.NewForeignInsertTarget(ctxPlanCatalog(r.ctx), tbl, opts)
 	if err != nil {
 		return nil, planErrorAsExec(err)
-	}
-	for _, trig := range t.Table.Triggers[len(tbl.Triggers):] {
-		if l.clone == "" && triggerMatchesEvent(&trig, "before", "insert") {
-			l.clone = trig.Name
-		}
 	}
 	if err := lockForeignTarget(r.ctx, tbl); err != nil {
 		return nil, err
@@ -140,11 +132,6 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 		if out, ok, err = l.beforeRow(nil, out); err != nil || !ok {
 			return err
 		}
-		if l.clone != "" {
-			if err := r.stillFits(l, tbl, out); err != nil {
-				return err
-			}
-		}
 	}
 	if err := computeStoredGenerated(r.ctx, l.target.Table, cols, out); err != nil {
 		return err
@@ -176,44 +163,6 @@ func (r *foreignRouter) sendAll(l *foreignLeaf) error {
 	for batch := range slices.Chunk(rows, l.batch) {
 		if err := r.send(l, batch, nil); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// stillFits is the check of ExecBRInsertTriggers after a trigger of the
-// partitioned table.
-func (r *foreignRouter) stillFits(l *foreignLeaf, tbl *catalog.Table, row Row) error {
-	im := r.ctx.Catalog.(*catalog.InMemory)
-	at, err := routeToAnyPartition(r.parent, l.toParent(row, len(r.parent.Columns)), im, r.ctx)
-	if err != nil || at != nil && at.OID == tbl.OID {
-		return err
-	}
-	return movedByTrigger(l.clone, tbl)
-}
-
-func movedByTrigger(trigger string, tbl *catalog.Table) error {
-	schema := tbl.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	return &ExecError{Code: "0A000", Message: "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
-		Detail: fmt.Sprintf("Before executing trigger \"%s\", the row was to be in partition \"%s.%s\".", trigger, schema, tbl.Name)}
-}
-
-// localStays is stillFits for the row last given to foreignLeafFor, which is not
-// for a foreign partition.
-func (r *foreignRouter) localStays(row Row) error {
-	if r == nil || r.at == nil {
-		return nil
-	}
-	at, err := routeToAnyPartition(r.parent, row, r.ctx.Catalog.(*catalog.InMemory), r.ctx)
-	if err != nil || at != nil && at.OID == r.at.OID {
-		return err
-	}
-	for i := range r.parent.Triggers {
-		if t := &r.parent.Triggers[i]; triggerMatchesEvent(t, "before", "insert") && t.ForEachRow {
-			return movedByTrigger(t.Name, r.at)
 		}
 	}
 	return nil
@@ -303,7 +252,6 @@ func (r *foreignRouter) finish() (int64, error) {
 // foreignLeafFor returns the partition for row if it is a foreign table.
 func (r *foreignRouter) foreignLeafFor(row Row) (*catalog.Table, error) {
 	leaf, err := routeToAnyPartition(r.parent, row, r.ctx.Catalog.(*catalog.InMemory), r.ctx)
-	r.at = leaf
 	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
 		return nil, err
 	}

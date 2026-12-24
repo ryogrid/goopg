@@ -3,9 +3,6 @@ package testport
 import (
 	"context"
 	"database/sql"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,30 +21,7 @@ func TestPort_CurrentOf(t *testing.T) {
 	n := tapnode.NewGoopg(t, repo, "currentof", "--encoding=UTF8", "--locale=C")
 	n.Start()
 	defer n.Stop("fast")
-	script, err := os.Open("testdata/current_of.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer script.Close()
-	want, err := os.ReadFile("testdata/current_of.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	install := filepath.Join(repo, "postgres", "local_install")
-	cmd := exec.Command(filepath.Join(install, "bin", "psql"), "-X", "-q", "-A", "-t", "-d", n.ConnStr())
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "LD_LIBRARY_PATH="+filepath.Join(install, "lib"))
-	cmd.Stdin = script
-	got, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("psql: %v\n%s", err, got)
-	}
-	g, w := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
-	for i := range max(len(g), len(w)) {
-		if i >= len(g) || i >= len(w) || g[i] != w[i] {
-			t.Fatalf("line %d of the output differs from current_of.txt\ngot  %q\nwant %q", i+1,
-				strings.Join(g[min(i, len(g)):min(i+5, len(g))], "\n"), strings.Join(w[min(i, len(w)):min(i+5, len(w))], "\n"))
-		}
-	}
+	compareScript(t, n.ConnStr(), "current_of")
 	t.Run("foreign", func(t *testing.T) { currentOfForeign(t, n.ConnStr()+" sslmode=disable") })
 	t.Run("concurrent", func(t *testing.T) { currentOfConcurrent(t, n.ConnStr()+" sslmode=disable") })
 }

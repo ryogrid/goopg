@@ -432,6 +432,9 @@ func Track[T any](c *InMemory, objects ...*T) {
 	}
 }
 
+// Tracks reports whether Track does something.
+func (c *InMemory) Tracks() bool { return c.touched != nil }
+
 // TrackedUndo returns the function reversing the in-place changes made to
 // the tracked objects, nil when there are none.
 func (c *InMemory) TrackedUndo() func() {

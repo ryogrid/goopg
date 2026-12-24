@@ -72,9 +72,7 @@ func TestExplainHavingCountStarExpands(t *testing.T) {
 
 // SUPERSEDED by the Slice-2 chase per Gate-0-A (PG prints base text
 // for flattened subqueries): the alias no-op below became sourced
-// text. The N4 qualifier remainder is ledgered — PG qualifies even
-// single-RTE (`r66a.n_name`), goopg renders bare there; qualifier gaps
-// are N4-forgiven, not this round.
+// text, qualified as the subquery makes a second range table entry.
 func TestExplainSortKeySubqueryGroupRendersSource(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -94,11 +92,11 @@ func TestExplainSortKeySubqueryGroupRendersSource(t *testing.T) {
 			groupLine = t2
 		}
 	}
-	if sortLine != "Sort Key: n_name" {
-		t.Errorf("expected sourced `Sort Key: n_name`; got:\n%s", strings.Join(rows, "\n"))
+	if sortLine != "Sort Key: r66u.n_name" {
+		t.Errorf("expected sourced `Sort Key: r66u.n_name`; got:\n%s", strings.Join(rows, "\n"))
 	}
-	if groupLine != "Group Key: n_name" {
-		t.Errorf("expected sourced `Group Key: n_name`; got:\n%s", strings.Join(rows, "\n"))
+	if groupLine != "Group Key: r66u.n_name" {
+		t.Errorf("expected sourced `Group Key: r66u.n_name`; got:\n%s", strings.Join(rows, "\n"))
 	}
 	assertNoOpaqueExpr(t, strings.Join(rows, "\n"))
 }

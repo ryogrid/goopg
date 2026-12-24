@@ -818,6 +818,11 @@ type Table struct {
 	// the others keep their numbers; goopg has no such columns and would read
 	// and write every row wrongly, so it does not touch the table.
 	ForeignDroppedColumn bool
+	// DroppedBefore has the columns that ALTER TABLE dropped since the server
+	// started: for each the index in Columns of the next one. The plans of
+	// PostgreSQL have them (build_physical_tlist, expand_insert_targetlist),
+	// which EXPLAIN shows.
+	DroppedBefore []int
 	// UnreadableRule is why goopg cannot read the rule of this view, which a
 	// PostgreSQL server made: a query of the view fails with it.
 	UnreadableRule string

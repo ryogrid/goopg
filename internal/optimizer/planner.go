@@ -226,6 +226,24 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	return node, size, nil
 }
 
+// hasMoreRTEs says that a statement on one relation has other range-table
+// entries: subqueries, views, a partition beside its table, or the row that an INSERT without a SELECT has.
+func hasMoreRTEs(stmt parser.Stmt, cat catalog.Catalog) bool {
+	if _, ok := stmt.(*parser.InsertStmt); ok || parser.HasSubquery(stmt) {
+		return true
+	}
+	hasOwn := func(schema, name string) bool {
+		t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: name})
+		return ok && (t.View != nil && !t.IsMatView || t.PartitionMethod != "")
+	}
+	for name := range parser.BareNames(stmt) {
+		if hasOwn("", name) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(parser.SchemaRefs(stmt), func(n parser.ObjectName) bool { return hasOwn(n.Schema, n.Name) })
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -493,7 +511,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.TruncateStmt, *parser.AlterTableStmt,
 		*parser.CreateFunctionStmt, *parser.DropFunctionStmt, *parser.AlterFunctionStmt,
 		*parser.CreateProcedureStmt, *parser.DropProcedureStmt,
-		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
+		*parser.CreateTriggerStmt, *parser.DropTriggerStmt, *parser.AlterTriggerRenameStmt,
 		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.DropCompatStmt,
@@ -587,12 +605,16 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// every unit test passed — EXPLAIN is the only way a user OBSERVES a
 		// cost, so of all the recursive entry points this is the one that must
 		// not default.
+		plannerSet.Verbose = s.Options.Verbose
 		planStart := time.Now()
 		inner, rtableSize, err := planWithRtableSize(explainInner, cat, plannerSet)
 		if err != nil {
 			return nil, err
 		}
 		planningNs := time.Since(planStart).Nanoseconds()
+		if rtableSize == 1 && hasMoreRTEs(explainInner, cat) {
+			rtableSize = 2 // what was pulled up is still in the range table
+		}
 		return &Explain{pos: s.Pos(), Options: s.Options, Child: inner, PlanningNs: planningNs, RtableSize: rtableSize}, nil
 
 	case *parser.CopyStmt:
@@ -3105,6 +3127,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
+	}
+	for _, k := range keys {
+		proj.orderBy = append(proj.orderBy, k.Expr)
 	}
 	if change == nil {
 		proj.place = &evalPlace{limited: s.Limit != nil || orderTupleFraction > 0, refs: distinctCols, all: s.Distinct}
@@ -8182,6 +8207,10 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		node := &PgPartitionTree{pos: tf.Pos(), FuncName: tf.Name, Arg: arg, schema: schema}
 		tbl := &catalog.Table{Name: alias, Columns: cols}
 		b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
+		if tf.WithOrdinality { // psql's \d
+			node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
+			return node2, b2, nil
+		}
 		return node, b, nil
 	}
 	if strings.EqualFold(tf.Name, "pg_options_to_table") {
@@ -11699,7 +11728,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			args[i] = r
 		}
-		return &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}, nil
+		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
+		return fc, coerceCommonTypeArgs(fc)
 	case *parser.StarExpr:
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
@@ -15541,6 +15571,9 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 	// (e.g. `INSERT INTO t(a,b) VALUES(1)`) and must fall through to
 	// planInsert's 42601 diagnostic rather than be silently DEFAULT-padded.
 	explicitColCount := 0
+	if len(s.Rows) > 0 && s.Written == 0 {
+		s.Written = len(s.Rows[0])
+	}
 	if len(s.Columns) == 0 {
 		// M0134-0187: the implicit column list includes GENERATED ALWAYS AS
 		// … STORED columns too, matching PostgreSQL's checkInsertTargets
@@ -15707,6 +15740,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	if err != nil {
 		return nil, err
 	}
+	targetRTID := scope.Alloc()
 	// Map source-row column index -> target table column ordinal.
 	// Generated columns are in it: a source with a value for one is an error,
 	// and for a VALUES row rewriteInsertDefaultMarkers, whose colIndex is made
@@ -15815,6 +15849,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 		}
 		appended := defaultAppendableColumns(cat, tbl, present)
+		if keepsSelectScan(s.Select, sel, tbl, used, mapped, cat) {
+			sel = selectScan(sel)
+		}
 		for ord := range tbl.Columns {
 			if present[ord] || slices.Contains(appended, ord) {
 				continue
@@ -15860,6 +15897,10 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		source = sel
 	} else {
+		written := s.Written
+		if written == 0 && len(s.Rows) > 0 {
+			written = len(s.Rows[0])
+		}
 		// Validate row arity and build planner expressions.
 		if len(s.Rows) == 0 {
 			return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "INSERT requires at least one row"}
@@ -15910,10 +15951,27 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				rows[i] = append(rows[i], pe)
 			}
 		}
-		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex)}
+		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
 	}
-	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}
+	insert := &Insert{pos: s.Pos(), Table: tbl, RTID: targetRTID, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}
 	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(d.chain)
+	if d.view == nil {
+		insert.Alias = s.Target.Alias
+	}
+	if ps.Verbose {
+		for i, c := range tbl.Columns {
+			if !slices.Contains(colIndex, i) && !c.GeneratedAlways {
+				e, err := resolveExpr(defaultMarkerReplacement(cat, tbl, i), &resolveContext{cat: cat, settings: ps})
+				if err != nil {
+					return nil, err
+				}
+				if insert.omitted == nil {
+					insert.omitted = map[int]Expr{}
+				}
+				insert.omitted[i] = e
+			}
+		}
+	}
 	if s.OnConflict != nil && tbl.View != nil {
 		// A view has no indexes, so there are no conflicts.
 		if s.OnConflict.Target != nil {
@@ -15956,6 +16014,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, err
 		}
 		insert.OldNewAt = at
+		if insert.OldNewNames, err = returningNames(s.ReturningOptions, nil); err != nil {
+			return nil, err
+		}
 		insert.Returning = retExprs
 		insert.ReturningSchema = retSchema
 	}
@@ -16563,7 +16624,11 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
+		names, err := returningNames(s.ReturningOptions, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}, dmlPlans), nil
 	}
 	if modifyTreeOf(cat, tbl, d.only) != nil {
@@ -16642,6 +16707,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			upd.OldNewAt = at
+			if upd.OldNewNames, err = returningNames(s.ReturningOptions, nil); err != nil {
+				return nil, err
+			}
 			upd.Returning = retExprs
 			upd.ReturningSchema = retSchema
 		}
@@ -16705,13 +16773,17 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, err
 		}
 	}
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
+	alias := d.nameTarget(node)
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Alias: alias, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
 		upd.OldNewAt = at
+		if upd.OldNewNames, err = returningNames(s.ReturningOptions, nil); err != nil {
+			return nil, err
+		}
 		upd.Returning = retExprs
 		upd.ReturningSchema = retSchema
 	}
@@ -16750,7 +16822,11 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
+		names, err := returningNames(s.ReturningOptions, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			Foreign: foreign}, dmlPlans), nil
 	}
 	if modifyTreeOf(cat, tbl, d.only) != nil {
@@ -16818,6 +16894,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			del.OldNewAt = at
+			if del.OldNewNames, err = returningNames(s.ReturningOptions, nil); err != nil {
+				return nil, err
+			}
 			del.Returning = retExprs
 			del.ReturningSchema = retSchema
 		}
@@ -16873,13 +16952,17 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	} else if viewQual != nil {
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
-	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf}
+	alias := d.nameTarget(node)
+	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Alias: alias}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
 		del.OldNewAt = at
+		if del.OldNewNames, err = returningNames(s.ReturningOptions, nil); err != nil {
+			return nil, err
+		}
 		del.Returning = retExprs
 		del.ReturningSchema = retSchema
 	}
@@ -18905,7 +18988,7 @@ func exprType(e Expr) catalog.Type {
 			// count in their type (transformArrayExpr's multidims case).
 			// M0149-0001h1a41.
 			if len(x.Args) > 0 {
-				et := exprType(x.Args[0])
+				et := exprType(typedElement(x.Args))
 				if et.IsArray || strings.HasSuffix(et.Name, "[]") {
 					return et
 				}
@@ -18933,7 +19016,7 @@ func exprType(e Expr) catalog.Type {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
 					// The element of a multidimensional constructor is the
 					// scalar, however many subscripts (refrestype).
-					et := exprType(fc.Args[0])
+					et := exprType(typedElement(fc.Args))
 					if et.IsArray {
 						et.IsArray = false
 						return et
@@ -20934,7 +21017,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 			args[i] = r
 		}
-		return &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}, nil
+		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
+		return fc, coerceCommonTypeArgs(fc)
 	case *parser.GroupingCall:
 		if r, err := resolveOuterAgg(x, ctx); r != nil || err != nil {
 			return r, err

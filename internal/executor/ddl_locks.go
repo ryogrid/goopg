@@ -213,6 +213,9 @@ func (l *ddlLocks) collect(stmt parser.Stmt) {
 	case *parser.DropTriggerStmt:
 		t, _ := l.o.lookupTableWithSearch(s.Table)
 		l.tree(t, t != nil && t.PartitionMethod != "", lmgr.AccessExclusiveLock)
+	case *parser.AlterTriggerRenameStmt:
+		t, _ := l.o.lookupTableWithSearch(s.Table)
+		l.tree(t, t != nil && t.PartitionMethod != "", lmgr.AccessExclusiveLock)
 	case *parser.CreateRuleStmt:
 		l.named(s.Table, lmgr.AccessExclusiveLock)
 	case *parser.DropRuleStmt:
