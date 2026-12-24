@@ -74,10 +74,10 @@ func TestPort_BaseTypesRestart(t *testing.T) {
 		{`create function va_in(cstring) returns bs.va language internal immutable strict as 'textin'`, ""},
 		{`create function va_out(bs.va) returns cstring language internal immutable strict as 'textout'`, ""},
 		{`create type bs.va (input = va_in, output = va_out)`, ""},
-		{`alter type va set (storage = extended)`, ""},
-		{`alter type va set (storage = plain)`, "cannot change type's storage to PLAIN"},
+		{`alter type bs.va set (storage = extended)`, ""},
+		{`alter type bs.va set (storage = plain)`, "cannot change type's storage to PLAIN"},
 		{`create type sh`, ""},
-		{`create table u (x wid, y wid[], z va)`, ""},
+		{`create table u (x wid, y wid[], z bs.va)`, ""},
 		{`insert into u values ('12', '{1,2}', 'hello')`, ""},
 	})
 	wants := [][2]string{
