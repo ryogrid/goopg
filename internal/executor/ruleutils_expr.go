@@ -624,17 +624,20 @@ func (p *exprPrinter) in(x *parser.InExpr) (*ruleNode, error) {
 		}
 	}
 	var terms []*ruleNode
+	array := uint32(0)
+	var all []*ruleNode
 	if len(constants) > 1 {
-		all := append([]*ruleNode{args[0]}, constants...)
+		all = append([]*ruleNode{args[0]}, constants...)
 		elem, err := p.commonType(all)
 		if err != nil {
 			return nil, err
 		}
-		t := p.funcs.Type(elem)
-		if t == nil || t.Array == 0 {
-			return nil, errNotPrintable
+		if t := p.funcs.Type(elem); t != nil {
+			array = t.Array
 		}
-		n, err := p.anyOperator(op, args[0], &ruleNode{kind: ruleArray, typ: t.Array, typmod: -1, args: all[1:]}, x.Negated)
+	}
+	if array != 0 {
+		n, err := p.anyOperator(op, args[0], &ruleNode{kind: ruleArray, typ: array, typmod: -1, args: all[1:]}, x.Negated)
 		if err != nil {
 			return nil, err
 		}
@@ -661,7 +664,10 @@ func hasVariable(n *ruleNode) bool {
 
 // anyOperator is make_scalar_array_op.
 func (p *exprPrinter) anyOperator(op string, left, array *ruleNode, all bool) (*ruleNode, error) {
-	elem := p.funcs.GetElementType(p.funcs.GetBaseType(array.typ))
+	elem := uint32(parsefunc.UnknownOID)
+	if array.typ != elem {
+		elem = p.funcs.GetElementType(p.funcs.GetBaseType(array.typ))
+	}
 	if elem == 0 {
 		return nil, errNotPrintable
 	}
@@ -672,7 +678,7 @@ func (p *exprPrinter) anyOperator(op string, left, array *ruleNode, all bool) (*
 	if left, err = p.coerce(left, want[0], -1, true); err != nil {
 		return nil, err
 	}
-	if want[1] != elem {
+	if want[1] != elem && (elem == parsefunc.UnknownOID || !parsefunc.IsPolymorphic(want[1])) {
 		t := p.funcs.Type(want[1])
 		if t == nil || t.Array == 0 {
 			return nil, errNotPrintable

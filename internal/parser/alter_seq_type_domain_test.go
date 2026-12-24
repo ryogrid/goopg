@@ -15,9 +15,6 @@ import "testing"
 // entry is mirrored into the legacy scalar fields (the executor reads those
 // when there is at most one), and the attribute type is stored as a RAW token
 // join: `numeric(3,1)` comes back as "numeric ( 3 , 1 )".
-//
-// ALTER DOMAIN ADD CONSTRAINT shares CREATE DOMAIN's check reader, so the
-// `VALUE IN (...)` special case lands in CheckInValues there too.
 func TestAlterSequenceTypeDomain(t *testing.T) {
 	for _, q := range []string{
 

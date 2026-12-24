@@ -3220,28 +3220,23 @@ func domainDefault(e Expr) domainOp {
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
 
-// domainCheck rebuilds the two shapes legacy stores for a domain CHECK: the
-// membership list of `CHECK (VALUE IN (...))` (Expr empty, InValues filled) and
-// otherwise the raw token join of the body, with VALUE upper-cased and string
-// literals re-quoted (ddl.go parseDomainCheckExpr / tryParseCheckInValues).
+// domainCheck keeps the raw token join of a domain's CHECK, with VALUE
+// upper-cased and string literals re-quoted (ddl.go parseDomainCheckExpr).
 // The adapter has already folded `CHECK ( ... )` into one terminal whose pos is
 // the '(', so the body is read back out of the token stream here.
 func domainCheck(l yyLexer, name string, openParen int) domainOp {
-	expr, vals := domainCheckParts(l, openParen)
+	expr := domainCheckText(l, openParen)
 	return func(d *CreateDomainStmt) {
-		d.Checks = append(d.Checks, NewDomainCheckClause(name, expr, vals))
+		d.Checks = append(d.Checks, DomainCheckClause{Name: name, Expr: expr})
 	}
 }
 
-// domainCheckParts is the shared reader behind CREATE DOMAIN's check list and
-// ALTER DOMAIN ADD CONSTRAINT: exactly one of (expr, inValues) is populated.
-func domainCheckParts(l yyLexer, openParen int) (string, []string) {
+// domainCheckText is the shared reader behind CREATE DOMAIN's check list and
+// ALTER DOMAIN ADD CONSTRAINT.
+func domainCheckText(l yyLexer, openParen int) string {
 	st, ok := l.(*lexerState)
 	if !ok {
-		return "", nil
-	}
-	if vals, ok := domainCheckInValues(st, openParen); ok {
-		return "", vals
+		return ""
 	}
 	var parts []string
 	depth := 0
@@ -3269,71 +3264,7 @@ func domainCheckParts(l yyLexer, openParen int) (string, []string) {
 			parts = append(parts, t.Value)
 		}
 	}
-	return strings.Join(parts, " "), nil
-}
-
-// domainCheckInValues recognises `( VALUE [::type] IN ( v, ... ) )` and returns
-// the raw literal values. Anything else falls back to the text form.
-func domainCheckInValues(st *lexerState, openParen int) ([]string, bool) {
-	i := 0
-	for ; i < len(st.toks); i++ {
-		if st.toks[i].Pos >= openParen {
-			break
-		}
-	}
-	next := func() Token {
-		if i < len(st.toks) {
-			t := st.toks[i]
-			i++
-			return t
-		}
-		return Token{Kind: TokenEOF}
-	}
-	if t := next(); t.Kind != TokenSymbol || t.Value != "(" {
-		return nil, false
-	}
-	t := next()
-	if !strings.EqualFold(t.Value, "value") {
-		return nil, false
-	}
-	t = next()
-	if t.Kind == TokenOperator && t.Value == "::" {
-		// Skip a cast target of one or two tokens (`::text`, `::character
-		// varying`); anything longer is not a shape legacy recognises either.
-		t = next()
-		if t.Kind == TokenIdent || t.Kind == TokenKeyword {
-			t = next()
-		}
-	}
-	if !strings.EqualFold(t.Value, "in") {
-		return nil, false
-	}
-	if t := next(); t.Kind != TokenSymbol || t.Value != "(" {
-		return nil, false
-	}
-	var vals []string
-	for {
-		t = next()
-		switch t.Kind {
-		case TokenStringLit, TokenIntLit, TokenNumericLit:
-			vals = append(vals, t.Value)
-		case TokenKeyword:
-			if t.Keyword != KwTrue && t.Keyword != KwFalse {
-				return nil, false
-			}
-			vals = append(vals, t.Value)
-		default:
-			return nil, false
-		}
-		t = next()
-		if t.Kind == TokenSymbol && t.Value == "," {
-			continue
-		}
-		if t.Kind == TokenSymbol && t.Value == ")" {
-			return vals, true
-		}
-		return nil, false
-	}
+	return strings.Join(parts, " ")
 }
 
 func applyDomainConstraints(st *CreateDomainStmt, v any) {
@@ -3944,13 +3875,12 @@ func altDomDefault(e Expr) alterDomainOp {
 	}
 }
 
-// altDomAddCheck reuses the domain-CHECK reader: the same `VALUE IN (...)`
-// special case and the same raw token join with VALUE upper-cased.
+// altDomAddCheck reuses the domain-CHECK reader.
 func altDomAddCheck(l yyLexer, cname string, openParen int, attrs any) alterDomainOp {
-	expr, vals := domainCheckParts(l, openParen)
+	expr := domainCheckText(l, openParen)
 	return func(name string) *AlterDomainStmt {
 		st := NewAlterDomainStmt(0, name, "addconstraint")
-		st.ConstraintName, st.CheckExpr, st.CheckInValues = cname, expr, vals
+		st.ConstraintName, st.CheckExpr = cname, expr
 		if a, ok := attrs.(*constrAttrs); ok && a != nil {
 			st.NotValid = a.notValid
 		}

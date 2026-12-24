@@ -3956,7 +3956,7 @@ type Domain struct {
 	Default   parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
-	// this replaced the former single CheckExpr/CheckName/CheckInValues fields.
+	// this replaced the former single CheckExpr/CheckName fields.
 	// DU-002 slice 385 (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheck
 	// Owner is the typowner role OID, settable via `ALTER DOMAIN ... OWNER TO`.
@@ -4027,15 +4027,11 @@ func (d *Domain) OwnerOrDefault() uint32 {
 // DomainCheck is one CHECK constraint on a domain. Name is the resolved
 // constraint name (PG's auto-generated `<domain>_check`[N] when unnamed). Expr
 // is the conbin source text rendered by pg_get_constraintdef. OID is the
-// allocated pg_constraint OID. InValues is non-nil for the
-// `CHECK (VALUE IN (...))` form: it drives both the legacy double-paren render
-// (the pre-synthesized ScalarArrayOp deparse in Expr) and the cast-time
-// membership enforcement. DU-002 slice 385.
+// allocated pg_constraint OID. DU-002 slice 385.
 type DomainCheck struct {
-	Name     string
-	Expr     string
-	OID      uint32
-	InValues []string
+	Name string
+	Expr string
+	OID  uint32
 }
 
 // DefaultBin renders the domain's DEFAULT expression in the pre-formatted
@@ -24599,25 +24595,24 @@ func (c *InMemory) DropDomainDuringRecovery(name string) {
 }
 
 // AddDomainCheck appends a CHECK constraint to a domain and allocates its
-// pg_constraint OID. expr is the conbin source text (the deparsed predicate);
-// inValues is non-nil for the `CHECK (VALUE IN (...))` form. No-op when expr is
+// pg_constraint OID. expr is the conbin source text. No-op when expr is
 // empty. An unnamed check (name == "") gets PG's generated `<domain>_check`,
 // with `<domain>_check1`, `_check2`, … on collision with an already-added check
 // (PG's ChooseConstraintName disambiguation). The OID is drawn from the same
 // running counter as every other user object so it stays stable and distinct.
 // DU-002 slice 96 (single) / slice 385 (multi-CHECK).
-func (c *InMemory) AddDomainCheck(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) AddDomainCheck(d *Domain, name, expr string) {
 	if d == nil || expr == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 }
 
 // addDomainCheckLocked is the shared body of AddDomainCheck/AddDomainConstraint.
 // Caller holds c.mu.
-func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string) {
 	if name == "" {
 		base := d.Name + "_check"
 		name = base
@@ -24626,10 +24621,9 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 		}
 	}
 	d.Checks = append(d.Checks, DomainCheck{
-		Name:     name,
-		Expr:     expr,
-		OID:      c.nextOID,
-		InValues: inValues,
+		Name: name,
+		Expr: expr,
+		OID:  c.nextOID,
 	})
 	c.nextOID++
 }
@@ -24644,7 +24638,7 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 // validation (real PG's `!skip_validation` scan of every table column typed
 // with this domain) is not performed — see deferral ledger. M0122-0005 domain
 // follow-up (ADD CONSTRAINT).
-func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues []string, dbOid ...uint32) error {
+func (c *InMemory) AddDomainConstraint(domainName, name, expr string, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
@@ -24655,7 +24649,7 @@ func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues [
 	if name != "" && c.domainCheckNameTaken(d, name) {
 		return fmt.Errorf("constraint %q for domain %q already exists", name, d.Name)
 	}
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 	return nil
 }
 
