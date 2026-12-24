@@ -214,7 +214,7 @@ func (c *FdwRelContext) QualCost(clauses []Expr) (startup, perTuple float64) {
 // Tuples and the selectivity of Restrict.
 func (c *FdwRelContext) SetBaserelSizeEstimates() {
 	c.Rel.Rows = clampRowEst(c.Tuples * c.Selectivity(c.Restrict))
-	c.Rel.Width = c.NeededWidth()
+	c.Rel.Width = max(c.NeededWidth(), 1)
 }
 
 // AddColumns marks the columns that exprs, in the relation's coordinates, read
@@ -282,7 +282,7 @@ func (c *FdwRelContext) NeededWidth() int {
 		}
 		width += w
 	}
-	return max(width, 1)
+	return width
 }
 
 // foreignRelStats is what get_relation_info leaves in rel->pages and

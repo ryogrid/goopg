@@ -511,6 +511,22 @@ func bestCoveringAggSet(grouppathkeys []PathKey, candidates [][]PathKey) ([]Path
 	return bestpathkeys, bestaggs
 }
 
+// addPresortedPlainAggPaths adds an aggregate without groups over each path of the
+// input that comes in the order want of its sorted aggregates, or in a part of it
+// (add_paths_to_grouping_rel, make_ordered_path).
+func addPresortedPlainAggPaths(grouped *RelOptInfo, aggNode *Aggregate, child Node, want []PathKey, inputRows float64, inWidth int, cp costParams, split aggSplit) {
+	for _, in := range presortedInputs(grouped, child, want, inputRows, cp) {
+		spec := *aggNode
+		addAggPath(grouped, &Path{
+			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &spec,
+			Rel: grouped, Rows: 1, DisabledNodes: in.DisabledNodes,
+			Cost: costAggNode(cp, &spec, AggStrategyHashed, inputRows, in.Cost.Startup, in.Cost.Total,
+				0, 1, inWidth, aggClauseCosts(cp, &spec, split)),
+			Pathkeys: in.Pathkeys, Children: []*Path{in},
+		}, groupAggSearchProducer)
+	}
+}
+
 // groupKeysSortKeys is one SortKey per group expression, in the order and
 // direction a plain sorted aggregate consumes: PG's processed_groupClause
 // (Aggregate.GroupClause, groupclause.go — ORDER BY's prefix first, each key
@@ -778,45 +794,8 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, split)),
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
-		if !presorted {
-			return
-		}
-		// The other paths of the input that deliver the order or a part of it
-		// (make_ordered_path): a Merge Append over remote sorts is one.
-		sr := searchedJoinInputRelOf(child)
-		if sr == nil {
-			return
-		}
-		wantKeys := pathkeysForSortKeys(presortedKeys)
-		for i, candKeys := range validatedSearchCandidateKeys(sr.Pathlist, child.Output()) {
-			cand := sr.Pathlist[i]
-			contained, nCommon := sr.usefulKeys.countContainedIn(candKeys, wantKeys)
-			if cand == sr.CheapestTotal || nCommon == 0 || !contained && !cp.enableIncrementalSort {
-				continue
-			}
-			cNode := searchedCandidateInput(child, cand)
-			if cNode == nil {
-				continue
-			}
-			in := newPrebuiltPath(grouped, cNode)
-			in.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
-			in.Rows, in.Cost, in.Pathkeys = inputRows, cand.Cost, candKeys
-			// The seed does not count its disabled nodes: only what is more counts.
-			in.DisabledNodes = cand.DisabledNodes
-			if sr.CheapestTotal != nil {
-				in.DisabledNodes -= sr.CheapestTotal.DisabledNodes
-			}
-			if !contained {
-				in = incrementalSortPathOver(grouped, in, child, wantKeys, nCommon, cp, -1)
-			}
-			candSpec := *aggNode
-			addAggPath(grouped, &Path{
-				Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &candSpec,
-				Rel: grouped, Rows: 1,
-				Cost: costAggNode(cp, &candSpec, AggStrategyHashed, inputRows, in.Cost.Startup, in.Cost.Total,
-					0, 1, inWidth, aggClauseCosts(cp, &candSpec, split)),
-				Pathkeys: in.Pathkeys, Children: []*Path{in},
-			}, groupAggSearchProducer)
+		if presorted {
+			addPresortedPlainAggPaths(grouped, aggNode, child, pathkeysForSortKeys(presortedKeys), inputRows, inWidth, cp, split)
 		}
 		return
 	}

@@ -108,7 +108,7 @@ func runFdwSharding(t *testing.T, bin, coordinator, shards string, steps []fdwUp
 		ports = append(ports, p.port, fmt.Sprintf("PORT%d", i))
 		params = append(params, fmt.Sprintf("PORT%d", i), p.port)
 	}
-	fill, hide := strings.NewReplacer(params...), strings.NewReplacer(ports...)
+	fill, hide := strings.NewReplacer(params...), hidePorts(ports)
 	s := openFdwPsql(t, bin, coordinator)
 	answers := make([]fdwShardAnswer, len(steps))
 	async := false
@@ -136,9 +136,24 @@ func runFdwSharding(t *testing.T, bin, coordinator, shards string, steps []fdwUp
 				fmt.Fprintf(&sent, "\ns%d < %s", n+1, m)
 			}
 		}
-		answers[i] = fdwShardAnswer{hide.Replace(reply), renameFdwStatements(sent.String())}
+		answers[i] = fdwShardAnswer{hide(reply), renameFdwStatements(sent.String())}
 	}
 	return answers
+}
+
+// hidePorts replaces the ports, which come before their names in the list. A port
+// can be a part of a number in the answer.
+func hidePorts(ports []string) func(string) string {
+	name := map[string]string{}
+	var any []string
+	for i := 0; i < len(ports); i += 2 {
+		name[ports[i]] = ports[i+1]
+		any = append(any, ports[i])
+	}
+	re := regexp.MustCompile(`\b(` + strings.Join(any, "|") + `)\b`)
+	return func(s string) string {
+		return re.ReplaceAllStringFunc(s, func(port string) string { return name[port] })
+	}
 }
 
 var fdwPreparedRE = regexp.MustCompile(`pgsql_fdw_prep_\d+`)
