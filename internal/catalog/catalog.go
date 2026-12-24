@@ -2957,20 +2957,16 @@ type Catalog interface {
 	Routines() *Routines
 	// RegisterUserAggregate registers a user-defined aggregate in the catalog.
 	RegisterUserAggregate(agg *UserAggregate)
-	// LookupUserAggregateByName looks up a user-defined aggregate by lower-case name.
-	// Returns nil, false if not found.
-	LookupUserAggregateByName(name string) (*UserAggregate, bool)
+	// UserAggregatesNamed returns the user-defined aggregates of a name.
+	UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) []*UserAggregate
 	// LookupUserAggregateByOID looks up a user-defined aggregate by its
 	// pg_proc OID (the same OID writeAggregateCatalogRows stamps into the
 	// aggregate's pg_proc/pg_aggregate heap rows). Returns nil, false if not
 	// found. M0134-0108.
 	LookupUserAggregateByOID(oid uint32) (*UserAggregate, bool)
-	// RenameUserAggregate renames an existing user-defined aggregate.
-	// Returns false if the old name is not found.
-	RenameUserAggregate(oldName, newName string) bool
 	// ListUserAggregates returns every registered user-defined aggregate, for
 	// pg_proc/pg_aggregate introspection (pg_dump CREATE AGGREGATE round-trip).
-	ListUserAggregates() []*UserAggregate
+	ListUserAggregates(dbOid ...uint32) []*UserAggregate
 	// LookupCompositeTypeFields returns the ordered field list for a composite
 	// type registered via RegisterCompositeTypeWithFields. Returns nil if the
 	// type has no field metadata. M0097-composite.
@@ -3436,7 +3432,7 @@ type inMemoryState struct {
 
 	// userAggregates maps lower-case aggregate name → UserAggregate for
 	// user-defined aggregates registered via CREATE AGGREGATE.
-	userAggregates map[string]*UserAggregate
+	userAggregates map[uint32]*UserAggregate // by OID
 
 	// userCollations holds collations created via CREATE COLLATION, in
 	// creation order (deterministic pg_dump output). Surfaced as extra rows in
@@ -3956,7 +3952,7 @@ type Domain struct {
 	Default   parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
-	// this replaced the former single CheckExpr/CheckName/CheckInValues fields.
+	// this replaced the former single CheckExpr/CheckName fields.
 	// DU-002 slice 385 (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheck
 	// Owner is the typowner role OID, settable via `ALTER DOMAIN ... OWNER TO`.
@@ -4027,15 +4023,11 @@ func (d *Domain) OwnerOrDefault() uint32 {
 // DomainCheck is one CHECK constraint on a domain. Name is the resolved
 // constraint name (PG's auto-generated `<domain>_check`[N] when unnamed). Expr
 // is the conbin source text rendered by pg_get_constraintdef. OID is the
-// allocated pg_constraint OID. InValues is non-nil for the
-// `CHECK (VALUE IN (...))` form: it drives both the legacy double-paren render
-// (the pre-synthesized ScalarArrayOp deparse in Expr) and the cast-time
-// membership enforcement. DU-002 slice 385.
+// allocated pg_constraint OID. DU-002 slice 385.
 type DomainCheck struct {
-	Name     string
-	Expr     string
-	OID      uint32
-	InValues []string
+	Name string
+	Expr string
+	OID  uint32
 }
 
 // DefaultBin renders the domain's DEFAULT expression in the pre-formatted
@@ -4203,7 +4195,7 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 }
 
 // UserAggregate holds metadata for a CREATE AGGREGATE user-defined aggregate.
-// It is stored in InMemory.userAggregates and looked up by lower-case name.
+// Aggregates of one name differ in the database, the schema or the argument types.
 type UserAggregate struct {
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
 	Name            string
@@ -4245,6 +4237,7 @@ type UserAggregate struct {
 	Variadic        bool     // true when declared with VARIADIC input arg
 	Owner           uint32   // pg_proc.proowner (role OID); 0 means "unset, defaults to bootstrap superuser" — see OwnerOrDefault. M0119-0004.
 	NamespaceOID    uint32   // pg_proc.pronamespace (schema OID); 0 means "unset, defaults to public" — see NamespaceOIDOrDefault. DU-002 slice 405 resume point (a).
+	DBOid           uint32   // the database, as NamespaceDBOid gives it
 }
 
 // FunctionOIDs are the functions the aggregate depends on.
@@ -4917,7 +4910,7 @@ func NewInMemory() *InMemory {
 		rangeTypes:             make(map[string]*RangeType),
 		opClassHashFuncs:       make(map[string]string),
 		opClassSchemas:         make(map[string]string),
-		userAggregates:         make(map[string]*UserAggregate),
+		userAggregates:         make(map[uint32]*UserAggregate),
 		schemas: map[string]uint32{
 			// Real PG18 namespace OIDs (pg_namespace.dat / a stock initdb). These
 			// were previously wrong: pg_toast was 2200 (colliding with public) and
@@ -5590,24 +5583,50 @@ func (c *InMemory) CommentsForDB(dbOid uint32) []CommentRow {
 	return out
 }
 
-// RegisterUserAggregate registers a user-defined aggregate in the catalog.
+// RegisterUserAggregate registers a user-defined aggregate in the catalog. It
+// replaces the one that has its OID.
 func (c *InMemory) RegisterUserAggregate(agg *UserAggregate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if agg.OID == 0 {
 		agg.OID = c.allocOIDLocked()
 	}
-	key, _ := c.newTypeKey(agg.Name, agg.NamespaceOID)
-	c.userAggregates[key] = agg
+	agg.DBOid = schemaDBOid([]uint32{agg.DBOid})
+	c.userAggregates[agg.OID] = agg
 }
 
-// LookupUserAggregateByName looks up a user-defined aggregate by name (case-insensitive).
-// Returns nil, false if not found.
-func (c *InMemory) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+// UserAggregatesNamed returns the aggregates of a name in OID order: those of the
+// schema that the name has, else those of every schema but the temporary ones of
+// other sessions.
+func (c *InMemory) UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) (out []*UserAggregate) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	a, ok := c.userAggregates[c.aggregateKey(name)]
-	return a, ok
+	db := schemaDBOid(dbOid)
+	for _, a := range c.userAggregates {
+		if a.DBOid != db {
+			continue
+		}
+		if IsStoredName(name.Schema) {
+			if name.Schema == StoredName(a.OID) {
+				out = append(out, a)
+			}
+			continue
+		}
+		if a.Name != name.Name {
+			continue
+		}
+		if owner := c.tempOwnerOfLocked(a.NamespaceOID); owner != "" {
+			if c.foreignTemp(owner) && name.Schema == "" ||
+				name.Schema != "" && TempNamespaceName(owner) != name.Schema && (name.Schema != "pg_temp" || owner != c.tempOwner) {
+				continue
+			}
+		} else if name.Schema != "" && c.schemaNameForOIDLocked(a.NamespaceOIDOrDefault()) != name.Schema {
+			continue
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b *UserAggregate) int { return cmp.Compare(a.OID, b.OID) })
+	return out
 }
 
 // LookupUserAggregateByOID looks up a user-defined aggregate by its pg_proc
@@ -5625,41 +5644,15 @@ func (c *InMemory) LookupUserAggregateByOID(oid uint32) (*UserAggregate, bool) {
 	return nil, false
 }
 
-// RenameUserAggregate renames an existing user-defined aggregate. M0097-0035.
-func (c *InMemory) RenameUserAggregate(oldName, newName string) bool {
+// DropUserAggregate removes a user-defined aggregate. Returns true if it was there.
+func (c *InMemory) DropUserAggregate(oid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	oldKey := c.aggregateKey(oldName)
-	agg, ok := c.userAggregates[oldKey]
-	if !ok {
+	if _, ok := c.userAggregates[oid]; !ok {
 		return false
 	}
-	delete(c.userAggregates, oldKey)
-	agg.Name = newName
-	key, _ := c.newTypeKey(newName, agg.NamespaceOID)
-	c.userAggregates[key] = agg
+	delete(c.userAggregates, oid)
 	return true
-}
-
-// DropUserAggregate removes a user-defined aggregate by name
-// (case-insensitive). Returns true if an aggregate was found and removed.
-// Mirrors DropCollation.
-func (c *InMemory) DropUserAggregate(name string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := c.aggregateKey(name)
-	if _, ok := c.userAggregates[key]; !ok {
-		return false
-	}
-	delete(c.userAggregates, key)
-	return true
-}
-
-// DropUserAggregateDuringRecovery is the discard-result recovery
-// counterpart to DropUserAggregate, mirroring
-// DropCollationDuringRecovery/RenameUserAggregateDuringRecovery.
-func (c *InMemory) DropUserAggregateDuringRecovery(name string) {
-	c.DropUserAggregate(name)
 }
 
 // RegisterUserAggregateDuringRecovery is the idempotent version of
@@ -5679,60 +5672,31 @@ func (c *InMemory) RegisterUserAggregateDuringRecovery(agg *UserAggregate, schem
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.userAggregates == nil {
-		c.userAggregates = make(map[string]*UserAggregate)
+		c.userAggregates = make(map[uint32]*UserAggregate)
 	}
 	nsOID := c.schemaOIDAnyLocked(schema)
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
 	agg.NamespaceOID = nsOID
-	c.userAggregates[agg.Name] = agg
+	agg.DBOid = schemaDBOid([]uint32{agg.DBOid})
+	c.userAggregates[agg.OID] = agg
 	if agg.OID >= c.nextOID {
 		c.nextOID = agg.OID + 1
 	}
 }
 
-// RenameUserAggregateDuringRecovery is the discard-result recovery
-// counterpart to RenameUserAggregate, mirroring
-// RenameCollationDuringRecovery. A rename record can only be replayed after
-// its aggregate's CREATE AGGREGATE record (WAL is scanned in order), so a
-// not-found error here is not expected in practice, but replay must not
-// abort on it. DU-002 restart-persistence follow-up (M0119-0004, slice 405
-// ledger resume point (c)).
-func (c *InMemory) RenameUserAggregateDuringRecovery(oldName, newName string) {
-	_ = c.RenameUserAggregate(oldName, newName)
-}
-
-// SetUserAggregateOwner changes an existing user-defined aggregate's owner
-// (ALTER AGGREGATE ... OWNER TO). Returns false if name is not found.
-// Mirrors SetCollationOwner. M0119-0004.
-func (c *InMemory) SetUserAggregateOwner(name string, ownerOID uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	agg, ok := c.userAggregates[c.aggregateKey(name)]
-	if !ok {
-		return false
-	}
-	agg.Owner = ownerOID
-	return true
-}
-
-// SetUserAggregateOwnerDuringRecovery is the discard-result recovery
-// counterpart to SetUserAggregateOwner, mirroring
-// RenameUserAggregateDuringRecovery. DU-002 restart-persistence follow-up
-// (M0119-0004).
-func (c *InMemory) SetUserAggregateOwnerDuringRecovery(name string, ownerOID uint32) {
-	c.SetUserAggregateOwner(name, ownerOID)
-}
-
-// ListUserAggregates returns every registered user-defined aggregate in
+// ListUserAggregates returns every registered user-defined aggregate, or those of
+// one database, in
 // OID order (deterministic for pg_proc/pg_aggregate VirtualRows output).
-func (c *InMemory) ListUserAggregates() []*UserAggregate {
+func (c *InMemory) ListUserAggregates(dbOid ...uint32) []*UserAggregate {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]*UserAggregate, 0, len(c.userAggregates))
 	for _, agg := range c.userAggregates {
-		out = append(out, agg)
+		if len(dbOid) == 0 || agg.DBOid == schemaDBOid(dbOid) {
+			out = append(out, agg)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
 	return out
@@ -6582,6 +6546,7 @@ func (c *InMemory) DropDatabase(name string) error {
 				delete(c.operatorHeapTIDs, op.OID)
 			}
 		}
+		maps.DeleteFunc(c.userAggregates, func(_ uint32, a *UserAggregate) bool { return a.DBOid == db })
 		c.amOpMembers = slices.DeleteFunc(c.amOpMembers, func(m *AmOpMember) bool { return m.DBOid == db })
 		c.amProcMembers = slices.DeleteFunc(c.amProcMembers, func(m *AmProcMember) bool { return m.DBOid == db })
 		c.dropDatabaseForeignLocked(db)
@@ -24599,25 +24564,24 @@ func (c *InMemory) DropDomainDuringRecovery(name string) {
 }
 
 // AddDomainCheck appends a CHECK constraint to a domain and allocates its
-// pg_constraint OID. expr is the conbin source text (the deparsed predicate);
-// inValues is non-nil for the `CHECK (VALUE IN (...))` form. No-op when expr is
+// pg_constraint OID. expr is the conbin source text. No-op when expr is
 // empty. An unnamed check (name == "") gets PG's generated `<domain>_check`,
 // with `<domain>_check1`, `_check2`, … on collision with an already-added check
 // (PG's ChooseConstraintName disambiguation). The OID is drawn from the same
 // running counter as every other user object so it stays stable and distinct.
 // DU-002 slice 96 (single) / slice 385 (multi-CHECK).
-func (c *InMemory) AddDomainCheck(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) AddDomainCheck(d *Domain, name, expr string) {
 	if d == nil || expr == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 }
 
 // addDomainCheckLocked is the shared body of AddDomainCheck/AddDomainConstraint.
 // Caller holds c.mu.
-func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string) {
 	if name == "" {
 		base := d.Name + "_check"
 		name = base
@@ -24626,10 +24590,9 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 		}
 	}
 	d.Checks = append(d.Checks, DomainCheck{
-		Name:     name,
-		Expr:     expr,
-		OID:      c.nextOID,
-		InValues: inValues,
+		Name: name,
+		Expr: expr,
+		OID:  c.nextOID,
 	})
 	c.nextOID++
 }
@@ -24644,7 +24607,7 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 // validation (real PG's `!skip_validation` scan of every table column typed
 // with this domain) is not performed — see deferral ledger. M0122-0005 domain
 // follow-up (ADD CONSTRAINT).
-func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues []string, dbOid ...uint32) error {
+func (c *InMemory) AddDomainConstraint(domainName, name, expr string, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
@@ -24655,7 +24618,7 @@ func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues [
 	if name != "" && c.domainCheckNameTaken(d, name) {
 		return fmt.Errorf("constraint %q for domain %q already exists", name, d.Name)
 	}
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 	return nil
 }
 
@@ -25786,16 +25749,22 @@ func (c *SearchPathCatalog) FindsAnywhere() bool {
 	return c.storedText || c.Resolved || c.GetSchemas == nil && c.OperatorSchemas == nil
 }
 
-// LookupUserAggregateByName hides the aggregates of schemas that the user may
-// not use.
-func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
-	a, ok := c.Catalog.LookupUserAggregateByName(name)
-	if ok && c.Usage != nil {
-		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
-			return nil, false
-		}
+// UserAggregatesNamed looks for a name without a schema in the search path of
+// functions, and hides the schemas that the user may not use.
+func (c *SearchPathCatalog) UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) []*UserAggregate {
+	out := c.Catalog.UserAggregatesNamed(name, c.effectiveDBOid(dbOid)...)
+	im, isMem := c.Catalog.(*InMemory)
+	if !isMem || len(out) == 0 || IsStoredName(name.Schema) {
+		return out
 	}
-	return a, ok
+	var path []string
+	if name.Schema == "" {
+		path = c.OperatorPath()
+	}
+	return slices.DeleteFunc(out, func(a *UserAggregate) bool {
+		schema := im.SchemaNameForOID(a.NamespaceOIDOrDefault())
+		return c.Hides(schema, name.Name) || path != nil && (!slices.Contains(path, schema) || IsTempSchemaName(schema))
+	})
 }
 
 // ParamValue is a value of the parameter's declared type in the text that its input

@@ -2539,30 +2539,6 @@ type AggregateMoving struct {
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
 func (s *CreateAggregateStmt) stmtNode() {}
 
-// AlterAggregateRenameStmt renames a user-defined aggregate. M0097-0035.
-// ALTER AGGREGATE name(argtype_list) RENAME TO newname
-type AlterAggregateRenameStmt struct {
-	pos     int
-	OldName ObjectName
-	NewName string
-}
-
-func (s *AlterAggregateRenameStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateRenameStmt) stmtNode() {}
-
-// AlterAggregateOwnerStmt changes a user-defined aggregate's owner. M0119-0004
-// (DU-002, loop #57 ledger follow-up).
-// ALTER AGGREGATE name(argtype_list) OWNER TO { new_owner | CURRENT_ROLE |
-// CURRENT_USER | SESSION_USER }
-type AlterAggregateOwnerStmt struct {
-	pos      int
-	Name     ObjectName
-	NewOwner string // "current_user" sentinel resolves to the invoking role, mirrors AlterCollationStmt
-}
-
-func (s *AlterAggregateOwnerStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateOwnerStmt) stmtNode() {}
-
 // CreateOpClassStmt models CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE
 // type USING method [FAMILY family_name] AS entry [, entry ...]. Originally
 // captured only the FUNCTION 2 (hash extended) entry for hash partitioning
@@ -3347,7 +3323,6 @@ type AlterDomainStmt struct {
 	ConstraintName    string // for Action == "renameconstraint": the existing constraint name; also the (optional) explicit name for "addconstraint", and the target name for "dropconstraint"
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
 	CheckExpr         string   // for Action == "addconstraint": raw CHECK predicate text (e.g. "VALUE > 0"), mirrors DomainCheckClause.Expr
-	CheckInValues     []string // for Action == "addconstraint": VALUE IN (...) shortcut form, mirrors DomainCheckClause.InValues
 	NotValid          bool     // for Action == "addconstraint": existing rows are not checked
 	IfExists          bool     // for Action == "dropconstraint": IF EXISTS
 	DefaultExpr       Expr     // for Action == "setdefault": the new DEFAULT expression AST, mirrors CreateDomainStmt.Default
@@ -4432,6 +4407,7 @@ type AlterFunctionStmt struct {
 	Args        []FunctionArg // nil means no arg list given (applies to all overloads)
 	IsProcedure bool
 	IsRoutine   bool   // ALTER ROUTINE: applies to both functions and procedures (M0097-0022)
+	IsAggregate bool   `dump:"omitempty"` // ALTER AGGREGATE
 	RenameTo    string // RENAME TO new_name (M0097-0022)
 	NewOwner    string // OWNER TO new_owner; "current_user" sentinel for CURRENT_USER/SESSION_USER/CURRENT_ROLE (M0097-0150)
 	NewSchema   string // SET SCHEMA new_schema (M0097-0150)
@@ -4688,7 +4664,7 @@ type CreateDomainStmt struct {
 	// Checks holds every CHECK constraint clause in declaration order. PG records
 	// each as a separate pg_constraint row (contype='c') and pg_dump re-emits them
 	// `ORDER BY conname`. A domain may carry several CHECKs, so this replaced the
-	// former single CheckExpr/CheckName/CheckInValues fields. DU-002 slice 385
+	// former single CheckExpr/CheckName fields. DU-002 slice 385
 	// (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheckClause
 
@@ -4721,13 +4697,11 @@ func (s *CreateDomainStmt) stmtNode() {}
 
 // DomainCheckClause is one CHECK constraint parsed from a CREATE DOMAIN. Each
 // becomes a separate pg_constraint row. Name is the explicit CONSTRAINT name
-// ("" → auto-generated `<domain>_check`[N]). Exactly one of Expr / InValues is
-// set: Expr is the raw generic predicate text (e.g. `VALUE > 0`); InValues holds
-// the allowed values from the `CHECK (VALUE IN (...))` form. DU-002 slice 385.
+// ("" → auto-generated `<domain>_check`[N]). Expr is the
+// raw predicate text (e.g. `VALUE > 0`). DU-002 slice 385.
 type DomainCheckClause struct {
-	Name     string
-	Expr     string
-	InValues []string
+	Name string
+	Expr string
 }
 
 // DropDomainStmt — DROP DOMAIN [IF EXISTS] name [CASCADE|RESTRICT]. M0097-0017.

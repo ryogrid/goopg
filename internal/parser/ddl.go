@@ -1125,6 +1125,45 @@ func (p *parser) parseCreateAggregateTail(pos int, replace bool) (Stmt, error) {
 	return stmt, nil
 }
 
+// parseAlterAggregate reads what follows ALTER AGGREGATE.
+func (p *parser) parseAlterAggregate(pos int) (Stmt, error) {
+	name, err := p.parseObjectName()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &AlterFunctionStmt{pos: pos, Name: name, IsAggregate: true}
+	if stmt.Args, _, _, err = p.parseAggregateArgs(); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.acceptIdentKeyword("rename") && p.acceptKeyword(KwTo):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.RenameTo = identText(tok)
+	case p.acceptIdentKeyword("owner") && p.acceptKeyword(KwTo):
+		if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
+			stmt.NewOwner = "current_user"
+			break
+		}
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewOwner = identText(tok)
+	case p.acceptKeyword(KwSet) && p.acceptIdentKeyword("schema"):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewSchema = identText(tok)
+	default:
+		return nil, p.errSyntaxAtCur()
+	}
+	return stmt, nil
+}
+
 // parseAggregateArgs is aggr_args. The list is empty for the star. direct counts
 // the arguments before ORDER BY.
 func (p *parser) parseAggregateArgs() (args []FunctionArg, orderedSet bool, direct int, err error) {
@@ -7588,70 +7627,8 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.acceptIdentKeyword("type") {
 		return p.parseAlterType(t.Pos)
 	}
-	// ALTER AGGREGATE name(argtype_list) RENAME TO newname. M0097-0035.
 	if p.acceptIdentKeyword("aggregate") {
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Skip the argument type list (parenthesised, may contain ORDER BY).
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			depth := 1
-			p.advance()
-			for depth > 0 && p.cur().Kind != TokenEOF {
-				switch {
-				case p.cur().Kind == TokenSymbol && p.cur().Value == "(":
-					depth++
-				case p.cur().Kind == TokenSymbol && p.cur().Value == ")":
-					depth--
-					if depth == 0 {
-						continue
-					}
-				}
-				p.advance()
-			}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-				p.advance()
-			}
-		}
-		// Check for RENAME TO newname.
-		if p.acceptIdentKeyword("rename") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			newNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			return &AlterAggregateRenameStmt{pos: t.Pos, OldName: name, NewName: newNameTok.Value}, nil
-		}
-		// Check for OWNER TO new_owner. M0119-0004 (DU-002, loop #57 follow-up).
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			stmt := &AlterAggregateOwnerStmt{pos: t.Pos, Name: name}
-			// CURRENT_USER / SESSION_USER / CURRENT_ROLE resolve to the bootstrap
-			// superuser sentinel, mirroring ALTER COLLATION … OWNER TO.
-			if p.acceptIdentKeyword("current_user") ||
-				p.acceptIdentKeyword("session_user") ||
-				p.acceptIdentKeyword("current_role") {
-				stmt.NewOwner = "current_user"
-			} else if tok, err := p.parseIdent(); err == nil {
-				stmt.NewOwner = identText(tok)
-			} else {
-				stmt.NewOwner = "current_user"
-			}
-			return stmt, nil
-		}
-		// Other ALTER AGGREGATE forms: consume as no-op.
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER AGGREGATE"}, nil
+		return p.parseAlterAggregate(t.Pos)
 	}
 	// ALTER COLLATION [IF EXISTS] name RENAME TO newname | OWNER TO role |
 	// REFRESH VERSION. M0119-0004 (DU-002, loop #50 ledger follow-up).
@@ -8642,9 +8619,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			// ALTER DOMAIN name ADD [CONSTRAINT constraint_name] CHECK (expr)
 			// [NOT VALID] — the only DomainConstraintElem real PG's grammar
 			// allows (CHECK; a domain NOT NULL constraint is set via SET NOT
-			// NULL, not ADD). Reuses tryParseCheckInValues/parseDomainCheckExpr,
-			// the same helpers CREATE DOMAIN's CHECK clause uses, so the stored
-			// Expr/InValues shape matches exactly. M0122-0005 domain follow-up.
+			// NULL, not ADD).
 			var cname string
 			if p.acceptKeyword(KwConstraint) {
 				nameTok, err := p.parseIdent()
@@ -8657,15 +8632,11 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return nil, err
 			}
 			addStmt := &AlterDomainStmt{pos: t.Pos, Name: name.Name, Action: "addconstraint", ConstraintName: cname}
-			if vals := p.tryParseCheckInValues(); vals != nil {
-				addStmt.CheckInValues = vals
-			} else {
-				expr, err := p.parseDomainCheckExpr()
-				if err != nil {
-					return nil, err
-				}
-				addStmt.CheckExpr = expr
+			expr, err := p.parseDomainCheckExpr()
+			if err != nil {
+				return nil, err
 			}
+			addStmt.CheckExpr = expr
 			if p.acceptKeyword(KwNot) {
 				addStmt.NotValid = true
 				p.acceptIdentKeyword("valid")
@@ -10873,35 +10844,20 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 				// Fall through to CHECK handling below.
 				if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwCheck {
 					p.advance()
-					if vals := p.tryParseCheckInValues(); vals != nil {
-						// Preserve the explicit CONSTRAINT name so the deparsed
-						// `= ANY (ARRAY[...])` round-trips with the right conname
-						// through pg_dump. DU-002 slice 97.
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, InValues: vals})
-					} else {
-						// Generic CHECK expression: capture the raw predicate text
-						// (e.g. `VALUE > 0`) so it round-trips through pg_dump via
-						// pg_get_constraintdef. DU-002 slice 96.
-						expr, err := p.parseDomainCheckExpr()
-						if err != nil {
-							return nil, err
-						}
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
-					}
-				}
-				continue
-			case KwCheck:
-				p.advance()
-				if vals := p.tryParseCheckInValues(); vals != nil {
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{InValues: vals})
-				} else {
-					// Generic CHECK expression (auto-named <domain>_check). DU-002 slice 96.
 					expr, err := p.parseDomainCheckExpr()
 					if err != nil {
 						return nil, err
 					}
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
+					stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
 				}
+				continue
+			case KwCheck:
+				p.advance()
+				expr, err := p.parseDomainCheckExpr()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
 				continue
 			}
 		}
@@ -10915,82 +10871,6 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 		break
 	}
 	return stmt, nil
-}
-
-// tryParseCheckInValues tries to parse a CHECK (VALUE IN ('a','b','c')) pattern.
-// Returns the list of allowed string values if the pattern matches, or nil if
-// the expression does not follow the VALUE IN (...) form (caller should fall back
-// to skipParenExpr). M0097-domain-check.
-func (p *parser) tryParseCheckInValues() []string {
-	// Save position so we can revert if the pattern doesn't match.
-	start := p.idx
-	if !p.acceptSymbol("(") {
-		return nil
-	}
-	// Expect the keyword VALUE (as identifier).
-	if p.cur().Kind != TokenIdent || !strings.EqualFold(p.cur().Value, "value") {
-		p.idx = start
-		return nil
-	}
-	p.advance() // consume VALUE
-	// Optionally accept a cast on the VALUE left-hand side, e.g.
-	// `CHECK (VALUE::text IN (...))`. Types without an equality operator (json)
-	// cannot use the bare `VALUE IN (...)` form, so the domain definition casts
-	// VALUE to a comparable type (text). The cast type itself is not retained —
-	// the deparse shape is decided from the domain's base type — but it must be
-	// consumed here so the pattern still matches. DU-002 slice 105 (json).
-	if p.cur().Kind == TokenOperator && p.cur().Value == "::" {
-		p.advance() // consume "::"
-		if _, err := p.parseTypeNameAfterCast(); err != nil {
-			p.idx = start
-			return nil
-		}
-	}
-	// Expect IN keyword.
-	if !p.acceptKeyword(KwIn) {
-		p.idx = start
-		return nil
-	}
-	// Expect opening paren for the IN list.
-	if !p.acceptSymbol("(") {
-		p.idx = start
-		return nil
-	}
-	// Parse the membership list. Accept string literals (text/varchar/bpchar/date
-	// domains), integer and numeric literals (integer/numeric/bigint domains), and
-	// the boolean keyword literals true/false (boolean domains). The raw token
-	// value is stored verbatim; whether to quote/cast it on deparse is decided
-	// later from the domain's base type. DU-002 slices 99, 100.
-	var vals []string
-	for {
-		switch {
-		case p.cur().Kind == TokenStringLit, p.cur().Kind == TokenIntLit, p.cur().Kind == TokenNumericLit:
-			vals = append(vals, p.cur().Value)
-		case p.cur().Kind == TokenKeyword && (p.cur().Keyword == KwTrue || p.cur().Keyword == KwFalse):
-			// Boolean domain: CHECK (VALUE IN (true, false)). Store the canonical
-			// lowercase literal; deparse renders it verbatim (no quotes/cast).
-			vals = append(vals, string(p.cur().Keyword))
-		default:
-			p.idx = start
-			return nil
-		}
-		p.advance()
-		if p.acceptSymbol(",") {
-			continue
-		}
-		break
-	}
-	// Expect closing paren for IN list.
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	// Expect closing paren for CHECK(...).
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	return vals
 }
 
 // parseDropDomain picks up after DROP DOMAIN has been detected.

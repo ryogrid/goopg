@@ -1,8 +1,6 @@
 package postmaster
 
 import (
-	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -28,39 +26,22 @@ var fdwPartitionwiseDiffers = differs(map[string][]string{
 	},
 })
 
-var fdwRelationNumberRE = regexp.MustCompile(`\br\d+\b`)
-
 // TestPostgresFdwPartitionwise joins partitioned tables whose partitions are
 // foreign tables of two servers and a local table.
 func TestPostgresFdwPartitionwise(t *testing.T) {
-	runFdwScriptTest(t, "testdata/postgres_fdw_partitionwise", fdwPartitionwiseDiffers, tidyFdwRelationNumbers)
+	runFdwScriptTest(t, "testdata/postgres_fdw_partitionwise", fdwPartitionwiseDiffers, tidyFdwPartitionwise)
 }
 
 // TestPostgresFdwPartitionwiseAggregate groups such tables.
 func TestPostgresFdwPartitionwiseAggregate(t *testing.T) {
-	runFdwScriptTest(t, "testdata/postgres_fdw_partitionwise_agg", nil, tidyFdwRelationNumbers)
-}
-
-func tidyFdwRelationNumbers(reply string) string {
-	lines := strings.Split(reply, "\n")
-	for i, l := range lines {
-		// The numbers of partitions in the range table are others here.
-		names := map[string]string{}
-		lines[i] = fdwRelationNumberRE.ReplaceAllStringFunc(l, func(r string) string {
-			if names[r] == "" {
-				names[r] = fmt.Sprintf("r#%d", len(names)+1)
-			}
-			return names[r]
-		})
-	}
-	return tidyFdwPartitionwise(withoutScanOrder(strings.Join(lines, "\n")))
+	runFdwScriptTest(t, "testdata/postgres_fdw_partitionwise_agg", nil, tidyFdwPartitionwise)
 }
 
 // tidyFdwPartitionwise leaves out in which order the scans start, the
 // transactions (ANALYZE has one for all partitions), and the ctid that a row mark reads in PostgreSQL.
 func tidyFdwPartitionwise(reply string) string {
 	var scans, rest []string
-	for _, l := range strings.Split(reply, "\n") {
+	for _, l := range strings.Split(withoutScanOrder(reply), "\n") {
 		l = strings.ReplaceAll(l, ", ctid FROM", " FROM")
 		if before, sql, ok := strings.Cut(l, " CURSOR FOR "); ok && strings.Contains(before, "DECLARE ") {
 			server, _, _ := strings.Cut(before, ":")

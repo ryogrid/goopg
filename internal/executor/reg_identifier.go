@@ -535,16 +535,6 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				return NewIntDatum(int64(oid)), nil
 			}
 		}
-		// CREATE AGGREGATE routines never land in the Routines() registry
-		// (they live in their own userAggregates map — see
-		// InMemory.RegisterUserAggregate) even though writeAggregateCatalogRows
-		// gives them a real pg_proc heap row with prokind='a'. Without this
-		// fallback, `'myavg'::regproc` (and any pg_aggregate query keyed off
-		// it, per create_aggregate.sql) misses despite the pg_proc row being
-		// visible to a plain SELECT. M0134-0108.
-		if agg, ok := ctx.Catalog.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: schema, Name: fn})); ok {
-			return NewIntDatum(int64(agg.OID)), nil
-		}
 		return NullDatum, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %q does not exist", raw)}
 	case "regrole":
@@ -1140,7 +1130,7 @@ func init() {
 			return true
 		}
 		if schema == "" {
-			switch strings.ToLower(name) {
+			switch name {
 			case "float", "dec":
 				return true
 			}

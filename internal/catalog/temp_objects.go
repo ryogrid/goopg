@@ -1,10 +1,6 @@
 package catalog
 
-import (
-	"strings"
-
-	"github.com/goopg/goopg/internal/parser"
-)
+import "strings"
 
 // Objects other than relations in a temporary schema. The registries of types
 // and aggregates have no schema in their keys: such an object is kept under a
@@ -136,28 +132,6 @@ func (c *InMemory) IsTempNamespace(oid uint32) bool {
 	return c.tempOwnerOfLocked(oid) != ""
 }
 
-// AggregateLookupName is the name for LookupUserAggregateByName and its
-// siblings, which know a schema only when it is a temporary one.
-func AggregateLookupName(name parser.ObjectName) string {
-	if IsTempSchemaName(name.Schema) {
-		return name.Schema + "." + name.Name
-	}
-	return name.Name
-}
-
-// aggregateKey is the key of AggregateLookupName's result. Caller holds c.mu.
-func (c *InMemory) aggregateKey(name string) string {
-	schema, bare, ok := strings.Cut(name, ".")
-	if !ok || !IsTempSchemaName(schema) {
-		return name
-	}
-	owner := c.tempOwner
-	if id, ok := strings.CutPrefix(schema, "pg_temp_"); ok {
-		owner = "s" + id
-	}
-	return tempObjectKey(owner, bare)
-}
-
 // dropSessionTempTypesLocked forgets the types and aggregates of a session that
 // ended. Caller holds c.mu.
 func (c *InMemory) dropSessionTempTypesLocked(owner string) {
@@ -179,12 +153,12 @@ func (c *InMemory) dropSessionTempTypesLocked(owner string) {
 			delete(c.domains, k)
 		}
 	}
-	for k := range c.userAggregates {
-		if strings.HasPrefix(k, prefix) {
-			delete(c.userAggregates, k)
+	ns := c.tempNamespaces[owner]
+	for oid, a := range c.userAggregates {
+		if ns != 0 && a.NamespaceOID == ns {
+			delete(c.userAggregates, oid)
 		}
 	}
-	ns := c.tempNamespaces[owner]
 	for k, op := range c.userOperators {
 		if ns != 0 && op.NamespaceOID == ns {
 			delete(c.userOperators, k)

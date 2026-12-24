@@ -539,7 +539,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		// (syncAggregateToCatalogHeap, executor/operators_ddl.go) rather than a
 		// VirtualRows entry — pg_aggregate is heap-backed (161 BKI rows written at
 		// initdb), unlike pg_proc which is entirely virtual. DU-002 slice 405.
-		for _, agg := range cat.ListUserAggregates() {
+		for _, agg := range cat.ListUserAggregates(dbOid) {
 			r := executor.RoutineForAggregate(cat, agg, "")
 			argOIDs := make([]string, len(r.ArgTypeOIDs))
 			for i, t := range r.ArgTypeOIDs {

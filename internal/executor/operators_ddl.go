@@ -514,10 +514,6 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execRefreshMatView(s)
 	case *parser.CreateAggregateStmt:
 		return nil, o.execCreateAggregate(s)
-	case *parser.AlterAggregateRenameStmt:
-		return nil, o.execAlterAggregateRename(s)
-	case *parser.AlterAggregateOwnerStmt:
-		return nil, o.execAlterAggregateOwner(s)
 	case *parser.AlterOpClassStmt:
 		return nil, o.execAlterOpClass(s)
 	case *parser.AlterCollationStmt:
@@ -10507,74 +10503,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			newName := act.NewName
 			dbOidRC := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 
-			// constraintNameInUse mirrors PG's ConstraintNameIsUsed(CONSTRAINT_RELATION,
-			// conrelid, newname): a collision with ANY constraint kind on the
-			// relation blocks a CHECK/FK rename (pg_constraint.c:1019-1026). The
-			// constraint being renamed still carries oldName at this point, so a
-			// self-rename (old == new) is caught exactly as PG catches it.
-			constraintNameInUse := func(name string) bool {
-				for _, nc := range tbl.NamedChecks {
-					if nc.Name == name {
-						return true
-					}
-				}
-				for _, fk := range tbl.ForeignKeys {
-					if fk.Name == name {
-						return true
-					}
-				}
-				for _, nn := range tbl.NotNullConstraints {
-					if nn.Name == name {
-						return true
-					}
-				}
-				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if (idx.Unique && idx.IsConstraint) || idx.Primary || idx.IsExclusion {
-						if idx.Name == name {
-							return true
-						}
-					}
-				}
-				return false
-			}
-
-			// 1. CHECK constraints — checked before PK so an inherited check
-			// takes priority, mirroring the drop path.
-			for i, nc := range tbl.NamedChecks {
-				if nc.Name != oldName {
-					continue
-				}
-				// M0134-0002 C9: inherited-constraint guards, mirroring
-				// rename_constraint_internal (tablecmds.c:4112-4126). PG gates the
-				// whole block on `contype == CHECK || NOTNULL && !con->connoinherit`
-				// (tablecmds.c:4086-4089): a NO INHERIT constraint is exempt from
-				// both refusals. The ONLY-with-children refusal comes first (else
-				// branch, fired before the coninhcount test); then a constraint
-				// inherited from a parent outside the processed hierarchy is
-				// refused outright. Both 42P16; PG emits no errposition, so Pos 0.
-				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("inherited constraint %q must be renamed in child tables too", oldName)}
-				}
-				if nc.InhCount > 0 && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot rename inherited constraint %q", oldName)}
-				}
-				if constraintNameInUse(newName) {
-					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
-				}
-				tbl.NamedChecks[i].Name = newName
-				// Cascade to partition children: rename the inherited copy in
-				// each child, mirroring the drop cascade at :9873-9883.
-				if imRC, okRC := o.ctx.Catalog.(*catalog.InMemory); okRC {
-					for _, childTbl := range imRC.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-						for j := range childTbl.NamedChecks {
-							if childTbl.NamedChecks[j].Name == oldName {
-								childTbl.NamedChecks[j].Name = newName
-								break
-							}
-						}
-					}
-				}
-				return nil
+			// 1. CHECK and NOT NULL constraints, which are inherited.
+			if namedCheck(tbl, oldName) != nil || namedNotNull(tbl, oldName) != nil {
+				return o.renameInheritedConstraint(tbl, oldName, newName, s.Only)
 			}
 
 			// 2. FOREIGN KEY constraints.
@@ -10582,7 +10513,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if fk.Name != oldName {
 					continue
 				}
-				if constraintNameInUse(newName) {
+				if constraintNameInUse(o.ctx.Catalog, tbl, newName) {
 					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
 				}
 				tbl.ForeignKeys[i].Name = newName
@@ -10592,43 +10523,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// registry stay in agreement rather than drifting.
 				if err := o.syncConstraintCatalogRow(tbl); err != nil {
 					return err
-				}
-				return nil
-			}
-
-			// 2.5. NOT NULL constraints (contype='n', PG 18+) — same direct
-			// Name mutation as CHECK/FK, NOT the RenameIndex path below: PG's
-			// conindid is NULL for a NOT NULL constraint, so
-			// rename_constraint_internal always takes the RenameConstraintById
-			// branch, never RenameRelationInternal (tablecmds.c:4126-4131). The
-			// inheritance guards mirror the CHECK arm above verbatim — PG gates
-			// both refusals on `(contype == CHECK || contype == NOTNULL) &&
-			// !connoinherit` (tablecmds.c:4085-4123).
-			for i, nc := range tbl.NotNullConstraints {
-				if nc.Name != oldName {
-					continue
-				}
-				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("inherited constraint %q must be renamed in child tables too", oldName)}
-				}
-				if nc.InhCount > 0 && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot rename inherited constraint %q", oldName)}
-				}
-				if constraintNameInUse(newName) {
-					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
-				}
-				tbl.NotNullConstraints[i].Name = newName
-				// Cascade to partition children: rename the inherited copy in
-				// each child, mirroring the CHECK cascade above.
-				if imNN, okNN := o.ctx.Catalog.(*catalog.InMemory); okNN {
-					for _, childTbl := range imNN.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-						for j := range childTbl.NotNullConstraints {
-							if childTbl.NotNullConstraints[j].Name == oldName {
-								childTbl.NotNullConstraints[j].Name = newName
-								break
-							}
-						}
-					}
 				}
 				return nil
 			}
@@ -10661,7 +10555,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 			if renameIdx == nil {
-				return &ExecError{Code: "42704", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for table %q does not exist", oldName, tbl.Name)}
+				return &ExecError{Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", oldName, tbl.Name)}
 			}
 			imRC, okRC := o.ctx.Catalog.(*catalog.InMemory)
 			if !okRC {
@@ -17500,6 +17394,8 @@ func alterFunctionKind(s *parser.AlterFunctionStmt) string {
 		return "procedure"
 	case s.IsRoutine:
 		return "routine"
+	case s.IsAggregate:
+		return "aggregate"
 	}
 	return "function"
 }
@@ -17519,7 +17415,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	switch {
 	case f.agg != nil:
-		return o.alterAggregateAsFunction(s, f.agg)
+		return o.alterAggregate(s, f.agg)
 	case f.builtin() && s.NewOwner != "":
 		// initdb's functions are not in the routine registry.
 		return o.alterBuiltinFunctionOwner(s, f.oid)
@@ -23823,66 +23719,6 @@ func statisticsExist(name, schema string) error {
 	return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists in schema \"%s\"", name, cmp.Or(schema, "public"))}
 }
 
-// execAlterAggregateRename handles ALTER AGGREGATE name(args) RENAME TO newname. M0097-0035.
-func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE RENAME requires InMemory catalog"}
-	}
-	oldName := catalog.AggregateLookupName(s.OldName)
-	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
-	old, found := o.aggregateNamed(s.OldName)
-	if found {
-		if other, taken := im.LookupUserAggregateByName(newName); taken {
-			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
-				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
-			}
-			// The registry holds one aggregate of a name.
-			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
-		}
-	}
-	if !found || !im.RenameUserAggregate(oldName, s.NewName) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
-	}
-	// B2.2 slice 2: the rename is a canonical pg_proc heap UPDATE of the
-	// aggregate's prokind='a' row (kind 47 retired).
-	if agg, ok := im.LookupUserAggregateByName(newName); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
-}
-
-// execAlterAggregateOwner handles ALTER AGGREGATE name(args) OWNER TO
-// newowner. M0119-0004 (DU-002, loop #57 ledger follow-up). Mirrors
-// execAlterCollation's "owner" case; name-only match, no overload
-// resolution, matching every other aggregate DDL arm.
-func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
-	}
-	name := catalog.AggregateLookupName(s.Name)
-	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
-	if !strings.EqualFold(s.NewOwner, "current_user") {
-		oid, found := im.RoleOID(s.NewOwner)
-		if !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.NewOwner)}
-		}
-		ownerOID = oid
-	}
-	if _, found := o.aggregateNamed(s.Name); !found || !im.SetUserAggregateOwner(name, ownerOID) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", name)}
-	}
-	// B2.2 slice 2: the owner change is a canonical pg_proc heap UPDATE of
-	// the aggregate's prokind='a' row (kind 49 retired).
-	if agg, ok := im.LookupUserAggregateByName(name); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
-}
-
 // execCreateOpClass registers the hash extended support function for an
 // operator class (M0097-0027) and, since DU-002 (M0119-0004), populates a
 // real pg_opclass row (method/family/intype/default/keytype) so the class
@@ -25067,13 +24903,11 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
-		if len(c.InValues) == 0 {
-			expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
-			if err != nil {
-				return err
-			}
-			checks[i].Expr = expr
+		expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
+		if err != nil {
+			return err
 		}
+		checks[i].Expr = expr
 	}
 	def, err := bindDefault(o.ctx, s.Default)
 	if err != nil {
@@ -25129,19 +24963,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
 	// may declare several CHECKs. DU-002 slice 96 (single) / slice 385 (multi).
-	//
-	// A `CHECK (VALUE IN (...))` form keeps its allowed-value list on the catalog
-	// check (used at runtime for membership validation). PG deparses it to a
-	// ScalarArrayOpExpr — `VALUE = ANY (ARRAY['a'::text, ...])` — so we synthesize
-	// the same text here and store it as the constraint's conbin, making it
-	// round-trip through pg_dump too. DU-002 slice 97.
 	for _, clause := range checks {
-		if len(clause.InValues) > 0 {
-			expr := domainInValuesCheckExpr(s.BaseType, clause.InValues, cat)
-			cat.AddDomainCheck(d, clause.Name, expr, clause.InValues)
-		} else {
-			cat.AddDomainCheck(d, clause.Name, clause.Expr, nil)
-		}
+		cat.AddDomainCheck(d, clause.Name, clause.Expr)
 	}
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
@@ -25246,23 +25069,16 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		expr := s.CheckExpr
-		if len(s.CheckInValues) > 0 {
-			// Synthesize the deparsed ScalarArrayOpExpr text, same as CREATE
-			// DOMAIN's CHECK (VALUE IN (...)) shortcut form.
-			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
-		} else {
-			var err error
-			if expr, err = bindCheck(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
-				return err
-			}
+		expr, err := bindCheck(o.ctx, s.CheckExpr, domainValueColumn(d.Base))
+		if err != nil {
+			return err
 		}
 		if !s.NotValid {
 			if err := o.validateDomainCheck(cat, name, expr, dbOid); err != nil {
 				return err
 			}
 		}
-		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
+		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain, matches real PG's typenameTypeId
 			if strings.Contains(err.Error(), "already exists") {
 				code = "42710" // ERRCODE_DUPLICATE_OBJECT, matches real PG's domainAddCheckConstraint
@@ -25480,330 +25296,6 @@ func (o *ddlOp) resyncDomainConstraintRow(cat *catalog.InMemory, domainName, con
 		}
 		return
 	}
-}
-
-// domainInValuesCheckExpr renders a `CHECK (VALUE IN (...))` domain constraint as
-// PG's deparsed ScalarArrayOpExpr text, so it round-trips through pg_dump via
-// pg_get_constraintdef. The exact deparse depends on the string base type's
-// equality operator (verified against real pg_dump 18.3):
-//
-//	text       VALUE = ANY (ARRAY['red'::text, 'green'::text])
-//	char(n)    VALUE = ANY (ARRAY['a'::bpchar, 'b'::bpchar])
-//	varchar    (VALUE)::text = ANY ((ARRAY['a'::character varying, ...])::text[])
-//	smallint   VALUE = ANY (ARRAY[10, 20, 30])
-//	integer    VALUE = ANY (ARRAY[1, 2, 3])
-//	numeric    VALUE = ANY (ARRAY[1.5, 2.5])
-//	bigint     VALUE = ANY (ARRAY[(100)::bigint, (200)::bigint])
-//	bytea      VALUE = ANY (ARRAY['\xdeadbeef'::bytea, '\xcafe'::bytea])
-//	inet       VALUE = ANY (ARRAY['192.168.0.1'::inet, '10.0.0.0/8'::inet])
-//	real       VALUE = ANY (ARRAY[(1.5)::real, (2.5)::real])
-//	float8     VALUE = ANY (ARRAY[(1.5)::double precision, (3.0)::double precision])
-//	boolean    VALUE = ANY (ARRAY[true, false])
-//	date       VALUE = ANY (ARRAY['2020-01-01'::date, '2021-06-15'::date])
-//	timestamp  VALUE = ANY (ARRAY['2020-01-01 00:00:00'::timestamp without time zone, ...])
-//	time       VALUE = ANY (ARRAY['12:00:00'::time without time zone, ...])
-//	uuid       VALUE = ANY (ARRAY['a0ee…'::uuid, 'b0ee…'::uuid])
-//	name       VALUE = ANY (ARRAY['alice'::name, 'bob'::name])
-//	jsonb      VALUE = ANY (ARRAY['1'::jsonb, '"hello"'::jsonb])
-//	json       (VALUE)::text = ANY (ARRAY['1'::text, '{"a": 1}'::text])
-//	xml        (VALUE)::text = ANY (ARRAY['<a/>'::text, '<b>1</b>'::text])
-//	oid        VALUE = ANY (ARRAY[(1)::oid, (2)::oid, (3)::oid])
-//	bit(n)     VALUE = ANY (ARRAY['1010'::"bit", '0101'::"bit"])
-//	varbit     VALUE = ANY (ARRAY['101'::bit varying, '110'::bit varying])
-//	pg_lsn     VALUE = ANY (ARRAY['16/B374D848'::pg_lsn, '0/0'::pg_lsn])
-//	tid        VALUE = ANY (ARRAY['(0,1)'::tid, '(1,2)'::tid])
-//	xid        VALUE = ANY (ARRAY['100'::xid, '200'::xid])
-//	cid        VALUE = ANY (ARRAY['5'::cid, '10'::cid])
-//	interval   VALUE = ANY (ARRAY['1 day'::interval, '02:00:00'::interval])
-//	money      VALUE = ANY (ARRAY['$1.00'::money, '$2.50'::money])
-//
-// text and bpchar have native equality operators, so PG emits a bare per-element
-// cast with no coercion wrapper. character varying has no varchar-eq operator and
-// reuses text's, so PG coerces both sides to text — hence the `(VALUE)::text` /
-// `(...)::text[]` envelope. The per-element cast always uses the base type's bare
-// name (no typmod, even for varchar(20)/char(4)).
-//
-// integer and numeric domains store integer/numeric literals whose own type
-// already matches the base type, so PG emits the literal verbatim — no quotes
-// and no per-element cast (verified against real pg_dump 18.3). boolean is the
-// same verbatim shape (the IN-list keyword literals already have type bool).
-// bigint/real/float8 differ: the IN-list literals parse as int4/numeric constants
-// and PG coerces each to the base type, so every element is wrapped
-// `(N)::<basetype>`. date/timestamp/time/uuid mirror the string-with-cast shape
-// (`'…'::<basetype>`). bytea/inet also use the string-with-cast shape; their
-// canonical input forms (bytea `\x` hex, inet dotted-quad/CIDR) round-trip
-// verbatim. smallint joins the verbatim integer branch — small integer literals
-// const-fold to int2 with no cast wrapper. macaddr/macaddr8 use the bare
-// string-with-cast shape (their canonical colon-form round-trips). cidr is special:
-// it has no cidr-eq operator and reuses inet's, so PG coerces both sides to inet —
-// the element cast stays `::cidr` but the envelope is `(VALUE)::inet = ANY
-// ((ARRAY[...])::inet[])` (same envelope mechanism as varchar→text). name and
-// jsonb both have native equality operators, so they use the bare string-with-cast
-// shape (`'alice'::name`, `'1'::jsonb`); name is a plain string and jsonb scalars
-// (numbers, quoted strings) round-trip verbatim through jsonb's output function.
-// json and xml have no equality operator (their CHECK must be `VALUE::text IN
-// (...)`, the cast-on-VALUE parse shape) so they use the `(VALUE)::text` lhsCast
-// form; both round-trip verbatim through `::text`. oid joins the per-element
-// coercion shape (`(N)::oid`). bit/varbit use the bare string-with-cast shape;
-// bit's cast type is quoted (`::"bit"`) by the deparser. pg_lsn/tid/xid/cid all
-// have native equality operators and canonical input forms that round-trip
-// verbatim through the bare string-with-cast shape (`'16/B374D848'::pg_lsn`,
-// `'(0,1)'::tid`, `'100'::xid`, `'5'::cid`). interval and money also have native
-// equality operators and use the bare string-with-cast shape, but only their
-// canonical-output forms round-trip byte-identically: interval's output function
-// normalizes ('2 hours'→'02:00:00') and money's output depends on lc_monetary
-// (the default C/POSIX locale yields '$1.00'), so the fixtures use already-canonical
-// values ('1 day'/'02:00:00'/'1 year 2 mons', '$1.00'/'$2.50') — the same
-// canonical-only contract as jsonb scalars. timestamptz, tsvector and tsquery
-// remain deliberately excluded — timestamptz re-renders the stored constant in the
-// session timezone, and tsvector/tsquery re-render their lexemes with single quotes
-// ('a b'→”'a” ”b”'; bareword 'cat'→”'cat”'). The internal "char" type
-// (OID 18) is also excluded: TypeNameToOID maps "char" to bpchar (OID 1042), so
-// the quoted-vs-unquoted distinction needed to emit `::"char"` is not tracked. Note jsonb byte-identity holds
-// only for already-canonical values — non-scalar jsonb (e.g. objects) is
-// re-rendered with key reordering / whitespace normalization, so the fixtures use
-// canonical scalars.
-// Other non-string base types return "".
-// DU-002 slices 97 (text), 98 (char/varchar), 99 (integer/numeric),
-// 100 (bigint/boolean/date), 101 (real/float8/timestamp/time/uuid),
-// 102 (smallint/bytea/inet), 103 (macaddr/macaddr8/cidr), 104 (name/jsonb),
-// 105 (json), 106 (xml/oid/bit/varbit), 107 (pg_lsn/tid/xid/cid),
-// 108 (interval/money), 109 (user-defined enum base type).
-func domainInValuesCheckExpr(baseType string, vals []string, cat *catalog.InMemory) string {
-	if len(vals) == 0 {
-		return ""
-	}
-	var castType string
-	// coerceTo holds the target type of PG's coercion envelope for base types
-	// that lack a direct equality operator: PG rewrites `VALUE IN (...)` as
-	// `(VALUE)::T = ANY ((ARRAY[...])::T[])`. Empty means no envelope (the base
-	// type's own eq operator is used directly).
-	var coerceTo string
-	// lhsCast handles the `VALUE::text IN (...)` source form (base types with no
-	// equality operator AND whose IN-list literals are already untyped string
-	// constants typed as the cast target). PG deparses `(VALUE)::T = ANY
-	// (ARRAY['...'::T, ...])` — the LHS is cast but the array is NOT re-cast,
-	// since each element literal already has type T. Empty means not used.
-	var lhsCast string
-	// A user-defined enum base type must be detected before the switch:
-	// TypeNameToOID falls back to OIDText for an enum name, which would
-	// mis-render the cast as `::text`. Enums have a native equality operator, so
-	// PG emits the bare string-with-cast shape with the schema-qualified enum
-	// type name, e.g. `VALUE = ANY (ARRAY['red'::public.rgb, ...])`. pg_dump sets
-	// an empty search_path so the type is qualified; all goopg enums live in the
-	// public schema (see expr.go format_type). Each label round-trips verbatim
-	// (no normalization). DU-002 slice 109.
-	if et, ok := enumForDomainBaseType(cat, baseType); ok {
-		parts := make([]string, len(vals))
-		for i, v := range vals {
-			parts[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'::public." + et.Name
-		}
-		return "VALUE = ANY (ARRAY[" + strings.Join(parts, ", ") + "])"
-	}
-	switch catalog.TypeNameToOID(baseType) {
-	case catalog.OIDText:
-		castType = "text"
-	case catalog.OIDBpChar:
-		castType = "bpchar"
-	case catalog.OIDDate:
-		castType = "date"
-	case catalog.OIDTimestamp:
-		castType = "timestamp without time zone"
-	case catalog.OIDTimestampTZ:
-		// timestamp with time zone has a native equality operator, so PG emits
-		// the bare string-with-cast shape. The output function renders the value
-		// in the session TimeZone, so byte-identity holds only for inputs already
-		// in the session-TZ canonical form; the fixtures pin UTC (`+00` offset)
-		// against a UTC-session pg_dump so the literals round-trip verbatim
-		// through `::timestamp with time zone`. goopg stores the IN-list literals
-		// verbatim (no re-render), so its deparse is TZ-independent. DU-002 slice 110.
-		castType = "timestamp with time zone"
-	case catalog.OIDTime:
-		castType = "time without time zone"
-	case catalog.OIDTimeTZ:
-		// time with time zone has a native equality operator, so PG emits the
-		// bare string-with-cast shape. Unlike timestamptz, timetz's output
-		// function preserves the stored zone offset verbatim (it does NOT
-		// re-render in the session TimeZone), so the canonical
-		// 'HH:MM:SS±HH[:MM]' form round-trips byte-identically through `::time
-		// with time zone` regardless of session TZ. DU-002 slice 111.
-		castType = "time with time zone"
-	case catalog.OIDUUID:
-		castType = "uuid"
-	case catalog.OIDBytea:
-		castType = "bytea"
-	case catalog.OIDInet:
-		castType = "inet"
-	case catalog.OIDMacaddr:
-		castType = "macaddr"
-	case catalog.OIDMacaddr8:
-		castType = "macaddr8"
-	case catalog.OIDName:
-		castType = "name"
-	case catalog.OIDJsonb:
-		castType = "jsonb"
-	case catalog.OIDJSON:
-		// json has no equality operator, so the CHECK casts VALUE to text
-		// (`CHECK (VALUE::text IN (...))`). PG deparses `(VALUE)::text = ANY
-		// (ARRAY['...'::text, ...])`: the LHS is cast but the array is not
-		// re-cast, because each IN-list literal is an untyped string constant
-		// already typed as text. Unlike jsonb, json preserves the input text
-		// verbatim (no key reordering / whitespace normalization), so even
-		// object/array values round-trip byte-identically through `::text`.
-		castType = "text"
-		lhsCast = "text"
-	case catalog.OIDXML:
-		// xml has no equality operator either, so the CHECK casts VALUE to text
-		// (`CHECK (VALUE::text IN (...))`) — identical deparse shape to json:
-		// `(VALUE)::text = ANY (ARRAY['...'::text, ...])`. xml is stored and
-		// re-emitted verbatim, so the text round-trips byte-identically.
-		castType = "text"
-		lhsCast = "text"
-	case catalog.OIDBit:
-		// bit(n) has a native equality operator, so PG emits the bare
-		// string-with-cast shape. The cast type name is quoted (`::"bit"`)
-		// because `bit` is a non-standard type-name token in the deparser.
-		castType = `"bit"`
-	case catalog.OIDVarbit:
-		// bit varying has a native equality operator; the canonical bit-string
-		// form round-trips verbatim through `::bit varying`.
-		castType = "bit varying"
-	case catalog.OIDPgLsn:
-		// pg_lsn has a native equality operator; the canonical uppercase-hex
-		// form ('16/B374D848') round-trips verbatim through `::pg_lsn`.
-		castType = "pg_lsn"
-	case catalog.OIDTid:
-		// tid has a native equality operator; the canonical '(block,offset)'
-		// form round-trips verbatim through `::tid`.
-		castType = "tid"
-	case catalog.OIDXid:
-		// xid has a native equality operator; the decimal txid form round-trips
-		// verbatim through `::xid`.
-		castType = "xid"
-	case catalog.OIDCid:
-		// cid has a native equality operator; the decimal command-id form
-		// round-trips verbatim through `::cid`.
-		castType = "cid"
-	case catalog.OIDXid8:
-		// xid8 (full 64-bit transaction id) has a native equality operator; the
-		// decimal form round-trips verbatim through `::xid8`. Same simplest render
-		// mode as xid/cid (slice 107). DU-002 slice 112.
-		castType = "xid8"
-	case catalog.OIDInt2vector:
-		// int2vector (the legacy space-separated int2 list, e.g. pg_index.indkey)
-		// has a native equality operator (int2vectoreq), so PG emits the bare
-		// string-with-cast shape. The output function renders the canonical
-		// space-separated form, so an already-canonical input ('1 2') round-trips
-		// verbatim through `::int2vector`. DU-002 slice 113.
-		castType = "int2vector"
-	case catalog.OIDOidvector:
-		// oidvector (the legacy space-separated oid list, e.g. pg_proc.proargtypes)
-		// likewise has a native equality operator (oidvectoreq) and renders the
-		// canonical space-separated form, round-tripping verbatim through
-		// `::oidvector`. DU-002 slice 113.
-		castType = "oidvector"
-	case catalog.OIDTsvector:
-		// tsvector has a native equality operator (tsvector_eq), so PG emits the
-		// bare string-with-cast shape. Its output function renders lexemes in the
-		// canonical form (single-quoted, sorted, deduplicated, positions stripped
-		// when absent), so byte-identity holds only for already-canonical inputs
-		// (e.g. the lexeme set `'a' 'b'`), which round-trip verbatim through
-		// `::tsvector` — the same canonical-only contract as jsonb scalars /
-		// interval. DU-002 slice 114.
-		castType = "tsvector"
-	case catalog.OIDTsquery:
-		// tsquery has a native equality operator (tsquery_eq); the bare
-		// string-with-cast shape applies. Its output normalizes operator spacing
-		// and single-quotes lexemes, so the fixtures pin already-canonical forms
-		// (`'a' & 'b'`) that round-trip verbatim through `::tsquery`. DU-002 slice 114.
-		castType = "tsquery"
-	case catalog.OIDInterval:
-		// interval has a native equality operator. Its output function
-		// normalizes the stored value (e.g. '2 hours'→'02:00:00'), so byte
-		// identity holds only for already-canonical inputs ('1 day',
-		// '02:00:00', '1 year 2 mons'), which round-trip verbatim through
-		// `::interval` — the same canonical-only contract as jsonb scalars.
-		castType = "interval"
-	case catalog.OIDMoney:
-		// money has a native equality operator. Its output depends on
-		// lc_monetary; under the default C/POSIX locale the canonical form is
-		// '$1.00', which round-trips verbatim through `::money`. Non-canonical
-		// inputs or a non-C lc_monetary would re-render, so the fixtures use
-		// the canonical C-locale form.
-		castType = "money"
-	case catalog.OIDCidr:
-		// cidr has no cidr-eq operator, so PG coerces both sides to inet
-		// (the element cast stays ::cidr, the envelope is ::inet / ::inet[]).
-		castType = "cidr"
-		coerceTo = "inet"
-	case catalog.OIDVarChar:
-		castType = "character varying"
-		coerceTo = "text"
-	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDNumeric, catalog.OIDBool:
-		// smallint/integer/numeric literals and boolean keyword literals already
-		// carry (or const-fold to) the base type, so PG renders them verbatim (no
-		// quotes, no cast).
-		arr := "ARRAY[" + strings.Join(vals, ", ") + "]"
-		return "VALUE = ANY (" + arr + ")"
-	case catalog.OIDInt8:
-		// bigint: the IN-list int4 literals are coerced per element to bigint.
-		return domainInValuesCoerced(vals, "bigint")
-	case catalog.OIDOID:
-		// oid: the IN-list int4 literals are coerced per element to oid
-		// (`(1)::oid`), the same per-element coercion shape bigint/real use.
-		return domainInValuesCoerced(vals, "oid")
-	case catalog.OIDFloat4:
-		// real: the IN-list numeric literals are coerced per element to real.
-		return domainInValuesCoerced(vals, "real")
-	case catalog.OIDFloat8:
-		// double precision: numeric literals coerced per element.
-		return domainInValuesCoerced(vals, "double precision")
-	default:
-		return ""
-	}
-	parts := make([]string, len(vals))
-	for i, v := range vals {
-		// PG quotes string literals with single quotes and doubles any embedded
-		// quote; mirror that so the deparse is byte-identical.
-		parts[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'::" + castType
-	}
-	arr := "ARRAY[" + strings.Join(parts, ", ") + "]"
-	if lhsCast != "" {
-		return "(VALUE)::" + lhsCast + " = ANY (" + arr + ")"
-	}
-	if coerceTo != "" {
-		return "(VALUE)::" + coerceTo + " = ANY ((" + arr + ")::" + coerceTo + "[])"
-	}
-	return "VALUE = ANY (" + arr + ")"
-}
-
-// enumForDomainBaseType resolves a domain's base-type name to a user-defined
-// enum, if one exists. The parser stores the base type as either a bare name
-// (`rgb`) or schema-qualified (`public.rgb`); enums are keyed by bare name in
-// the catalog, so we strip any leading schema component before the lookup.
-// Returns nil,false for built-in base types or when no enum matches.
-func enumForDomainBaseType(cat *catalog.InMemory, baseType string) (*catalog.EnumType, bool) {
-	if cat == nil {
-		return nil, false
-	}
-	name := baseType
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		name = name[i+1:]
-	}
-	return cat.LookupEnum(name)
-}
-
-// domainInValuesCoerced renders the per-element coercion shape used by base types
-// whose IN-list literals parse as a different (narrower) numeric type than the
-// base, so PG wraps each literal `(N)::<castType>`: bigint (int4 → bigint), real
-// and double precision (numeric → float). DU-002 slices 100, 101.
-func domainInValuesCoerced(vals []string, castType string) string {
-	parts := make([]string, len(vals))
-	for i, v := range vals {
-		parts[i] = "(" + v + ")::" + castType
-	}
-	arr := "ARRAY[" + strings.Join(parts, ", ") + "]"
-	return "VALUE = ANY (" + arr + ")"
 }
 
 func (o *ddlOp) execDropDomain(s *parser.DropDomainStmt) error {

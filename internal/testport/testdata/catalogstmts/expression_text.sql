@@ -79,3 +79,8 @@ select pg_get_function_arguments('fd'::regproc);
 \d a1
 \d v
 \d u
+create domain cidr_in as cidr check (value in ('192.168.0.0/24','10.0.0.0/8')); create domain vc_in as varchar(5) constraint c2 check (value in ('a','b')); create domain bp as char(5) constraint c3 check (value in ('a','b')); create type mood as enum('sad','ok'); create table q(h mood check (h in ('sad','ok')), i mood check (i <> all ('{sad}')), j mood[] check (j in ('{sad}','{ok}')), a varchar(5) check (a in ('a','b')), b cidr check (b in ('10.0.0.0/8','11.0.0.0/8')), c int default case when true then 1 else 0 end, d varchar check (d = any (array['a','b'])), e varchar check (e not in ('x', 'y')), f varchar check (f in ('x'::text,'y')), g varchar check (g = any ('{a,b}')));
+select conname, pg_get_constraintdef(oid) from pg_constraint where contype='c' and oid >= 16384 order by 1;
+\restart
+select conname, pg_get_constraintdef(oid) from pg_constraint where contype='c' and oid >= 16384 order by 1; select 'c'::vc_in; select 'a '::vc_in, 'b'::bp;
+drop table q; drop type mood cascade; drop domain cidr_in, vc_in, bp;

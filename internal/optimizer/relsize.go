@@ -177,6 +177,8 @@ func typeWidth(t catalog.Type) int {
 	switch t.Name {
 	case "bool", "boolean":
 		return 1
+	case "tid":
+		return 6
 	case "int2", "smallint":
 		return 2
 	case "int4", "integer", "int", "date", "float4", "real", "oid":

@@ -21794,10 +21794,7 @@ func routineOrAggregateArgs(cat catalog.Catalog, oid uint32) *catalog.Routine {
 			return r
 		}
 	}
-	for _, agg := range cat.ListUserAggregates() {
-		if agg.OID != oid {
-			continue
-		}
+	if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
 		return RoutineForAggregate(cat, agg, "")
 	}
 	return nil

@@ -222,13 +222,12 @@ func TestAlterDomainAddConstraint(t *testing.T) {
 		t.Errorf("Checks after unnamed ADD CHECK = %+v, want second entry named addconstest_domain_check", d.Checks)
 	}
 
-	// CHECK (VALUE IN (...)) shortcut form synthesizes the ScalarArrayOpExpr
-	// text, same as CREATE DOMAIN's own IN-list handling.
+	// CHECK (VALUE IN (...)) is stored as written, like that of CREATE DOMAIN.
 	if err := runDDL(t, ctx, `ALTER DOMAIN addconstest_domain ADD CONSTRAINT allowed_check CHECK (VALUE IN (1, 2, 3))`); err != nil {
 		t.Fatalf("ALTER DOMAIN ... ADD CONSTRAINT ... IN: %v", err)
 	}
-	if len(d.Checks) != 3 || d.Checks[2].Expr != "VALUE = ANY (ARRAY[1, 2, 3])" {
-		t.Errorf("Checks after IN-list ADD CONSTRAINT = %+v, want third entry's Expr = VALUE = ANY (ARRAY[1, 2, 3])", d.Checks)
+	if len(d.Checks) != 3 || d.Checks[2].Expr != "VALUE in ( 1 , 2 , 3 )" {
+		t.Errorf("Checks after IN-list ADD CONSTRAINT = %+v, want the third entry as written", d.Checks)
 	}
 
 	// NOT VALID is parsed and discarded (no existing-data validation either way).

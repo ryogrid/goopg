@@ -6468,11 +6468,13 @@ func (o *aggregateOp) userAggArgs(call *optimizer.AggregateCall, arg Datum, slot
 	if !ua.Variadic || call.ExplicitArray || fixed < 0 || fixed >= len(args) || ua.ArgTypes[fixed] == "any" {
 		return args, nil
 	}
-	elems := make([]string, 0, len(args)-fixed)
-	for i := fixed; i < len(args); i++ {
-		elems = append(elems, fieldText(o.ctx, optimizer.ExprType(exprs[i]), args[i]))
+	elems, nulls := make([]string, len(args)-fixed), make([]bool, len(args)-fixed)
+	for i := range elems {
+		if nulls[i] = args[fixed+i].IsNull(); !nulls[i] {
+			elems[i] = fieldText(o.ctx, optimizer.ExprType(exprs[fixed+i]), args[fixed+i])
+		}
 	}
-	return append(args[:fixed], NewStringDatum(formatTextArray(elems))), nil
+	return append(args[:fixed], NewStringDatum(formatTextArrayWithNulls(elems, nulls))), nil
 }
 
 func (o *aggregateOp) initUserAgg(st *aggRuntime, ua *catalog.UserAggregate) (err error) {

@@ -70,14 +70,18 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 	if e.Column.Column != "" {
 		text := reg.columnText(e.Column, qualify)
 		if rel, ok := strings.CutSuffix(text, ".*"); ok && e.Column.Row == "" {
+			below := false // an Append, whose members have the constant itself
 			for up := at; up != nil; up = reg.names().parent[nodePtr(up)] {
+				if so, ok := up.(*optimizer.SetOp); ok && up != at && setOpRendersAsAppend(so) {
+					below = true
+				}
 				lr, ok := up.(*optimizer.LockRows)
 				if t := treeOf(up); t != nil && (up != at || !t.Changes(e.Column)) {
 					lr, ok = t.Locked(planChildren(up)[0]), true
 				}
 				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, at != theHash && len(leaves) == 1 && leaves[0] == at)
+					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
 		}
