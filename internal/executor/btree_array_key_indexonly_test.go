@@ -256,7 +256,7 @@ func arrBulkInserts(name string) []string {
 		}
 	case "bytea":
 		for i := 0; i < n; i++ {
-			vals = append(vals, fmt.Sprintf("'{\\x%04x}'", 0x1000+i))
+			vals = append(vals, fmt.Sprintf(`'{"\\x%04x"}'`, 0x1000+i))
 		}
 	default:
 		return nil

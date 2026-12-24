@@ -7246,6 +7246,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 	}
 	c := parsefunc.NewCatalog(nil)
 	typeOf := func(e optimizer.Expr) uint32 {
+		e = optimizer.BelowComparedCast(e)
 		if lit, ok := e.(*optimizer.StringConst); ok && lit.IsUntyped() {
 			return 0
 		}

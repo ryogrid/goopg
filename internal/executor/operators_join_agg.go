@@ -171,7 +171,7 @@ type joinOp struct {
 	execResidualNode int32
 	execCompiled     bool
 
-	// buildKeyTrim/probeKeyTrim flag a bpchar-typed key expression on each
+	// buildKeyForm/probeKeyForm flag a bpchar-typed key expression on each
 	// side: PostgreSQL's bpchar hash opclass (hashbpchar, varchar.c) hashes
 	// the bcTruelen image, so 'ab' and 'ab   ' must land on the same bucket
 	// or the hash join misses pairs the scalar `=` calls equal. Computed
@@ -180,8 +180,8 @@ type joinOp struct {
 	// key trims only when the OTHER side is bpchar (PG coerces the unknown
 	// to the typed side). M0146 bpchar-join sibling of the scalar
 	// comparisonOperandsAsBpchar rule.
-	buildKeyTrim []bool
-	probeKeyTrim []bool
+	buildKeyForm keyForms
+	probeKeyForm keyForms
 
 	// M0127-P2.3 (07 §2): the same split for the MERGE algorithm, taken
 	// from planner.Join.ExecMergeKeyPlan by initMergeKeys. Deliberately
@@ -1171,7 +1171,7 @@ func (o *joinOp) buildLoopLeft(ctx *Context, rightWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1242,7 +1242,7 @@ func (o *joinOp) buildLoopRight(ctx *Context, leftWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1332,7 +1332,7 @@ func (o *joinOp) buildHashRightWithCTID(ctx *Context, scanLeaf currentTIDProvide
 			key = string(o.execKeyBuf)
 		} else {
 			var kerr error
-			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 			if kerr != nil {
 				return kerr
 			}
@@ -1389,7 +1389,7 @@ func (o *joinOp) evalHashKeyDatum(keyExpr optimizer.Expr, row Row) (Datum, bool,
 // build/probe split still happens once in initExecKeys, so the two loops
 // still cannot disagree about orientation — they now index the same two
 // node lists instead of the same two expression lists.
-func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Datum, bool, error) {
+func (o *joinOp) evalHashKeyDatumSlot(node int32, form keyForm, slot SlotView) (Datum, bool, error) {
 	if node == noExpr {
 		return Datum{}, false, errNilHashKey
 	}
@@ -1400,15 +1400,13 @@ func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Dat
 	if v.IsNull() {
 		return Datum{}, false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return v, true, nil
 }
 
 // evalHashKeySlot is the SlotView variant of evalHashKey, on the same
 // compiled node index as evalHashKeyDatumSlot.
-func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, bool, error) {
+func (o *joinOp) evalHashKeySlot(node int32, form keyForm, slot SlotView) (string, bool, error) {
 	if node == noExpr {
 		return "", false, errNilHashKey
 	}
@@ -1419,9 +1417,7 @@ func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, 
 	if v.IsNull() {
 		return "", false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return datumKey(v), true, nil
 }
 
@@ -2157,7 +2153,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			// Assign the OUTER key: the preserveBuildSide CTID lookup
 			// below reads o.lazyHashCTID[key], so a shadowing inner
 			// declaration would leave it empty for FOR UPDATE joins.
-			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyTrim[0], keySlot)
+			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyForm[0], keySlot)
 			if err != nil {
 				return nil, err
 			}
@@ -2385,12 +2381,9 @@ type aggregateOp struct {
 	// the map lookup allocates nothing for a row of an existing group
 	// (M0122-0012). It holds exactly setGroupKey's bytes.
 	gkBuf []byte
-	// gkTrims[i] flags a bpchar-typed grouping expression: its bcTruelen
-	// image is what the group key must hash (PG's hashbpchar ignores
-	// trailing blanks so that char(20) 'x' and char(5) 'x' land in one
-	// group). nil when no grouping column is bpchar — the common case
-	// pays nothing. M0146 bpchar hash parity.
-	gkTrims []bool
+	// gkForms are those of the grouping expressions in the group key: char(20)
+	// 'x' and char(5) 'x' are one group. M0146.
+	gkForms keyForms
 	// slot is reused across emissions (review/260831 EO2-24).
 	slot MaterializedSlot
 
@@ -2587,7 +2580,8 @@ type aggRuntime struct {
 	strDelims   []string
 	strElemKeys [][]Datum
 	// Variance accumulators (var_pop/var_samp/stddev_pop/stddev_samp).
-	// Uses Youngs-Cramer algorithm for float inputs.
+	// Uses Youngs-Cramer algorithm for float inputs. sum and avg over float4
+	// and float8 use them too (float_agg.go).
 	floatSx float64 // running sum of values (Youngs-Cramer Sx)
 	floatM2 float64 // running sum of squared deviations (Youngs-Cramer Sxx)
 	// Exact integer accumulators for var_pop/var_samp/stddev on integer inputs.
@@ -2614,11 +2608,14 @@ type aggRuntime struct {
 	// Regression accumulators for regr_*/covar_*/corr. M0097-0020.
 	// Follows PostgreSQL's float8_regr_accum signature: first arg is y, second is x.
 	regrN     int64   // count of non-NULL (x,y) pairs
-	regrSumX  float64 // Σx
-	regrSumY  float64 // Σy
-	regrSumXX float64 // Σx²
-	regrSumXY float64 // Σx*y
-	regrSumYY float64 // Σy²
+	regrSx    float64 // Σx
+	regrSy    float64 // Σy
+	regrSxx   float64 // Σ(x - avg(x))²
+	regrSyy   float64 // Σ(y - avg(y))²
+	regrSxy   float64 // Σ(x - avg(x))(y - avg(y))
+	// floatInput has the values that are to be added in the order of the
+	// aggregate's ORDER BY or DISTINCT.
+	floatInput *floatInput
 	// userState holds the running state for user-defined aggregates (CREATE AGGREGATE).
 	// Initialized from initcond; updated by sfunc on each row.
 	userState    Datum
@@ -2648,16 +2645,7 @@ type aggRuntime struct {
 }
 
 func newAggregateOp(plan *optimizer.Aggregate, child Operator) *aggregateOp {
-	o := &aggregateOp{plan: plan, child: child, schema: plan.Output()}
-	for i, g := range plan.GroupExprs {
-		if declaredBpcharTypmod(g) > 0 {
-			if o.gkTrims == nil {
-				o.gkTrims = make([]bool, len(plan.GroupExprs))
-			}
-			o.gkTrims[i] = true
-		}
-	}
-	return o
+	return &aggregateOp{plan: plan, child: child, schema: plan.Output(), gkForms: exprsKeyForms(plan.GroupExprs)}
 }
 
 // aggPlanUsesCTID reports whether an Aggregate plan evaluates any expression
@@ -3262,7 +3250,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					}
 					return !av.IsNull() // NULLS LAST
 				}
-				cmp, _ := compareDatumTyped(av, bv, 0, groupExprAt(o.plan, c))
+				cmp, _ := compareValues(ctx, av, bv, 0, groupExprAt(o.plan, c))
 				if cmp != 0 {
 					return cmp < 0
 				}
@@ -3292,7 +3280,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 			}
 			ra, rb := o.rows[i], o.rows[j]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c < 0 {
 					return true
 				}
@@ -3336,11 +3324,7 @@ func (o *aggregateOp) evalGroupExprs(slot TupleSlot) (Row, []string, error) {
 		// MaterializeArena is a no-op for non-arena Datums.
 		v = o.retain(v)
 		vals = append(vals, v)
-		kv := v
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			kv = trimStringDatum(kv)
-		}
-		parts = append(parts, datumKey(kv))
+		parts = append(parts, datumKey(o.gkForms.of(o.ctx, i, v)))
 	}
 	return vals, parts, nil
 }
@@ -3391,7 +3375,7 @@ func (o *aggregateOp) evalGroupValsScratch(slot TupleSlot) (Row, error) {
 
 // appendGroupKey appends setGroupKey(si, set, allKeys, multiSet)'s bytes to
 // buf, where allKeys[i] would be datumKey of grouping value i, with the
-// bpchar padding stripped where gkTrims says so (evalGroupKeysScratch). It
+// bpchar padding stripped where gkForms says so (evalGroupKeysScratch). It
 // builds the same key without allocating a string per column or per set;
 // TestAppendGroupKeyMatchesSetGroupKey pins the two together.
 func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, multiSet bool) []byte {
@@ -3404,7 +3388,7 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 	}
 	for i, ci := range set {
 		if i > 0 {
-			buf = append(buf, '|')
+			buf = append(buf, 0)
 		}
 		buf = o.appendGroupColKey(buf, ci, vals[ci])
 	}
@@ -3412,14 +3396,17 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 }
 
 // appendGroupColKey appends grouping column ci's key for value v — datumKey,
-// with the bpchar padding stripped where gkTrims says so — to buf. It is the
+// with the bpchar padding stripped where gkForms says so — to buf. It is the
 // per-column part both appendGroupKey and the sorted path's sameSortedGroup
 // build.
 func (o *aggregateOp) appendGroupColKey(buf []byte, ci int, v Datum) []byte {
-	if ci < len(o.gkTrims) && o.gkTrims[ci] && v.Kind == KindString {
-		// trimStringDatum's result, without forming a new Datum.
-		buf = append(buf, 's', ':')
-		return append(buf, bcTrimRight(v.StringValue())...)
+	if ci < len(o.gkForms) && v.Kind == KindString {
+		if o.gkForms[ci].trim {
+			// trimStringDatum's result, without forming a new Datum.
+			buf = append(buf, 's', ':')
+			return append(buf, bcTrimRight(v.StringValue())...)
+		}
+		v = o.gkForms[ci].of(o.ctx, v)
 	}
 	return appendDatumKey(buf, v)
 }
@@ -3489,7 +3476,7 @@ func (o *aggregateOp) setGroupKey(si int, set []int, allKeys []string, multiSet 
 	}
 	for i, ci := range set {
 		if i > 0 {
-			b.WriteByte('|')
+			b.WriteByte(0)
 		}
 		b.WriteString(allKeys[ci])
 	}
@@ -3527,7 +3514,7 @@ func (o *aggregateOp) emitPartialStateRows(groups map[string]*groupRuntime, orde
 		sort.SliceStable(o.rows, func(a, b int) bool {
 			ra, rb := o.rows[a], o.rows[b]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(o.ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c != 0 {
 					return c < 0
 				}
@@ -3688,10 +3675,7 @@ func (o *aggregateOp) decodePartialStateRow(row Row) (*partialStateRow, error) {
 		states:   make([]aggRuntime, nAggs),
 	}
 	for i, d := range dr.gv {
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			d = trimStringDatum(d)
-		}
-		dr.keyParts[i] = datumKey(d)
+		dr.keyParts[i] = datumKey(o.gkForms.of(o.ctx, i, d))
 	}
 	for i := 0; i < nAggs; i++ {
 		sd := row[nGroupCols+nPass+i]
@@ -3979,11 +3963,7 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "\t")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -4194,7 +4174,7 @@ func (o *aggregateOp) emitSorted(row Row) TupleSlot {
 
 // sameSortedGroup reports whether a row's grouping values (the scratch vector
 // evalGroupValsScratch fills) belong to the current sorted group: each
-// column's key — datumKey of the value, bpchar padding stripped where gkTrims
+// column's key — datumKey of the value, bpchar padding stripped where gkForms
 // says so, exactly the part evalGroupExprs built — equals the group's stored
 // part. It is sameGroupKey(the group's parts, parts) without building parts: one
 // reused buffer and an allocation-free string comparison per column, where
@@ -4472,13 +4452,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if st.distinct == nil {
 			st.distinct = map[string]struct{}{}
 		}
-		ka := arg
-		if declaredBpcharTypmod(call.Arg) > 0 {
-			// COUNT(DISTINCT c) on bpchar dedups under bpchareq/
-			// hashbpchar — 'x  ' and 'x' are one value.
-			ka = trimStringDatum(ka)
-		}
-		k := datumKey(ka)
+		k := datumKey(exprKeyForm(call.Arg, nil).of(o.ctx, arg))
 		if _, literal := call.Arg2.(*optimizer.StringConst); (name == "string_agg" || jsonAgg.Object) && call.Arg2 != nil && !literal {
 			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if err != nil {
@@ -4519,6 +4493,13 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		st.count++
 		st.hasValue = true
 	case "sum", "avg":
+		if kind := floatAggInput(call.InputType.Name); kind != notFloat {
+			f, ok := floatAggValue(arg, kind)
+			if !ok {
+				return &ExecError{Code: "42804", Pos: call.Pos(), Message: fmt.Sprintf("aggregate %s requires numeric argument in v0", name)}
+			}
+			return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
+		}
 		switch arg.Kind {
 		case KindInterval:
 			// interval_accum (timestamp.c do_interval_accum): infinities are
@@ -4628,11 +4609,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp < 0 {
+		if cmp < 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "max":
@@ -4641,11 +4622,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp > 0 {
+		if cmp > 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "bool_and", "every":
@@ -4976,14 +4957,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// Keyed like the buffered path's dedupe (datumKey per
 				// argument) and over the whole group, not just the previous
 				// row, so a mis-ordered input can only reorder calls.
-				var kb strings.Builder
-				for ai, d := range sfuncArgs[1:] {
-					if ai > 0 {
-						kb.WriteByte('\t')
-					}
-					kb.WriteString(datumKey(d))
-				}
-				k := kb.String()
+				k := distinctArgsKey(o.ctx, call, sfuncArgs[1:])
 				if _, dup := st.presortedSeen[k]; dup {
 					st.hasValue = true
 					return nil
@@ -5068,24 +5042,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				case KindString:
 					f, _ = strconv.ParseFloat(arg.StringValue(), 64)
 				}
-				// For float4 input, round through float32 to match PG's float4_accum
-				// semantics (PG stores float4 as 4-byte IEEE 754; accumulation uses the
-				// float32-precision value, not the original decimal string). M0097-0115.
 				if isFloat4TypeName(call.InputType.Name) {
 					f = float64(float32(f))
 				}
-				// Youngs-Cramer algorithm: numerically stable for large-offset inputs.
-				// tmp = x*N - Sx avoids subtracting two large nearly-equal values.
-				// NaN/Inf propagates through the computation; we mark floatM2 = NaN
-				// so the final result is NaN regardless of count (matches PG behavior).
-				st.count++
-				st.floatSx += f
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					st.floatM2 = math.NaN()
-				} else if st.count > 1 && !math.IsNaN(st.floatM2) {
-					tmp := f*float64(st.count) - st.floatSx
-					st.floatM2 += tmp * tmp / (float64(st.count) * float64(st.count-1))
-				}
+				return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
 			}
 		case "regr_count", "regr_sxx", "regr_syy", "regr_sxy",
 			"regr_avgx", "regr_avgy", "regr_r2", "regr_slope", "regr_intercept",
@@ -5102,19 +5062,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if arg2.IsNull() {
 				break // skip row if either arg is NULL
 			}
-			y := aggDatumToFloat64(arg)
-			x := aggDatumToFloat64(arg2)
-			// For float4 input, round through float32 to match PG's float4_accum. M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				y = float64(float32(y))
-				x = float64(float32(x))
-			}
-			st.regrN++
-			st.regrSumX += x
-			st.regrSumY += y
-			st.regrSumXX += x * x
-			st.regrSumXY += x * y
-			st.regrSumYY += y * y
+			y, _ := floatAggValue(arg, floatAggInput(optimizer.ExprType(call.Arg).Name))
+			x, _ := floatAggValue(arg2, floatAggInput(optimizer.ExprType(call.Arg2).Name))
+			return o.floatTransition(st, call, idx, slot, floatPair{y, x})
 		default:
 			st.count++
 			if arg.Kind == KindInt {
@@ -5737,11 +5687,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "	")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -5870,6 +5816,13 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 	if strings.EqualFold(call.Name, "xmlagg") {
 		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
 	}
+	if st.floatInput != nil {
+		sorted, err := st.addFloatInput(newSortCompare(o.ctx, &o.sortErr), call)
+		if err != nil {
+			return Datum{}, err
+		}
+		st = sorted
+	}
 	d := o.finishBuiltinAgg(st, call)
 	return d, o.sortErr
 }
@@ -5916,7 +5869,12 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, false); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns take precedence.
+		if kind := floatAggInput(call.InputType.Name); kind == isFloat4 {
+			return floatTextDatum(PGFloatOut(st.floatSx, 32))
+		} else if kind == isFloat8 {
+			return floatAggDatum(st.floatSx)
+		}
+		// NaN and infinite numerics take precedence.
 		// M0097-0053.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
@@ -5928,21 +5886,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		numericSum, _ := foldIntLaneIntoNumeric(st)
 		if numericSum.Kind == KindNumeric {
-			// For float4 input, PostgreSQL uses float4 as the transition type
-			// (float4pl accumulation with intermediate float32 rounding). Simulate
-			// this by casting the final sum through float32 and formatting with
-			// float4 precision (6 significant digits). M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				fsum := aggDatumToFloat64(numericSum)
-				return floatTextDatum(strconv.FormatFloat(float64(float32(fsum)), 'g', 6, 32))
-			}
-			// For float8 input, format with 15 significant digits (PostgreSQL's
-			// float8out format) to avoid spurious trailing-digit differences. M0097-0035.
-			switch strings.ToLower(call.InputType.Name) {
-			case "float8", "double precision", "double", "float":
-				fsum := aggDatumToFloat64(numericSum)
-				return floatAggDatum(fsum)
-			}
 			return numericSum
 		}
 		return Datum{Kind: KindInt, Int: st.sum}
@@ -5953,7 +5896,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, true); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns. M0097-0053.
+		if floatAggInput(call.InputType.Name) != notFloat {
+			return floatAggDatum(st.floatSx / float64(st.count))
+		}
+		// NaN and infinite numerics.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
 			return NewStringDatum("NaN")
@@ -5963,17 +5909,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return NewStringDatum("-Infinity")
 		}
 		numericSum, sum := foldIntLaneIntoNumeric(st)
-		// avg(float4/float8) returns float8 — use float64 division and format
-		// with %.15g to match PostgreSQL's float8out. M0097-0020.
-		if strings.EqualFold(call.Type.Name, "float8") || strings.EqualFold(call.Type.Name, "float4") {
-			var fsum float64
-			if numericSum.Kind == KindNumeric {
-				fsum = aggDatumToFloat64(numericSum)
-			} else {
-				fsum = float64(sum)
-			}
-			return floatAggDatum(fsum/float64(st.count))
-		}
 		if numericSum.Kind == KindNumeric {
 			d, err := numericDiv(numericSum, numericFromInt(st.count), call.Pos())
 			if err != nil {
@@ -6111,9 +6046,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, false, true)
 		}
 		varPop := st.floatM2 / float64(st.count)
-		if varPop < 0 {
-			varPop = 0
-		}
 		return floatAggDatum(math.Sqrt(varPop))
 	case "stddev_samp", "stddev":
 		if st.count < 2 {
@@ -6126,103 +6058,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, true, true)
 		}
 		varSamp := st.floatM2 / float64(st.count-1)
-		if varSamp < 0 {
-			varSamp = 0
-		}
 		return floatAggDatum(math.Sqrt(varSamp))
 	}
 
-	// Regression aggregates. M0097-0020.
-	switch strings.ToLower(call.Name) {
-	case "regr_count":
-		return NewIntDatum(st.regrN)
-	case "regr_avgx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumX/float64(st.regrN))
-	case "regr_avgy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumY/float64(st.regrN))
-	case "regr_sxx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		return floatAggDatum(sxx)
-	case "regr_syy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(syy)
-	case "regr_sxy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy)
-	case "covar_pop":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN))
-	case "covar_samp":
-		if st.regrN < 2 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN-1))
-	case "regr_r2":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		r2 := (sxy * sxy) / (sxx * syy)
-		return floatAggDatum(r2)
-	case "regr_slope":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/sxx)
-	case "regr_intercept":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		slope := sxy / sxx
-		intercept := (st.regrSumY - slope*st.regrSumX) / float64(st.regrN)
-		return floatAggDatum(intercept)
-	case "corr":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx <= 0 || syy <= 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/math.Sqrt(sxx*syy))
-	}
-	return NullDatum
+	return st.finishRegr(strings.ToLower(call.Name))
 }
 
 func (o *aggregateOp) Next() (TupleSlot, error) {
@@ -6413,6 +6252,36 @@ func bigNumericInt64Key(m *big.Int, scale int) (int64, bool) {
 	return m.Int64(), true
 }
 
+// identicalDatum tells two equal values apart that print differently, such as 1.0
+// and 1.00: min and max keep the last of them (numeric_larger).
+func identicalDatum(a, b Datum) bool {
+	switch a.Kind {
+	case KindNumeric:
+		return a.Scale == b.Scale
+	case KindInterval:
+		return a.Int == b.Int && a.Hi == b.Hi
+	case KindString:
+		return b.Kind == KindString && a.StringValue() == b.StringValue()
+	}
+	return true
+}
+
+// distinctArgsKey is the key of the arguments of an aggregate with DISTINCT.
+func distinctArgsKey(ctx *Context, call *optimizer.AggregateCall, args []Datum) string {
+	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
+	if call.Arg2 == nil {
+		exprs = append(exprs[:1], call.ExtraArgs...)
+	}
+	var b []byte
+	for i, d := range args {
+		if e := exprAt(exprs, i); e != nil {
+			d = exprKeyForm(e, nil).of(ctx, d)
+		}
+		b = append(appendDatumKey(b, d), 0)
+	}
+	return string(b)
+}
+
 func datumKey(d Datum) string {
 	switch d.Kind {
 	case KindNull:
@@ -6447,23 +6316,30 @@ func datumKey(d Datum) string {
 	case KindEnum: // as the label, which a row that no scan read has
 		return "s:" + string(d.Buf)
 	case KindBytes:
-		return "x:" + string(d.BytesValue())
+		b := d.BytesValue() // it can have the byte that separates keys
+		return "x:" + strconv.Itoa(len(b)) + ":" + string(b)
 	case KindTime:
 		var buf [20]byte
 		b := append(buf[:0], 't', ':')
 		b = strconv.AppendInt(b, d.Int, 10)
 		return string(b)
 	case KindInterval:
+		// interval_cmp_value: a month has 30 days and a day 24 hours.
+		const day = 24 * 3600 * 1000000
+		days := int64(d.IntervalMonthsValue())*30 + int64(d.IntervalDaysValue())
+		rest := d.IntervalMicrosValue() % day
+		days += d.IntervalMicrosValue() / day
+		if rest < 0 {
+			rest, days = rest+day, days-1
+		}
 		var buf [48]byte
 		b := append(buf[:0], 'v', ':')
-		b = strconv.AppendInt(b, int64(d.IntervalMonthsValue()), 10)
+		b = strconv.AppendInt(b, days, 10)
 		b = append(b, ':')
-		b = strconv.AppendInt(b, int64(d.IntervalDaysValue()), 10)
-		b = append(b, ':')
-		b = strconv.AppendInt(b, d.IntervalMicrosValue(), 10)
+		b = strconv.AppendInt(b, rest, 10)
 		return string(b)
 	}
-	return fmt.Sprintf("k:%d", d.Kind)
+	return "k:" + strconv.Itoa(int(d.Kind)) + ":" + d.Format()
 }
 
 // canonicalNumericKey produces a string identifier that's identical
@@ -7016,7 +6892,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
 					key := ""
 					for _, d := range row {
-						key += datumKey(d) + "|"
+						key += datumKey(d) + "\x00"
 					}
 					seen[key] = struct{}{}
 				}
@@ -7032,7 +6908,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					continue
 				}
 				if cmp < 0 {
-					seen[datumKey(val)] = struct{}{}
+					seen[datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))] = struct{}{}
 				}
 			}
 		}
@@ -7095,7 +6971,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			k := datumKey(val)
+			k := datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))
 			if _, seen := freq[k]; !seen {
 				order = append(order, k)
 				vals[k] = val
@@ -7359,7 +7235,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 		// 0 (a child that reveals it only with its first row) is not cached.
 		o.probeKeyColSet = true
 		o.probeKeyCol = -1
-		if !probeKeyColDisabled && !o.probeKeyTrim[0] && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
+		if !probeKeyColDisabled && o.probeKeyForm[0] == (keyForm{}) && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
 			o.execExprs[node].Kind == ExprColumnRef {
 			idx := int(int32(binary.LittleEndian.Uint32(o.execExprs[node].payload[:])))
 			if o.plan.BuildLeft {
@@ -7386,7 +7262,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 			return *d, true, nil
 		}
 	}
-	return o.evalHashKeyDatumSlot(node, o.probeKeyTrim[0], keySlot)
+	return o.evalHashKeyDatumSlot(node, o.probeKeyForm[0], keySlot)
 }
 
 // finishIntervalSumAvg is interval_sum / interval_avg (timestamp.c) over the

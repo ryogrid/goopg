@@ -1855,8 +1855,16 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 	// same image the scalar `<`/`=` twins see. A char(20) 'x' and a
 	// char(5) 'x' must sort equal — and contiguous — or sorted-path
 	// grouping, DISTINCT ON and merge joins can never meet.
-	if declaredBpcharTypmod(e) > 0 {
-		v = trimStringDatum(v)
+	if v.Kind == KindString {
+		if declaredBpcharTypmod(e) > 0 {
+			return trimStringDatum(v), nil
+		}
+		if _, using := e.(*optimizer.SortUsing); using {
+			return v, nil // its function takes the value
+		}
+		if t, ok := keyImageType(e, nil); ok {
+			v = keyImage(ctx, t, v)
+		}
 	}
 	return v, nil
 }

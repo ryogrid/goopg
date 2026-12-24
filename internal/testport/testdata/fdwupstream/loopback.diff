@@ -871,14 +871,14 @@
           Output: c2, c1
           Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
  (6 rows)
-#### 1014 opclass,output
+#### 1014 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                              QUERY PLAN                                            
  --------------------------------------------------------------------------------------------------
   GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
-+   Output: array_agg(c1 ORDER BY c1 USING <^)
++   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
 +         Output: c1, (c1)
@@ -888,7 +888,7 @@
 +               Output: c1, c1
                 Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
  (8 rows)
-#### 1018 opclass,output
+#### 1018 output
 # explain (verbose, costs off)
 # select * from ft2 order by c1 using operator(public.<^);
                                    QUERY PLAN                                   
@@ -902,18 +902,18 @@
 +         Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
           Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
  (6 rows)
-#### 1035 opclass,output
+#### 1035 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                                                             QUERY PLAN                                                                           
  ----------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
 -   Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)), c2
-+   Output: (array_agg(c1 ORDER BY c1 USING <^))
++   Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST))
     Relations: Aggregate on (public.ft2)
     Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
  (4 rows)
-#### 1041 opclass,output
+#### 1041 output
 # explain (verbose, costs off)
 # select * from ft2 order by c1 using operator(public.<^);
                                                           QUERY PLAN                                                          
@@ -923,14 +923,14 @@
 +   Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
     Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST
  (3 rows)
-#### 1054 opclass,output
+#### 1054 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                              QUERY PLAN                                            
  --------------------------------------------------------------------------------------------------
   GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
-+   Output: array_agg(c1 ORDER BY c1 USING <^)
++   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
 +         Output: c1, (c1)

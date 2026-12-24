@@ -779,6 +779,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// values look like (M0146-0053; the compiled twin reads the same
 		// decision from payload[16] bit 2). Ahead of the pg_lsn shape test,
 		// which would otherwise claim an "X/Y"-shaped text value.
+		if isComparisonOpCode(x.Op) && left.Kind == KindString && right.Kind == KindString && comparesByImage(ctx, x.Left, x.Right) {
+			left, right = pairImages(ctx, x.Left, x.Right, left, right)
+		}
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
 			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
@@ -933,6 +936,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if eq, ok, err := recordComparison(ctx, &optimizer.BinaryOp{Op: parser.OpEq, Left: x.Left, Right: x.Right}, lv, rv); ok {
 			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
 		}
+		lv, rv = pairImages(ctx, x.Left, x.Right, lv, rv)
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -5355,6 +5359,11 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	}
 	if sourceType == "" {
 		return evalCast(d, targetType, pos, ctx)
+	}
+	if digits := floatDecimalDigits(sourceType); digits != 0 && (d.Kind == KindNumeric || d.Kind == KindString) {
+		if out, ok, err := castFloatToNumber(d, targetType, digits, pos); ok {
+			return out, err
+		}
 	}
 	// M0134-0070: intN → bytea casts (pg_cast.dat:323-335, castfuncs
 	// int2_bytea/int4_bytea/int8_bytea = varlena.c:4214-4233, each just the
@@ -9781,6 +9790,18 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NullDatum, nil
 	}
+	var imageType catalog.Type
+	imaged := false
+	if operand.Kind == KindString && !isTextColumn(x.Operand) && (x.Plan != nil || !mayBeRecord(ctx, x.Operand)) {
+		imageType, imaged = inImageType(x) // recordInList compares the records of a list
+	}
+	if imaged {
+		operand = keyImage(ctx, imageType, operand)
+		imaged = operand.Kind == KindBytes
+	}
+	if imaged && (x.Plan == nil || x.AnyOp != 0) {
+		values, litList = keyImages(ctx, imageType, values), nil
+	}
 	// A comparison that gives NULL makes the result NULL unless another one
 	// decides it (ExecScanSubPlan in nodeSubplan.c, ExecEvalScalarArrayOp in
 	// execExprInterp.c).
@@ -9871,8 +9892,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// Falls through to the linear loop whenever the probe declines
 	// (correlated, unhashable kinds, cross-family coercion, kill switch,
 	// budget pressure) — the linear path is the correctness reference.
-	if res, served := evalInHashProbe(x, operand, values, ctx); served {
+	if res, served := evalInHashProbe(x, operand, values, imageType, ctx); served {
 		return res, nil
+	}
+	if imaged && x.Plan != nil {
+		values = keyImages(ctx, imageType, values)
 	}
 	// A literal list's string items coerced once to the operand's kind
 	// (M0122-0012 slice 43): for these kinds compareEq(operand, item) is
@@ -10090,6 +10114,9 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 			sawNull = true
 			continue
 		}
+		if t, ok := keyImageType(rowArgs[i], nil); ok {
+			left, right = keyImage(ctx, t, left), keyImage(ctx, t, right)
+		}
 		eq, err := compareEq(left, right)
 		if err != nil {
 			return Datum{}, err
@@ -10276,6 +10303,13 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemBP[i] = declaredBpcharTypmod(e)
 			itemLit[i] = isUnknownOperand(e)
 		}
+		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
+			clear(itemLit)
+		} else if len(x.SplicedCasts) > 0 {
+			for i := range itemBP {
+				itemBP[i] = 1
+			}
+		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
 		lit := isUnknownOperand(x.List[0])
@@ -10285,6 +10319,16 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 	}
 	return values, itemBP, itemLit, nil
+}
+
+// splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
+// literals alone is a text[], whatever it is compared with.
+func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
+	if len(x.SplicedCasts) > 0 {
+		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
+		return bpcharCatalogType(catalog.Type{Name: name})
+	}
+	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
 // collectInValues returns the inner set for `IN (...)`. When
@@ -10784,9 +10828,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 			if outerVal.IsNull() {
 				return NullDatum, nil
 			}
-			if info.outerBP {
-				outerVal = trimStringDatum(outerVal)
-			}
+			outerVal = info.outerForm.of(ctx, outerVal)
 			result, found := hm[datumKey(outerVal)]
 			if !found {
 				return NullDatum, nil
@@ -10860,8 +10902,8 @@ type corrSubqHashInfo struct {
 	// normalisation hash-join buildKeyTrim/probeKeyTrim applies —
 	// without it a char(20) outer value and a char(5) inner column never
 	// meet. M0146 bpchar hash parity.
-	innerBP bool
-	outerBP bool
+	innerForm keyForm
+	outerForm keyForm
 }
 
 // extractCorrSubqHashInfo detects the pattern
@@ -10926,18 +10968,17 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 	if innerCol == nil || outerRef == nil {
 		return corrSubqHashInfo{}, false
 	}
-	innerBP := bpcharCatalogType(innerCol.Type)
 	return corrSubqHashInfo{
 		scan:       scan,
 		scanColIdx: innerCol.Index,
 		outerRef:   outerRef,
 		valueIdx:   target.Index,
-		innerBP:    innerBP,
+		innerForm:  typeKeyForm(innerCol.Type),
 		// PG's rule for the probe side mirrors comparisonOperandsAsBpchar:
 		// a bpchar outer value trims under bpchareq; a text outer value
 		// does not (bpchar=text routes through the rtrim1 cast on the
-		// INNER side only — which innerBP already applies at build).
-		outerBP: declaredBpcharTypmod(outerRef) > 0,
+		// INNER side only — which innerForm already applies at build).
+		outerForm: exprKeyForm(outerRef, nil),
 	}, true
 }
 
@@ -10967,10 +11008,7 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]corrS
 			return nil, &ExecError{Code: "XX000", Message: "correlated subquery reads a column its scan does not have"}
 		}
 		keyDatum := row[info.scanColIdx]
-		if info.innerBP {
-			keyDatum = trimStringDatum(keyDatum)
-		}
-		key := datumKey(keyDatum)
+		key := datumKey(info.innerForm.of(ctx, keyDatum))
 		if _, dup := result[key]; dup {
 			result[key] = corrSubqValue{val: NullDatum, dup: true}
 			continue
@@ -11266,6 +11304,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 		if hasOperand {
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, whenVal,
 				opBP, declaredBpcharTypmod(w.When), opLit, isUnknownOperand(w.When))
+			o, vv = pairImages(ctx, x.Operand, w.When, o, vv)
 			eq, err := compareEq(o, vv)
 			if err != nil {
 				return Datum{}, err
@@ -11348,7 +11387,8 @@ func compareEq(a, b Datum) (Datum, error) {
 	// Delegating to compareDatum reuses exactly that promotion. As in
 	// the NUMERIC arm above, an incompatible pair is not-equal rather
 	// than an error, which is what IN-list semantics want.
-	if aIsString != bIsString {
+	// Two intervals or two byteas have no arm above.
+	if aIsString != bIsString || a.Kind == b.Kind {
 		cmp, err := compareDatum(a, b, 0)
 		if err != nil {
 			return NewBoolDatum(false), nil
@@ -11506,23 +11546,6 @@ func bpcharCatalogType(t catalog.Type) bool {
 		return true
 	}
 	return false
-}
-
-// bpcharSchemaTrims returns per-column trim flags for a schema — the
-// whole-row twin of declaredBpcharTypmod for dedup paths that see only
-// datums (DISTINCT, SetOp, recursive-CTE dedup). nil when no column is
-// bpchar-typed so every caller keeps its zero-cost fast path.
-func bpcharSchemaTrims(s optimizer.Schema) []bool {
-	var trims []bool
-	for i, c := range s {
-		if bpcharCatalogType(c.Type) {
-			if trims == nil {
-				trims = make([]bool, len(s))
-			}
-			trims[i] = true
-		}
-	}
-	return trims
 }
 
 // trimStringDatum returns d with trailing ASCII spaces stripped when it
@@ -14687,15 +14710,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// bpchar: PG's bpcharoctetlen returns the raw datum size, and PG
 			// stores bpchar blank-padded — octet_length('ab'::char(10)) is 10,
-			// not 2. Since M0143-0007b the datum is padded already, so this is
-			// a no-op on newly written rows — but a row written before that
-			// change is trimmed on disk and still needs the pad. Contrast
+			// not 2 — and so does the datum since M0143-0007b. Contrast
 			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
 			// deliberately different. M0119-0006 (65th slice).
-			if tm := declaredBpcharTypmod(x.Args[0]); tm > 0 {
-				t := catalog.Type{Name: "char", Args: []int64{tm}}
-				return Datum{Kind: KindInt, Int: int64(len(catalog.PadBpchar(t, s.StringValue())))}, nil
-			}
 			return Datum{Kind: KindInt, Int: int64(len(s.StringValue()))}, nil
 		}
 	case "bit_length":
@@ -17188,13 +17205,32 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e2 != nil {
 				return Datum{}, e2
 			}
-			if !a.IsNull() && !b.IsNull() && a.Format() == b.Format() {
+			if a.IsNull() || b.IsNull() {
+				return a, nil
+			}
+			ca := a
+			if to, at, bt := optimizer.MixedOperandType(x.Args[0], x.Args[1]); to != "" {
+				if ca, e1 = evalCastTyped(a, to, at, x.Pos(), ctx); e1 != nil {
+					return Datum{}, e1
+				}
+				if b, e2 = evalCastTyped(b, to, bt, x.Pos(), ctx); e2 != nil {
+					return Datum{}, e2
+				}
+			}
+			l, r := comparisonOperandsAsBpchar(parser.OpEq, ca, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
+				isUnknownOperand(x.Args[0]), isUnknownOperand(x.Args[1]))
+			l, r = pairImages(ctx, x.Args[0], x.Args[1], l, r)
+			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if !eq.IsNull() && eq.BoolValue() {
 				return NullDatum, nil
 			}
 			return a, nil
 		}
 	case "greatest":
-		best := NullDatum
+		best, typed := NullDatum, firstTypedExpr(x.Args)
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17207,14 +17243,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareDatumTyped(v, best, x.Pos(), arg)
+			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
 		}
 		return best, nil
 	case "least":
-		best := NullDatum
+		best, typed := NullDatum, firstTypedExpr(x.Args)
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17227,7 +17263,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareDatumTyped(v, best, x.Pos(), arg)
+			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -19077,7 +19113,7 @@ func subqueryCacheKey(row Row) string {
 	for i, d := range row {
 		parts[i] = datumKey(d)
 	}
-	return strings.Join(parts, "|")
+	return strings.Join(parts, "\x00")
 }
 
 // nonCorrelatedCacheKey returns a constant cache key for a given
@@ -19934,7 +19970,7 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		// two elements, not a mis-split third. Without this skip, the
 		// unquoted branch below would swallow the leading space AND the
 		// following element's opening quote as one bogus element.
-		for i < len(inner) && inner[i] == ' ' {
+		for i < len(inner) && isArraySpace(inner[i]) {
 			i++
 		}
 		if i < len(inner) && inner[i] == '"' {
@@ -19959,19 +19995,59 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 				}
 			}
 			elems = append(elems, textArrayElem{Text: sb.String(), Quoted: true})
-		} else {
-			// Unquoted element: read until the delimiter or end.
-			start := i
-			for i < len(inner) && inner[i] != delim {
+			for i < len(inner) && isArraySpace(inner[i]) {
 				i++
 			}
-			elems = append(elems, textArrayElem{Text: inner[start:i]})
+		} else {
+			// Unquoted element: read until the delimiter or end. The blanks at
+			// its end do not belong to it, unless one is escaped.
+			start, escaped := i, false
+			for i < len(inner) && inner[i] != delim {
+				if inner[i] == '\\' && i+1 < len(inner) {
+					escaped = true
+					i++
+				}
+				i++
+			}
+			elem := textArrayElem{Text: inner[start:i]}
+			if escaped {
+				elem = textArrayElem{Text: unescapeArrayElem(elem.Text), Quoted: true}
+			} else {
+				for n := len(elem.Text); n > 0 && isArraySpace(elem.Text[n-1]); n-- {
+					elem.Text = elem.Text[:n-1]
+				}
+			}
+			elems = append(elems, elem)
 		}
 		if i < len(inner) && (inner[i] == delim || inner[i] == ',') {
 			i++
 		}
 	}
 	return elems
+}
+
+// isArraySpace is array_isspace.
+func isArraySpace(c byte) bool {
+	return c == ' ' || c >= '\t' && c <= '\r'
+}
+
+// unescapeArrayElem is the value of an unquoted array element with backslashes.
+func unescapeArrayElem(s string) string {
+	b := make([]byte, 0, len(s))
+	end := 0 // after the last character that is escaped or no blank
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			b = append(b, s[i])
+			end = len(b)
+			continue
+		}
+		b = append(b, s[i])
+		if !isArraySpace(s[i]) {
+			end = len(b)
+		}
+	}
+	return string(b[:end])
 }
 
 // charTypeParseOctalEscape handles PostgreSQL's "char" internal single-byte type
@@ -20453,7 +20529,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			v = result
 		}
 	}
+	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
+		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
+		return NewStringDatum(text), err
+	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
+	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
+		return beyondTimestamps(v, TimeSubTimestampTZ), nil
+	}
 	if err != nil {
 		// What fails while the statement runs has no position; a cast that does
 		// not exist fails before. An implicit cast has the position of a literal
@@ -21468,7 +21551,7 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 			}
 			return NullDatum, nil
 		}
-		cmp, err := compareRowPair(left[i], right[i], lDat, rDat)
+		cmp, err := compareRowPair(ctx, left[i], right[i], lDat, rDat)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -21576,8 +21659,9 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 // compareRowPair compares two values that are not NULL. Elementwise bpchar
 // normalisation: each pair of a row comparison resolves under its own type rule,
 // as scalar `=`.
-func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
+func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error) {
 	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
+	lv, rv = pairImages(ctx, l, r, lv, rv)
 	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 

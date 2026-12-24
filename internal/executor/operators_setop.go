@@ -85,14 +85,9 @@ type setOp struct {
 	pendingRow Row
 	pendingN   int
 
-	// lTrims / rTrims mark bpchar columns on each input's rows: dedup keys
-	// (rowKeyTrimmed) must hash the bcTruelen image so a char(20) 'x' from
-	// one arm and a char(5) 'x' from the other are the same row — PG's
-	// set-op dedup runs under the result column's hashbpchar. A column is
-	// trimmed when either the arm's declared type or the set-op output
-	// type is bpchar. M0146 bpchar hash parity.
-	lTrims []bool
-	rTrims []bool
+	// lForms / rForms are those of the columns of each input in dedup keys: by
+	// the type of the arm, or else of the result. M0146.
+	lForms, rForms keyForms
 }
 
 func newSetOp(p *optimizer.SetOp, left, right Operator) *setOp {
@@ -342,31 +337,25 @@ func closeDrained(op Operator) error {
 // computeBuffered drains both children and materialises the output rows for
 // every non-UNION-ALL variant.
 func (o *setOp) computeBuffered() error {
-	o.lTrims = bpcharSchemaTrims(o.left.Schema())
-	o.rTrims = bpcharSchemaTrims(o.right.Schema())
-	// The result column type decides too: when the resolved output is
-	// bpchar, every arm's column dedups under bpchareq regardless of the
-	// arm's own declared type.
-	if out := bpcharSchemaTrims(o.plan.Output()); out != nil {
-		merge := func(t []bool) []bool {
-			if len(t) < len(out) {
-				nt := make([]bool, len(out))
-				copy(nt, t)
-				t = nt
+	out := o.plan.Output()
+	forms := func(in optimizer.Schema) keyForms {
+		f := schemaKeyForms(out)
+		for i, g := range schemaKeyForms(in) {
+			if f == nil {
+				f = make(keyForms, len(in))
 			}
-			for i, b := range out {
-				t[i] = t[i] || b
+			if i < len(f) && g != (keyForm{}) {
+				f[i] = g
 			}
-			return t
 		}
-		o.lTrims = merge(o.lTrims)
-		o.rTrims = merge(o.rTrims)
+		return f
 	}
-	leftRows, _, err := drainSetOpInput(o.left, o.lTrims, false)
+	o.lForms, o.rForms = forms(o.left.Schema()), forms(o.right.Schema())
+	leftRows, _, err := drainSetOpInput(o.ctx, o.left, o.lForms, false)
 	if err != nil {
 		return err
 	}
-	rightRows, rightCount, err := drainSetOpInput(o.right, o.rTrims, true)
+	rightRows, rightCount, err := drainSetOpInput(o.ctx, o.right, o.rForms, true)
 	if err != nil {
 		return err
 	}
@@ -387,7 +376,7 @@ func (o *setOp) computeBuffered() error {
 func (o *setOp) computeUnionDistinct(leftRows, rightRows []Row) {
 	seen := make(map[string]struct{})
 	for _, r := range leftRows {
-		k := rowKeyTrimmed(r, nil, o.lTrims)
+		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -395,7 +384,7 @@ func (o *setOp) computeUnionDistinct(leftRows, rightRows []Row) {
 		o.rows = append(o.rows, r)
 	}
 	for _, r := range rightRows {
-		k := rowKeyTrimmed(r, nil, o.rTrims)
+		k := rowKeyTrimmed(o.ctx, r, nil, o.rForms)
 		if _, dup := seen[k]; dup {
 			continue
 		}
@@ -409,7 +398,7 @@ func (o *setOp) computeUnionDistinct(leftRows, rightRows []Row) {
 func (o *setOp) computeIntersect(leftRows []Row, rightCount map[string]int) {
 	emitted := make(map[string]int)
 	for _, r := range leftRows {
-		k := rowKeyTrimmed(r, nil, o.lTrims)
+		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
 		rc := rightCount[k]
 		if rc == 0 {
 			continue
@@ -432,7 +421,7 @@ func (o *setOp) computeIntersect(leftRows []Row, rightCount map[string]int) {
 func (o *setOp) computeExcept(leftRows []Row, rightCount map[string]int) {
 	emitted := make(map[string]int)
 	for _, r := range leftRows {
-		k := rowKeyTrimmed(r, nil, o.lTrims)
+		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
 		rc := rightCount[k]
 		if o.plan.All {
 			// Each of the first rc left occurrences is cancelled.
@@ -457,7 +446,7 @@ func (o *setOp) computeExcept(leftRows []Row, rightCount map[string]int) {
 
 // drainSetOpInput fully consumes an operator, returning the cloned rows in
 // order plus a multiset count keyed by rowKey.
-func drainSetOpInput(op Operator, trims []bool, wantCounts bool) ([]Row, map[string]int, error) {
+func drainSetOpInput(ctx *Context, op Operator, forms keyForms, wantCounts bool) ([]Row, map[string]int, error) {
 	var rows []Row
 	// The duplicate counts are keyed by the row key, formed in one reused
 	// buffer and looked up without a conversion (M0122-0012 slice 81): a key
@@ -490,7 +479,7 @@ func drainSetOpInput(op Operator, trims []bool, wantCounts bool) ([]Row, map[str
 		if !wantCounts {
 			continue
 		}
-		keyBuf = appendRowKeyTrimmed(keyBuf[:0], owned, nil, trims)
+		keyBuf = appendRowKeyTrimmed(ctx, keyBuf[:0], owned, nil, forms)
 		if i, ok := slots[string(keyBuf)]; ok {
 			counts[i]++
 			continue
