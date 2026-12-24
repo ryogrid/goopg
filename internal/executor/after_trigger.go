@@ -180,6 +180,9 @@ func queueAfterRowTriggers(ctx *Context, tbl *catalog.Table, event string, oldRo
 // queueAfterRowEvent is queueAfterRowTriggers with what the foreign keys do for
 // the row, if anything.
 func queueAfterRowEvent(ctx *Context, tbl *catalog.Table, event string, oldRow, newRow Row, updCols map[string]bool, fk *fkEvent) error {
+	if fk != nil && fk.err != nil {
+		return fk.err
+	}
 	noUser := !tableHasTrigger(tbl, "after", event, true)
 	if noUser && fk == nil {
 		return nil

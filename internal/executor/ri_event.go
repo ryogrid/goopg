@@ -33,6 +33,8 @@ type fkEvent struct {
 	parent   *catalog.Table
 	old, new Row  // of parent; no new for DELETE
 	direct   bool // without the foreign keys that refer to a parent of parent
+
+	err error // reading the row failed; queueAfterRowEvent returns it
 }
 
 type fkCheck struct {
@@ -49,6 +51,7 @@ func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPoint
 	if more := parentForeignKeys(ctx, owner); len(more) > 0 {
 		fks = append(slices.Clip(fks), more...)
 	}
+	rel := ctx.Catalog.RelFileNode(stored)
 	checks := make([]fkCheck, 0, len(fks))
 	for _, fk := range fks {
 		checks = append(checks, fkCheck{table: owner, fk: fk})
@@ -62,13 +65,19 @@ func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPoint
 		if fk.NotEnforced || !triggerModeFires(ctx, fk.CheckTrigEnabled) {
 			continue
 		}
-		vals, allNull := fkColValues(owner.Columns, fk.Columns, newRow)
+		vals, allNull, err := fkColValues(ctx, rel, owner.Columns, fk.Columns, newRow)
+		if err != nil {
+			return &fkEvent{err: err}
+		}
 		if allNull {
 			continue
 		}
 		if oldRow != nil {
 			// RI_FKey_fk_upd_check_required.
-			old, _ := fkColValues(owner.Columns, fk.Columns, oldRow)
+			old, _, err := fkColValues(ctx, rel, owner.Columns, fk.Columns, oldRow)
+			if err != nil {
+				return &fkEvent{err: err}
+			}
 			if slices.EqualFunc(old, vals, func(a, b Datum) bool { return a.IsNull() && b.IsNull() || datumEquals(a, b) }) {
 				continue
 			}
@@ -178,7 +187,11 @@ func (ev *fkEvent) run(ctx *Context) error {
 		if now != nil {
 			// The row has been changed since. If its key too, that change has an
 			// event of its own.
-			if vals, _ := fkColValues(ev.stored.Columns, c.fk.Columns, now); !slices.EqualFunc(vals, c.vals, datumEquals) {
+			vals, _, err := fkColValues(ctx, ctx.Catalog.RelFileNode(ev.stored), ev.stored.Columns, c.fk.Columns, now)
+			if err != nil {
+				return err
+			}
+			if !slices.EqualFunc(vals, c.vals, datumEquals) {
 				continue
 			}
 		}
@@ -299,11 +312,12 @@ type fkReference struct {
 // tbl itself or, unless direct, by a table that it is a partition of. now is the
 // row after an UPDATE; those whose key stays as it is are left out then
 // (RI_FKey_pk_upd_check_required).
-func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) []fkReference {
+func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) ([]fkReference, error) {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil
+		return nil, nil
 	}
+	rel := ctx.Catalog.RelFileNode(tbl)
 	var out []fkReference
 	ordinal := 0
 	for parent := tbl; parent != nil; {
@@ -315,13 +329,18 @@ func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) [
 			if len(refCols) == 0 {
 				refCols = pkColumns(ctx, parent)
 			}
-			vals, allNull := fkColValues(tbl.Columns, refCols, row)
+			vals, allNull, err := fkColValues(ctx, rel, tbl.Columns, refCols, row)
+			if err != nil {
+				return nil, err
+			}
 			if allNull {
 				continue
 			}
 			var newVals []Datum
 			if now != nil {
-				newVals, _ = fkColValues(tbl.Columns, refCols, now)
+				if newVals, _, err = fkColValues(ctx, rel, tbl.Columns, refCols, now); err != nil {
+					return nil, err
+				}
 				if slices.EqualFunc(vals, newVals, func(a, b Datum) bool { return !b.IsNull() && datumEquals(a, b) }) {
 					continue
 				}
@@ -335,7 +354,7 @@ func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) [
 		ordinal, _ = partitionOrdinal(im, up, tbl, 0)
 		parent = up
 	}
-	return out
+	return out, nil
 }
 
 // partitionOrdinal is the number of part among all partitions below tbl, in the
@@ -380,7 +399,11 @@ func fkReferenced(ctx *Context, tbl *catalog.Table) bool {
 // act does the referential actions for the row.
 func (ev *fkEvent) act(ctx *Context) error {
 again:
-	for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
+	refs, err := fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
 		if err := ref.act(ctx); err == errAttachEnded {
 			goto again
 		} else if err != nil {
@@ -483,7 +506,7 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 	}
 	for _, m := range members {
 		idx := fkColumnIndexes(m.cols, r.fk.Columns)
-		m.match = func(row Row) bool { return fkRowMatchesAt(idx, row, r.vals) }
+		m.match = func(row Row) (bool, error) { return fkRowMatchesAt(ctx, m.rel, m.cols, idx, row, r.vals) }
 		err := scanMembers(ctx, m, nil, func(ptr storage.ItemPointer, row, _ Row) (bool, error) {
 			if seen, err := ctx.crosscheckSees(m.rel, ptr); err != nil || !seen {
 				if err == nil {

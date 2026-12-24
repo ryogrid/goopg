@@ -5895,8 +5895,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
 		if x.Cast != nil {
-			// get_func_expr with showimplicit, as in every place but the root of an
-			// output column.
+			// get_func_expr with showimplicit; see explainScanProjectionOutput.
 			typ, ok := castTypeName(x.Cast.TargetType, 0)
 			if !ok {
 				typ = x.Cast.TargetType
@@ -5966,6 +5965,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				arg = "(" + arg + ")"
 			}
 			return arg + "." + pgQuoteIdent(field)
+		}
+		if x.Name == optimizer.JSONRowFuncName {
+			var elems []string
+			for i := 2; i < len(x.Args); i += 2 {
+				elems = append(elems, formatExprQual(x.Args[i], reg, qualify))
+			}
+			return "ROW(" + strings.Join(elems, ", ") + ")"
 		}
 		// R66: renderer-synthesised Star/Distinct aggregate calls.
 		// Star fires only on aggregate-derived objects: scalar Star
@@ -10162,6 +10168,9 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 	}
 	out := make([]string, len(proj.Targets))
 	for i, t := range proj.Targets {
+		if c, ok := t.(*optimizer.FuncCall); ok && c.Cast != nil && !c.Cast.Explicit {
+			t = c.Args[0] // deparse_expression without showimplicit
+		}
 		out[i] = formatExprQual(t, reg, qualify)
 	}
 	for _, k := range sortKeys {

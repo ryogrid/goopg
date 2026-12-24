@@ -173,34 +173,6 @@ func BuiltinTriggerFunctionName(oid uint32) string {
 	return ""
 }
 
-// triggerFunction looks up the function of CREATE TRIGGER.
-func triggerFunction(ctx *Context, name parser.ObjectName) (oid uint32, r *catalog.Routine, err error) {
-	if name.Schema == "" || name.Schema == "pg_catalog" {
-		if oid := builtinTriggerFunctions[name.Name]; oid != 0 {
-			return oid, nil, nil
-		}
-	}
-	rs := routineRegistry(ctx)
-	if rs == nil {
-		return 0, nil, nil
-	}
-	found := slices.DeleteFunc(rs.LookupByName(name), func(r *catalog.Routine) bool { return len(r.ArgTypes) > 0 })
-	if len(found) == 0 {
-		return 0, nil, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s() does not exist", name.String())}
-	}
-	r = found[0]
-	if name.Schema == "" && len(found) > 1 {
-		for _, schema := range slices.Backward(lockTableSearchSchemas(ctx)) {
-			for _, f := range found {
-				if f.Schema == schema {
-					r = f
-				}
-			}
-		}
-	}
-	return r.OID, r, nil
-}
-
 // missingTriggerFunction is the error of firing a trigger whose function goopg
 // does not have.
 func missingTriggerFunction(t *catalog.Trigger) error {

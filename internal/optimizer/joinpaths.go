@@ -126,6 +126,9 @@ func unusableKey(e Expr, hash bool) bool {
 // operator family, which goopg cannot.
 func fullJoinByLoop(jt parser.JoinType, clauses []*restrictInfo) bool {
 	return jt == parser.JoinFull && slices.ContainsFunc(clauses, func(ri *restrictInfo) bool {
+		if eq, ok := ri.clause.(*BinaryOp); ok && !ri.pushedDown && eq.Op == parser.OpEq && unhashableRecords(eq.Left, eq.Right) {
+			return true
+		}
 		x, ok := ri.clause.(*FuncCall)
 		return ok && !ri.pushedDown && joinableCall(x)
 	})

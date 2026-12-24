@@ -412,7 +412,7 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	// `param_source_rels` (C-08 derivation, computed once per
 	// addPathsToJoinrel call).
 	req := calcNonNestloopRequiredOuter(o, i)
-	if req != 0 && !relsOverlap(req, paramSrc) {
+	if req != 0 && (!relsOverlap(req, paramSrc) || !paramJoinLeafOK(o) || !paramJoinLeafOK(i)) {
 		return
 	}
 
@@ -430,9 +430,8 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	// which the refusal above has ruled out UNLESS this joinrel's
 	// param_source_rels wants it (C-08). An admitted parameterised merge
 	// therefore carries the full `joinrel.Rows` with no `ppi_rows` sizer
-	// (costing-only overestimate, safe direction; ledgered as the merge
-	// half of the NLI P5.6 deferral — `createPlan` panics loud on a
-	// parameterised merge that ever got chosen, so no wrong-plan path).
+	// (an overestimate; ledgered as the merge half of the NLI P5.6
+	// deferral).
 	// `mergejointuples` (costsize.c:3960-4045), NOT joinrel.Rows.
 	//
 	// joinrel.Rows is what survives EVERY join clause. The merge operator emits
@@ -463,6 +462,9 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	}
 	cost, matInner := mergeJoinCost(cp, op.Cost, ip.Cost, op.Rows, ip.Rows, mergeTuples, scanSel,
 		mergeInnerFor(ip, ip != i, jt, innerUnique, mergeClauses, residual))
+	if matInner && req != 0 {
+		return // the Material would keep the rows of the first parameter
+	}
 	if matInner && ip == i {
 		// create_mergejoin_plan's Material above the inner (createplan.c:4659).
 		// An explicitly sorted inner PG would also shield (sorted and over

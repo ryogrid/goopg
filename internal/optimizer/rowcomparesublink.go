@@ -26,7 +26,7 @@ func markRowCompareSublink(pos int, op parser.OpCode, l, r Expr) (bool, error) {
 		return false, nil
 	}
 	var n int
-	if row, ok := l.(*RowExpr); ok && row.Constructor {
+	if row, ok := RowConstructor(l); ok {
 		n = len(row.Elems)
 	} else if fc, ok := l.(*FuncCall); ok && !fc.Star && strings.EqualFold(fc.Name, "row") {
 		n = len(fc.Args)

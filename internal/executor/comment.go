@@ -2,7 +2,6 @@ package executor
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -293,11 +292,17 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 			class, oid, err = pgSubscriptionClassOID, p.OID, mustOwn(p.Owner)
 		}
 	case "aggregate", "function", "procedure", "routine":
-		m, rerr := o.namedRoutineOrAggregate(d, s.ObjKind, s.ObjName, s.Args)
-		if rerr != nil {
-			return rerr
+		f, ferr := o.lookupFuncWithArgs(s.ObjKind, s.ObjName, s.Args, false)
+		if ferr != nil {
+			return ferr
 		}
-		class, oid, err = m.addr.Class, m.addr.OID, mustOwn(m.owner)
+		owner := uint32(catalog.BootstrapSuperuserOID) // of a built-in one
+		if f.r != nil {
+			owner = d.routineMember(f.r).owner
+		} else if f.agg != nil {
+			owner = d.aggregateMember(f.agg).owner
+		}
+		class, oid, err = pgProcRelOID, f.oid, mustOwn(owner)
 	case "operator", "operator class", "operator family", "text search configuration", "text search dictionary":
 		m, merr := o.namedMember(d, s.ObjKind, s.ObjName, s.ArgTypes, s.UsingMethod)
 		if merr != nil {
@@ -317,7 +322,7 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 		}
 		class, oid = pgTransformClassOID, tf.OID
 	case "text search parser", "text search template":
-		// The only ones are the built-in ones, which no catalog of goopg lists.
+		// Users cannot make any.
 		return missing(s.ObjKind)
 	}
 	if err != nil {
@@ -334,32 +339,6 @@ func (o *ddlOp) namedMember(d *foreignDDL, kind string, name parser.ObjectName, 
 		return nil, err
 	}
 	return m[0], nil
-}
-
-// namedRoutineOrAggregate is LookupFuncWithArgs.
-func (o *ddlOp) namedRoutineOrAggregate(d *foreignDDL, kind string, name parser.ObjectName, args []parser.FunctionArg) (*memberObject, error) {
-	if kind != "procedure" {
-		if a, ok := d.im.LookupUserAggregateByName(name.Name); ok {
-			if m := d.aggregateMember(a); name.Schema == "" || name.Schema == m.schema {
-				return m, nil
-			}
-		}
-		if kind == "aggregate" {
-			sig := commentOnFuncSig(&parser.CommentOnStmt{ObjName: name, Args: args})
-			if m, _ := o.namedRoutine(d, "routine", name, args, false); m != nil {
-				return nil, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s is not an aggregate", sig)}
-			}
-			if len(args) == 0 {
-				sig = name.String() + "(*)"
-			}
-			return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s does not exist", sig)}
-		}
-	}
-	m, err := o.namedRoutine(d, kind, name, args, true)
-	if x := new(ExecError); kind == "routine" && errors.As(err, &x) {
-		x.Message = strings.Replace(x.Message, "routine", "function", 1) // LookupFuncWithArgs
-	}
-	return m, err
 }
 
 // ownsRole is check_object_ownership for a role: those with CREATEROLE and the
@@ -401,13 +380,6 @@ func (o *ddlOp) builtinCommentTarget(s *parser.CommentOnStmt) (class, oid uint32
 	switch s.ObjKind {
 	case "access method":
 		class, oid = pgAmClassOID, catalog.AccessMethodOIDByName(name)
-	case "aggregate", "function", "routine":
-		args := make([]catalog.Type, len(s.Args))
-		for i, a := range s.Args {
-			args[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-		}
-		class = pgProcRelOID
-		oid, _, _ = builtinFunctionOID(s.ObjName, args, s.Args != nil, 0)
 	case "cast":
 		class, oid = pgCastClassOID, catalog.BuiltinCastOID(typeOID(s.CastSource), typeOID(s.CastTarget))
 	case "operator":
@@ -429,6 +401,12 @@ func (o *ddlOp) builtinCommentTarget(s *parser.CommentOnStmt) (class, oid uint32
 		class, oid = pgOpclassRelOID, catalog.BuiltinOpclassOID(name, catalog.AccessMethodOIDByName(s.UsingMethod))
 	case "operator family":
 		class, oid = pgOpfamilyRelOID, catalog.BuiltinOpfamilyOID(name, catalog.AccessMethodOIDByName(s.UsingMethod))
+	case "text search parser": // pg_ts_parser.dat
+		if name == "default" {
+			class, oid = 3601, 3722
+		}
+	case "text search template": // pg_ts_template.dat
+		class, oid = 3764, map[string]uint32{"simple": 3727, "synonym": 3730, "ispell": 3733, "thesaurus": 3742}[name]
 	case "type":
 		class, oid = pgTypeRelOID, typeOID(name)
 	case "collation":

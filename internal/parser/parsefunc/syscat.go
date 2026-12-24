@@ -215,6 +215,9 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
+	// Dropped reports the functions that the statements about functions do not
+	// find any more; nil for none.
+	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -379,6 +382,25 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 	return true
 }
 
+// RowFunction reports whether `relation.name` can be the call name(relation.*),
+// which ParseFuncOrColumn makes of the name of no column.
+func (c *Catalog) RowFunction(t *catalog.Table, name string) bool {
+	row := uint32(RecordOID)
+	if t.OID != 0 || t.RowTypeOID != 0 {
+		row, _ = c.rowType(t)
+	}
+	return c.RowTypeFunction(row, name)
+}
+
+// RowTypeFunction is RowFunction for a value of the row type.
+func (c *Catalog) RowTypeFunction(row uint32, name string) bool {
+	if len(builtins().procByName[name]) == 0 && !c.HasUserRoutine("", name) {
+		return false
+	}
+	fn, err := c.ResolveFunction(FuncName{Name: name}, []Arg{{Type: row}})
+	return err == nil && fn.Coercion == nil && fn.Kind != 'w'
+}
+
 // inherits is typeInheritsFrom.
 func (c *Catalog) inherits(sub, super uint32) bool {
 	if c.mem == nil || !c.IsComplex(sub) || !c.IsComplex(super) {
@@ -530,6 +552,23 @@ func (c *Catalog) Proc(oid uint32) *ProcInfo {
 	return nil
 }
 
+// paramType is the type of parameter i, or of the result, of a function; 0 when it
+// is not certain.
+func (c *Catalog) paramType(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
+	if i < len(oids) && oids[i] != 0 {
+		return oids[i]
+	}
+	if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
+		if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
+			return o
+		}
+	}
+	if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+		return o
+	}
+	return c.TypeOID(t)
+}
+
 // routine converts a CREATE FUNCTION entry; nil when one of its types is not
 // certain or it has features resolution does not model.
 func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
@@ -554,20 +593,7 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 	if p.Schema == "" {
 		p.Schema = "public"
 	}
-	typ := func(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
-		if i < len(oids) && oids[i] != 0 {
-			return oids[i]
-		}
-		if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
-			if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
-				return o
-			}
-		}
-		if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
-			return o
-		}
-		return c.TypeOID(t)
-	}
+	typ := c.paramType
 	for i, t := range r.ArgTypes {
 		mode := "i"
 		if i < len(r.ArgModes) && r.ArgModes[i] != "" {

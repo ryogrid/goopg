@@ -218,7 +218,7 @@ func TestForeignFunctionLookup(t *testing.T) {
 		{"", `CREATE FUNCTION bad() RETURNS int LANGUAGE sql AS 'select 1'`, ``},
 		{"", `CREATE FOREIGN DATA WRAPPER w HANDLER h`, ``},
 		{"", `CREATE FOREIGN DATA WRAPPER w2 HANDLER bad`, `42809: function bad must return type fdw_handler`},
-		{"", `CREATE FOREIGN DATA WRAPPER w2 HANDLER nope.h`, `42883: function nope.h() does not exist`},
+		{"", `CREATE FOREIGN DATA WRAPPER w2 HANDLER nope.h`, `3F000: schema "nope" does not exist`},
 	})
 	ctx.GetSetting = func(name string) (string, bool) { return "other", name == "search_path" }
 	runForeignScript(t, ctx, []foreignStep{

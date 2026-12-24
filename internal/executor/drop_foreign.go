@@ -395,24 +395,6 @@ func inheritedChildDesc(ctx *Context, child *catalog.Table) string {
 	return relationDependencyDesc(&named)
 }
 
-// dropFunctionTarget is the one function a DROP FUNCTION means, or nil.
-func dropFunctionTarget(rs *catalog.Routines, s *parser.DropFunctionStmt, dbOid uint32) *catalog.Routine {
-	if s.Args == nil {
-		if found := rs.LookupByName(s.Name, dbOid); len(found) == 1 {
-			return found[0]
-		}
-		return nil
-	}
-	argTypes := make([]catalog.Type, len(s.Args))
-	for i, a := range s.Args {
-		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-	}
-	if r, ok := rs.LookupWithArgModes(s.Name, argTypes, funcArgModes(s.Args), dbOid); ok {
-		return r
-	}
-	return nil
-}
-
 // revokeAll takes away every privilege the roles have on an object of this
 // database or on a shared one (RemoveRoleFromObjectACL).
 func (d *foreignDDL) revokeAll(o *ddlOp, roles []uint32) error {

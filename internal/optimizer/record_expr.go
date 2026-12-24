@@ -140,7 +140,7 @@ func unhashableRecords(l, r Expr) bool {
 			return true
 		}
 		switch strings.ToLower(lt.Name) {
-		case "int2", "int4", "int8", "oid", "bool", "text", "varchar", "name", "date", "uuid", "bytea":
+		case "int2", "int4", "int8", "oid", "bool", "text", "varchar", "name", "date", "timestamp", "timestamptz", "uuid", "bytea":
 		default:
 			return true
 		}

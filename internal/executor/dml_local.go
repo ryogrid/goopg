@@ -37,7 +37,7 @@ type dmlMember struct {
 	setRefsAll bool
 
 	// match is a condition besides those of the statement.
-	match func(Row) bool
+	match func(Row) (bool, error)
 
 	// quals are the conditions of the statement for a joined row; own are those
 	// of them that read the target only, joint those that read more.
@@ -307,8 +307,10 @@ func allHold(ctx *Context, quals []optimizer.Expr, slot SlotView) (bool, error) 
 // rowQualifies evaluates conditions of the statement for a version of a row of m,
 // joined with from. at is what ctid reads.
 func rowQualifies(ctx *Context, m *dmlMember, quals []optimizer.Expr, version, from Row, at storage.ItemPointer) (bool, error) {
-	if m.match != nil && !m.match(version) {
-		return false, nil
+	if m.match != nil {
+		if ok, err := m.match(version); err != nil || !ok {
+			return false, err
+		}
 	}
 	if len(quals) == 0 {
 		return true, nil

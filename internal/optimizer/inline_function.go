@@ -141,6 +141,9 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 		st.unshared = true
 		return nil, nil
 	}
+	if _, columns := src.(*parser.IndirectionStar); columns { // $1.*
+		return refuse()
+	}
 	if src == nil || isAggCall(src, bodyCat) || exprHasAggregate(src) || analyzer.ExprHasSRF(src, bodyCat) {
 		return refuse()
 	}

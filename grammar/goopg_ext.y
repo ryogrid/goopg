@@ -2048,12 +2048,12 @@ drop_function_stmt:
 				it := $4.(*DropFunctionItem)
 				/* ObjKind is set for ROUTINE only; DROP PROCEDURE leaves it empty
 				   (ddl.go:5948 is the sole writer). */
-				$$ = NewDropProcedureStmt($<p>1, $3, it.Name, dropProcNames($5), it.Args, fnDropBehavior($6), "")
+				$$ = NewDropProcedureStmt($<p>1, $3, it.Name, $5, it.Args, fnDropBehavior($6), "")
 			}
 	| DROP ROUTINE opt_if_exists_drop fn_drop_item fn_drop_extras opt_drop_behavior
 			{
 				it := $4.(*DropFunctionItem)
-				$$ = NewDropProcedureStmt($<p>1, $3, it.Name, dropProcNames($5), it.Args, fnDropBehavior($6), "routine")
+				$$ = NewDropProcedureStmt($<p>1, $3, it.Name, $5, it.Args, fnDropBehavior($6), "routine")
 			}
 
 fn_drop_item:

@@ -111,7 +111,7 @@ func applyEnumColumns(row Row, types []*catalog.EnumType) {
 		label := row[i].StringValue()
 		for _, ev := range et.Values {
 			if ev.Label == label {
-				row[i] = NewEnumDatum(ev.SortOrder, label)
+				row[i] = NewEnumDatum(ev.SortOrder, ev.Label) // label may be in the arena
 				break
 			}
 		}

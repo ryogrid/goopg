@@ -204,7 +204,10 @@ func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 			return err
 		}
 		if now != nil {
-			vals, _ := fkColValues(stored.Columns, c.FK.Columns, now)
+			vals, _, err := fkColValues(ctx, c.rel, stored.Columns, c.FK.Columns, now)
+			if err != nil {
+				return err
+			}
 			alive = slices.EqualFunc(vals, c.vals, datumEquals)
 		}
 		if !alive {
@@ -265,9 +268,9 @@ func fullTableFKCheckRel(ctx *Context, ownerTbl, leafTbl *catalog.Table, fk cata
 	rel := ctx.Catalog.RelFileNode(leafTbl)
 	cols := leafTbl.Columns
 	return scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
-		vals, allNull := fkColValues(cols, fk.Columns, row)
-		if allNull {
-			return false, nil
+		vals, allNull, err := fkColValues(ctx, rel, cols, fk.Columns, row)
+		if err != nil || allNull {
+			return false, err
 		}
 		return false, assertParentExists(ctx, ownerTbl, leafTbl, fk, vals)
 	})
@@ -763,12 +766,16 @@ func lockMatchingRowOf(ctx *Context, tbl *catalog.Table, cols []string, vals []D
 			return true, nil
 		}
 		row, err := o.refetchRow(rel, newest)
-		return row != nil && fkRowMatchesAt(at, row, vals), err
+		if err != nil || row == nil {
+			return false, err
+		}
+		return fkRowMatchesAt(ctx, rel, tbl.Columns, at, row, vals)
 	}
 	tree, key := openFKIndex(ctx, tbl, cols, vals)
 	if tree == nil {
 		err = scanHeap(ctx, rel, tbl.Columns, ctx.tupleVisible, func(ptr storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
-			if fkRowMatchesAt(at, row, vals) {
+			same, err := fkRowMatchesAt(ctx, rel, tbl.Columns, at, row, vals)
+			if same {
 				found, err = lock(ptr)
 			}
 			return found, err
@@ -899,9 +906,9 @@ func scanRefTableForDetachedPartitionMatch(ctx *Context, im *catalog.InMemory, f
 	var found []Datum
 	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
 		// MATCH SIMPLE: a row with a NULL refers to nothing.
-		vals, _ := fkColValues(cols, fk.Columns, row)
-		if slices.ContainsFunc(vals, Datum.IsNull) {
-			return false, nil
+		vals, _, err := fkColValues(ctx, rel, cols, fk.Columns, row)
+		if err != nil || slices.ContainsFunc(vals, Datum.IsNull) {
+			return false, err
 		}
 		// A parent-shaped row with the key; one that lands in the detaching
 		// child is a violation.
@@ -1168,8 +1175,8 @@ func scanRelForFKMatchSeq(ctx *Context, tbl *catalog.Table, colNames []string, v
 	found := false
 	var pending *fkPendingRef
 	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
-		if !fkRowMatchesAt(colIdx, row, vals) {
-			return false, nil
+		if same, err := fkRowMatchesAt(ctx, rel, cols, colIdx, row, vals); err != nil || !same {
+			return false, err
 		}
 		clean, pend := fkPendingOutcome(ctx, tuple, rel, ptr.Block, ptr.Offset)
 		if pending == nil {
@@ -1291,15 +1298,18 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 }
 
 // fkColValues extracts the FK column values from a row, returning
-// (vals, allNull). allNull is true when every FK column value is NULL.
-func fkColValues(cols []catalog.Column, fkCols []string, row Row) ([]Datum, bool) {
-	vals := make([]Datum, len(fkCols))
-	allNull := true
+// (vals, allNull). allNull is true when every FK column value is NULL. rel is
+// where the out-of-line values of the row are.
+func fkColValues(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, fkCols []string, row Row) (vals []Datum, allNull bool, err error) {
+	vals = make([]Datum, len(fkCols))
+	allNull = true
 	for i, name := range fkCols {
 		for j, c := range cols {
 			if strings.EqualFold(c.Name, name) {
 				if j < len(row) {
-					vals[i] = row[j]
+					if vals[i], err = DetoastAttr(ctx, rel, c, row[j]); err != nil {
+						return nil, false, err
+					}
 					if !row[j].IsNull() {
 						allNull = false
 					}
@@ -1308,7 +1318,7 @@ func fkColValues(cols []catalog.Column, fkCols []string, row Row) ([]Datum, bool
 			}
 		}
 	}
-	return vals, allNull
+	return vals, allNull, nil
 }
 
 // fkRowMatches reports whether a row's named columns equal the given values.
@@ -1338,19 +1348,20 @@ func fkColumnIndexes(cols []catalog.Column, fkCols []string) []int {
 // positions, see fkColumnIndexes) all equal vals. A position of -1 — a column
 // name the table does not have — is a non-match, as it was when the name
 // lookup happened inline.
-func fkRowMatchesAt(idx []int, row Row, vals []Datum) bool {
+func fkRowMatchesAt(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, idx []int, row Row, vals []Datum) (bool, error) {
 	if len(idx) != len(vals) {
-		return false
+		return false, nil
 	}
 	for i, j := range idx {
 		if j < 0 || j >= len(row) {
-			return false
+			return false, nil
 		}
-		if !datumEquals(row[j], vals[i]) {
-			return false
+		v, err := DetoastAttr(ctx, rel, cols[j], row[j])
+		if err != nil || !datumEquals(v, vals[i]) {
+			return false, err
 		}
 	}
-	return true
+	return true, nil
 }
 
 // pkColumns returns the primary-key column names for tbl, in index-key order,

@@ -10143,7 +10143,7 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 	// Drain: exactly one row allowed.
 	if _, err2 := innerOp.Next(); err2 != EOF {
 		if err2 == nil {
-			return Datum{}, &ExecError{Code: "21000", Pos: sqOp.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return Datum{}, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 		}
 		return Datum{}, err2
 	}
@@ -10850,7 +10850,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				return NullDatum, nil
 			}
 			if result.dup {
-				return Datum{}, moreThanOneRow(x)
+				return Datum{}, moreThanOneRow()
 			}
 			return result.val, nil
 		}
@@ -11057,15 +11057,15 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
-			return Datum{}, moreThanOneRow(x)
+			return Datum{}, moreThanOneRow()
 		}
 		return Datum{}, err
 	}
 	return val, nil
 }
 
-func moreThanOneRow(x *optimizer.SubqueryExpr) error {
-	return &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+func moreThanOneRow() error {
+	return &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 }
 
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and
@@ -11226,7 +11226,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 	// Drain to detect multiple rows.
 	if _, err2 := op.Next(); err2 != EOF {
 		if err2 == nil {
-			return nil, &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return nil, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 		}
 		return nil, err2
 	}
@@ -15720,6 +15720,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewStringDatum(result), nil
 		}
 
+	case optimizer.JSONRowFuncName:
+		return evalJSONRow(x, slot, ctx, false)
+	case "to_json", "to_jsonb", "row_to_json", "array_to_json":
+		return evalToJSON(name, x, slot, ctx)
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /
@@ -21616,13 +21620,7 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 			}
 			return NullDatum, nil
 		}
-		// Elementwise bpchar normalisation — ROW comparison resolves each
-		// element pair under its own type rule, exactly as scalar `=`.
-		lDat, rDat = comparisonOperandsAsBpchar(parser.OpEq, lDat, rDat,
-			declaredBpcharTypmod(left[i]), declaredBpcharTypmod(right[i]),
-			isBareStringLit(left[i]), isBareStringLit(right[i]))
-		cmp, err := compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
-			exprIsCharacterString(left[i]) && exprIsCharacterString(right[i]))
+		cmp, err := compareRowPair(left[i], right[i], lDat, rDat)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -21682,53 +21680,57 @@ func recordText(fields []Datum) string {
 }
 
 func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
+	fields, null, err := evalRowFields(x, slot, ctx)
+	if err != nil || null {
+		return NullDatum, err
+	}
+	parts := make([]string, len(fields))
+	for i, d := range fields {
+		switch {
+		case d.IsNull():
+		case i < len(x.Types):
+			parts[i] = recordFieldQuote(recordFieldText(ctx, x.Types[i], d))
+		default:
+			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
+		}
+	}
+	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
+}
+
+// evalRowFields evaluates the fields of a row. null says that the row itself is
+// NULL, which a row whose fields are all NULL is not.
+func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []Datum, null bool, err error) {
 	// M0146-0047: a whole-row reference whose NOT NULL column reads NULL is
 	// an outer join's null-extended row — PG's whole-row Var is NULL there.
 	if k := x.NotNullElem; k > 0 && k <= len(x.Elems) {
 		d, err := evalExprSlot(x.Elems[k-1], slot, ctx)
-		if err != nil {
-			return Datum{}, err
-		}
-		if d.IsNull() {
-			return NullDatum, nil
+		if err != nil || d.IsNull() {
+			return nil, true, err
 		}
 	}
-	parts := make([]string, len(x.Elems))
-	allNull := true
+	if len(x.Elems) == 0 {
+		return nil, true, nil
+	}
+	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
 	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
 	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
-	allNullExtended := x.NotNullElem >= 0 && len(x.Elems) > 0
+	null = x.NotNullElem >= 0
 	for i, elem := range x.Elems {
-		d, err := evalExprSlot(elem, slot, ctx)
-		if err != nil {
-			return Datum{}, err
+		if fields[i], err = evalExprSlot(elem, slot, ctx); err != nil {
+			return nil, false, err
 		}
-		if !d.IsNullExtended() {
-			allNullExtended = false
-		}
-		if d.IsNull() {
-			parts[i] = ""
-			continue
-		}
-		allNull = false
-		if i < len(x.Types) {
-			parts[i] = recordFieldQuote(recordFieldText(ctx, x.Types[i], d))
-		} else {
-			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
-		}
+		null = null && fields[i].IsNullExtended()
 	}
-	if allNullExtended {
-		return NullDatum, nil
-	}
-	// When all elements are NULL AND the row has zero elements, return NullDatum.
-	// For non-empty rows, even if all elements are NULL, return "()" to match
-	// PostgreSQL's display of a row with all-null fields (e.g. SELECT foo FROM
-	// (SELECT NULL) AS foo → "()", not NULL). M0097-0125.
-	if allNull && len(parts) == 0 {
-		return NullDatum, nil
-	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
+	return fields, null, nil
+}
+
+// compareRowPair compares two values that are not NULL. Elementwise bpchar
+// normalisation: each pair of a row comparison resolves under its own type rule,
+// as scalar `=`.
+func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
+	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isBareStringLit(l), isBareStringLit(r))
+	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 
 // evalRowNullTest implements PostgreSQL's row-valued IS [NOT] NULL semantics
@@ -22628,18 +22630,12 @@ func userTypeArrayOID(cat catalog.Catalog, oid uint32) uint32 {
 
 // ctidOf is the `ctid` that slot carries beside its columns.
 func ctidOf(slot SlotView) (Datum, bool) {
-	var block uint32
-	var off uint16
-	ok := false
-	switch s := slot.(type) {
-	case *MaterializedSlot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
-	case *Slot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
-	case *PackedSlot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
+	s, _ := slot.(TupleSlot)
+	block, off, ok := slotCTID(s)
+	if !ok {
+		return Datum{}, false
 	}
-	return tidDatum(storage.ItemPointer{Block: storage.BlockNumber(block), Offset: off}, ok), ok
+	return tidDatum(storage.ItemPointer{Block: storage.BlockNumber(block), Offset: off}, true), true
 }
 
 // outerTID is the ctid of the row at a position of Context.OuterRows.

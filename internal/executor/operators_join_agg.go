@@ -2515,6 +2515,7 @@ const (
 const groupChunkGroups = 32
 
 type aggRuntime struct {
+	json *jsonAggState // of json_agg and its relatives
 	hasValue bool
 	value    Datum
 	// sum tracks INT-only running sums; numericSum tracks the
@@ -2881,7 +2882,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				if err != nil {
 					return nil, err
 				}
-				ptVals[i] = v
+				ptVals[i] = o.retain(v)
 			}
 		}
 		var gv Row
@@ -3602,13 +3603,15 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 					if err != nil {
 						return err
 					}
-					ptVals[i] = v
+					ptVals[i] = o.retain(v)
 				}
 			}
 			var gv Row
 			if nGroupCols > 0 {
 				gv = make(Row, nGroupCols)
-				copy(gv, allVals)
+				for i, v := range allVals {
+					gv[i] = o.retain(v)
+				}
 			}
 			cur = &groupRuntime{setIdx: 0, groupValues: gv, passthroughVals: ptVals, aggs: make([]aggRuntime, len(o.plan.Aggs))}
 			curParts = parts
@@ -4115,7 +4118,7 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 					if err != nil {
 						return nil, err
 					}
-					ptVals[i] = v
+					ptVals[i] = o.retain(v)
 				}
 			}
 			// The group's values leave the scratch vector here, detached
@@ -4333,7 +4336,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				return serr
 			}
 			if serr == nil {
-				st.userState = newState
+				st.userState = o.retain(newState)
 			}
 			st.hasValue = true
 			return nil
@@ -4361,6 +4364,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if verr != nil {
 				return verr
 			}
+			v = o.retain(v)
 			st.withinGroupDirectArg = v
 			st.withinGroupDirectArgSet = true
 			// Evaluate additional direct args for multi-arg hypothetical-set aggregates.
@@ -4372,7 +4376,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 					if eerr != nil {
 						return eerr
 					}
-					st.withinGroupDirectArgs[ei+1] = ev
+					st.withinGroupDirectArgs[ei+1] = o.retain(ev)
 				}
 			}
 		}
@@ -4383,7 +4387,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if verr != nil {
 				return verr
 			}
-			row[i] = v
+			row[i] = o.retain(v)
 			if !v.IsNull() {
 				allNull = false
 			}
@@ -4447,7 +4451,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 	}
 	// For built-in aggregates: NULL handling depends on the aggregate.
 	// array_agg includes NULLs; all others skip NULLs.
-	if arg.IsNull() && name != "array_agg" && call.UserAgg == nil {
+	jsonAgg, isJSONAgg := optimizer.JSONAggregate(name)
+	isJSONAgg = isJSONAgg && call.UserAgg == nil
+	if arg.IsNull() && name != "array_agg" && !isJSONAgg && call.UserAgg == nil {
 		return nil
 	}
 
@@ -4464,7 +4470,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			ka = trimStringDatum(ka)
 		}
 		k := datumKey(ka)
-		if _, literal := call.Arg2.(*optimizer.StringConst); name == "string_agg" && call.Arg2 != nil && !literal {
+		if _, literal := call.Arg2.(*optimizer.StringConst); (name == "string_agg" || jsonAgg.Object) && call.Arg2 != nil && !literal {
 			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if err != nil {
 				return err
@@ -4475,6 +4481,28 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			return nil
 		}
 		st.distinct[k] = struct{}{}
+	}
+
+	if isJSONAgg {
+		var value Datum
+		if jsonAgg.Object {
+			v, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+			if err != nil {
+				return err
+			}
+			value = v
+		}
+		if st.json == nil {
+			st.json = &jsonAggState{}
+		}
+		st.hasValue = true
+		added, err := st.json.add(o.ctx, call, arg, value)
+		if err != nil || !added || !sortsAggInput(call) {
+			return err
+		}
+		keys, err := o.aggInputKeys(call, arg, idx, slot)
+		st.json.keys = append(st.json.keys, keys)
+		return err
 	}
 
 	switch name {
@@ -5123,7 +5151,7 @@ func sortsAggInput(call *optimizer.AggregateCall) bool {
 func (o *aggregateOp) aggInputKeys(call *optimizer.AggregateCall, arg Datum, idx int, slot TupleSlot) ([]Datum, error) {
 	if len(call.OrderBy) == 0 {
 		keys := []Datum{o.retain(arg)}
-		if strings.EqualFold(call.Name, "string_agg") && call.Arg2 != nil {
+		if call.Arg2 != nil { // string_agg or an aggregate of JSON objects
 			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if err != nil {
 				return nil, err
@@ -5797,6 +5825,15 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 			return NullDatum, nil
 		}
 		return result, nil
+	}
+	if j, ok := optimizer.JSONAggregate(strings.ToLower(call.Name)); ok {
+		if !st.hasValue {
+			return NullDatum, nil
+		}
+		return st.json.finish(j.JSONB, j.Object, call), nil
+	}
+	if strings.EqualFold(call.Name, "xmlagg") {
+		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
 	}
 	return o.finishBuiltinAgg(st, call), nil
 }

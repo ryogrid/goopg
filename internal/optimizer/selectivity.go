@@ -269,12 +269,12 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 // rowcomparesel uses. Anything else (row vs scalar, row vs subquery,
 // empty rows) declines to the pre-existing default.
 func rowCompareLeadingPair(left, right Expr) (Expr, Expr, bool) {
-	lr, ok := left.(*RowExpr)
-	if !ok || len(lr.Elems) == 0 || !lr.Constructor {
+	lr, ok := RowConstructor(left)
+	if !ok || len(lr.Elems) == 0 {
 		return nil, nil, false
 	}
-	rr, ok := right.(*RowExpr)
-	if !ok || len(rr.Elems) == 0 || !rr.Constructor {
+	rr, ok := RowConstructor(right)
+	if !ok || len(rr.Elems) == 0 {
 		return nil, nil, false
 	}
 	return lr.Elems[0], rr.Elems[0], true

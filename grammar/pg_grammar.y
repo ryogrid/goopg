@@ -2734,6 +2734,11 @@ a_expr:
 			{
 				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
 			}
+	/* `$1[1].f`, `t.c[1].f`: an indirection of several steps. */
+	| a_expr '[' a_expr ']' '.' attr_name
+			{
+				$$ = NewFieldSelect($1.Pos(), subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2), $6)
+			}
 	| a_expr '[' a_expr ':' a_expr ']'
 			{
 				$$ = NewArraySubscriptExpr($<p>2, $1, true, $3, $5)
@@ -2871,14 +2876,13 @@ field_select_expr:
 			{
 				$$ = NewFieldSelect($<p>1, $2, $5)
 			}
-	| field_select_expr '.' attr_name
-			{
-				$$ = NewFieldSelect($1.Pos(), $1, $3)
-			}
-	/* PARAM opt_indirection: $1.f */
 	| PARAM '.' attr_name
 			{
 				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
+			}
+	| field_select_expr '.' attr_name
+			{
+				$$ = NewFieldSelect($1.Pos(), $1, $3)
 			}
 
 /* c_expr — gram.y :15640ff, P1.1 subset: literals, parameters, column refs. */
