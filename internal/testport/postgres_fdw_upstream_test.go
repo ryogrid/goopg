@@ -65,8 +65,8 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 		got := make([]string, len(steps))
 		for i, st := range steps {
 			got[i] = s.run(st.sql)
-			waitForClose(st.sql)
 			if strings.Contains(st.sql, "closed IS NOT false") && !strings.Contains(got[i], "| t      |") {
+				// Seen now and then under load, never explained.
 				text, _ := os.ReadFile(log)
 				for _, line := range strings.Split(string(text), "\n") {
 					if strings.Contains(line, "fdw_conn_check") {
@@ -92,7 +92,6 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 				}
 				got[i] += l.run(strings.ReplaceAll(st.sql, "current_setting('port')", "'"+remote+"'"))
 				got[i] = strings.ReplaceAll(got[i], remote, "PORT")
-				waitForClose(st.sql)
 			}
 			return got
 		}
@@ -392,16 +391,6 @@ func (f fdwNames) forRemote(sql string) bool {
 		return true
 	}
 	return fdwBothRE.MatchString(sql) && !fdwLocalOnlyRE.MatchString(sql) && !f.re.MatchString(sql)
-}
-
-// waitForClose gives the kernel time to deliver the end of a terminated backend's
-// connection: under load its loopback queue can lag behind the end of the process,
-// which is what pg_terminate_backend waits for. The poll of the next statement, the
-// same as PostgreSQL's, then finds the connection open.
-func waitForClose(sql string) {
-	if strings.Contains(sql, "pg_terminate_backend") {
-		time.Sleep(500 * time.Millisecond)
-	}
 }
 
 // compareFdwUpstream checks the differences against the list in file.
