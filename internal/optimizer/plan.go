@@ -863,6 +863,9 @@ type RowExpr struct {
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
+	// FieldNames are the names of the fields of a whole-row reference, for jsonRow.
+	// Expressions that are made of this one do not keep them.
+	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
 }

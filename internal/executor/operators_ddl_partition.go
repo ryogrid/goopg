@@ -568,10 +568,11 @@ func isKnownAggregate(name string) bool {
 		"regr_count", "regr_intercept", "regr_r2", "regr_slope",
 		"regr_sxx", "regr_sxy", "regr_syy", "stddev", "stddev_pop",
 		"stddev_samp", "variance", "var_pop", "var_samp",
-		"json_agg", "json_object_agg", "jsonb_agg", "jsonb_object_agg":
+		"any_value", "bit_xor":
 		return true
 	}
-	return false
+	_, ok := optimizer.JSONAggregate(name)
+	return ok
 }
 
 // isUserDefinedAggregate checks catalog for a user-defined aggregate with this name.

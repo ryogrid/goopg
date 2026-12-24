@@ -53,7 +53,7 @@ var costGUCValues = map[string]string{
 	"timezone": "Asia/Tokyo", "datestyle": "SQL, DMY",
 	"enable_material": "off", "enable_sort": "off", "enable_incremental_sort": "off",
 	"enable_parallel_hash": "off", "enable_gathermerge": "off",
-	"enable_group_by_reordering": "off", "enable_partitionwise_join": "off",
+	"enable_group_by_reordering": "off", "enable_partitionwise_join": "on",
 	"enable_partition_pruning": "off", "enable_async_append": "off",
 	"constraint_exclusion": "on",
 }
