@@ -324,7 +324,7 @@ func TestGetMemoizePathDeclinesIndexOnlyInner(t *testing.T) {
 	if len(inner.IndexClauses) != 0 {
 		t.Fatal("fixture: an index-only path is expected to carry no index clauses")
 	}
-	if _, ok := memoizeCacheKeys(&searchCtx{}, inner, RelSet(0)); ok {
+	if _, _, ok := memoizeCacheKeys(&searchCtx{}, inner, RelSet(0), nil); ok {
 		t.Fatal("memoizeCacheKeys must decline an inner with no IndexClauses; " +
 			"getMemoizePath's pathNCols swap is no longer inert with the flag off")
 	}

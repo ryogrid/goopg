@@ -128,6 +128,9 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 	}
 
 	innerPath := p.Children[1]
+	if innerPath != nil && innerPath.Kind == PathMemoize && len(innerPath.Children) == 1 && innerPath.Children[0].Kind != PathIndexScan {
+		return createNestLoopMemoizePlan(p, innerPath)
+	}
 	if innerPath != nil && innerPath.RequiredOuter != 0 && (innerPath.Kind == PathHashJoin || innerPath.Kind == PathMergeJoin) {
 		// M0146-0049d3: a parameterised hash or merge join inner (paramjoin.go).
 		return createNestLoopParamJoinPlan(p, innerPath)
@@ -232,6 +235,45 @@ func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 		schema:      in.publishedSchema(jt),
 		SJInfo:      p.SJInfo,
 	}, in.publishedLayout(jt)
+}
+
+// createNestLoopMemoizePlan makes the join without the cache and puts a Memoize node
+// over its inner side. The cache of an index probe is a part of the
+// NestedLoopIndexJoin instead (createNestLoopIndexJoinPlan).
+func createNestLoopMemoizePlan(p *Path, memoPath *Path) (Node, outputLayout) {
+	info := memoPath.MemoizeInfo
+	if info == nil {
+		panic("createPlan: PathMemoize with no MemoizeInfo; the cache was never costed")
+	}
+	bare := *p
+	bare.Children = []*Path{p.Children[0], memoPath.Children[0]}
+	var n Node
+	var lay outputLayout
+	if bare.Children[1].Kind == PathBitmapHeapScan {
+		n, lay = createNestLoopParamJoinPlan(&bare, bare.Children[1])
+	} else {
+		n, lay = createNestLoopPlan(&bare)
+	}
+	j, ok := n.(*Join)
+	if !ok || !j.Lateral || (j.Type != JoinTypeInner && j.Type != JoinTypeLeft) {
+		panic(fmt.Sprintf("createPlan: PathMemoize below %T", n))
+	}
+	outerLay := lay[:len(j.Left.Output())]
+	keys := make([]Expr, len(info.keys))
+	for i, k := range info.keys {
+		keys[i] = bindOuterRow(k.expr, 0, outerLay, 1)
+	}
+	m := &Memoize{
+		pos:        j.Right.Pos(),
+		Child:      j.Right,
+		KeyExprs:   keys,
+		SingleRow:  p.InnerUnique,
+		EstEntries: info.estEntries,
+		Binary:     info.binary,
+	}
+	stampPlanCost(m, memoPath)
+	j.Right = m
+	return j, lay
 }
 
 // outerParamKey translates a probe-key expression onto the outer layout

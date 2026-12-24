@@ -221,6 +221,8 @@ func onlyScansTables(n optimizer.Node) bool {
 		return onlyScansTables(p.Child)
 	case *optimizer.Materialize:
 		return onlyScansTables(p.Child)
+	case *optimizer.Memoize: // if not, what it keeps is computed from the join's copy
+		return onlyScansTables(p.Child)
 	case *optimizer.Project:
 		for _, t := range p.Targets {
 			if _, isColumn := t.(*optimizer.ColumnRef); !isColumn {

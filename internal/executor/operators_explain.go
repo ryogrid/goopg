@@ -3368,12 +3368,11 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				parts = append(parts, txt)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Key: " + strings.Join(parts, ", "))})
-			// M0146-0005cy: show_memoize_info prints the comparison mode
-			// right after the key. goopg builds a Memoize only over an
-			// equality index probe, whose operators are hashable and carry
-			// no lateral Vars, so paraminfo_get_equal_hashops leaves
-			// binary_mode false: `logical`.
-			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: logical")})
+			mode := "logical"
+			if p.Binary {
+				mode = "binary"
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: " + mode)})
 		}
 	case *optimizer.SeqScan:
 		// TABLESAMPLE's `Sampling:` line (explain.c show_tablesample,
@@ -7950,17 +7949,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		}
 
 		// Memoize emits its cache counters under ANALYZE, matching upstream's
-	// show_memoize_info line shape (S7; Memory Usage is deferred — our
-	// byte accounting is a budget approximation, not a report-grade
-	// number).
+	// show_memoize_info.
 	if m, isMemo := n.(*optimizer.Memoize); isMemo {
 		// show_memoize_info prints the counters only once the cache missed
 		// at least once (explain.c, `cache_misses > 0`); a Memoize that
 		// never ran prints none.
 		if ms := memoStats[m]; ms != nil && ms.Misses > 0 {
-			*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf(
-				"Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-				ms.Hits, ms.Misses, ms.Evictions, ms.Overflows))})
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + ms.String())})
 		}
 	}
 
@@ -8130,8 +8125,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			}
 			sort.Slice(ordered, func(i, j int) bool { return ordered[i].Worker < ordered[j].Worker })
 			for _, w := range ordered {
-				wblocks.add(w.Worker, fmt.Sprintf("Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-					w.Hits, w.Misses, w.Evictions, w.Overflows))
+				wblocks.add(w.Worker, w.String())
 			}
 		}
 	}

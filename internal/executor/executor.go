@@ -230,6 +230,12 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			return nil, err
 		}
 		return finishJoinNode(p, left, right, leftBound, rightBound, scope), nil
+	case *optimizer.Memoize:
+		child, err := buildNode(p.Child, bound, scope)
+		if err != nil {
+			return nil, err
+		}
+		return maybeInstrument(p, newMemoizeScanOp(p, child), scope), nil
 	case *optimizer.NestedLoopIndexJoin:
 		// EX1-02: the outer follows the left-side rule; inner rescans
 		// stay out (EX1-02b).
