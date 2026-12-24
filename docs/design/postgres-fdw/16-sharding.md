@@ -303,4 +303,4 @@ busy with other work, so only large differences mean anything.
 | one order by key | 3.4 | 1.3 | 0.4 | 0.3 |
 
 **What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. goopg needs seven times the instructions at the coordinator (2.3
-against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row.
+against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row once; PostgreSQL does not copy it.
