@@ -752,11 +752,20 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			plainStartup, plainTotal = input.Cost.Startup, input.Cost.Total
 		}
 		plainSpec := *aggNode
+		cost := costAggClause(cp, AggStrategyHashed, inputRows, plainStartup, plainTotal,
+			0, 1, len(plainSpec.Aggs), inWidth, aggClauseCosts(cp, &plainSpec, aggSplitSimple))
+		if aggNode.GroupedNoKeys {
+			// GROUP BY of constants only is AGG_SORTED with no columns, or a
+			// Group without aggregates: the group starts with its first row.
+			cost.Startup = plainStartup
+			if len(plainSpec.Aggs) == 0 {
+				cost.Total = plainTotal
+			}
+		}
 		addAggPath(grouped, &Path{
 			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 			Rel: grouped, Rows: 1,
-			Cost: costAggClause(cp, AggStrategyHashed, inputRows, plainStartup, plainTotal,
-				0, 1, len(plainSpec.Aggs), inWidth, aggClauseCosts(cp, &plainSpec, aggSplitSimple)),
+			Cost:     cost,
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
 		return
