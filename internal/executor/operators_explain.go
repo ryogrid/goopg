@@ -5865,6 +5865,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
+		if x.Wide {
+			return fmt.Sprintf("'%d'::bigint", x.Value)
+		}
 		return intConstText(x.Value)
 	case *optimizer.NumericConst:
 		return x.Value
@@ -5963,6 +5966,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if c, err := moneyCents(NewStringDatum(sc.Value)); err == nil {
 				return quoteLiteral(cash.Out(c)) + "::money"
 			}
+		}
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && x.Typmod == 0 && sc.IsUntyped() {
+			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.FuncCall:
@@ -6529,6 +6535,20 @@ func intConstText(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
+// literalTypeName is format_type_with_typemod for the type of a '...'::type literal.
+func literalTypeName(typ string) string {
+	if elem, isArray := strings.CutSuffix(typ, "[]"); isArray {
+		return literalTypeName(elem) + "[]"
+	}
+	if name, ok := castTypeName(typ, 0); ok {
+		return name
+	}
+	if name := typedLiteralTypeName(typ); name != typ || name == "interval" {
+		return name
+	}
+	return pgQuoteIdent(typ)
+}
+
 // typedLiteralTypeName is format_type's spelling of a typed literal's type
 // where goopg's short name differs (`'…'::timestamp without time zone`).
 func typedLiteralTypeName(t string) string {
@@ -6542,7 +6562,7 @@ func typedLiteralTypeName(t string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return t
+	return canonicalTypeName(t, 0)
 }
 
 // typedLiteralValueText is the Const's output-function text: a timestamp
@@ -6748,6 +6768,9 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		case *optimizer.IntegerConst:
 			// int2/int4/int8 all have int4 cross-type operators: the
 			// literal stays int4.
+			if c.Wide {
+				return "", fmt.Sprintf("'%d'::bigint", c.Value), true
+			}
 			return "", intConstText(c.Value), true
 		case *optimizer.NumericConst:
 			return "numeric", numericConstText(c.Value), true
@@ -6831,7 +6854,7 @@ func formatTextConcatExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) 
 		}
 		s := formatExprQual(e, reg, qualify)
 		if k != "text" {
-			s = "(" + s + ")::text"
+			s = relabeledText(e, s)
 		}
 		return s
 	}
@@ -6907,7 +6930,7 @@ func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (str
 		}
 		s := formatExprQual(e, reg, qualify)
 		if stringTypeName(e) == "varchar" {
-			s = "(" + s + ")::text"
+			s = relabeledText(e, s)
 		}
 		return s
 	}
@@ -7042,12 +7065,20 @@ func formatTextCastOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool
 	l := formatExprQual(x.Left, reg, qualify)
 	r := formatExprQual(x.Right, reg, qualify)
 	if lk == "varchar" {
-		l = "(" + l + ")::text"
+		l = relabeledText(x.Left, l)
 	}
 	if rk == "varchar" {
-		r = "(" + r + ")::text"
+		r = relabeledText(x.Right, r)
 	}
 	return l, r, true
+}
+
+// relabeledText shows the cast of e, printed as s, to text. A constant is relabeled itself.
+func relabeledText(e optimizer.Expr, s string) string {
+	if lit, ok := e.(*optimizer.TypedStringLit); ok && lit.Type == "varchar" {
+		return quoteLiteral(lit.Value) + "::text"
+	}
+	return "(" + s + ")::text"
 }
 
 // nullConstTypeLabel is format_type's name for a typed NULL Const of t, or

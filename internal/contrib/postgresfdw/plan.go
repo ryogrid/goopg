@@ -141,7 +141,6 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 		Rels:       []rexpr.Rel{p.scopeRel(c, 0)},
 		Settings:   ctx.FdwSetting,
 		Now:        ctx.Now,
-		Bound:      boundParams(ctx, c.Env.Cat),
 		ParamTypes: map[int]uint32{},
 	}
 	return p, nil
@@ -157,29 +156,6 @@ var lockStrengths = map[optimizer.LockStrength]LockStrength{
 	optimizer.LockStrengthForShare:       LockForShare,
 	optimizer.LockStrengthForNoKeyUpdate: LockForNoKeyUpdate,
 	optimizer.LockStrengthForUpdate:      LockForUpdate,
-}
-
-// boundParams supplies the values of $n: a statement with a foreign scan is
-// planned for each execution, so its plan is a custom plan.
-func boundParams(ctx *executor.Context, cat catalog.Catalog) func(int) (rexpr.ParamValue, bool) {
-	if mode, _ := ctx.FdwSetting("plan_cache_mode"); mode == "force_generic_plan" || len(ctx.Params) == 0 {
-		return nil
-	}
-	params := ctx.Params
-	return func(id int) (rexpr.ParamValue, bool) {
-		if id < 1 || id > len(params) {
-			return rexpr.ParamValue{}, false
-		}
-		d := params[id-1]
-		if d.IsNull() {
-			// Folding would leave a condition without columns, which upstream
-			// checks before the scan and goopg after it. The remote server
-			// can use it as it is.
-			return rexpr.ParamValue{}, false
-		}
-		text, err := executor.ForeignOutput(ctx, optimizer.DeclaredParamType(cat, id), d)
-		return rexpr.ParamValue{Text: text}, err == nil
-	}
 }
 
 // GetForeignRelSize is postgresGetForeignRelSize.

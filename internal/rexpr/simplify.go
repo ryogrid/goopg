@@ -48,21 +48,6 @@ func allConst(ns []Node) bool {
 
 func (s *simplifier) mutate(n Node) Node {
 	switch x := n.(type) {
-	case *Param:
-		if x.Kind != ParamExtern || s.s.Bound == nil {
-			return x
-		}
-		v, ok := s.s.Bound(x.ID)
-		if !ok {
-			return x
-		}
-		if x.TypeOID == parsefunc.UnknownOID {
-			parsefunc.Fail("parameter of unknown type")
-		}
-		if v.IsNull {
-			return nullConst(x.TypeOID, x.TypeMod, x.Collation)
-		}
-		return &Const{Base: x.Base, Value: s.input(x.TypeOID, -1, v.Text)}
 	case *FuncExpr:
 		c := *x
 		c.Args = s.list(x.Args)
