@@ -231,7 +231,7 @@ func (p *parser) parseCreate() (Stmt, error) {
 	// CREATE AGGREGATE name (sfunc=F, basetype=T, stype=S [, ...]) — validate basetype.
 	// M0097-regress.
 	case p.acceptIdentKeyword("aggregate"):
-		return p.parseCreateAggregateTail(t.Pos)
+		return p.parseCreateAggregateTail(t.Pos, orReplace)
 	// CREATE OPERATOR CLASS name FOR TYPE t USING hash AS … — register hash func. M0097-0027.
 	case p.acceptIdentKeyword("operator"):
 		if p.acceptIdentKeyword("class") {
@@ -1082,8 +1082,8 @@ elements:
 // parseCreateAggregateTail picks up after "CREATE AGGREGATE".  It parses just
 // enough of the aggregate definition to determine whether "basetype" is present.
 // Returns a CreateAggregateStmt that the executor validates. M0097-regress.
-func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
-	stmt := &CreateAggregateStmt{pos: pos}
+func (p *parser) parseCreateAggregateTail(pos int, replace bool) (Stmt, error) {
+	stmt := &CreateAggregateStmt{pos: pos, Replace: replace}
 	// Name.
 	name, err := p.parseObjectName()
 	if err != nil {

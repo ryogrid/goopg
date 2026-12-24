@@ -88,19 +88,15 @@ func (o *ddlOp) findFuncWithArgs(kind string, name parser.ObjectName, args []par
 	return f, nil
 }
 
-// createRoutine registers r. It replaces only the function whose owner it has
-// checked, and returns that one, too.
+// createRoutine registers r. It replaces only the function that it has checked, and
+// returns that one, too.
 func (o *ddlOp) createRoutine(rs *catalog.Routines, r *catalog.Routine, orReplace bool) (created, replaced *catalog.Routine, err error) {
-	if !orReplace {
-		created, err = rs.Create(r, false)
-		return created, nil, err
-	}
 	var oid uint32
-	if old, ok := rs.LookupWithArgModes(parser.ObjectName{Schema: r.Schema, Name: r.Name}, r.ArgTypes, r.ArgModes, r.DBOid); ok {
-		if im, isMem := underlyingInMemory(o.ctx.Catalog); isMem && !im.HasPrivsOfRole(currentRoleOID(im, o.ctx), old.OwnerOrDefault()) {
-			return nil, nil, notOwner("function", r.Name)
+	if replaced = o.sameSignature(rs, r); replaced != nil {
+		if err := o.checkReplacement(replaced, r, orReplace); err != nil {
+			return nil, nil, err
 		}
-		oid, replaced = old.OID, old
+		oid = replaced.OID
 	}
 	created, err = rs.CreateReplacing(r, oid)
 	return created, replaced, err

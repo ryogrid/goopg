@@ -2497,6 +2497,7 @@ type DropCompatStmt struct {
 // and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
+	Replace         bool `dump:"omitempty"`
 	Name            ObjectName
 	Args            []FunctionArg
 	OrderedSet      bool        // ORDER BY among the arguments
