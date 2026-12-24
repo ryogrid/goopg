@@ -130,7 +130,7 @@ func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Ex
 			cond = nil
 		}
 		left := optimizer.PruneTargets(im, ctx, target, cond)
-		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
+		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, partitionView(ctx), db) {
 			if left(leaf) {
 				partition[leaf.OID] = true
 				tables = append(tables, leaf)

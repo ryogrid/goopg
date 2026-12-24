@@ -154,6 +154,7 @@ var undoJournalExempt = map[string]string{
 	"catalogFileNodes":   "SetCatalogRelFileNode returns its own undo",
 	"typeHeapTIDs":       "noted per entry (SetTypeHeapTID)",
 	"pendingAttachXID":   "transaction-status marks of the deferred ATTACH PARTITION",
+	"attachingChildren":  "marks of the open transactions, ended by EndPartitionAttaches",
 	"predefinedRoles":    "constant",
 	"supersededIndexes":  "written at start only",
 	"tempLeftovers":      "written at start only",

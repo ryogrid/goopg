@@ -9460,57 +9460,14 @@ func ApplyPendingIndexDrops(ctx *Context, sess *BasicSession) {
 	}
 }
 
-// ApplyPendingPartitionAttaches performs the deferred catalog registration for
-// every ATTACH PARTITION that the AlterTableAttachPartition case deferred to
-// COMMIT (see PendingPartitionAttach). It sets the child's partition bounds and
-// registers the parent-child link, making the new partition routable/visible to
-// other sessions for the first time. Callers MUST invoke it from the commit paths
-// BEFORE TxnMgr.Commit, mirroring ApplyPendingIndexDrops. A ROLLBACK never calls
-// this; EndExplicitTransaction discards the pending list. M0118-0008.
-func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	attaches := sess.TakePendingPartitionAttaches()
-	if len(attaches) == 0 {
-		return
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	for _, a := range attaches {
-		childTbl, ok := im.LookupTableByOID(a.ChildOID, ctxSeqDBOid(ctx))
-		if !ok {
-			// The child was dropped within the same transaction before commit;
-			// nothing to register.
-			continue
-		}
-		if a.Bounds != nil {
-			childTbl.PartitionBounds = a.Bounds
-		}
-		im.RegisterPartitionChild(a.ParentOID, a.ChildOID)
-		// M0134-0002 C9 residual (S2): same column-merge as the immediate ATTACH
-		// arm (MergeAttributesIntoExisting, tablecmds.c:17500) — an ATTACH that
-		// was deferred to COMMIT must also mark the child's same-named columns
-		// Inherited, else the inherited-DDL guards stay off on the ATTACHed child.
-		if parentTbl, ok := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx)); ok {
-			markAttachedColumnsInherited(parentTbl, childTbl)
-		}
-		// fk-partitioned-1 (design 0118-0120): the partition is now registered
-		// (IsPartitionChild true), so a concurrent DELETE that was waiting on
-		// this attach can resolve via the normal committed-clone path; drop the
-		// in-flight marker.
-		im.ClearPendingAttachXID(a.ChildOID)
-		// The commit-time half of ATTACH PARTITION re-journals the child's
-		// partition link too (M0149-0061k).
-		childTbl.PartitionParentOID = a.ParentOID
-		_ = resyncPartitionLinkCtx(ctx, childTbl)
-		// The same transaction can have changed the parent's triggers since.
-		if parentTbl, ok := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx)); ok {
-			if err := matchTriggerClones(ctx, parentTbl, childTbl); err != nil {
-				slog.Warn("the triggers of a partition were not completed", "partition", childTbl.Name, "err", err)
-			}
+// EndPartitionAttaches ends what the open transaction knows of the partitions that
+// it attached at a savepoint depth >= depth: at COMMIT the other sessions see them
+// from now on, and a rollback has the catalog as it was.
+func EndPartitionAttaches(ctx *Context, sess *BasicSession, depth int) {
+	for _, a := range sess.TakePendingPartitionAttaches(depth) {
+		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+			im.SetAttachingSession(a.Child, "")
+			im.ClearPendingAttachXID(a.Child.OID)
 		}
 	}
 }
@@ -10828,66 +10785,36 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// partition bounds. The child's PartitionKey/Method are properties of its
 			// OWN PARTITION BY clause and must NOT be overwritten by the parent's values.
 			boundsToSet := []catalog.PartitionBound{pb}
-			// M0118-0008: ATTACH PARTITION inside an explicit transaction defers the
-			// catalog registration (partition bounds + parent-child link) to COMMIT,
-			// so a concurrent session does not see the new partition and an INSERT
-			// routing through the parent falls to the DEFAULT partition — where it
-			// blocks on the default-partition AccessExclusiveLock taken above. This
-			// mirrors PG transactional-DDL visibility: an uncommitted ATTACH is
-			// invisible to other snapshots (partition-concurrent-attach spec). In
-			// autocommit the registration stays immediate. The default-partition lock
-			// and the data-conflict check above always run at statement time, as in
-			// PG. The child's own indexes are still propagated immediately below
-			// (harmless: the child is not yet routable until commit).
-			var deferAttach *BasicSession
-			if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-				if bs, oks := o.ctx.Session.(*BasicSession); oks {
-					if _, okc := o.ctx.Catalog.(*catalog.InMemory); okc {
-						deferAttach = bs
-					}
-				}
-			}
-			if deferAttach != nil {
-				deferAttach.AddPendingPartitionAttach(PendingPartitionAttach{
-					ParentOID:      tbl.OID,
-					ChildOID:       childTbl.OID,
-					Bounds:         boundsToSet,
-					SavepointDepth: deferAttach.SavepointDepth(),
-				})
-				// fk-partitioned-1 concurrent Class B (design 0118-0120): when the
-				// parent carries a foreign key, the clone just placed on childTbl
-				// (cloneAndValidateAttachPartitionFKs above) referenced the parent
-				// table's rows under the equivalent of FOR KEY SHARE. Record this
-				// in-flight attach's XID so a concurrent DELETE of one of those
-				// referenced rows waits for the attach to commit before firing the
-				// referenced-side partition check — mirroring PG, where the attach
-				// holds the KEY SHARE locks to commit. Materialize the XID so the
-				// waiter has a real transaction id to block on.
-				if len(tbl.ForeignKeys) > 0 {
-					if err := o.ctx.MaterializeWriterXID(); err == nil {
-						if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			// Until COMMIT only this session sees the partition.
+			if bs, ok := o.ctx.Session.(*BasicSession); ok && bs.InExplicitTransaction() {
+				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && childTbl.AttachingSession == "" {
+					im.SetAttachingSession(childTbl, sessionTempOwner(o.ctx))
+					bs.AddPendingPartitionAttach(PendingPartitionAttach{Child: childTbl, SavepointDepth: bs.SavepointDepth()})
+					// The keys cloned above refer to rows as under FOR KEY SHARE: a DELETE
+					// of one of them waits for this transaction (design 0118-0120).
+					if len(tbl.ForeignKeys) > 0 {
+						if err := o.ctx.MaterializeWriterXID(); err == nil {
 							im.SetPendingAttachXID(childTbl.OID, uint32(o.ctx.Tx.XID))
 						}
 					}
 				}
-			} else {
-				childTbl.PartitionBounds = boundsToSet
-				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
-					// M0134-0002 C9 residual (S2): mark the child's same-named
-					// columns Inherited so the inherited-DDL guards (DROP / RENAME /
-					// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
-					// MergeAttributesIntoExisting (tablecmds.c:17500).
-					markAttachedColumnsInherited(tbl, childTbl)
-				}
-				// The child's own parent link, as CREATE TABLE … PARTITION OF
-				// sets it (it was left 0, so pg_class.relispartition and
-				// relpartbound were never written for an ATTACHed partition).
-				// M0149-0061k.
-				childTbl.PartitionParentOID = tbl.OID
-				if err := o.resyncPartitionLink(childTbl); err != nil {
-					return err
-				}
+			}
+			childTbl.PartitionBounds = boundsToSet
+			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+				im.RegisterPartitionChild(tbl.OID, childTbl.OID)
+				// M0134-0002 C9 residual (S2): mark the child's same-named
+				// columns Inherited so the inherited-DDL guards (DROP / RENAME /
+				// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
+				// MergeAttributesIntoExisting (tablecmds.c:17500).
+				markAttachedColumnsInherited(tbl, childTbl)
+			}
+			// The child's own parent link, as CREATE TABLE … PARTITION OF
+			// sets it (it was left 0, so pg_class.relispartition and
+			// relpartbound were never written for an ATTACHed partition).
+			// M0149-0061k.
+			childTbl.PartitionParentOID = tbl.OID
+			if err := o.resyncPartitionLink(childTbl); err != nil {
+				return err
 			}
 			if err := o.completePartition(act.Pos(), tbl, childTbl); err != nil {
 				return err

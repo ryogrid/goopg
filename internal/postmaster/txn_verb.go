@@ -465,7 +465,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				executor.ApplyPendingIndexDrops(ctx, sess)
 				// M0118-0008: register ATTACH PARTITION deferred to COMMIT (the
 				// simple-query path bypasses execCommit).
-				executor.ApplyPendingPartitionAttaches(ctx, sess)
+				executor.EndPartitionAttaches(ctx, sess, 0)
 				// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT
 				// (the simple-query path bypasses execCommit).
 				if err := executor.ApplyPendingInheritanceChanges(ctx, sess); err != nil {

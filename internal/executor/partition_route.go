@@ -44,6 +44,10 @@ func partitionKeyValues(ctx *Context, key *partition.Key, ds []Datum) ([]partiti
 	return vals, nil
 }
 
+func partitionView(ctx *Context) catalog.PartitionView {
+	return catalog.PartitionView{Epoch: ctx.Snap.PartitionDetachEpoch, Session: sessionTempOwner(ctx)}
+}
+
 // findLeafPartition is ExecFindPartition: the leaf that takes a row in the
 // column order of parent.
 func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.Table, error) {
@@ -72,9 +76,16 @@ func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.T
 		if err != nil {
 			return nil, partitionError(err)
 		}
-		// A partition that is being detached is gone for snapshots taken after
-		// the detach began (design 0118-0059).
-		if i < 0 || d.Parts[i].DetachPendingEpoch != 0 && ctx.Snap.PartitionDetachEpoch >= d.Parts[i].DetachPendingEpoch {
+		view := partitionView(ctx)
+		if i >= 0 && !view.Sees(d.Parts[i]) {
+			// Who does not see that a partition was attached uses the default one.
+			if i != d.Bounds.DefaultIndex && d.Parts[i].AttachingSession != "" {
+				i = d.Bounds.DefaultIndex
+			} else {
+				i = -1
+			}
+		}
+		if i < 0 || !view.Sees(d.Parts[i]) {
 			return nil, (&ExecError{Code: "23514", noPartition: true, Message: fmt.Sprintf("no partition of relation \"%s\" found for row", parent.Name),
 				Detail: partitionKeyDetail(ctx, parent, d.Key, ds)}).aboutTable(parent)
 		}

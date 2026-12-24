@@ -454,7 +454,7 @@ func visiblePartitions(cat catalog.Catalog, desc *partition.Desc, parent *catalo
 	if im == nil {
 		return nil
 	}
-	return partitionDescOrder(desc, catalog.VisiblePartitionChildren(im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)), currentPartitionDetachEpoch(cat)))
+	return partitionDescOrder(desc, catalog.VisiblePartitionChildren(im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)), currentPartitionView(cat)))
 }
 
 // scannedTable is the table that the scan n reads.

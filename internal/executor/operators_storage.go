@@ -3434,13 +3434,13 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 // SELECT-side equivalent, M0097-0105) — partitions-only (inheritance children
 // are collected separately by callers via InheritanceChildren), leaves-only
 // (intermediate PARTITION BY nodes have no storage and must not be scanned or
-// lock-acquired as heaps), filtered by the statement's own snapshot epoch via
+// lock-acquired as heaps), filtered by what the statement sees via
 // catalog.VisiblePartitionChildren (design 0118-0059), with a visited-set
 // cycle guard. M0134-0005aq.
-func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpoch uint64, dbOid ...uint32) []*catalog.Table {
+func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, view catalog.PartitionView, dbOid ...uint32) []*catalog.Table {
 	var leaves []*catalog.Table
 	seen := make(map[uint32]bool)
-	queue := catalog.VisiblePartitionChildren(im.PartitionChildren(parentOID, dbOid...), detachEpoch) // M0150-0001
+	queue := catalog.VisiblePartitionChildren(im.PartitionChildren(parentOID, dbOid...), view) // M0150-0001
 	for len(queue) > 0 {
 		child := queue[0]
 		queue = queue[1:]
@@ -3450,7 +3450,7 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 		seen[child.OID] = true
 		if len(child.PartitionKey) > 0 {
 			// Intermediate partitioned node: recurse into its children.
-			queue = append(queue, catalog.VisiblePartitionChildren(im.PartitionChildren(child.OID, catalog.NamespaceDBOid(child.DBOid)), detachEpoch)...)
+			queue = append(queue, catalog.VisiblePartitionChildren(im.PartitionChildren(child.OID, catalog.NamespaceDBOid(child.DBOid)), view)...)
 		} else {
 			// Leaf partition: include in the scan.
 			leaves = append(leaves, child)

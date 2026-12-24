@@ -43,7 +43,7 @@ type foreignLeaf struct {
 // statement, returning and check what it does with the stored row.
 func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returning []optimizer.Expr, oldNewAt int, check optimizer.Expr) *foreignRouter {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || !optimizer.HasForeignLeaf(im, parent, ctx.Snap.PartitionDetachEpoch) {
+	if !ok || !optimizer.HasForeignLeaf(im, parent, partitionView(ctx)) {
 		return nil
 	}
 	r := &foreignRouter{ctx: ctx, parent: parent, leaves: map[uint32]*foreignLeaf{}, captures: optimizer.CapturesNewRows(parent, event)}

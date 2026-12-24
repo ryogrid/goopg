@@ -86,9 +86,9 @@ type ModifyMember struct {
 }
 
 // HasForeignLeaf reports whether tbl has a foreign table among its partitions.
-func HasForeignLeaf(im *catalog.InMemory, tbl *catalog.Table, detachEpoch uint64) bool {
+func HasForeignLeaf(im *catalog.InMemory, tbl *catalog.Table, view catalog.PartitionView) bool {
 	return tbl.PartitionMethod != "" && im.HasForeignServers() &&
-		slices.ContainsFunc(collectAllPartitionLeaves(im, tbl, detachEpoch), func(t *catalog.Table) bool { return t.ForeignServerName != "" })
+		slices.ContainsFunc(collectAllPartitionLeaves(im, tbl, view), func(t *catalog.Table) bool { return t.ForeignServerName != "" })
 }
 
 // capturesRows reports a trigger of tbl that has a transition table for event
@@ -113,7 +113,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	}
 	var members []*catalog.Table
 	if tbl.PartitionMethod != "" {
-		members = collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
+		members = collectAllPartitionLeaves(im, tbl, currentPartitionView(cat))
 	} else {
 		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
 		if len(members) == 1 {

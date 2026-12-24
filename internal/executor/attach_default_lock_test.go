@@ -129,22 +129,15 @@ func hasPartChild(im *catalog.InMemory, parentOID, childOID uint32) bool {
 	return false
 }
 
-// TestAttachPartitionDeferredUntilCommit verifies piece (a) of the
-// partition-concurrent-attach isolation spec (M0118-0008): ALTER TABLE … ATTACH
-// PARTITION issued inside an explicit transaction defers its catalog
-// registration (partition bounds + parent-child link) to COMMIT. Until the
-// attaching transaction commits, the new partition is NOT registered, so a
-// concurrent session does not see it and an INSERT routing through the parent
-// falls to the DEFAULT partition — mirroring PG transactional-DDL visibility (an
-// uncommitted ATTACH is invisible to other snapshots). ApplyPendingPartitionAttaches
-// performs the real registration at commit.
-func TestAttachPartitionDeferredUntilCommit(t *testing.T) {
+// TestAttachPartitionHiddenUntilCommit: a partition attached in a transaction is
+// seen by this session only until COMMIT (isolation test partition-concurrent-attach).
+func TestAttachPartitionHiddenUntilCommit(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
 	im := cat.(*catalog.InMemory)
 
 	// Build the partition tree in autocommit (Session nil) so only the ATTACH
-	// under test exercises the deferral.
+	// under test is part of a transaction.
 	for _, s := range []string{
 		"CREATE TABLE tpc (i int, j text) PARTITION BY RANGE (i)",
 		"CREATE TABLE tpc_def PARTITION OF tpc DEFAULT",
@@ -165,33 +158,28 @@ func TestAttachPartitionDeferredUntilCommit(t *testing.T) {
 	parentOID := oidOf("tpc")
 	childOID := oidOf("tpc_2")
 
-	// Enter an explicit transaction: the attach must now defer.
 	sess := NewBasicSession()
 	sess.BeginExplicitTransaction(ctx.Tx, ctx.Snap)
 	ctx.Session = sess
 	const backend lmgr.BackendID = 91005
 	ctx.TxnLockBackendID = backend
+	ctx.AdvisorySessionIdentity = &attachTestSession{}
 	defer tableLockMgr.ReleaseAll(backend)
 
 	if err := runDDL(t, ctx, "ALTER TABLE tpc ATTACH PARTITION tpc_2 FOR VALUES FROM (100) TO (200)"); err != nil {
 		t.Fatalf("ATTACH PARTITION: %v", err)
 	}
 
-	// Deferred: the child is not yet registered (invisible to other sessions).
-	if hasPartChild(im, parentOID, childOID) {
-		t.Fatalf("ATTACH inside a transaction registered tpc_2 immediately; want deferred to COMMIT")
+	// Only the session that attached the partition sees it.
+	leaves := func(session string) int {
+		return len(catalog.VisiblePartitionChildren(im.PartitionChildren(parentOID), catalog.PartitionView{Session: session}))
 	}
-	if got := len(sess.pendingPartAttaches); got != 1 {
-		t.Fatalf("pendingPartAttaches len=%d, want 1", got)
+	if own, other := leaves(sessionTempOwner(ctx)), leaves("other"); own != 3 || other != 2 {
+		t.Fatalf("the session sees %d partitions, another one %d, want 3 and 2", own, other)
 	}
-
-	// Commit applies the registration.
-	ApplyPendingPartitionAttaches(ctx, sess)
-	if !hasPartChild(im, parentOID, childOID) {
-		t.Fatalf("ApplyPendingPartitionAttaches did not register tpc_2 at commit")
-	}
-	if got := len(sess.pendingPartAttaches); got != 0 {
-		t.Fatalf("pendingPartAttaches len=%d after apply, want 0 (drained)", got)
+	EndPartitionAttaches(ctx, sess, 0) // COMMIT
+	if other := leaves("other"); other != 3 {
+		t.Fatalf("after COMMIT another session sees %d partitions, want 3", other)
 	}
 	childTbl, _ := im.LookupTableByOID(childOID)
 	if len(childTbl.PartitionBounds) != 1 || childTbl.PartitionBounds[0].From == "" {
@@ -232,3 +220,7 @@ func TestAttachPartitionImmediateInAutocommit(t *testing.T) {
 		t.Fatalf("autocommit ATTACH did not register tpd_2 immediately")
 	}
 }
+
+type attachTestSession struct{}
+
+func (*attachTestSession) UniqueID() uint64 { return 7 }
