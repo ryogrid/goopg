@@ -196,6 +196,9 @@ type Path struct {
 	pwNumbers []int
 	// member is a PathAppendMember's translation.
 	member *appendMember
+	// pwLevel is the appendrel of a partition that is partitioned itself, of
+	// which this is the Append of its grouped partitions: it has a name.
+	pwLevel *SetOp
 	// pwMerge makes a PathPartitionwiseAppend a Merge Append over its
 	// children in Pathkeys order (M0148-0001c3a10 slice 5,
 	// addMergeAppendRelChildPaths); children that do not deliver the

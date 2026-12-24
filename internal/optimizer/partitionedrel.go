@@ -186,7 +186,9 @@ func (b *partitionBuilder) appendOf(tbl *catalog.Table) *SetOp {
 func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 	s := b.s
 	if len(tbl.PartitionKey) == 0 {
-		m := &relMember{rel: b.rel}
+		own := *b.rel // which is not partitioned
+		own.part, own.partKnown = nil, true
+		m := &relMember{rel: &own}
 		if b.so != nil {
 			m = s.partitionMember(b.rel, b.i, b.parts[lo], b.f, b.so, tbl)
 		}

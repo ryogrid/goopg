@@ -921,7 +921,10 @@ func newPartitionwiseAppendPath(joinrel *RelOptInfo, children []*Path, cp costPa
 		disabled += c.DisabledNodes
 	}
 	p.Rows = rows
-	p.Cost.Total = total + cp.cpuTupleCost*appendCPUCostMultiplier*rows
+	p.Cost.Total = total
+	if len(children) > 1 { // a single one stands alone, see create_append_path
+		p.Cost.Total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
+	}
 	p.DisabledNodes = disabled
 	return p
 }

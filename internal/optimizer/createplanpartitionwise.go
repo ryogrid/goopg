@@ -76,6 +76,9 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 	}
 	if so, ok := root.(*SetOp); ok {
 		so.ordered = !p.pwMerge && len(p.Pathkeys) > 0
+		if l := p.pwLevel; l != nil {
+			so.AppendRelName, so.RTID, so.SubpartitionMerge = l.AppendRelName, l.subpartRTIDs[l.partitioned.root.OID], true
+		}
 	}
 	if len(p.pwParents) == 1 && !isInheritanceAppendRel(p.pwParents[0]) {
 		labelUnionAll(root, p.pwParents[0], p.pwNumbers)

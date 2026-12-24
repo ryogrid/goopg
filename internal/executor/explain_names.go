@@ -1203,6 +1203,13 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if !crossed {
 				return ""
 			}
+			if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Rels != nil {
+				rel, col := scan.RelColumn(idx)
+				if rel == nil {
+					return ""
+				}
+				n, idx = rel, col
+			}
 			rtid, ok := explainNodeRTID(n)
 			if !ok {
 				return ""

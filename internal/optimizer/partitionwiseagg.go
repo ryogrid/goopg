@@ -119,6 +119,11 @@ func groupPartitions(agg *Aggregate, having Expr, grouped *RelOptInfo, cat catal
 	}
 	s := &searchCtx{nrels: 2, cp: cp, cat: cat, tupleFraction: tupleFraction}
 	s.addMemberAppends(parent, nil, rels, nil)
+	if ps := input.part.parents; len(ps) > 0 && ps[0].subpartRTIDs[ps[0].partitioned.root.OID] != 0 {
+		for _, p := range parent.Pathlist {
+			p.pwLevel = ps[0]
+		}
+	}
 	setCheapest(parent)
 	return parent, full, nil
 }
