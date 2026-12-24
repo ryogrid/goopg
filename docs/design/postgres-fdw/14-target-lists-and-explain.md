@@ -378,6 +378,14 @@ pulled up, `convert_ANY_sublink_to_join` adds the subquery first. The leaf carri
 EXPLAIN's `_1` suffixes (`renumberRTIDsFlatRtableOrder`) then come from the same table. 310, 316 and 320 need the
 nested join as a tree, which P16-7 makes, so this task follows it. 696 changes only with the join order (area "join").
 
+**Done (first part): members of trees.** `numberRelations` gives each relation of a query level its index. It has the first number after the
+entries of the query, `pull_up_subqueries` and the sublinks; from there `numberMembers` numbers the partitions and children of all relations, in the
+order of the relations, partitioned tables on the way down included, as `add_other_rels_to_query` does. `rtableScope.expansion` records these
+entries when the scan is made. Pruning runs later here than in PostgreSQL, so `renumberMembers` does the last step again after it, before there are
+any paths. The relations of an INSERT's SELECT that is pulled up begin at 3. The sharding list went from 127 to 74 entries by this.
+Open: relations are still found by name within `transformFromClause` order; the two causes above; members that a constraint excludes have a number in
+PostgreSQL but not here if the statement is planned a second time (`planPruned`); UPDATE and DELETE count from their own list.
+
 ## 9. Names, casts and labels
 
 All reproduced on local tables; each is a rule in the formatter or name table (`operators_explain.go`, `explain_names.go`).

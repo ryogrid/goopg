@@ -187,7 +187,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	}
 	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
 		b.scans = append(b.scans, scan)
-		if len(b.bodies) > 0 && scan.RTIndex >= b.bodies[0].first && scan.RTIndex <= b.bodies[0].last {
+		if len(b.bodies) > 0 && scan.relIndex >= b.bodies[0].first && scan.relIndex <= b.bodies[0].last {
 			b.bodies = b.bodies[1:]
 		}
 		first := b.next
@@ -232,7 +232,7 @@ func (t *foreignTree) otherNames(ctx *resolveContext) map[string]bool {
 		return names // its names can mean another relation there
 	}
 	for _, l := range t.leaves() {
-		if !l.inner && l.scan != nil && l.scan.need == t.need {
+		if !l.inner && l.scan != nil && l.scan.need.sameQuery(t.need) {
 			names[l.scan.nameInQuery()] = true
 			if l.scan.needKey != "" {
 				names[l.scan.needKey] = true
@@ -465,7 +465,7 @@ func (b *foreignTreeBuilder) planned(c *FdwRelContext, at map[int]int) *foreignT
 	t.on, t.where = move(c.Join.On), move(c.Join.Filters)
 	// The inner side of a semi join is of another query (EXISTS), which reads
 	// nothing of it above the join.
-	if !ok || t.right.need != t.need && t.join.Type != JoinTypeSemi {
+	if !ok || !t.right.need.sameQuery(t.need) && t.join.Type != JoinTypeSemi {
 		return nil
 	}
 	b.all = append(b.all, t)
@@ -531,7 +531,7 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 		j.Type = parser.JoinFull
 	case JoinTypeSemi:
 		// Without a condition of its own it is not worth a query.
-		if t.need == b.need {
+		if t.need.sameQuery(b.need) {
 			return nil
 		}
 		j.Type = parser.JoinSemi

@@ -878,6 +878,13 @@ func owns(leaf Node, e OutputEntry) bool {
 	if fs, ok := leaf.(*ForeignScan); ok && fs.Rels != nil {
 		return slices.ContainsFunc(fs.Rels, func(rel *ForeignScan) bool { return owns(rel, e) })
 	}
+	if _, ok := leaf.(*Result); ok {
+		// It can stand for the table to change.
+		switch e.Column.Rel.(type) {
+		case *Update, *Delete:
+			return true
+		}
+	}
 	return e.Column == leafOutput(leaf, e.Column.Column)
 }
 
@@ -890,7 +897,8 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	var out []OutputEntry
 	switch n.(type) {
 	case *Aggregate, *WindowAgg, *Distinct, *DistinctOn:
-		if !target {
+		u, _ := n.(*DistinctOn)
+		if !target && (u == nil || !u.semiJoin) {
 			// A subquery that has no node of its own: the list is the subquery's.
 			var own []OutputEntry
 			agg, _ := n.(*Aggregate)
@@ -1107,11 +1115,12 @@ func (w *targetWalker) leaf(n Node, need []OutputEntry, flags int, target bool) 
 	if w.members[leafRTID(n)] != 0 {
 		// expand_inherited_rtentry adds these after all others.
 		late := []string{"tableoid"}
-		if _, ok := n.(*ForeignScan); ok {
+		fs, ok := n.(*ForeignScan)
+		if ok {
 			late = []string{"*", "tableoid"}
 		}
-		if w.tree != nil && RowMarkColumn(n.Output()) == w.tree.Ctid {
-			late = []string{"tableoid", "ctid"}
+		if ok && fs.tree != nil || w.tree != nil && RowMarkColumn(n.Output()) == w.tree.Ctid {
+			late = []string{"tableoid", "ctid", "*"}
 		}
 		slices.SortStableFunc(out, func(a, b OutputEntry) int {
 			return slices.Index(late, a.Column.Column) - slices.Index(late, b.Column.Column)
@@ -1139,7 +1148,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 			}
 		}
 		if x.localJoin != nil {
-			w.walk(x.localJoin, out, nil, listExact, true)
+			w.walk(x.localJoin, w.inputsOf(out, x), nil, listExact, true)
 		}
 		return out
 	}

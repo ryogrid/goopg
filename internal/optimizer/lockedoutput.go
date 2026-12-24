@@ -186,9 +186,25 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 		}
 		if rows := distinctRows(leaf); rows != nil {
 			// PostgreSQL has the marks of the relations below.
-			for _, below := range targetLeaves(rows) {
+			mark := func(below Node) {
 				tbl, _, _ := heapScanOf(below)
 				add(leafOutput(below, "*"), markedRel{ctid: tbl != nil, copied: tbl == nil})
+			}
+			for _, below := range targetLeaves(rows) {
+				tree, ok := below.(*SetOp)
+				if !ok || len(appendParents(tree)) != 1 || appendParents(tree)[0].RTID == 0 {
+					mark(below)
+					continue
+				}
+				parent := appendParents(tree)[0].RTID
+				appended[parent] = true
+				if n.members == nil {
+					n.members = map[int32]int32{}
+				}
+				for _, m := range AppendMembers(tree) {
+					n.members[leafRTID(PrintedNode(m))] = parent
+					mark(PrintedNode(m))
+				}
 			}
 			continue
 		}

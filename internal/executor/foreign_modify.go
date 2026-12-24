@@ -480,9 +480,16 @@ func (o *foreignChangeOp) changeRows() error {
 		src := cloneRowOwned(slotRow(slot))
 		var oldRow Row
 		if t.OldRow >= 0 {
-			oldRow = src[t.OldRow : t.OldRow+len(t.Table.Columns)]
+			if !t.OldRowCopied {
+				oldRow = src[t.OldRow : t.OldRow+len(t.Table.Columns)]
+			} else if d := src[t.OldRow]; !d.IsNull() {
+				if oldRow, err = foreignRowOf(o.ctx, t.Table.Columns, d.StringValue()); err != nil {
+					return err
+				}
+			}
 		}
-		if err := o.changeRow(src[:len(t.SetColumns)], src[t.CtidColumn()], oldRow, src[len(src)-len(t.Extras):]); err != nil {
+		from, to := t.ExtraColumns()
+		if err := o.changeRow(src[:len(t.SetColumns)], src[t.CtidColumn()], oldRow, src[from:to]); err != nil {
 			return err
 		}
 	}

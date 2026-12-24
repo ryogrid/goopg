@@ -806,6 +806,8 @@ type resolveContext struct {
 	// range table, for foreign scans (annotateForeignLeaves).
 	foreignNeed  *foreignNeed
 	foreignRTLen int
+	// foreignRels are the relations with the members of which numberMembers began.
+	foreignRels []fromRel
 	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
 	foreignBodies []foreignRTBody
 
@@ -1707,13 +1709,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	checkInterrupts(plannerSet.ctx)
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
+	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
-		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil, marks: st.passMarks}
 		if st.passGroup != nil {
 			st.lock.clauses = st.passGroup
 		}
-		st.passLock, st.passGroup = inheritedLock{}, nil
+		st.passLock, st.passGroup, st.passMarks = inheritedLock{}, nil, false
 		defer func() { st.lock = saved }()
 		var err error
 		if s, err = withInheritedLock(s, st.lock.inherited, cat); err != nil {
@@ -2506,14 +2508,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 			joinlistBefore := ctx.joinlist
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-			numberPulledSublinks(f.Child, ctx.jtPullup)
+			numberPulledSublinks(f.Child, s, ctx)
 			ctx.repeatPullup = func() bool {
 				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
 					return false
 				}
 				ctx.joinlist = joinlistBefore
 				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-				numberPulledSublinks(f.Child, ctx.jtPullup)
+				numberPulledSublinks(f.Child, s, ctx)
 				return true
 			}
 			if ctx.jtPullup != nil {
@@ -3406,6 +3408,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members(), rowTypes: scope.rowTypes()}
 		}
 	}
+	if change != nil && change.target.tree == nil && change.joined() {
+		keepMarkedSubqueries(out)
+	}
+	if change != nil && change.target.OldRowCopied {
+		if err := change.target.wireOldRow(out, cat); err != nil {
+			return nil, err
+		}
+	}
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
@@ -3792,9 +3802,17 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	if len(locks) == 0 && !recheck {
 		return 0, 0, nil
 	}
+	return wireMarks(root, locks, recheck, scope)
+}
+
+// wireMarks also works without locks, for wireOldRow.
+func wireMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (numCtid, others int, oldW map[Node]int) {
 	tagScan := func(leaf Node) {
 		if fs, ok := leaf.(*ForeignScan); ok {
 			if fs.tree == nil {
+				if fs.copyOfTarget() >= 0 && addRecheckMark(fs, 1) {
+					others++
+				}
 				return
 			}
 			lk := lockOfRel(fs.Table, fs.Alias, fs.RTID, locks, scope)
@@ -3830,7 +3848,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		if n == nil {
 			return
 		}
-		if recheck && copiedLeaf(n) {
+		if (recheck || len(locks) == 0) && copiedLeaf(n) {
 			oldW[n] = len(n.Output())
 			return
 		}
@@ -3894,7 +3912,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	}
 	walk(root)
 	if recheck {
-		others = markOtherLeaves(root, len(locks)+1, oldW, scope)
+		others += markOtherLeaves(root, len(locks)+1, oldW, scope)
 	}
 	if numCtid+others == 0 {
 		return 0, 0, nil
@@ -4712,14 +4730,22 @@ type rtableScope struct {
 	// appendParent has the RTID of the inheritance parent for those of the
 	// members of its Append.
 	appendParent map[int32]int32
+	// expansion lists the entries that expand_inherited_rtentry adds for a
+	// relation, by its RTID.
+	expansion map[int32][]expandedRel
+	// insertSelect is the SELECT of an INSERT.
+	insertSelect *parser.SelectStmt
+	// rel has the place of each numbered relation, by RTID (numberRelations).
+	rel map[int32]relPlace
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
-func (s *rtableScope) allocMember(parent int32) int32 {
+func (s *rtableScope) allocMember(parent int32, tbl *catalog.Table, of *partitionedRel) int32 {
 	id := s.Alloc()
 	s.setMember(id, parent)
+	s.expand(parent, id, tbl, of)
 	return id
 }
 
@@ -4733,6 +4759,24 @@ func (s *rtableScope) setMember(id, parent int32) {
 		s.appendParent = map[int32]int32{}
 	}
 	s.appendParent[id] = parent
+}
+
+// expandedRel is a table below a partitioned table or an inheritance parent. One
+// that is partitioned itself has no scan and no RTID.
+type expandedRel struct {
+	rtid  int32
+	table uint32
+	of    *partitionedRel
+}
+
+func (s *rtableScope) expand(parent, rtid int32, tbl *catalog.Table, of *partitionedRel) {
+	if s == nil {
+		return
+	}
+	if s.expansion == nil {
+		s.expansion = map[int32][]expandedRel{}
+	}
+	s.expansion[parent] = append(s.expansion[parent], expandedRel{rtid, tbl.OID, of})
 }
 
 // markedRel is the RTID of the relation whose rows the scan with this RTID
@@ -5535,6 +5579,19 @@ func groupedJoinSystemColumns(b rangeBinding, scope *rtableScope) []string {
 	return names
 }
 
+// partitionedBetween are the partitioned tables between leaf and tbl, the lowest first.
+func partitionedBetween(im *catalog.InMemory, tbl, leaf *catalog.Table) (chain []*catalog.Table) {
+	for anc := leaf; anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
+		p, ok := im.LookupTableByOID(anc.PartitionParentOID, catalog.NamespaceDBOid(anc.DBOid))
+		if !ok {
+			break
+		}
+		chain = append(chain, p)
+		anc = p
+	}
+	return chain
+}
+
 func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// A-01(ii): consume one RTID for this RTE up front (F6 — every RTE
 	// counts, including VALUES / table-function / subquery / view
@@ -5869,7 +5926,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				}
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
+				for _, p := range slices.Backward(partitionedBetween(im, tbl, leaf)) {
+					scope.expand(rtid, 0, p, partitioned)
+				}
 				scope.setMember(rtid, rtid)
+				scope.expand(rtid, rtid, leaf, partitioned)
 				scope.setRowType(rtid, tbl)
 				b.singleLeafOID = leaf.OID
 				leafNode, err := tableLeaf(cat, leafScan)
@@ -5916,16 +5977,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				var subpartRTIDs map[uint32]int32
 				memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 				for _, leaf := range leaves {
-					if len(leaves) > 1 {
-						var chain []*catalog.Table
-						for anc := leaf; anc != nil && anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
-							p, ok := im.LookupTableByOID(anc.PartitionParentOID, catalog.NamespaceDBOid(anc.DBOid))
-							if !ok {
-								break
-							}
-							chain = append(chain, p)
-							anc = p
+					chain := partitionedBetween(im, tbl, leaf)
+					if len(leaves) == 1 {
+						for _, p := range slices.Backward(chain) {
+							scope.expand(rtid, 0, p, partitioned)
 						}
+					} else {
 						for ci := len(chain) - 1; ci >= 0; ci-- {
 							if _, done := subpartRTIDs[chain[ci].OID]; done {
 								continue
@@ -5934,13 +5991,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 								subpartRTIDs = map[uint32]int32{}
 							}
 							subpartRTIDs[chain[ci].OID] = scope.Alloc()
+							scope.expand(rtid, 0, chain[ci], partitioned)
 						}
 					}
 					leafRTID := rtid
 					if !firstLeaf {
-						leafRTID = scope.allocMember(rtid)
+						leafRTID = scope.allocMember(rtid, leaf, partitioned)
 					} else {
 						scope.setMember(rtid, rtid)
+						scope.expand(rtid, rtid, leaf, partitioned)
 					}
 					scope.setRowType(leafRTID, tbl)
 					firstLeaf = false
@@ -6028,8 +6087,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				memberRTID := rtid
 				if single {
 					scope.setMember(rtid, rtid)
+					if len(tbl.PartitionKey) > 0 || m != tbl {
+						scope.expand(rtid, rtid, m, inherited)
+					}
 				} else {
-					memberRTID = scope.allocMember(rtid)
+					memberRTID = scope.allocMember(rtid, m, inherited)
 				}
 				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
 					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
@@ -7137,7 +7199,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
-	if st := mustPlanState(cat); rv.GroupedJoinUnaliased {
+	st := mustPlanState(cat)
+	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
+	if rv.GroupedJoinUnaliased {
 		st.passLock, st.passGroup = st.lock.inherited, st.lock.clauses
 		st.passLock.marked = true
 	} else {
@@ -11650,6 +11714,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
+		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.RowExpr:
@@ -11745,7 +11812,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(agg.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -12362,6 +12429,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		out.List[i] = r
 	}
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
+		return nil, err
+	}
+	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
 		return nil, err
 	}
 	return coerceInList(out), nil
@@ -16146,6 +16216,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	var source Node
 	if s.Select != nil {
 		// A-01(ii) cut 2: the SELECT source shares the statement scope.
+		if scope != nil {
+			scope.insertSelect = s.Select
+		}
 		sel, err := planSelectWithSettings(s.Select, cat, ps, scope)
 		if err != nil {
 			return nil, err
@@ -20182,6 +20255,11 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 			return nil, err
 		}
+		if ctx != nil {
+			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
+				return nil, err
+			}
+		}
 		return coerceInList(out), nil
 	}
 	return out, nil
@@ -21131,7 +21209,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(ctx.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -21425,6 +21503,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		rv, err := resolveExpr(x.Right, ctx)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)

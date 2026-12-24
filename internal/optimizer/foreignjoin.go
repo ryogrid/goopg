@@ -181,7 +181,10 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	}
 	c.Needed = s.foreignJoinNeed(c, joinrel.Relids)
 	joinrel.Width = c.NeededWidth()
-	if err := r.GetForeignJoinPaths(c); err != nil {
+	c.costing = true
+	err := r.GetForeignJoinPaths(c)
+	c.costing = false
+	if err != nil {
 		return noteFdwError(c.Env.Cat, err)
 	}
 	return nil
@@ -397,7 +400,7 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 		if b.Scan.need != nil {
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {
-				if o.Scan.need == b.Scan.need {
+				if o.Scan.need.sameQuery(b.Scan.need) {
 					scans = append(scans, o.Scan)
 				}
 			}
@@ -512,7 +515,7 @@ func (c *FdwRelContext) ToOutput(list []Expr) ([]Expr, error) {
 // with RTIndex n.
 func (c *FdwRelContext) Target() []int {
 	var out []int
-	if c.Join != nil && (c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
+	if c.Join != nil && (c.costing || c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
 		for _, in := range []*FdwRelContext{c.Join.Outer, c.Join.Inner} {
 			for _, i := range in.Target() {
 				if i < 0 {
@@ -528,11 +531,16 @@ func (c *FdwRelContext) Target() []int {
 	}
 	rank := map[int]int{}
 	var conds []int // the columns that only conditions read
+	var returned []int
 	needed := c.Needed
 	for _, b := range c.BaseContexts() {
 		if at, whole := b.Scan.need.rowValue(b.Scan); whole {
 			rank[-b.Scan.RTIndex] = at
-			out = append(out, -b.Scan.RTIndex)
+			if inReturning := b.Scan.need.returned > 0 && at >= b.Scan.need.returned-1; !inReturning {
+				out = append(out, -b.Scan.RTIndex)
+			} else if !b.Scan.copiesRow() {
+				returned = append(returned, -b.Scan.RTIndex)
+			}
 			if c.Join == nil {
 				needed = c.Scan.need.withoutRow(c.Scan).columns(c.Scan, c.Restrict)
 			}
@@ -542,6 +550,10 @@ func (c *FdwRelContext) Target() []int {
 		if needed[i] {
 			var inList bool
 			if rank[i], inList = c.firstUse(i); inList {
+				if rel, _ := c.Scan.RelColumn(i); rel != nil && rel.need != nil && rel.need.returned > 0 && rank[i] >= rel.need.returned-1 {
+					returned = append(returned, i)
+					continue
+				}
 				out = append(out, i)
 			} else {
 				conds = append(conds, i)
@@ -551,6 +563,7 @@ func (c *FdwRelContext) Target() []int {
 	byRank := func(a, b int) int { return rank[a] - rank[b] }
 	slices.SortStableFunc(out, byRank)
 	slices.SortStableFunc(conds, byRank)
+	slices.SortStableFunc(returned, byRank)
 	copies := c.rowCopies()
 	slices.SortStableFunc(copies, func(a, b *FdwRelContext) int { return a.Scan.markOrder() - b.Scan.markOrder() })
 	for _, b := range copies {
@@ -558,7 +571,7 @@ func (c *FdwRelContext) Target() []int {
 			out = append(out, -b.Scan.RTIndex)
 		}
 	}
-	return append(out, conds...)
+	return slices.Concat(out, returned, conds)
 }
 
 // FdwRowRef is a relation in a join whose row is read as a value. It is NULL if

@@ -41,14 +41,22 @@ func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 	return env
 }
 
+// setNeeded finds the columns that something besides quals reads.
+func (c *FdwRelContext) setNeeded(quals []Expr) {
+	c.Needed, c.read = c.Scan.need.columns(c.Scan, quals), nil
+	if c.Scan.copiesRow() {
+		c.read = c.Scan.need.columnsBut(c.Scan, quals, nil)
+	}
+}
+
 func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, quals []Expr) *FdwRelContext {
 	c := &FdwRelContext{
 		Env:      newFdwEnv(cat),
 		Rel:      rel,
 		Scan:     scan,
 		Restrict: quals,
-		Needed:   scan.need.columns(scan, quals),
 	}
+	c.setNeeded(quals)
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
 	c.wholeRow = scan.copiesRow() || scan.need != nil && scan.need.wholeRow
 	return c
@@ -84,6 +92,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	fp, err := c.Scan.Routine.GetForeignPlan(c, best)
 	if err != nil {
 		return nil, nil, err
+	}
+	if c.localPath != nil {
+		c.localPath = withoutQuals(c.localPath, fp.LocalQuals)
 	}
 	if fp.LocalQuals, err = c.ToOutput(fp.LocalQuals); err != nil {
 		return nil, nil, err
@@ -241,7 +252,7 @@ func createForeignScanPlan(p *Path) Node {
 		return p.Rel.baseLeaf
 	}
 	if c.localPath != nil {
-		local, lay := createPlanNode(c.localPath)
+		local, lay := createPlanNode(c.localPathOf(p))
 		n.setLocalJoin(local, lay, c.columns)
 	}
 	if len(local) == 0 {
@@ -271,7 +282,7 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 		rel.baseLeaf = n
 		c := newFdwRelContext(cat, rel, scan, quals)
 		if once := slices.DeleteFunc(slices.Clone(quals), above.checks); len(once) < len(quals) {
-			c.Needed = scan.need.columns(scan, once)
+			c.setNeeded(once)
 		}
 		planned, local, err := func() (*ForeignScan, []Expr, error) {
 			if err := c.setForeignSize(); err != nil {
@@ -361,6 +372,12 @@ type foreignNeed struct {
 	withoutList func() *foreignNeed
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
+	// returned is one more than the number of references before those of the
+	// RETURNING list of a changed foreign table, 0 if there is no such list.
+	returned int
+	// change is the statement if that is an UPDATE or DELETE of a foreign table. The
+	// target has a need of its own there.
+	change *foreignChange
 	// rows says that the row of a pulled-up subquery is read, whose columns can
 	// come from any relation.
 	rows bool
@@ -676,6 +693,11 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	return out
 }
 
+// sameQuery says that both are needs of one query level.
+func (n *foreignNeed) sameQuery(o *foreignNeed) bool {
+	return n == o || n != nil && o != nil && n.change != nil && n.change == o.change
+}
+
 // nameInQuery is the name by which the query refers to the scan's columns.
 func (n *ForeignScan) nameInQuery() string {
 	switch {
@@ -707,7 +729,12 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		return
 	}
 	leaves := unannotatedForeign(from)
-	need := statementNeed(s, ctx)
+	var need *foreignNeed
+	if ch := changeOf(cat, s); ch != nil && ch.target.tree == nil {
+		need = ch.needOfOthers(ctx)
+	} else {
+		need = statementNeed(s, ctx)
+	}
 	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
@@ -717,6 +744,8 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			}
 			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
+		} else if l.target {
+			own = append(own, l) // only its number is missing
 		}
 	}
 	for _, l := range foreignLeavesOf(from) {
@@ -728,7 +757,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		}
 	}
 	ctx.foreignNeed = need
-	ctx.foreignRTLen, ctx.foreignBodies = numberForeignLeaves(own, s, ctx.pulledDerived)
+	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx.pulledDerived, scope, cat)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.
