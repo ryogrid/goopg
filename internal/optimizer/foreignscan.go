@@ -85,6 +85,8 @@ type ForeignScan struct {
 	// server applies the query's LIMIT too, and grouping is the node whose work it
 	// does in an upper relation.
 	ctx      *FdwRelContext
+	// sized is the base relation as its wrapper sized it.
+	sized *FdwRelContext
 	path     *Path
 	limited  bool
 	grouping *Aggregate

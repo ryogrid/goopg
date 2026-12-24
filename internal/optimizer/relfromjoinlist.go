@@ -764,6 +764,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// already filed onto the leaf rel (jointreeappendrel.go). Inert on
 	// the legacy arm, which never sets the mark.
 	s.addAppendRelPartialPaths()
+	s.sizeForeignAppendRels(prob.cat)
 	if hasForeign {
 		if err := s.addForeignPaths(prob.cat); err != nil {
 			return joinlistRel{}, err

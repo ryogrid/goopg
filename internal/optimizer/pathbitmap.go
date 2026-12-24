@@ -471,14 +471,12 @@ func matchBitmapIndexQuals(
 			if tbl.Columns[cr.Index].Name != colName {
 				continue
 			}
-			// An outer-level key must carry the column's own type: the probe
-			// encodes its Datum against the btree byte key uncast.
 			var local Expr
 			if t, isOuter := runtimeKeyType(val); isOuter {
-				if !sameKeyType(t, tbl.Columns[cr.Index].Type) {
+				if !runtimeKeyFits(tbl.Columns[cr.Index].Type, t) {
 					continue
 				}
-				// M0146-0012: that same-type probe is exact, so the conjunct
+				// M0146-0012: that probe is exact, so the conjunct
 				// is the heap scan's recheck rather than a Filter beside it
 				// (createBitmapHeapScanPlan).
 				local = conj

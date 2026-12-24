@@ -2898,6 +2898,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			node = createOrderedPaths(upper, node, keys, s.Pos(), plannerSet.costParams(), orderTupleFraction, limitTuples, orderedNarrowKeep)
 		}
+		if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil {
+			// create_distinct_paths chooses among all paths of the input, and
+			// ORDER BY comes after it.
+			node = unsorted
+		}
 		if node != unsorted {
 			keySort = node
 		}

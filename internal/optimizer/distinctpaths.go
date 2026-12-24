@@ -24,6 +24,8 @@ package optimizer
 // the second candidate below plus the arm mapping.
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 )
 
@@ -274,21 +276,52 @@ func addDistinctPaths(distinctRel *RelOptInfo, seed *Path, distinctNode *Distinc
 // keys are not reordered to fit a path (enable_distinct_reordering).
 func addPresortedDistinctPaths(rel *RelOptInfo, inputRows float64, distinctNode *Distinct, cp costParams) {
 	child := distinctNode.Child
-	input := searchedJoinInputRelOf(child)
 	keys := distinctAllColKeys(child)
-	if input == nil || len(keys) == 0 {
-		return
-	}
 	if len(distinctNode.SortKeys) == len(keys) {
 		keys = distinctNode.SortKeys
 	}
 	want := pathkeysForSortKeys(keys)
-	have := validatedSearchCandidateKeys(input.Pathlist, child.Output())
+	for _, in := range presortedInputs(rel, child, want, inputRows, cp) {
+		addPath(rel, &Path{
+			Kind: PathDistinct, Distinct: distinctNode, Unique: true,
+			Rel: rel, Rows: rel.Rows, DisabledNodes: in.DisabledNodes,
+			Cost:     uniquePathCost(in.Cost.Startup, in.Cost.Total, inputRows, len(keys), cp),
+			Pathkeys: want, Children: []*Path{in},
+		}, distinctUniqueProducer)
+	}
+}
+
+// presortedInputs has the paths of the search below child that come in the order
+// want of child's output, and those that come in a part of it below an
+// Incremental Sort (make_ordered_path).
+func presortedInputs(rel *RelOptInfo, child Node, want []PathKey, inputRows float64, cp costParams) []*Path {
+	input := searchedJoinInputRelOf(child)
+	if input == nil || len(want) == 0 {
+		return nil
+	}
+	// The keys of the paths are in the columns of the search.
+	below, root := slices.Clone(want), child
+	for {
+		proj, ok := root.(*Project)
+		if !ok || proj.isFromJoinSearch() {
+			break
+		}
+		for i := range below {
+			e, ok := substituteProjectTargets(below[i].Expr, proj.Targets)
+			if !ok {
+				return nil
+			}
+			below[i].Expr = e
+		}
+		root = proj.Child
+	}
+	var out []*Path
+	have := validatedSearchCandidateKeys(input.Pathlist, root.Output())
 	for i, p := range input.Pathlist {
 		if p == nil || p.RequiredOuter != 0 {
 			continue
 		}
-		contained, common := input.usefulKeys.countContainedIn(have[i], want)
+		contained, common := input.usefulKeys.countContainedIn(have[i], below)
 		if !contained && (common == 0 || !cp.enableIncrementalSort) {
 			continue
 		}
@@ -297,18 +330,18 @@ func addPresortedDistinctPaths(rel *RelOptInfo, inputRows float64, distinctNode 
 			continue
 		}
 		in := newPrebuiltPath(rel, n)
-		in.Rows, in.Cost, in.Pathkeys = inputRows, p.Cost, have[i]
+		in.ParallelSafe = rel.ParallelSafeForPath() && p.ParallelSafe
+		in.Rows, in.Cost = inputRows, p.Cost
 		in.DisabledNodes, in.disabledBelow = p.DisabledNodes, true
-		if !contained {
+		if contained {
+			in.Pathkeys = want
+		} else {
+			in.Pathkeys = want[:common]
 			in = incrementalSortPathOver(rel, in, child, want, common, cp, -1)
 		}
-		addPath(rel, &Path{
-			Kind: PathDistinct, Distinct: distinctNode, Unique: true,
-			Rel: rel, Rows: rel.Rows, DisabledNodes: in.DisabledNodes,
-			Cost:     uniquePathCost(in.Cost.Startup, in.Cost.Total, inputRows, len(keys), cp),
-			Pathkeys: want, Children: []*Path{in},
-		}, distinctUniqueProducer)
+		out = append(out, in)
 	}
+	return out
 }
 
 // addUnionDistinctPaths is the same pair for a UNION (distinct), in
