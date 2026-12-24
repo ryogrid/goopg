@@ -419,7 +419,13 @@ A qualified operator class in `CREATE INDEX ... (a s.opc)` is a syntax error, an
 
 goopg has no `error_context_stack`; `ExecError.Context` is written at single places, and `wrapSQLFunctionContext` (`plpgsql_runtime.go:22`) puts the outer line first, where PostgreSQL puts the inner first.
 
-**Change.** `Context.errContext []func() string` with push and pop. A line is added when an error passes a level, or when a notice is sent: `ExecError.AddContext(line)` appends. Then:
+**Change** (`executor/error_context.go`). `Context.errContexts` is the stack, an immutable list, so that a
+context made for a query inherits it. An entry has `errContext(ctx, err) string`, which works as a callback of PostgreSQL: it gives the line, or turns the
+position of the error into one in its query and gives none. The whole stack is rendered where the error is first met, by
+`ctx.withErrContext(err)`, before the state which the entries report changes; for an error that has its context this does nothing, so `RAISE;` and
+`PG_EXCEPTION_CONTEXT` are right. (Adding a line at each level on the way out would not give a notice its context, nor a handler the outer lines.)
+`ctx.inErrContext(entry, run)` pushes an entry for run; `ctx.noticeContext()` is the text for a notice and for `PG_CONTEXT`.
+Compile errors of a body point into the statement that has the body as a literal, as `function_parse_error_transpose` does. The entries:
 
 | Level | Lines | Oracle |
 |---|---|---|

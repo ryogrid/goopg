@@ -286,6 +286,15 @@ func foldQualConstants(e Expr, cat catalog.Catalog) (Expr, error) {
 	return reduceQualConstArms(out), nil
 }
 
+// FoldConstantsIn is eval_const_expressions with the functions of cat.
+func FoldConstantsIn(cat catalog.Catalog, e Expr) (Expr, error) { return foldValue(e, cat) }
+
+// IsConst tells whether e is a constant for the planner.
+func IsConst(e Expr) bool {
+	_, ok := isConstForm(e)
+	return ok
+}
+
 // foldValue is foldQualConstants for an expression that is no condition.
 func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 	defer func() {

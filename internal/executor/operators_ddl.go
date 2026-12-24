@@ -3348,17 +3348,21 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	o.ctx.loadPLpgSQL()
 	block, err := plpgsql.Parse(s.Body)
 	if err != nil {
-		return plpgsqlParseError(err, s.Pos(), "invalid PL/pgSQL DO body")
+		if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
+			return compileErrorAtCreate(o.ctx, se, "inline_code_block", s.Body)
+		}
+		return &ExecError{Code: "P0000", Pos: s.Pos(), Message: "invalid PL/pgSQL DO body: " + err.Error()}
 	}
 	if err := checkDeclaredTypes(o.ctx, block, s.Body); err != nil {
 		return err
 	}
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
-	for _, d := range block.Declarations {
-		if err := frame.declare(d, o.ctx); err != nil {
-			return err
-		}
+	outer := o.ctx.errContexts
+	defer func() { o.ctx.errContexts = outer }()
+	frame.enter(o.ctx, r, block)
+	if err := frame.declareAll(o.ctx, block); err != nil {
+		return err
 	}
 	// Advance the command counter so the DO body sees the caller's writes,
 	// mirroring executePLpgSQLRoutine. M-NIGHTLY AI-20260809-020705-019.
@@ -16891,7 +16895,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgModes: argModes}); err != nil {
 		return err
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
@@ -17030,13 +17034,16 @@ func checkFunctionBodies(ctx *Context) bool {
 
 // checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too. What
 // only goopg's parser cannot read stays an error of the call.
-func (o *ddlOp) checkPLpgSQLBody(lang, body string) error {
+func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
 		return nil
 	}
 	b, err := parsePLpgSQLBody(body)
+	if err == nil {
+		err = checkReturns(r, b)
+	}
 	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" && !se.InExpr {
-		return plpgsqlParseError(se, 0, "")
+		return compileErrorAtCreate(o.ctx, se, r.Name, body)
 	}
 	if err != nil {
 		return nil
@@ -17746,7 +17753,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			}
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes}); err != nil {
 		return err
 	}
 	body := s.Body

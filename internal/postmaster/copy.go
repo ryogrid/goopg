@@ -1036,7 +1036,7 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
 	}
 	if ee.InternalQuery != "" {
-		if ee.InternalPos > 0 {
+		if ee.InternalPos > 0 || ee.AtStart {
 			fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalPosition, Value: strconv.Itoa(ee.InternalPos + 1)})
 		}
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})

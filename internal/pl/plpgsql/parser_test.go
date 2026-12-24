@@ -222,17 +222,17 @@ func TestParseSelectInto(t *testing.T) {
 	}{
 		{
 			src:         "BEGIN select test1.b into x from test1; END",
-			wantSQL:     "select test1.b  from test1",
+			wantSQL:     "select test1.b        from test1",
 			wantTargets: []string{"x"},
 		},
 		{
 			src:         "BEGIN select * into r from test1; END",
-			wantSQL:     "select *  from test1",
+			wantSQL:     "select *        from test1",
 			wantTargets: []string{"r"},
 		},
 		{
 			src:         "BEGIN select a, b into strict x, y from t where a = 1; END",
-			wantSQL:     "select a, b  from t where a = 1",
+			wantSQL:     "select a, b                  from t where a = 1",
 			wantTargets: []string{"x", "y"},
 			wantStrict:  true,
 		},

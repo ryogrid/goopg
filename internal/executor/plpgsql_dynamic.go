@@ -86,7 +86,7 @@ func (f *plpgsqlFrame) assignQueryRow(ctx *Context, targets []string, row Row, s
 	}
 	names := targets
 	if len(targets) == 1 && f.isRecordVar(targets[0]) {
-		fields := ctx.Catalog.LookupCompositeTypeFields(types[0].Name)
+		fields := fieldsOfType(ctx, types[0])
 		if len(fields) == 0 || types[0].IsArray {
 			return row, schema, nil
 		}

@@ -123,10 +123,7 @@ func checkStatementCasts(ctx *Context, stmts []parser.Stmt, body string) error {
 			continue // not analyzed before it runs
 		}
 		if err := castTypesIn(ctx, reflect.ValueOf(st)); err != nil {
-			if e, ok := err.(*ExecError); ok {
-				e.InternalQuery, e.InternalPos, e.Pos = body, e.Pos, 0
-			}
-			return err
+			return errorInBody(ctx, body, err)
 		}
 	}
 	return nil
@@ -160,10 +157,7 @@ func isRowTypeOf(table, typ parser.ObjectName) bool {
 func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, body string) error {
 	for _, d := range b.Declared {
 		if err := typenameType(ctx, d.Type, d.TypePos()); err != nil {
-			if e, ok := err.(*ExecError); ok {
-				e.InternalQuery, e.InternalPos, e.Pos = body, e.Pos, 0
-			}
-			return err
+			return errorInBody(ctx, body, err)
 		}
 	}
 	return nil

@@ -67,6 +67,8 @@ type ExecError struct {
 	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
+	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	contextDone   bool   // Context has the lines of the error context stack
 }
 
 func (e *ExecError) Error() string {

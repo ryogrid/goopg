@@ -453,6 +453,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// them after <waiting ...> instead of before the step header.
 	// M0100-0005 (eval-plan-qual / eval-plan-qual-trigger).
 	wireNotices(ectx, w)
+	ectx.QueryText = sql
 
 	// Wire pg_prepared_statements session rows into the executor context.
 	if prepStmts != nil {

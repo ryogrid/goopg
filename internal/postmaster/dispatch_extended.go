@@ -259,6 +259,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	defer ectx.ReleaseSpillFiles()
 	ectx.Ctx = stmtCtx
 	wireNotices(ectx, w)
+	ectx.QueryText = query
 	// What the operators queued goes out before the ErrorResponse too.
 	sendQueued := func() {
 		for _, fields := range executorNoticeFrames(ectx) {

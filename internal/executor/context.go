@@ -736,6 +736,12 @@ type Context struct {
 	// plain continuation lines in its output. M0097-0020.
 	NoticesWithDetail []NoticeWithDetail
 
+	// QueryText is what the client sent, to which the positions of errors refer.
+	QueryText string
+
+	// errContexts is error_context_stack.
+	errContexts *errContextEntry
+
 	// SendNotice, when non-nil, sends a NOTICE or WARNING to the client at once,
 	// as ereport does, so that it arrives before anything that may block and
 	// keeps its place among the others. Without it they are queued. detail,
@@ -1569,7 +1575,7 @@ type SettingValue struct {
 // PostgreSQL's real-time notice delivery). M0100-0005.
 func (c *Context) AddNotice(msg string) {
 	if c.SendNotice != nil {
-		c.SendNotice("NOTICE", "00000", msg, "", "", "")
+		c.SendNotice("NOTICE", "00000", msg, "", "", c.noticeContext(""))
 		return
 	}
 	c.Notices = append(c.Notices, msg)
@@ -1583,7 +1589,7 @@ func (c *Context) AddNoticeFields(code, msg, detail, hint string) {
 	}
 	switch {
 	case c.SendNotice != nil:
-		c.SendNotice("NOTICE", code, msg, detail, hint, "")
+		c.SendNotice("NOTICE", code, msg, detail, hint, c.noticeContext(""))
 	case code == "00000" && detail == "" && hint == "":
 		c.AddNotice(msg)
 	default:
@@ -1651,7 +1657,7 @@ func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
 // possible; where is its CONTEXT, which the queue does not keep.
 func (c *Context) AddWarningFields(code, msg, detail, hint, where string) {
 	if c.SendNotice != nil {
-		c.SendNotice("WARNING", code, msg, detail, hint, where)
+		c.SendNotice("WARNING", code, msg, detail, hint, c.noticeContext(where))
 		return
 	}
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint, Detail: detail})

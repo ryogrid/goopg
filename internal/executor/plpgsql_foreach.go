@@ -126,10 +126,11 @@ func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ c
 		return err
 	}
 	if len(targets) == 1 {
-		if v.IsNull() {
-			row = nil
-		}
 		bindRecordRowComposite(targets[0], row, schema, f, ctx)
+		if v.IsNull() {
+			idx, _ := f.lookup(targets[0])
+			f.values[idx] = NullDatum
+		}
 		return nil
 	}
 	for i, name := range targets {

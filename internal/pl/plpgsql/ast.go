@@ -47,6 +47,28 @@ type Block struct {
 	VariableConflict string
 	// Declared are the declarations of the whole body, for its outermost block.
 	Declared []*Declaration
+	// Sources tell where the expressions of the whole body stand, for its outermost block.
+	Sources map[parser.Expr]Source
+	// Returns are the RETURN statements of the whole body, for its outermost block.
+	Returns []Return
+}
+
+// Return is a RETURN, to check against the result type of the routine.
+type Return struct {
+	Kind string // "", "NEXT" or "QUERY"
+	Pos  int
+	// ValuePos is what follows RETURN: the value, or the semicolon if there is none.
+	ValuePos int
+	HasValue bool
+}
+
+// Source is the query of an expression as PostgreSQL makes it, which is a whole
+// assignment for the value of one. Offset is to add to the positions in the expression.
+type Source struct {
+	Text   string
+	Offset int
+	Assign bool
+	Query  bool // it is no expression, as in `x := a FROM t`
 }
 
 func (b *Block) Pos() int         { return b.pos }

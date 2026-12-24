@@ -19,33 +19,6 @@ import (
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
-// wrapSQLFunctionContext wraps an error with CONTEXT showing the SQL function
-// name and statement number. If the error already has a Context, it prepends.
-func wrapSQLFunctionContext(err error, funcName string, stmtNum int) error {
-	if err == nil {
-		return nil
-	}
-	err = planErrorAsExec(err)
-	var ctx string
-	if stmtNum > 0 {
-		ctx = fmt.Sprintf("SQL function %q statement %d", funcName, stmtNum)
-	} else {
-		ctx = fmt.Sprintf("SQL function %q", funcName)
-	}
-	var ee *ExecError
-	if errors.As(err, &ee) {
-		newErr := *ee
-		newErr.Pos = 0 // in the text of the function
-		if newErr.Context != "" {
-			newErr.Context = ctx + "\n" + newErr.Context
-		} else {
-			newErr.Context = ctx
-		}
-		return &newErr
-	}
-	return &ExecError{Code: "XX000", Message: err.Error(), Context: ctx}
-}
-
 // plpgsqlBlockCache maps a routine BODY to its parsed PL/pgSQL block.
 //
 // review/260831 ES-9: the body was re-parsed on every call and every trigger
@@ -67,17 +40,83 @@ func parsePLpgSQLBody(body string) (*plpgsql.Block, error) {
 	return blk, nil
 }
 
-// plpgsqlParseError is the error of a statement whose PL/pgSQL body cannot be parsed.
-func plpgsqlParseError(err error, pos int, what string) error {
-	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
-		return &ExecError{Code: se.Code, Message: se.Message}
+// compilePLpgSQL parses the body of r for a call at pos.
+func compilePLpgSQL(ctx *Context, r *catalog.Routine, pos int) (*plpgsql.Block, error) {
+	b, err := parsePLpgSQLBody(r.Body)
+	if err == nil {
+		err = checkReturns(r, b)
 	}
-	return &ExecError{Code: "P0000", Pos: pos, Message: what + ": " + err.Error()}
+	if err == nil {
+		return b, nil
+	}
+	se, ok := err.(*plpgsql.SyntaxError)
+	if !ok || se.Code == "" {
+		kind := "function"
+		if r.IsProcedure {
+			kind = "procedure"
+		}
+		return nil, &ExecError{Code: "P0000", Pos: pos, Message: "invalid PL/pgSQL body for " + kind + " " + r.QualifiedName() + ": " + err.Error()}
+	}
+	out := compileError(se, r.Name, r.Body)
+	if !se.NoPos {
+		out.InternalQuery, out.InternalPos, out.AtStart = r.Body, se.Pos, se.Pos == 0
+	}
+	return nil, ctx.withErrContext(out)
+}
+
+// compileError is se without its position.
+func compileError(se *plpgsql.SyntaxError, name, body string) *ExecError {
+	return &ExecError{Code: se.Code, Message: se.Message, Hint: se.Hint,
+		Context: fmt.Sprintf("compilation of PL/pgSQL function \"%s\" near line %d", name, bodyLine(body, se.Near))}
+}
+
+// checkReturns has the checks of make_return_stmt, make_return_next_stmt and
+// make_return_query_stmt.
+func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
+	for _, ret := range b.Returns {
+		se := &plpgsql.SyntaxError{Code: "42804", Pos: ret.ValuePos, Near: ret.Pos}
+		out := routineHasOutParams(r)
+		switch {
+		case ret.Kind != "" && !r.ReturnsSet:
+			se.Pos, se.Message = ret.Pos, "cannot use RETURN "+ret.Kind+" in a non-SETOF function"
+		case ret.Kind == "QUERY":
+			continue
+		case ret.Kind == "NEXT" && out && ret.HasValue:
+			se.Message = "RETURN NEXT cannot have a parameter in function with OUT parameters"
+		case ret.Kind == "NEXT" && !out && !ret.HasValue:
+			se.Code, se.Message = "42601", "missing expression at or near \";\""
+		case ret.Kind == "NEXT":
+			continue
+		case r.ReturnsSet && ret.HasValue:
+			se.Message, se.Hint = "RETURN cannot have a parameter in function returning set", "Use RETURN NEXT or RETURN QUERY."
+		case r.ReturnsSet:
+			continue
+		case out && ret.HasValue:
+			se.Message = "RETURN cannot have a parameter in function with OUT parameters"
+		case out:
+			continue
+		case r.IsProcedure && ret.HasValue:
+			se.Code, se.Message = "42601", "RETURN cannot have a parameter in a procedure"
+		case r.IsProcedure:
+			continue
+		case strings.EqualFold(r.ReturnType.Name, "void") && ret.HasValue:
+			se.Message = "RETURN cannot have a parameter in function returning void"
+		case !strings.EqualFold(r.ReturnType.Name, "void") && !ret.HasValue:
+			se.Code, se.Message = "42601", "missing expression at or near \";\""
+		default:
+			continue
+		}
+		return se
+	}
+	return nil
 }
 
 // plpgsqlFrame is the local variable frame for one routine call.
 // Names are case-insensitive and map to row slots consumed by evalExpr.
 type plpgsqlFrame struct {
+	routine  *catalog.Routine
+	errState plpgsqlErrState
+	sources  map[parser.Expr]plpgsql.Source // of the expressions of the body
 	// notNull are the slots of the variables declared NOT NULL, with their names.
 	notNull map[int]string
 	// cat tells the operators with user-defined overloads, which only the
@@ -124,17 +163,9 @@ type plpgsqlFrame struct {
 	// (estate->cur_error), read by GET STACKED DIAGNOSTICS; nil outside a
 	// handler.
 	caughtErr *ExecError
-	// outParamNames lists the OUT / INOUT / RETURNS TABLE parameter names of
-	// this routine. They are registered as ordinary NULL frame variables (see
-	// the ArgModes loop in the frame builder), which makes them indistinguishable
-	// from a local — but they are *result column names* by construction, so a
-	// `RETURN QUERY select a from t` in a `RETURNS TABLE (a int)` function must
-	// resolve `a` to the table column, not to the always-NULL variable.
-	// PostgreSQL settles the same collision with plpgsql.variable_conflict
-	// (default `error`); goopg's text substitution cannot detect ambiguity, so
-	// it keeps the column — the pre-existing behaviour and the only one that
-	// does not silently NULL out the query. M0134-0172.
-	outParamNames []string
+	// hiddenParams are the slots of the parameters whose names variables of the
+	// outermost block have.
+	hiddenParams map[string]int
 }
 
 // plpgsqlTrigCtx holds the trigger execution context injected into
@@ -156,6 +187,25 @@ func newPLpgSQLFrame() *plpgsqlFrame {
 		indexByName:        make(map[string]int),
 		compositeVarFields: make(map[string][]catalog.CompositeField),
 	}
+}
+
+// enter puts the function on the error context stack of the context it runs in.
+func (f *plpgsqlFrame) enter(child *Context, r *catalog.Routine, block *plpgsql.Block) {
+	f.routine, f.sources = r, block.Sources
+	child.pushErrContext(f)
+}
+
+// declareAll adds the variables of the outermost block.
+func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
+	f.errState.stmt, f.errState.text = block, errTextLocals
+	for _, d := range block.Declarations {
+		f.errState.declared = d
+		if err := f.declare(d, ctx); err != nil {
+			return ctx.withErrContext(err)
+		}
+	}
+	f.errState.declared, f.errState.text = nil, ""
+	return nil
 }
 
 func (f *plpgsqlFrame) describe(ctx *Context, r *catalog.Routine, block *plpgsql.Block) {
@@ -225,6 +275,14 @@ func (f *plpgsqlFrame) lookup(name string) (int, bool) {
 	return idx, ok
 }
 
+// param is lookup for a parameter.
+func (f *plpgsqlFrame) param(name string) (int, bool) {
+	if idx, ok := f.hiddenParams[name]; ok {
+		return idx, true
+	}
+	return f.lookup(name)
+}
+
 // setPlpgsqlFrameVar binds name to value, adding the variable as a text scalar if
 // it does not already exist or overwriting it in place if it does. Used to inject
 // the SQLERRM / SQLSTATE diagnostics into an exception handler's frame. M0118-0009.
@@ -257,6 +315,14 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 	if err != nil {
 		return err
 	}
+	if slot, ok := f.lookup(d.Name); ok {
+		if f.hiddenParams == nil {
+			f.hiddenParams = map[string]int{}
+		}
+		f.hiddenParams[d.Name] = slot
+		delete(f.indexByName, d.Name)
+		delete(f.compositeVarFields, d.Name)
+	}
 	if err := f.add(d.Name, typ, value); err != nil {
 		return &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
 	}
@@ -280,11 +346,28 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 func (f *plpgsqlFrame) setFields(name string, typ catalog.Type, ctx *Context) {
 	key := strings.TrimSpace(name)
 	delete(f.compositeVarFields, key)
-	if ctx != nil && ctx.Catalog != nil && !typ.IsArray {
-		if fields := ctx.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
-			f.compositeVarFields[key] = fields
-		}
+	if fields := fieldsOfType(ctx, typ); len(fields) > 0 {
+		f.compositeVarFields[key] = fields
 	}
+}
+
+// fieldsOfType are the fields of a composite type or of the rows of a table.
+func fieldsOfType(ctx *Context, typ catalog.Type) []catalog.CompositeField {
+	if ctx == nil || ctx.Catalog == nil || typ.IsArray {
+		return nil
+	}
+	if fields := ctx.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
+		return fields
+	}
+	var out []catalog.CompositeField
+	for _, c := range catalog.RowTypeColumns(ctxPlanCatalogBase(ctx), typ) {
+		text := c.Type.Name
+		if c.Type.IsArray && !strings.HasSuffix(text, "[]") {
+			text += "[]"
+		}
+		out = append(out, catalog.CompositeField{Name: c.Name, ColType: text})
+	}
+	return out
 }
 
 // blockVariable identifies a variable of a nested block.
@@ -317,7 +400,15 @@ func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(),
 			}
 		}
 	}
+	defer func() {
+		if err != nil {
+			err = ctx.withErrContext(err)
+		}
+		f.errState.text, f.errState.declared = "", nil
+	}()
+	f.errState.text = errTextLocals
 	for i, d := range b.Declarations {
+		f.errState.declared = d
 		typ, value, err := f.initialValue(d, ctx)
 		if err != nil {
 			leave()
@@ -374,11 +465,6 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 	}
 	idx, ok := frame.indexByName[name]
 	if !ok {
-		return
-	}
-	if len(row) == 0 {
-		// No row: the record stays NULL (FOUND=false), like PG.
-		frame.values[idx] = NullDatum
 		return
 	}
 	parts := make([]string, len(schema))
@@ -988,7 +1074,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	inTypes, inNames := routineInputParams(r)
 	stmts, err := parser.Parse(r.Body)
 	if err != nil {
-		return Datum{}, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for function %s: %v", r.QualifiedName(), err)}
+		return Datum{}, sqlBodyError(ctx, r, err, pos)
 	}
 	retTypeName := strings.ToLower(r.ReturnType.Name)
 	if len(stmts) == 0 {
@@ -1020,6 +1106,8 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		child.Params[i] = coerced
 	}
 	bindRoutineScope(child, r, inTypes)
+	level := &sqlFunctionContext{routine: r}
+	child.pushErrContext(level)
 	// M0129-S8.3h: sync parent command counter after function body runs so
 	// the caller sees the higher command id and subsequent statements don't
 	// hide writes that happened inside the function (PG's CommandCounterIncrement
@@ -1036,6 +1124,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	// VOID functions: run all statements for side-effects, return NULL.
 	if strings.EqualFold(r.ReturnType.Name, "void") {
 		for si, stmt := range stmts {
+			level.query = si + 1
 			// Advance command counter before each statement so later
 			// statements see writes from earlier ones (PG's
 			// postquel_getnext calls CommandCounterIncrement for each
@@ -1043,15 +1132,15 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			routineCommandCounterIncrement(child, r)
 			node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 			if err != nil {
-				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
+				return Datum{}, child.withErrContext(err)
 			}
 			op, err := buildStatementScoped(node)
 			if err != nil {
-				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
+				return Datum{}, child.withErrContext(err)
 			}
 			if err := op.Open(child); err != nil {
 				_ = op.Close()
-				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
+				return Datum{}, child.withErrContext(err)
 			}
 			for {
 				_, nextErr := op.Next()
@@ -1060,7 +1149,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				}
 				if nextErr != nil {
 					_ = op.Close()
-					return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, si+1)
+					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
 			_ = op.Close()
@@ -1074,7 +1163,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	}
 	// Execute all statements except the last as side effects; return from last.
 	for i, stmt := range stmts {
-		stmtNum := i + 1
+		level.query = i + 1
 		// Advance command counter before each statement so later
 		// statements see writes from earlier ones (PG's
 		// postquel_getnext calls CommandCounterIncrement for each
@@ -1082,20 +1171,20 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		routineCommandCounterIncrement(child, r)
 		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 		if err != nil {
-			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return Datum{}, child.withErrContext(err)
 		}
 		if i == len(stmts)-1 {
 			if node, err = castSQLResult(child, r, node); err != nil {
-				return Datum{}, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
+				return Datum{}, child.withErrContext(err)
 			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
-			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return Datum{}, child.withErrContext(err)
 		}
 		if err := op.Open(child); err != nil {
 			_ = op.Close()
-			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return Datum{}, child.withErrContext(err)
 		}
 		if i < len(stmts)-1 {
 			// Side-effect statement: drain rows, continue.
@@ -1106,7 +1195,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				}
 				if nextErr != nil {
 					_ = op.Close()
-					return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
 			_ = op.Close()
@@ -1117,12 +1206,12 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		out, gotRow := NullDatum, false
 		if slot, nextErr := op.Next(); nextErr != EOF {
 			if nextErr != nil {
-				return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+				return Datum{}, child.withErrContext(nextErr)
 			}
 			gotRow = true
 			row, cerr := coerceOutColumns(ctx, r, slotRow(slot))
 			if cerr != nil {
-				return Datum{}, wrapSQLFunctionContext(cerr, r.Name, stmtNum)
+				return Datum{}, child.withErrContext(cerr)
 			}
 			if len(row) > 0 {
 				out = row[0].MaterializeArena()
@@ -1130,7 +1219,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			if sqlResultIsRecord(child, r, op.Schema()) {
 				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
 				if err != nil {
-					return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+					return Datum{}, child.withErrContext(err)
 				}
 				out = NewStringDatum(text)
 			}
@@ -1138,7 +1227,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// stops here (lazyEval in fmgr_sql).
 			for nextErr == nil && changesRows(stmt) {
 				if _, nextErr = op.Next(); nextErr != nil && nextErr != EOF {
-					return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
 		}
@@ -1152,12 +1241,12 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		}
 		if cols := op.Schema(); len(cols) > 0 {
 			if out, _, err = userCast(child, out, cols[0].Type, r.ReturnType, parsefunc.CoerceAssignment); err != nil {
-				return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				return Datum{}, child.withErrContext(err)
 			}
 		}
-		coerced, err := coerceDatumToType(ctx, out, normalizeCatalogType(r.ReturnType), pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+		coerced, err := coerceDatumToType(ctx, out, normalizeCatalogType(r.ReturnType), 0, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 		if err != nil {
-			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return Datum{}, child.withErrContext(err)
 		}
 		return coerced, nil
 	}
@@ -1261,7 +1350,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	defer restore()
 	stmts, err := parser.Parse(r.Body)
 	if err != nil {
-		return nil, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for procedure %s: %v", r.QualifiedName(), err)}
+		return nil, sqlBodyError(ctx, r, err, pos)
 	}
 	child := NewContext()
 	if ctx != nil {
@@ -1282,6 +1371,8 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		child.Params[i] = coerced
 	}
 	bindRoutineScope(child, r, r.ArgTypes)
+	level := &sqlFunctionContext{routine: r}
+	child.pushErrContext(level)
 	// M0129-S8.3h: sync parent command counter after procedure body runs.
 	// Only cmdCounter is synced, NOT CmdID — see executeSQLRoutine.
 	defer func() {
@@ -1291,7 +1382,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	}()
 	var lastRow Row
 	for i, stmt := range stmts {
-		stmtNum := i + 1
+		level.query = i + 1
 		// Advance command counter before each statement so later
 		// statements see writes from earlier ones (PG's
 		// postquel_getnext calls CommandCounterIncrement for each
@@ -1299,21 +1390,21 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		routineCommandCounterIncrement(child, r)
 		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, r.ArgNames))
 		if err != nil {
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		isLast := i == len(stmts)-1
 		if out := routineOutTypes(r); isLast && len(out) == len(node.Output()) {
 			if node, err = optimizer.CastAssignedRows(ctxPlanCatalog(child), node, func(i int) catalog.Type { return normalizeCatalogType(out[i]) }); err != nil {
-				return nil, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
+				return nil, child.withErrContext(err)
 			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		if err := op.Open(child); err != nil {
 			_ = op.Close()
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		for {
 			slot, nextErr := op.Next()
@@ -1322,7 +1413,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 			}
 			if nextErr != nil {
 				_ = op.Close()
-				return nil, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+				return nil, child.withErrContext(nextErr)
 			}
 			if isLast && lastRow == nil {
 				// Copy row so it survives op.Close().
@@ -1332,7 +1423,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 			}
 		}
 		if err := op.Close(); err != nil {
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 	}
 	if ctx != nil {
@@ -1361,7 +1452,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	defer restore()
 	stmts, err := parser.Parse(r.Body)
 	if err != nil {
-		return nil, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for function %s: %v", r.QualifiedName(), err)}
+		return nil, sqlBodyError(ctx, r, err, pos)
 	}
 	if len(stmts) == 0 {
 		return nil, nil
@@ -1390,31 +1481,33 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		child.Params[i] = coerced
 	}
 	bindRoutineScope(child, r, inTypes)
+	level := &sqlFunctionContext{routine: r}
+	child.pushErrContext(level)
 	// Execute all statements except the last as side effects; collect rows from last.
 	for i, stmt := range stmts {
-		stmtNum := i + 1
+		level.query = i + 1
 		routineCommandCounterIncrement(child, r)
 		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 		if err != nil {
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		if rec != nil && i == len(stmts)-1 {
 			if err := rec.checkQuery(child, node.Output()); err != nil {
-				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				return nil, child.withErrContext(err)
 			}
 		}
 		if i == len(stmts)-1 {
 			if node, err = castSQLResult(child, r, node); err != nil {
-				return nil, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
+				return nil, child.withErrContext(err)
 			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		if err := op.Open(child); err != nil {
 			_ = op.Close()
-			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			return nil, child.withErrContext(err)
 		}
 		if i < len(stmts)-1 {
 			for {
@@ -1424,7 +1517,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				}
 				if nextErr != nil {
 					_ = op.Close()
-					return nil, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+					return nil, child.withErrContext(nextErr)
 				}
 			}
 			_ = op.Close()
@@ -1441,11 +1534,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				break
 			}
 			if nextErr != nil {
-				return nil, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
+				return nil, child.withErrContext(nextErr)
 			}
 			row, cerr := coerceOutColumns(ctx, r, slotRow(slot))
 			if cerr != nil {
-				return nil, wrapSQLFunctionContext(cerr, r.Name, stmtNum)
+				return nil, child.withErrContext(cerr)
 			}
 			if len(row) == 0 {
 				out = append(out, NullDatum)
@@ -1456,7 +1549,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					if rec.single {
 						return nil, err // of the caller: the function has given its record
 					}
-					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+					return nil, child.withErrContext(err)
 				}
 				if !r.ReturnsSet && !changesRows(stmt) {
 					break // the first row is the result
@@ -1466,18 +1559,18 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			if record {
 				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
 				if err != nil {
-					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+					return nil, child.withErrContext(err)
 				}
 				out = append(out, NewStringDatum(text))
 				continue
 			}
 			value, _, err := userCast(child, row[0].MaterializeArena(), op.Schema()[0].Type, r.ReturnType, parsefunc.CoerceAssignment)
 			if err != nil {
-				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				return nil, child.withErrContext(err)
 			}
-			coerced, err := coerceDatumToType(ctx, value, retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+			coerced, err := coerceDatumToType(ctx, value, retType, 0, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 			if err != nil {
-				return nil, err
+				return nil, child.withErrContext(err)
 			}
 			out = append(out, coerced)
 		}
@@ -1528,7 +1621,6 @@ func declarePLpgSQLOutParams(r *catalog.Routine, frame *plpgsqlFrame) {
 				typ = parameterType(r.ArgTypes[i])
 			}
 			_ = frame.add(r.ArgNames[i], typ, NullDatum) // ignore dup (INOUT already added)
-			frame.outParamNames = append(frame.outParamNames, r.ArgNames[i])
 		}
 	}
 }
@@ -1567,7 +1659,7 @@ func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame
 		}
 		val := NullDatum
 		if i < len(r.ArgNames) && r.ArgNames[i] != "" {
-			if idx, ok := frame.lookup(r.ArgNames[i]); ok {
+			if idx, ok := frame.param(r.ArgNames[i]); ok {
 				val = frame.values[idx]
 			}
 		}
@@ -1598,9 +1690,9 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		return nil, cerr
 	}
 	defer restore()
-	block, err := parsePLpgSQLBody(r.Body)
+	block, err := compilePLpgSQL(ctx, r, pos)
 	if err != nil {
-		return nil, plpgsqlParseError(err, pos, "invalid PL/pgSQL body for function "+r.QualifiedName())
+		return nil, err
 	}
 	child := NewContext()
 	if ctx != nil {
@@ -1634,10 +1726,9 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	// Initialize OUT parameters as NULL variables (RETURNS TABLE / OUT args not
 	// passed by caller). M0097-0028.
 	declarePLpgSQLOutParams(r, frame)
-	for _, d := range block.Declarations {
-		if err := frame.declare(d, child); err != nil {
-			return nil, err
-		}
+	frame.enter(child, r, block)
+	if err := frame.declareAll(child, block); err != nil {
+		return nil, err
 	}
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
 	if ctx != nil {
@@ -1724,9 +1815,9 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 			}
 		}
 	}
-	block, err := parsePLpgSQLBody(r.Body)
+	block, err := compilePLpgSQL(ctx, r, pos)
 	if err != nil {
-		return Datum{}, plpgsqlParseError(err, pos, "invalid PL/pgSQL body for function "+r.QualifiedName())
+		return Datum{}, err
 	}
 	child := NewContext()
 	if ctx != nil {
@@ -1759,10 +1850,8 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 				return Datum{}, &ExecError{Code: "42P13", Pos: pos, Message: err.Error()}
 			}
 			// If this argument is a composite type, record its field schema.
-			if child != nil && child.Catalog != nil {
-				if fields := child.Catalog.LookupCompositeTypeFields(declared.Name); len(fields) > 0 {
-					frame.compositeVarFields[argName] = fields
-				}
+			if fields := fieldsOfType(child, declared); len(fields) > 0 {
+				frame.compositeVarFields[argName] = fields
 			}
 		}
 	}
@@ -1770,10 +1859,9 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if hasOut {
 		declarePLpgSQLOutParams(r, frame)
 	}
-	for _, d := range block.Declarations {
-		if err := frame.declare(d, child); err != nil {
-			return Datum{}, err
-		}
+	frame.enter(child, r, block)
+	if err := frame.declareAll(child, block); err != nil {
+		return Datum{}, err
 	}
 	res, flow, err := executePLpgSQLStmtList(block.Statements, r, frame, child)
 	// Propagate NOTICE messages from function body back to caller. M0100-0005.
@@ -1797,7 +1885,8 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if strings.EqualFold(r.ReturnType.Name, "void") {
 		return NullDatum, nil
 	}
-	return Datum{}, &ExecError{Code: "2F005", Pos: pos, Message: fmt.Sprintf("control reached end of function %s without RETURN", r.QualifiedName())}
+	frame.errState.stmt = nil
+	return Datum{}, child.withErrContext(&ExecError{Code: "2F005", Message: "control reached end of function without RETURN"})
 }
 
 type controlFlow int
@@ -1832,18 +1921,19 @@ func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plp
 	if len(stmts) == 0 {
 		return Datum{}, flowNone, checkInterrupts(ctx)
 	}
+	outer := frame.errState.stmt
 	for _, stmt := range stmts {
+		frame.errState.stmt, frame.errState.text = stmt, ""
 		if err := checkInterrupts(ctx); err != nil {
-			return Datum{}, flowNone, err
+			return Datum{}, flowNone, ctx.withErrContext(err)
 		}
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
-		var pe *optimizer.PlanError
-		if errors.As(err, &pe) {
-			// The position is one in the text of the inner statement.
-			err = &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
+		if err != nil {
+			return res, flow, ctx.withErrContext(err)
 		}
-		if err != nil || flow != flowNone {
-			return res, flow, err
+		if flow != flowNone {
+			frame.errState.stmt = outer
+			return res, flow, nil
 		}
 		// Advance the command counter after each statement so subsequent
 		// statements see this statement's writes. PostgreSQL does this
@@ -1853,6 +1943,7 @@ func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plp
 		// M-NIGHTLY AI-20260809-020705-019 (plpgsql-toast assign6).
 		routineCommandCounterIncrement(ctx, r)
 	}
+	frame.errState.stmt = outer
 	return Datum{}, flowNone, nil
 }
 
@@ -1868,9 +1959,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// M0097-composite.
 		if strings.ContainsRune(s.Target, '\x00') {
 			varName, fieldSpec, _ := strings.Cut(s.Target, "\x00")
-			idx, fieldIdx, typ, err := frame.fieldOf(ctx, varName, fieldSpec, s.Pos())
+			idx, fieldIdx, typ, err := frame.fieldOf(ctx, varName, fieldSpec, 0)
 			if err != nil {
-				return Datum{}, flowNone, err
+				return Datum{}, flowNone, frame.asQuery(ctx, s.Value, func() error { return err })
 			}
 			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx, false)
 			if err != nil {
@@ -1878,7 +1969,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			if typ.Name != "" && typ.Name != "unknown" {
 				if v, err = plpgsqlAssignCoerce(v, typ, 0, "field "+fieldSpec, ctx); err != nil {
-					return Datum{}, flowNone, err
+					return Datum{}, flowNone, frame.assignError(ctx, s.Value, err)
 				}
 			}
 			return Datum{}, flowNone, frame.setField(ctx, idx, fieldIdx, varName, fieldSpec, typ, v)
@@ -1896,9 +1987,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		v, err = plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", s.Target), ctx)
 		if err != nil {
+			return Datum{}, flowNone, frame.assignError(ctx, s.Value, err)
+		}
+		if err := frame.setVariable(ctx, idx, s.Target, v); err != nil {
 			return Datum{}, flowNone, err
 		}
-		return Datum{}, flowNone, frame.setVariable(ctx, idx, s.Target, v)
+		return Datum{}, flowNone, frame.setRecordFields(ctx, idx, s.Target, s.Value)
 
 	case *plpgsql.PartAssignStmt:
 		return Datum{}, flowNone, assignPart(s, frame, ctx)
@@ -1970,26 +2064,30 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		return executeForeach(s, r, frame, ctx)
 
 	case *plpgsql.ForStmt:
-		lower, err := evalPLpgSQLExpr(s.Lower, frame, ctx)
+		bound := func(e parser.Expr, what string) (Datum, error) {
+			int4 := catalog.Type{Name: "int4"}
+			v, err := evalPLpgSQLAssigned(e, int4, frame, ctx, true)
+			if err == nil && v.IsNull() {
+				err = &ExecError{Code: "22004", Message: what + " of FOR loop cannot be null"}
+			}
+			if err != nil {
+				return v, err
+			}
+			return plpgsqlAssignCoerce(v, int4, 0, what, ctx)
+		}
+		lower, err := bound(s.Lower, "lower bound")
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
-		upper, err := evalPLpgSQLExpr(s.Upper, frame, ctx)
+		upper, err := bound(s.Upper, "upper bound")
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
 		stepVal := int64(1)
 		if s.Step != nil {
-			sv, err := evalPLpgSQLExpr(s.Step, frame, ctx)
+			sv, err := bound(s.Step, "BY value")
 			if err != nil {
 				return Datum{}, flowNone, err
-			}
-			if sv.IsNull() {
-				// PG: pl_exec.c, ERRCODE_NULL_VALUE_NOT_ALLOWED.
-				return Datum{}, flowNone, &ExecError{Code: "22004", Pos: s.Pos(), Message: "BY value of FOR loop cannot be null"}
-			}
-			if sv.Kind != KindInt {
-				return Datum{}, flowNone, &ExecError{Code: "42804", Pos: s.Pos(), Message: "FOR loop step must be an integer"}
 			}
 			stepVal = sv.Int
 			// review/260831-2 ES-6: a zero or negative BY step used to reach
@@ -1999,9 +2097,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if stepVal <= 0 {
 				return Datum{}, flowNone, &ExecError{Code: "22023", Pos: s.Pos(), Message: "BY value of FOR loop must be greater than zero"}
 			}
-		}
-		if lower.IsNull() || lower.Kind != KindInt || upper.IsNull() || upper.Kind != KindInt {
-			return Datum{}, flowNone, &ExecError{Code: "42804", Pos: s.Pos(), Message: "FOR loop bounds must be integers"}
 		}
 		l, u := lower.Int, upper.Int
 
@@ -2072,7 +2167,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if s.Expr != nil {
 			// Scalar fast path (e.g. PERFORM foo()): evaluate for side effects.
 			// `SELECT <scalar>` yields exactly one row, so FOUND is true.
-			if _, err := evalPLpgSQLExpr(s.Expr, frame, ctx); err != nil {
+			at := sqlStatementContext("SELECT " + s.Query)
+			at.shift = len("SELECT ")
+			if err := ctx.inErrContext(at, func() error {
+				_, err := evalPLpgSQLExpr(s.Expr, frame, ctx)
+				return err
+			}); err != nil {
 				return Datum{}, flowNone, err
 			}
 			frame.found = true
@@ -2145,19 +2245,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// (upstream pl_gram.y treats it as a "missing expression" error).
 		// M0118-0009 (subxid-overflow gen_subxids).
 		if s.Expr == nil {
-			if frame.trig != nil {
-				return Datum{}, flowReturnTriggerNull, nil
-			}
-			// With output parameters a bare RETURN returns them (M0146-0165).
 			if !r.IsProcedure && routineHasOutParams(r) {
 				return plpgsqlOutParamResult(ctx, r, frame), flowReturn, nil
-			}
-			if !r.ReturnsSet && !strings.EqualFold(r.ReturnType.Name, "void") {
-				return Datum{}, flowNone, &ExecError{
-					Code:    "42601",
-					Pos:     s.Pos(),
-					Message: "missing expression",
-				}
 			}
 			return NullDatum, flowReturn, nil
 		}
@@ -2175,27 +2264,31 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowReturnTriggerNull, nil
 			}
 		}
-		// pl_gram.y make_return_stmt rejects this when the function is
-		// compiled; goopg compiles PL/pgSQL at the call, so it is raised here
-		// (M0146-0165).
-		if !r.IsProcedure && routineHasOutParams(r) {
-			return Datum{}, flowNone, &ExecError{Code: "42804", Pos: s.Pos(),
-				Message: "RETURN cannot have a parameter in function with OUT parameters"}
+		casting := func(err error) error { // PostgreSQL casts when the body has ended
+			frame.errState = plpgsqlErrState{signature: frame.errState.signature, text: errTextReturn}
+			return ctx.withErrContext(err)
 		}
 		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
 		if err != nil {
-			return Datum{}, flowNone, err
+			return Datum{}, flowNone, casting(err)
 		}
 		// For trigger functions, skip type coercion (return type is "trigger").
 		if frame.trig != nil {
+			if _, _, perr := parseRecordText(v.StringValue()); !v.IsNull() && perr != nil {
+				return Datum{}, flowNone, &ExecError{Code: "42804", Message: "cannot return non-composite value from function returning composite type"}
+			}
 			return v, flowReturn, nil
 		}
 		if frame.record != nil && !r.ReturnsSet {
-			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
+			err := frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
+			if err != nil {
+				err = casting(err)
+			}
+			return NullDatum, flowReturn, err
 		}
 		v, err = assignCoerceBase(v, parameterType(r.ReturnType), s.Pos(), "RETURN", ctx)
 		if err != nil {
-			return Datum{}, flowNone, err
+			return Datum{}, flowNone, casting(err)
 		}
 		return v, flowReturn, nil
 
@@ -2217,7 +2310,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.record != nil {
 			return Datum{}, flowNone, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "wrong record type supplied in RETURN NEXT")
 		}
-		if v, _, err = coerceDomains(ctx, v, r.ReturnType, false, 0); err != nil {
+		if v, err = assignCoerceBase(v, parameterType(r.ReturnType), 0, "RETURN NEXT", ctx); err != nil {
 			return Datum{}, flowNone, err
 		}
 		frame.returnNextRows = append(frame.returnNextRows, v)
@@ -2225,101 +2318,111 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ReturnQueryStmt:
 		// RETURN QUERY SELECT — run query and append all result rows to SETOF accumulator.
-		sql := s.QuerySrc
+		sql, at := s.QuerySrc, sqlStatementContext(s.QuerySrc)
 		var stmts []parser.Stmt
 		var perr error
 		if s.Dynamic != nil {
-			if sql, perr = dynamicSQL(ctx, s.Dynamic, frame); perr != nil {
+			if sql, at, perr = dynamicSQL(ctx, s.Dynamic, frame); perr != nil {
 				return Datum{}, flowNone, perr
 			}
 			chain := ctx.PLpgSQLCommitChain
 			ctx.PLpgSQLCommitChain = nil
 			defer func() { ctx.PLpgSQLCommitChain = chain }()
-			if stmts, perr = parser.Parse(sql); perr != nil {
-				return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
-			}
 		} else {
 			frame.bindCatalog(ctx)
-			if stmts, perr = frame.parse(sql); perr != nil {
-				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
-			}
-		}
-		if len(stmts) == 0 {
-			return Datum{}, flowNone, &ExecError{Code: "42601", Message: "empty query does not return tuples"}
-		}
-		if s.Dynamic == nil {
-			if stmts[0], perr = frame.bindStatement(ctx, stmts[0]); perr != nil {
-				return Datum{}, flowNone, perr
-			}
-		}
-		plan, perr := planNested(ctx, stmts[0])
-		if perr != nil {
-			return Datum{}, flowNone, perr
-		}
-		if tag := noTuplesTag(stmts[0], plan); tag != "" {
-			return Datum{}, flowNone, &ExecError{Code: "42601", Message: tag + " query does not return tuples"}
-		}
-		if frame.record != nil {
-			if perr := frame.record.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); perr != nil {
-				return Datum{}, flowNone, perr
-			}
-		} else if want, have := resultColumnCount(ctx, r), len(columnsOfSchema(plan.Output())); want > 0 && have != want {
-			return Datum{}, flowNone, &ExecError{Code: "42804", Message: "structure of query does not match function result type",
-				Detail: fmt.Sprintf("Number of returned columns (%d) does not match expected column count (%d).", have, want)}
-		}
-		op, perr := buildStatementScoped(plan)
-		if perr != nil {
-			return Datum{}, flowNone, perr
-		}
-		if perr := op.Open(ctx); perr != nil {
-			op.Close()
-			return Datum{}, flowNone, perr
 		}
 		rows := int64(0)
-		for {
-			slot, rerr := op.Next()
-			if rerr == EOF {
-				break
+		perr = ctx.inErrContext(at, func() error {
+			if s.Dynamic != nil {
+				stmts, perr = parser.Parse(sql)
+			} else {
+				stmts, perr = frame.parse(sql)
 			}
-			if rerr != nil {
-				op.Close()
-				return Datum{}, flowNone, rerr
+			if perr != nil {
+				return syntaxError(perr)
 			}
-			if slot == nil {
-				continue
+			if len(stmts) == 0 {
+				return &ExecError{Code: "42601", Message: "empty query does not return tuples"}
 			}
-			rows++
-			row := slot.Row()
+			if s.Dynamic == nil {
+				if stmts[0], perr = frame.bindStatement(ctx, stmts[0]); perr != nil {
+					return perr
+				}
+			}
+			plan, perr := planNested(ctx, stmts[0])
+			if perr != nil {
+				return perr
+			}
+			if tag := noTuplesTag(stmts[0], plan); tag != "" {
+				return &ExecError{Code: "42601", Message: tag + " query does not return tuples"}
+			}
 			if frame.record != nil {
-				if rerr := frame.record.addRow(row); rerr != nil {
-					op.Close()
-					return Datum{}, flowNone, rerr
+				if perr := frame.record.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); perr != nil {
+					return perr
 				}
-				continue
+			} else {
+				result := &recordResult{cols: catalog.RoutineResultColumns(ctxPlanCatalogBase(ctx), r, "", nil)}
+				if err := result.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); err != nil {
+					return err
+				}
 			}
-			row, rerr = coerceOutColumns(ctx, r, row)
-			if rerr != nil {
+			op, perr := buildStatementScoped(plan)
+			if perr != nil {
+				return perr
+			}
+			if perr := op.Open(ctx); perr != nil {
 				op.Close()
-				return Datum{}, flowNone, rerr
+				return perr
 			}
-			if len(row) == 1 && !sqlResultIsRecord(ctx, r, op.Schema()) {
-				v, _, rerr := coerceDomains(ctx, row[0].MaterializeArena(), r.ReturnType, false, 0)
+			for {
+				slot, rerr := op.Next()
+				if rerr == EOF {
+					break
+				}
 				if rerr != nil {
 					op.Close()
-					return Datum{}, flowNone, rerr
+					return rerr
 				}
-				frame.returnNextRows = append(frame.returnNextRows, v)
-			} else if len(row) > 0 {
-				// The row is a record.
-				v, _, rerr := coerceDomains(ctx, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)), r.ReturnType, false, 0)
+				if slot == nil {
+					continue
+				}
+				rows++
+				row := slot.Row()
+				if frame.record != nil {
+					if rerr := frame.record.addRow(row); rerr != nil {
+						op.Close()
+						return rerr
+					}
+					continue
+				}
+				row, rerr = coerceOutColumns(ctx, r, row)
 				if rerr != nil {
 					op.Close()
-					return Datum{}, flowNone, rerr
+					return rerr
 				}
-				frame.returnNextRows = append(frame.returnNextRows, v)
+				if len(row) == 1 && !sqlResultIsRecord(ctx, r, op.Schema()) {
+					v, _, rerr := coerceDomains(ctx, row[0].MaterializeArena(), r.ReturnType, false, 0)
+					if rerr != nil {
+						op.Close()
+						return rerr
+					}
+					frame.returnNextRows = append(frame.returnNextRows, v)
+				} else if len(row) > 0 {
+					// The row is a record.
+					v, _, rerr := coerceDomains(ctx, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)), r.ReturnType, false, 0)
+					if rerr != nil {
+						op.Close()
+						return rerr
+					}
+					frame.returnNextRows = append(frame.returnNextRows, v)
+				}
 			}
+			op.Close()
+			return nil
+		})
+		if perr != nil {
+			return Datum{}, flowNone, perr
 		}
-		op.Close()
 		frame.found, frame.rowCount = rows > 0, rows
 		return Datum{}, flowNone, nil
 
@@ -2334,7 +2437,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ExecuteStmt:
 		// EXECUTE expr [INTO var] [USING ...] — dynamic SQL. M0100-0005.
-		dynSQL, err := dynamicSQL(ctx, s, frame)
+		dynSQL, at, err := dynamicSQL(ctx, s, frame)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2345,87 +2448,91 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		ctx.PLpgSQLCommitChain = nil
 		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		defer hideParams(ctx)()
-		stmts, perr := parser.Parse(dynSQL)
-		if perr != nil {
-			if handled, err := runCompatDDL(ctx, dynSQL); handled {
-				if ee, ok := err.(*ExecError); ok && ee.Context == "" {
-					ee.Context = fmt.Sprintf("SQL statement %q", dynSQL)
-				}
-				return Datum{}, flowNone, err
-			}
-			return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
-		}
-		if len(stmts) == 0 {
-			return Datum{}, flowNone, nil
-		}
-		switch stmts[0].(type) {
-		case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
-			*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
-			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
-			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
-		}
-		if perr := refuseParams(stmts[0], dynSQL); perr != nil {
-			return Datum{}, flowNone, perr
-		}
-		plan, perr := planNested(ctx, stmts[0])
-		if perr != nil {
-			return Datum{}, flowNone, perr
-		}
-		op, perr := buildStatementScoped(plan)
-		if perr != nil {
-			return Datum{}, flowNone, perr
-		}
-		addExecCtx := func(err error) error {
-			if ee, ok := err.(*ExecError); ok && ee.Context == "" {
-				ee.Context = fmt.Sprintf("SQL statement %q", dynSQL)
-			}
-			return err
-		}
-		if perr := op.Open(ctx); perr != nil {
-			op.Close()
-			return Datum{}, flowNone, addExecCtx(perr)
-		}
-		slot, perr := op.Next()
-		// Copy the INTO result datum before the next Next()/Close() so the
-		// pooled slot row is not zeroed underneath us. M0100-0005 fix.
 		var intoRow Row
-		intoSchema := op.Schema()
+		var intoSchema optimizer.Schema
+		var plan optimizer.Node
+		var op Operator
+		var refused error
 		rowCount := 0
-		if slot != nil && perr == nil {
-			row := slot.Row()
-			intoRow = cloneRowOwned(row)
-			if sc := slot.Schema(); len(sc) > 0 {
-				intoSchema = sc
+		if err := ctx.inErrContext(at, func() error {
+			stmts, perr := parser.Parse(dynSQL)
+			if perr != nil {
+				if handled, err := runCompatDDL(ctx, dynSQL); handled {
+					return err
+				}
+				return syntaxError(perr)
 			}
-			rowCount = 1
-			// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
-			// detect a multi-row result (mirrors the SELECT ... INTO STRICT path).
-			if s.Strict {
-				if s2, e2 := op.Next(); e2 == nil && s2 != nil {
-					rowCount = 2
-				} else if e2 != nil && e2 != EOF {
-					perr = e2
+			if len(stmts) == 0 {
+				return nil
+			}
+			switch stmts[0].(type) {
+			case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+				*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
+				*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+				refused = &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
+				return nil
+			}
+			if perr := refuseParams(stmts[0], dynSQL); perr != nil {
+				return perr
+			}
+			plan, perr = planNested(ctx, stmts[0])
+			if perr != nil {
+				return perr
+			}
+			op, perr = buildStatementScoped(plan)
+			if perr != nil {
+				return perr
+			}
+			if perr := op.Open(ctx); perr != nil {
+				op.Close()
+				return perr
+			}
+			slot, perr := op.Next()
+			// Copy the INTO result datum before the next Next()/Close() so the
+			// pooled slot row is not zeroed underneath us. M0100-0005 fix.
+			intoSchema = op.Schema()
+			if slot != nil && perr == nil {
+				row := slot.Row()
+				intoRow = cloneRowOwned(row)
+				if sc := slot.Schema(); len(sc) > 0 {
+					intoSchema = sc
+				}
+				rowCount = 1
+				// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
+				// detect a multi-row result (mirrors the SELECT ... INTO STRICT path).
+				if s.Strict {
+					if s2, e2 := op.Next(); e2 == nil && s2 != nil {
+						rowCount = 2
+					} else if e2 != nil && e2 != EOF {
+						perr = e2
+					}
 				}
 			}
+			// Without INTO, the statement runs to completion and every row counts
+			// (SPI_execute with tcount 0).
+			if s.Into == nil && slot != nil && perr == nil {
+				for {
+					s2, e2 := op.Next()
+					if e2 == EOF || (e2 == nil && s2 == nil) {
+						break
+					}
+					if e2 != nil {
+						perr = e2
+						break
+					}
+					rowCount++
+				}
+			}
+			op.Close()
+			if perr != nil && perr != EOF {
+				return perr
+			}
+			return nil
+		}); err != nil {
+			return Datum{}, flowNone, err
 		}
-		// Without INTO, the statement runs to completion and every row counts
-		// (SPI_execute with tcount 0).
-		if s.Into == nil && slot != nil && perr == nil {
-			for {
-				s2, e2 := op.Next()
-				if e2 == EOF || (e2 == nil && s2 == nil) {
-					break
-				}
-				if e2 != nil {
-					perr = e2
-					break
-				}
-				rowCount++
-			}
-		}
-		op.Close()
-		if perr != nil && perr != EOF {
-			return Datum{}, flowNone, addExecCtx(perr)
+		if op == nil {
+			return Datum{}, flowNone, refused
 		}
 		// exec_stmt_dynexecute sets eval_processed (ROW_COUNT) but not FOUND.
 		frame.rowCount = int64(rowCount)
@@ -2436,10 +2543,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		if s.Strict {
 			if rowCount == 0 {
-				return Datum{}, flowNone, addExecCtx(&ExecError{Code: "P0002", Message: "query returned no rows"})
+				return Datum{}, flowNone, &ExecError{Code: "P0002", Message: "query returned no rows"}
 			}
 			if rowCount > 1 {
-				return Datum{}, flowNone, addExecCtx(&ExecError{Code: "P0003", Message: "query returned more than one row"})
+				return Datum{}, flowNone, &ExecError{Code: "P0003", Message: "query returned more than one row"}
 			}
 		}
 		if s.Into != nil {
@@ -2450,6 +2557,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.SQLStmt:
+		if plpgsqlStmtTypename(s) == "CALL" {
+			return Datum{}, flowNone, execPLpgSQLCall(s.SQL, frame, ctx)
+		}
 		// Execute embedded SQL with trigger OLD/NEW substitution. M0096-0012.
 		n, err := execPLpgSQLEmbeddedSQL(s.SQL, frame, ctx)
 		if err != nil {
@@ -2467,56 +2577,62 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// INTO clause stripped by the parser. M0118-0008 (plpgsql-toast).
 		sql := s.SQL
 		frame.bindCatalog(ctx)
-		stmts, err := frame.parse(sql)
-		if err != nil {
-			return Datum{}, flowNone, &ExecError{Code: "42601", Message: fmt.Sprintf("SELECT INTO query parse error: %v", err)}
-		}
-		if len(stmts) == 0 {
-			return Datum{}, flowNone, nil
-		}
-		if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
-			return Datum{}, flowNone, err
-		}
-		plan, err := planNested(ctx, stmts[0])
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		op, err := buildStatementScoped(plan)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		if err := op.Open(ctx); err != nil {
-			op.Close()
-			return Datum{}, flowNone, err
-		}
-		// Capture the output schema up front so a no-row result can still bind
-		// NULL to the target(s) (PG sets unmatched SELECT INTO targets to NULL).
-		schema := op.Schema()
-		slot, nerr := op.Next()
 		var firstRow Row
+		var schema optimizer.Schema
 		rowCount := 0
-		if slot != nil && (nerr == nil || nerr == EOF) {
-			r0 := slotRow(slot)
-			if r0 != nil && nerr == nil {
-				firstRow = cloneRowOwned(r0)
-				if s := slot.Schema(); len(s) > 0 {
-					schema = s
-				}
-				rowCount = 1
-				// STRICT, and DML RETURNING INTO (implicitly strict about
-				// extra rows), need to know if a second row exists.
-				if s.Strict || s.DML {
-					if s2, e2 := op.Next(); e2 == nil && s2 != nil {
-						rowCount = 2
-					} else if e2 != nil && e2 != EOF {
-						nerr = e2
+		if err := ctx.inErrContext(sqlStatementContext(sql), func() error {
+			stmts, err := frame.parse(sql)
+			if err != nil {
+				return syntaxError(err)
+			}
+			if len(stmts) == 0 {
+				return nil
+			}
+			if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
+				return err
+			}
+			plan, err := planNested(ctx, stmts[0])
+			if err != nil {
+				return err
+			}
+			op, err := buildStatementScoped(plan)
+			if err != nil {
+				return err
+			}
+			if err := op.Open(ctx); err != nil {
+				op.Close()
+				return err
+			}
+			// Capture the output schema up front so a no-row result can still bind
+			// NULL to the target(s) (PG sets unmatched SELECT INTO targets to NULL).
+			schema = op.Schema()
+			slot, nerr := op.Next()
+			if slot != nil && (nerr == nil || nerr == EOF) {
+				r0 := slotRow(slot)
+				if r0 != nil && nerr == nil {
+					firstRow = cloneRowOwned(r0)
+					if s := slot.Schema(); len(s) > 0 {
+						schema = s
+					}
+					rowCount = 1
+					// STRICT, and DML RETURNING INTO (implicitly strict about
+					// extra rows), need to know if a second row exists.
+					if s.Strict || s.DML {
+						if s2, e2 := op.Next(); e2 == nil && s2 != nil {
+							rowCount = 2
+						} else if e2 != nil && e2 != EOF {
+							nerr = e2
+						}
 					}
 				}
 			}
-		}
-		op.Close()
-		if nerr != nil && nerr != EOF {
-			return Datum{}, flowNone, nerr
+			op.Close()
+			if nerr != nil && nerr != EOF {
+				return nerr
+			}
+			return nil
+		}); err != nil {
+			return Datum{}, flowNone, err
 		}
 		if s.Strict && rowCount == 0 {
 			return Datum{}, flowNone, &ExecError{Code: "P0002", Message: "query returned no rows"}
@@ -2536,79 +2652,86 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ForSelectStmt:
 		// FOR rec IN query LOOP ... END LOOP — query cursor loop. M0097-0012.
-		sql := s.SQL
+		sql, at := s.SQL, sqlStatementContext(s.SQL)
 		frame.bindCatalog(ctx)
 		dynamic, restore := s.Execute != nil, func() {}
 		if dynamic {
 			var err error
-			if sql, err = dynamicSQL(ctx, s.Execute, frame); err != nil {
+			if sql, at, err = dynamicSQL(ctx, s.Execute, frame); err != nil {
 				return Datum{}, flowNone, err
 			}
 			restore = hideParams(ctx)
 			defer func() { restore() }()
 		}
-		// Execute the query and collect rows.
-		parse := frame.parse
-		if dynamic {
-			parse = func(sql string) ([]parser.Stmt, error) { return parser.Parse(sql) }
-		}
-		stmts, err := parse(sql)
-		if err != nil {
-			return Datum{}, flowNone, &ExecError{Code: "42601", Message: fmt.Sprintf("FOR query parse error: %v", err)}
-		}
-		if len(stmts) == 0 {
-			return Datum{}, flowNone, nil
-		}
-		if dynamic {
-			if err := refuseParams(stmts[0], sql); err != nil {
-				return Datum{}, flowNone, err
-			}
-		} else if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
-			return Datum{}, flowNone, err
-		}
-		plan, err := planNested(ctx, stmts[0])
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		op, err := buildStatementScoped(plan)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		if err := op.Open(ctx); err != nil {
-			op.Close()
-			return Datum{}, flowNone, err
-		}
-		// Materialize every row up front, then close the operator, before
-		// running any loop-body statement. This mirrors PostgreSQL, where a
-		// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
-		// inside the loop body (the implicit portal is made holdable on
-		// commit), so the loop iterates over the rows fetched at loop start
-		// regardless of DELETE/COMMIT side effects in the body. Streaming row
-		// by row from a live operator would instead see the body's deletes and
-		// truncate the loop after the first iteration. M0118-0008
-		// (plpgsql-toast assign6).
 		type forRow struct {
 			row    Row
 			schema optimizer.Schema
 		}
 		var collected []forRow
-		for {
-			slot, err := op.Next()
-			if err == EOF {
-				break
+		outer := ctx.errContexts
+		if err := ctx.inErrContext(at, func() error {
+			// Execute the query and collect rows.
+			parse := frame.parse
+			if dynamic {
+				parse = func(sql string) ([]parser.Stmt, error) { return parser.Parse(sql) }
 			}
+			stmts, err := parse(sql)
 			if err != nil {
+				return syntaxError(err)
+			}
+			if len(stmts) == 0 {
+				return nil
+			}
+			if dynamic {
+				if err := refuseParams(stmts[0], sql); err != nil {
+					return err
+				}
+			} else if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
+				return err
+			}
+			plan, err := planNested(ctx, stmts[0])
+			if err != nil {
+				return err
+			}
+			ctx.errContexts = outer // rows are fetched through a cursor
+			op, err := buildStatementScoped(plan)
+			if err != nil {
+				return err
+			}
+			if err := op.Open(ctx); err != nil {
 				op.Close()
-				return Datum{}, flowNone, err
+				return err
 			}
-			var fr forRow
-			if slot != nil && slot.Schema() != nil {
-				fr.schema = slot.Schema()
-				fr.row = cloneRowOwned(slotRow(slot))
+			// Materialize every row up front, then close the operator, before
+			// running any loop-body statement. This mirrors PostgreSQL, where a
+			// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
+			// inside the loop body (the implicit portal is made holdable on
+			// commit), so the loop iterates over the rows fetched at loop start
+			// regardless of DELETE/COMMIT side effects in the body. Streaming row
+			// by row from a live operator would instead see the body's deletes and
+			// truncate the loop after the first iteration. M0118-0008
+			// (plpgsql-toast assign6).
+			for {
+				slot, err := op.Next()
+				if err == EOF {
+					break
+				}
+				if err != nil {
+					op.Close()
+					return err
+				}
+				var fr forRow
+				if slot != nil && slot.Schema() != nil {
+					fr.schema = slot.Schema()
+					fr.row = cloneRowOwned(slotRow(slot))
+				}
+				collected = append(collected, fr)
 			}
-			collected = append(collected, fr)
+			op.Close()
+			return nil
+		}); err != nil {
+			return Datum{}, flowNone, err
 		}
-		op.Close()
 		restore()
 		for _, fr := range collected {
 			// Bind row columns to the loop variable.
@@ -2733,9 +2856,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				v = NewStringDatum(frame.caughtErr.Table)
 			case "SCHEMA_NAME":
 				v = NewStringDatum(frame.caughtErr.Schema)
+			case "PG_CONTEXT":
+				v = NewStringDatum(ctx.noticeContext(""))
+			case "PG_EXCEPTION_CONTEXT":
+				v = NewStringDatum(frame.caughtErr.Context)
 			default:
-				// PG_CONTEXT / PG_EXCEPTION_CONTEXT need the PL/pgSQL error
-				// context stack.
 				return Datum{}, flowNone, &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("GET DIAGNOSTICS %s is not supported", it.Item)}
 			}
 			cv, err := plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", it.Target), ctx)
@@ -2928,17 +3053,21 @@ func wrapNeedsSQL(ee *ExecError) error {
 // (bindStatement, M0146-0072); evalScalarSubquery's caller
 // does the same for sq.
 func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, catalog.Type, error) {
-	return evalExprWithCatalog(e, ctx, ctxPlanCatalog(ctx))
+	return evalExprWithCatalog(e, ctx, ctxPlanCatalog(ctx), nil)
 }
 
-// evalExprWithCatalog is evalExprViaSQL with the names in e looked up in cat.
-func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datum, catalog.Type, error) {
+// evalExprWithCatalog is evalExprViaSQL with the names in e looked up in cat. planned, if
+// not nil, is called when the plan is made.
+func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog, planned func()) (Datum, catalog.Type, error) {
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
 	plan, err := planNestedIn(ctx, stmt, func() catalog.Catalog { return cat })
 	if err != nil {
 		return Datum{}, catalog.Type{}, err
+	}
+	if planned != nil {
+		planned()
 	}
 	op, err := buildStatementScoped(plan)
 	if err != nil {
@@ -3125,10 +3254,21 @@ func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 // evalPLpgSQLCond is exec_eval_boolean.
 func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	frame.bindCatalog(ctx)
+	boolean := catalog.Type{Name: "bool"}
+	var v Datum
+	var err error
 	if frame == nil || !optimizer.HasUserCasts(frame.cat) {
-		return evalPLpgSQLExpr(e, frame, ctx)
+		v, err = evalPLpgSQLExpr(e, frame, ctx)
+	} else {
+		v, err = evalPLpgSQLAssigned(e, boolean, frame, ctx, true)
 	}
-	return evalPLpgSQLAssigned(e, catalog.Type{Name: "bool"}, frame, ctx, true)
+	if err != nil || v.IsNull() || v.Kind == KindBool {
+		return v, err
+	}
+	if v.Kind != KindString { // the cast goes through text
+		v = NewStringDatum(castText(ctx, catalog.Type{}, v))
+	}
+	return plpgsqlAssignCoerce(v, boolean, 0, "condition", ctx)
 }
 
 // evalPLpgSQLTyped is evalPLpgSQLExpr with the expression that was evaluated or,
@@ -3143,14 +3283,31 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 		// The subquery's variable references (a WITH clause and its CTE
 		// bodies included) bind to the frame's current values, as PG's
 		// parameters do (M0146-0072).
-		inner, err := frame.bindSelect(ctx, sq.Inner)
-		if err != nil {
-			return Datum{}, nil, t, err
+		src := frame.sources[e]
+		if n := len(sq.Inner.Targets); src.Query && n > 1 {
+			if src.Assign {
+				return Datum{}, nil, t, frame.asQuery(ctx, e, func() error {
+					return &ExecError{Code: "42601", Message: fmt.Sprintf("assignment source returned %d columns", n)}
+				})
+			}
+			return Datum{}, nil, t, ctx.withErrContext(&ExecError{Code: "42601", Message: fmt.Sprintf("query returned %d columns", n), Context: "query: " + src.Text})
 		}
-		bound := *sq
-		bound.Inner = inner
-		sq = &bound
-		d, t, err = evalScalarSubquery(sq, ctx)
+		err := frame.asQuery(ctx, e, func() error {
+			inner, err := frame.bindSelect(ctx, sq.Inner)
+			if err != nil {
+				return err
+			}
+			bound := *sq
+			bound.Inner = inner
+			d, t, err = evalScalarSubquery(&bound, ctx)
+			return err
+		})
+		if src.Query {
+			var ee *ExecError
+			if errors.As(err, &ee) && ee.Code == "21000" && ee.Message == multipleRowsSubquery {
+				err = ctx.withErrContext(&ExecError{Code: "21000", Message: "query returned more than one row", Context: "query: " + src.Text})
+			}
+		}
 		return d, nil, t, err
 	}
 	frame.bindCatalog(ctx)
@@ -3163,18 +3320,27 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 		// PostgreSQL always does. docs/design/m0134-0014-plpgsql-sublink-sql-fallback.md
 		// §Design steps 2/4, M0134-0014c.
 		if errors.Is(err, errPLpgSQLExprNeedsSQL) {
-			bound, err := frame.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}})
-			if err != nil {
-				return Datum{}, nil, t, err
-			}
-			d, t, err = evalExprViaSQL(bound.Targets[0].Expr, ctx)
+			outer := ctx.errContexts
+			err := frame.asQuery(ctx, e, func() error {
+				stmt := &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}}
+				bound, err := frame.bindSelect(ctx, stmt)
+				if err != nil {
+					return err
+				}
+				d, t, err = evalExprWithCatalog(bound.Targets[0].Expr, ctx, ctxPlanCatalog(ctx), func() {
+					if !parser.HasSubquery(stmt) { // exec_eval_simple_expr does without SPI
+						ctx.errContexts = outer
+					}
+				})
+				return err
+			})
 			return d, nil, t, err
 		}
-		return Datum{}, nil, t, err
+		return Datum{}, nil, t, frame.planningError(ctx, e, nil, err)
 	}
 	d, err = evalExpr(pe, frame.values, ctx)
 	if err != nil {
-		return Datum{}, nil, t, err
+		return Datum{}, nil, t, frame.planningError(ctx, e, pe, err)
 	}
 	return d, pe, t, nil
 }
@@ -3183,6 +3349,8 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 // expression, returning the first column of the first row (NULL Datum when the
 // query produces no rows, matching PostgreSQL's scalar-subquery semantics). An
 // error is raised if the subquery returns more than one row. M0118-0008.
+const multipleRowsSubquery = "more than one row returned by a subquery used as an expression"
+
 func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.Type, error) {
 	if sq.Inner == nil {
 		return Datum{}, catalog.Type{}, &ExecError{Code: "42601", Pos: sq.Pos(), Message: "empty subquery in PL/pgSQL expression"}
@@ -3215,7 +3383,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
 	if s2, e2 := op.Next(); e2 == nil && s2 != nil {
-		return Datum{}, catalog.Type{}, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
+		return Datum{}, catalog.Type{}, &ExecError{Code: "21000", Message: multipleRowsSubquery}
 	} else if e2 != nil && e2 != EOF {
 		return Datum{}, catalog.Type{}, e2
 	}
@@ -3465,7 +3633,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				}
 			}
 			if frame.isRecordVar(x.Table) {
-				return nil, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", x.Table, x.Column)}
+				return nil, frame.noField(x.Table, x.Column)
 			}
 			return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("missing FROM-clause entry for table \"%s\"", x.Table)}
 		}
@@ -4117,9 +4285,9 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		return nil, false, nil
 	}
 	ctx.loadPLpgSQL()
-	block, err := parsePLpgSQLBody(r.Body)
+	block, err := compilePLpgSQL(ctx, r, 0)
 	if err != nil {
-		return nil, false, &ExecError{Code: "P0000", Message: fmt.Sprintf("invalid trigger body for %s: %v", r.QualifiedName(), err)}
+		return nil, false, err
 	}
 	restore, cerr := enterRoutineConfig(r, ctx, 0)
 	if cerr != nil {
@@ -4145,13 +4313,11 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	frame.describe(ctx, r, block)
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)
-	// Process DECLARE section.
-	for _, d := range block.Declarations {
-		if err := frame.declare(d, child); err != nil {
-			return nil, false, err
-		}
+	frame.enter(child, r, block)
+	if err := frame.declareAll(child, block); err != nil {
+		return nil, false, err
 	}
-	_, flow, err := executePLpgSQLStmtList(block.Statements, r, frame, child)
+	res, flow, err := executePLpgSQLStmtList(block.Statements, r, frame, child)
 	// Propagate notices accumulated in the trigger child context back to
 	// the outer query context so they are emitted before CommandComplete.
 	// M0096-0012: child.Notices is a separate slice from ctx.Notices because
@@ -4171,13 +4337,41 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		return rebuildNewRowFromFrame(ctx, frame, trig)
 	case flowReturnTriggerNull:
 		return nil, true, nil // NULL = skip the row
-	default:
-		// No explicit RETURN — use OLD for BEFORE DELETE, NEW for others.
-		if strings.ToLower(trig.TGOp) == "delete" {
-			return trig.OldRow, true, nil
+	case flowReturn:
+		if res.IsNull() {
+			return nil, true, nil
 		}
-		return rebuildNewRowFromFrame(ctx, frame, trig)
+		row, err := triggerRow(child, trig.Cols, res)
+		return row, err == nil, child.withErrContext(err)
 	}
+	frame.errState.stmt = nil
+	return nil, false, child.withErrContext(&ExecError{Code: "2F005", Message: "control reached end of trigger procedure without RETURN"})
+}
+
+// triggerRow is the row that a trigger returned as the record v.
+func triggerRow(ctx *Context, cols []catalog.Column, v Datum) (Row, error) {
+	const msg = "returned row structure does not match the structure of the triggering table"
+	fields, nulls, err := parseRecordText(v.StringValue())
+	if err != nil {
+		return nil, err
+	}
+	row, n := make(Row, len(cols)), 0
+	for i, c := range cols {
+		if row[i] = NullDatum; c.Dropped {
+			continue
+		}
+		if n < len(fields) && !nulls[n] {
+			if row[i], err = typedFieldInput(ctx, c.Type, fields[n], 0); err != nil {
+				return nil, err
+			}
+		}
+		n++
+	}
+	if n != len(fields) {
+		return nil, &ExecError{Code: "42804", Message: msg,
+			Detail: fmt.Sprintf("Number of returned columns (%d) does not match expected column count (%d).", len(fields), n)}
+	}
+	return row, nil
 }
 
 // checkDomain checks v as the new value of column i of NEW.
@@ -4219,25 +4413,22 @@ func rebuildNewRowFromFrame(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrig
 	return out, true, nil
 }
 
-// execPLpgSQLEmbeddedSQL executes an embedded SQL statement from a PL/pgSQL
-// body. Trigger OLD.* / NEW.* references are substituted with literal values
-// before parsing. M0096-0012.
 // dynamicSQL is the text that EXECUTE runs, with the values of USING in place of
-// its parameters.
-func dynamicSQL(ctx *Context, s *plpgsql.ExecuteStmt, frame *plpgsqlFrame) (string, error) {
+// its parameters, and the entry of the error context stack for it.
+func dynamicSQL(ctx *Context, s *plpgsql.ExecuteStmt, frame *plpgsqlFrame) (string, *spiContext, error) {
 	query, err := evalPLpgSQLExpr(s.Query, frame, ctx)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if query.IsNull() {
-		return "", &ExecError{Code: "22004", Message: "query string argument of EXECUTE is null"}
+		return "", nil, &ExecError{Code: "22004", Message: "query string argument of EXECUTE is null"}
 	}
 	sql := query.StringValue()
 	using := make([]string, len(s.Using))
 	for i, arg := range s.Using {
 		v, err := evalPLpgSQLExpr(arg, frame, ctx)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		using[i] = plpgsqlFormatDynArg(v)
 		if pe, lerr := lowerPLpgSQLExpr(arg, frame); lerr == nil {
@@ -4246,17 +4437,24 @@ func dynamicSQL(ctx *Context, s *plpgsql.ExecuteStmt, frame *plpgsqlFrame) (stri
 			}
 		}
 	}
-	return replaceParams(sql, using), nil
+	at := sqlStatementContext(sql)
+	sql, at.values = replaceParams(sql, using)
+	return sql, at, nil
 }
+
+// paramValue is a value that stands in a query, up to end, for a parameter that is
+// grown bytes shorter.
+type paramValue struct{ end, grown int }
 
 // replaceParams writes the values in place of $1, ... in sql, but not in a literal, a
 // quoted name or a comment. Text that cannot be read is left to the parser's error.
-func replaceParams(sql string, values []string) string {
+func replaceParams(sql string, values []string) (string, []paramValue) {
 	toks, err := parser.Lex(sql)
 	if err != nil || len(values) == 0 {
-		return sql
+		return sql, nil
 	}
 	var out strings.Builder
+	var placed []paramValue
 	done := 0
 	for _, t := range toks {
 		if t.Kind != parser.TokenParam || t.Pos < done {
@@ -4268,10 +4466,11 @@ func replaceParams(sql string, values []string) string {
 		}
 		if n, err := strconv.Atoi(sql[t.Pos+1 : end]); err == nil && n >= 1 && n <= len(values) {
 			out.WriteString(sql[done:t.Pos] + values[n-1])
+			placed = append(placed, paramValue{out.Len(), len(values[n-1]) - (end - t.Pos)})
 			done = end
 		}
 	}
-	return out.String() + sql[done:]
+	return out.String() + sql[done:], placed
 }
 
 // resultColumnCount is the number of columns of a row of r's result, 0 if it is not
@@ -4361,16 +4560,24 @@ func parseErrorText(err error) string {
 	return msg
 }
 
-func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
+// execPLpgSQLEmbeddedSQL runs the SQL statements of a PL/pgSQL body, and returns the
+// number of rows of the last one.
+func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (n int, err error) {
+	err = ctx.inErrContext(sqlStatementContext(sql), func() (err error) {
+		n, err = runPLpgSQLEmbeddedSQL(sql, frame, ctx)
+		return err
+	})
+	return n, err
+}
+
+func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
 	frame.bindCatalog(ctx)
 	stmts, err := frame.parse(sql)
 	if err != nil {
 		if handled, derr := runCompatDDL(ctx, sql); handled {
 			return 0, derr
 		}
-		ee := scriptExecError(err)
-		ee.Pos = 0 // it counts from the start of sql
-		return 0, ee
+		return 0, syntaxError(err)
 	}
 	if len(stmts) == 0 {
 		return 0, nil
@@ -4693,7 +4900,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		if code == "" {
 			code = "00000"
 		}
-		ctx.SendNotice(severity, code, msg, detail, hint, "")
+		ctx.SendNotice(severity, code, msg, detail, hint, ctx.noticeContext(""))
 		return nil
 	}
 	ctx.AddNoticeFields(code, msg, detail, hint)

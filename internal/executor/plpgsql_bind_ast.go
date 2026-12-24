@@ -139,7 +139,7 @@ func (n *frameNames) param(x *parser.ColumnRef) parser.Expr {
 		return e
 	}
 	if n.err == nil {
-		n.err = &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", table, x.Column)}
+		n.err = n.f.noField(table, x.Column)
 	}
 	return nil
 }
