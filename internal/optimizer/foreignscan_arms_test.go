@@ -43,6 +43,7 @@ var seqScanOnly = map[string]struct {
 	"planner.go:planIsBareSeqScanTree":                 {1, "asks whether an index scan could replace it"},
 	"planner.go:tryPromoteOrderedIndexOnlyScan":        {1, "looks for an index"},
 	"planner.go:isPlainPlan":                          {1, "a foreign table takes all passes"},
+	"plancost.go:DeriveLegacyDisplayCost":             {2, "a foreign scan has the costs of its path"},
 	"tidscan.go:currentRowScans":                      {1, "CURRENT OF is refused for foreign tables"},
 	"epqplan.go:heapScanOf":                            {1, "scans of heaps only"},
 	"reduce_unique_semijoins.go:pulledSemiRhsIsUnique": {1, "looks for a unique index"},
