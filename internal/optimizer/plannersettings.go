@@ -36,6 +36,8 @@ type PlannerSettings struct {
 	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
 	// placeTargets looks at it, the costs do not.
 	FirstRows bool
+	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.
+	Verbose bool
 
 	SeqPageCost       float64
 	RandomPageCost    float64

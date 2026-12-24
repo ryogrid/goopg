@@ -295,12 +295,18 @@ The scan's row keeps its full-width layout; `retrieved_attrs` maps fetched posit
 New `optimizer/targetlist.go` replaces `NodeOutputs`:
 
 ```go
-type OutputEntry struct { Expr Expr; Over Node; Column RelOutput; Junk, Below bool } // Below: computed by the child
-func PlanTargets(root Node, needs *levelNeeds) map[Node][]OutputEntry
+type OutputEntry struct {
+	Column RelOutput // a column of a relation, or
+	Expr   Expr      // an expression over the rows of Over, or a result of Agg or Window
+	Home   Node      // the node that computes it; every node above refers to it
+	...
+}
+func PlanTargets(root Node) map[Node][]OutputEntry
+func EntryOf(n Node, i int) (OutputEntry, bool) // what output column i of n is
 ```
 
-It runs only for EXPLAIN VERBOSE. Costs of planning and execution: `levelNeeds` hangs on the plan's root of each level, nothing
-else. It walks down once with the wanted list and flags, as `create_plan_recurse`:
+It runs only for EXPLAIN VERBOSE and reads only the finished plan; planning and execution cost nothing more.
+A constant that went through an outer join (`Nullable`) is a value of `Home` too, since PostgreSQL has a PlaceHolderVar there. It walks down once with the wanted list and flags, as `create_plan_recurse`:
 
 | Node | List | Child gets |
 |---|---|---|
@@ -318,12 +324,17 @@ append member, sort columns are plain and distinct under LABEL). Sort adds missi
 The number of hash batches is an executor decision in goopg. Use the planner's `numbatches` from the cost of the elected path, as PostgreSQL does.
 
 The executor only formats: `explainOutputNames` becomes a lookup plus `formatExprQual`, for the text, ANALYZE and JSON walkers
-alike. An entry with `Below` and not a column goes into parentheses. The helpers `foreignGroupingOutput`, `lockedOutput`, `explainScanProjectionOutput`,
-`explainAppendMemberOutput`, `explainAggProjectionOutput` and `explainDeparseThroughChildren` go away, one per commit.
+alike. An entry that is not a column goes into parentheses at every node but its `Home`. The helpers `foreignGroupingOutput`, `lockedOutput`, `explainScanProjectionOutput`,
+`explainAppendMemberOutput`, `explainAggProjectionOutput` and `explainDeparseThroughChildren` are still there for plans whose
+lists the walk does not know (UPDATE, DELETE, MERGE, ProjectSet); they go away with P18-7b and P18-10.
 
 Lists the walk must build from the node instead of the schema:
 
-- INSERT: the expressions with `NULL::type` or defaults for missing columns, not the target's column names; `"*VALUES*".column1`.
+- INSERT (`targetlist_dml.go`): the expressions with `NULL::type` or defaults for missing columns, not the target's column names;
+  `"*VALUES*".column1`. `Insert.omitted` has the defaults that the executor computes itself, only under VERBOSE. A SELECT that PostgreSQL would not
+  pull up stays below a `Subquery Scan on "*SELECT*"` (`insert_source.go`), which the executor passes through. Not done: the `Result`
+  above the Append of a UNION ALL (P18-10), and InitPlans, which hang at the ModifyTable in PostgreSQL and at the input here.
+- A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs).
 - UPDATE/DELETE: assigned expressions, then row identity (`(x + 1), ctid`); wholerow for foreign rows with triggers.
 - `UPDATE ... FROM`, `DELETE ... USING` on local tables print two scans without a join. The executor runs its own nested loop there, so
   printing a join would be false. P16-11 replaces it by a planned join; the UPDATE/DELETE lists are therefore written after it (P18-7b), once, for the final node.
@@ -426,9 +437,9 @@ UPDATE/DELETE and RETURNING 44, whole row 20, source of INSERT 19, order or name
 | P18-3 | Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5) | P18-2 | M | `joinpaths*.go`, `createplan*.go`, `plan.go`, `operators_join_agg.go`, `join_nl_stream.go`, `operators_nljoin.go`, merge stream | join tests with each method; `unique` (14) |
 | P18-4 (done, see §6 for what is left to P18-6 and P18-8) | `foreignNeed` filled from resolved references (§6) | — | L | new `levelneeds.go`, `foreignsearch.go`, `foreignjoin.go`, `foreignmodify.go`, resolver | `columns`, `rowmark`; join "all columns of a subquery are fetched"; modify and dmljoin "a subquery in RETURNING ..."; "only the columns of a subquery's table ..." |
 | P18-5 (a done, b open, see §4) | Unused outputs of subqueries and inlined CTEs (§4) | P18-4 | M | `planner.go`, `derivedpullup.go`, `with.go` | `eval_place_test.go`; plan captures reviewed |
-| P18-6 | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
-| P18-7a | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |
-| P18-7b | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |
+| P18-6 (done) | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
+| P18-7a (lists done; the writer for JSON is open) | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |
+| P18-7b (done for one table; a tree with foreign members keeps the lists of `lockedoutput.go`; with FROM or partitions of local tables after P16-11) | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |
 | P18-8 | Reltarget and order handed to the wrapper; repeated group key (§6) | P18-4 | M | `foreignjoin.go`, `foreignupper.go`, `contrib/postgresfdw` | "the columns are in another order" (join, upper), "a repeated grouping key ...", "the columns that only ORDER BY needs ..." |
 | P18-9 | Whole row fetched as a row (§6) | P18-8, P15-12 | M | `contrib/postgresfdw`, `foreignjoin.go`, `executor` foreign scan | `wholerow`; "the columns of a row are fetched, not the row" (join, modify, dmljoin) |
 | P18-10 | Range-table numbers when allocated (§8) | P16-7 | M | `foreignrtable.go`, `rtid_flat_order.go`, `planstate.go` | `rtindex`; "a view's table has another number" (modify, dmljoin) |

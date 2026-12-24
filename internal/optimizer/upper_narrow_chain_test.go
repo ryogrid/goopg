@@ -496,8 +496,10 @@ func TestAncestorActionInventory(t *testing.T) {
 // helpers, so they are not re-pinned here.
 func TestUpperNarrowChainNodeFieldInventory(t *testing.T) {
 	want := map[string][]string{
-		// Rewritten by planRewriteAncestor's *Project arm.
-		"Project": {"Targets"},
+		// Targets is rewritten by planRewriteAncestor's *Project arm. orderBy
+		// stays as it was: only EXPLAIN reads it, and finds the columns by name
+		// (relocated).
+		"Project": {"Targets", "orderBy"},
 		// Rewritten by planRewriteAncestor's *Limit arm. TiesKeys is the one
 		// `enclosingNodeScopeOf`'s Limit arm does NOT enumerate, so the
 		// name-derived keep never saw it and only the positional rewrite here
