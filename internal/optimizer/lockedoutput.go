@@ -202,7 +202,7 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 		case !r.member:
 		case r.target:
 			identity = append(identity, with(r, "tableoid"), with(r, "ctid"))
-			if n.tree.oldRow {
+			if n.tree.oldRow && slices.ContainsFunc(n.tree.List, func(m ModifyMember) bool { return m.Foreign != nil }) {
 				identity = append(identity, r.row)
 			}
 		default:

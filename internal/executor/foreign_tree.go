@@ -117,31 +117,9 @@ func (t *foreignTree) change(ctx *Context, target *catalog.Table, local func(m *
 	if err := t.child.Open(ctx); err != nil {
 		return err
 	}
-	next := t.next
-	if t.collects() {
-		var rows []Row
-		for {
-			row, err := t.next(ctx)
-			if err != nil {
-				return err
-			}
-			if row == nil {
-				break
-			}
-			rows = append(rows, row)
-		}
-		next = func(*Context) (Row, error) {
-			if len(rows) == 0 {
-				return nil, nil
-			}
-			row := rows[0]
-			rows[0], rows = nil, rows[1:]
-			return row, nil
-		}
-	}
 	for {
 		t.row = nil
-		row, err := next(ctx)
+		row, err := t.next(ctx)
 		if err != nil || row == nil {
 			return err
 		}
@@ -175,17 +153,6 @@ func (t *foreignTree) change(ctx *Context, target *catalog.Table, local func(m *
 			return err
 		}
 	}
-}
-
-// collects says that the plan has to be read to its end before the first change:
-// an index cannot be changed while it is read.
-func (t *foreignTree) collects() bool {
-	for _, m := range t.plan.List {
-		if _, ok := m.Scan.(*optimizer.SeqScan); !ok && m.Foreign == nil {
-			return true
-		}
-	}
-	return false
 }
 
 func (t *foreignTree) next(ctx *Context) (Row, error) {
