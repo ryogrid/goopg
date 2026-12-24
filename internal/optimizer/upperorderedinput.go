@@ -62,7 +62,10 @@ package optimizer
 // file makes the seam carry ordering; it does not open that gate. See the
 // ledger row `c07-single-rel-never-reaches-ordered-index-producer`.
 
-import "github.com/goopg/goopg/internal/catalog"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // validatedSearchPathkeys is rule 1 above: the prefix of `keys` that `out`
 // provably supports, in `out`'s own coordinates.
@@ -416,6 +419,13 @@ func inputNodePathkeys(input Node) []PathKey {
 			}
 			renamed = true
 			n = t.Child
+		case *SetOp:
+			// The sorted form of INTERSECT and EXCEPT emits its groups in the
+			// order of its input (create_setop_path).
+			if (t.Op != parser.SetOpIntersect && t.Op != parser.SetOpExcept) || !agrees(t.Output()) {
+				return nil
+			}
+			return deliver(pathkeysForSortKeys(t.MergeKeys))
 		case *DistinctOn:
 			// M0146-0133: a Unique keeps its input's order —
 			// create_upper_unique_path (pathnode.c) sets `pathkeys =

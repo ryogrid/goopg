@@ -403,9 +403,9 @@ func TestCostSetOpIsCostAppendAndCreateSetopPath(t *testing.T) {
 	}
 }
 
-// TestAddSetOpPathsSingleCandidate: goopg's `setOp` has one executor form per
-// node, so the rel gets exactly one candidate — and it is the one matching
-// the node's own form.
+// TestAddSetOpPathsSingleCandidate: a UNION has one executor form per node, so
+// the rel gets exactly one candidate — the one matching the node's own form.
+// EXCEPT has the sorted form too, over a Sort of each input.
 func TestAddSetOpPathsSingleCandidate(t *testing.T) {
 	cp := defaultCostParams()
 	l := upperOrderedInput(1000)
@@ -423,11 +423,18 @@ func TestAddSetOpPathsSingleCandidate(t *testing.T) {
 		sizeSetOpRelFromNode(rel, c.node)
 		lseed := seedPathForNode(rel, l)
 		rseed := seedPathForNode(rel, r)
-		addSetOpPaths(rel, lseed, rseed, c.node, cp)
-		if len(rel.Pathlist) != 1 {
-			t.Fatalf("%s: pathlist holds %d paths, want exactly 1", c.name, len(rel.Pathlist))
+		addSetOpPaths(rel, lseed, rseed, c.node, cp, true)
+		want := 1
+		if c.node.Op == parser.SetOpExcept {
+			want = 2
+		}
+		if len(rel.Pathlist) != want {
+			t.Fatalf("%s: pathlist holds %d paths, want exactly %d", c.name, len(rel.Pathlist), want)
 		}
 		p := rel.Pathlist[0]
+		if p.SetOp != nil && p.SetOp.MergeKeys != nil {
+			p = rel.Pathlist[1]
+		}
 		if p.Kind != PathSetOp || p.SetOp != c.node {
 			t.Fatalf("%s: path is not the node's own PathSetOp", c.name)
 		}
@@ -470,7 +477,14 @@ func TestSetOpRelIsAllocatedPerNode(t *testing.T) {
 	if got.Op != parser.SetOpExcept {
 		t.Fatalf("outer emitted Op = %v, want EXCEPT — the inner node's candidate won the outer node's rel", got.Op)
 	}
-	if got.Left != inner || got.Right != Node(c) {
+	// The inputs are small enough for the sorted form to win.
+	belowSort := func(n Node) Node {
+		if srt, ok := n.(*Sort); ok {
+			return srt.Child
+		}
+		return n
+	}
+	if belowSort(got.Left) != inner || belowSort(got.Right) != Node(c) {
 		t.Fatal("outer branches are not the pre-producer nodes")
 	}
 }
