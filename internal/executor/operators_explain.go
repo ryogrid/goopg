@@ -3946,6 +3946,9 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 				r = "(" + r + ")::text"
 			}
 		}
+		if p.Algo == optimizer.JoinAlgoMerge {
+			l, r = sortedKeyText(k.Left, p.Left, l), sortedKeyText(k.Right, p.Right, r)
+		}
 		parts = append(parts, "("+l+" = "+r+")")
 	}
 	if len(parts) == 0 {
@@ -3955,6 +3958,25 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		return parts[0]
 	}
 	return "(" + strings.Join(parts, " AND ") + ")"
+}
+
+// sortedKeyText puts parentheses around a key that the Sort below a merge join has
+// computed, as get_special_variable does.
+func sortedKeyText(key optimizer.Expr, input optimizer.Node, text string) string {
+	if m, ok := input.(*optimizer.Materialize); ok {
+		input = m.Child
+	}
+	switch key.(type) {
+	case *optimizer.ColumnRef, *optimizer.OuterColumnRef:
+		return text
+	}
+	switch input.(type) {
+	case *optimizer.Sort, *optimizer.IncrementalSort:
+		if !isConstExpr(key) {
+			return "(" + text + ")"
+		}
+	}
+	return text
 }
 
 // formatJoinFilter renders the conjuncts of a join's Predicate that the
@@ -6340,11 +6362,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Operand, reg, qualify) + " IS " + not + what + ")"
 	case *optimizer.IsDistinctFromExpr:
-		op := " IS DISTINCT FROM "
+		text := "(" + formatExprQual(x.Left, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(x.Right, reg, qualify) + ")"
 		if x.Negated {
-			op = " IS NOT DISTINCT FROM "
+			return "(NOT " + text + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + op + formatExprQual(x.Right, reg, qualify) + ")"
+		return text
 	case *optimizer.CaseExpr:
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder

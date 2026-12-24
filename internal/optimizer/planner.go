@@ -11651,7 +11651,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.RowExpr:
 		row := &RowExpr{pos: x.Pos(), Constructor: true}
 		for _, elem := range x.Elems {
@@ -12246,7 +12246,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	}
 	if c, err := resolvedOperands(e, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); c != nil || err != nil {
 		if err != nil {
@@ -21419,7 +21419,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.ArraySubscriptExpr:
 		return subscriptExpr(x, ctx.cat, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) })
 	case *parser.ArrayConstructorExpr:
