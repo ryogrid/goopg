@@ -420,7 +420,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
-- [ ] P17-12 Partitionwise aggregation, full and partial (§9)
+- [x] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
