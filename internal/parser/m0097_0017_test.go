@@ -429,7 +429,7 @@ func TestAlterTypeMultiSubcommandParsing(t *testing.T) {
 	}
 
 	// A single ADD ATTRIBUTE still yields exactly one AttrCmds entry (+ mirror).
-	single, err := parser.Parse(`ALTER TYPE public.mc ADD ATTRIBUTE only int`)
+	single, err := parser.Parse(`ALTER TYPE public.mc ADD ATTRIBUTE "only" int`)
 	if err != nil {
 		t.Fatalf("Parse single: %v", err)
 	}

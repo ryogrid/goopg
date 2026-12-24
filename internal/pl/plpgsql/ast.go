@@ -340,19 +340,16 @@ type ExecuteStmt struct {
 func (e *ExecuteStmt) Pos() int          { return e.pos }
 func (e *ExecuteStmt) plpgsqlStmtNode() {}
 
-// RaiseStmt is `RAISE [level] 'message'`. Level is "notice",
-// "warning", "exception" / "error" (default). NOTICE and WARNING are
-// silently discarded; ERROR/EXCEPTION surfaces an ExecError.
-// M0096-0012.
+// RaiseStmt is `RAISE [level] ...` (pl_gram.y stmt_raise). Level defaults to exception.
 type RaiseStmt struct {
 	pos           int
-	Level         string // "notice", "warning", "error"
-	Msg           string // format string and its arguments (raw text), "" when absent
-	ConditionName string // set when RAISE condition_name (not a level keyword)
-	SQLState      string // set when RAISE SQLSTATE 'xxxxx'
-	// Options are the USING clause's `name = expr` items in source order
-	// (pl_gram.y raise_using); Name is upper-case.
-	Options []RaiseOption
+	Level         string
+	HasFormat     bool
+	Format        string // the message with its % placeholders, as many as Params
+	Params        []parser.Expr
+	ConditionName string // RAISE condition_name
+	SQLState      string // RAISE SQLSTATE 'xxxxx'
+	Options       []RaiseOption
 	// ReRaise marks a bare `RAISE;` (re-throw the error being handled).
 	ReRaise bool
 }
@@ -360,7 +357,7 @@ type RaiseStmt struct {
 // RaiseOption is one `USING name = expr` item of a RAISE statement.
 type RaiseOption struct {
 	Name string // MESSAGE, DETAIL, HINT, ERRCODE, COLUMN, CONSTRAINT, DATATYPE, TABLE, SCHEMA
-	Expr string // expression source text
+	Expr parser.Expr
 }
 
 func (r *RaiseStmt) Pos() int          { return r.pos }

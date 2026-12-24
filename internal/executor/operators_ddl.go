@@ -17107,7 +17107,7 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string) error {
 		return nil
 	}
 	_, err := parsePLpgSQLBody(body)
-	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
+	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" && !se.InExpr {
 		return plpgsqlParseError(se, 0, "")
 	}
 	return nil

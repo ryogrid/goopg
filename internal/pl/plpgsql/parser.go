@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
 // SyntaxError is the typed error returned from Parse on malformed
@@ -16,6 +17,9 @@ type SyntaxError struct {
 	Pos     int
 	Message string
 	Code    string
+	// InExpr is set for an error of the SQL parser in an expression, which may also be
+	// something that only goopg's parser cannot read.
+	InExpr bool
 }
 
 func (e *SyntaxError) Error() string {
@@ -172,7 +176,7 @@ func (p *bodyParser) intoTargets() (targets []string, strict bool, err error) {
 func (p *bodyParser) targetList() (targets []string) {
 	for p.isPLVarNameToken(p.cur()) {
 		name := p.advance().Value
-		for p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." && p.peek(1).Kind == parser.TokenIdent {
+		for p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." && isLabel(p.peek(1)) {
 			p.advance()
 			name += "." + p.advance().Value
 		}
@@ -233,8 +237,42 @@ func (p *bodyParser) errAtCur(format string, args ...interface{}) error {
 	return p.errAt(p.cur().Pos, format, args...)
 }
 
+// isLabel tells whether t can name a field, as every keyword can.
+func isLabel(t parser.Token) bool {
+	return t.Kind == parser.TokenIdent || t.Kind == parser.TokenKeyword
+}
+
 func (p *bodyParser) syntaxErrorAt(t parser.Token) error {
 	return &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("syntax error at or near \"%s\"", t.Value)}
+}
+
+// yyerror is plpgsql_yyerror for the token t.
+func (p *bodyParser) yyerror(t parser.Token, msg string) error {
+	if t.Kind == parser.TokenEOF {
+		return &SyntaxError{Pos: t.Pos, Code: "42601", Message: msg + " at end of input"}
+	}
+	text := t.Value
+	if t.Kind == parser.TokenStringLit {
+		text = "'" + strings.ReplaceAll(text, "'", "''") + "'"
+	}
+	return &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("%s at or near \"%s\"", msg, text)}
+}
+
+// exprError is the error of the SQL parser for the expression that starts at pos.
+func (p *bodyParser) exprError(pos int, ctx string, err error) error {
+	se, ok := err.(*parser.SyntaxError)
+	if !ok {
+		return p.errAt(pos, "%s: %v", ctx, err)
+	}
+	code := se.Code
+	if code == "" {
+		code = "42601"
+	}
+	msg := se.Message
+	if !se.Raw {
+		msg = fmt.Sprintf("syntax error at or near \"%s\"", msg)
+	}
+	return &SyntaxError{Pos: pos, Code: code, Message: msg, InExpr: true}
 }
 
 func (p *bodyParser) acceptKeyword(kw parser.Keyword) bool {
@@ -1038,7 +1076,7 @@ func (p *bodyParser) scanExprTo(ctx string, stop func(parser.Token) bool) (parse
 	}
 	expr, err := parsePLExpr(exprSrc)
 	if err != nil {
-		return nil, p.errAt(exprStart, "%s: %v", ctx, err)
+		return nil, p.exprError(exprStart, ctx, err)
 	}
 	return expr, nil
 }
@@ -1181,7 +1219,7 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 	prefix := nameTok.Value
 	// Consume the '.' then the field identifier.
 	p.advance() // '.'
-	if p.cur().Kind != parser.TokenIdent {
+	if !isLabel(p.cur()) {
 		return nil, p.syntaxErrorAt(p.cur())
 	}
 	field := p.advance().Value
@@ -1413,142 +1451,103 @@ func (p *bodyParser) usingArgs(ends func(parser.Token) bool) (args []parser.Expr
 //
 // Level defaults to EXCEPTION. M0096-0012, M0149-0001h1a2.
 func (p *bodyParser) parseRaise() (*RaiseStmt, error) {
-	pos := p.cur().Pos
-	p.advance() // consume "raise" ident
-	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
+	st := &RaiseStmt{pos: p.cur().Pos, Level: "exception"}
+	p.advance() // RAISE
+	isSym := func(t parser.Token, v string) bool { return t.Kind == parser.TokenSymbol && t.Value == v }
+	isUsing := func(t parser.Token) bool { return isLabel(t) && strings.EqualFold(t.Value, "using") }
+	if isSym(p.cur(), ";") {
 		p.advance()
-		return &RaiseStmt{pos: pos, Level: "exception", ReRaise: true}, nil
+		st.ReRaise = true
+		return st, nil
 	}
-	st := &RaiseStmt{pos: pos, Level: "exception"}
-	isUsing := func(t parser.Token) bool {
-		return (t.Kind == parser.TokenIdent || t.Kind == parser.TokenKeyword) && strings.EqualFold(t.Value, "using")
-	}
-	if t := p.cur(); t.Kind == parser.TokenIdent || t.Kind == parser.TokenKeyword {
-		val := strings.ToLower(t.Value)
-		for _, lvl := range []string{"notice", "warning", "info", "log", "debug", "error", "exception"} {
-			if val == lvl {
-				st.Level = val
-				p.advance()
-				break
-			}
+	if t := p.cur(); isLabel(t) {
+		switch val := strings.ToLower(t.Value); val {
+		case "exception", "warning", "notice", "info", "log", "debug":
+			st.Level = val
+			p.advance()
 		}
 	}
-	// Condition: SQLSTATE 'xxxxx' or a condition name (any word but USING).
-	if t := p.cur(); (t.Kind == parser.TokenIdent || t.Kind == parser.TokenKeyword) && !isUsing(t) {
-		if strings.EqualFold(t.Value, "sqlstate") && p.peek(1).Kind == parser.TokenStringLit {
-			code := p.peek(1).Value
-			if len(code) != 5 || strings.Trim(code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
-				return nil, p.errAtCur("invalid SQLSTATE code")
-			}
-			st.SQLState = code
+	switch t := p.cur(); {
+	case t.Kind == parser.TokenStringLit:
+		st.HasFormat, st.Format = true, t.Value
+		p.advance()
+		if t = p.cur(); !isSym(t, ",") && !isSym(t, ";") && !isUsing(t) {
+			return nil, p.yyerror(t, "syntax error")
+		}
+		for isSym(p.cur(), ",") {
 			p.advance()
+			param, err := p.scanExprTo("RAISE parameter", func(t parser.Token) bool {
+				return isSym(t, ",") || isSym(t, ";") || isUsing(t)
+			})
+			if err != nil {
+				return nil, err
+			}
+			st.Params = append(st.Params, param)
+		}
+	case isUsing(t):
+	case !isLabel(t):
+		return nil, p.yyerror(t, "syntax error")
+	default:
+		p.advance()
+		if strings.EqualFold(t.Value, "sqlstate") {
+			lit := p.cur()
+			if lit.Kind != parser.TokenStringLit {
+				return nil, p.yyerror(lit, "syntax error")
+			}
+			if len(lit.Value) != 5 || strings.Trim(lit.Value, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+				return nil, p.yyerror(lit, "invalid SQLSTATE code")
+			}
+			st.SQLState = lit.Value
 			p.advance()
 		} else {
-			st.ConditionName = strings.ToLower(t.Value)
-			p.advance()
-		}
-	}
-	// The rest up to `;`: an optional format + arguments, then USING.
-	start := p.cur().Pos
-	usingAt, usingEnd := -1, -1
-	depth := 0
-	for {
-		t := p.cur()
-		if t.Kind == parser.TokenEOF {
-			return nil, p.errAtCur("unterminated RAISE statement")
-		}
-		if t.Kind == parser.TokenSymbol {
-			switch t.Value {
-			case "(", "[":
-				depth++
-			case ")", "]":
-				depth--
-			case ";":
-				if depth == 0 {
-					end := t.Pos
-					if usingAt >= 0 {
-						st.Msg = strings.TrimSpace(p.src[start:usingAt])
-						opts, err := parseRaiseOptions(p.src[usingEnd:end])
-						if err != nil {
-							return nil, p.errAt(usingAt, "%s", err.Error())
-						}
-						st.Options = opts
-					} else {
-						st.Msg = strings.TrimSpace(p.src[start:end])
-					}
-					p.advance()
-					if (st.ConditionName != "" || st.SQLState != "") && st.Msg != "" {
-						return nil, p.errAt(start, "syntax error")
-					}
-					return st, nil
-				}
+			st.ConditionName = t.Value
+			if len(errcodes.PLpgSQLConditionCodes(t.Value)) == 0 {
+				return nil, &SyntaxError{Pos: t.Pos, Code: "42704",
+					Message: fmt.Sprintf("unrecognized exception condition \"%s\"", t.Value)}
 			}
 		}
-		if depth == 0 && usingAt < 0 && isUsing(t) {
-			usingAt = t.Pos
-			usingEnd = t.Pos + len(t.Value)
+		if t = p.cur(); !isSym(t, ";") && !isUsing(t) {
+			return nil, p.yyerror(t, "syntax error")
 		}
-		p.advance()
 	}
+	if isUsing(p.cur()) {
+		for more := true; more; more = isSym(p.cur(), ",") {
+			p.advance()
+			t := p.cur()
+			opt := RaiseOption{Name: strings.ToUpper(t.Value)}
+			if !isLabel(t) || !raiseOptionNames[opt.Name] {
+				return nil, p.yyerror(t, "unrecognized RAISE statement option")
+			}
+			p.advance()
+			if t = p.cur(); t.Value != "=" && t.Value != ":=" {
+				return nil, p.yyerror(t, `syntax error, expected "="`)
+			}
+			p.advance()
+			var err error
+			opt.Expr, err = p.scanExprTo("RAISE option", func(t parser.Token) bool { return isSym(t, ",") || isSym(t, ";") })
+			if err != nil {
+				return nil, err
+			}
+			st.Options = append(st.Options, opt)
+		}
+	}
+	p.advance() // ;
+	if st.HasFormat {
+		n := strings.Count(strings.ReplaceAll(st.Format, "%%", ""), "%")
+		if n < len(st.Params) {
+			return nil, &SyntaxError{Pos: st.pos, Code: "42601", Message: "too many parameters specified for RAISE"}
+		}
+		if n > len(st.Params) {
+			return nil, &SyntaxError{Pos: st.pos, Code: "42601", Message: "too few parameters specified for RAISE"}
+		}
+	}
+	return st, nil
 }
 
 // raiseOptionNames is pl_gram.y's option_value keyword set.
 var raiseOptionNames = map[string]bool{
 	"MESSAGE": true, "DETAIL": true, "HINT": true, "ERRCODE": true, "COLUMN": true,
 	"CONSTRAINT": true, "DATATYPE": true, "TABLE": true, "SCHEMA": true,
-}
-
-// parseRaiseOptions splits `name = expr, name := expr, ...` on top-level
-// commas (outside quotes and parentheses).
-func parseRaiseOptions(s string) ([]RaiseOption, error) {
-	var items []string
-	depth, inQ, last := 0, false, 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case inQ:
-			if c == '\'' {
-				inQ = false
-			}
-		case c == '\'':
-			inQ = true
-		case c == '(' || c == '[':
-			depth++
-		case c == ')' || c == ']':
-			depth--
-		case c == ',' && depth == 0:
-			items = append(items, s[last:i])
-			last = i + 1
-		}
-	}
-	items = append(items, s[last:])
-	out := make([]RaiseOption, 0, len(items))
-	for _, it := range items {
-		it = strings.TrimSpace(it)
-		j := 0
-		for j < len(it) && (it[j] == '_' || (it[j] >= 'a' && it[j] <= 'z') || (it[j] >= 'A' && it[j] <= 'Z')) {
-			j++
-		}
-		name := strings.ToUpper(it[:j])
-		if !raiseOptionNames[name] {
-			return nil, fmt.Errorf("unrecognized RAISE statement option \"%s\"", strings.ToLower(it[:j]))
-		}
-		rest := strings.TrimSpace(it[j:])
-		switch {
-		case strings.HasPrefix(rest, ":="):
-			rest = rest[2:]
-		case strings.HasPrefix(rest, "="):
-			rest = rest[1:]
-		default:
-			return nil, fmt.Errorf("syntax error, expected \"=\"")
-		}
-		rest = strings.TrimSpace(rest)
-		if rest == "" {
-			return nil, fmt.Errorf("syntax error")
-		}
-		out = append(out, RaiseOption{Name: name, Expr: rest})
-	}
-	return out, nil
 }
 
 // parseTypeRef captures a SQL type spec — `name` or `schema.name`,
@@ -1683,7 +1682,7 @@ func (p *bodyParser) scanExprToSemicolon(ctx string) (parser.Expr, error) {
 	}
 	expr, err := parsePLExpr(exprSrc)
 	if err != nil {
-		return nil, p.errAt(exprStart, "%s: %v", ctx, err)
+		return nil, p.exprError(exprStart, ctx, err)
 	}
 	return expr, nil
 }

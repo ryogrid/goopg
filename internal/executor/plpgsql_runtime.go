@@ -3079,9 +3079,6 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bo
 	}
 	d, err = evalExpr(pe, frame.values, ctx)
 	if err != nil {
-		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-			ee.Pos = e.Pos()
-		}
 		return Datum{}, t, err
 	}
 	if typed {
@@ -3375,7 +3372,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
 				}
 			}
-			return nil, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "qualified names are not supported in PL/pgSQL expressions in v0"}
+			if frame.isRecordVar(x.Table) {
+				return nil, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", x.Table, x.Column)}
+			}
+			return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("missing FROM-clause entry for table \"%s\"", x.Table)}
 		}
 		idx, ok := frame.lookup(x.Column)
 		if !ok {
@@ -4268,7 +4268,9 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 		if handled, derr := runCompatDDL(ctx, sql); handled {
 			return 0, derr
 		}
-		return 0, &ExecError{Code: "42601", Message: fmt.Sprintf("PL/pgSQL embedded SQL parse error: %v", err)}
+		ee := scriptExecError(err)
+		ee.Pos = 0 // it counts from the start of sql
+		return 0, ee
 	}
 	if len(stmts) == 0 {
 		return 0, nil
@@ -4419,132 +4421,41 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 	return lit + "::" + name
 }
 
-// plpgsqlExtractMsgText extracts the displayable message text from a raw
-// RAISE statement Msg field. The Msg field is the source text captured after
-// the level keyword, e.g. `'hello world'` or `'format %', arg`. This
-// function strips the outer single-quote delimiters from the first string
-// literal. Format argument substitution (replacing `%` with actual values)
-// is not yet implemented — the format-template text is returned as-is.
-// M0096-0012.
-// evalRaiseMsg evaluates a RAISE statement's message field in the plpgsql context.
-// Handles format args: `'fmt %', arg1, arg2` → evaluates each arg, substitutes
-// left-to-right into format (one % per arg; %% → literal %). M0097-0003.
-// cutRaiseUsing returns s up to its first top-level USING keyword, outside
-// quotes and parentheses and on word boundaries.
-func cutRaiseUsing(s string) string {
-	depth, inQuote := 0, false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case inQuote:
-			if c == '\'' {
-				inQuote = false
-			}
-		case c == '\'':
-			inQuote = true
-		case c == '(':
-			depth++
-		case c == ')':
-			depth--
-		case depth == 0 && (c == 'u' || c == 'U') && i+5 <= len(s) && strings.EqualFold(s[i:i+5], "using"):
-			before := i == 0 || !isIdentByte(s[i-1])
-			after := i+5 == len(s) || !isIdentByte(s[i+5])
-			if before && after {
-				return strings.TrimSpace(s[:i])
-			}
-		}
-	}
-	return s
-}
-
-func isIdentByte(c byte) bool {
-	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-}
-
-func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, error) {
-	rawMsg = strings.TrimSpace(rawMsg)
-	if len(rawMsg) == 0 {
-		return rawMsg, nil
-	}
-	if rawMsg[0] != '\'' {
-		return rawMsg, nil // no format template
-	}
-	// Find closing quote of format template.
-	end := 1
-	for end < len(rawMsg) {
-		if rawMsg[end] == '\'' {
-			if end+1 < len(rawMsg) && rawMsg[end+1] == '\'' {
-				end += 2
-				continue
-			}
-			break
-		}
-		end++
-	}
-	fmtTemplate := strings.ReplaceAll(rawMsg[1:end], "''", "'")
-	argsText := strings.TrimSpace(rawMsg[end+1:])
-	if argsText == "" || !strings.HasPrefix(argsText, ",") {
-		return fmtTemplate, nil // no args
-	}
-	argsText = strings.TrimSpace(argsText[1:]) // skip leading comma
-	// The argument list ends at a top-level USING (`RAISE '…', a, b USING
-	// detail = '…'`). Its options were split into the arguments and, once
-	// argument errors stopped being swallowed (M0146-0080), evaluated as
-	// expressions. The USING options are not applied (deferral ledger
-	// 2026-10-07).
-	argsText = cutRaiseUsing(argsText)
-
-	// Split into individual arg expressions on top-level commas.
-	argExprs := splitTopLevelCommas(argsText)
-
-	// Evaluate each arg expression.
-	argVals := make([]string, 0, len(argExprs))
-	for _, ae := range argExprs {
-		ae = strings.TrimSpace(ae)
-		parsed, err := parser.ParseExpr(ae)
-		if err != nil {
-			argVals = append(argVals, "")
+// evalRaiseMsg puts the values of the parameters into the message of a RAISE.
+func evalRaiseMsg(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) (string, error) {
+	var out strings.Builder
+	params := s.Params
+	for i := 0; i < len(s.Format); i++ {
+		if s.Format[i] != '%' {
+			out.WriteByte(s.Format[i])
 			continue
 		}
-		// evalPLpgSQLExpr, not lowerPLpgSQLExpr + evalExpr: an argument
-		// holding a sublink (`(SELECT count(*) FROM r)`) cannot be lowered
-		// and runs as SQL with the frame's variables bound, like any other
-		// PL/pgSQL expression. That lowering failure, and every evaluation
-		// error, used to print as an empty string (M0146-0080). An
-		// evaluation error now aborts the RAISE, as in PG.
-		val, typ, err := evalPLpgSQLTyped(parsed, frame, ctx, false)
+		if strings.HasPrefix(s.Format[i:], "%%") {
+			out.WriteByte('%')
+			i++
+			continue
+		}
+		text, null, err := raiseText(params[0], frame, ctx)
 		if err != nil {
 			return "", err
 		}
-		if val.IsNull() {
-			argVals = append(argVals, "<NULL>")
-			continue
+		if null {
+			text = "<NULL>"
 		}
-		lowered, _ := lowerPLpgSQLExpr(parsed, frame)
-		argVals = append(argVals, raiseDatumText(val, typ, lowered, ctx))
+		out.WriteString(text)
+		params = params[1:]
 	}
+	return out.String(), nil
+}
 
-	// Substitute: each % (not %%) is replaced by the next arg in order.
-	argIdx := 0
-	var result strings.Builder
-	for i := 0; i < len(fmtTemplate); i++ {
-		if fmtTemplate[i] != '%' {
-			result.WriteByte(fmtTemplate[i])
-			continue
-		}
-		if i+1 < len(fmtTemplate) && fmtTemplate[i+1] == '%' {
-			result.WriteByte('%')
-			i++ // consume second %
-			continue
-		}
-		if argIdx < len(argVals) {
-			result.WriteString(argVals[argIdx])
-			argIdx++
-		} else {
-			result.WriteByte('%') // no more args
-		}
+// raiseText evaluates a parameter or an option of a RAISE as text.
+func raiseText(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (text string, null bool, err error) {
+	val, typ, err := evalPLpgSQLTyped(e, frame, ctx, false)
+	if err != nil || val.IsNull() {
+		return "", true, err
 	}
-	return result.String(), nil
+	lowered, _ := lowerPLpgSQLExpr(e, frame)
+	return raiseDatumText(val, typ, lowered, ctx), false, nil
 }
 
 // raiseDatumText renders a RAISE argument / USING option value as text
@@ -4599,27 +4510,21 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		}
 		code, condname = c, s.ConditionName
 	}
-	if s.Msg != "" {
-		m, err := evalRaiseMsg(s.Msg, frame, ctx)
+	if s.HasFormat {
+		m, err := evalRaiseMsg(s, frame, ctx)
 		if err != nil {
 			return err
 		}
 		msg, haveMsg = m, true
 	}
 	for _, o := range s.Options {
-		parsed, err := parser.ParseExpr(o.Expr)
+		text, null, err := raiseText(o.Expr, frame, ctx)
 		if err != nil {
 			return err
 		}
-		val, typ, err := evalPLpgSQLTyped(parsed, frame, ctx, false)
-		if err != nil {
-			return err
-		}
-		if val.IsNull() {
+		if null {
 			return raiseOptionError("22004", "RAISE statement option cannot be null", 0)
 		}
-		lowered, _ := lowerPLpgSQLExpr(parsed, frame)
-		text := raiseDatumText(val, typ, lowered, ctx)
 		dup := raiseOptionError("42601", fmt.Sprintf("RAISE option already specified: %s", o.Name), 0)
 		switch o.Name {
 		case "ERRCODE":
@@ -4658,8 +4563,8 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 			*field = text
 		}
 	}
-	level := strings.ToLower(s.Level)
-	isError := level == "error" || level == "exception"
+	level := s.Level
+	isError := level == "exception"
 	if code == "" && isError {
 		code = "P0001"
 	}

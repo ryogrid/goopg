@@ -2405,7 +2405,7 @@ qualified_name:
 				   whether or not a lookahead was taken. */
 				$$ = qname{parts: []string{$1}, pos: $<p>1}
 			}
-	| qualified_name '.' ColId
+	| qualified_name '.' attr_name
 			{
 				$$ = qname{parts: append($1.parts, $3), pos: $1.pos}
 			}
