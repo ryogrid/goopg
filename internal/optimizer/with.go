@@ -485,7 +485,7 @@ func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps Plann
 	// PostgreSQL allows WITH RECURSIVE CTEs whose bodies don't actually
 	// recurse (no UNION self-reference). In that case, treat the CTE as a
 	// regular non-recursive CTE — plan it directly and register it.
-	if cte.Query.SetOp == nil {
+	if cte.Query.SetOp == nil || countCTEReferences(cte.Query, cte.Name) == 0 {
 		body, err := planSelectWithSettings(cte.Query, cat, ps, scope)
 		if err != nil {
 			return nil, err
