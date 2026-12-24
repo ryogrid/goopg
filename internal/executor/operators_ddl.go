@@ -6449,6 +6449,15 @@ func ctasColumnTypmod(t catalog.Type) []int64 {
 	return append([]int64(nil), t.Args...)
 }
 
+// resultColumnType is the type of a column that is made from a result: an array
+// can be named "text[]" there, a name that the codec keeps for catalogs.
+func resultColumnType(t catalog.Type) catalog.Type {
+	if elem, ok := strings.CutSuffix(t.Name, "[]"); ok {
+		t.Name, t.IsArray = elem, true
+	}
+	return t
+}
+
 // checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
 // a query has given.
 func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
@@ -6530,6 +6539,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	cols := make([]catalog.Column, len(outSchema))
 	for i, sc := range outSchema {
+		sc.Type = resultColumnType(sc.Type)
 		typeName := sc.Type.Name
 		if typeName == "" || typeName == "unknown" {
 			typeName = "text"
@@ -21314,7 +21324,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		if err := o.checkTypeFor(temp, sc.Type.Name); err != nil {
 			return err
 		}
-		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
