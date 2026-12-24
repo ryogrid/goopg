@@ -121,7 +121,7 @@ func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsef
 		return x, nil
 	}
 
-	if st := planStateOf(cat); st != nil && st.uses != nil && !st.viewOwnerSet && !st.inline.resolving && path != parsefunc.PathArrayCoerce {
+	if st := planStateOf(cat); st != nil && st.uses != nil && !st.inView && !st.inline.resolving && path != parsefunc.PathArrayCoerce {
 		st.uses.Casts = append(st.uses.Casts, [2]uint32{c.GetBaseType(from), c.GetBaseType(target)})
 	}
 
@@ -316,6 +316,20 @@ func castTo(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, to uint32, cc par
 	return ApplyCast(cat, c, x, cc)
 }
 
+// castsByUser says whether out, which castTo made of e, is a conversion by a user's cast.
+func castsByUser(cat catalog.Catalog, out, e Expr) bool {
+	if out == e {
+		return false
+	}
+	x, ok := out.(*CastExpr)
+	if !ok || x.Operand != e || x.Elem != nil {
+		return true
+	}
+	c := parsefunc.NewCatalog(cat)
+	_, _, user := c.UserCastPathway(c.TypeOID(catalog.Type{Name: x.TargetType}), typeOrZero(c, e), parsefunc.CoerceImplicit)
+	return user
+}
+
 // castOperands makes the coercions of make_op where an implicit user cast can take part.
 // builtin is false if it did nothing: the operands or the operator are not of that kind.
 func castOperands(cat catalog.Catalog, pos int, name string, args ...Expr) (out []Expr, builtin bool, err error) {
@@ -351,6 +365,10 @@ func castOperands(cat catalog.Catalog, pos int, name string, args ...Expr) (out 
 		if out[i], err = castTo(cat, c, a, declared[i], parsefunc.CoerceImplicit); err != nil {
 			return nil, false, err
 		}
+		builtin = builtin || castsByUser(cat, out[i], a)
+	}
+	if !builtin {
+		return args, false, nil // the analyzer makes the conversions of built-in casts
 	}
 	return out, true, nil
 }
@@ -537,6 +555,7 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 		}
 	}
 	out := make([]Expr, len(es))
+	user := false
 	for i, e := range es {
 		if !c.CanCoerceType(types[i:i+1], []uint32{common}, parsefunc.CoerceImplicit) {
 			return nil, &PlanError{Pos: exprStartPos(e), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
@@ -546,6 +565,10 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 		if out[i], err = castTo(cat, c, e, common, parsefunc.CoerceImplicit); err != nil {
 			return nil, err
 		}
+		user = user || castsByUser(cat, out[i], e)
+	}
+	if !user {
+		return nil, nil
 	}
 	return out, nil
 }
@@ -625,11 +648,12 @@ func castIn(cat catalog.Catalog, x *InExpr) (Expr, error) {
 		if _, row := x.Operand.(*RowExpr); row || len(columns) != 1 || name == "" {
 			return x, nil
 		}
-		in, ok, err := castOperands(cat, x.pos, name, x.Operand, &CaseTestExpr{Type: columns[0].Type})
+		column := &CaseTestExpr{Type: columns[0].Type}
+		in, ok, err := castOperands(cat, x.pos, name, x.Operand, column)
 		if !ok || err != nil {
 			return x, err
 		}
-		if _, plain := in[1].(*CaseTestExpr); !plain {
+		if castsByUser(cat, in[1], column) {
 			return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "a user-defined cast of the result of a subquery in IN, ANY or ALL is not supported",
 				Hint: "Write the cast in the subquery."}
 		}
@@ -660,6 +684,9 @@ func castIn(cat catalog.Catalog, x *InExpr) (Expr, error) {
 			}
 			y.List = []Expr{arr}
 		}
+		if !castsByUser(cat, y.Operand, x.Operand) && !castsByUser(cat, y.List[0], x.List[0]) {
+			return x, nil
+		}
 		return &y, nil
 	}
 	all := append([]Expr{x.Operand}, x.List...)
@@ -676,11 +703,16 @@ func castIn(cat catalog.Catalog, x *InExpr) (Expr, error) {
 	if common := c.SelectCommonType(types); common != 0 && common != parsefunc.RecordOID && c.VerifyCommonType(common, types) {
 		y := *x
 		in := make([]Expr, len(all))
+		user := false
 		for i, e := range all {
 			var err error
 			if in[i], err = castTo(cat, c, e, common, parsefunc.CoerceImplicit); err != nil {
 				return nil, err
 			}
+			user = user || castsByUser(cat, in[i], e)
+		}
+		if !user {
+			return x, nil
 		}
 		y.Operand, y.List = in[0], in[1:]
 		return &y, nil

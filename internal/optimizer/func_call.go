@@ -199,7 +199,7 @@ func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
 	if r.Parallel != "s" && r.Parallel != "r" {
 		st.parallelUnsafe = true
 	}
-	if st.uses != nil && !st.viewOwnerSet && !st.inline.resolving {
+	if st.uses != nil && !st.inView && !st.inline.resolving {
 		st.uses.Routines = append(st.uses.Routines, r.OID)
 	}
 }

@@ -732,7 +732,18 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 	sort.SliceStable(order, func(i, j int) bool { return order[i].depth > order[j].depth })
 	relOf := make(map[*derivedPullupCandidate]*pulledDerivedRel, len(cands))
 	qualOf := make(map[*derivedPullupCandidate]Expr, len(cands))
+	st, uses := planStateOf(cat), (*Uses)(nil)
+	if st != nil {
+		uses = st.uses
+		defer func() { st.uses = uses }()
+	}
 	for _, c := range order {
+		if st != nil {
+			// What the body of a view calls is a use of the view.
+			if st.uses = uses; c.inView() {
+				st.uses = nil
+			}
+		}
 		bodyBindings := make([]rangeBinding, 0, c.bindHi-c.bindLo)
 		for bi := c.bindLo; bi < c.bindHi; bi++ {
 			b := bindings[bi]

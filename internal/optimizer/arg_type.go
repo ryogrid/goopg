@@ -88,6 +88,9 @@ func (a argTyper) expr(e Expr) uint32 {
 		if !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
 			return a.named(x.Plan.Output()[0].Type)
 		}
+		if x.Plan != nil && len(x.Plan.Output()) > 1 {
+			return parsefunc.RecordOID // compared with a row, column by column
+		}
 	case *UnaryOp:
 		switch x.Op {
 		case parser.OpUnaryNeg:

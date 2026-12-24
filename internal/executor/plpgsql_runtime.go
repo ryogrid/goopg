@@ -299,7 +299,8 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 			val = row[i]
 		}
 		if idx, ok := frame.indexByName[colKey]; ok {
-			frame.values[idx] = val
+			// A record takes the types of the row it is assigned.
+			frame.values[idx], frame.types[idx] = val, normalizeCatalogType(sc.Type)
 		} else {
 			_ = frame.add(colKey, sc.Type, val)
 		}
@@ -320,6 +321,9 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 			parts[i] = recordFieldQuote(recordFieldText(ctx, sc.Type, row[i]))
 		}
 		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
+		if sc.Type.IsArray {
+			cf[i].ColType += "[]"
+		}
 	}
 	frame.values[idx] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
 	frame.compositeVarFields[name] = cf
@@ -3295,7 +3299,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								return &optimizer.NullConst{}, nil
 							}
 							typ := declaredFieldType(f)
-							if _, ok := elemInput(nil, typ.Name, fieldVal); ok && !typ.IsArray {
+							if typ.IsArray {
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
+							}
+							if _, ok := elemInput(nil, typ.Name, fieldVal); ok {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
 							}
 							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {

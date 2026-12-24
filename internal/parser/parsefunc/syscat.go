@@ -292,6 +292,19 @@ func (c *Catalog) schemaName(oid uint32) string {
 	return "public"
 }
 
+// informationSchemaDomains are the domains of information_schema.sql.
+var informationSchemaDomains = map[string]struct {
+	base      uint32
+	typmod    int32
+	collation uint32
+}{
+	"cardinal_number": {base: Int4OID, typmod: -1},
+	"character_data":  {base: VarcharOID, typmod: -1, collation: CCollationOID},
+	"sql_identifier":  {base: NameOID, typmod: -1, collation: CCollationOID},
+	"time_stamp":      {base: TimestamptzOID, typmod: 2},
+	"yes_or_no":       {base: VarcharOID, typmod: 3 + 4, collation: CCollationOID},
+}
+
 // Type returns the type's row, or nil.
 func (c *Catalog) Type(oid uint32) *TypeInfo {
 	if t := c.types[oid]; t != nil {
@@ -302,6 +315,18 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	arrayOf := func(elem uint32, name, schema string, coll uint32) *TypeInfo {
 		return &TypeInfo{OID: oid, Name: "_" + name, Schema: schema, Len: -1, Category: 'A', TypType: 'b', Elem: elem, Typmod: -1, Collation: coll, Subscript: 'a'}
+	}
+	if name, ok := catalog.InformationSchemaTypeName(oid); ok {
+		name, isArray := strings.CutSuffix(name, "[]")
+		d := informationSchemaDomains[name]
+		if isArray {
+			elem, _ := catalog.InformationSchemaTypeOID(name)
+			return arrayOf(elem, name, "information_schema", d.collation)
+		}
+		b := c.types[d.base]
+		array, _ := catalog.InformationSchemaTypeOID(name + "[]")
+		return &TypeInfo{OID: oid, Name: name, Schema: "information_schema", Len: b.Len, Category: b.Category, TypType: 'd', Array: array,
+			BaseType: d.base, Typmod: d.typmod, Collation: d.collation, Subscript: '-'}
 	}
 	if e, ok := c.mem.LookupEnumByOID(oid); ok {
 		return &TypeInfo{OID: oid, Name: e.Name, Schema: c.schemaName(e.NamespaceOID), Len: 4, Category: 'E', TypType: 'e', Array: e.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -535,6 +560,12 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	}
 	if ambiguous {
 		return 0
+	}
+	if found == 0 {
+		if isArray {
+			name += "[]"
+		}
+		found, _ = catalog.InformationSchemaTypeOID(name)
 	}
 	return found
 }

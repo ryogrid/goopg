@@ -1,0 +1,11 @@
+create type ct as (a text);
+create cast (text as ct) with inout as implicit;
+do $$ declare fk record; n int; begin for fk in select array['a'] as x, array[1,2] as y limit 1 loop n := array_length(fk.x, 1); raise notice '%', n; n := cardinality(fk.y); raise notice '%', n;  end loop; end $$;
+do $$ declare fk text[] = '{a,b}'; n int; begin  n := array_length(fk, 1); raise notice '%', n; end $$;
+create table za (a text[]); insert into za values ('{a,b}');
+do $$ declare r za; n int; begin select * into r from za; n := array_length(r.a, 1); raise notice '%', n; end $$;
+do $$ declare r record; begin select 1 as x, array[1,2] as y into r; raise notice '% % %', r.x + 1, r.y[2], r; select 'a'::text as x, '{b,c}'::text[] as y into r; raise notice '% % % %', r.x || 'z', r.y[2], r.y || 'd'::text, r; end $$;
+create type rr as (p int, q int[]);
+do $$ declare v rr; begin v.q := array[3,4]; v.p := 1; raise notice '% % %', v.q[1], array_upper(v.q, 1), v; end $$;
+drop cast (text as ct);
+do $$ declare v rr; begin v.q := array[3,4]; v.p := 1; raise notice '% % %', v.q[1], array_upper(v.q, 1), v; end $$;
