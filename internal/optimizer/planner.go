@@ -2529,6 +2529,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// never reads its nullable side; PG plans that side as a dummy rel
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
+	memoizeLaterals(node, cat, plannerSet.costParams())
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {

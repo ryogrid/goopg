@@ -1615,6 +1615,12 @@ func lateralProbeIsPartialProbe(n Node) bool {
 		// rescan, as the fused NLI bitmap probe does (slice 27). PG's Q54
 		// runs this shape: Gather → NL(Parallel Seq Scan item, Append(…)).
 		return paramAppendIsPartialProbe(x)
+	case *Memoize:
+		// Each worker has its own cache.
+		if b, isBitmap := x.Child.(*BitmapHeapScan); isBitmap {
+			return nliBitmapProbeIsPartialProbe(b)
+		}
+		return lateralProbeIsPartialProbe(x.Child)
 	}
 	return false
 }

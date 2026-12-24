@@ -819,8 +819,12 @@ func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costPar
 	if i != nil && i.Kind == PathHashJoin {
 		return nil
 	}
+	var leafQuals []*restrictInfo
+	if i != nil && i.Kind == PathPrebuilt {
+		leafQuals, residual = residual, nil
+	}
 	if innerUnique && (i == nil || i.RequiredOuter == 0 || len(residual) > 0) {
 		return nil
 	}
-	return getMemoizePath(s, outer, o, i, cp)
+	return getMemoizePath(s, outer, o, i, leafQuals, cp)
 }
