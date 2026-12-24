@@ -290,10 +290,7 @@
 -                                       Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
 -                                       Merge Cond: (ft1.c1 = ft2.c1)
 -                                       ->  Sort
-+                                 Merge Cond: (ft2.c1 = ft1.c1)
-+                                 ->  Foreign Scan on public.ft2
-+                                       Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
-+                                       Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
++                                 Merge Cond: (ft1.c1 = ft2.c1)
 +                                 ->  Sort
 +                                       Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
 +                                       Sort Key: ft1.c1
@@ -304,11 +301,15 @@
 -                                                   Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
 -                                                   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
 -                                       ->  Materialize
--                                             Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
++                                             Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
++                                 ->  Materialize
++                                       Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
++                                       ->  Foreign Scan on public.ft2
+                                              Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
 -                                             ->  Foreign Scan on public.ft2
 -                                                   Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
 -                                                   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
-+                                             Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
++                                             Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
                             ->  Sort
                                   Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
                                   Sort Key: ft4.c1
@@ -324,7 +325,7 @@
           ->  Index Scan using local_tbl_pkey on public.local_tbl
                 Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ctid
 -(47 rows)
-+(42 rows)
++(44 rows)
 #### 718 epq,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT * FROM ft1, ft4, ft5, local_tbl WHERE ft1.c1 = ft4.c1 AND ft1.c1 = ft5.c1
@@ -968,42 +969,44 @@
           Output: 'bar'::text, ft2.ctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3
           Relations: ((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
 -         Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r2.c1, r2.c2, r2.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)))) INNER JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) FOR UPDATE OF r1
--         ->  Nested Loop
++         Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r2.c1, r2.c2, r2.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)))) INNER JOIN "S 1"."T 4" r3 ON (((r1.c2 = r3.c1)))) FOR UPDATE OF r1
+          ->  Nested Loop
 -               Output: ft2.ctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3
 -               Join Filter: (ft4.c1 = ft5.c1)
 -               ->  Sort
-+         Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r2.c1, r2.c2, r2.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)))) INNER JOIN "S 1"."T 4" r3 ON (((r1.c2 = r3.c1)))) FOR UPDATE OF r1
-+         ->  Hash Join
 +               Output: 'bar'::text, ft2.ctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3
-+               Hash Cond: (ft5.c1 = ft2.c2)
-+               ->  Foreign Scan on public.ft5
-+                     Output: ft5.*, ft5.c1
-+                     Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
-+               ->  Hash
++               Join Filter: (ft2.c2 = ft5.c1)
++               ->  Nested Loop
                       Output: ft2.ctid, ft2.*, ft2.c2, ft4.*, ft4.c1, ft4.c2, ft4.c3
 -                     Sort Key: ft2.c2
 -                     ->  Hash Join
-+                     ->  Nested Loop
-                            Output: ft2.ctid, ft2.*, ft2.c2, ft4.*, ft4.c1, ft4.c2, ft4.c3
+-                           Output: ft2.ctid, ft2.*, ft2.c2, ft4.*, ft4.c1, ft4.c2, ft4.c3
 -                           Hash Cond: (ft2.c2 = ft4.c1)
-+                           Join Filter: (ft2.c2 = ft4.c1)
-                            ->  Foreign Scan on public.ft2
-                                  Output: ft2.ctid, ft2.*, ft2.c2
+-                           ->  Foreign Scan on public.ft2
+-                                 Output: ft2.ctid, ft2.*, ft2.c2
 -                                 Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) FOR UPDATE
 -                           ->  Hash
-+                                 Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) ORDER BY c2 ASC NULLS LAST FOR UPDATE
-+                           ->  Materialize
++                     Join Filter: (ft2.c2 = ft4.c1)
++                     ->  Foreign Scan on public.ft2
++                           Output: ft2.ctid, ft2.*, ft2.c2
++                           Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) FOR UPDATE
++                     ->  Materialize
++                           Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
++                           ->  Foreign Scan on public.ft4
                                   Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
-                                  ->  Foreign Scan on public.ft4
-                                        Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
-                                        Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+-                                 ->  Foreign Scan on public.ft4
+-                                       Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
+-                                       Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
 -               ->  Materialize
--                     Output: ft5.*, ft5.c1
++                                 Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
++               ->  Foreign Scan on public.ft5
+                      Output: ft5.*, ft5.c1
 -                     ->  Foreign Scan on public.ft5
 -                           Output: ft5.*, ft5.c1
 -                           Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
 -(29 rows)
-+(26 rows)
++                     Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
++(24 rows)
 #### 1562 order
 #   UPDATE ft2 SET c3 = 'bar'
 #     FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)
@@ -1023,24 +1026,17 @@
           Remote SQL: SELECT r1.c2, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")) AND ((r1."C 1" > 1000)))) FOR UPDATE OF r1
           ->  Hash Join
 -               Output: d.c2, d.ctid, d.*, t.*
--               Hash Cond: (d.c1 = t.c1)
--               ->  Foreign Scan on public.ft2 d
--                     Output: d.c2, d.ctid, d.*, d.c1
--                     Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1000)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
--               ->  Hash
 +               Output: (CASE WHEN (random() >= '0'::double precision) THEN d.c2 ELSE 0 END), d.ctid, d.*, t.*
-+               Hash Cond: (t.c1 = d.c1)
-+               ->  Foreign Scan on public.ft2 t
-                      Output: t.*, t.c1
--                     ->  Foreign Scan on public.ft2 t
--                           Output: t.*, t.c1
--                           Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
-+                     Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
-+               ->  Hash
+                Hash Cond: (d.c1 = t.c1)
+                ->  Foreign Scan on public.ft2 d
+-                     Output: d.c2, d.ctid, d.*, d.c1
 +                     Output: d.ctid, d.*, d.c1, d.c2
-+                     ->  Foreign Scan on public.ft2 d
-+                           Output: d.ctid, d.*, d.c1, d.c2
-+                           Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1000)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
+                      Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1000)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
+                ->  Hash
+                      Output: t.*, t.c1
+                      ->  Foreign Scan on public.ft2 t
+                            Output: t.*, t.c1
+                            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
  (17 rows)
 #### 1613 cte,output
 # EXPLAIN (verbose, costs off)
