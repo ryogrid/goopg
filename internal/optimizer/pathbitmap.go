@@ -957,7 +957,8 @@ func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
 
 // bitmapConstKey is a bound the bitmap producers take: a literal, an
 // explicitly cast integer literal (`tenthous > 5000::int8`, a Const of the
-// cast's type in PG, M0148-0001c3a6 (i)), or the output of an InitPlan.
+// cast's type in PG, M0148-0001c3a6 (i)), an array literal, or the output of an
+// InitPlan.
 func bitmapConstKey(e Expr) bool {
 	if isConstExpr(e) {
 		return true
@@ -967,6 +968,9 @@ func bitmapConstKey(e Expr) bool {
 	}
 	if c, isCast := e.(*CastExpr); isCast && c.Compared {
 		return isConstExpr(c.Operand)
+	}
+	if _, ok := arrayCastLiteral(e); ok {
+		return true
 	}
 	_, ok := integerCastLiteral(e)
 	return ok
