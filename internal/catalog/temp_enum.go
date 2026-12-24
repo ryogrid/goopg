@@ -80,10 +80,22 @@ func (c *InMemory) callerTempEnumKeyLocked(dbOid uint32, lowerName string) strin
 	}
 	for key, et := range c.enumTypes {
 		if et.TempOwner != "" && et.Name == lowerName && et.DBOid == dbOid && visibleTempEnum(et) {
+			if c.permanentTypeLocked(enumKey(dbOid, lowerName)) {
+				return ""
+			}
 			return key
 		}
 	}
 	return ""
+}
+
+// callerEnumKeyLocked is the registry key of the enum that name means for the
+// calling backend. Caller holds c.mu.
+func (c *InMemory) callerEnumKeyLocked(dbOid uint32, name string) string {
+	if k := c.callerTempEnumKeyLocked(dbOid, strings.ToLower(name)); k != "" {
+		return k
+	}
+	return enumKey(dbOid, name)
 }
 
 // dropSessionTempEnumsLocked removes owner's temp enums (backend exit).

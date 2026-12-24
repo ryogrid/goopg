@@ -347,57 +347,25 @@ func TestExtendedProtocolCompatNoopGrantRevokeSecurityLabelUnreachable(t *testin
 	}
 }
 
-// TestExtendedProtocolCompatNoopCommentOnMalformed pins the one GRANT/
-// REVOKE/COMMENT ON/SECURITY LABEL sub-case that genuinely reaches
-// compatNoopCommandTag's fallback via a single well-formed statement (see
-// TestExtendedProtocolCompatNoopGrantRevokeSecurityLabelUnreachable's
-// finding that the other three never do): `COMMENT ON <supported-kind>`
-// with the required name/target omitted. parseCommentOnTail
-// (internal/parser/parser.go) returns a genuine parse error for a
-// truncated clause of a *supported* ObjKind (TABLE/INDEX/COLUMN/
-// CONSTRAINT/TRIGGER/...) — unlike an *unsupported* ObjKind, which is
-// accepted as a silent CompatNoopStmt no-op by design (M0097-0023) — so
-// `COMMENT ON TABLE` with no table name is the one input that actually
-// drives compatNoopCommandTag's "comment on " branch and therefore
-// tryCompatNoopExtended. Confirms extended-protocol parity with the
-// simple-query path's existing (silent-absorption) behavior for this
-// malformed input, matching loop #86's actual shared-mechanism goal.
-func TestExtendedProtocolCompatNoopCommentOnMalformed(t *testing.T) {
-	const malformed = "COMMENT ON TABLE"
-	if _, err := parser.Parse(malformed); err == nil {
-		t.Fatalf("parser.Parse(%q) succeeded; want a parse error (precondition for reaching compatNoopCommandTag)", malformed)
-	}
-	if tag, ok := compatNoopCommandTag(malformed); !ok || tag != "COMMENT" {
-		t.Fatalf("compatNoopCommandTag(%q) = (%q, %v); want (\"COMMENT\", true)", malformed, tag, ok)
-	}
-
+// TestMalformedCommentOnIsSyntaxError: both protocols used to answer COMMENT
+// to a COMMENT ON that the grammar rejects.
+func TestMalformedCommentOnIsSyntaxError(t *testing.T) {
 	addr, _, stop := startCopyExecServer(t)
 	defer stop()
-	conn := dialAndCompleteDB(t, addr, "postgres")
-	defer conn.Close()
-
-	frames := extendedExec(t, conn, "cotm", malformed)
-	tag, errPayload := commandCompleteTag(t, frames)
-	if errPayload != "" {
-		t.Fatalf("COMMENT ON TABLE (no name), extended protocol: unexpected ErrorResponse: %s", errPayload)
-	}
-	if tag != "COMMENT" {
-		t.Fatalf("COMMENT ON TABLE (no name), extended protocol: CommandComplete tag=%q, want %q", tag, "COMMENT")
-	}
-
-	// Simple-query path: same statement must be absorbed identically.
-	conn2 := dialAndCompleteDB(t, addr, "postgres")
-	defer conn2.Close()
-	if err := sendSimpleQuery(conn2, []byte(malformed)); err != nil {
-		t.Fatalf("send COMMENT ON TABLE (no name): %v", err)
-	}
-	frames = readUntilReady(t, conn2)
-	tag, errPayload = commandCompleteTag(t, frames)
-	if errPayload != "" {
-		t.Fatalf("COMMENT ON TABLE (no name), simple-query: unexpected ErrorResponse: %s", errPayload)
-	}
-	if tag != "COMMENT" {
-		t.Fatalf("COMMENT ON TABLE (no name), simple-query: CommandComplete tag=%q, want %q", tag, "COMMENT")
+	for _, malformed := range []string{"COMMENT ON TABLE", "COMMENT ON foo x IS 'y'"} {
+		conn := dialAndCompleteDB(t, addr, "postgres")
+		defer conn.Close()
+		if tag, errPayload := commandCompleteTag(t, extendedExec(t, conn, "cotm", malformed)); !strings.Contains(errPayload, "42601") {
+			t.Errorf("%s, extended protocol: tag %q, error %q; want a syntax error", malformed, tag, errPayload)
+		}
+		conn2 := dialAndCompleteDB(t, addr, "postgres")
+		defer conn2.Close()
+		if err := sendSimpleQuery(conn2, []byte(malformed)); err != nil {
+			t.Fatal(err)
+		}
+		if tag, errPayload := commandCompleteTag(t, readUntilReady(t, conn2)); !strings.Contains(errPayload, "42601") {
+			t.Errorf("%s, simple query: tag %q, error %q; want a syntax error", malformed, tag, errPayload)
+		}
 	}
 }
 

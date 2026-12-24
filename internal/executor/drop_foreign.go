@@ -182,11 +182,9 @@ func (d *foreignDDL) dropMembership(class, oid uint32) {
 }
 
 // forget removes the comment and the ACL of a dropped object.
-func (d *foreignDDL) forget(class, oid uint32) {
-	if _, ok := d.im.GetComment(class, oid, 0, commentDBOid(d.ctx)); ok {
-		d.im.SetComment(class, oid, 0, "", commentDBOid(d.ctx))
-	}
+func (d *foreignDDL) forget(class, oid uint32) error {
 	d.im.ForgetACL(catalog.ObjectACLKey(d.dbOid, oid))
+	return setComment(d.ctx, class, oid, 0, "")
 }
 
 func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) *dropObject {
@@ -204,8 +202,7 @@ func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) 
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgFdwRelOID, f.OID)
-			d.forget(pgFdwRelOID, f.OID)
-			return nil
+			return d.forget(pgFdwRelOID, f.OID)
 		}}
 }
 
@@ -227,8 +224,7 @@ func (d *foreignDDL) dropServerObject(o *ddlOp, srv *catalog.ForeignServer) *dro
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgForeignServerRelOID, srv.OID)
-			d.forget(pgForeignServerRelOID, srv.OID)
-			return nil
+			return d.forget(pgForeignServerRelOID, srv.OID)
 		}}
 }
 
@@ -271,7 +267,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				out = append(out, &dropObject{class: depClassType, oid: tbl.RowTypeOID, desc: "type " + d.qualified(tbl.Schema, tbl.Name), auto: true,
 					deps: func() []*dropObject { return row }})
 			}
-			for _, r := range functionsDependingOnTable(d.im, name) {
+			for _, r := range functionsDependingOnTable(d.im, d.dbOid, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
 			for _, seq := range ownedSequences(d.im, tbl.OID, "", d.dbOid) {
@@ -320,6 +316,12 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 				}
 			}
 			out = append(out, d.baseTypesUsing(o, r.OID)...)
+			for _, c := range d.im.ListCasts(d.dbOid) {
+				if c.FuncOID == r.OID {
+					out = append(out, &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
+						drop: func() error { return dropCast(d.ctx, d.im, c) }})
+				}
+			}
 			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
@@ -332,7 +334,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 // dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger or type uses. The function itself is left to the caller.
+// wrapper's handler or validator, or that a trigger, a type or a cast uses. The function itself is left to the caller.
 func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
@@ -340,7 +342,7 @@ func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBeha
 	}
 	fn := d.dropFunctionObject(o, r)
 	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool {
-		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != depClassType
+		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != depClassType && dep.class != pgCastClassOID
 	})
 	if len(wrappers) == 0 {
 		return nil
@@ -439,24 +441,6 @@ func inheritedChildDesc(ctx *Context, child *catalog.Table) string {
 	named := *child
 	named.Name = dropCascadeObjectName(parser.ObjectName{Schema: child.Schema, Name: child.Name}, ctx)
 	return relationDependencyDesc(&named)
-}
-
-// dropFunctionTarget is the one function a DROP FUNCTION means, or nil.
-func dropFunctionTarget(rs *catalog.Routines, s *parser.DropFunctionStmt, dbOid uint32) *catalog.Routine {
-	if s.Args == nil {
-		if found := rs.LookupByName(s.Name, dbOid); len(found) == 1 {
-			return found[0]
-		}
-		return nil
-	}
-	argTypes := make([]catalog.Type, len(s.Args))
-	for i, a := range s.Args {
-		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-	}
-	if r, ok := rs.LookupWithArgModes(s.Name, argTypes, funcArgModes(s.Args), dbOid); ok {
-		return r
-	}
-	return nil
 }
 
 // revokeAll takes away every privilege the roles have on an object of this

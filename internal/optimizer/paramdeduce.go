@@ -79,7 +79,7 @@ func deduceNode(t ParamTyper, n Expr) {
 		settle(x.Operand, boolean)
 		return
 	case *BinaryOp:
-		if l, ok := x.Left.(*RowExpr); ok {
+		if l, ok := RowConstructor(x.Left); ok {
 			deduceRow(t, x.Op, l, x.Right)
 			return
 		}
@@ -179,7 +179,7 @@ func anyOpen(t ParamTyper, slots []exprSlot) bool {
 
 // deduceRow is make_row_comparison_op: one operator per pair.
 func deduceRow(t ParamTyper, op parser.OpCode, l *RowExpr, right Expr) {
-	r, ok := right.(*RowExpr)
+	r, ok := RowConstructor(right)
 	if !ok || len(l.Elems) != len(r.Elems) {
 		return
 	}

@@ -51,6 +51,10 @@ type ddlOp struct {
 	// heap scan saw — heapam_index_build_range_scan's return value, which
 	// index_update_stats publishes as the heap's reltuples.
 	buildHeapTuples float64
+	// foundRoutines remembers lookupFuncWithArgs' answers for one statement.
+	foundRoutines map[routineName]foundRoutine
+	// addedSchema has the names that qualifyNames gave a schema.
+	addedSchema map[string]bool
 	// pendingDropShadow carries the table a CREATE displaced by overwriting a
 	// same-transaction deferred-DROP's still-present catalog slot
 	// (M0134-0023). Set by execCreateTable right after
@@ -145,32 +149,84 @@ func (o *ddlOp) checkCreationNamespace() error {
 		schema = s.Name.Schema
 	case *parser.CreateTypeStmt:
 		schema = s.Schema
+		if err := o.refuseTempTypeName(schema, s.Name); err != nil {
+			return err
+		}
 	case *parser.CreateDomainStmt:
 		schema = s.Schema
+		if err := o.refuseTempTypeName(schema, s.Name); err != nil {
+			return err
+		}
+	case *parser.CreateAggregateStmt:
+		if isTempSchemaName(s.Name.Schema) {
+			schema = s.Name.Schema
+		}
+	case *parser.CreateCollationStmt:
+		return refuseTempSchema("collations", s.Name.Schema)
+	case *parser.CreateOpClassStmt:
+		return refuseTempSchema("operator classes", s.Schema)
+	case *parser.CreateStatisticsStmt:
+		return refuseTempSchema("statistics objects", s.Name.Schema)
+	case *parser.CompatNoopStmt:
+		switch s.ObjType {
+		case "conversion", "operator family", "text search dictionary", "text search configuration", "text search parser", "text search template":
+			if strings.HasPrefix(s.Tag, "CREATE ") {
+				return refuseTempSchema(s.ObjType+" objects", s.ObjName.Schema)
+			}
+		}
 	}
 	return o.requireSchema(schema, pos)
 }
 
-// placeNewObject gives the unqualified name of a new type or aggregate the
-// schema that new objects go to (QualifiedNameGetCreationNamespace). The
-// statement stays as it is: a cached plan may run again under another
-// search_path. Collations, conversions and text search objects still go to
-// public, since their lookup knows no search_path.
+// placeNewObject gives the name of a new type, domain, aggregate or routine the
+// schema that the object goes to (QualifiedNameGetCreationNamespace): the
+// session's temporary schema by its real name, or for a type or aggregate
+// without a schema the first of the search path. The statement stays as it is:
+// a cached plan may run again under another search_path. Collations,
+// conversions and text search objects still go to public, since their lookup
+// knows no search_path.
 func (o *ddlOp) placeNewObject() {
-	schema := currentWritableSchema(o.ctx)
 	im, ok := underlyingInMemory(o.ctx.Catalog)
-	if !ok || schema == "public" || isTempSchemaName(schema) || im.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
+	if !ok {
 		return
+	}
+	first := currentWritableSchema(o.ctx)
+	if !isTempSchemaName(first) && (first == "public" || im.SchemaOID(first, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0) {
+		first = ""
+	}
+	place := func(schema string, always bool) (string, bool) {
+		if schema == "" && (always || isTempSchemaName(first)) {
+			schema = first
+		}
+		if o.isOwnTempSchema(schema) {
+			schema = catalog.TempSchemaName(sessionTempOwner(o.ctx))
+		}
+		return schema, schema != ""
 	}
 	var placed parser.Stmt
 	switch s := o.plan.Stmt.(type) {
 	case *parser.CreateTypeStmt:
-		if s.Schema == "" {
+		if schema, ok := place(s.Schema, true); ok {
 			c := *s
 			c.Schema, placed = schema, &c
 		}
 	case *parser.CreateAggregateStmt:
-		if s.Name.Schema == "" {
+		if schema, ok := place(s.Name.Schema, true); ok {
+			c := *s
+			c.Name.Schema, placed = schema, &c
+		}
+	case *parser.CreateDomainStmt:
+		if schema, ok := place(s.Schema, false); ok {
+			c := *s
+			c.Schema, placed = schema, &c
+		}
+	case *parser.CreateFunctionStmt:
+		if schema, ok := place(s.Name.Schema, false); ok {
+			c := *s
+			c.Name.Schema, placed = schema, &c
+		}
+	case *parser.CreateProcedureStmt:
+		if schema, ok := place(s.Name.Schema, false); ok {
 			c := *s
 			c.Name.Schema, placed = schema, &c
 		}
@@ -179,6 +235,27 @@ func (o *ddlOp) placeNewObject() {
 		plan := *o.plan
 		plan.Stmt = placed
 		o.plan = &plan
+	}
+}
+
+// makeTempSchema makes the session's temporary schema when the statement
+// creates something in it; the right to do so has been checked.
+func (o *ddlOp) makeTempSchema() {
+	schema := ""
+	switch s := o.plan.Stmt.(type) {
+	case *parser.CreateTypeStmt:
+		schema = s.Schema
+	case *parser.CreateAggregateStmt:
+		schema = s.Name.Schema
+	case *parser.CreateDomainStmt:
+		schema = s.Schema
+	case *parser.CreateFunctionStmt:
+		schema = s.Name.Schema
+	case *parser.CreateProcedureStmt:
+		schema = s.Name.Schema
+	}
+	if o.isOwnTempSchema(schema) {
+		o.tempSchema()
 	}
 }
 
@@ -225,6 +302,8 @@ func (o *ddlOp) noteTempNamespaceAccess() {
 		temp = isTempSchemaName(s.Schema)
 	case *parser.CreateDomainStmt:
 		temp = isTempSchemaName(s.Schema)
+	case *parser.CreateAggregateStmt:
+		temp = isTempSchemaName(s.Name.Schema)
 	case *parser.CompatNoopStmt:
 		temp = isTempSchemaName(s.ObjName.Schema)
 	case *parser.DropFunctionStmt:
@@ -286,7 +365,15 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
 	}
 	defer forgetDomains(o.ctx)
-	return o.execute()
+	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	slot, err := o.execute()
+	if err == nil {
+		err = o.deleteCommentsOfDropped()
+	}
+	if err == nil {
+		err = keepOldDefinitions()
+	}
+	return slot, err
 }
 
 func (o *ddlOp) execute() (TupleSlot, error) {
@@ -302,9 +389,18 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, err
 	}
 	o.placeNewObject()
+	if stmt, err := o.qualifyNames(o.plan.Stmt); err != nil || stmt == nil {
+		return nil, err
+	} else if stmt != o.plan.Stmt {
+		// The plan may be a cached one.
+		plan := *o.plan
+		plan.Stmt = stmt
+		o.plan = &plan
+	}
 	if err := o.checkDDLPermissions(o.plan.Stmt); err != nil {
 		return nil, err
 	}
+	o.makeTempSchema()
 	o.noteTempNamespaceAccess()
 	if err := o.checkDropsNoMember(o.plan.Stmt); err != nil {
 		return nil, err
@@ -388,11 +484,11 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	case *parser.AlterFunctionStmt:
 		return nil, o.execAlterFunction(s)
 	case *parser.DropFunctionStmt:
-		return nil, o.execDropFunction(s)
+		return nil, o.dropRoutines("function", append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...), s.IfExists, s.Behavior)
 	case *parser.CreateProcedureStmt:
 		return nil, o.execCreateProcedure(s)
 	case *parser.DropProcedureStmt:
-		return nil, o.execDropProcedure(s)
+		return nil, o.dropRoutines(cmp.Or(s.ObjKind, "procedure"), append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...), s.IfExists, s.Behavior)
 	case *parser.CreateTriggerStmt:
 		return nil, o.execCreateTrigger(s)
 	case *parser.CreatePolicyStmt:
@@ -653,6 +749,9 @@ func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
 	// emit RM_TBLSPC XLOG_TBLSPC_DROP for the directory removal. A restart's
 	// pg_tablespace heap reload skips the now-dead row, so the drop persists.
 	deleteTablespaceCatalogRow(o.ctx, oid)
+	if err := setComment(o.ctx, pgTablespaceClassOID, oid, 0, ""); err != nil {
+		return err
+	}
 	deleteShdependRowsForObject(o.ctx, pgTablespaceClassID, oid)
 	if o.ctx.WAL != nil {
 		rec, encErr := xlog.EncodeTblspcDropPG(oid, o.ctx.Tx.XID)
@@ -2991,15 +3090,23 @@ func (o *ddlOp) execCreateEventTrigger(s *parser.CreateEventTriggerStmt) error {
 			return err
 		}
 	}
-	funcOID, ok := resolveEventTriggerFunc(o.ctx.Catalog, s.FuncName)
-	if !ok {
-		return &ExecError{Code: "42883", Pos: s.Pos(), Message: fmt.Sprintf("function %s() does not exist", s.FuncName.String())}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if _, exists := im.LookupEventTrigger(s.Name); exists {
+			return &ExecError{Code: "42710", Message: fmt.Sprintf("event trigger \"%s\" already exists", s.Name)}
+		}
+	}
+	fn, err := functionNamed(o.ctx, s.FuncName)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(fn.ReturnType.Name, "event_trigger") {
+		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type event_trigger", s.FuncName.String())}
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "CREATE EVENT TRIGGER requires the in-memory catalog"}
 	}
-	et, err := im.RegisterEventTrigger(s.Name, s.Event, o.currentDDLOwnerOID(), funcOID, s.Tags)
+	et, err := im.RegisterEventTrigger(s.Name, s.Event, o.currentDDLOwnerOID(), fn.OID, s.Tags)
 	if err != nil {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -3122,7 +3229,7 @@ func (o *ddlOp) execCreateAccessMethod(s *parser.CreateAccessMethodStmt) error {
 	if rs == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE ACCESS METHOD requires routine registry"}
 	}
-	handlerOID, err := resolveAccessMethodHandlerFunc(rs, s.HandlerName, s.AMType)
+	handlerOID, err := resolveAccessMethodHandlerFunc(o.ctx, s.HandlerName, s.AMType)
 	if err != nil {
 		return err
 	}
@@ -3173,55 +3280,19 @@ var builtinAMHandlerFuncs = map[string]struct {
 // reports 42883 undefined_function with PG's own fixed-signature text; a
 // resolved routine with the wrong return type reports 42809
 // wrong_object_type.
-func resolveAccessMethodHandlerFunc(rs *catalog.Routines, funcName parser.ObjectName, amType string) (uint32, error) {
+func resolveAccessMethodHandlerFunc(ctx *Context, funcName parser.ObjectName, amType string) (uint32, error) {
 	expectedRet := "index_am_handler"
 	if amType == "t" {
 		expectedRet = "table_am_handler"
 	}
-	for _, r := range rs.LookupByName(funcName) {
-		inArgs := make([]catalog.Type, 0, len(r.ArgTypes))
-		for i, t := range r.ArgTypes {
-			if i < len(r.ArgModes) && r.ArgModes[i] == "o" {
-				continue
-			}
-			inArgs = append(inArgs, t)
-		}
-		if len(inArgs) != 1 || !strings.EqualFold(inArgs[0].Name, "internal") {
-			continue
-		}
-		if !strings.EqualFold(r.ReturnType.Name, expectedRet) {
-			return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
-		}
-		return r.OID, nil
+	r, err := functionNamed(ctx, funcName, "internal")
+	if err != nil {
+		return 0, err
 	}
-	if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
-		if h, ok := builtinAMHandlerFuncs[strings.ToLower(funcName.Name)]; ok {
-			if h.AMType != amType {
-				return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
-			}
-			return h.OID, nil
-		}
+	if !strings.EqualFold(r.ReturnType.Name, expectedRet) {
+		return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
 	}
-	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(internal) does not exist", funcName.String())}
-}
-
-// resolveEventTriggerFunc looks up a niladic (0-argument) function by name,
-// mirroring CreateEventTrigger's `LookupFuncName(stmt->funcname, 0, NULL,
-// false)` — a user-defined routine is tried first (LookupByName already
-// searches every schema when name.Schema is empty), then the hand-curated
-// builtin pg_proc set.
-func resolveEventTriggerFunc(cat catalog.Catalog, name parser.ObjectName) (uint32, bool) {
-	if rs := cat.Routines(); rs != nil {
-		for _, r := range rs.LookupByName(name) {
-			if len(r.ArgTypes) == 0 {
-				return r.OID, true
-			}
-		}
-	}
-	if bp, found := catalog.LookupBuiltinProc(name.Name); found && len(bp.ArgTypes) == 0 {
-		return bp.OID, true
-	}
-	return 0, false
+	return r.OID, nil
 }
 
 // qualifiedTableName renders an ObjectName as "schema.name" or
@@ -3819,7 +3890,7 @@ afterExistsCheck:
 	var ofTypeOID uint32
 	if s.OfType != nil {
 		// check_of_type: USAGE on the row type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.OfType.Name); err != nil {
+		if err := o.checkTypeFor(s.Temporary, s.OfType.Name); err != nil {
 			return err
 		}
 		im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -4110,7 +4181,7 @@ afterExistsCheck:
 			return false, nil
 		}
 		addCol := func(c parser.ColumnDef) error {
-			col, err := o.columnFromDef(s.Name.Name, c)
+			col, err := o.columnFromDef(s.Name.Name, s.Temporary, c)
 			if err != nil {
 				return err
 			}
@@ -5463,6 +5534,7 @@ afterExistsCheck:
 	}
 	tbl.OfTypeOID = ofTypeOID // typed table `OF type` → pg_class.reloftype (DU-002 slice 374)
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -5674,7 +5746,9 @@ afterExistsCheck:
 					newStat.Owner = o.currentDDLOwnerOID()
 					// Copy any existing comment for this statistics object.
 					if desc, ok := im.GetComment(oidPgStatExt, srcStat.OID, 0, commentDBOid(o.ctx)); ok && desc != "" {
-						im.SetComment(oidPgStatExt, newStat.OID, 0, desc, commentDBOid(o.ctx))
+						if err := setComment(o.ctx, oidPgStatExt, newStat.OID, 0, desc); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -5933,7 +6007,9 @@ afterExistsCheck:
 					}
 					for _, dstIdx := range dstIndexes {
 						if likeIndexColsMatch(srcIdx.Columns, dstIdx.Columns) {
-							im.SetComment(oidPgClass, dstIdx.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgClass, dstIdx.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5949,7 +6025,9 @@ afterExistsCheck:
 					}
 					for _, dstNC := range tbl.NamedChecks {
 						if strings.EqualFold(srcNC.Name, dstNC.Name) && dstNC.OID != 0 {
-							im.SetComment(oidPgConstraint, dstNC.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgConstraint, dstNC.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5966,7 +6044,9 @@ afterExistsCheck:
 					}
 					for _, dstNN := range tbl.NotNullConstraints {
 						if strings.EqualFold(srcNN.ColName, dstNN.ColName) && dstNN.OID != 0 {
-							im.SetComment(oidPgConstraint, dstNN.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgConstraint, dstNN.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5979,7 +6059,9 @@ afterExistsCheck:
 					}
 					for j, dstCol := range tbl.Columns {
 						if strings.EqualFold(srcCol.Name, dstCol.Name) {
-							im.SetComment(oidPgClass, tbl.OID, int32(j+1), desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgClass, tbl.OID, int32(j+1), desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -6451,7 +6533,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		}
 		// create_ctas_internal → DefineRelation → BuildDescForRelation: USAGE
 		// on each result column type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, typeName); err != nil {
+		if err := o.checkTypeFor(s.Temporary, typeName); err != nil {
 			return err
 		}
 		colName := sc.Name
@@ -6499,6 +6581,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		return err
 	}
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -6719,6 +6802,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		return err
 	}
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -7431,6 +7515,11 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
+	if text, q, ok, err := bindViewFunctions(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
+	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err
 	} else if ok {
@@ -7745,14 +7834,14 @@ func selectAnyRangeVar(sel *parser.SelectStmt, fn func(*parser.RangeVar) bool) b
 
 // functionsDependingOnTable returns all routines whose TableDeps reference the given table/view name.
 // Used by DROP TABLE/VIEW CASCADE to cascade drops to dependent functions.
-func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName) []*catalog.Routine {
+func functionsDependingOnTable(cat catalog.Catalog, dbOid uint32, tableName parser.ObjectName) []*catalog.Routine {
 	rs := cat.Routines()
 	if rs == nil {
 		return nil
 	}
 	tblLower := strings.ToLower(tableName.Name)
 	var result []*catalog.Routine
-	for _, r := range rs.List() {
+	for _, r := range rs.ListInDB(dbOid) {
 		for _, td := range r.TableDeps {
 			if strings.ToLower(td.Name) == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
@@ -7767,14 +7856,14 @@ func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName)
 }
 
 // functionsDependingOnSequence returns all routines whose SequenceDeps reference the given sequence name.
-func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema string) []*catalog.Routine {
+func functionsDependingOnSequence(cat catalog.Catalog, dbOid uint32, seqName string, seqSchema string) []*catalog.Routine {
 	rs := cat.Routines()
 	if rs == nil {
 		return nil
 	}
 	seqLower := strings.ToLower(seqName)
 	var result []*catalog.Routine
-	for _, r := range rs.List() {
+	for _, r := range rs.ListInDB(dbOid) {
 		for _, sd := range r.SequenceDeps {
 			if strings.ToLower(sd.Name) == seqLower {
 				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
@@ -11164,26 +11253,16 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 		case parser.AlterTableEnableDisableRule:
-			// {ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name → pg_rewrite.ev_enabled
-			// for the named rule (ATExecEnableDisableRule, tablecmds.c). goopg
-			// implements no query rewrite, so this only records the flag for schema
-			// fidelity: pg_dump's dumpRule re-emits `ALTER TABLE <t> {ENABLE
-			// ALWAYS|ENABLE REPLICA|DISABLE} RULE <name>;` for any rule whose
-			// ev_enabled is not 'O'. pg_rewrite is a fully virtual catalog built live
-			// from tbl.Rules (unlike the heap-backed pg_class RLS flags above), so
-			// mutating the RuleInfo in place is immediately visible to pg_dump — no
-			// heap re-sync required. DU-002 slice 325.
-			found := false
-			for i := range tbl.Rules {
-				if tbl.Rules[i].Name == act.RuleName {
-					tbl.Rules[i].Enabled = act.RuleEnabledState
-					found = true
-					break
-				}
-			}
-			if !found {
+			// ATExecEnableDisableRule (tablecmds.c).
+			i := slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == act.RuleName })
+			if i < 0 {
 				return &ExecError{Code: "42704", Pos: s.Pos(),
 					Message: fmt.Sprintf("rule %q for relation %q does not exist", act.RuleName, tbl.Name)}
+			}
+			rules := slices.Clone(tbl.Rules)
+			rules[i].Enabled = act.RuleEnabledState
+			if err := o.replaceRules(tbl, rules, rules[i].OID); err != nil {
+				return err
 			}
 		case parser.AlterTableSetReloptions:
 			// SET (param = value, …) — merge table-level storage parameters into the
@@ -17208,11 +17287,11 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
 	for _, a := range s.Args {
-		if err := checkTypeUsage(o.ctx, a.Type.Name); err != nil {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
 			return err
 		}
 	}
-	if err := checkTypeUsage(o.ctx, s.ReturnType.Name); err != nil {
+	if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.ReturnType.Name); err != nil {
 		return err
 	}
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
@@ -17390,9 +17469,12 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			r.Body = s.Name.Name
 		}
 	}
-	replaced := routineToReplace(o.ctx, rs, r)
-	created, err := rs.Create(r, s.OrReplace)
+	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
+		var refused *ExecError
+		if errors.As(err, &refused) {
+			return refused
+		}
 		// ErrRoutineExists → SQLSTATE 42723 (duplicate function).
 		if errors.Is(err, catalog.ErrRoutineExists) {
 			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
@@ -17875,6 +17957,18 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 	return nil
 }
 
+// alterFunctionKind is the kind of object that ALTER FUNCTION, PROCEDURE or
+// ROUTINE names.
+func alterFunctionKind(s *parser.AlterFunctionStmt) string {
+	switch {
+	case s.IsProcedure:
+		return "procedure"
+	case s.IsRoutine:
+		return "routine"
+	}
+	return "function"
+}
+
 func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
@@ -17884,54 +17978,21 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	if err != nil {
 		return err
 	}
-	var argTypes []catalog.Type
-	for _, a := range s.Args {
-		argTypes = append(argTypes, catalog.Type{Name: routineArgTypeName(a.Type)})
+	f, err := o.lookupFuncWithArgs(alterFunctionKind(s), s.Name, s.Args, false)
+	if err != nil {
+		return err
 	}
-	argModes := funcArgModes(s.Args)
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	var routines []*catalog.Routine
-	if s.Args == nil {
-		// No arg list: update all overloads
-		routines = rs.LookupByName(s.Name, dbOid)
-	} else {
-		r, ok := rs.LookupWithArgModes(s.Name, argTypes, argModes, dbOid)
-		if ok && r != nil {
-			routines = []*catalog.Routine{r}
-		}
+	switch {
+	case f.agg != nil:
+		return o.alterAggregateAsFunction(s, f.agg)
+	case f.builtin() && s.NewOwner != "":
+		// initdb's functions are not in the routine registry.
+		return o.alterBuiltinFunctionOwner(s, f.oid)
+	case f.builtin():
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("altering the built-in function %s is not supported", s.Name.String())}
 	}
-	if len(routines) == 0 && s.NewOwner != "" && !s.IsProcedure {
-		// A built-in function is not in the routine registry; ALTER
-		// FUNCTION … OWNER TO still applies to it (AlterObjectOwner_internal
-		// on its pg_proc row). M0110-0001b.
-		if handled, err := o.alterBuiltinFunctionOwner(s, argTypes); handled {
-			return err
-		}
-	}
-	if len(routines) == 0 {
-		kind := "function"
-		if s.IsProcedure {
-			kind = "procedure"
-		}
-		argListStr := routineArgListStr(argTypes)
-		return &ExecError{Code: "42883", Pos: s.Pos(), Message: fmt.Sprintf("%s %s%s does not exist", kind, s.Name.Name, argListStr)}
-	}
+	routines := []*catalog.Routine{f.r}
 	defer o.recordRoutineChanges(rs, routines)()
-	// Check that each matched routine is of the right kind (skip for ALTER ROUTINE).
-	if !s.IsRoutine {
-		for _, r := range routines {
-			if s.IsProcedure && !r.IsProcedure {
-				argList := routineArgListStr(argTypes)
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%s%s is not a procedure", s.Name.Name, argList)}
-			}
-			if !s.IsProcedure && r.IsProcedure {
-				argList := routineArgListStr(argTypes)
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%s%s is not a function", s.Name.Name, argList)}
-			}
-		}
-	}
 	// Check: STRICT attribute is invalid for ALTER PROCEDURE.
 	if s.IsProcedure && s.Strict != nil {
 		return &ExecError{Code: "42P13", Pos: s.Pos(),
@@ -17947,9 +18008,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 					// called before ALTER FUNCTION/PROCEDURE/ROUTINE RENAME TO
 					// re-keys pg_proc: reject instead of silently displacing the
 					// existing routine of the same name+signature.
-					argList := routineArgListStr(argTypes)
-					return &ExecError{Code: "42723", Pos: s.Pos(),
-						Message: fmt.Sprintf("function %s%s already exists in schema %q", s.RenameTo, argList, r.Schema)}
+					return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", o.functionSignature(r.OID, s.RenameTo), r.Schema)}
 				}
 				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 			}
@@ -17999,13 +18058,17 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	// SET SCHEMA: move the routine to a new schema. M0097-0150.
 	if s.NewSchema != "" {
+		if err := refuseTempMove(s.NewSchema); err != nil {
+			return err
+		}
 		for _, r := range routines {
+			if err := refuseTempMove(r.Schema); err != nil {
+				return err
+			}
 			oid := r.OID
 			if err := rs.SetSchema(r, s.NewSchema); err != nil {
 				if errors.Is(err, catalog.ErrRoutineNameConflict) {
-					argList := routineArgListStr(argTypes)
-					return &ExecError{Code: "42723", Pos: s.Pos(),
-						Message: fmt.Sprintf("function %s%s already exists in schema %q", r.Name, argList, s.NewSchema)}
+					return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", o.functionSignature(r.OID, r.Name), s.NewSchema)}
 				}
 				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 			}
@@ -18064,6 +18127,11 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	for _, a := range s.Args {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
+			return err
+		}
+	}
 	// interpret_function_parameter_list serves CREATE PROCEDURE too.
 	// M0110-0001e2d.
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, nil); err != nil {
@@ -18216,9 +18284,12 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic),
 	}
-	replaced := routineToReplace(o.ctx, rs, r)
-	created, err := rs.Create(r, s.OrReplace)
+	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
+		var refused *ExecError
+		if errors.As(err, &refused) {
+			return refused
+		}
 		if errors.Is(err, catalog.ErrRoutineExists) {
 			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
 		}
@@ -18242,424 +18313,6 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		return err
 	}
 	return nil
-}
-
-// execDropProcedure removes a procedure from the routine registry
-// (mirrors execDropFunction).
-func (o *ddlOp) execDropProcedure(s *parser.DropProcedureStmt) error {
-	// Drop all names in the list (multi-name DROP PROCEDURE a, b, c).
-	for _, extraName := range s.Names {
-		s2 := *s
-		s2.Name = extraName
-		s2.Names = nil
-		if err := o.execDropProcedure(&s2); err != nil {
-			return err
-		}
-	}
-	if s.IfExists && o.dropSchemaQualifiedNotice(s.Name) {
-		return nil
-	}
-	// ObjKind is "procedure" or "routine" depending on which keyword was used.
-	objKind := s.ObjKind
-	if objKind == "" {
-		objKind = "procedure"
-	}
-	rs := routineRegistry(o.ctx)
-	if rs == nil {
-		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP PROCEDURE requires routine registry"}
-	}
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	// Verify the target exists and is a procedure BEFORE dropping.
-	var found *catalog.Routine
-	if s.Args == nil {
-		cands := rs.LookupByName(s.Name, dbOid)
-		if len(cands) == 1 {
-			found = cands[0]
-		} else if len(cands) > 1 {
-			// "not unique" is an error even with IF EXISTS (only "not found" is suppressed).
-			return &ExecError{
-				Code:    "42725",
-				Pos:     s.Pos(),
-				Message: fmt.Sprintf("%s name \"%s\" is not unique", objKind, s.Name.Name),
-				Hint:    fmt.Sprintf("Specify the argument list to select the %s unambiguously.", objKind),
-			}
-		}
-	} else {
-		cands := rs.LookupDropCandidates(s.Name, s.Args, dbOid)
-		switch len(cands) {
-		case 0:
-			// not found — handled below
-		case 1:
-			found = cands[0]
-		default:
-			// multiple matches = ambiguous — arg list was given but still ambiguous;
-			// PG does NOT add "Specify the argument list" hint here since args were given.
-			// "not unique" is an error even with IF EXISTS.
-			return &ExecError{
-				Code:    "42725",
-				Pos:     s.Pos(),
-				Message: fmt.Sprintf("%s name \"%s\" is not unique", objKind, s.Name.Name),
-			}
-		}
-	}
-	if found == nil {
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("%s %s does not exist, skipping", objKind, s.Name.Name))
-			return nil
-		}
-		// PG format: "procedure name() does not exist"
-		argListStr := buildCallArgListStr(s.Args)
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("%s %s%s does not exist", objKind, s.Name.Name, argListStr),
-		}
-	}
-	// DROP PROCEDURE on a function should fail.
-	if objKind == "procedure" && !found.IsProcedure {
-		// Use the found routine's arg types for the error message (argTypes may
-		// be nil when using LookupDropCandidates-based lookup).
-		argListStr := routineArgListStr(found.ArgTypes)
-		return &ExecError{Code: "42809", Pos: s.Pos(),
-			Message: fmt.Sprintf("%s%s is not a procedure", s.Name.Name, argListStr)}
-	}
-	if err := o.dropRoutineWrappers(found, s.Behavior); err != nil {
-		return err
-	}
-	// Inside an explicit transaction, defer the registry removal to COMMIT —
-	// unifying onto the same DeferredRoutineDrop/ApplyDeferredRoutineDrops
-	// mechanism DROP FUNCTION already uses (M0118-0009 `stats`). This closes
-	// the loop #73 deferral-ledger gap: DROP PROCEDURE previously mutated the
-	// registry immediately with its own rollback-undo tracking, which had no
-	// safe commit-time WAL hook and let a concurrent session see the drop
-	// before the dropping transaction even committed. Now the procedure stays
-	// resolvable/callable until COMMIT, exactly like DROP FUNCTION, and the
-	// removal is WAL-logged exactly once at that single chokepoint (which
-	// never runs on ROLLBACK).
-	if bsess, ok := o.ctx.Session.(*BasicSession); ok && bsess.InExplicitTransaction() {
-		bsess.AddDeferredRoutineDrop(DeferredRoutineDrop{
-			Routine:        found,
-			SavepointDepth: bsess.SavepointDepth(),
-		})
-		return nil
-	}
-	// Autocommit: remove immediately and WAL-log (mirrors execDropFunction's
-	// autocommit path).
-	var err error
-	if s.Args == nil {
-		err = rs.DropByName(s.Name, dbOid)
-	} else {
-		// Use DropRoutine with the exact routine found by LookupDropCandidates
-		// to avoid signature-based ambiguity (OUT params excluded from Signature).
-		err = rs.DropRoutine(found)
-	}
-	if err == nil {
-		if werr := o.walLogDropRoutine(found.OID); werr != nil {
-			return werr
-		}
-		return nil
-	}
-	if errors.Is(err, catalog.ErrRoutineNotFound) {
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("%s %s does not exist, skipping", objKind, s.Name.Name))
-			return nil
-		}
-		return &ExecError{Code: "42883", Pos: s.Pos(), Message: err.Error()}
-	}
-	if errors.Is(err, catalog.ErrRoutineAmbiguous) {
-		return &ExecError{
-			Code:    "42725",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("%s name \"%s\" is not unique", objKind, s.Name.Name),
-			Hint:    fmt.Sprintf("Specify the argument list to select the %s unambiguously.", objKind),
-		}
-	}
-	return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
-}
-
-// execDropFunction removes a routine from the registry. With an
-// argument list, drops the matching overload; without it, drops
-// the unique overload (and surfaces 42725 "ambiguous function"
-// if more than one exists).
-func (o *ddlOp) execDropFunction(s *parser.DropFunctionStmt) error {
-	// Multi-target: DROP FUNCTION f1(args), f2(args)
-	for _, extra := range s.Extras {
-		s2 := *s
-		s2.Name = extra.Name
-		s2.Args = extra.Args
-		s2.Extras = nil
-		if err := o.execDropFunction(&s2); err != nil {
-			return err
-		}
-	}
-	if s.IfExists && o.dropSchemaQualifiedNotice(s.Name) {
-		return nil
-	}
-	// Check if any arg type is schema-qualified with a non-existent schema,
-	// or is a completely unknown type. M0097-drop_if_exists.
-	if s.IfExists && s.Args != nil {
-		for _, a := range s.Args {
-			argTypeName := a.Type.Name
-			if a.Type.Schema != "" {
-				if !o.ctx.Catalog.SchemaExists(a.Type.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", a.Type.Schema))
-					return nil
-				}
-			} else if dropCompatCanonicalType(argTypeName) == "" {
-				// Unknown non-schema-qualified type → type notice.
-				displayName := strings.ToLower(argTypeName)
-				if a.Type.IsArray {
-					displayName += "[]"
-				}
-				o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", displayName))
-				return nil
-			}
-		}
-	}
-	rs := routineRegistry(o.ctx)
-	if rs == nil {
-		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP FUNCTION requires routine registry"}
-	}
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-
-	// Pre-check: look up the routine to verify it is a function, not a procedure.
-	if s.Args != nil {
-		argTypes := make([]catalog.Type, len(s.Args))
-		for i, a := range s.Args {
-			argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-		}
-		if found, ok := rs.LookupWithArgModes(s.Name, argTypes, funcArgModes(s.Args), dbOid); ok && found != nil && found.IsProcedure {
-			// "X(type) is not a function" — matches PG error for DROP FUNCTION on a procedure.
-			argListStr := routineArgListStr(argTypes)
-			if s.IfExists {
-				o.ctx.AddNotice(fmt.Sprintf("%s%s is not a function, skipping", s.Name.Name, argListStr))
-				return nil
-			}
-			return &ExecError{Code: "42809", Pos: s.Pos(),
-				Message: fmt.Sprintf("%s%s is not a function", s.Name.Name, argListStr)}
-		}
-	}
-
-	if r := dropFunctionTarget(rs, s, dbOid); r != nil {
-		if o.ctx.CurrentExtension != 0 {
-			// The rest of the script must not see the function any more.
-			d, err := o.foreignDDL()
-			if err != nil {
-				return err
-			}
-			return o.performDeletions([]*dropObject{d.dropFunctionObject(o, r)}, s.Behavior)
-		}
-		if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
-			return err
-		}
-	}
-
-	// CASCADE: drop functions that depend on this function via RoutineCallOIDs.
-	if s.Behavior == parser.DropCascade {
-		// Collect target routines to find dependents for.
-		var targets []*catalog.Routine
-		if s.Args != nil {
-			argTypes := make([]catalog.Type, len(s.Args))
-			for i, a := range s.Args {
-				argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-			}
-			if target, ok := rs.LookupWithArgModes(s.Name, argTypes, funcArgModes(s.Args), dbOid); ok && target != nil {
-				targets = []*catalog.Routine{target}
-			}
-		} else {
-			// No arg list: find all overloads by name.
-			targets = rs.LookupByName(s.Name, dbOid)
-		}
-		var allDeps []*catalog.Routine
-		for _, target := range targets {
-			for _, dep := range functionsDependingOnRoutineOID(o.ctx.Catalog, target.OID) {
-				allDeps = append(allDeps, dep)
-			}
-		}
-		if len(allDeps) == 1 {
-			dn := routineCascadeDisplayName(allDeps[0])
-			o.ctx.AddNotice(fmt.Sprintf("drop cascades to function %s", dn))
-			if err := rs.DropRoutine(allDeps[0]); err == nil {
-				if werr := o.walLogDropRoutine(allDeps[0].OID); werr != nil {
-					return werr
-				}
-			}
-		} else if len(allDeps) > 1 {
-			detail := make([]string, len(allDeps))
-			for i, r := range allDeps {
-				dn := routineCascadeDisplayName(r)
-				detail[i] = fmt.Sprintf("drop cascades to function %s", dn)
-				if err := rs.DropRoutine(r); err == nil {
-					if werr := o.walLogDropRoutine(r.OID); werr != nil {
-						return werr
-					}
-				}
-			}
-			o.ctx.AddNoticeWithDetail(
-				fmt.Sprintf("drop cascades to %d other objects", len(allDeps)),
-				strings.Join(detail, "\n"),
-			)
-		}
-	}
-
-	// Check partition-key expression dependencies (no CASCADE).
-	if s.Behavior != parser.DropCascade {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			funcLower := strings.ToLower(s.Name.Name)
-			var depTables []string
-			for _, tbl := range im.AllTables(ctxSeqDBOid(o.ctx)) {
-				for _, expr := range tbl.PartitionKeyExprs {
-					if funcExprContainsName(expr, funcLower) {
-						depTables = append(depTables, tbl.Name)
-						break
-					}
-				}
-			}
-			if len(depTables) > 0 {
-				argTypes := make([]catalog.Type, len(s.Args))
-				for i, a := range s.Args {
-					argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-				}
-				funcSig := s.Name.Name + routineArgListStr(argTypes)
-				details := make([]string, len(depTables))
-				for i, name := range depTables {
-					details[i] = fmt.Sprintf("table %s depends on function %s", name, funcSig)
-				}
-				return &ExecError{Code: "2BP01", Pos: s.Pos(),
-					Message: fmt.Sprintf("cannot drop function %s because other objects depend on it", funcSig),
-					Detail:  strings.Join(details, "\n"),
-					Hint:    "Use DROP ... CASCADE to drop the dependent objects too."}
-			}
-		}
-	}
-
-	// Build the argument-type list once (used by both the immediate and the
-	// deferred paths).
-	var argTypes []catalog.Type
-	var argModes []string
-	if s.Args != nil {
-		argTypes = make([]catalog.Type, len(s.Args))
-		for i, a := range s.Args {
-			argTypes[i] = catalog.Type{
-				Name: routineArgTypeName(a.Type),
-				Args: append([]int64(nil), a.Type.Args...),
-			}
-		}
-		argModes = funcArgModes(s.Args)
-	}
-
-	// Inside an explicit transaction, DROP FUNCTION removal is deferred to
-	// COMMIT: the routine stays in the shared registry (and keeps its cumulative
-	// stats) so a concurrent session still resolves and calls it until the
-	// dropping transaction commits — PG transactional-DDL visibility, exercised
-	// by the `stats` isolation spec. The target is resolved now (so a missing /
-	// ambiguous function still errors at statement time), but the actual removal
-	// + pg_stat function-stats drop happen in ApplyDeferredRoutineDrops at COMMIT;
-	// ROLLBACK discards the entry. M0118-0009 (`stats`).
-	var err error
-	if bsess, ok := o.ctx.Session.(*BasicSession); ok && bsess.InExplicitTransaction() {
-		var target *catalog.Routine
-		if s.Args == nil {
-			target, err = rs.ResolveByName(s.Name, dbOid)
-		} else {
-			target, err = rs.ResolveBySigWithArgModes(s.Name, argTypes, argModes, dbOid)
-		}
-		if err == nil {
-			bsess.AddDeferredRoutineDrop(DeferredRoutineDrop{
-				Routine:        target,
-				SavepointDepth: bsess.SavepointDepth(),
-			})
-			return nil
-		}
-	} else {
-		// Autocommit: remove immediately AND drop the function's cumulative
-		// statistics (mirrors pgstat_drop_function on the implicit commit).
-		// Resolve first to obtain the OID for the stats drop, then remove by
-		// identity. Resolution mirrors DropByName/Drop, returning the same
-		// ErrRoutineNotFound / ErrRoutineAmbiguous sentinels handled below.
-		var target *catalog.Routine
-		if s.Args == nil {
-			target, err = rs.ResolveByName(s.Name, dbOid)
-		} else {
-			target, err = rs.ResolveBySigWithArgModes(s.Name, argTypes, argModes, dbOid)
-		}
-		if err == nil {
-			if err = rs.DropRoutine(target); err == nil {
-				funcStats.dropFunction(target.OID)
-				if werr := o.walLogDropRoutine(target.OID); werr != nil {
-					return werr
-				}
-			}
-		}
-	}
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, catalog.ErrRoutineNotFound) {
-		// When no argument list was given, PG says "could not find a function named X".
-		if s.Args == nil {
-			if s.IfExists {
-				o.ctx.AddNotice(fmt.Sprintf("function %s does not exist, skipping", s.Name.String()))
-				return nil
-			}
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("could not find a function named %q", s.Name.String())}
-		}
-		// Build the function signature for error/notice messages.
-		// PG format for IF EXISTS notice: "function name(pg_catalog.type,...) does not exist, skipping"
-		// PG format for ERROR: "function name(canonical_type,...) does not exist"
-		buildFuncSigNotice := func() string {
-			sig := s.Name.String() + "("
-			if s.Args != nil {
-				parts := make([]string, len(s.Args))
-				for i, a := range s.Args {
-					canon := dropCompatCanonicalType(a.Type.Name)
-					if canon == "" {
-						canon = strings.ToLower(a.Type.Name)
-					}
-					parts[i] = dropCompatPGCatalogType(canon)
-					if parts[i] == "" {
-						parts[i] = canon
-					}
-					if a.Type.IsArray {
-						parts[i] += "[]"
-					}
-				}
-				sig += strings.Join(parts, ",")
-			}
-			return sig + ")"
-		}
-		buildFuncSigError := func() string {
-			sig := s.Name.String() + "("
-			if s.Args != nil {
-				parts := make([]string, len(s.Args))
-				for i, a := range s.Args {
-					canon := dropCompatCanonicalType(a.Type.Name)
-					if canon == "" {
-						canon = strings.ToLower(a.Type.Name)
-					}
-					if a.Type.IsArray {
-						canon += "[]"
-					}
-					parts[i] = canon
-				}
-				sig += strings.Join(parts, ", ")
-			}
-			return sig + ")"
-		}
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("function %s does not exist, skipping", buildFuncSigNotice()))
-			return nil
-		}
-		return &ExecError{Code: "42883", Pos: s.Pos(), Message: fmt.Sprintf("function %s does not exist", buildFuncSigError())}
-	}
-	if errors.Is(err, catalog.ErrRoutineAmbiguous) {
-		return &ExecError{
-			Code:    "42725",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("function name \"%s\" is not unique", s.Name.Name),
-			Hint:    "Specify the argument list to select the function unambiguously.",
-		}
-	}
-	return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 }
 
 // --- DDL catalog heap sync (M0030-0001 Phase 4) ---
@@ -18945,7 +18598,7 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 // Mirrors to DBOid=5 (postgres db) so the seqScan (which reads from the
 // session's DBOID) finds the row. M0097-0022 (enum → pg_type parity).
 func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if et.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// With the auto-generated array type (`_name`) so a `mood[]` column's
@@ -19076,7 +18729,7 @@ func syncCompositeTypeToCatalogHeap(ctx *Context, ct *catalog.CompositeType) {
 // before the old rows were stamped, so the array keeps its name
 // (M0149-0001h1a36).
 func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType, prevBase, prevArray string) {
-	if ct == nil || !catalogHeapSyncAvailable(ctx) {
+	if ct == nil || ct.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	if ct.Base != nil {
@@ -19140,7 +18793,7 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 // syncEnumTypeToCatalogHeap. pg_dump's getTypes reads pg_type to discover the
 // domain and dumpDomain re-renders it via typbasetype/typtypmod. DU-002 slice 90.
 func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if d.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// With the auto-generated array type (`_name`) so a `d[]` column's
@@ -19164,7 +18817,7 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 // for a registered range type without a heap write — pg_range/pg_opclass are
 // not heap-backed like pg_type). DU-002 (M0110-0001).
 func syncRangeTypeToCatalogHeap(ctx *Context, rt *catalog.RangeType) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if rt.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// The range and the multirange each with its array, named by
@@ -19643,6 +19296,11 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		}
 		if err := writeTriggerRows(ctx, tbl); err != nil {
 			return err
+		}
+		for i := range tbl.Rules {
+			if err := writeRuleRow(ctx, tbl, &tbl.Rules[i]); err != nil {
+				return fmt.Errorf("pg_rewrite %q: %w", tbl.Rules[i].Name, err)
+			}
 		}
 	}
 
@@ -20254,17 +19912,24 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		FuncSchema:         s.FuncName.Schema,
 		Args:               append([]string(nil), s.FuncArgs...),
 	}
-	oid, fn, err := triggerFunction(o.ctx, s.FuncName)
+	fn, err := functionNamed(o.ctx, s.FuncName)
 	if err != nil {
 		return err
 	}
-	trig.FuncOID = oid
-	if fn != nil {
+	if fn.OID >= catalog.FirstUserOID {
 		if err := checkRoutineExecute(o.ctx, fn, s.FuncName.String()); err != nil {
 			return err
 		}
-		if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
-			return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
+	}
+	if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
+		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
+	}
+	trig.FuncOID = fn.OID
+	if fn.OID >= catalog.FirstUserOID {
+		if !tbl.Temp {
+			if err := o.refuseTempFunction("trigger", tbl.Schema, parser.ObjectName{Schema: fn.Schema, Name: fn.Name}); err != nil {
+				return err
+			}
 		}
 		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
 	}
@@ -20489,52 +20154,72 @@ func (o *ddlOp) execDropPolicy(s *parser.DropPolicyStmt) error {
 	return stampPolicyRow(o.ctx, polOID)
 }
 
-// execCreateRule records an unconditional DO-NOTHING query-rewrite rule on its
-// table so it round-trips through pg_dump (pg_rewrite → pg_get_ruledef →
-// dumpRule). goopg does NOT implement the rewrite system — this is schema
-// fidelity only; the rule has no runtime effect beyond the COPY-DML rule-kind
-// bookkeeping the CompatNoop path also performed. DU-002 slice 324.
+// execCreateRule is DefineRule (rewriteDefine.c). The rule is stored, but goopg
+// does not apply it.
 func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
+		return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
 	}
-	switch catalog.TableRelkind(tbl) {
-	case "r", "p", "v", "m":
-	default:
-		return wrongRelkind(tbl, "relation \"%s\" cannot have rules")
+	kind := catalog.TableRelkind(tbl)
+	if kind == "m" {
+		return &ExecError{Code: "0A000", Message: "rules on materialized views are not supported"}
 	}
-	// A duplicate rule name on the same table is an error (PG: 42710).
-	for _, r := range tbl.Rules {
-		if r.Name == s.Name {
-			return &ExecError{Code: "42710", Pos: s.Pos(),
-				Message: fmt.Sprintf("rule %q for relation %q already exists", s.Name, tbl.Name)}
-		}
-	}
-	// DU-002 slice 359: deparse a conditional rule's WHERE qualification via the
-	// same defaultExprToSQL renderer the trigger WHEN and index-predicate paths
-	// use, so pg_dump round-trips it byte-identically. defaultExprToSQL already
-	// fully parenthesizes a top-level OpExpr (`old.a <> new.a` → `(old.a <>
-	// new.a)`), matching pg_get_ruledef's single-paren WHERE form — do NOT add
-	// another layer (that is the same convention pg_get_indexdef's WHERE uses).
 	var qual string
 	if s.Qual != nil {
 		qual = defaultExprToSQL(s.Qual)
 	}
-	tbl.Rules = append(tbl.Rules, catalog.RuleInfo{
-		Name:    s.Name,
-		OID:     o.ctx.Catalog.AllocOID(),
-		Event:   s.Event,
-		Instead: s.Instead,
-		Qual:    qual,
-	})
-	// Preserve the historical CompatNoop bookkeeping so DROP RULE existence
-	// checks and COPY-DML rule-kind handling behave exactly as before this slice
-	// modelled the DO-NOTHING form as a first-class statement.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		im.RegisterCompatObject("rule", s.Name+"@"+s.Table.String())
-		if s.RuleKind != "" {
-			im.RegisterTableRuleKind(s.Table.Name, s.RuleKind)
+	if actions, _ := parser.RuleActions(s.Action); s.Qual != nil && slices.ContainsFunc(actions, isNotify) {
+		return &ExecError{Code: "42P17", Message: "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions"}
+	}
+	switch kind {
+	case "r", "p", "v":
+	default:
+		return wrongRelkind(tbl, "relation \"%s\" cannot have rules")
+	}
+	if s.Event == "SELECT" {
+		switch {
+		case kind != "v":
+			return wrongRelkind(tbl, "relation \"%s\" cannot have ON SELECT rules")
+		case !s.Replace:
+			return &ExecError{Code: "55000", Message: fmt.Sprintf("%q is already a view", tbl.Name)}
+		}
+		return &ExecError{Code: "0A000", Message: "CREATE OR REPLACE RULE does not replace the query of a view", Hint: "Use CREATE OR REPLACE VIEW."}
+	}
+	if s.Name == viewRuleName {
+		return &ExecError{Code: "42P17", Message: fmt.Sprintf("non-view rule for %q must not be named %q", tbl.Name, viewRuleName)}
+	}
+	rule := catalog.RuleInfo{Name: s.Name, Event: s.Event, Instead: s.Instead, Qual: qual, Action: s.Action}
+	rules := slices.Clone(tbl.Rules) // a rollback puts the old ones back
+	i := slices.IndexFunc(rules, func(r catalog.RuleInfo) bool { return r.Name == s.Name })
+	switch {
+	case i < 0:
+		rule.OID = o.ctx.Catalog.AllocOID()
+		rules = append(rules, rule)
+	case !s.Replace:
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("rule %q for relation %q already exists", s.Name, tbl.Name)}
+	default:
+		rule.OID, rule.Enabled = rules[i].OID, rules[i].Enabled
+		rules[i] = rule
+	}
+	return o.replaceRules(tbl, rules, rule.OID)
+}
+
+func isNotify(s parser.Stmt) bool {
+	_, ok := s.(*parser.NotifyStmt)
+	return ok
+}
+
+// replaceRules gives tbl its new rules, of which the one with this OID is new,
+// changed or gone.
+func (o *ddlOp) replaceRules(tbl *catalog.Table, rules []catalog.RuleInfo, oid uint32) error {
+	tbl.Rules = rules
+	if err := deleteRuleRow(o.ctx, oid); err != nil {
+		return err
+	}
+	for i := range rules {
+		if rules[i].OID == oid {
+			return writeRuleRow(o.ctx, tbl, &rules[i])
 		}
 	}
 	return nil
@@ -20571,11 +20256,10 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
 
-// execDropRule handles DROP RULE: the rule exists when its `name@table` key is
-// in the compat-object registry (every CREATE RULE form registers it).
+// execDropRule is DROP RULE.
 func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
-	_, tblOk := o.lookupTableWithSearch(s.Table)
-	if !tblOk {
+	tbl, ok := o.lookupTableWithSearch(s.Table)
+	if !ok {
 		// When the table is schema-qualified and the schema is not a built-in,
 		// PG emits "schema X does not exist" rather than a rule/relation error.
 		if sc := s.Table.Schema; sc != "" {
@@ -20595,31 +20279,15 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	// Check compat registry: if the rule was registered via CREATE RULE (noop), succeed silently.
-	// IF EXISTS is decided AFTER the lookup: before 2026-09-23 it short-
-	// circuited here, so DROP RULE IF EXISTS on an EXISTING rule emitted the
-	// "does not exist, skipping" notice and dropped nothing.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		key := s.Name + "@" + s.Table.String()
-		if im.DropCompatObject("rule", key) {
-			// Also remove the table rule kind so future COPY DML sees no rule. M0097-0140.
-			im.UnregisterTableRules(s.Table.Name)
-			// Drop any modelled DO-NOTHING RuleInfo so it stops being dumped via
-			// pg_rewrite → pg_get_ruledef. DU-002 slice 324.
-			if tbl, ok := o.lookupTableWithSearch(s.Table); ok && tbl != nil {
-				filtered := tbl.Rules[:0]
-				for _, r := range tbl.Rules {
-					if r.Name == s.Name {
-						continue
-					}
-					filtered = append(filtered, r)
-				}
-				tbl.Rules = filtered
-			}
-			return nil
-		}
-	}
-	if s.IfExists {
+	i := slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == s.Name })
+	switch {
+	case i >= 0:
+		return o.replaceRules(tbl, slices.Delete(slices.Clone(tbl.Rules), i, i+1), tbl.Rules[i].OID)
+	case s.Name == viewRuleName && tbl.View != nil:
+		what := map[string]string{"v": "view", "m": "materialized view"}[catalog.TableRelkind(tbl)] + " " + tbl.Name
+		return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop rule %s on %s because %s requires it", s.Name, what, what),
+			Hint: fmt.Sprintf("You can drop %s instead.", what)}
+	case s.IfExists:
 		o.ctx.AddNotice(fmt.Sprintf("rule %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 		return nil
 	}
@@ -20627,62 +20295,30 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		Message: fmt.Sprintf("rule %q for relation %q does not exist", s.Name, s.Table.Name)}
 }
 
-// execAlterRuleRename handles `ALTER RULE name ON table RENAME TO newname`,
-// mirroring postgres/src/backend/rewrite/rewriteDefine.c:793
-// RenameRewriteRule (the reserved-name check for "_RETURN", the view SELECT
-// rule, and the duplicate-name collision check). M0134-0065.
-//
-// goopg tracks a rule's existence in two places: the DO-NOTHING form is
-// reified as a catalog.RuleInfo on the table (tbl.Rules, what pg_rewrite and
-// pg_get_ruledef read), and EVERY rule — including the DO INSTEAD/ALSO action
-// forms that stay CompatNoop — is registered in the compat-object registry
-// under `name@table`, which is what DROP RULE consults. The rename must move
-// both: renaming only tbl.Rules left DROP RULE newname failing "does not
-// exist" and DROP RULE oldname succeeding (2026-09-23, found live).
+// execAlterRuleRename is RenameRewriteRule (rewriteDefine.c).
 func (o *ddlOp) execAlterRuleRename(s *parser.AlterRuleRenameStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	oldKey := s.Name + "@" + s.Table.String()
-	newKey := s.NewName + "@" + s.Table.String()
-	idx := -1
-	for i := range tbl.Rules {
-		if tbl.Rules[i].Name == s.Name {
-			idx = i
-			break
-		}
+	named := func(name string) int {
+		return slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == name })
 	}
-	registered := im != nil && im.HasCompatObject("rule", oldKey)
-	if idx == -1 && !registered {
+	i := named(s.Name)
+	isView := tbl.View != nil
+	switch {
+	case i < 0 && !(s.Name == viewRuleName && isView):
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.Name, tbl.Name)}
-	}
-	// RenameRewriteRule disallows renaming a view's ON SELECT rule (which PG
-	// always names "_RETURN"), since that would break the invariant that a
-	// view's rewrite rule is discoverable by that fixed name.
-	if strings.EqualFold(s.Name, "_RETURN") {
-		return &ExecError{Code: "42939", Pos: s.Pos(),
-			Message: "renaming an ON SELECT rule is not allowed"}
-	}
-	collides := im != nil && s.NewName != s.Name && im.HasCompatObject("rule", newKey)
-	for i := range tbl.Rules {
-		if i != idx && tbl.Rules[i].Name == s.NewName {
-			collides = true
-		}
-	}
-	if collides {
+	case named(s.NewName) >= 0 || s.NewName == viewRuleName && isView:
 		return &ExecError{Code: "42710", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q already exists", s.NewName, tbl.Name)}
+	case i < 0:
+		return &ExecError{Code: "42P17", Message: "renaming an ON SELECT rule is not allowed"}
 	}
-	if idx >= 0 {
-		tbl.Rules[idx].Name = s.NewName
-	}
-	if registered {
-		im.RenameCompatObject("rule", oldKey, newKey)
-	}
-	return nil
+	rules := slices.Clone(tbl.Rules)
+	rules[i].Name = s.NewName
+	return o.replaceRules(tbl, rules, rules[i].OID)
 }
 
 // seqTypeBounds returns the min/max int64 bounds for a sequence data type.
@@ -21168,10 +20804,18 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		if i < len(s.ColumnAliases) {
 			name = s.ColumnAliases[i]
 		}
+		if err := o.checkTypeFor(temp, sc.Type.Name); err != nil {
+			return err
+		}
 		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
+	}
+	if text, q, ok, err := bindViewFunctions(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
 	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err
@@ -21379,6 +21023,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.dropForeignObjects(s)
 	case "extension":
 		return o.execDropExtension(s)
+	case "language":
+		return o.dropLanguages(s)
 	case "schema":
 		return o.execDropSchema(s)
 	}
@@ -21506,8 +21152,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// mytype)`) falsely raised "type does not exist" purely because
 		// dropCompatCanonicalType only recognizes PG's builtin names.
 		// M0134-0110.
-		im, _ := o.ctx.Catalog.(*catalog.InMemory)
-		if fromSchema == "" && fromCanon == "" && !isKnownUserType(im, fromType) {
+		if fromSchema == "" && fromCanon == "" && operandTypeOID(o.ctx, fromType) == 0 {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", fromType))
 				return nil
@@ -21515,7 +21160,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", fromType)}
 		}
-		if toSchema == "" && toCanon == "" && !isKnownUserType(im, toType) {
+		if toSchema == "" && toCanon == "" && operandTypeOID(o.ctx, toType) == 0 {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", toType))
 				return nil
@@ -21524,27 +21169,17 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				Message: fmt.Sprintf("type %q does not exist", toType)}
 		}
 		if fromCanon == "" {
-			fromCanon = fromType
+			fromCanon = formatTypeWithTypmod(o.ctx, operandTypeOID(o.ctx, fromType), -1)
 		}
 		if toCanon == "" {
-			toCanon = toType
+			toCanon = formatTypeWithTypmod(o.ctx, operandTypeOID(o.ctx, toType), -1)
 		}
 		// If goopg registered this user cast (CREATE CAST, DU-002 slice 395), drop
 		// it from the registry so it stops round-tripping through pg_dump. An
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			// B2.2a: capture the cast's OID before the registry drop, then
-			// stamp its pg_cast heap row (kind 39 retired).
-			var castOID uint32
-			if c := im.CastByTypes(fromType, toType); c != nil {
-				castOID = c.OID
-			}
-			if im.DropCast(fromType, toType) {
-				if castOID != 0 && catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-					deleteCastCatalogRow(o.ctx, castOID, o.ctx.Tx.XID)
-					mirrorCastCatalogFiles(o.ctx)
-				}
-				return nil
+			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+				return dropCast(o.ctx, im, c)
 			}
 		}
 		msg := fmt.Sprintf("cast from type %s to type %s does not exist", fromCanon, toCanon)
@@ -21710,6 +21345,15 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					famMethodOID := catalog.AccessMethodOIDByName(method)
 					dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 					if fam, found := im.LookupUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid); found {
+						// Its classes are auto-dependent on it.
+						for _, oc := range im.ListUserOperatorClasses() {
+							if oc.FamilyOID != fam.OID || catalog.NamespaceDBOid(oc.DBOid) != dbOid {
+								continue
+							}
+							im.RemoveOpClass(oc.Name)
+							im.DropUserOperatorClass(cmpOrPublic(im.SchemaNameForOID(oc.NamespaceOID)), oc.Name, famMethodOID, dbOid)
+							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+						}
 						im.DropUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid)
 						// B2.2 slice 5: stamp xmax on the family's
 						// pg_opfamily heap row (kind 92 retired).
@@ -21845,7 +21489,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// retired).
 			var aggOID uint32
 			signatureMatches := false
-			if agg, found := im.LookupUserAggregateByName(aggName.Name); found {
+			if agg, found := o.aggregateNamed(aggName); found {
 				aggOID = agg.OID
 				// root-0031: the registry is keyed by NAME only, so a bare name
 				// match used to drop whatever was registered no matter what
@@ -21858,7 +21502,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				// does-not-exist path built below.
 				signatureMatches = dropAggregateSignatureMatches(s.ArgTypes, agg.ArgTypes)
 			}
-			if signatureMatches && im.DropUserAggregate(aggName.Name) {
+			if signatureMatches && im.DropUserAggregate(catalog.AggregateLookupName(aggName)) {
 				if aggOID != 0 {
 					deleteAggregateCatalogRows(o.ctx, aggOID)
 				}
@@ -22190,8 +21834,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 // base/"shell" form) resolves to its own OID instead of falling through
 // catalog.TypeNameToOID's "unknown name" default (OIDText), which previously
 // made every user type falsely compare equal to `text`. M0134-0110.
-func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
-	oa, ob := castResolveTypeOID(im, a), castResolveTypeOID(im, b)
+func castTypeOIDMatch(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
+	oa, ob := castResolveTypeOID(im, a, dbOid...), castResolveTypeOID(im, b, dbOid...)
 	if oa != 0 && ob != 0 {
 		if oa == ob {
 			return true
@@ -22199,7 +21843,7 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
 	} else if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
 		return true
 	}
-	return castUserBinaryCoercible(im, a, b)
+	return castUserBinaryCoercible(im, a, b, dbOid...)
 }
 
 // castSameTypeOID reports whether a and b name the same type for CREATE
@@ -22208,8 +21852,8 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
 // consult pg_cast (a registered binary cast between distinct types must not
 // satisfy it). Unresolvable names fall back to spelling equality, matching
 // castTypeOIDMatch's unknown-name convention. M0134-0110.
-func castSameTypeOID(im *catalog.InMemory, a, b string) bool {
-	oa, ob := castResolveTypeOID(im, a), castResolveTypeOID(im, b)
+func castSameTypeOID(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
+	oa, ob := castResolveTypeOID(im, a, dbOid...), castResolveTypeOID(im, b, dbOid...)
 	if oa != 0 && ob != 0 {
 		return oa == ob
 	}
@@ -22225,11 +21869,11 @@ func castSameTypeOID(im *catalog.InMemory, a, b string) bool {
 // binary-coercible). PG additionally special-cases domains and a handful of
 // hard-wired pairs (anyarray, etc.); those are out of scope here — only the
 // explicit-cast-registry form CREATE CAST test cases exercise.
-func castUserBinaryCoercible(im *catalog.InMemory, a, b string) bool {
+func castUserBinaryCoercible(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 	if im == nil {
 		return false
 	}
-	cs := im.CastByTypes(a, b)
+	cs := im.CastByTypes(a, b, dbOid...)
 	return cs != nil && cs.Method == "b"
 }
 
@@ -22242,9 +21886,9 @@ func castUserBinaryCoercible(im *catalog.InMemory, a, b string) bool {
 // catalog.TypeNameToOID's switch statement itself maps to OIDText is the
 // literal "text" case; every other input reaches that value only through its
 // default arm, which is exactly what the EqualFold guard below distinguishes.
-func castResolveTypeOID(im *catalog.InMemory, name string) uint32 {
+func castResolveTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) uint32 {
 	if im != nil {
-		if oid, kind := resolveUserTypeOID(im, name); kind != typeKindNone {
+		if oid, kind := resolveUserTypeOID(im, name, dbOid...); kind != typeKindNone {
 			return oid
 		}
 	}
@@ -22307,62 +21951,71 @@ func serializeTSDictOptions(opts []parser.TSDictOption) string {
 // stay deferred: goopg has no encoding-conversion engine to actually invoke
 // the function against, and DDL slices run as the bootstrap superuser so an
 // EXECUTE-revoked-from-owner scenario cannot occur here.
-func resolveConversionFunc(rs *catalog.Routines, funcName parser.ObjectName) (*catalog.Routine, error) {
-	requiredSig := fmt.Sprintf("%s(integer, integer, cstring, internal, integer, boolean)", funcName.String())
-	var candidate *catalog.Routine
-	for _, r := range rs.LookupByName(funcName) {
-		inArgs := make([]catalog.Type, 0, len(r.ArgTypes))
-		for i, t := range r.ArgTypes {
-			if i < len(r.ArgModes) && r.ArgModes[i] == "o" {
-				continue
-			}
-			inArgs = append(inArgs, t)
-		}
-		if len(inArgs) != 6 {
-			continue
-		}
-		if catalog.TypeNameToOID(inArgs[0].Name) == catalog.OIDInt4 &&
-			catalog.TypeNameToOID(inArgs[1].Name) == catalog.OIDInt4 &&
-			strings.EqualFold(inArgs[2].Name, "cstring") &&
-			strings.EqualFold(inArgs[3].Name, "internal") &&
-			catalog.TypeNameToOID(inArgs[4].Name) == catalog.OIDInt4 &&
-			catalog.TypeNameToOID(inArgs[5].Name) == catalog.OIDBool {
-			candidate = r
-			break
-		}
+func resolveConversionFunc(ctx *Context, funcName parser.ObjectName) (*catalog.Routine, error) {
+	r, err := functionNamed(ctx, funcName, "int4", "int4", "cstring", "internal", "int4", "bool")
+	if err != nil {
+		return nil, err
 	}
-	if candidate == nil {
-		// Not a user-created routine. Fall back to the hand-curated built-in
-		// pg_proc table (catalog.LookupBuiltinProc) before giving up — mirrors
-		// resolveTransformFunc's identical fallback (DU-002 slice 404 follow-up).
-		// PG's real encoding-conversion functions (e.g. iso8859_1_to_utf8) are
-		// builtins with no user-routine registry entry.
-		if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
-			if b, ok := catalog.LookupBuiltinProc(funcName.Name); ok && builtinProcMatchesConversionSig(b) {
-				return &catalog.Routine{OID: b.OID, Name: b.Name, ReturnType: catalog.Type{Name: b.RetType}}, nil
-			}
-		}
-		return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s does not exist", requiredSig)}
-	}
-	if catalog.TypeNameToOID(candidate.ReturnType.Name) != catalog.OIDInt4 {
+	if catalog.TypeNameToOID(r.ReturnType.Name) != catalog.OIDInt4 {
 		return nil, &ExecError{Code: "42P17", Message: fmt.Sprintf("encoding conversion function %s must return type integer", funcName.String())}
 	}
-	return candidate, nil
+	return r, nil
 }
 
-// builtinProcMatchesConversionSig reports whether b's signature matches the
-// fixed (int4, int4, cstring, internal, int4, bool) -> int4 shape PG requires
-// of an encoding-conversion function (LookupFuncName in conversioncmds.c).
-func builtinProcMatchesConversionSig(b catalog.BuiltinProc) bool {
-	if catalog.TypeNameToOID(b.RetType) != catalog.OIDInt4 || len(b.ArgTypes) != 6 {
-		return false
+// checkBinaryCast is what CreateCast (functioncmds.c) asks of the types of a
+// cast WITHOUT FUNCTION.
+func checkBinaryCast(ctx *Context, source, target uint32) error {
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	refuse := func(message string) error { return &ExecError{Code: "42P17", Message: message} }
+	type form struct {
+		length int16
+		byVal  bool
+		align  byte
 	}
-	return catalog.TypeNameToOID(b.ArgTypes[0]) == catalog.OIDInt4 &&
-		catalog.TypeNameToOID(b.ArgTypes[1]) == catalog.OIDInt4 &&
-		strings.EqualFold(b.ArgTypes[2], "cstring") &&
-		strings.EqualFold(b.ArgTypes[3], "internal") &&
-		catalog.TypeNameToOID(b.ArgTypes[4]) == catalog.OIDInt4 &&
-		catalog.TypeNameToOID(b.ArgTypes[5]) == catalog.OIDBool
+	// The layout of a base type that a user has made is not known here.
+	unknown := func(t *parsefunc.TypeInfo) bool { return t.OID >= catalog.FirstUserOID && t.TypType == 'b' && t.Elem == 0 }
+	var formOf func(oid uint32) form
+	formOf = func(oid uint32) form {
+		t := c.Type(oid)
+		switch {
+		case t == nil || oid < catalog.FirstUserOID:
+		case t.TypType == 'c':
+			return form{-1, false, 'd'}
+		case t.TypType == 'e':
+			return form{4, true, 'i'}
+		case t.TypType == 'd':
+			return formOf(t.BaseType)
+		case t.Elem != 0:
+			if formOf(t.Elem).align != 'd' {
+				return form{-1, false, 'i'}
+			}
+			return form{-1, false, 'd'}
+		}
+		a := userTypeAttrsForOID(oid)
+		return form{a.TypLen, a.TypByVal, a.TypAlign}
+	}
+	from, to := c.Type(source), c.Type(target)
+	if from == nil || to == nil {
+		return nil
+	}
+	either := func(kinds string) bool {
+		return strings.IndexByte(kinds, from.TypType) >= 0 || strings.IndexByte(kinds, to.TypType) >= 0
+	}
+	switch {
+	case !unknown(from) && !unknown(to) && formOf(source) != formOf(target):
+		return refuse("source and target data types are not physically compatible")
+	case either("c"):
+		return refuse("composite data types are not binary-compatible")
+	case from.Elem != 0 && from.Len == -1 || to.Elem != 0 && to.Len == -1:
+		return refuse("array data types are not binary-compatible")
+	case either("rm"):
+		return refuse("range data types are not binary-compatible")
+	case either("e"):
+		return refuse("enum data types are not binary-compatible")
+	case either("d"):
+		return refuse("domain data types must not be marked binary-compatible")
+	}
+	return nil
 }
 
 // validateCreateCast mirrors the argument/return-type rules PostgreSQL enforces
@@ -22376,7 +22029,7 @@ func builtinProcMatchesConversionSig(b catalog.BuiltinProc) bool {
 // is OIDText and previously made every user type falsely compare equal to
 // `text`. All errors use SQLSTATE 42P17 (invalid_object_definition), matching
 // PG. DU-002 slice 398, M0134-0110.
-func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory) error {
+func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory, dbOid ...uint32) error {
 	source, target := s.ArgTypes[0], s.ArgTypes[1]
 	nargs := 0
 	if routine != nil {
@@ -22396,8 +22049,8 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		// IsBinaryCoercible reduces a domain source to its base type
 		// (getBaseType), so a cast from a domain over int takes an int
 		// function argument. M0148-0001j3.
-		if !castTypeOIDMatch(im, source, inArgs[0].Name) &&
-			!(castDomainBase(im, source) != "" && castTypeOIDMatch(im, castDomainBase(im, source), inArgs[0].Name)) {
+		if !castTypeOIDMatch(im, source, inArgs[0].Name, dbOid...) &&
+			!(castDomainBase(im, source, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, source, dbOid...), inArgs[0].Name, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "argument of cast function must match or be binary-coercible from source data type"}
 		}
 		if nargs > 1 && catalog.TypeNameToOID(inArgs[1].Name) != catalog.OIDInt4 {
@@ -22406,8 +22059,8 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		if nargs > 2 && catalog.TypeNameToOID(inArgs[2].Name) != catalog.OIDBool {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "third argument of cast function must be type boolean"}
 		}
-		if !castTypeOIDMatch(im, routine.ReturnType.Name, target) &&
-			!(castDomainBase(im, routine.ReturnType.Name) != "" && castTypeOIDMatch(im, castDomainBase(im, routine.ReturnType.Name), target)) {
+		if !castTypeOIDMatch(im, routine.ReturnType.Name, target, dbOid...) &&
+			!(castDomainBase(im, routine.ReturnType.Name, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, routine.ReturnType.Name, dbOid...), target, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "return data type of cast function must match or be binary-coercible to target data type"}
 		}
 		if routine.IsProcedure || routine.IsWindow {
@@ -22422,7 +22075,7 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 	// The comparison is strict OID identity (sourcetypeid == targettypeid) —
 	// not binary-coercibility — so a registered binary cast between two
 	// distinct types does not trip it.
-	if castSameTypeOID(im, source, target) && nargs < 2 {
+	if castSameTypeOID(im, source, target, dbOid...) && nargs < 2 {
 		return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "source data type and target data type are the same"}
 	}
 	return nil
@@ -22448,6 +22101,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 		return t, "", nil
 	}
 	name := strings.ToLower(t.Name)
+	schema = im.RealSchemaName(schema)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
 	// finds this domain and not a same-named one elsewhere (M0110-0001e2b).
@@ -22457,7 +22111,9 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	var d *catalog.Domain
 	if schema != "" {
 		d, _ = im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
-	} else if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
+	} else if cand, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists && cand.TempOwner != "" {
+		d = cand
+	} else if exists {
 		for _, sch := range append([]string{"pg_catalog"}, searchPathSchemas(ctx)...) {
 			if cand, ok := im.LookupDomain(sch+"."+name, ctx.CurrentDatabaseOid); ok {
 				d = cand
@@ -22562,9 +22218,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 		dbOid = catalog.DefaultDBOid
 	}
 	name = strings.ToLower(name)
+	if d, ok := im.LookupDomain(name, dbOid); ok && d.TempOwner != "" {
+		return d // of this session, before all others
+	}
 	var cands []*catalog.Domain
 	for _, d := range im.AllDomains() {
-		if d.DBOid == dbOid && strings.EqualFold(d.Name, name) {
+		if d.DBOid == dbOid && d.TempOwner == "" && strings.EqualFold(d.Name, name) {
 			cands = append(cands, d)
 		}
 	}
@@ -22583,12 +22242,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 
 // castDomainBase returns the base type name of the domain named name, or ""
 // when name is not a domain (or im is nil).
-func castDomainBase(im *catalog.InMemory, name string) string {
+func castDomainBase(im *catalog.InMemory, name string, dbOid ...uint32) string {
 	if im == nil {
 		return ""
 	}
 	base, _ := depTypeRef(name)
-	d, ok := im.LookupDomain(base)
+	d, ok := im.LookupDomain(base, dbOid...)
 	if !ok || d == nil {
 		return ""
 	}
@@ -22892,11 +22551,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if t == "" {
 					continue
 				}
-				if err := checkTypeUsage(o.ctx, t); err != nil {
+				if err := o.checkTypeFor(isTempSchemaName(schema), t); err != nil {
 					return err
 				}
 			}
-			if err := checkSupportFunctionExecute(o.ctx, s.OpFuncName); err != nil {
+			if err := o.refuseTempFunction("operator", schema, s.OpFuncName); err != nil {
 				return err
 			}
 			var args []uint32
@@ -22915,6 +22574,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			funcOID, funcRetType := lookupOperatorFunc(o.ctx, s.OpFuncName, args)
 			if funcOID == 0 {
 				return funcNotFound(o.ctx, s.OpFuncName, args)
+			}
+			if err := checkRoutineExecute(o.ctx, routineRegistry(o.ctx).LookupByOID(funcOID), s.OpFuncName.String()); err != nil {
+				return err
 			}
 			restrictOID, err := o.operatorEstimator(s.OpRestrictFuncName, false)
 			if err != nil {
@@ -23084,50 +22746,18 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// ArgTypes carries [source, target]; CastContext/CastMethod carry
 		// castcontext/castmethod. DU-002 slice 395.
 		if len(s.ArgTypes) == 2 {
+			if err := o.refuseTempCast(im, s); err != nil {
+				return err
+			}
 			var funcOID uint32
 			var routine *catalog.Routine
 			if s.CastMethod == "f" {
-				// WITH FUNCTION: resolve the referenced function to its pg_proc
-				// OID so pg_cast.castfunc is non-zero and dumpCast's findFuncByOid
-				// re-emits `WITH FUNCTION <ns>.<signature>`. The OID is the
-				// routine's OID, identical to the one goopg's pg_proc virtual view
-				// assigns the function, so the dump's func/cast cross-reference
-				// matches. Resolution mirrors COMMENT ON FUNCTION (slice 147): the
-				// explicit arg-type list keys the right overload; a bare
-				// `WITH FUNCTION fn` (no args) falls back to the sole overload.
-				// DU-002 slice 397.
-				if rs := routineRegistry(o.ctx); rs != nil && s.CastFuncName.Name != "" {
-					if len(s.CastFuncArgs) > 0 {
-						argTypes := make([]catalog.Type, len(s.CastFuncArgs))
-						for i, a := range s.CastFuncArgs {
-							argTypes[i] = catalog.Type{Name: strings.ToLower(a)}
-						}
-						if r, ok := rs.Lookup(s.CastFuncName, argTypes); ok && r != nil {
-							routine = r
-						}
-					}
-					if routine == nil {
-						if overloads := rs.LookupByName(s.CastFuncName); len(overloads) == 1 {
-							routine = overloads[0]
-						}
-					}
-					if routine == nil && (s.CastFuncName.Schema == "" || s.CastFuncName.Schema == "pg_catalog") {
-						// Not a user-created routine. Fall back to the hand-curated
-						// built-in pg_proc table (catalog.LookupBuiltinProc) before
-						// giving up — mirrors resolveTransformFunc's identical
-						// fallback (DU-002 slice 404 follow-up). Synthesized as a
-						// *catalog.Routine so validateCreateCast below runs its full
-						// argument/return-type checks against the builtin's real
-						// signature instead of skipping them.
-						if b, ok := catalog.LookupBuiltinProc(s.CastFuncName.Name); ok {
-							argTypes := make([]catalog.Type, len(b.ArgTypes))
-							for i, a := range b.ArgTypes {
-								argTypes[i] = catalog.Type{Name: a}
-							}
-							routine = &catalog.Routine{OID: b.OID, Name: b.Name, ArgTypes: argTypes, ReturnType: catalog.Type{Name: b.RetType}, Volatile: b.Volatile}
-						}
-					}
+				c := functionCatalog(o.ctx)
+				f, err := o.lookupFuncWithArgs("function", s.CastFuncName, parsefunc.FunctionArgs(s.CastFuncArgs), false)
+				if err != nil {
+					return err
 				}
+				routine = procRow(c, f.oid)
 				if routine != nil {
 					funcOID = routine.OID
 				}
@@ -23140,30 +22770,36 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				}
 			}
 			// "Domains are allowed for historical reasons, but we warn."
-			if castDomainBase(im, s.ArgTypes[0]) != "" {
+			if castDomainBase(im, s.ArgTypes[0], o.ctx.CurrentDatabaseOid) != "" {
 				o.ctx.AddWarning("cast will be ignored because the source data type is a domain")
-			} else if castDomainBase(im, s.ArgTypes[1]) != "" {
+			} else if castDomainBase(im, s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != "" {
 				o.ctx.AddWarning("cast will be ignored because the target data type is a domain")
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.
-			if err := validateCreateCast(s, routine, im); err != nil {
+			if err := validateCreateCast(s, routine, im, o.ctx.CurrentDatabaseOid); err != nil {
 				return err
 			}
-			cs := im.RegisterCast(s.ArgTypes[0], s.ArgTypes[1], s.CastContext, s.CastMethod, funcOID)
-			// DU-002 restart-persistence follow-up: goopg's CREATE CAST is a
-			// catalog-only side effect with no per-cast file namespace, so
-			// record a WAL event the recovery driver
-			// (internal/initdb/cast_ddl_recovery.go) replays into the cast
-			// registry on the next startup. Mirrors CREATE TRANSFORM
-			// (M0119-0004).
+			source, target := operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
+			if s.CastMethod == "b" {
+				if err := checkBinaryCast(o.ctx, source, target); err != nil {
+					return err
+				}
+			}
+			if im.CastByTypes(s.ArgTypes[0], s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != nil || catalog.BuiltinCastOID(source, target) != 0 {
+				return &ExecError{Code: "42710", Message: fmt.Sprintf("cast from type %s to type %s already exists",
+					formatTypeWithTypmod(o.ctx, source, -1), formatTypeWithTypmod(o.ctx, target, -1))}
+			}
+			cs := im.RegisterCast(s.ArgTypes[0], s.ArgTypes[1], s.CastContext, s.CastMethod, funcOID, o.ctx.CurrentDatabaseOid)
+			cs.SourceOID, cs.TargetOID = source, target
 			// B2.2a: the cast journals as a real pg_cast heap row + both
 			// index entries (kind 38 retired); the startup reload
 			// reconstructs the registry from the heap.
 			if catalogHeapSyncAvailable(o.ctx) {
-				if writeCastCatalogRow(o.ctx, cs) == nil {
-					mirrorCastCatalogFiles(o.ctx)
+				if err := writeCastCatalogRow(o.ctx, cs); err != nil {
+					return fmt.Errorf("pg_cast: %w", err)
 				}
+				mirrorCastCatalogFiles(o.ctx)
 			}
 		}
 	case "schema":
@@ -23241,16 +22877,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				}
 			}
 		}
-	case "rule":
-		// Key format must match DROP RULE: ruleName@tableName.
-		if s.TableName.Name != "" {
-			key := s.ObjName.Name + "@" + s.TableName.String()
-			im.RegisterCompatObject("rule", key)
-			// Also record the rule kind for COPY DML rule-specific errors. M0097-0140.
-			if s.RuleKind != "" {
-				im.RegisterTableRuleKind(s.TableName.Name, s.RuleKind)
-			}
-		}
 	case "conversion":
 		// Register the conversion (CREATE [DEFAULT] CONVERSION name FOR 'src' TO
 		// 'dest' FROM func) so it round-trips through pg_dump (pg_conversion view →
@@ -23277,7 +22903,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		if rs == nil {
 			return &ExecError{Code: "XX000", Message: "CREATE CONVERSION requires routine registry"}
 		}
-		convFunc, ferr := resolveConversionFunc(rs, s.ConvFuncName)
+		convFunc, ferr := resolveConversionFunc(o.ctx, s.ConvFuncName)
 		if ferr != nil {
 			return ferr
 		}
@@ -23469,17 +23095,16 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		if im.TransformExists(s.TransformType, s.TransformLang) {
 			return &ExecError{Code: "42710", Message: fmt.Sprintf("transform for type %s language %q already exists", s.TransformType, s.TransformLang)}
 		}
-		rs := routineRegistry(o.ctx)
 		var fromFuncOID, toFuncOID uint32
 		if s.TransformFromFunc.Name != "" {
-			oid, ferr := resolveTransformFunc(rs, s.TransformFromFunc, s.TransformFromArgs, true, s.TransformType)
+			oid, ferr := o.resolveTransformFunc(s.TransformFromFunc, s.TransformFromArgs, true, s.TransformType)
 			if ferr != nil {
 				return ferr
 			}
 			fromFuncOID = oid
 		}
 		if s.TransformToFunc.Name != "" {
-			oid, ferr := resolveTransformFunc(rs, s.TransformToFunc, s.TransformToArgs, false, s.TransformType)
+			oid, ferr := o.resolveTransformFunc(s.TransformToFunc, s.TransformToArgs, false, s.TransformType)
 			if ferr != nil {
 				return ferr
 			}
@@ -23843,56 +23468,14 @@ func (o *ddlOp) execAlterTSDict(s *parser.AlterTSDictStmt) error {
 	return nil
 }
 
-// resolveTransformFunc resolves a CREATE TRANSFORM `FROM SQL WITH FUNCTION` /
-// `TO SQL WITH FUNCTION` clause's referenced function to its pg_proc OID and
-// validates it against PostgreSQL's CreateTransform + check_transform_function
-// (functioncmds.c): the role-specific return-type check (FROM SQL must return
-// `internal`; TO SQL must return the transform's declared type) runs first,
-// then not volatile, a normal function (not procedure/window), not SETOF, and
-// exactly one argument of type `internal`. Resolution mirrors CREATE CAST's
-// WITH FUNCTION handling (slice 397): the explicit arg-type list keys the
-// right overload, a bare `fn` (no args) falls back to the sole overload.
-//
-// Only USER-created (CREATE FUNCTION) routines are covered — goopg's routine
-// registry (catalog.Routines) does not include built-in functions (e.g.
-// int4recv, prsd_lextype), so a reference to a builtin resolves to OID 0
-// without error, exactly like CREATE CAST's WITH FUNCTION does for a builtin
-// (RegisterCast's funcOID stays 0 in the same situation). This is a systemic
-// gap — goopg's server-side pg_proc catalog does not expose builtin functions
-// at all (confirmed empirically: `SELECT * FROM pg_proc WHERE proname =
-// 'int4recv'` returns 0 rows) — see the deferral ledger for the resume point.
-func resolveTransformFunc(rs *catalog.Routines, fn parser.ObjectName, args []string, isFromSQL bool, transformType string) (uint32, error) {
-	if rs == nil {
-		return 0, nil
+// resolveTransformFunc finds a function of CREATE TRANSFORM and checks it as
+// CreateTransform and check_transform_function do.
+func (o *ddlOp) resolveTransformFunc(fn parser.ObjectName, args []string, isFromSQL bool, transformType string) (uint32, error) {
+	f, err := o.lookupFuncWithArgs("function", fn, parsefunc.FunctionArgs(args), false)
+	if err != nil {
+		return 0, err
 	}
-	var routine *catalog.Routine
-	if len(args) > 0 {
-		argTypes := make([]catalog.Type, len(args))
-		for i, a := range args {
-			argTypes[i] = catalog.Type{Name: strings.ToLower(a)}
-		}
-		if r, ok := rs.Lookup(fn, argTypes); ok && r != nil {
-			routine = r
-		}
-	}
-	if routine == nil {
-		if overloads := rs.LookupByName(fn); len(overloads) == 1 {
-			routine = overloads[0]
-		}
-	}
-	if routine == nil {
-		// Not a user-created routine. Fall back to the hand-curated built-in
-		// pg_proc table (catalog.LookupBuiltinProc) before giving up — DU-002's
-		// CREATE TRANSFORM fixture references int4recv/prsd_lextype, which are
-		// real pg_proc.dat entries goopg's SQL-queryable pg_proc view now also
-		// exposes (internal/initdb/pg_proc_view.go), so the two paths agree.
-		if b, ok := catalog.LookupBuiltinProc(fn.Name); ok && (fn.Schema == "" || fn.Schema == "pg_catalog") {
-			return validateBuiltinTransformFunc(b, isFromSQL, transformType)
-		}
-		// Genuinely unresolvable (built-in with no curated entry, or missing) —
-		// leave unresolved rather than erroring; see the doc comment above.
-		return 0, nil
-	}
+	routine := procRow(functionCatalog(o.ctx), f.oid)
 	if isFromSQL {
 		if !strings.EqualFold(routine.ReturnType.Name, "internal") {
 			return 0, &ExecError{Code: "42P17", Message: "return data type of FROM SQL function must be internal"}
@@ -23925,33 +23508,6 @@ func resolveTransformFunc(rs *catalog.Routines, fn parser.ObjectName, args []str
 	return routine.OID, nil
 }
 
-// validateBuiltinTransformFunc applies the same check_transform_function
-// rules (functioncmds.c) as resolveTransformFunc's user-routine path, but
-// against a catalog.BuiltinProc. Built-ins are hand-curated (see
-// catalog.LookupBuiltinProc), so provolatile/prokind/proretset are already
-// known-correct; this still runs the same signature checks a real CREATE
-// TRANSFORM would, so a future addition to the table that doesn't fit a
-// transform's rules fails loudly instead of silently mis-registering.
-func validateBuiltinTransformFunc(b catalog.BuiltinProc, isFromSQL bool, transformType string) (uint32, error) {
-	if isFromSQL {
-		if !strings.EqualFold(b.RetType, "internal") {
-			return 0, &ExecError{Code: "42P17", Message: "return data type of FROM SQL function must be internal"}
-		}
-	} else if catalog.TypeNameToOID(b.RetType) != catalog.TypeNameToOID(transformType) {
-		return 0, &ExecError{Code: "42P17", Message: "return data type of TO SQL function must be the transform data type"}
-	}
-	if b.Volatile == "v" {
-		return 0, &ExecError{Code: "42P17", Message: "transform function must not be volatile"}
-	}
-	if len(b.ArgTypes) != 1 {
-		return 0, &ExecError{Code: "42P17", Message: "transform function must take one argument"}
-	}
-	if !strings.EqualFold(b.ArgTypes[0], "internal") {
-		return 0, &ExecError{Code: "42P17", Message: "first argument of transform function must be type internal"}
-	}
-	return b.OID, nil
-}
-
 // userTypeKind selects which pg_type row builder re-syncs a user type's heap row.
 type userTypeKind int
 
@@ -23966,14 +23522,14 @@ const (
 // builder kind, searching the enum, domain, and composite registries in turn. A
 // name that resolves to none of them returns (0, typeKindNone) so a GRANT on an
 // unknown / built-in type is a successful no-op. M0119-0004-ACLHEAP.
-func resolveUserTypeOID(im *catalog.InMemory, name string) (uint32, userTypeKind) {
-	if et, ok := im.LookupEnum(name); ok && et != nil {
+func resolveUserTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) (uint32, userTypeKind) {
+	if et, ok := im.LookupEnum(name, dbOid...); ok && et != nil {
 		return et.OID, typeKindEnum
 	}
-	if d, ok := im.LookupDomain(name); ok && d != nil {
+	if d, ok := im.LookupDomain(name, dbOid...); ok && d != nil {
 		return d.OID, typeKindDomain
 	}
-	if ct := im.LookupCompositeType(name); ct != nil {
+	if ct := im.LookupCompositeType(name, dbOid...); ct != nil {
 		return ct.OID, typeKindComposite
 	}
 	return 0, typeKindNone
@@ -24130,7 +23686,6 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 	const (
 		oidPgClass        = 1259 // pg_class: tables, indexes, views, sequences, matviews
 		oidPgType         = 1247 // pg_type: user types (enum) and domains
-		oidPgProc         = 1255 // pg_proc: functions and procedures
 		oidPgConstraint   = 2606 // pg_constraint
 		oidPgNamespace    = 2615 // pg_namespace: schemas
 		oidPgStatisticExt = 3381 // pg_statistic_ext
@@ -24154,20 +23709,19 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		return &ExecError{Code: "42P01", Pos: s.Pos(),
 			Message: fmt.Sprintf("relation %q does not exist", s.ObjName.String())}
 	}
-	switch s.ObjKind {
-	case "table", "view", "sequence", "materialized view", "foreign table":
-		// Views, sequences, materialized views, and foreign tables are all
-		// pg_class relations stored in the same table registry as ordinary
-		// tables (foreign tables are relkind='f', CREATE FOREIGN TABLE, DU-002
-		// slice 417/418), so they share the classoid (1259) and LookupTable
-		// path. pg_dump chooses the COMMENT ON keyword from relkind (relkind='m'
-		// → MATERIALIZED VIEW, relkind='f' → FOREIGN TABLE); the stored
-		// pg_description row is keyword-agnostic. DU-002 slices 145, 146, 435.
-		tbl, ok := o.lookupTableWithSearch(s.ObjName)
-		if !ok {
-			return undefinedRelation()
+	if class, oid, ok := o.builtinCommentTarget(s); ok {
+		if role := currentRoleOID(im, o.ctx); !im.IsSuperuser(role) {
+			return notOwner(s.ObjKind, s.ObjName.Name)
 		}
-		im.SetComment(oidPgClass, tbl.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, class, oid, 0, s.Description)
+	}
+	switch s.ObjKind {
+	case "table", "view", "sequence", "materialized view", "foreign table", "index":
+		oid, err := o.commentRelation(s)
+		if err != nil {
+			return err
+		}
+		return setComment(o.ctx, oidPgClass, oid, 0, s.Description)
 	case "type":
 		// User-defined types live in pg_type (classoid 1247). goopg's only
 		// user types are enums; resolve the enum OID. Without this a COMMENT ON
@@ -24178,7 +23732,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgType, et.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgType, et.OID, 0, s.Description)
 	case "domain":
 		// Domains live in pg_type (typtype='d', classoid 1247). pg_dump picks the
 		// DOMAIN keyword from typtype; the stored pg_description row is
@@ -24188,7 +23742,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgType, dom.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgType, dom.OID, 0, s.Description)
 	case "large object":
 		// get_object_address's OBJECT_LARGEOBJECT arm (42704 when missing),
 		// then check_object_ownership: owner (or a member of it) unless
@@ -24213,7 +23767,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if !loCompatPrivileges(o.ctx) && !im.IsSuperuser(role) && role != owner && !im.HasPrivsOfRole(role, owner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of large object %d", loid)}
 		}
-		im.SetComment(largeObjectRelationOID, loid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, largeObjectRelationOID, loid, 0, s.Description)
 	case "schema":
 		// Schemas live in pg_namespace (classoid 2615). Without this, a COMMENT
 		// ON SCHEMA was silently swallowed and never reached pg_description, so
@@ -24223,7 +23777,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "3F000", Pos: s.Pos(),
 				Message: fmt.Sprintf("schema %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgNamespace, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgNamespace, oid, 0, s.Description)
 	case "access method":
 		// Access methods live in pg_am (classoid 2601). pg_dump's
 		// dumpAccessMethod keys the comment lookup on the AM's catalogId
@@ -24239,7 +23793,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("access method %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgAm, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgAm, oid, 0, s.Description)
 	case "server":
 		// Foreign servers live in pg_foreign_server (classoid 1417). pg_dump's
 		// dumpForeignServer keys the comment lookup on the server's catalogId
@@ -24250,7 +23804,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("server %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgForeignSrv, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgForeignSrv, oid, 0, s.Description)
 	case "foreign data wrapper":
 		// Foreign-data wrappers live in pg_foreign_data_wrapper (classoid 2328).
 		// pg_dump's dumpForeignDataWrapper keys the comment lookup on the FDW's
@@ -24262,7 +23816,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("foreign-data wrapper %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgFdw, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgFdw, oid, 0, s.Description)
 	case "extension":
 		// Extensions live in pg_extension (classoid 3079). pg_dump's dumpExtension
 		// keys the comment lookup on the extension's catalogId
@@ -24278,7 +23832,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 				return err
 			}
 		}
-		im.SetComment(oidPgExtension, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgExtension, oid, 0, s.Description)
 	case "collation":
 		// Collations live in pg_collation (classoid 3456). pg_dump's dumpCollation
 		// keys the comment lookup on the collation's catalogId
@@ -24288,12 +23842,16 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// A COMMENT on a built-in raises real PG's own "for encoding" wording
 		// (get_collation_oid, namespace.c) — goopg is always UTF8. DU-002
 		// slice 390.
-		uc, ok := im.CollationAttrsByName(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok || uc.OID == 0 {
+		uc := im.FindCollation(s.ObjName.Name, s.ObjName.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		if uc == nil || uc.OID == 0 {
+			enc, err := evalGetDatabaseEncoding(o.ctx)
+			if err != nil {
+				return err
+			}
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("collation %q for encoding %q does not exist", s.ObjName.String(), "UTF8")}
+				Message: fmt.Sprintf("collation \"%s\" for encoding \"%s\" does not exist", s.ObjName.String(), enc.StringValue())}
 		}
-		im.SetComment(oidPgCollation, uc.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgCollation, uc.OID, 0, s.Description)
 	case "conversion":
 		// Conversions live in pg_conversion (classoid 2607, DU-002 slice 399).
 		// This case was entirely missing — the switch's implicit no-op
@@ -24306,14 +23864,14 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("conversion %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(pgConversionRelOID, uconv.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, pgConversionRelOID, uconv.OID, 0, s.Description)
 	case "cast":
 		// Casts live in pg_cast (classoid 2605). pg_dump's dumpCast keys the
 		// comment lookup on the cast's catalogId (tableoid=pg_cast=2605) and
 		// objsubid 0, then re-emits `COMMENT ON CAST (<source> AS <target>)
 		// IS '...'`. Resolve the user cast's OID by its (source, target) type
 		// pair via the same registry getCasts dumps from. DU-002 slice 396.
-		cst := im.CastByTypes(s.CastSource, s.CastTarget)
+		cst := im.CastByTypes(s.CastSource, s.CastTarget, o.ctx.CurrentDatabaseOid)
 		if cst == nil || cst.OID == 0 {
 			fromCanon := dropCompatCanonicalType(s.CastSource)
 			if fromCanon == "" {
@@ -24326,22 +23884,34 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("cast from type %s to type %s does not exist", fromCanon, toCanon)}
 		}
-		im.SetComment(oidPgCast, cst.OID, 0, s.Description, commentDBOid(o.ctx))
-	case "index":
-		idx, ok := o.lookupIndexWithSearch(s.ObjName)
-		if !ok {
-			return undefinedRelation()
-		}
-		im.SetComment(oidPgClass, idx.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgCast, cst.OID, 0, s.Description)
 	case "column":
 		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
+			ct := im.LookupCompositeType(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if ct != nil && ct.RelOID != 0 && (s.ObjName.Schema == "" || s.ObjName.Schema == cmpOrPublic(im.SchemaNameForOID(ct.NamespaceOID))) {
+				for i, f := range ct.Fields {
+					if f.Name == s.SubName {
+						return setComment(o.ctx, oidPgClass, ct.RelOID, int32(i+1), s.Description)
+					}
+				}
+				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", s.SubName, ct.Name)}
+			}
+		}
+		if !ok {
+			if idx, isIndex := im.LookupIndex(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); isIndex {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot set comment on relation \"%s\"", idx.Name),
+					Detail: "This operation is not supported for indexes."}
+			}
 			return undefinedRelation()
+		}
+		if tbl.IsSequence {
+			return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot set comment on relation \"%s\"", tbl.Name),
+				Detail: "This operation is not supported for sequences."}
 		}
 		for i, col := range tbl.Columns {
 			if strings.EqualFold(col.Name, s.SubName) {
-				im.SetComment(oidPgClass, tbl.OID, int32(i+1), s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgClass, tbl.OID, int32(i+1), s.Description)
 			}
 		}
 		return &ExecError{Code: "42703", Pos: s.Pos(),
@@ -24400,8 +23970,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "relation", tbl.Name); err != nil {
 			return err
 		}
-		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
-		return nil
+		return setComment(o.ctx, oidPgConstraint, constrOID, 0, s.Description)
 	case "domain constraint":
 		// COMMENT ON CONSTRAINT <name> ON DOMAIN <domain> IS '...'. PG resolves
 		// the domain type FIRST (get_object_address's OBJECT_DOMCONSTRAINT case,
@@ -24434,8 +24003,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if err := o.checkCommentObjectOwnerOID(dom.OwnerOrDefault(), "type", dom.Name); err != nil {
 			return err
 		}
-		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
-		return nil
+		return setComment(o.ctx, oidPgConstraint, constrOID, 0, s.Description)
 	case "trigger":
 		// Triggers live in pg_trigger (classoid 2620). pg_dump's dumpTrigger keys
 		// the comment lookup on the trigger's catalogId.tableoid (pg_trigger =
@@ -24448,8 +24016,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, trig := range tbl.Triggers {
 			if strings.EqualFold(trig.Name, s.SubName) && trig.OID != 0 {
-				im.SetComment(oidPgTrigger, trig.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgTrigger, trig.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -24466,8 +24033,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, pol := range tbl.Policies {
 			if strings.EqualFold(pol.Name, s.SubName) && pol.OID != 0 {
-				im.SetComment(oidPgPolicy, pol.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgPolicy, pol.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -24485,63 +24051,20 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, r := range tbl.Rules {
 			if strings.EqualFold(r.Name, s.SubName) && r.OID != 0 {
-				im.SetComment(oidPgRewrite, r.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgRewrite, r.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.SubName, tbl.Name)}
 	case "statistics":
-		stat, ok := im.LookupStatistics(s.ObjName.Name)
+		stat, ok := im.LookupStatistics(s.ObjName.String())
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("statistics object %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgStatisticExt, stat.OID, 0, s.Description, commentDBOid(o.ctx))
-	case "function":
-		// Functions live in pg_proc (classoid 1255). Resolve the routine by
-		// name + argument signature (mirrors DROP FUNCTION's resolution) so the
-		// correct overload is keyed. DU-002 slice 147.
-		rs := im.Routines()
-		if rs == nil {
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("function %s does not exist", commentOnFuncSig(s))}
-		}
-		argTypes := make([]catalog.Type, len(s.Args))
-		for i, a := range s.Args {
-			argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-		}
-		r, ok := rs.LookupWithArgModes(s.ObjName, argTypes, funcArgModes(s.Args), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok || r == nil {
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("function %s does not exist", commentOnFuncSig(s))}
-		}
-		im.SetComment(oidPgProc, r.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgStatisticExt, stat.OID, 0, s.Description)
 	}
-	return nil
-}
-
-// commentOnFuncSig renders "name(type1, type2)" for a COMMENT ON FUNCTION
-// "does not exist" error (42883, ERRCODE_UNDEFINED_FUNCTION), mirroring PG's
-// func_signature_string (used by LookupFuncWithArgs) and the equivalent
-// helper in DROP FUNCTION's error path. DU-002 slice 436.
-func commentOnFuncSig(s *parser.CommentOnStmt) string {
-	sig := s.ObjName.String() + "("
-	if s.Args != nil {
-		parts := make([]string, len(s.Args))
-		for i, a := range s.Args {
-			canon := dropCompatCanonicalType(a.Type.Name)
-			if canon == "" {
-				canon = strings.ToLower(a.Type.Name)
-			}
-			if a.Type.IsArray {
-				canon += "[]"
-			}
-			parts[i] = canon
-		}
-		sig += strings.Join(parts, ", ")
-	}
-	return sig + ")"
+	return o.commentOnNamed(s)
 }
 
 // execCreateStatistics registers a new extended statistics object. M0097-0023.
@@ -24937,7 +24460,7 @@ func dropCompatCanonicalType(typeName string) string {
 func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// DefineAggregate: USAGE on the argument type (M0148-0001j3).
 	if s.HasBaseType {
-		if err := checkTypeUsage(o.ctx, s.BaseType); err != nil {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.BaseType); err != nil {
 			return err
 		}
 	}
@@ -24955,7 +24478,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 		found := knownBuiltinAggFinalFuncs[ffLower]
 		if !found {
 			if rs := routineRegistry(o.ctx); rs != nil {
-				if candidates := rs.LookupByName(parser.ObjectName{Name: s.FinalFunc}); len(candidates) > 0 {
+				if candidates := rs.LookupByName(parseRoutineName(s.FinalFunc)); len(candidates) > 0 {
 					found = true
 				}
 			}
@@ -24968,7 +24491,12 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	}
 	// AggregateCreate: EXECUTE on every component function (lookup_agg_function).
 	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
-		if err := checkSupportFunctionExecute(o.ctx, parser.ObjectName{Name: fn}); err != nil {
+		if err := checkSupportFunctionExecute(o.ctx, parseRoutineName(fn)); err != nil {
+			return err
+		}
+	}
+	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
+		if err := o.refuseTempFunction("aggregate", s.Name.Schema, parseRoutineName(fn)); err != nil {
 			return err
 		}
 	}
@@ -24994,7 +24522,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	if s.CombineFunc != "" {
 		agg.CombineFuncStrict = true
 		if rs := routineRegistry(o.ctx); rs != nil {
-			if candidates := rs.LookupByName(parser.ObjectName{Name: s.CombineFunc}); len(candidates) > 0 {
+			if candidates := rs.LookupByName(parseRoutineName(s.CombineFunc)); len(candidates) > 0 {
 				agg.CombineFuncStrict = candidates[0].Strict
 			}
 		}
@@ -25002,7 +24530,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// Check if the sfunc is STRICT by looking it up in the routine registry.
 	// A strict sfunc skips NULL inputs (the aggregate state is unchanged on NULL rows). M0097-0035.
 	if rs := routineRegistry(o.ctx); rs != nil && s.SFunc != "" {
-		sfuncName := parser.ObjectName{Name: s.SFunc}
+		sfuncName := parseRoutineName(s.SFunc)
 		if candidates := rs.LookupByName(sfuncName); len(candidates) > 0 {
 			agg.SFuncStrict = candidates[0].Strict
 		}
@@ -25022,7 +24550,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	agg.NamespaceOID = nsOID
 	agg.Owner = o.currentDDLOwnerOID()
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		if old, found := im.LookupUserAggregateByName(agg.Name); found {
+		if old, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
 			agg.Owner = old.Owner // a replaced one keeps its owner
 		}
 	}
@@ -25063,9 +24591,10 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 	if !ok {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE RENAME requires InMemory catalog"}
 	}
-	oldName := s.OldName.Name
-	newName := s.NewName
-	if old, ok := im.LookupUserAggregateByName(oldName); ok {
+	oldName := catalog.AggregateLookupName(s.OldName)
+	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
+	old, found := o.aggregateNamed(s.OldName)
+	if found {
 		if other, taken := im.LookupUserAggregateByName(newName); taken {
 			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
 				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
@@ -25074,9 +24603,9 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
 		}
 	}
-	if !im.RenameUserAggregate(oldName, newName) {
+	if !found || !im.RenameUserAggregate(oldName, s.NewName) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", oldName)}
+			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
 	}
 	// B2.2 slice 2: the rename is a canonical pg_proc heap UPDATE of the
 	// aggregate's prokind='a' row (kind 47 retired).
@@ -25095,7 +24624,7 @@ func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error
 	if !ok {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
 	}
-	name := s.Name.Name
+	name := catalog.AggregateLookupName(s.Name)
 	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 	if !strings.EqualFold(s.NewOwner, "current_user") {
 		oid, found := im.RoleOID(s.NewOwner)
@@ -25104,7 +24633,7 @@ func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error
 		}
 		ownerOID = oid
 	}
-	if !im.SetUserAggregateOwner(name, ownerOID) {
+	if _, found := o.aggregateNamed(s.Name); !found || !im.SetUserAggregateOwner(name, ownerOID) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("aggregate %s does not exist", name)}
 	}
@@ -25582,7 +25111,19 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
-			rt, err := cat.RegisterRangeType(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, o.ctx.CurrentDatabaseOid)
+			// Resolve the type's schema to a namespace OID so pg_type
+			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
+			// schema-with-public-fallback resolution). M0119-0006 (deferral
+			// ledger row 1355).
+			schema := s.Schema
+			if schema == "" {
+				schema = "public"
+			}
+			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if nsOID == 0 {
+				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			}
+			rt, err := cat.RegisterRangeTypeIn(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, nsOID, o.ctx.CurrentDatabaseOid)
 			if err != nil {
 				// RegisterRangeType reports option-resolution failures (missing
 				// default/named opclass, datatype mismatch, unsupported/missing
@@ -25596,19 +25137,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
 			}
 			rt.Owner = o.currentDDLOwnerOID()
-			// Resolve the type's schema to a namespace OID so pg_type
-			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
-			// schema-with-public-fallback resolution). M0119-0006 (deferral
-			// ledger row 1355).
-			schema := s.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if nsOID == 0 {
-				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			}
-			rt.NamespaceOID = nsOID
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err
 			}
@@ -25630,7 +25158,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				}
 				// DefineCompositeType → BuildDescForRelation: USAGE on each
 				// attribute type (M0148-0001j3).
-				if err := checkTypeUsage(o.ctx, f.ColType); err != nil {
+				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
 					return err
 				}
 			}
@@ -25655,7 +25183,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
-			ct := cat.RegisterCompositeTypeWithFields(s.Name, fields, o.ctx.CurrentDatabaseOid)
+			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
 			ct.NamespaceOID = nsOID
 			// Write pg_type heap rows (typtype='c' + its `_name` array) so the
@@ -25777,7 +25305,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 		}
 		// ATExecAddColumn: USAGE on the attribute type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.AddAttrType); err != nil {
+		if err := o.checkTypeFor(ct.TempOwner != "", s.AddAttrType); err != nil {
 			return err
 		}
 		if strings.EqualFold(s.AddAttrType, "unknown") {
@@ -25791,7 +25319,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// implicit pg_class relation + its pg_attribute field rows) before the
 		// re-sync re-writes them, mirroring execDropType's composite branch.
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -25824,7 +25352,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		copy(newFields, ct.Fields)
 		newFields[idx].Name = s.RenameAttrNew
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -25860,7 +25388,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		newFields = append(newFields, ct.Fields[:idx]...)
 		newFields = append(newFields, ct.Fields[idx+1:]...)
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -25889,7 +25417,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				Message: fmt.Sprintf("column %q of relation %q does not exist", s.AlterAttrName, s.Name)}
 		}
 		// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.AlterAttrType); err != nil {
+		if err := o.checkTypeFor(ct.TempOwner != "", s.AlterAttrType); err != nil {
 			return err
 		}
 		if strings.EqualFold(s.AlterAttrType, "unknown") {
@@ -25904,7 +25432,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// present (DU-002 slice 259), else reset to the new type's default (empty).
 		newFields[idx].Collation = s.AlterAttrCollation
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -25953,6 +25481,11 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if s.RenameTo != "" {
 		if err := checkRenamedTypeName(o.ctx, userTypeNamespace(cat, s.Name, o.ctx.CurrentDatabaseOid), s.RenameTo); err != nil {
 			return err
+		}
+		if o.isTempType(cat, s.Name) {
+			if err := o.refuseTempTypeName("pg_temp", s.RenameTo); err != nil {
+				return err
+			}
 		}
 		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
 			if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
@@ -26026,7 +25559,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if err == nil {
 		// B2.1d: journal the new label as a pg_enum heap INSERT.
 		if !skipped && catalogHeapSyncAvailable(o.ctx) {
-			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok {
+			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok && et.TempOwner == "" {
 				for _, ev := range et.Values {
 					if ev.Label == s.AddValue {
 						if writeEnumLabelRow(o.ctx, et, ev) == nil {
@@ -26097,7 +25630,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		// ALTER TYPE … ADD / ALTER ATTRIBUTE … TYPE: USAGE on the attribute
 		// type (ATExecAddColumn / ATPrepAlterColumnType; M0148-0001j3).
 		if cmd.Kind == "add" || cmd.Kind == "alter" {
-			if err := checkTypeUsage(o.ctx, cmd.Type); err != nil {
+			if err := o.checkTypeFor(ct.TempOwner != "", cmd.Type); err != nil {
 				return err
 			}
 		}
@@ -26165,7 +25698,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 // rationale). Shared with DROP TYPE … CASCADE's attribute drop (M0148-0001j2).
 func (o *ddlOp) replaceCompositeFields(cat *catalog.InMemory, ct *catalog.CompositeType, fields []catalog.CompositeField) {
 	o.deleteCompositeCatalogRows(ct)
-	ct2 := cat.RegisterCompositeTypeWithFields(ct.Name, fields, o.ctx.CurrentDatabaseOid)
+	ct2 := cat.RegisterCompositeTypeIn(ct.Name, fields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 	syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 }
 
@@ -26304,7 +25837,7 @@ func (o *ddlOp) dropTypeByName(cat *catalog.InMemory, n string, enumOK bool) boo
 
 func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// DefineDomain: USAGE on the base type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, s.BaseType); err != nil {
+	if err := o.checkTypeFor(isTempSchemaName(s.Schema), s.BaseType); err != nil {
 		return err
 	}
 	if e := s.NullClauseError; e != nil { // M0110-0001e
@@ -26479,6 +26012,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			return o.setTypeSchema(cat, parser.ObjectName{Schema: s.Schema, Name: s.Name}, s.NewName)
 		})
 	case "rename":
+		if o.isTempType(cat, name) {
+			if err := o.refuseTempTypeName("pg_temp", s.NewName); err != nil {
+				return err
+			}
+		}
 		if d, ok := cat.LookupDomain(name, dbOid); ok {
 			if err := checkRenamedTypeName(o.ctx, d.NamespaceOID, s.NewName); err != nil {
 				return err
@@ -26638,7 +26176,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 		return
 	}
 	d, ok := cat.LookupDomain(name, dbOid)
-	if !ok {
+	if !ok || d.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
@@ -26688,7 +26226,7 @@ func (o *ddlOp) resyncRangeHeapAfterAlter(cat *catalog.InMemory, name string) {
 		return
 	}
 	rt, ok := cat.LookupRangeType(name, o.ctx.CurrentDatabaseOid)
-	if !ok {
+	if !ok || rt.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), true, "", ""); err != nil {
@@ -26709,7 +26247,7 @@ func (o *ddlOp) resyncEnumHeapAfterAlter(cat *catalog.InMemory, name string) {
 		return
 	}
 	et, ok := cat.LookupEnum(name, o.ctx.CurrentDatabaseOid)
-	if !ok {
+	if !ok || et.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), true, "", ""); err != nil {
@@ -26726,7 +26264,7 @@ func (o *ddlOp) resyncDomainConstraintRow(cat *catalog.InMemory, domainName, con
 		return
 	}
 	d, ok := cat.LookupDomain(domainName, dbOid)
-	if !ok {
+	if !ok || d.TempOwner != "" {
 		return
 	}
 	if d.NotNullOID != 0 && d.NotNullName == constraintName { // M0110-0001e
@@ -27487,7 +27025,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	oldCatalogType := tbl.Columns[colIdx].Type
 	// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, act.NewType.Name); err != nil {
+	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
 		return err
 	}
 	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
@@ -28184,21 +27722,6 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 			walkExpr(e, nil)
 		}
 	}
-}
-
-// buildCallArgListStr returns "()" for no arg list or "(type, ...)" for typed args.
-func buildCallArgListStr(args []parser.FunctionArg) string {
-	if args == nil {
-		return "()"
-	}
-	if len(args) == 0 {
-		return "()"
-	}
-	parts := make([]string, len(args))
-	for i, a := range args {
-		parts[i] = strings.ToLower(a.Type.Name)
-	}
-	return "(" + strings.Join(parts, ", ") + ")"
 }
 
 // int64SlicesEqual reports whether two typmod argument lists are equal.

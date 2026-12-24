@@ -91,6 +91,10 @@ type Routine struct {
 	IsWindow        bool   // true when created with WINDOW attribute
 	BeginAtomic     bool   // PG14 BEGIN ATOMIC ... END body (no AS keyword)
 	IsReturnForm    bool   // PG14 RETURN expr body (stored as "SELECT expr" internally)
+	// InPGCatalog says that the statement which made the routine named
+	// pg_catalog. Without it a routine there can be one that a session of an
+	// older version made in pg_temp (TakeTempLeftovers).
+	InPGCatalog bool `json:",omitempty"`
 	KindChar        string // prokind: 'f'=function, 'p'=procedure, 'w'=window, 'a'=aggregate
 	// Aggregate carries the full UserAggregate definition on the
 	// synthesized prokind='a' pg_proc row (B2.2 slice 2). It rides the
@@ -253,6 +257,10 @@ type Routines struct {
 	// and the planner's SearchPathCatalog and the executor's
 	// routineRegistry return such handles. M0146-0156.
 	db uint32
+
+	// temp is the temporary schema of the handle's session, which it finds as
+	// pg_temp; "" without a session.
+	temp string
 }
 
 // routineStore is the registry state every database's handle shares.
@@ -293,10 +301,32 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
+	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid), temp: rs.temp}
 	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
 	return h
 }
+
+// forSession returns a handle whose pg_temp is the temporary schema of owner.
+func (rs *Routines) forSession(owner string) *Routines {
+	if rs == nil || owner == "" || rs.temp != "" {
+		return rs
+	}
+	h := &Routines{routineStore: rs.routineStore, db: rs.db, temp: TempNamespaceName(owner)}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	return h
+}
+
+// schemaOf is the schema of name in the keys, "" when it has none.
+func (rs *Routines) schemaOf(name parser.ObjectName) string {
+	if name.Schema == "pg_temp" && rs.temp != "" {
+		return rs.temp
+	}
+	return name.Schema
+}
+
+// anywhere reports whether a search without a schema may find r: never in a
+// temporary schema (FuncnameGetCandidates).
+func (r *Routine) anywhere() bool { return !IsTempSchemaName(r.Schema) }
 
 // dbFor resolves the database a call addresses: an explicit dbOid wins, then
 // the handle's own database, then DefaultDBOid.
@@ -399,18 +429,29 @@ func nameKey(dbOid uint32, schema, name string) string {
 // language / return type in-place (preserving the OID so any
 // existing references stay valid).
 func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
+	return rs.create(r, func(*Routine) bool { return orReplace })
+}
+
+// CreateReplacing is Create with orReplace for a caller that has looked at the
+// routine to replace: another one than oid is an error, and 0 stands for none.
+func (rs *Routines) CreateReplacing(r *Routine, oid uint32) (*Routine, error) {
+	return rs.create(r, func(old *Routine) bool { return old.OID == oid })
+}
+
+func (rs *Routines) create(r *Routine, replace func(old *Routine) bool) (*Routine, error) {
 	if r == nil {
 		return nil, fmt.Errorf("Routines.Create: nil routine")
 	}
 	if r.Name == "" {
 		return nil, fmt.Errorf("Routines.Create: empty routine name")
 	}
-	schema := r.Schema
+	schema := rs.schemaOf(parser.ObjectName{Schema: r.Schema})
 	if schema == "" {
 		schema = "public"
 	}
 	clone := *r
 	clone.Schema = schema
+	clone.InPGCatalog = schema == "pg_catalog"
 	clone.Language = strings.ToLower(clone.Language)
 	if clone.DBOid == 0 {
 		clone.DBOid = rs.dbFor(nil)
@@ -442,7 +483,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 	}
 	defer rs.mu.Unlock()
 	if existing, ok := rs.byKey[k]; ok {
-		if !orReplace {
+		if !replace(existing) {
 			return nil, fmt.Errorf("%w: %s%s", ErrRoutineExists, clone.QualifiedName(), signature)
 		}
 		// Cannot change a function to a procedure or vice versa, or change
@@ -642,8 +683,8 @@ func (rs *Routines) LookupWithArgModes(name parser.ObjectName, argTypes []Type, 
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	if name.Schema != "" {
-		r, ok := rs.byKey[routineKey(db, name.Schema, name.Name, sig)]
+	if schema := rs.schemaOf(name); schema != "" {
+		r, ok := rs.byKey[routineKey(db, schema, name.Name, sig)]
 		return r, ok
 	}
 	// No schema: search all schemas. Try public first for compatibility,
@@ -652,7 +693,7 @@ func (rs *Routines) LookupWithArgModes(name parser.ObjectName, argTypes []Type, 
 		return r, ok
 	}
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == sig {
+		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == sig {
 			return r, true
 		}
 	}
@@ -666,8 +707,8 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	if name.Schema != "" {
-		keys := rs.byName[nameKey(db, name.Schema, name.Name)]
+	if schema := rs.schemaOf(name); schema != "" {
+		keys := rs.byName[nameKey(db, schema, name.Name)]
 		out := make([]*Routine, 0, len(keys))
 		for _, k := range keys {
 			if r, ok := rs.byKey[k]; ok {
@@ -679,7 +720,7 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	// No schema specified: collect matches from all schemas.
 	var out []*Routine
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) {
+		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() {
 			out = append(out, r)
 		}
 	}
@@ -693,7 +734,7 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint32) error {
 	stub := &Routine{Name: name.Name, ArgTypes: argTypes}
 	signature := stub.Signature()
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -703,7 +744,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == signature {
+				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -738,7 +779,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 // caller surfaces the upstream "function name is not unique"
 // SQLSTATE 42725. When schema is empty, searches all schemas.
 func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	prefix := routineDBPrefix(db)
 	rs.mu.Lock()
@@ -749,7 +790,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		var allKeys []string
 		for nk, keys := range rs.byName {
 			// nameKey = "<dbOid>\x00schema.name"; check dbOid prefix + name suffix
-			if strings.HasPrefix(nk, prefix) && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -820,7 +861,7 @@ func (rs *Routines) DropRoutine(r *Routine) error {
 // error contract as DropByName: ErrRoutineNotFound / ErrRoutineAmbiguous. When
 // schema is empty, searches all schemas.
 func (rs *Routines) ResolveByName(name parser.ObjectName, dbOid ...uint32) (*Routine, error) {
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
@@ -828,7 +869,7 @@ func (rs *Routines) ResolveByName(name parser.ObjectName, dbOid ...uint32) (*Rou
 		prefix := routineDBPrefix(db)
 		var allKeys []string
 		for nk, keys := range rs.byName {
-			if strings.HasPrefix(nk, prefix) && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -868,7 +909,7 @@ func (rs *Routines) ResolveBySig(name parser.ObjectName, argTypes []Type, dbOid 
 func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []Type, argModes []string, dbOid ...uint32) (*Routine, error) {
 	stub := &Routine{Name: name.Name, ArgTypes: argTypes, ArgModes: argModes}
 	signature := stub.Signature()
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
@@ -877,7 +918,7 @@ func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == signature {
+				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -1188,6 +1229,13 @@ func (rs *Routines) List() []*Routine {
 	return out
 }
 
+// ListInDB is List for the routines of one database. What looks for routines by
+// the names they use must not find those of another one.
+func (rs *Routines) ListInDB(dbOid uint32) []*Routine {
+	db := NamespaceDBOid(dbOid)
+	return slices.DeleteFunc(rs.List(), func(r *Routine) bool { return NamespaceDBOid(r.DBOid) != db })
+}
+
 // normalizeDropType normalizes type aliases to canonical names for DROP matching.
 func normalizeDropType(t string) string {
 	switch strings.ToLower(t) {
@@ -1234,6 +1282,7 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 
+	schema := rs.schemaOf(name)
 	var cands []*Routine
 	for _, r := range rs.byKey {
 		if r.DBOid != db {
@@ -1243,7 +1292,7 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 		if !strings.EqualFold(r.Name, name.Name) {
 			continue
 		}
-		if name.Schema != "" && r.Schema != name.Schema {
+		if schema != "" && r.Schema != schema || schema == "" && !r.anywhere() {
 			continue
 		}
 		// Full arg count must match (including OUT params)

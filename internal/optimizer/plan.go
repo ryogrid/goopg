@@ -4,6 +4,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -865,6 +866,15 @@ type RowExpr struct {
 	Aliases []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Whole says that the row is one value, a relation's row, and not a row
+	// constructor, whose comparison is one of the elements (make_row_comparison_op).
+	Whole bool
+}
+
+// RowConstructor returns e if it is a row constructor `(a, b)`.
+func RowConstructor(e Expr) (*RowExpr, bool) {
+	r, ok := e.(*RowExpr)
+	return r, ok && !r.Whole
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
@@ -1336,6 +1346,7 @@ type NestedLoopIndexJoin struct {
 	// insertion gate requires ANALYZE stats, which are in-memory and
 	// restart-lost).
 	InnerMemo *Memoize
+	marks     []int // as those of a Join
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1775,6 +1786,9 @@ type Join struct {
 	// SJInfo is the placeholder SpecialJoinInfo of a SEMI or ANTI join that the
 	// outer-join reduction made (demotedAntiSJInfo); nil for other joins.
 	SJInfo *SpecialJoinInfo
+	// marks are the junk columns of the inner side that a semi join returns
+	// behind the outer row, by their position there (EvalPlanQual).
+	marks  []int
 	schema Schema
 }
 
@@ -1809,13 +1823,47 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 func (n *Join) Output() Schema {
 	if n.Type == JoinTypeSemi || n.Type == JoinTypeAnti {
 		if n.Left != nil {
-			return n.Left.Output()
+			return withInnerMarks(n.Left, n.Right, n.marks)
 		}
 	}
 	if n.Type.IsRightSemiAnti() && n.Right != nil {
-		return n.Right.Output()
+		return withInnerMarks(n.Right, n.Left, n.marks)
 	}
 	return n.schema
+}
+
+// InnerMarks are the columns of the inner side that a semi join returns behind
+// the outer row.
+func (n *Join) InnerMarks() []int { return n.marks }
+
+// InnerMarks is that of a Join.
+func (n *NestedLoopIndexJoin) InnerMarks() []int { return n.marks }
+
+func withInnerMarks(outer, inner Node, marks []int) Schema {
+	if len(marks) == 0 {
+		return outer.Output()
+	}
+	from := inner.Output()
+	out := slices.Clone(outer.Output())
+	for _, at := range marks {
+		out = append(out, from[at])
+	}
+	return out
+}
+
+// marksOf are the junk columns of the inner side of a semi join. An anti join
+// has no row there, and an inner row is read again if it has none.
+func marksOf(t JoinType, inner Node) []int {
+	if t != JoinTypeSemi && t != JoinTypeRightSemi {
+		return nil
+	}
+	var out []int
+	for i, c := range inner.Output() {
+		if c.Resjunk {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // AggregateCall is one aggregate function invocation in an Aggregate node.
@@ -4079,6 +4127,8 @@ type DistinctOn struct {
 	Child   Node
 	KeyCols []int // indices into the output schema for DISTINCT ON keys
 	schema  Schema
+	// semiJoin: it makes the inner side of a semi join unique (create_unique_path).
+	semiJoin bool
 	// PartialUnique marks the per-worker dedup node of the parallel
 	// `Unique -> Gather Merge -> Unique` distinct shape (M0146-0027 slice
 	// 2) — the `*Aggregate.PartialGroup` counterpart. A marked node

@@ -273,7 +273,8 @@ func shiftScopeColumns(e Expr, by int) (Expr, bool) {
 	if by == 0 {
 		return e, true
 	}
-	r := newPlanRewriter(func(n Expr, depth int) (Expr, bool) {
+	var r *planRewriter
+	r = newPlanRewriter(func(n Expr, depth int) (Expr, bool) {
 		switch x := n.(type) {
 		case *ColumnRef:
 			if depth == 0 {
@@ -282,6 +283,10 @@ func shiftScopeColumns(e Expr, by int) (Expr, bool) {
 			}
 		case *OuterColumnRef:
 			if depth > 0 && x.Level == depth {
+				if x.Index == CTIDIndex {
+					r.failed = true // it is no column of a joined row
+					return n, false
+				}
 				x.Index += by
 				return x, true
 			}
@@ -809,7 +814,7 @@ func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, c
 	st := mustPlanState(cat)
 	defer func(prev *resolveContext, lock lockScope) { st.parent, st.lock = prev, lock }(st.parent, st.lock)
 	// The locking clauses of the query do not cover the tables of a sublink.
-	st.parent, st.lock = parent, lockScope{}
+	st.parent, st.lock = parent, lockScope{marks: len(st.lock.clauses) > 0 || st.lock.marks}
 	var node Node
 	var bodyCtx *resolveContext
 	var err error
@@ -1330,7 +1335,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		} else {
 			pu.outerQuals = append(pu.outerQuals, outerOnly...)
 		}
-		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, *searchQuals, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue

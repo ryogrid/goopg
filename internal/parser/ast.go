@@ -406,28 +406,19 @@ type CreateTriggerStmt struct {
 func (s *CreateTriggerStmt) Pos() int  { return s.pos }
 func (s *CreateTriggerStmt) stmtNode() {}
 
-// CreateRuleStmt — `CREATE RULE name AS ON {INSERT|UPDATE|DELETE} TO table
-// DO [ALSO|INSTEAD] NOTHING`. goopg does NOT implement the query-rewrite system;
-// this node is produced ONLY for the unconditional DO-NOTHING form (no WHERE
-// qualification, no action command) so that such a rule round-trips through
-// pg_dump (pg_rewrite → pg_get_ruledef → dumpRule). Every other CREATE RULE
-// form (action commands, conditional WHERE, ON SELECT view rules) still parses
-// to a CompatNoopStmt, exactly as before. DU-002 slice 324.
+// CreateRuleStmt is CREATE [OR REPLACE] RULE name AS ON event TO table
+// [WHERE qual] DO [ALSO | INSTEAD] {NOTHING | action | (action; ...)}.
 type CreateRuleStmt struct {
 	pos     int
 	Name    string
-	Event   string // "INSERT" | "UPDATE" | "DELETE"
+	Event   string // "SELECT" | "INSERT" | "UPDATE" | "DELETE"
 	Table   ObjectName
-	Instead bool // DO INSTEAD NOTHING (true) vs DO [ALSO] NOTHING (false)
-	// Qual is the optional WHERE qualification of a conditional DO-NOTHING rule
-	// (`ON UPDATE TO t WHERE (old.a <> new.a) DO INSTEAD NOTHING`), captured as a
-	// real expression AST so pg_get_ruledef can deparse it byte-identically to
-	// PostgreSQL. nil for the unconditional form. DU-002 slice 359.
-	Qual Expr
-	// RuleKind carries the COPY-DML rule-kind string the CompatNoop path would
-	// have recorded (e.g. "DO INSTEAD NOTHING", "DO ALSO"), so execCreateRule can
-	// register it identically via RegisterTableRuleKind.
-	RuleKind string
+	Instead bool
+	Replace bool
+	Qual    Expr // nil without WHERE
+	// Action is the source text of the actions, with their parentheses; "" is
+	// NOTHING.
+	Action string
 }
 
 func (s *CreateRuleStmt) Pos() int  { return s.pos }
@@ -2587,7 +2578,6 @@ type CompatNoopStmt struct {
 	ObjName   ObjectName // optional: primary object name for compat registry
 	ArgTypes  []string   // optional: arg types for operator compat registry (e.g. ["bigint","bigint"])
 	TableName ObjectName // optional: table name for rule compat registry
-	RuleKind  string     // optional: rule kind for COPY DML error messages (M0097-0140)
 	// SecurityLabelProvider is set (possibly to "") for a `SECURITY LABEL ...`
 	// statement (Tag == "SECURITY LABEL"); "" means no `FOR provider` clause was
 	// given. goopg loads no security-label providers at all, so the executor
@@ -3127,6 +3117,8 @@ type CommentOnStmt struct {
 	Args        []FunctionArg // routine argument signature (ObjKind=function); nil for all other kinds
 	CastSource  string        // cast source type (ObjKind=cast); resolved to castsource OID at exec time
 	CastTarget  string        // cast target type (ObjKind=cast); resolved to casttarget OID at exec time
+	ArgTypes    []string      `dump:"omitempty"` // operand types (ObjKind=operator), "none" for a missing one
+	UsingMethod string        `dump:"omitempty"` // access method of an operator class or family; language of a transform
 	Description string        // comment text; empty string = IS NULL (delete comment)
 }
 
@@ -4403,7 +4395,7 @@ type DropProcedureStmt struct {
 	pos      int
 	IfExists bool
 	Name     ObjectName
-	Names    []ObjectName  // additional names for multi-name DROP (DROP PROCEDURE a, b)
+	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
 	ObjKind  string // "procedure" or "routine" (default "procedure")

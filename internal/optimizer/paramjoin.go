@@ -280,7 +280,7 @@ func paramJoinPaths(p *Path, out []*Path) []*Path {
 		return out
 	}
 	out = append(out, p)
-	if p.Kind == PathHashJoin {
+	if p.Kind == PathHashJoin || p.Kind == PathMergeJoin || p.Kind == PathSort {
 		for _, c := range p.Children {
 			out = paramJoinPaths(c, out)
 		}
@@ -306,7 +306,7 @@ func paramProbeScan(n Node) Node {
 }
 
 // createNestLoopParamJoinPlan lowers a nested loop whose inner is a
-// parameterised hash join: `Join{Algo: NestedLoop, Lateral: true}` over the
+// parameterised hash or merge join: `Join{Algo: NestedLoop, Lateral: true}` over the
 // hash join, each parameterised probe's keys rebound onto the outer row as
 // level-1 OuterColumnRefs — the NLI arm's binding, applied to the probes found
 // below the hash join.

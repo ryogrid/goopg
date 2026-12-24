@@ -253,6 +253,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 				return idx
 			}
 		}
+		if isRecordComparison(t) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		// Row-constructor = (SELECT ...) must use evalExprSlot's element-wise
 		// comparison path (evalRowFuncCallVsSubqueryExpr). The fast path's
 		// ExprBinaryOp would evaluate the SubqueryExpr via ExprAdapter and fail
@@ -407,7 +412,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if _, isRow := rowCtorElems(t.Operand); isRow || t.Operand == nil {
+		if _, isRow := recordOperand(t.Operand); isRow || t.Operand == nil {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx

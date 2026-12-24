@@ -69,7 +69,7 @@ func StoreTemplateObjects(ctx *Context, t *catalog.TemplateObjects) error {
 			return err
 		}
 	}
-	return nil
+	return StoreCommentRows(ctx)
 }
 
 // copyRowTypes gives a copied routine the row types of the copied relations.

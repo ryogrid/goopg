@@ -284,7 +284,7 @@ func (d *foreignDDL) dropAggregateObject(a *catalog.UserAggregate) *dropObject {
 	return &dropObject{class: depClassProc, oid: a.OID,
 		desc: "function " + d.qualified(cmpSchema(d.im.SchemaNameForOID(a.NamespaceOID)), a.Name) + args,
 		drop: func() error {
-			if !d.im.DropUserAggregate(a.Name) {
+			if !d.im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: d.im.SchemaNameForOID(a.NamespaceOID), Name: a.Name})) {
 				return concurrentUpdate()
 			}
 			deleteAggregateCatalogRows(d.ctx, a.OID)
@@ -401,7 +401,7 @@ func (d *foreignDDL) dropSequenceObject(o *ddlOp, seq *catalog.Table) *dropObjec
 			for _, def := range append(sequenceDefaults(d.ctx, seq), serialDefaults(d.ctx, seq)...) {
 				out = append(out, d.dropDefaultObject(o, def.table, def.column))
 			}
-			for _, r := range functionsDependingOnSequence(d.im, seq.Name, seq.Schema) {
+			for _, r := range functionsDependingOnSequence(d.im, d.dbOid, seq.Name, seq.Schema) {
 				if r.DBOid == d.dbOid {
 					out = append(out, d.dropFunctionObject(o, r))
 				}

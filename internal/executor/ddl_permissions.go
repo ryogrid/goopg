@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // The permission checks of DDL statements. They run before the statement
@@ -32,6 +33,7 @@ func (o *ddlOp) checkDDLPermissions(stmt parser.Stmt) error {
 	}
 	d.role = currentRoleOID(im, o.ctx)
 	p := &ddlPermissions{o, d}
+	o.foundRoutines = nil
 	if !im.IsSuperuser(d.role) {
 		if err := checkSchemaRefs(o.ctx, parser.SchemaRefs(stmt)); err != nil {
 			return err
@@ -40,7 +42,10 @@ func (o *ddlOp) checkDDLPermissions(stmt parser.Stmt) error {
 			return err
 		}
 	}
-	return p.keepSystemCatalogs(stmt)
+	if err := p.keepSystemCatalogs(stmt); err != nil {
+		return err
+	}
+	return o.refuseTempRefs(im, stmt)
 }
 
 // keepSystemCatalogs refuses changes of system catalogs, and new relations
@@ -165,7 +170,7 @@ func (p *ddlPermissions) createIn(role uint32, schema string) error {
 			return &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
 		}
 	}
-	if isTempSchemaName(schema) {
+	if p.o.isOwnTempSchema(schema) {
 		if databasePrivHeld(p.d.im, role, p.o.ctx.CurrentDatabase, []privWant{{letter: 'T'}}) {
 			return nil
 		}
@@ -207,7 +212,15 @@ func (p *ddlPermissions) setSchema(obj *ownedObject, schema string) error {
 	if err := p.o.lookupCreationNamespace(p.d, schema); err != nil {
 		return err
 	}
-	return p.owns(obj)
+	if err := p.owns(obj); err != nil {
+		return err
+	}
+	if obj != nil {
+		if err := refuseTempMove(obj.schema); err != nil {
+			return err
+		}
+	}
+	return refuseTempMove(schema)
 }
 
 // changeOwner is AlterObjectOwner_internal.
@@ -274,15 +287,19 @@ func (p *ddlPermissions) tablePriv(t *catalog.Table, privs ...byte) bool {
 
 // named finds the object of a kind that DropCompatStmt spells.
 func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []string, method string) *ownedObject {
+	written := name.String()
+	if p.o.addedSchema[written] {
+		written = name.Name
+	}
 	member := func(m *memberObject) *ownedObject {
 		if m == nil {
 			return nil
 		}
-		return &ownedObject{kind: m.kind, name: m.name, written: name.String(), schema: m.schema, owner: m.owner, table: m.table}
+		return &ownedObject{kind: m.kind, name: m.name, written: written, schema: m.schema, owner: m.owner, table: m.table}
 	}
 	inSchema := func(oid uint32) (string, bool) {
 		schema := cmpOrPublic(p.d.im.SchemaNameForOID(oid))
-		return schema, name.Schema == "" || name.Schema == schema
+		return schema, cmpOrPublic(name.Schema) == schema // see qualifyNames
 	}
 	switch kind {
 	case "type", "domain":
@@ -295,7 +312,7 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 		obj.written = obj.name
 		return obj
 	case "aggregate":
-		if a, ok := p.d.im.LookupUserAggregateByName(name.Name); ok {
+		if a, ok := p.o.aggregateNamed(name); ok {
 			return member(p.d.aggregateMember(a))
 		}
 	case "operator class", "operator family", "text search configuration", "text search dictionary":
@@ -319,18 +336,18 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 	case "collation":
 		for _, c := range p.d.im.ListUserCollationsForDBOid(p.d.dbOid) {
 			if schema, ok := inSchema(c.NamespaceOID); ok && strings.EqualFold(c.Name, name.Name) {
-				return &ownedObject{kind: kind, name: c.Name, written: name.String(), schema: schema, owner: c.Owner}
+				return &ownedObject{kind: kind, name: c.Name, written: written, schema: schema, owner: c.Owner}
 			}
 		}
 	case "conversion":
 		for _, c := range p.d.im.ListUserConversionsForDBOid(p.d.dbOid) {
 			if schema, ok := inSchema(c.NamespaceOID); ok && strings.EqualFold(c.Name, name.Name) {
-				return &ownedObject{kind: kind, name: c.Name, written: name.String(), schema: schema, owner: c.Owner}
+				return &ownedObject{kind: kind, name: c.Name, written: written, schema: schema, owner: c.Owner}
 			}
 		}
 	case "statistics":
 		if st, ok := p.d.im.LookupStatistics(name.String()); ok {
-			return &ownedObject{kind: "statistics object", name: st.Name, written: name.String(), schema: cmpOrPublic(st.Schema), owner: st.Owner}
+			return &ownedObject{kind: "statistics object", name: st.Name, written: written, schema: cmpOrPublic(st.Schema), owner: st.Owner}
 		}
 	case "publication":
 		if p.o.ctx.PubSub == nil {
@@ -352,16 +369,27 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 	return nil
 }
 
-func (p *ddlPermissions) routine(kind string, name parser.ObjectName, args []parser.FunctionArg) *ownedObject {
-	m, err := p.o.namedRoutine(p.d, "routine", name, args, false)
-	if err != nil || m == nil {
-		if a := p.named("aggregate", name, nil, ""); a != nil {
-			a.kind = kind
-			return a
-		}
-		return nil
+// routine finds a function for the statement, too, which must use the same kind. An
+// ambiguous name is an error, not a missing function.
+func (p *ddlPermissions) routine(kind string, name parser.ObjectName, args []parser.FunctionArg) (*ownedObject, error) {
+	f, err := p.o.lookupFuncWithArgs(kind, name, args, true)
+	if err != nil || f == nil {
+		return nil, err
 	}
-	return &ownedObject{kind: kind, name: m.name, written: name.String(), schema: m.schema, owner: m.owner}
+	obj := &ownedObject{kind: kind, name: name.Name, written: name.String(), owner: catalog.BootstrapSuperuserOID, schema: "pg_catalog"}
+	switch {
+	case f.r != nil:
+		m := p.d.routineMember(f.r)
+		obj.name, obj.schema, obj.owner = m.name, m.schema, m.owner
+	case f.agg != nil:
+		m := p.d.aggregateMember(f.agg)
+		obj.name, obj.schema, obj.owner = m.name, m.schema, m.owner
+	default:
+		if owner, ok := p.d.im.BuiltinProcOwners(p.d.dbOid)[f.oid]; ok {
+			obj.owner = owner
+		}
+	}
+	return obj, nil
 }
 
 // ownsType is the ownership check of a type by its spelling. A built-in type
@@ -461,30 +489,29 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		return p.alter(p.named("statistics", s.Name, nil, ""), s.NewName, s.NewOwner, s.NewSchema)
 
 	case *parser.CreateFunctionStmt:
-		if err := p.createRoutine(s.Name, s.Args, s.Language, s.OrReplace); err != nil {
+		if err := p.createRoutine(s.Name, s.Language); err != nil {
 			return err
 		}
 		if s.Leakproof {
 			return mustBeSuperuser("only superuser can define a leakproof function")
 		}
 	case *parser.CreateProcedureStmt:
-		return p.createRoutine(s.Name, s.Args, s.Language, s.OrReplace)
+		return p.createRoutine(s.Name, s.Language)
 	case *parser.CreateAggregateStmt:
 		if err := p.createIn(role, orPublic(s.Name.Schema)); err != nil {
 			return err
 		}
-		if a := p.named("aggregate", s.Name, nil, ""); a != nil && !d.owns(a.owner) {
+		// The registry has one aggregate of a name, whatever its schema: this
+		// statement replaces that one.
+		if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); ok && !d.owns(a.OwnerOrDefault()) {
 			return notOwner("function", s.Name.Name)
 		}
 	case *parser.AlterFunctionStmt:
-		kind := "function"
+		obj, err := p.routine(alterFunctionKind(s), s.Name, s.Args)
+		if err != nil {
+			return err
+		}
 		if s.RenameTo == "" && s.NewOwner == "" && s.NewSchema == "" {
-			if s.IsProcedure {
-				kind = "procedure"
-			} else if s.IsRoutine {
-				kind = "routine"
-			}
-			obj := p.routine(kind, s.Name, s.Args)
 			if obj != nil {
 				obj.name = obj.written
 			}
@@ -496,7 +523,10 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 			}
 			return nil
 		}
-		return p.alter(p.routine(kind, s.Name, s.Args), s.RenameTo, s.NewOwner, s.NewSchema)
+		if obj != nil {
+			obj.kind = "function"
+		}
+		return p.alter(obj, s.RenameTo, s.NewOwner, s.NewSchema)
 	case *parser.AlterAggregateRenameStmt:
 		return p.rename(p.aggregateAsFunction(s.OldName))
 	case *parser.AlterAggregateOwnerStmt:
@@ -508,16 +538,11 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 			}
 		}
 	case *parser.DropProcedureStmt:
-		for i, n := range append([]parser.ObjectName{s.Name}, s.Names...) {
-			args := s.Args
-			if i > 0 {
-				args = nil
-			}
-			if err := p.dropRoutine(cmp.Or(s.ObjKind, "procedure"), n, args); err != nil {
+		for _, t := range append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...) {
+			if err := p.dropRoutine(cmp.Or(s.ObjKind, "procedure"), t.Name, t.Args); err != nil {
 				return err
 			}
 		}
-
 	case *parser.CreateTypeStmt:
 		return p.createIn(role, orPublic(s.Schema))
 	case *parser.CreateDomainStmt:
@@ -755,7 +780,11 @@ func (p *ddlPermissions) dropTableObject(table parser.ObjectName, exists func(*c
 }
 
 func (p *ddlPermissions) dropRoutine(kind string, name parser.ObjectName, args []parser.FunctionArg) error {
-	return p.ownsOrSchema(p.routine(kind, name, args))
+	obj, err := p.routine(kind, name, args)
+	if err != nil {
+		return err
+	}
+	return p.ownsOrSchema(obj)
 }
 
 func (p *ddlPermissions) dropNamed(kind string, names []parser.ObjectName, args []string, method string) error {
@@ -767,7 +796,8 @@ func (p *ddlPermissions) dropNamed(kind string, names []parser.ObjectName, args 
 	return nil
 }
 
-func (p *ddlPermissions) createRoutine(name parser.ObjectName, args []parser.FunctionArg, language string, replace bool) error {
+// createRoutine leaves the owner of a replaced function to ddlOp.createRoutine.
+func (p *ddlPermissions) createRoutine(name parser.ObjectName, language string) error {
 	if err := p.createIn(p.d.role, name.Schema); err != nil {
 		return err
 	}
@@ -779,15 +809,6 @@ func (p *ddlPermissions) createRoutine(name parser.ObjectName, args []parser.Fun
 		if l, ok := p.d.im.LookupUserLanguage(p.d.dbOid, lang); ok && !l.Trusted {
 			return permissionDeniedFor("language", lang)
 		}
-	}
-	if !replace {
-		return nil
-	}
-	if name.Schema == "" {
-		name.Schema = currentWritableSchema(p.o.ctx)
-	}
-	if obj := p.routine("function", name, slices.Clip(args)); obj != nil && !p.d.owns(obj.owner) {
-		return notOwner("function", name.Name)
 	}
 	return nil
 }
@@ -966,7 +987,10 @@ func (p *ddlPermissions) comment(s *parser.CommentOnStmt) error {
 	case "domain constraint":
 		return p.owns(p.named("domain", s.ObjName, nil, ""))
 	case "function", "procedure", "routine", "aggregate":
-		obj := p.routine(kind, s.ObjName, s.Args)
+		obj, err := p.routine(kind, s.ObjName, s.Args)
+		if err != nil {
+			return err
+		}
 		if obj != nil {
 			obj.name = obj.written
 		}
@@ -1041,8 +1065,6 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 			return err
 		}
 		return mustBeSuperuser("must be superuser to create an operator family")
-	case "rule":
-		return p.owns(p.relation(s.TableName))
 	case "cast":
 		if len(s.ArgTypes) != 2 {
 			return nil
@@ -1058,7 +1080,6 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 		if s.CastMethod == "b" {
 			return mustBeSuperuser("must be superuser to create a cast WITHOUT FUNCTION")
 		}
-		return checkSupportFunctionExecute(p.o.ctx, s.CastFuncName)
 	case "transform":
 		if ok, name := p.ownsType(s.TransformType); !ok {
 			return notOwner("type", name)
@@ -1070,7 +1091,10 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 			if f.name.Name == "" {
 				continue
 			}
-			obj := p.routine("function", f.name, nil)
+			obj, err := p.routine("function", f.name, parsefunc.FunctionArgs(f.args))
+			if err != nil {
+				return err
+			}
 			if obj == nil || !p.d.owns(obj.owner) {
 				return notOwner("function", f.name.String())
 			}

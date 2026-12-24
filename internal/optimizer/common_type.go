@@ -406,8 +406,8 @@ func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
 
 // coerceTimestampOperands types a bare literal opposite a timestamp or timestamptz.
 func coerceTimestampOperands(l, r Expr) (Expr, Expr) {
-	if lr, ok := l.(*RowExpr); ok {
-		if rr, ok := r.(*RowExpr); ok && len(lr.Elems) == len(rr.Elems) {
+	if lr, ok := RowConstructor(l); ok {
+		if rr, ok := RowConstructor(r); ok && len(lr.Elems) == len(rr.Elems) {
 			for i := range lr.Elems {
 				lr.Elems[i], rr.Elems[i] = coerceTimestampOperands(lr.Elems[i], rr.Elems[i])
 				lr.Types[i], rr.Types[i] = exprType(lr.Elems[i]), exprType(rr.Elems[i])

@@ -295,6 +295,52 @@ func TestPort_PartitionLocks(t *testing.T) {
 	}
 }
 
+// A KEY SHARE lock goes over to the new versions of the row: it ends with its own
+// transaction, not with the one that updates the row.
+func TestPort_KeyShareFollowsUpdates(t *testing.T) {
+	conns := rowLockSessions(t, "key_share_updates", 3)
+	ctx := context.Background()
+	exec := func(i int, q string) error {
+		_, err := conns[i].ExecContext(ctx, q)
+		return err
+	}
+	must := func(i int, q string) {
+		t.Helper()
+		if err := exec(i, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	must(0, "create table ks (a int primary key, b int, c int); create index on ks (c); insert into ks select g, 0, 0 from generate_series(1, 5) g")
+	for i := range conns {
+		must(i, "set statement_timeout = '20s'")
+	}
+	for i, q := range []string{
+		"update ks set b = b + 1 where a = %d",
+		"update ks set c = c + 1 where a = %d",
+		"insert into ks values (%d, 0, 0) on conflict (a) do update set c = ks.c + 1",
+		"merge into ks using (values (%d)) v(x) on a = x when matched then update set c = c + 1",
+		"update ks set c = c + 1 where a = %[1]d; update ks set c = c + 1 where a = %[1]d; update ks set b = 7 where a = %[1]d",
+	} {
+		update := fmt.Sprintf(q, i+1)
+		must(0, fmt.Sprintf("begin; select from ks where a = %d for key share", i+1))
+		must(1, "begin; "+update)
+		var n int
+		if err := conns[1].QueryRowContext(ctx, fmt.Sprintf("select count(*) from ks where a = %d", i+1)).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%s: its transaction sees %d rows, %v", update, n, err)
+		}
+		must(1, "commit")
+		lock := fmt.Sprintf("select from ks where a = %d for update nowait", i+1)
+		if err := exec(2, lock); sqlState(err) != "55P03" {
+			t.Errorf("after %s: FOR UPDATE NOWAIT: %v, want 55P03", update, err)
+		}
+		must(2, fmt.Sprintf("select from ks where a = %d for no key update nowait", i+1))
+		must(0, "commit")
+		if err := exec(2, lock); err != nil {
+			t.Errorf("after the end of the locker: %v", err)
+		}
+	}
+}
+
 // A row that is only locked is a conflict at once: ON CONFLICT DO NOTHING does not
 // wait, and DO UPDATE waits only for locks that are in its way.
 func TestPort_OnConflictOfLockedRow(t *testing.T) {

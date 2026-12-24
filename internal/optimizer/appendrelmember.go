@@ -201,7 +201,7 @@ func restrictMember(member Node, restrict *Filter, out Schema) Node {
 func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *appendMember, pinfo baseRelInfo) {
 	tbl := leafBaseScan(base).(*SeqScan).Table
 	info := pinfo
-	info.table, info.appendrel = tbl, false
+	info.table, info.statsTable, info.appendrel = tbl, nil, false
 	info.baseRows = childRelTuples(base, tbl)
 	info.localFilter = memberLocalFilter(base)
 	info.hasLocalFilter = info.localFilter != nil

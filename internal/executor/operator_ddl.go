@@ -23,6 +23,9 @@ func (o *ddlOp) creationSchema(schema string) (string, uint32, error) {
 	if err := o.lookupCreationNamespace(d, schema); err != nil {
 		return "", 0, err
 	}
+	if o.isOwnTempSchema(schema) {
+		schema = o.tempSchema()
+	}
 	return schema, o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)), nil
 }
 
@@ -31,7 +34,7 @@ func (o *ddlOp) creationSchema(schema string) (string, uint32, error) {
 func lookupOperatorFunc(ctx *Context, name parser.ObjectName, args []uint32) (oid, result uint32) {
 	schemas := []string{name.Schema}
 	if name.Schema == "" {
-		schemas = append([]string{"pg_catalog"}, searchPathSchemas(ctx)...)
+		schemas = append([]string{"pg_catalog"}, functionPath(ctx)...)
 	}
 	typeOID := func(t catalog.Type, exact []uint32, i int) uint32 {
 		if i < len(exact) && exact[i] != 0 {
@@ -129,7 +132,7 @@ func (o *ddlOp) operatorEstimator(name parser.ObjectName, join bool) (uint32, er
 // empty schema searches the path.
 func (o *ddlOp) findUserOperator(im *catalog.InMemory, schema, name, left, right string) *catalog.UserOperator {
 	if schema == "" {
-		for _, sc := range searchPathSchemas(o.ctx) {
+		for _, sc := range functionPath(o.ctx) {
 			if op := o.findUserOperator(im, sc, name, left, right); op != nil {
 				return op
 			}

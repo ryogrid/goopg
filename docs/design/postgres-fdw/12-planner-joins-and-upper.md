@@ -232,6 +232,17 @@ A panic in planning should be an XX000 error of the statement and not the end of
 **Done.** The assertion is deleted, and with it the whole by-name pass (`reconcileNLILayout`, `reresolve*ByName`), which had no other caller. The set of needed columns is not "unknown" for nested bodies but complete:
 `collectPulledColumnNames` follows the bodies pulled up into a body, and `collectSublinkBodyNames` the derived tables in the FROM list of a sublink ("unknown" would have cost index-only scans).
 `planPanicAsError` in `Plan` and `PlanSchemaOnly` makes a panic an XX000 error and logs the stack; it sits in the planner and not in the postmaster because PL/pgSQL, foreign keys and DDL plan from inside the executor.
+With views in the generator (P16-13) the set was still incomplete for a whole row two derived tables down, the row of a subquery in a sublink, the names in a view used in a sublink, a UNION ALL with an alias list, and a
+sublink in the condition of a pulled-up subquery. All are added. `fill` in `relfromjoinlist.go` also refused a column that nobody reads because another relation has a column of that name that is read.
+
+### 2.11 The query of a view and the names of the statement
+
+    WITH t1 AS (SELECT 1 AS a) DELETE FROM v                      -- v AS SELECT a FROM t2 WHERE a IN (SELECT a FROM t1): read the CTE
+    SELECT (SELECT max(w) FROM v) FROM (SELECT 1 AS x) r          -- v AS SELECT length(x::text) AS w FROM t4 x: read r.x
+
+The body of a view was planned with the CTEs and columns of the statement in sight. **Done** (`hideStatementScope`): in FROM, in a pulled-up view, and for the conditions and columns of an updatable view. The sublinks in the condition of
+an updatable view stay subplans (`keepSublinks`), because the pull-up resolves their queries again, in the statement; PostgreSQL makes joins of them. A pulled-up view also reads no temporary table of the same name (`ViewCatalog`).
+Names without a schema still follow the `search_path` of the session (P14-47).
 
 ### 2.10 The value map of a scalar sublink
 
@@ -370,7 +381,16 @@ nullable side (`s.d IS NULL`), which stays above all joins and keeps such a stat
 | `a=1 AND a=2` is executed | no check of contradicting constants | `generate_base_implied_equalities_const` makes `2=1`, which folds to false | P17-6 of document 13 |
 | `EXECUTE j(2)` keeps `$1\|4` | expressions over parameters of a custom plan are not folded | `eval_const_expressions` with `boundParams` | fold after parameters are substituted; with document 11 |
 
-Restriction: the general constant rule removes join clauses, so estimates and TPC plans change. PostgreSQL does the same, but keep it a commit of its own.
+**Done (P16-13)**, the first four rows.
+- Gate: a conjunct that reads only outer rows is a `One-Time Filter`. goopg opens a subplan again for each outer row, and the Result tests its condition at each Open.
+- HAVING: a conjunct with an uncorrelated EXISTS or scalar sublink moves to WHERE. The sublink is planned on its own to see that it reads nothing of the query (`standsAlone`), and a second time in its new place.
+- `constantClasses` is the rule for all statements, with expressions as members and with the columns of outer queries as constants. `semiConstantClasses` runs it again with the conditions of semijoins.
+  A semijoin whose condition is gone this way is not reduced to an inner join, because `innerrel_is_unique` has no clause to look at.
+- `deriveOuterLinkConstants` takes expressions and removes the ON condition also when no other is left. A condition of ON without relations is held at the join; one that is constant FALSE makes the nullable side empty (`dummyRelResult`).
+- In the body of an EXISTS the column of an outer query is no constant. `existsToAny` can hash a body with one outer reference only, and copies of the reference would leave a subquery that runs for each row (TPC-DS Q10 and Q35 when their
+  outer reference went below the join). PostgreSQL plans both forms and takes the cheaper one (`AlternativeSubPlan`).
+
+Left: the last two rows; a sublink that reads only outer rows is a SubPlan, in PostgreSQL an InitPlan of the subquery.
 
 A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
 The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
@@ -473,7 +493,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | `keepWrittenSides`, gate in `reduce_outer_joins.go:219` | general (2.6), then removed by §3 |
 | `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
 | `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
-| `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
+| `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7), done: `constantClasses` |
 | `targetJoinsSafe` | removed (§6, done) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |
 | `FdwUpperRoutine` with finished nodes | `GetForeignUpperPaths` per stage (§8) |
@@ -496,15 +516,35 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 
 - **Tables**, analyzed, all but t0 and t5 with 4 to 6 rows and NULLs: `t0(a,b)` empty; `t1(a primary key, b, c)`; `t2(a, b, d not null)`, index (b,a); `t3(a unique not null, e)`; `t4(a, b, f)`, index (a). With `BIG=1` also
   **`t5(a primary key, b, c)`, 3000 rows**, `b = nullif(i%50,7)` with an index, `c = nullif(i%7,3)`: small outer sides then take an index on it. At most one t5 in a query, or it runs into the timeout.
+  `t6(a, b, g, h)` has the generated columns `g` (stored) and `h` (virtual); v10 has a check option, v11 is a view on t6 with a sublink.
+- **DML** (`DML=1`): UPDATE, DELETE, INSERT ... SELECT and MERGE on the tables and through views, with RETURNING, each as `begin; ...; select from the table; rollback`. A statement whose result depends on the order of the joined rows says nothing:
+  with a second item in FROM the generator writes only values of the target, and RETURNING shows only the target.
 - **Grammar**: random and recursive. A node is `N(parts, alts)`: parts are texts and nodes, alts are simpler replacements (`true` for a condition, one side for a join, `1` for a value, nothing for a WHERE).
-  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation) or LATERAL.
+  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation), a view (v1 to v11), a function (`generate_series`, `unnest` of two arrays) or LATERAL; it can have an alias list, and conditions and values can read its whole row.
   - With `BIG=1` half of the joins inside a sublink or LATERAL have a key that **mixes a sibling and an outer column**: `s.a = i.a + o.a`.
+  - A query can have a set-returning function in the select list, or only in ORDER BY. Rows are compared with rows (`=`, `<`, IN, `.*`).
   - Values: columns, constants, `coalesce`, `+1`, scalar sublinks (an aggregate, an aggregate of outer columns, `ORDER BY 1 LIMIT 1`, and with `BIG=1` a bare `SELECT value FROM t WHERE t.x = outer` without LIMIT, where the value may read the outer row: §2.10).
   - Conditions: comparisons, IS NULL, IS DISTINCT FROM, AND, OR, NOT, EXISTS, IN, NOT IN, ANY, ALL; in sublinks half of the WHERE conditions compare with an outer column.
 - **Verdict**: PostgreSQL first. An error there other than 21000 discards the query. Then sorted rows are compared; two errors are equal if the SQLSTATE is. Classes: `W` other rows, `M` missing error, `E` plus the message with numbers and names masked.
 - **Shrinking**: replace nodes by their alternatives as long as the class stays the same, at most 400 attempts, for the first K queries of a class.
-- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
+- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct, row, view, alias, dml, srf, generated). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
 - **Comparing two builds**: same seed with `N` and `K=0`, then `diff` of the two `LOG` files. A run limited by time does not compare the same queries.
+
+## 11. Rows, functional notation, ctid
+
+Done (P16-30, P16-43); the tests are `TestPort_RecordSemantics`, `TestPort_OuterCtid` and `TestPort_OuterJoinKeepsRows`.
+
+- **Comparison.** Between two row constructors the fields are compared one by one with three values (`make_row_comparison_op`). If one side is the row of a relation, the operator is `record_eq` or `record_cmp`: two NULL fields are equal, and NULL sorts last.
+  `RowExpr.Whole` tells them apart. Such an equality is never a merge key, and a hash key only if the text of all field types is canonical (`recordTextIsKey`): a row is a text in goopg, so `1.0` and `1.00` differ in GROUP BY, DISTINCT and `= ANY (array)`.
+- **Missing or NULL.** The row of a relation is NULL only if an outer join did not find it (`RowExpr.NotNullElem`, `Datum.IsNullExtended`). The changed row in RETURNING always exists, even if a NULL was read from an outer join; the source in WHEN NOT MATCHED BY SOURCE does not.
+- **`f(t)` and `t.f`** are the same (`ParseFuncOrColumn`): a column wins for `t.f`, then a function of the row type is looked up. In a function in SQL `$1.a` and `arg.a` are fields of the argument. The name of a function in FROM with a scalar result is its one column, not a row.
+- **Relations of a clause.** `rel.*` and a bare relation name count in `pull_varnos` (`sjiQualRelids`), otherwise min_lefthand is too small.
+- **RIGHT and FULL JOIN.** The right side is never LATERAL to the left one. It can read the items before the whole join.
+- **ctid of an outer row** is `OuterColumnRef` with the index `CTIDIndex`; it is passed to the SubPlan as an argument, or travels with the row in `ctx.OuterRows` (SET, MERGE, ON CONFLICT, RETURNING, CTE).
+- **A lateral leaf** (a derived body of a pulled sublink) runs one level below the statement. A condition that the search puts on it is raised by one level.
+
+Open: "cannot compare dissimilar column types" (42804) is not raised, except for different numbers of columns.
+PostgreSQL 18.3 returns the *constants* of a source subquery in WHEN NOT MATCHED BY SOURCE; goopg returns NULL for all its columns.
 
 ## Tasks
 

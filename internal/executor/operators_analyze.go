@@ -72,7 +72,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		return nil, &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "ANALYZE requires Pool/Catalog/TxnMgr in Context"}
 	}
-	targets, parents, terr := o.expandAnalyzeTargets()
+	targets, terr := o.expandAnalyzeTargets()
 	if terr != nil {
 		return nil, terr
 	}
@@ -132,15 +132,6 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 			return nil, analyzeError(err, o.stmt.Pos())
 		}
 	}
-	// Inheritance-tree statistics for partitioned parents read every leaf
-	// partition under a blocking AccessShareLock (SKIP_LOCKED does not cover
-	// this scan), so ANALYZE of a partitioned table waits on a child held in a
-	// conflicting mode by another session. M0118-0008.
-	for _, parent := range parents {
-		analyzeInheritanceWait(o.ctx, parent)
-	}
-
-	rollupPartitionedParentStats(o.ctx, parents)
 	return nil, EOF
 }
 
@@ -181,70 +172,6 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 	return nil
 }
 
-// rollupPartitionedParentStats is the partitioned-parent aggregation
-// (parity bundle F5-deferred→done-lite): roll up each partitioned parent's
-// RowCount/Pages from its children so the planner's relsize path sees a
-// non-stale total. Column-level stats for parents remain unset (planner falls
-// back per column), which is strictly better than the previous no-op.
-func rollupPartitionedParentStats(ctx *Context, parents []*catalog.Table) {
-	for _, parent := range parents {
-		if parent == nil || parent.PartitionMethod == "" {
-			continue
-		}
-		kids := catalogPartitionChildren(ctx, parent)
-		if len(kids) == 0 {
-			continue
-		}
-		var rows int64
-		pages := 0
-		for _, k := range kids {
-			if k.Stats == nil {
-				continue
-			}
-			rows += k.Stats.RowCount
-			pages += k.Stats.Pages
-		}
-		parent.Stats = &catalog.TableStats{RowCount: rows, Pages: pages, Analyzed: true}
-		ctx.Catalog.SetTableStats(parent, parent.Stats)
-		relStats.resetAnalyzeTriggers(parent.OID)
-		relStats.reportAnalyze(parent.OID)
-	}
-}
-
-// partitionChildren resolves the direct leaf partitions of a partitioned
-// parent through the concrete catalog, peeling wrapper catalogs exactly like
-// expandVacuumTargets does. Returns nil when unsupported.
-func (o *analyzeOp) partitionChildren(parent *catalog.Table) []*catalog.Table {
-	return catalogPartitionChildren(o.ctx, parent)
-}
-
-func catalogPartitionChildren(ctx *Context, parent *catalog.Table) []*catalog.Table {
-	type unwrapper interface{ Unwrap() catalog.Catalog }
-	base := ctx.Catalog
-	for {
-		if c, ok := base.(*catalog.InMemory); ok {
-			return c.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
-		}
-		if u, ok := base.(unwrapper); ok {
-			base = u.Unwrap()
-		} else {
-			return nil
-		}
-	}
-}
-
-// expandAnalyzeTargets resolves the ANALYZE target list into concrete heap
-// relations, expanding any partitioned table into its leaf partitions (marked
-// non-explicit ⇒ silent SKIP_LOCKED skip) and returning the partitioned parents
-// encountered for the inheritance-statistics AccessShare scan. A named target
-// that does not exist is a hard 42P01 error, matching the prior behaviour.
-//
-// Named targets resolve through ctxPlanCatalog — the same per-connection,
-// DB-scoped catalog SELECT plans against. A raw ctx.Catalog.LookupTable keys
-// off DefaultDBOid's namespace, which holds none of a non-default database's
-// tables, so `ANALYZE lineitem` in db tpch raised 42P01 while
-// `SELECT ... FROM lineitem` worked (ledger `bench-reorg ANALYZE-scope`).
-// M0125-0028.
 // resolveAnalyzeColumns validates an ANALYZE / VACUUM ANALYZE per-relation
 // column list, reproducing PG's attnameAttNum + analyze_rel duplicate check
 // (postgres/src/backend/parser/parse_relation.c:3589-3609,
@@ -274,60 +201,20 @@ func resolveAnalyzeColumns(tbl *catalog.Table, cols []string, pos int) *ExecErro
 	return nil
 }
 
-func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *ExecError) {
+// expandAnalyzeTargets resolves the ANALYZE target list into relations: each
+// named one and its partitions or inheritance children, which are not explicit,
+// so that SKIP_LOCKED skips them silently. A named target that does not exist is
+// a hard 42P01 error.
+//
+// Named targets resolve through ctxPlanCatalog, the per-connection, DB-scoped
+// catalog that SELECT plans against: a raw ctx.Catalog.LookupTable keys off
+// DefaultDBOid's namespace, which holds none of a non-default database's
+// tables. M0125-0028.
+func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 	cat := ctxPlanCatalog(o.ctx)
-	// Partition-child expansion needs the concrete InMemory catalog; peel it
-	// from the raw Context catalog, never the (possibly SearchPathCatalog-
-	// wrapped) plan catalog.
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
 	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	var out []vacuumTarget
-	var parents []*catalog.Table
-	var add func(tbl *catalog.Table, explicit bool)
-	// expandChildren records tbl as a partitioned parent (for the inheritance
-	// ANALYZE pass) and recurses into its leaf partitions, WITHOUT adding tbl
-	// itself to `out` (it has no storage). SIBLING of the identical helper in
-	// operators_vacuum.go's expandVacuumTargets (Hard-won Rule #2):
-	// deliberately independent of whether tbl passed its own permission check
-	// below, mirroring PG's expand_vacuum_rel(), which appends partition
-	// children unconditionally regardless of the named relation's own
-	// ownership result (vacuum.c:1003-1005), so a denied parent still yields
-	// independent per-child WARNINGs for any denied child
-	// (postgres/src/test/regress/expected/vacuum.out:646-648, "Only one
-	// partition owned by other user").
-	expandChildren := func(tbl *catalog.Table) {
-		if im == nil {
-			return
-		}
-		// A tree with a foreign member is a target like any other, since its
-		// statistics are taken from a sample of the tree.
-		if !treeHasForeignMember(o.ctx, tbl) {
-			parents = append(parents, tbl)
-		}
-		for _, child := range im.PartitionChildren(tbl.OID, nsOid) {
-			add(child, false)
-		}
-	}
-	add = func(tbl *catalog.Table, explicit bool) {
-		if tbl == nil || tbl.Virtual {
-			return
-		}
-		if tbl.PartitionMethod != "" && im != nil {
-			if treeHasForeignMember(o.ctx, tbl) {
-				out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
-			}
-			expandChildren(tbl)
-			return
-		}
-		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
-		// PostgreSQL also takes the inheritance children of a table that is
-		// named. Here that is so only for trees with a foreign member.
-		if explicit && im != nil && treeHasForeignMember(o.ctx, tbl) {
-			for _, child := range relationTree(o.ctx, tbl)[1:] {
-				out = append(out, vacuumTarget{tbl: child})
-			}
-		}
-	}
 	if len(o.stmt.Targets) == 0 {
 		// Bare ANALYZE: every relation in the CURRENT database, mirroring
 		// upstream's get_all_vacuum_rels (postgres/src/backend/commands/
@@ -339,10 +226,8 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		// relation (RELATION_IS_OTHER_TEMP). analyze_rel's other silent skip —
 		// pg_statistic itself — cannot arise here: the executor catalog
 		// registers no heap-backed system relations, so UserTableHandles
-		// yields user relations (and matviews) only. Partitioned parents join
-		// the inheritance pass but are NOT expanded: their leaves are their
-		// own namespace entries, so expanding the parent too would analyze
-		// each leaf twice. M0125-0028.
+		// yields user relations (and matviews) only. Children are entries of
+		// their own, so no table is expanded. M0125-0028.
 		if im != nil {
 			owner := sessionTempOwner(o.ctx)
 			for _, tbl := range im.UserTableHandles(nsOid) {
@@ -352,19 +237,15 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 				if tbl.ForeignServerName != "" || !vacuumPermitted(o.ctx, tbl) {
 					continue
 				}
-				if tbl.PartitionMethod != "" && !treeHasForeignMember(o.ctx, tbl) {
-					parents = append(parents, tbl)
-					continue
-				}
 				out = append(out, vacuumTarget{tbl: tbl, explicit: false})
 			}
 		}
-		return out, parents, nil
+		return out, nil
 	}
 	for i, name := range o.stmt.Targets {
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
-			return nil, nil, &ExecError{Code: "42P01", Pos: o.stmt.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
+			return nil, &ExecError{Code: "42P01", Pos: o.stmt.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 		}
 		// Maintenance-privilege check (vacuum_is_permitted_to_vacuum, analyze
 		// verb) on the EXPLICITLY named relation, at expansion time — mirrors
@@ -373,15 +254,13 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		// relation's own permission (a denial here excludes it from the
 		// flattened target list entirely, so analyze_rel()'s per-target check
 		// — the main loop's maintenancePermitted call in Next() — is never
-		// reached for it). A partitioned table's children are still expanded
+		// reached for it). The children of the relation are still expanded
 		// and independently checked regardless of this result. M0118-0008
 		// (vacuum-conflict); design doc
 		// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 		if !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to analyze %q, skipping it", tbl.Name))
-			if tbl.PartitionMethod != "" && im != nil {
-				expandChildren(tbl)
-			}
+			out = append(out, childTargets(o.ctx, tbl)...)
 			continue
 		}
 		// Per-relation column list (ANALYZE tab (col, ...)): validate the names
@@ -390,12 +269,15 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		// (42703/42701). No per-column stats restriction yet (deferred).
 		if i < len(o.stmt.TargetCols) && o.stmt.TargetCols[i] != nil {
 			if cerr := resolveAnalyzeColumns(tbl, o.stmt.TargetCols[i], o.stmt.Pos()); cerr != nil {
-				return nil, nil, cerr
+				return nil, cerr
 			}
 		}
-		add(tbl, true)
+		if !tbl.Virtual {
+			out = append(out, vacuumTarget{tbl: tbl, explicit: true})
+			out = append(out, childTargets(o.ctx, tbl)...)
+		}
 	}
-	return out, parents, nil
+	return out, nil
 }
 
 func (o *analyzeOp) Close() error { return nil }
@@ -939,6 +821,13 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 		// why that distinction is recorded explicitly instead of inferred from
 		// RowCount. M0125-0003.
 		Analyzed: true,
+	}
+	if len(sample.rows) == 0 {
+		// do_analyze_rel leaves pg_statistic as it is without a row.
+		if tbl.Stats != nil {
+			stats.Columns = tbl.Stats.Columns
+		}
+		return stats, nil
 	}
 	stats.Columns = computeSampleStats(tbl, sample.rows, target, stats.RowCount, false, dsCtx)
 	// B-05a: extended statistics (pg_statistic_ext_data _data write path).

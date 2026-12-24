@@ -31,7 +31,11 @@ import (
 // pre-M0145-0008ae behaviour, never a wrong answer. Restriction clauses that
 // equate an RHS column to a constant (which PG's index proof also accepts) are
 // not used: a missed proof only keeps the semijoin.
-func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans []leafSpan, cat catalog.Catalog) bool {
+//
+// quals are the conditions known so far. An equality whose class has a constant
+// gives no join clause (generate_base_implied_equalities_const), and without
+// a join clause innerrel_is_unique makes no attempt.
+func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning, quals []Expr, spans []leafSpan, cat catalog.Catalog) bool {
 	if pb == nil || pb.jointype != parser.JoinSemi {
 		return false
 	}
@@ -41,6 +45,13 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		return false
 	}
 	// The RHS column names the equality clauses equate to the left side.
+	fixed := map[columnIdent]bool{}
+	for _, q := range quals {
+		if m, _, id := memberIsFixed(q, true); m != nil {
+			fixed[id] = true
+		}
+	}
+	joined := false
 	var rhsCols []string
 	for _, q := range spanning {
 		b, ok := q.(*BinaryOp)
@@ -57,8 +68,11 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 			continue
 		}
 		rhsCols = append(rhsCols, inner.Name)
+		id, _ := memberKey(inner)
+		otherID, _ := memberKey(other)
+		joined = joined || !fixed[id] && !fixed[otherID]
 	}
-	if len(rhsCols) == 0 {
+	if !joined {
 		return false
 	}
 	if pb.derived {

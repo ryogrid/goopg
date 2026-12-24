@@ -60,19 +60,21 @@ func TestAlterRoleConfigCanonicalName(t *testing.T) {
 			t.Errorf("splitLeadingConfigName(%q) = %q, %v; want %q", in, got, ok, want)
 		}
 	}
-	if name, code, _, _ := configArrayItem("datestyle", "iso", false); code != "" || name != "DateStyle" {
-		t.Errorf("configArrayItem(datestyle) = %q, %q", name, code)
+	iso := "iso"
+	if name, err := (settingChecks{}).check("datestyle", &iso); err != nil || name != "DateStyle" {
+		t.Errorf("SET datestyle: %q, %v", name, err)
 	}
-	if name, code, _, _ := configArrayItem("timezone", "", true); code != "" || name != "TimeZone" {
-		t.Errorf("configArrayItem(RESET timezone) = %q, %q", name, code)
+	if name, err := (settingChecks{}).check("timezone", nil); err != nil || name != "TimeZone" {
+		t.Errorf("RESET timezone: %q, %v", name, err)
 	}
 	for _, c := range []struct{ name, value, code string }{
 		{"no_such_guc", "1", "42704"},
 		{"shared_buffers", "1GB", "55P02"},
 		{"work_mem", "bogus", "22023"},
+		{"random_page_cost", "1x", "22023"},
 	} {
-		if _, code, msg, _ := configArrayItem(c.name, c.value, false); string(code) != c.code {
-			t.Errorf("configArrayItem(%q, %q) = %q %q; want %s", c.name, c.value, code, msg, c.code)
+		if _, err := (settingChecks{}).check(c.name, &c.value); err == nil || string(storedSettingError(err).Code) != c.code {
+			t.Errorf("SET %s = %q: %v; want %s", c.name, c.value, err, c.code)
 		}
 	}
 }
@@ -100,8 +102,9 @@ func TestSetRestTimeZoneFlattened(t *testing.T) {
 				c.rest, name, value, reset, matched, c.value, c.reset)
 		}
 	}
-	_, code, msg, detail := configArrayItem("timezone", "INTERVAL '1 day'", false)
-	if code != "22023" || detail != "Cannot specify days in time zone interval." {
-		t.Errorf("configArrayItem(timezone, 1 day) = %s %q / %q", code, msg, detail)
+	day := "INTERVAL '1 day'"
+	_, err := (settingChecks{}).check("timezone", &day)
+	if e := storedSettingError(err); e.Code != "22023" || e.Detail != "Cannot specify days in time zone interval." {
+		t.Errorf("SET timezone = 1 day: %s %q / %q", e.Code, e.Message, e.Detail)
 	}
 }

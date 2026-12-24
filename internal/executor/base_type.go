@@ -39,9 +39,8 @@ func (o *ddlOp) makeShellType(name parser.ObjectName) error {
 	if !ok {
 		return nil
 	}
-	im.RegisterCompositeType(name.Name, o.ctx.CurrentDatabaseOid)
-	ct := im.LookupCompositeType(name.Name, o.ctx.CurrentDatabaseOid)
-	ct.Owner, ct.NamespaceOID, ct.Base = o.currentDDLOwnerOID(), ns, &catalog.BaseType{}
+	ct := im.RegisterBaseTypeIn(name.Name, ns, o.ctx.CurrentDatabaseOid)
+	ct.Owner, ct.Base = o.currentDDLOwnerOID(), &catalog.BaseType{}
 	ct.RelOID, ct.ArrayOID = 0, 0
 	return writeBaseTypeRows(o.ctx, ct, "", "")
 }
@@ -432,7 +431,7 @@ func (o *ddlOp) noticeShellArguments(args []parser.FunctionArg) {
 // writeBaseTypeRows writes the pg_type rows of a shell or base type; the
 // caller has deleted the old ones.
 func writeBaseTypeRows(ctx *Context, ct *catalog.CompositeType, prevBase, prevArray string) error {
-	if !catalogHeapSyncAvailable(ctx) {
+	if ct.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
 	row := buildUserPGTypeRowForBase(ct)

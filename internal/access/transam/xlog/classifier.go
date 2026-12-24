@@ -283,17 +283,19 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			NewTuple: tuple,
 		})
 	case xlogHeapDelete:
-		xmax, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
+		_, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
 		if err != nil {
 			return err
 		}
-		if storage.TransactionID(xmax) == storage.InvalidTransactionID {
+		// The xmax can be a MultiXactId; DecodeDelete takes the record's xid too.
+		xid := storage.TransactionID(r.XLog.Header.XID)
+		if xid == storage.InvalidTransactionID {
 			return nil
 		}
 		if flags&xlhDeleteIsSuper != 0 {
 			// INSERT ... ON CONFLICT takes back the row that it had put in to
 			// see whether there is a conflict: nothing has happened.
-			d.buf.dropInsert(d.topLevel(storage.TransactionID(xmax)), block.Rel, block.Block, offnum)
+			d.buf.dropInsert(d.topLevel(xid), block.Rel, block.Block, offnum)
 			return nil
 		}
 		var oldTuple []byte
@@ -303,7 +305,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 				return err
 			}
 		}
-		d.ApplyChange(storage.TransactionID(xmax), Change{
+		d.ApplyChange(xid, Change{
 			Kind:     ChangeDelete,
 			LSN:      r.EndLSN,
 			Rel:      block.Rel,

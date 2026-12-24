@@ -377,6 +377,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 		}
+		schema = realTempSchema(ctx, schema)
 		// regtypein (regproc.c:1176) runs parseTypeString on the raw text, so a
 		// double-quoted name must be unquoted first; splitting also hands
 		// userTypeOIDForName a bare name, letting a schema-qualified user type
@@ -462,6 +463,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 		}
+		schema = realTempSchema(ctx, schema)
 		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
 			return NullDatum, err
 		}
@@ -526,7 +528,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// fallback, `'myavg'::regproc` (and any pg_aggregate query keyed off
 		// it, per create_aggregate.sql) misses despite the pg_proc row being
 		// visible to a plain SELECT. M0134-0108.
-		if agg, ok := ctx.Catalog.LookupUserAggregateByName(fn); ok {
+		if agg, ok := ctx.Catalog.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: schema, Name: fn})); ok {
 			return NewIntDatum(int64(agg.OID)), nil
 		}
 		return NullDatum, &ExecError{Code: "42883", Pos: pos,
@@ -1130,6 +1132,11 @@ func init() {
 				if domainOffSearchPath(im, sp.TablePath(), sp.DBOid, name) {
 					return false
 				}
+			}
+		}
+		if schema == "pg_temp" {
+			if im, _ := sessionTypeScope(cat); im != nil {
+				schema = im.RealSchemaName(schema)
 			}
 		}
 		full := quoteRegIdentPart(name)

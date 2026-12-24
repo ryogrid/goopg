@@ -40,12 +40,12 @@ func TestGoopgFeaturesMarker(t *testing.T) {
 		!got[PostgresCatalogsAtBase5Feature] || !got[Template1AtBase1Feature] ||
 		!got[catalog.FixedLengthGeoTidFeature] || !got[catalog.FixedLengthMoneyFeature] ||
 		!got[catalog.FixedLengthAclItemFeature] || !got[catalog.ExpressionIndexTupleKeysFeature] ||
-		!got[multiXactFilesFeature] || !got[ctidHalvesFeature] || len(got) != 12 {
-		t.Fatalf("written marker: features %v, want exactly %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s and %s", got,
+		!got[multiXactWALFeature] || !got[ctidHalvesFeature] || !got[frozenIDsFeature] || len(got) != 13 {
+		t.Fatalf("written marker: features %v, want exactly %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s and %s", got,
 			catalog.NullKeyedIndexEntriesFeature, storage.HeapLinePointerLifecycleFeature, storage.VMWALLoggedFeature,
 			clogCompleteHistoryFeature, PostgresCatalogsAtBase5Feature, Template1AtBase1Feature,
 			catalog.FixedLengthGeoTidFeature, catalog.FixedLengthMoneyFeature, catalog.FixedLengthAclItemFeature,
-			catalog.ExpressionIndexTupleKeysFeature, multiXactFilesFeature, ctidHalvesFeature)
+			catalog.ExpressionIndexTupleKeysFeature, multiXactWALFeature, ctidHalvesFeature, frozenIDsFeature)
 	}
 	// addGoopgFeature (M0146-0063) appends once and keeps the others.
 	if err := addGoopgFeature(dir, "probe_feature"); err != nil {
@@ -54,7 +54,7 @@ func TestGoopgFeaturesMarker(t *testing.T) {
 	if err := addGoopgFeature(dir, "probe_feature"); err != nil {
 		t.Fatal(err)
 	}
-	if got := readGoopgFeatures(dir); !got["probe_feature"] || !got[storage.VMWALLoggedFeature] || len(got) != 13 {
-		t.Fatalf("after addGoopgFeature: features %v, want the twelve plus probe_feature", got)
+	if got := readGoopgFeatures(dir); !got["probe_feature"] || !got[storage.VMWALLoggedFeature] || len(got) != 14 {
+		t.Fatalf("after addGoopgFeature: features %v, want the thirteen plus probe_feature", got)
 	}
 }

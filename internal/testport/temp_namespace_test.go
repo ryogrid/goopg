@@ -207,3 +207,20 @@ func TestPort_TemporaryIndexCommands(t *testing.T) {
 		t.Errorf("%s", got)
 	}
 }
+
+// TestPort_TemporaryTypeCommands changes types of the temporary schema: they
+// have no catalog rows, so DISCARD TEMP must leave nothing.
+func TestPort_TemporaryTypeCommands(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	n := startLoopback(t)
+	if got := n.SafePSQL("postgres", `CREATE TYPE pg_temp.shell; CREATE TYPE pg_temp.c AS (a int);
+		CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE DOMAIN pg_temp.d AS int NOT NULL;
+		ALTER TYPE pg_temp.c RENAME TO c2; ALTER TYPE pg_temp.e RENAME TO e2; ALTER DOMAIN pg_temp.d RENAME TO d2;
+		ALTER TYPE pg_temp.e2 ADD VALUE 'b'; ALTER TYPE pg_temp.e2 RENAME VALUE 'a' TO 'x';
+		SELECT 'x'::pg_temp.e2, 'b'::pg_temp.e2; DISCARD TEMP;
+		SELECT count(*) FROM pg_type WHERE typname IN ('shell', 'c2', 'e2', 'd2'); SELECT count(*) FROM pg_enum`); got != "x|b\n0\n0" {
+		t.Errorf("%s", got)
+	}
+}

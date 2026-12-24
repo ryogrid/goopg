@@ -502,6 +502,8 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		// Without the link a waiting UPDATE takes the row for deleted.
 		ctx.Pool.MarkDirty(s)
 	}
+	old, gerr := storage.PageGetHeapTupleNoCopy(s.Page(), slot)
+	hdr := old.Header
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
@@ -510,7 +512,50 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		}
 		return cerr
 	}
-	return nil
+	if gerr != nil || !storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
+		return nil
+	}
+	return lockNewVersion(ctx, rel, newPtr, hdr)
+}
+
+// lockNewVersion gives the version at ptr, made by an update that is not HOT, the
+// locks that others have on the old one, whose header is old. Else they would end
+// when the updater commits. Who locks the row from now on follows the link and
+// locks the new version itself.
+func lockNewVersion(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer, old storage.HeapTupleHeader) error {
+	lockers, err := survivingLockersForUpdate(ctx, old, false)
+	if err != nil || len(lockers) == 0 {
+		return err
+	}
+	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
+	}
+	defer ctx.Pool.Unpin(s)
+	s.Lock()
+	defer s.Unlock()
+	tup, err := storage.PageGetHeapTupleNoCopy(s.Page(), ptr.Offset)
+	if err != nil {
+		return err
+	}
+	now, err := survivingLockersForUpdate(ctx, tup.Header, false)
+	if err != nil {
+		return err
+	}
+	for _, m := range now {
+		if !slices.Contains(lockers, m) {
+			lockers = append(lockers, m)
+		}
+	}
+	multi, err := ctx.createMulti(lockers)
+	if err != nil {
+		return err
+	}
+	infomask, infomask2 := multixact.HintBits(lockers)
+	if err := storage.PageSetHeapTupleXmaxMulti(s.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
+		return err
+	}
+	return markHeapLockDirty(ctx, s, rel, ptr.Block, ptr.Offset, effectiveWriterXID(ctx))
 }
 
 // errMovedToAnotherPartition is the canonical PG error raised when EPQ
@@ -2317,6 +2362,11 @@ func withOldNew(ctx *Context, row Row, at int, oldRow, newRow Row, tid Datum) Ro
 	copy(out[:at], row)
 	copy(out[at:], oldRow)
 	copy(out[at+n+1:], newRow)
+	for i := at; i < len(out); i++ {
+		if out[i].IsNullExtended() {
+			out[i] = NullDatum // a stored NULL, wherever it was read
+		}
+	}
 	if newRow == nil {
 		out[at+n] = tid
 	} else {
@@ -3916,8 +3966,17 @@ func markHeapHotUpdateDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
+	old, err := storage.PageTupleXmax(slot.Page(), oldLineSlot, xmax)
+	if err != nil {
+		return err
+	}
+	// The lockers of the old version may be on the new one.
+	tupleBytes, err = storage.PageGetItemRaw(slot.Page(), newLineSlot)
+	if err != nil {
+		return err
+	}
 	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple, image)
+		return logHot(rel, blk, oldLineSlot, newLineSlot, old, tupleBytes, oldTuple, image)
 	})
 }
 
@@ -4041,7 +4100,7 @@ func stampUpdaterXmaxPreservingLockers(ctx *Context, hdr storage.HeapTupleHeader
 	}
 	// Re-add our writer as the updater member alongside the preserved lockers.
 	members := append(survivors, multixact.Member{Xid: effectiveWriterXID(ctx), Status: updaterMemberStatus(keysUpdated)})
-	multi, err := ctx.MultiXact.CreateFromMembers(members)
+	multi, err := ctx.createMulti(members)
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
@@ -4126,6 +4185,32 @@ func survivingLockersForUpdate(ctx *Context, hdr storage.HeapTupleHeader, keysUp
 	return survivors, nil
 }
 
+// createMulti is the store's CreateFromMembers with PostgreSQL's errors.
+func (c *Context) createMulti(members []multixact.Member) (multixact.MultiXactId, error) {
+	multi, err := c.MultiXact.CreateFromMembers(members)
+	var wrap *multixact.WraparoundError
+	if !errors.As(err, &wrap) {
+		return multi, err
+	}
+	e := &ExecError{Code: "54000", Message: wrap.Error()}
+	if wrap.Members != 0 {
+		noun := "members"
+		if wrap.Left == 1 {
+			noun = "member"
+		}
+		e.Detail = fmt.Sprintf("This command would create a multixact with %d members, but the remaining space is only enough for %d %s.", wrap.Members, wrap.Left, noun)
+		e.Hint = fmt.Sprintf(`Execute a database-wide VACUUM in database with OID %d with reduced "vacuum_multixact_freeze_min_age" and "vacuum_multixact_freeze_table_age" settings.`, wrap.OldestDB)
+		return multi, e
+	}
+	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+		if name, ok := im.DatabaseNameByDisplayOID(wrap.OldestDB); ok {
+			e.Message = fmt.Sprintf("database is not accepting commands that assign new MultiXactIds to avoid wraparound data loss in database \"%s\"", name)
+		}
+	}
+	e.Hint = "Execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions, or drop stale replication slots."
+	return multi, e
+}
+
 // carryForwardLockersToNewTuple stamps the new tuple version (at newSlot, already
 // inserted on `page`) with the non-conflicting lockers inherited from the old
 // tuple `oldHdr`, as a lock-only MultiXactId. This is the new-version half of
@@ -4143,7 +4228,7 @@ func carryForwardLockersToNewTuple(ctx *Context, page storage.Page, oldHdr stora
 	if err != nil || len(lockers) == 0 {
 		return err
 	}
-	multi, err := ctx.MultiXact.CreateFromMembers(lockers)
+	multi, err := ctx.createMulti(lockers)
 	if err != nil {
 		return err
 	}
@@ -4423,11 +4508,7 @@ func tryApplyHOTUpdateOut(
 	// e.g. FOR KEY SHARE), preserve it into a {updater + survivors} MultiXactId
 	// instead of clobbering it with the plain single-xid stamp (M0118-0004
 	// producer). A HOT update never changes a key column, so the updater status
-	// is always no-key (keysUpdated=false). The HeapHotUpdate WAL record still
-	// carries the single updater xid (markHeapHotUpdateDirty below), so crash
-	// recovery degrades to the single-xid stamp — correct, since the transient
-	// lockers do not survive a crash (multixact WAL persistence deferred; see
-	// docs/design/0118-0002).
+	// is always no-key (keysUpdated=false).
 	// heap_update logs the old tuple for logical decoding when the
 	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
 	// before the stamp below rewrites its xmax. A HOT update changes no key
@@ -7666,8 +7747,12 @@ func markHeapDeleteDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
+		return err
+	}
 	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-		return logDel(rel, blk, lineSlot, xmax, oldTuple, image)
+		return logDel(rel, blk, lineSlot, stamped, oldTuple, image)
 	})
 }
 

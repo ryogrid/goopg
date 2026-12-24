@@ -215,6 +215,9 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
+	// Dropped reports the functions that the statements about functions do not
+	// find any more; nil for none.
+	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -229,7 +232,8 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 		case *catalog.SearchPathCatalog:
 			c.db, c.session = catalog.NamespaceDBOid(x.DBOid), x
 			if x.OperatorSchemas != nil || x.GetSchemas != nil {
-				c.path = x.OperatorPath()
+				// Functions and operators are not looked for in a temporary schema.
+				c.path = slices.DeleteFunc(slices.Clone(x.OperatorPath()), catalog.IsTempSchemaName)
 			}
 		}
 		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
@@ -242,8 +246,11 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 }
 
 func (c *Catalog) loadUserCasts() {
-	for _, uc := range c.mem.ListCasts() {
-		src, dst := c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+	for _, uc := range c.mem.ListCasts(c.db) {
+		src, dst := uc.SourceOID, uc.TargetOID
+		if src == 0 || dst == 0 {
+			src, dst = c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+		}
 		if src == 0 || dst == 0 || uc.Method == "" {
 			c.castsUnknown = true
 			continue
@@ -375,6 +382,25 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 	return true
 }
 
+// RowFunction reports whether `relation.name` can be the call name(relation.*),
+// which ParseFuncOrColumn makes of the name of no column.
+func (c *Catalog) RowFunction(t *catalog.Table, name string) bool {
+	row := uint32(RecordOID)
+	if t.OID != 0 || t.RowTypeOID != 0 {
+		row, _ = c.rowType(t)
+	}
+	return c.RowTypeFunction(row, name)
+}
+
+// RowTypeFunction is RowFunction for a value of the row type.
+func (c *Catalog) RowTypeFunction(row uint32, name string) bool {
+	if len(builtins().procByName[name]) == 0 && !c.HasUserRoutine("", name) {
+		return false
+	}
+	fn, err := c.ResolveFunction(FuncName{Name: name}, []Arg{{Type: row}})
+	return err == nil && fn.Coercion == nil && fn.Kind != 'w'
+}
+
 // inherits is typeInheritsFrom.
 func (c *Catalog) inherits(sub, super uint32) bool {
 	if c.mem == nil || !c.IsComplex(sub) || !c.IsComplex(super) {
@@ -451,7 +477,11 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	}
 	schema := ""
 	if i := strings.IndexByte(name, '.'); i >= 0 {
-		schema, name = name[:i], name[i+1:]
+		schema, name = c.realSchema(name[:i]), name[i+1:]
+	}
+	mem := c.mem
+	if schema != "" && !catalog.IsTempSchemaName(schema) {
+		mem = mem.ForSession("") // a temporary type of the name hides the one asked for
 	}
 	found, pos, ambiguous := uint32(0), 0, false
 	add := func(oid, array uint32, in string) {
@@ -466,6 +496,8 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 			if p = 1; in != schema {
 				return
 			}
+		} else if catalog.IsTempSchemaName(in) {
+			p = -1
 		} else if p < 0 {
 			p = len(c.path) + 1
 		}
@@ -476,7 +508,7 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 			ambiguous = true
 		}
 	}
-	if e, ok := c.mem.LookupEnum(name, c.db); ok && e != nil {
+	if e, ok := mem.LookupEnum(name, c.db); ok && e != nil {
 		add(e.OID, e.ArrayOID, c.schemaName(e.NamespaceOID))
 	}
 	// Several schemas may have a domain of the name.
@@ -489,18 +521,18 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 		spellings = append(spellings, name)
 	}
 	for _, s := range spellings {
-		if d, ok := c.mem.LookupDomain(s, c.db); ok && d != nil {
+		if d, ok := mem.LookupDomain(s, c.db); ok && d != nil {
 			add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
 			break
 		}
 	}
-	if r := c.mem.LookupCompositeType(name, c.db); r != nil {
+	if r := mem.LookupCompositeType(name, c.db); r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if r, ok := c.mem.LookupRangeType(name, c.db); ok && r != nil {
+	if r, ok := mem.LookupRangeType(name, c.db); ok && r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if r, ok := c.mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
+	if r, ok := mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
 		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && (!t.Virtual || t.OID >= catalog.FirstUserOID) {
@@ -532,6 +564,23 @@ func (c *Catalog) Proc(oid uint32) *ProcInfo {
 	return nil
 }
 
+// paramType is the type of parameter i, or of the result, of a function; 0 when it
+// is not certain.
+func (c *Catalog) paramType(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
+	if i < len(oids) && oids[i] != 0 {
+		return oids[i]
+	}
+	if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
+		if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
+			return o
+		}
+	}
+	if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+		return o
+	}
+	return c.TypeOID(t)
+}
+
 // routine converts a CREATE FUNCTION entry; nil when one of its types is not
 // certain or it has features resolution does not model.
 func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
@@ -556,20 +605,7 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 	if p.Schema == "" {
 		p.Schema = "public"
 	}
-	typ := func(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
-		if i < len(oids) && oids[i] != 0 {
-			return oids[i]
-		}
-		if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
-			if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
-				return o
-			}
-		}
-		if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
-			return o
-		}
-		return c.TypeOID(t)
-	}
+	typ := c.paramType
 	for i, t := range r.ArgTypes {
 		mode := "i"
 		if i < len(r.ArgModes) && r.ArgModes[i] != "" {
@@ -700,6 +736,14 @@ func (c *Catalog) CollByGoopgName(name string) uint32 {
 		}
 	}
 	return oid
+}
+
+// realSchema is schema, or for pg_temp the session's temporary schema.
+func (c *Catalog) realSchema(schema string) string {
+	if schema == "pg_temp" && c.mem != nil {
+		return c.mem.RealSchemaName(schema)
+	}
+	return schema
 }
 
 // schemaPosition is the search path position of schema, -1 when it is not on

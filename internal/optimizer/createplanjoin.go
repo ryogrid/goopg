@@ -801,7 +801,7 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 //     FULL JOIN on a constant (generate_mergejoin_paths);
 //   - a parameterised merge path is undischargeable for the same reason the hash
 //     one is — `calc_non_nestloop_required_outer` (:1071) propagates rather than
-//     binds — and `tryMergeJoinPath` already refuses to build one;
+//     binds — unless a nested loop above binds it (createNestLoopParamJoinPlan);
 //   - a result ordering the operator does not emit is a LIE about the node.
 //     goopg's merge comparator takes each key's direction from the path
 //     (`Path.MergeDesc`, M0148-0001c3a3 slice 4) but files NULL-keyed rows
@@ -815,7 +815,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	if len(p.HashKeys) == 0 && p.Jointype != parser.JoinFull {
 		panic("createPlan: PathMergeJoin with no merge clauses; a merge join has no ordering to merge on")
 	}
-	if p.RequiredOuter != 0 {
+	if p.RequiredOuter != 0 && p.paramSink == nil { // as for a hash join
 		panic(fmt.Sprintf("createPlan: parameterised PathMergeJoin over relset %#08x; a merge join propagates a parameter rather than binding it",
 			uint32(p.Rel.Relids)))
 	}

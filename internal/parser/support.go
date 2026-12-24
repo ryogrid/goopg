@@ -2215,16 +2215,10 @@ func nonNilExprs(e []Expr) []Expr {
 	return e
 }
 
-// insertTarget reproduces a legacy quirk of `INSERT INTO t AS alias (cols)`:
-// with an alias present, the column list is recorded as the RangeVar's
-// alias column list and InsertStmt.Columns stays nil.
+// insertTarget is the target of `INSERT INTO t AS alias (cols)`: the list names the
+// columns of t, it is no list of aliases.
 func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
-	rv := rangeVarFromName(q, alias)
-	if alias != "" && cols != nil {
-		rv.Columns = cols
-		return rv, nil
-	}
-	return rv, cols
+	return rangeVarFromName(q, alias), cols
 }
 
 // joinCheckTokens is legacy parseCheckExpr's capture: a PLAIN space join of the
@@ -2735,19 +2729,6 @@ func fnDropBehavior(s string) DropBehavior {
 		return DropCascade
 	}
 	return DropDefault
-}
-
-// dropProcNames reduces DROP PROCEDURE's extra targets to bare names:
-// DropProcedureStmt keeps additional names only, without their arg lists.
-func dropProcNames(extras []DropFunctionItem) []ObjectName {
-	if len(extras) == 0 {
-		return nil
-	}
-	out := make([]ObjectName, 0, len(extras))
-	for _, e := range extras {
-		out = append(out, e.Name)
-	}
-	return out
 }
 
 // joinBodyTokens renders every token from byte position `from` to the end of
@@ -3569,7 +3550,7 @@ func commentConstraint(name string, onDomain bool, table ObjectName) *CommentOnS
 
 func commentCast(src, dst string) *CommentOnStmt {
 	cs := NewCommentOnStmt(0, "cast", ObjectName{}, "")
-	cs.CastSource, cs.CastTarget = src, dst
+	cs.CastSource, cs.CastTarget = strings.ReplaceAll(src, " . ", "."), strings.ReplaceAll(dst, " . ", ".")
 	return cs
 }
 

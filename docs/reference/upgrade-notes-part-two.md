@@ -177,6 +177,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column
@@ -377,12 +392,86 @@ WHERE c.oid >= 16384 AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
 
 `GRANT USAGE ON SCHEMA s TO role` gives it.
 
+## Functions and types that were made in pg_temp
+
+Every role that can connect could make objects that lasted for everybody: a function,
+procedure, aggregate, operator or domain with `pg_temp` in its name stayed in the
+catalogs after the session, and with the next restart it was in `pg_catalog`, where all
+sessions, also those of superusers, find it without a schema. Now such objects belong to
+their session, need the `TEMP` privilege on the database, and go away with the session.
+
+The first start drops what is left there, with a warning for each:
+
+```
+WARN dropped an object that a session left in its temporary schema object="function abs(int8)" oid=16402 owner=joe database=postgres
+```
+
+A function, operator or type in `pg_catalog` stays if it belongs to an extension, or if
+its owner is a superuser or has `CREATE` on `pg_catalog`. A type that a table or another
+object uses stays too, with the warning `type in pg_catalog was made in a temporary schema`.
+**An owner in these warnings who is not trusted is a reason to look closer**: statements of
+other roles may have run the function. This lists the functions and types with the old
+version, before the upgrade (it shows the operators as those of `public`), and with this
+version what has stayed. Run it in every database:
+
+```sql
+SELECT 'function' AS kind, oid::regprocedure::text AS name, proowner::regrole AS owner
+FROM pg_proc WHERE oid >= 16384 AND pronamespace = 'pg_catalog'::regnamespace
+UNION ALL
+SELECT 'operator', oprname, oprowner::regrole FROM pg_operator o WHERE oid >= 16384
+  AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.oid = oprnamespace AND nspname <> 'pg_catalog')
+UNION ALL
+SELECT 'type', typname, typowner::regrole FROM pg_type t WHERE oid >= 16384 AND typtype <> 'p'
+  AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.oid = typnamespace AND nspname <> 'pg_catalog');
+```
+
+What the server cannot tell apart is left to you:
+
+- Composite and range types, collations and text search objects of `pg_temp` were written
+  as objects of `public`. Drop those that nobody knows.
+- Defaults, checks, policies, indexes and views can name a function of `pg_temp`. They fail
+  with `schema "pg_temp" does not exist` or `function pg_temp.f(integer) does not exist`. A
+  session that has a function of this name in its own `pg_temp` runs that one, **so replace
+  such a policy at once**:
+
+```sql
+SELECT 'policy' AS kind, polname::text AS name, polrelid::regclass::text AS "table" FROM pg_policy
+WHERE coalesce(pg_get_expr(polqual, polrelid), '') || coalesce(pg_get_expr(polwithcheck, polrelid), '') LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'constraint', conname, conrelid::regclass::text FROM pg_constraint
+WHERE contype = 'c' AND pg_get_constraintdef(oid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'default', '', adrelid::regclass::text FROM pg_attrdef WHERE pg_get_expr(adbin, adrelid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'index', indexrelid::regclass::text, indrelid::regclass::text FROM pg_index
+WHERE indexrelid >= 16384 AND pg_get_indexdef(indexrelid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'view', oid::regclass::text, '' FROM pg_class
+WHERE oid >= 16384 AND relkind IN ('v', 'm') AND pg_get_viewdef(oid) LIKE '%pg_temp.%';
+```
+
+- Triggers, event triggers, casts, aggregates and operators whose function was dropped
+  fail with a message that names it. Drop them.
+
+This version refuses to make permanent objects that use a function, operator or type of
+`pg_temp`; PostgreSQL makes them and drops them with the session. Casts, collations,
+conversions, operator classes and text search objects in `pg_temp` are refused as well, and
+a temporary type cannot have the name of a permanent one.
+
 ## Other statements that did not last
 
 - **Triggers** were not stored: after a restart they were gone. Create them again.
   A trigger whose function does not exist, or is one that goopg does not have
   (`tsvector_update_trigger`, `suppress_redundant_updates_trigger`), now raises an
   error when it fires; before, it did nothing.
+- **Comments**, **rules** and languages made with `CREATE LANGUAGE` were not stored
+  either. Give them again. goopg stores and dumps rules, but does not apply them to
+  queries.
+- **Casts** from or to composite types and enums were stored as casts from or to
+  `text`. `SELECT oid, castsource::regtype, casttarget::regtype, castfunc::regprocedure
+  FROM pg_cast WHERE oid >= 16384;` shows them; drop each as it is listed, for example
+  `DROP CAST (text AS text);`, and create it again. A cast with a function is stored
+  and dumped, but the function is not called.
 - `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
   `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
 - Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read
@@ -545,6 +634,17 @@ its own `SET search_path`.
 **`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
 standby reports only when the other side asks. Before, 0 was 10 seconds.
 
+**Subscribers no longer flush at each commit.** Apply workers now run with the subscription's
+`synchronous_commit`, which is `off` unless you set it, as in PostgreSQL. Nothing is lost when
+the subscriber crashes: it reports a commit to the publisher only after the flush, and the
+publisher sends the rest again. But a publisher that names the subscription in
+`synchronous_standby_names` waits for that flush, up to about `wal_writer_delay` (200 ms) for
+each commit. If it does, set on the subscriber:
+
+```sql
+ALTER SUBSCRIPTION s SET (synchronous_commit = on);
+```
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,
@@ -639,6 +739,72 @@ afterwards; compare with another source if the numbers matter:
 - A query with a nested loop over a hash join over a filtered subquery could leave out
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
+
+Five more gave wrong rows whenever a statement had a certain form:
+
+- `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
+  the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
+  rows of the table.
+- A list of column aliases that uses the name of another column of the table, as in
+  `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
+  an `UPDATE` through a view of this form could change the wrong column.
+- `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
+  ignored, and the values went into the first columns of the table in their order. With
+  `ON CONFLICT` the wrong row could be updated, or a new one inserted.
+- Two conditions `x IN (SELECT ...)`, `NOT IN`, `= ANY` or `op ALL` in one statement whose
+  subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
+  `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
+  could change or delete the wrong rows.
+- A subquery that reads the `ctid` of the outer row read the `ctid` of its own row. The
+  usual statement for removing duplicates, `DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM
+  t z WHERE z.k = t.k AND z.ctid > t.ctid)`, deleted all rows, and the form with `EXISTS`
+  and `<` none. `SET`, `RETURNING`, `MERGE` and the target list of `SELECT` were wrong too.
+
+Look for such statements in applications and views, and check what they have written.
+
+## Exclusion constraints
+
+Older versions checked an `EXCLUDE` constraint for `INSERT` only. `UPDATE`, `COPY`, `MERGE`
+and `INSERT ... ON CONFLICT` could store rows that conflict, and so could two sessions that
+inserted at the same time. For a constraint `EXCLUDE USING gist (a WITH &&)` this finds
+them:
+
+```sql
+SELECT x.ctid, y.ctid FROM t x JOIN t y ON x.a && y.a AND x.ctid < y.ctid;
+```
+
+If the constraint has a `WHERE` condition, add it for both rows.
+
+## Roles that were renamed
+
+After `ALTER ROLE ... RENAME`, older versions gave the tables of the role to the bootstrap
+superuser at their next change or at a restart, and `GRANT` or `REVOKE` could drop the
+entries of the role. What the files no longer have cannot be found again. If a role was
+ever renamed, look for tables that `postgres` should not own, and give them back with
+`ALTER TABLE ... OWNER TO`:
+
+```sql
+SELECT oid::regclass, relkind FROM pg_class WHERE relowner = 10 AND oid >= 16384;
+```
+
+Entries of privileges without a grantor, or with a number for a name, need `REVOKE ALL` and
+a new `GRANT`:
+
+```sql
+SELECT oid::regclass, relacl FROM pg_class
+  WHERE relacl::text ~ '/[,}]' OR relacl::text ~ '[{,/"][0-9]+[=,}"/]';
+```
+
+## Parameters stored for roles
+
+In older versions an ordinary role could store parameters for itself that only a superuser
+may set, for example `ALTER ROLE joe SET session_replication_role = 'replica'`, which skips
+triggers and foreign keys. They stay stored. Look at all of them, and remove what does not
+belong there with `ALTER ROLE ... RESET`:
+
+```sql
+SELECT setdatabase, setrole::regrole, setconfig FROM pg_db_role_setting;
+```
 
 ## DDL waits for open transactions
 
@@ -776,3 +942,45 @@ or another order.
   SET DEFAULT and DROP DEFAULT now change the partitions too, except with ONLY.
 - A foreign key without a name over several columns gets the names of all of them, as in
   PostgreSQL: `t_a_b_fkey`, not `t_a_fkey`. Existing keys keep their names.
+
+## Statements that changed the object of another role
+
+`ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE` and `CREATE OR REPLACE` for functions, procedures
+and aggregates now find an object without a schema in its name through `search_path`, as in
+PostgreSQL, and look for it once:
+
+```
+ERROR:  function g(integer) does not exist
+```
+
+Older versions looked in all schemas, once for the owner check and again for the change. If
+several schemas had a function of the name, a user could change, take over or drop one of
+somebody else. The same was possible with `ALTER ROUTINE` for a schema that has a function and a
+procedure of one name, and with `ALTER COLLATION` and `ALTER CONVERSION` for an object in
+`public`. Every user who could own such an object could do this, so look at the objects that
+have the name of another one. For functions:
+
+```sql
+SELECT p.oid::regprocedure, p.proowner::regrole AS owner, n.nspowner::regrole AS schema_owner,
+       p.prosecdef, p.proconfig, p.proacl
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE p.oid >= 16384 AND EXISTS (SELECT 1 FROM pg_proc q
+  WHERE q.oid >= 16384 AND q.oid <> p.oid AND q.proname = p.proname
+    AND (q.pronamespace = p.pronamespace OR q.proargtypes = p.proargtypes))
+ORDER BY p.proname, 1;
+```
+
+An owner, `SECURITY DEFINER`, a setting or a privilege that nobody meant shows such a change.
+Then the collations and conversions:
+
+```sql
+SELECT 'collation' AS kind, collnamespace::regnamespace AS schema, collname AS name, collowner::regrole AS owner
+FROM pg_collation WHERE oid >= 16384
+UNION ALL SELECT 'conversion', connamespace::regnamespace, conname, conowner::regrole
+FROM pg_conversion WHERE oid >= 16384 ORDER BY 1, 3, 2;
+```
+
+Repair them with `ALTER ... OWNER TO`, and create a function again whose body you do not know.
+`ALTER FUNCTION f ...` without an argument list changed all functions of the name; it is now an
+error if there are several. A call without a schema still finds a function that is not in
+`search_path`.

@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // pgDescriptionRow is one pg_description (objoid, classoid, objsubid,
@@ -95,3 +99,50 @@ func writeDescriptionIndex(dataDir string, dirs []string, file string, rows []pg
 	}
 	return nil
 }
+
+// reloadCommentsFromHeap reads pg_description of one database, or the shared
+// pg_shdescription for database 0.
+func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
+	relOID, name, cols := uint32(2609), "pg_description", executor.PGDescriptionColumnsPG18()
+	if heapDBOid == 0 {
+		relOID, name, cols = 2396, "pg_shdescription", executor.PGShdescriptionColumnsPG18()
+	}
+	raw, err := scanCatalogHeapRows(mgr, storage.RelFileNode{DBOid: heapDBOid, RelOid: relOID, Fork: storage.MainFork}, clog, name,
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			d := make(executor.Row, len(cols))
+			if err := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil {
+				return nil, false, err
+			}
+			r := catalog.CommentRow{ObjOID: uint32(d[0].Int), ClassOID: uint32(d[1].Int), Description: strings.Clone(d[len(d)-1].StringValue())}
+			if heapDBOid != 0 {
+				r.ObjSubID = int32(d[2].Int)
+			}
+			return r, committedOnly, nil
+		})
+	if err != nil {
+		return err
+	}
+	rows := make([]catalog.CommentRow, 0, len(raw))
+	for _, x := range raw {
+		r := x.(catalog.CommentRow)
+		// The text search objects are not in goopg's catalogs.
+		if !slices.ContainsFunc(tsDescriptions[r.ObjOID], func(ts pgDescriptionRow) bool {
+			return ts.ClassOID == r.ClassOID && ts.Description == r.Description
+		}) {
+			rows = append(rows, r)
+		}
+	}
+	if heapDBOid != 0 {
+		heapDBOid = catalog.NamespaceDBOid(heapDBOid)
+	}
+	cat.ReplaceComments(heapDBOid, rows)
+	return nil
+}
+
+var tsDescriptions = func() map[uint32][]pgDescriptionRow {
+	m := map[uint32][]pgDescriptionRow{}
+	for _, r := range pgDescriptionInitdbTS {
+		m[r.ObjOID] = append(m[r.ObjOID], r)
+	}
+	return m
+}()

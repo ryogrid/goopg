@@ -191,7 +191,9 @@ func runFailoverPGToGoopg(t *testing.T, repo, pgBasebackupBin, psqlBin string, m
 				if workCtx.Err() != nil {
 					return
 				}
-				if _, err := conn.ExecContext(workCtx,
+				// Not with workCtx: PostgreSQL commits an INSERT that is cancelled
+				// while it waits for the standby, and it would count as replicated.
+				if _, err := conn.ExecContext(context.Background(),
 					"INSERT INTO public.bench_log (client, src) VALUES ($1, 'pre')",
 					clientID); err != nil {
 					if workCtx.Err() != nil {
@@ -307,9 +309,13 @@ func checkPromotedTimelineWAL(t *testing.T, dataDir string) {
 	}
 	sw := hist[len(hist)-1].SwitchLSN
 	start := fmt.Sprintf("%X/%X", sw>>32, uint32(sw))
-	out, err := exec.Command(waldump, "--path", walDir, "--timeline", "2", "--start", start, "--limit", "3").CombinedOutput()
+	// With the name of the segment: without one pg_waldump takes the segment size
+	// from the first file of the directory, which can be the next segment, made
+	// ahead and still all zeros.
+	seg := xlog.FormatSegmentNameTLI(sw/uint64(xlog.WALSegmentSize()), 2)
+	out, err := exec.Command(waldump, "--path", walDir, "--start", start, "--limit", "3", seg).CombinedOutput()
 	if err != nil {
-		t.Fatalf("pg_waldump --timeline 2 --start %s: %v\n%s", start, err, out)
+		t.Fatalf("pg_waldump --start %s %s: %v\n%s", start, seg, err, out)
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) < 3 || !strings.Contains(lines[0], "desc: END_OF_RECOVERY tli 2; prev tli 1;") {

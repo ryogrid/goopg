@@ -122,6 +122,12 @@ var intervalFields = map[int32]string{
 // IsRowType is type_is_rowtype.
 func (c *Catalog) IsRowType(oid uint32) bool { return oid == RecordOID || c.IsComplex(oid) }
 
+// typeSchemaVisible reports a schema where a type is found without naming it:
+// one of the search path, or the temporary schema of the session.
+func (c *Catalog) typeSchemaVisible(schema string) bool {
+	return c.schemaPosition(schema) >= 0 || c.mem != nil && schema == c.mem.OwnTempSchema()
+}
+
 // FormatTypeBE is format_type_be: the schema is shown for types outside
 // search_path.
 func (c *Catalog) FormatTypeBE(oid uint32) string {
@@ -130,10 +136,10 @@ func (c *Catalog) FormatTypeBE(oid uint32) string {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
 			t = e
 		}
-		if t.Schema != "" && c.schemaPosition(t.Schema) >= 0 {
+		if t.Schema != "" && c.typeSchemaVisible(t.Schema) {
 			s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
 		}
-	} else if t != nil && t.Schema != "" && c.schemaPosition(t.Schema) >= 0 {
+	} else if t != nil && t.Schema != "" && c.typeSchemaVisible(t.Schema) {
 		s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
 	}
 	return s

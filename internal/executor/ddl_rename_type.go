@@ -89,7 +89,7 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		catalog.Track(im, op)
 		op.LeftType, op.RightType = r.spelling(op.LeftType), r.spelling(op.RightType)
 	}
-	for _, c := range im.ListCasts() {
+	for _, c := range im.ListCasts(db) {
 		catalog.Track(im, c)
 		c.SourceType, c.TargetType = r.spelling(c.SourceType), r.spelling(c.TargetType)
 	}

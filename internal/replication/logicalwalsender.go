@@ -106,6 +106,16 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		func(schema string) bool { return schema == "" || schema == "pg_catalog" || schema == "public" },
 		dbOidVar...), dbOidVar...)
 
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil {
+			history := s.cfg.WAL.DecodingHistory()
+			if err := history.Load(ctx, walDir, segSize, sl.RestartLSN); err != nil {
+				return s.writeStreamingError(w, errcodes.InternalError, err.Error())
+			}
+			snap.UseHistory(history)
+		}
+	}
+
 	// Adapter wraps each pgoutput message in a `'w'` CopyData
 	// frame so it lands on the wire in the shape the subscriber's
 	// LogicalReceiver consumes.
@@ -790,12 +800,12 @@ func (f *publicationFilter) CheckColumnLists(rel *xlog.RelationDef) error {
 		}
 		var cols []string
 		list, has := pub.Columns[q]
-		if !has && rel.Schema == "" {
-			list, has = pub.Columns["public."+rel.Name]
+		if !has {
+			list, has = pub.Columns["public."+q]
 		}
 		bySchema := false
 		for _, sch := range pub.Schemas {
-			if sch == rel.Schema || (rel.Schema == "" && sch == "public") {
+			if sch == memberSchema(rel.Schema) {
 				bySchema = true
 			}
 		}
@@ -836,18 +846,18 @@ func publicationCovers(pub *catalog.Publication, rel *xlog.RelationDef, q string
 		return true
 	}
 	for _, t := range pub.Tables {
-		if t == q {
+		if t = memberName(t); t == q {
 			return true
 		}
 		for _, anc := range rel.AncestorNames {
-			if t == anc {
+			if t == memberName(anc) {
 				return true
 			}
 		}
 	}
 	for _, sch := range pub.Schemas {
 		for _, rs := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-			if sch == rs || (rs == "" && sch == "public") {
+			if sch == memberSchema(rs) {
 				return true
 			}
 		}
@@ -877,7 +887,7 @@ func (f *publicationFilter) PublishAsAncestor(rel *xlog.RelationDef) (uint32, bo
 		if i < len(rel.AncestorSchemas) {
 			sch = rel.AncestorSchemas[i]
 		}
-		if f.viaRootTables[name] || f.viaRootSchemas[sch] {
+		if f.viaRootTables[memberName(name)] || f.viaRootSchemas[memberSchema(sch)] {
 			return rel.AncestorOIDs[i], true
 		}
 	}
@@ -894,7 +904,7 @@ func (f *publicationFilter) schemaFlags(rel *xlog.RelationDef) (allowFlags, bool
 	var out allowFlags
 	found := false
 	for _, sch := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-		if fl, ok := f.bySchema[sch]; ok {
+		if fl, ok := f.bySchema[memberSchema(sch)]; ok {
 			out = unionFlags(out, fl)
 			found = true
 		}
@@ -943,7 +953,7 @@ func (f *publicationFilter) Allows(rel *xlog.RelationDef, kind xlog.ChangeKind) 
 	// A partition of a published partitioned table (publish_via_partition_root
 	// = false: published as itself). M0149-0054b.
 	for _, anc := range rel.AncestorNames {
-		if flags, ok := f.byTable[anc]; ok && flags.allowsKind(kind) {
+		if flags, ok := f.byTable[memberName(anc)]; ok && flags.allowsKind(kind) {
 			return true
 		}
 	}
@@ -1094,7 +1104,7 @@ func buildPublicationFilterMissing(ps *catalog.PubSub, names []string, missing f
 				if out.viaRootTables == nil {
 					out.viaRootTables = map[string]bool{}
 				}
-				out.viaRootTables[q] = true
+				out.viaRootTables[memberName(q)] = true
 			}
 			for _, sch := range pub.Schemas {
 				if out.viaRootSchemas == nil {
@@ -1110,9 +1120,10 @@ func buildPublicationFilterMissing(ps *catalog.PubSub, names []string, missing f
 			k := sch
 			out.bySchema[k] = unionFlags(out.bySchema[k], flags)
 		}
-		for _, qname := range pub.Tables {
+		for _, member := range pub.Tables {
+			qname := memberName(member)
 			out.byTable[qname] = unionFlags(out.byTable[qname], flags)
-			if cols, ok := pub.Columns[qname]; ok {
+			if cols, ok := pub.Columns[member]; ok {
 				if out.colLists == nil {
 					out.colLists = map[string][]string{}
 				}
@@ -1233,14 +1244,25 @@ func unionFlags(a, b allowFlags) allowFlags {
 	}
 }
 
-// relQualifiedName renders a wal.RelationDef the same way
-// catalog.PubSub stores publication-table names ("schema.name")
-// so the lookup is byte-equal.
+// relQualifiedName is the name of rel as the filter compares it (memberName).
 func relQualifiedName(rel *xlog.RelationDef) string {
 	if rel.Schema == "" {
 		return rel.Name
 	}
-	return rel.Schema + "." + rel.Name
+	return memberName(rel.Schema + "." + rel.Name)
+}
+
+// memberName is the common form of the name of a publication's table: the schema
+// public is left out. A catalog entry made since the start of the server has no
+// name for that schema, one that was read at the start has, and the definitions
+// from the WAL may have either.
+func memberName(qname string) string { return strings.TrimPrefix(qname, "public.") }
+
+func memberSchema(name string) string {
+	if name == "" {
+		return "public"
+	}
+	return name
 }
 
 // splitPublicationNames parses the `publication_names` option

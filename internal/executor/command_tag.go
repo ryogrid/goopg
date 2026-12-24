@@ -171,6 +171,9 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 	case *parser.DropFunctionStmt:
 		return "DROP FUNCTION", true
 	case *parser.DropProcedureStmt:
+		if v.ObjKind == "routine" {
+			return "DROP ROUTINE", true
+		}
 		return "DROP PROCEDURE", true
 	case *parser.CreateTriggerStmt:
 		return "CREATE TRIGGER", true
