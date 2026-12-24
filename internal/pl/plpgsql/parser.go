@@ -136,12 +136,16 @@ func (p *bodyParser) identStartsAssignment() bool {
 	if p.idx+1 >= len(p.tokens) {
 		return true // let parseAssign report the truncated statement
 	}
-	n := p.tokens[p.idx+1]
-	switch n.Value {
-	case "=", ":=", "[", ".":
-		return true
+	return assigns(p.tokens[p.idx+1]) || p.tokens[p.idx+1].Kind == parser.TokenSymbol && p.tokens[p.idx+1].Value == "."
+}
+
+// assigns tells whether t, after a name, begins the rest of an assignment. A literal
+// '[' has the same value.
+func assigns(t parser.Token) bool {
+	if t.Kind != parser.TokenSymbol && t.Kind != parser.TokenOperator {
+		return false
 	}
-	return false
+	return t.Value == "=" || t.Value == ":=" || t.Value == "["
 }
 
 // peek returns the token n positions after the current one (EOF past the end).
@@ -387,7 +391,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 	// IDENTIFIER_LOOKUP_DECLARE/statement-start rule) before treating it as
 	// a statement keyword. Checked first so RETURN/EXIT/... do not claim it.
 	// M0095-0004i8.
-	case t.Kind == parser.TokenKeyword && p.isPLVarNameToken(t) && (p.peek(1).Value == ":=" || p.peek(1).Value == "=" || p.peek(1).Value == "["):
+	case t.Kind == parser.TokenKeyword && p.isPLVarNameToken(t) && assigns(p.peek(1)):
 		return p.parseAssign()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwReturn:
 		return p.parseReturn()
@@ -471,6 +475,8 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		return p.parseSQLStmt()
 	// GET [CURRENT | STACKED] DIAGNOSTICS … (pl_gram.y stmt_getdiag).
 	// M0146-0081.
+	case isWord(t, "foreach"):
+		return p.parseForeach()
 	case t.Kind == parser.TokenIdent && strings.EqualFold(t.Value, "get") && !p.identStartsAssignment():
 		return p.parseGetDiag()
 	case t.Kind == parser.TokenIdent:
@@ -801,7 +807,7 @@ func (p *bodyParser) parseGetDiag() (*GetDiagStmt, error) {
 			return nil, p.errAtCur("syntax error at or near %q", target.Value)
 		}
 		p.advance()
-		if op := p.cur(); op.Value != "=" && op.Value != ":=" {
+		if op := p.cur(); !assigns(op) || op.Value == "[" {
 			return nil, p.errAtCur("syntax error at or near %q", op.Value)
 		}
 		p.advance()
@@ -1075,7 +1081,7 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 	isAssign := false
 	if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
 		isAssign = true
-	} else if p.cur().Value == "=" {
+	} else if t := p.cur(); assigns(t) && t.Value == "=" {
 		// The lexer emits '=' as TokenOperator; accept both to be safe.
 		isAssign = true
 	}

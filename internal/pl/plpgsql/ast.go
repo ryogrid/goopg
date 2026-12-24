@@ -366,3 +366,15 @@ type RaiseOption struct {
 
 func (r *RaiseStmt) Pos() int          { return r.pos }
 func (r *RaiseStmt) plpgsqlStmtNode() {}
+
+// ForeachStmt is `FOREACH target [, ...] [SLICE n] IN ARRAY expression LOOP ... END LOOP`.
+type ForeachStmt struct {
+	pos     int
+	Targets []string
+	Slice   int
+	Array   parser.Expr
+	Body    []Stmt
+}
+
+func (f *ForeachStmt) Pos() int         { return f.pos }
+func (f *ForeachStmt) plpgsqlStmtNode() {}

@@ -1888,6 +1888,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 		}
 
+	case *plpgsql.ForeachStmt:
+		return executeForeach(s, r, frame, ctx)
+
 	case *plpgsql.ForStmt:
 		lower, err := evalPLpgSQLExpr(s.Lower, frame, ctx)
 		if err != nil {
@@ -1944,8 +1947,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 		}()
 
+		looped := false // the loop sets FOUND when it ends
 		if s.Reverse {
 			for i := l; i >= u; i -= stepVal {
+				looped = true
 				frame.values[idx] = Datum{Kind: KindInt, Int: i}
 				res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
 				if err != nil {
@@ -1955,7 +1960,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					return res, flow, nil
 				}
 				if flow == flowExit {
-					return Datum{}, flowNone, nil
+					break
 				}
 				if flow == flowContinue {
 					continue
@@ -1963,6 +1968,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 		} else {
 			for i := l; i <= u; i += stepVal {
+				looped = true
 				frame.values[idx] = Datum{Kind: KindInt, Int: i}
 				res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
 				if err != nil {
@@ -1972,13 +1978,14 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					return res, flow, nil
 				}
 				if flow == flowExit {
-					return Datum{}, flowNone, nil
+					break
 				}
 				if flow == flowContinue {
 					continue
 				}
 			}
 		}
+		frame.found = looped
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.PerformStmt:
@@ -2636,6 +2643,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				break
 			}
 		}
+		frame.found = len(collected) > 0
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.Block:
