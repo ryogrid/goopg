@@ -62,6 +62,11 @@ vacuum analyze l1; vacuum analyze l2; analyze m1; analyze m2;`
 		`select count(*), sum(x.a) from m1 x join m1 y using (a) where exists (select 1 from m2 where m2.a = x.a and m2.b = y.b) and not exists (select 1 from m2 where m2.c = x.c and m2.a = y.a);`,
 		`set work_mem = '64kB'; ` + agg + `not exists (select 1 from m2 where m2.a = m1.a and m2.b < m1.b);`,
 		`set work_mem = '64kB'; ` + agg + `exists (select 1 from m2 where m2.b = m1.b and m2.a = m1.b + m1.a);`,
+		// A method that is switched off makes no path; the nested loop is left.
+		`set enable_mergejoin = off; explain (costs off) select count(*) from m1 join m2 using (a);`,
+		`set enable_mergejoin = off; explain (costs off) select count(*) from m1 full join m2 using (a);`,
+		`set enable_mergejoin = off; ` + agg + `a not in (select a from m2 where a is not null);`,
+		`set enable_mergejoin = off; ` + agg + `exists (select 1 from m2 where m2.a = m1.a);`,
 	} {
 		if got, want := joinSemanticsAnswer(g, merge+q), joinSemanticsAnswer(pg, merge+q); got != want {
 			t.Errorf("%s\ngoopg:\n%s\nPG 18.3:\n%s", q, got, want)

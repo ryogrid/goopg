@@ -655,6 +655,9 @@ type resolveContext struct {
 	// range table, for foreign scans (annotateForeignLeaves).
 	foreignNeed  *foreignNeed
 	foreignRTLen int
+	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
+	foreignBodies []foreignRTBody
+
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
 	// to the body context it was resolved in (M0146-0028f). The jointree

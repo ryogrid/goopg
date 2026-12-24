@@ -202,8 +202,9 @@ func foreignInputOf(n Node) *upperInput {
 	case *Sort:
 		return through(x.Child, func(c Node) Node { return c })
 	case *Filter:
-		if b, ok := x.Predicate.(*BooleanConst); !ok || !b.Value {
-			return nil
+		_, onScan := x.Child.(*ForeignScan)
+		if b, ok := x.Predicate.(*BooleanConst); !(ok && b.Value) && !(x.LeafLocal && onScan) {
+			return nil // the relation knows its own local conditions
 		}
 		return through(x.Child, func(c Node) Node { return c })
 	case *Project:
@@ -472,6 +473,11 @@ func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat c
 			return out, err
 		}
 	}
+	if q.agg == nil && simple && q.sort != nil {
+		if out, err := q.pushSort(below, keys, cat); out != nil || err != nil {
+			return out, err
+		}
+	}
 	return proj, pushForeignGroupingBelow(proj, keys, cat)
 }
 
@@ -497,6 +503,73 @@ func (f *FdwFinal) shippable() bool {
 	return (f.Limit == nil || onlyInitPlans(f.Limit)) && (f.Offset == nil || onlyInitPlans(f.Offset))
 }
 
+// moveSortKeys brings the sort keys of f from the columns of the node to the
+// coordinates of the relation.
+func (in *upperInput) moveSortKeys(f *FdwFinal) bool {
+	for i := range f.SortKeys {
+		moved, ok := replaceColumns(f.SortKeys[i].Expr, in.cols)
+		if ok && in.ctx.Join == nil {
+			moved, ok = shiftColumns(moved, in.ctx.Offset)
+		}
+		if !ok {
+			return false
+		}
+		f.SortKeys[i].Expr = moved
+	}
+	return true
+}
+
+// pushSort is the path in the order of ORDER BY for joins that no search made
+// (pushForeignSubqueries); the search offers it for its own.
+func (q *foreignStage) pushSort(below Node, keys []SortKey, cat catalog.Catalog) (*Project, error) {
+	in := foreignInputOf(below)
+	if in == nil || in.ctx.Join == nil || in.ctx.search != nil || q.locks {
+		return nil, nil
+	}
+	c := in.ctx
+	r, ok := c.Scan.Routine.(FdwUpperRoutine)
+	limit := q.final(keys, true)
+	f := &FdwFinal{Sort: true, SortKeys: limit.SortKeys}
+	if !ok || !in.moveSortKeys(f) {
+		return nil, nil
+	}
+	best, err := r.GetForeignFinalPath(c, f)
+	if best == nil || err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	// Both are paths of the join. A sorted one that costs about the same removes
+	// the other there.
+	sorted, plain := *best, *c.Rel.CheapestTotal
+	sorted.Pathkeys, plain.Pathkeys = f.SortKeys, nil
+	join := newRelOptInfo(1, best.Rows, 0)
+	addPath(join, &plain, "foreign")
+	addPath(join, &sorted, "foreign")
+	whole := *best
+	pc := limit.limited(PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows})
+	whole.Rows, whole.Cost = pc.PlanRows, Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
+	if slices.Contains(join.Pathlist, &plain) && !cheaperThan(&whole, limit.limited(upperInputPathCost(q.sort))) {
+		return nil, nil
+	}
+	scan, quals, err := c.plan(best)
+	if err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	stampPlanCost(scan, best)
+	var n Node = scan
+	if len(quals) > 0 {
+		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(quals), LeafLocal: true}
+		stampPlanCost(n, best)
+	}
+	n = in.rebuild(n)
+	if q.limit != nil {
+		l := *q.limit
+		l.Child = n
+		stampPlanCost(&l, &whole)
+		n = &l
+	}
+	return q.over(n), nil
+}
+
 // pushLimit is add_foreign_final_paths for a query without grouping. The order
 // is part of the paths of the relation already.
 func (q *foreignStage) pushLimit(below Node, keys []SortKey, ordered bool, cat catalog.Catalog) (*Project, error) {
@@ -510,20 +583,8 @@ func (q *foreignStage) pushLimit(below Node, keys []SortKey, ordered bool, cat c
 		return nil, nil
 	}
 	f := q.final(keys, ordered)
-	if !f.shippable() {
+	if !f.shippable() || !in.moveSortKeys(f) {
 		return nil, nil
-	}
-	for i := range f.SortKeys {
-		moved, ok := replaceColumns(f.SortKeys[i].Expr, in.cols)
-		if !ok {
-			return nil, nil
-		}
-		if c.Join == nil {
-			if moved, ok = shiftColumns(moved, c.Offset); !ok {
-				return nil, nil
-			}
-		}
-		f.SortKeys[i].Expr = moved
 	}
 	best, err := r.GetForeignFinalPath(c, f)
 	if best == nil || err != nil {

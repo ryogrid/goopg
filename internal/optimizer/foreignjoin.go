@@ -121,6 +121,9 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		j.Type = sj.Jointype
 		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
 			relsSubset(sj.MinLefthand, outer.Relids) && relsSubset(sj.MinRighthand, inner.Relids)
+		if j.Type == parser.JoinSemi && s.classReadAbove(inner.Relids, joinrel.Relids) {
+			usable = false
+		}
 	}
 	var plain, implied, onEqual []Expr
 	for _, ri := range clauses {
@@ -182,6 +185,37 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		return noteFdwError(c.Env.Cat, err)
 	}
 	return nil
+}
+
+// classReadAbove is what semijoin_target_ok finds for equivalence classes: a join
+// above joinrel can compare any member of a class, so a column of inner that is
+// in one with a relation outside joinrel is in the reltarget of joinrel
+// (generate_base_implied_equalities).
+func (s *searchCtx) classReadAbove(inner, joinrel RelSet) bool {
+	classes := map[int]RelSet{}
+	sides := func(yield func(id int, side RelSet)) {
+		for _, ri := range s.clauses.all {
+			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+				continue
+			}
+			yield(ri.ecID, ri.leftRelids)
+			yield(ri.ecID, ri.rightRelids)
+		}
+	}
+	sides(func(id int, side RelSet) {
+		if relsSubset(side, inner) {
+			classes[id] |= side
+		}
+	})
+	above := false
+	sides(func(id int, side RelSet) {
+		if in := classes[id]; in != 0 && !relsSubset(side, joinrel) {
+			// The clause of an outer join makes its sides no members of one class.
+			_, sameSide := s.nullableSidesOf(side | in)
+			above = above || sameSide
+		}
+	})
+	return above
 }
 
 // derivedEquality writes an equality of an equivalence class with the outer side

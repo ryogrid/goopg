@@ -132,3 +132,17 @@ SELECT x.id, (SELECT max(b) FROM loc ORDER BY max(b) || x.b) FROM t1 x JOIN t2 y
 SELECT x.id, (SELECT sum(l.a) OVER (PARTITION BY x.a) FROM loc l LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
 SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1
+# the outputs of subqueries under an outer join
+\plan SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id
+SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id
+SELECT s.w, x.id FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id AND s.a > 0 WHERE s.c IS NULL OR s.c < 'c1'
+SELECT x.id, (SELECT max(l.b) FROM loc l WHERE l.a = s.w) FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id
+SELECT x.id, s FROM t1 x LEFT JOIN (SELECT id, w FROM t2) s ON x.id = s.id WHERE x.id < 5
+SELECT x.id FROM t1 x LEFT JOIN (SELECT id, w FROM t2) s ON x.id = s.id WHERE odd(s.w) OR s.w IS NULL
+SELECT count(*), sum(w) FROM t1 x LEFT JOIN (SELECT id AS k, a AS l, w FROM t2) s ON x.id = s.k
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id ORDER BY s.w DESC, x.id
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id WHERE s.w IS NULL OR s.w > random() - 1 ORDER BY s.w NULLS FIRST, x.id
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id WHERE s.w IS NULL OR s.w > random() - 1 ORDER BY s.w, x.id OFFSET 1 LIMIT 4
+# a semi join that a join above needs the inner columns of
+\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5
