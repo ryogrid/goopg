@@ -1,0 +1,10 @@
+CREATE SCHEMA r;
+CREATE TABLE r.f2 (v text, id int, k int, n numeric);
+CREATE TABLE r.f4 (id int, k int, v text, n numeric);
+CREATE TABLE r.ic (c text, b int, a int);
+INSERT INTO r.f2 SELECT 'v' || g, g, g % 40, g * 1.5 FROM generate_series(0, 79) g WHERE g % 40 BETWEEN 10 AND 19;
+INSERT INTO r.f4 SELECT g, g % 40, 'v' || g, g * 1.5 FROM generate_series(0, 79) g WHERE g % 40 >= 30;
+INSERT INTO r.ic VALUES ('x', 10, 1), ('y', 30, 3);
+ANALYZE;
+CREATE TABLE r.big2 (k int, a int);
+INSERT INTO r.big2 VALUES (2, 20), (2, 5000);

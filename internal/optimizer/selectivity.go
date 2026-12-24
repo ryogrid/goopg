@@ -234,6 +234,9 @@ func inListMergeSelectivity(e *InExpr, elemSel func(Expr) float64) float64 {
 // `operand <op> element`, so it is by construction what the same comparison
 // gets when written out (sibling agreement with `expr = const`).
 func inListExprSelectivity(e *InExpr, child Node) float64 {
+	if sel, ok := ctidArraySelectivity(e, child); ok {
+		return sel
+	}
 	op := e.AnyOp
 	if op == 0 {
 		op = parser.OpEq
@@ -382,6 +385,11 @@ func uniqueColumnTuples(idx int, child Node) (float64, bool) {
 // clause in PG, priced by eqjoinsel rather than eqsel, and this function must
 // not reach it through clauseSelectivity.
 func uniqueEqSelectivity(left, right Expr, child Node) (float64, bool) {
+	_, lCtid := left.(*CTIDExpr)
+	_, rCtid := right.(*CTIDExpr)
+	if lCtid != rCtid {
+		return ctidSelectivity(child)
+	}
 	_, lCol := left.(*ColumnRef)
 	_, rCol := right.(*ColumnRef)
 	if lCol == rCol {

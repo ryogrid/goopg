@@ -744,6 +744,12 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 			ci = emitHashNodeLine(rows, "Result", ci, c, showCosts, nil)
 			emitSRFResultOutput(rows, c, ci, opts, reg)
 		}
+		if out, ok := treeResultOutput(n, c, reg); ok {
+			ci = emitHashNodeLine(rows, "Result", ci, c, showCosts, nil)
+			if opts.Verbose {
+				*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", ci*2) + "Output: " + strings.Join(out, ", "))})
+			}
+		}
 		restore := reg.enterParamInner(n, c)
 		walkPlanFiltered(c, ci, rows, opts, nil, nil, reg)
 		restore()
@@ -1466,7 +1472,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			wantRel, wantName = 0, ""
 			depth--
 			continue
-		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 			// M0146-0005bz: the chase ends at the relation: the column
 			// renders as that relation's own, qualified the way the scan
 			// names it (PG's `customer.c_last_name` where goopg printed the
@@ -1995,6 +2001,8 @@ func scanNodeTable(n optimizer.Node) *catalog.Table {
 		return t.Table
 	case *optimizer.BitmapHeapScan:
 		return t.Table
+	case *optimizer.TidScan:
+		return t.Table
 	case *optimizer.ForeignScan:
 		return t.Table
 	}
@@ -2148,7 +2156,12 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 	keyExpr := p.GroupExprs[gi]
 	if p.Mode == optimizer.AggModeFinal {
 		if partial := partialAggregateBelow(p.Child); finalizeGroupPairs(p, partial, gi) {
-			return aggGroupKeyText(partial, gi, reg, qualify)
+			s := aggGroupKeyText(partial, gi, reg, qualify)
+			_, column := partial.GroupExprs[gi].(*optimizer.ColumnRef)
+			if !column && keyChildPassesThrough(p.Child) && !keyChildPassesThrough(partial.Child) {
+				s = forceParen(s) // the Partial computes it
+			}
+			return s
 		}
 	}
 	if _, ok := keyExpr.(*optimizer.ColumnRef); ok {
@@ -2206,6 +2219,8 @@ func partialAggregateBelow(n optimizer.Node) *optimizer.Aggregate {
 			n = x.Child
 		case *optimizer.IncrementalSort:
 			n = x.Child
+		case *optimizer.SetOp: // the partitions, grouped partially
+			n = x.Left
 		default:
 			return nil
 		}
@@ -3286,6 +3301,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if filt != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(filt, reg, qualify))})
 		}
+	case *optimizer.TidScan:
+		cond := qualifyForeignColumns(p.TidQual(), p, reg)
+		*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		if attachedFilter != nil {
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
+		}
 	case *optimizer.IndexOnlyScan:
 		// S6 min/max rewrite: the IOS's residual `col IS NOT NULL` qual is
 		// stored in Cond (it cannot be pushed into the btree probe) and
@@ -3360,7 +3381,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 		})
 		if attachedFilter != nil {
-			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + wrapParen(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + parenUnlessCall(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
 		}
 	case *optimizer.NestedLoopIndexJoin:
 		// The NLI's residual predicate (conjuncts the index probe does not
@@ -3416,6 +3437,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// REPEATABLE only when the clause carried one.
 		if p.TableSample != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sampling: " + formatTableSample(p.TableSample, reg, qualify))})
+		}
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
 		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
@@ -4685,18 +4709,25 @@ func isLiteralOneTimeFilterConst(e optimizer.Expr) bool {
 	return false
 }
 
-// wrapParen wraps s in parentheses unless it already is parenthesised.
 // qualText renders a plan qual as show_qual prints it: a bare column (a
-// boolean Var qual, `Filter: a`) carries no parentheses; any other
-// expression is wrapped (wrapParen). M0148-0001c3a5 (d).
+// boolean Var qual, `Filter: a`), a function call, a CASE and a cast carry no
+// parentheses; any other expression is wrapped (wrapParen). M0148-0001c3a5 (d).
 func qualText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	switch e.(type) {
-	case *optimizer.ColumnRef, *optimizer.CaseExpr:
+	case *optimizer.ColumnRef, *optimizer.CaseExpr, *optimizer.CastExpr:
 		return formatExprQual(e, reg, qualify)
 	}
-	return wrapParen(formatExprQual(e, reg, qualify))
+	return parenUnlessCall(formatExprQual(e, reg, qualify))
 }
 
+func parenUnlessCall(text string) string {
+	if i := strings.IndexByte(text, '('); i > 0 && !strings.ContainsAny(text[:i], " :") && parenBalancedInside(text[i:]) {
+		return text // a function call
+	}
+	return wrapParen(text)
+}
+
+// wrapParen wraps s in parentheses unless it already is parenthesised.
 func wrapParen(s string) string {
 	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
 		// Heuristic: avoid double-wrap when the whole expression
@@ -4861,6 +4892,8 @@ type subPlanReg struct {
 	// (one with quals), named `alias.col`: always qualified, since a plan
 	// holding a subquery RTE has more than one range-table entry.
 	boundaryKeyName map[*optimizer.ColumnRef]string
+	// target is the first member of the target while a RETURNING list is printed.
+	target string
 	planID       map[optimizer.Node]int
 	hashedPlanID map[optimizer.Node]int
 	lastID       int
@@ -5038,7 +5071,7 @@ func execParamOwnerChildren(n optimizer.Node) (children []optimizer.Node, recogn
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
 		*optimizer.SubqueryScan,
-		*optimizer.BitmapHeapScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan:
 		return nil, true
 
 	// Audited explicit query / DML scope boundaries. They are recognized so
@@ -5898,8 +5931,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && !x.Explicit && reg != nil && reg.isEnum != nil && reg.isEnum(x.TargetType) {
 			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType)
 		}
-		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && strings.EqualFold(x.TargetType, "name") {
-			return quoteLiteral(sc.Value) + "::name"
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr {
+			switch t := strings.ToLower(x.TargetType); t {
+			case "name", "tid", "tid[]":
+				return quoteLiteral(sc.Value) + "::" + t
+			}
 		}
 		// A literal cast to money is a money Const upstream, printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
@@ -6168,8 +6204,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "ROW(" + strings.Join(elems, ", ") + ")"
 	case *optimizer.TableOidExpr:
+		if reg != nil && reg.target != "" && x.SourceTableIdx == 1 {
+			return reg.target + ".tableoid"
+		}
 		return "tableoid"
 	case *optimizer.CTIDExpr:
+		if reg != nil && reg.target != "" {
+			return reg.target + ".ctid"
+		}
 		return "ctid"
 	case *optimizer.MergeActionExpr:
 		return "merge_action()"
@@ -7455,6 +7497,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return names
 	}
 	qualify := reg.names().qualifyTlist()
+	if txt, ok := treeReturningOutput(n, reg, qualify); ok {
+		return txt
+	}
 	if txt, ok := foreignGroupingOutput(n, reg, qualify); ok {
 		return txt
 	}
@@ -8231,6 +8276,12 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			ci = emitHashNodeLine(rows, "Result", ci, c, showCostsA, hashInputStats(c, stats))
 			emitSRFResultOutput(rows, c, ci, opts, reg)
 		}
+		if out, ok := treeResultOutput(n, c, reg); ok {
+			ci = emitHashNodeLine(rows, "Result", ci, c, showCostsA, hashInputStats(c, stats))
+			if opts.Verbose {
+				*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", ci*2) + "Output: " + strings.Join(out, ", "))})
+			}
+		}
 		restore := reg.enterParamInner(n, c)
 		walkPlanAnalyzeFiltered(c, ci, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 		restore()
@@ -8760,6 +8811,16 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), tname, explainIdent(p.Alias))
 		}
 		return parallelPrefix + seqScanLabel(p) + " on " + tname
+	case *optimizer.TidScan:
+		dname := nm.disambiguatedName(n)
+		if dname == "" {
+			dname = p.Alias
+		}
+		if tname := schemaQualify(explainRelName(p.Table, true)); dname == "" || dname == strings.ToLower(p.Table.Name) {
+			return "Tid Scan on " + tname
+		} else {
+			return "Tid Scan on " + tname + " " + explainIdent(dname)
+		}
 	case *optimizer.IndexScan:
 		// C-19c: "Parallel " prefix, same rule and same source as the SeqScan
 		// and IndexOnlyScan arms — the flag stampParallelScan set, never
@@ -8808,9 +8869,9 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 	case *optimizer.Insert:
 		return foreignModifyLabel(p.Foreign, "Insert on "+schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.Update:
-		return foreignModifyLabel(p.Foreign, "Update on "+schemaQualify(explainRelName(p.Table, true)))
+		return foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree))
 	case *optimizer.Delete:
-		return foreignModifyLabel(p.Foreign, "Delete on "+schemaQualify(explainRelName(p.Table, true)))
+		return foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree))
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
@@ -9099,9 +9160,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 	case *optimizer.Insert:
 		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Insert on %s", explainRelName(p.Table, verbose)))
 	case *optimizer.Update:
-		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Update on %s", explainRelName(p.Table, verbose)))
+		return foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree))
 	case *optimizer.Delete:
-		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Delete on %s", explainRelName(p.Table, verbose)))
+		return foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree))
 	case *optimizer.DDL:
 		return fmt.Sprintf("DDL %T", p.Stmt)
 	case *optimizer.Transaction:
@@ -9199,6 +9260,14 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return label + explainRelName(p.Table, verbose) + " " + p.Alias
 		}
 		return label + explainRelName(p.Table, verbose)
+	case *optimizer.TidScan:
+		if dname := nm.disambiguatedName(n); dname != "" {
+			return "Tid Scan on " + scanTargetRef(explainRelName(p.Table, verbose), dname)
+		}
+		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+			return "Tid Scan on " + explainRelName(p.Table, verbose) + " " + explainIdent(p.Alias)
+		}
+		return "Tid Scan on " + explainRelName(p.Table, verbose)
 	case *optimizer.BitmapIndexScan:
 		// PG names the INDEX here, not the table.
 		if p.Index == nil {
@@ -9489,11 +9558,13 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 	if len(p.PartitionwiseParents) == 1 {
 		rtid = p.PartitionwiseParents[0].RTID
 	}
-	if rtid == 0 || p.SubpartitionMerge {
+	joined := len(p.PartitionwiseParents) > 1
+	if rtid == 0 && !joined || p.SubpartitionMerge {
 		return nil, false
 	}
 	name := ""
-	if nm := reg.names(); nm != nil {
+	nm := reg.names()
+	if nm != nil {
 		name = nm.bySource[rtid]
 	}
 	full := make([]string, 0, len(p.MergeKeys))
@@ -9501,6 +9572,14 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 		col, ok := k.Expr.(*optimizer.ColumnRef)
 		if !ok {
 			return nil, false
+		}
+		if joined { // each column is one of a parent
+			s := nm.resolvedColumn(p, col.Index, false)
+			if s == "" {
+				return nil, false
+			}
+			full = append(full, s+sortOrderSuffix(k))
+			continue
 		}
 		s := col.Name
 		if qualify && name != "" {
@@ -9600,20 +9679,12 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 		return []optimizer.Node{p.Source}
 	case *optimizer.Update:
 		out := make([]optimizer.Node, 0, 1+len(p.FromScans))
-		if p.Tree != nil {
-			out = append(out, p.Tree.Scan(p.Child)...)
-		} else {
-			out = append(out, p.Child)
-		}
+		out = append(out, p.Child)
 		out = append(out, p.FromScans...)
 		return out
 	case *optimizer.Delete:
 		out := make([]optimizer.Node, 0, 1+len(p.UsingScans))
-		if p.Tree != nil {
-			out = append(out, p.Tree.Scan(p.Child)...)
-		} else {
-			out = append(out, p.Child)
-		}
+		out = append(out, p.Child)
 		out = append(out, p.UsingScans...)
 		return out
 	case *optimizer.CTEScan:
@@ -9737,6 +9808,9 @@ func seqScanLabel(p *optimizer.SeqScan) string {
 	if p.TableSample != nil {
 		return "Sample Scan"
 	}
+	if p.CurrentOf != "" {
+		return "Tid Scan"
+	}
 	return "Seq Scan"
 }
 
@@ -9841,8 +9915,8 @@ func scanTargetRef(rel, ref string) string {
 	if rel == "" || strings.EqualFold(rel, ref) {
 		return ref
 	}
-	if strings.HasSuffix(rel, "."+ref) { // VERBOSE shows the schema too
-		return rel
+	if strings.HasSuffix(rel, "."+ref) {
+		return rel // refname and objectname are equal
 	}
 	return rel + " " + ref
 }
@@ -10034,7 +10108,7 @@ func partialAggPrefix(agg *optimizer.Aggregate, i int) string {
 // targetlists, so ok is false for them and the schema names stand.
 func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan,
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
 		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 	default:
 		return nil, false
@@ -10128,7 +10202,7 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 // other shape, keeping the schema names.
 func explainAppendMemberOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 	default:
 		return nil, false
 	}

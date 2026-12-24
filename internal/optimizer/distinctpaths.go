@@ -84,6 +84,7 @@ func createDistinctPaths(u *upperRels, distinctNode *Distinct, cat catalog.Catal
 	}
 
 	addDistinctPaths(distinctRel, seed, distinctNode, child, cp, ps)
+	addPresortedDistinctPaths(distinctRel, inputRows, distinctNode, cp)
 	// M0146-0005bf: create_partial_distinct_paths dedups
 	// `input_rel->cheapest_partial_path` (planner.c:4897-4930), priced at
 	// that path's own per-worker cost — the aggregate split's M0146-0005ap
@@ -266,6 +267,48 @@ func addDistinctPaths(distinctRel *RelOptInfo, seed *Path, distinctNode *Distinc
 	hashed, unique := distinctCandidates(distinctRel, seed, distinctNode, child, cp, ps)
 	addPath(distinctRel, hashed, distinctHashedProducer)
 	addPath(distinctRel, unique, distinctUniqueProducer)
+}
+
+// addPresortedDistinctPaths adds a Unique over each path of the input that comes
+// in the order of the DISTINCT keys, or in a part of it (make_ordered_path). The
+// keys are not reordered to fit a path (enable_distinct_reordering).
+func addPresortedDistinctPaths(rel *RelOptInfo, inputRows float64, distinctNode *Distinct, cp costParams) {
+	child := distinctNode.Child
+	input := searchedJoinInputRelOf(child)
+	keys := distinctAllColKeys(child)
+	if input == nil || len(keys) == 0 {
+		return
+	}
+	if len(distinctNode.SortKeys) == len(keys) {
+		keys = distinctNode.SortKeys
+	}
+	want := pathkeysForSortKeys(keys)
+	have := validatedSearchCandidateKeys(input.Pathlist, child.Output())
+	for i, p := range input.Pathlist {
+		if p == nil || p.RequiredOuter != 0 {
+			continue
+		}
+		contained, common := input.usefulKeys.countContainedIn(have[i], want)
+		if !contained && (common == 0 || !cp.enableIncrementalSort) {
+			continue
+		}
+		n := searchedCandidateInput(child, p)
+		if n == nil {
+			continue
+		}
+		in := newPrebuiltPath(rel, n)
+		in.Rows, in.Cost, in.Pathkeys = inputRows, p.Cost, have[i]
+		in.DisabledNodes, in.disabledBelow = p.DisabledNodes, true
+		if !contained {
+			in = incrementalSortPathOver(rel, in, child, want, common, cp, -1)
+		}
+		addPath(rel, &Path{
+			Kind: PathDistinct, Distinct: distinctNode, Unique: true,
+			Rel: rel, Rows: rel.Rows, DisabledNodes: in.DisabledNodes,
+			Cost:     uniquePathCost(in.Cost.Startup, in.Cost.Total, inputRows, len(keys), cp),
+			Pathkeys: want, Children: []*Path{in},
+		}, distinctUniqueProducer)
+	}
 }
 
 // addUnionDistinctPaths is the same pair for a UNION (distinct), in

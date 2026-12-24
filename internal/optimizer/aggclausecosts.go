@@ -191,9 +191,9 @@ func aggArgTypeName(t catalog.Type) string {
 		return ""
 	}
 	if t.IsArray {
-		return t.Name + "[]"
+		return normalizePushTypeName(t.Name) + "[]"
 	}
-	return t.Name
+	return normalizePushTypeName(t.Name)
 }
 
 // sameAggArgs is the argument half of find_compatible_agg /

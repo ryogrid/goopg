@@ -106,7 +106,7 @@ func (c *CopyFromExecutor) beginForeignRoute() {
 		return
 	}
 	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, 0, nil); r != nil {
-		r.context, r.hold, r.single = c.copyError, true, r.captures || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
+		r.context, r.hold, r.single = c.copyError, true, r.captures || c.plan.WhereVolatile || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
 		c.route = &foreignCopyRoute{foreignRouter: r, after: &c.after}
 	}
 }
@@ -120,27 +120,23 @@ func (r *foreignCopyRoute) queued(f func() error) error {
 }
 
 // store reports whether row belongs to a foreign partition, and takes it then.
-func (r *foreignCopyRoute) store(row Row, length int, localTrigger bool) (bool, error) {
+func (r *foreignCopyRoute) store(row Row, length int) (bool, error) {
 	leaf, err := r.foreignLeafFor(row)
 	if err != nil {
 		return false, err
 	}
-	err = r.queued(func() error {
-		switch {
-		case leaf != nil:
-			if r.held, r.size = r.held+1, r.size+length; r.held > copyMaxBufferedTuples || r.size > copyMaxBufferedBytes {
-				r.held, r.size = 1, length
-				if err := r.flush(); err != nil {
-					return err
-				}
+	if leaf == nil {
+		return false, nil
+	}
+	return true, r.queued(func() error {
+		if r.held, r.size = r.held+1, r.size+length; r.held > copyMaxBufferedTuples || r.size > copyMaxBufferedBytes {
+			r.held, r.size = 1, length
+			if err := r.flush(); err != nil {
+				return err
 			}
-			return r.insert(leaf, row, nil)
-		case localTrigger:
-			return r.flush()
 		}
-		return nil
+		return r.insert(leaf, row, nil)
 	})
-	return leaf != nil, err
 }
 
 func (r *foreignCopyRoute) finish() (int64, error) {

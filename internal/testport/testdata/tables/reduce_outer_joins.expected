@@ -1,0 +1,317 @@
+-- Conditions that need a column not to be NULL make an outer join an inner one
+-- (find_nonnullable_rels), others must not.
+SET enable_hashjoin = off;
+SET
+SET enable_mergejoin = off;
+SET
+SET max_parallel_workers_per_gather = 0;
+SET
+CREATE TABLE a (x int, t text);
+CREATE TABLE
+CREATE TABLE b (x int, y int, t text, f bool);
+CREATE TABLE
+INSERT INTO a VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+INSERT 0 4
+INSERT INTO b VALUES (1, 1, 'ab', true), (2, NULL, 'b', false), (3, 3, NULL, NULL);
+INSERT 0 3
+CREATE FUNCTION strictf(int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 > 0';
+CREATE FUNCTION
+CREATE FUNCTION laxf(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 IS NULL; END';
+CREATE FUNCTION
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y IN (1, 2);
+                      QUERY PLAN                      
+------------------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: (y = ANY ('{1,2}'::integer[]))
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y NOT IN (1, 2);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: (y <> ALL ('{1,2}'::integer[]))
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR b.y > 2 OR b.t LIKE 'b%';
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: ((y = 1) OR (y > 2) OR (t ~~ 'b%'::text))
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR a.x > 2;
+             QUERY PLAN             
+------------------------------------
+ Nested Loop Left Join
+   Join Filter: (a.x = b.x)
+   Filter: ((b.y = 1) OR (a.x > 2))
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.t NOT LIKE 'b%';
+                QUERY PLAN                
+------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: (t !~~ 'b%'::text)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.f;
+         QUERY PLAN         
+----------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: f
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE NOT b.f;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: (NOT f)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.f IS FALSE;
+             QUERY PLAN             
+------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: (f IS FALSE)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT UNKNOWN;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+               Filter: ((y > 1) IS NOT UNKNOWN)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT TRUE;
+            QUERY PLAN             
+-----------------------------------
+ Nested Loop Left Join
+   Join Filter: (a.x = b.x)
+   Filter: ((b.y > 1) IS NOT TRUE)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE laxf(b.y);
+         QUERY PLAN         
+----------------------------
+ Nested Loop Left Join
+   Join Filter: (a.x = b.x)
+   Filter: laxf(b.y)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a FULL JOIN b ON a.x = b.x WHERE b.y IN (1, 3) AND length(a.t) = 1;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on b
+         Filter: (y = ANY ('{1,3}'::integer[]))
+   ->  Materialize
+         ->  Seq Scan on a
+               Filter: (length(t) = 1)
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a FULL JOIN b ON a.x = b.x WHERE a.x IN (1, 3);
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on a
+         Filter: (x = ANY ('{1,3}'::integer[]))
+   ->  Materialize
+         ->  Seq Scan on b
+(6 rows)
+
+-- a row that has no partner has NULL in b.y, but so has the one of 2
+EXPLAIN (COSTS OFF) SELECT a.x FROM a LEFT JOIN b ON a.x = coalesce(b.y, b.x) WHERE b.y IS NULL;
+                QUERY PLAN                 
+-------------------------------------------
+ Nested Loop Left Join
+   Join Filter: (a.x = COALESCE(b.y, b.x))
+   Filter: (b.y IS NULL)
+   ->  Seq Scan on a
+   ->  Materialize
+         ->  Seq Scan on b
+(6 rows)
+
+SELECT a.x, b.x FROM a LEFT JOIN b ON a.x = coalesce(b.y, b.x) WHERE b.y IS NULL ORDER BY 1;
+ x | x 
+---+---
+ 2 | 2
+ 4 |  
+(2 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y IN (1, 2) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+(1 row)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y NOT IN (1, 2) ORDER BY 1;
+ x | y 
+---+---
+ 3 | 3
+(1 row)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR a.x > 2 ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 3 | 3
+ 4 |  
+(3 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE NOT (b.y = 1 AND a.t = 'x') ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT TRUE ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 4 |  
+(3 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE laxf(b.y) ORDER BY 1;
+ x | y 
+---+---
+ 2 |  
+ 4 |  
+(2 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE strictf(b.y) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 3 | 3
+(2 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(b.y, 1) <> ROW(1, 2) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(1, b.y) < ROW(2, 2) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(b.y, 1) = ROW(1, 1) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+(1 row)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y, 5) NOT IN ((1, 1), (3, 3)) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y, 1) IN ((1, 1), (3, 3)) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+(1 row)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL ('{}'::int[]) ORDER BY 1;
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL (ARRAY[1]) ORDER BY 1;
+ x | y 
+---+---
+ 3 | 3
+(1 row)
+
+PREPARE p(int[]) AS SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL ($1) ORDER BY 1;
+PREPARE
+EXECUTE p('{}');
+ x | y 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 |  
+(4 rows)
+
+EXECUTE p('{1}');
+ x | y 
+---+---
+ 3 | 3
+(1 row)
+
+PREPARE q(int[]) AS SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE NOT (b.y = ANY ($1) AND a.x > 0) ORDER BY 1;
+PREPARE
+EXECUTE q('{1}');
+ x | y 
+---+---
+ 3 | 3
+(1 row)
+
+DROP TABLE a, b;
+DROP TABLE
+DROP FUNCTION strictf, laxf;
+DROP FUNCTION

@@ -2698,12 +2698,26 @@ create_trigger_stmt:
 		opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $3, objectNameFromQn($7), false, $4, $5, nil, $8, $9, $10, objectNameFromQn($12), $14)) }
+	| CREATE OR REPLACE TRIGGER ColId trig_timing trig_events ON qualified_name
+		opt_trig_referencing opt_trig_foreach opt_trig_when
+		EXECUTE trig_func '(' opt_trig_args ')'
+			{
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $5, objectNameFromQn($9), false, $6, $7, nil, $10, $11, $12, objectNameFromQn($14), $16))
+				$$.(*CreateTriggerStmt).Replace = true
+			}
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
 		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, $6, $9, $10, $11, $12, objectNameFromQn($14), $16)) }
+	| CREATE OR REPLACE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
+		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		EXECUTE trig_func '(' opt_trig_args ')'
+			{
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, $8, $11, $12, $13, $14, objectNameFromQn($16), $18))
+				$$.(*CreateTriggerStmt).Replace = true
+			}
 
 trig_timing:
 		ColId              { $$ = trigTiming($1) }
@@ -2789,6 +2803,10 @@ trig_arg:
 drop_trigger_stmt:
 		DROP TRIGGER opt_if_exists_drop ColId ON qualified_name opt_drop_behavior
 			{ $$ = NewDropTriggerStmt($<p>1, $4, objectNameFromQn($6), $3) }
+
+alter_trigger_stmt:
+		ALTER TRIGGER ColId ON qualified_name RENAME TO ColId
+			{ $$ = NewAlterTriggerRenameStmt($<p>1, $3, objectNameFromQn($5), $8) }
 
 /* ---------------------------------------------------------------------------
    COMMENT ON <kind> <name> IS { 'text' | NULL }. The object-kind vocabulary is
@@ -3509,7 +3527,7 @@ alter_domain_action:
    ========================================================================= */
 
 copy_stmt:
-		COPY qualified_name opt_copy_cols copy_dir copy_endpoint opt_copy_opts
+		COPY qualified_name opt_copy_cols copy_dir copy_endpoint opt_copy_opts where_clause
 			{
 				st := NewCopyStmt($<p>1)
 				st.Table, st.Columns = objectNameFromQn($2), $3
@@ -3521,7 +3539,10 @@ copy_stmt:
 				   raises the same two messages. */
 				checkCopyEndpointDir(yylex, st.Direction, ep, $<p>5)
 				st.Endpoint, st.Filename = ep.kind, ep.name
-				st.Options = $6
+				st.Options, st.Where = $6, $7
+				if st.Where != nil && st.Direction == CopyTo {
+					raiseErr(yylex, &SyntaxError{Pos: $<p>7, Raw: true, Message: "WHERE clause not allowed with COPY TO"})
+				}
 				$$ = st
 			}
 	/* A query source is TO-only; legacy answers a FROM with a bare syntax

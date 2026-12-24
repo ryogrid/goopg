@@ -333,9 +333,6 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if err := o.route.flush(); err != nil {
-				return nil, err
-			}
 		}
 		if isPartitioned {
 			leaf, leafTree, ferr := o.routeAndOpenLeaf(inserted)
@@ -373,7 +370,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// before the conflict probe, so BEFORE INSERT NOTICEs appear before any
 		// lock wait (M0100-0011).
 		if len(writeTbl.Triggers) > 0 {
-			ret, ok, err := fireTriggers(o.ctx, writeTbl, "before", "insert", nil, insertedForLeaf)
+			ret, ok, err := beforeInsertInPartition(o.ctx, writeTbl, insertedForLeaf, o.route.flush)
 			if err != nil {
 				return nil, err
 			}
@@ -1150,7 +1147,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
 		return none, nil, cerr
 	}
-	if err := checkPartitionConstraint(o.ctx, tbl, cols, insertedLeaf, o.plan.Table); err != nil {
+	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
 		return none, nil, err
 	}
 	// The other unique indexes: a duplicate there is an error, or skips the row

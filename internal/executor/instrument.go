@@ -299,6 +299,11 @@ func (o *instrumentedOp) Next() (TupleSlot, error) {
 	}
 	o.accountBuffers()
 	if err == EOF {
+		if fs, ok := o.inner.(*foreignScanOp); ok && fs.member != nil && !fs.counted {
+			// The rows that were changed where they are.
+			fs.counted = true
+			o.stats.rowsOut += fs.member.processed
+		}
 		return nil, EOF
 	}
 	if err != nil {
