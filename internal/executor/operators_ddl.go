@@ -21550,6 +21550,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
 	// Find all user tables in the schema and cascade-drop them.
 	if objType == "schema" {
+		if s.Behavior != parser.DropCascade {
+			return o.dropSchemas(s)
+		}
 		for _, name := range s.Names {
 			schemaName := name.Name
 			if name.Schema != "" {

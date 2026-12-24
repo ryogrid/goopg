@@ -23519,6 +23519,17 @@ func (c *InMemory) AllCompositeTypes() []*CompositeType {
 	return out
 }
 
+// AllEnums is AllCompositeTypes for enums.
+func (c *InMemory) AllEnums() []*EnumType {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*EnumType, 0, len(c.enumTypes))
+	for _, et := range c.enumTypes {
+		out = append(out, et)
+	}
+	return out
+}
+
 // LookupCompositeType returns the OID-bearing metadata for a composite type, or
 // nil if no such type exists. DU-002 slice 242.
 func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeType {
