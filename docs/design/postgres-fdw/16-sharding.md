@@ -1,6 +1,6 @@
 # 16 — Sharding with foreign partitions
 
-- Status: proposed
+- Status: accepted (reviewed 2026-12-24 for fidelity to the original; all findings are incorporated)
 - Date: 2026-12-24
 
 The goal of the owner: a table is divided over several servers with declarative partitioning, its partitions are foreign tables of
@@ -19,6 +19,7 @@ CREATE TABLE items  (oid int, line int, sku int, qty int, price numeric)     PAR
 CREATE FOREIGN TABLE orders_1 PARTITION OF orders FOR VALUES WITH (MODULUS 3, REMAINDER 0) SERVER s1 OPTIONS (table_name 'orders');
 CREATE FOREIGN TABLE items_1  PARTITION OF items  FOR VALUES WITH (MODULUS 3, REMAINDER 0) SERVER s1 OPTIONS (table_name 'items');
 -- and so on for s2 and s3
+ALTER SERVER s1 OPTIONS (ADD async_capable 'true');  -- each server; without it the shards are scanned one after another
 SET enable_partitionwise_join = on;       -- both are off by default
 SET enable_partitionwise_aggregate = on;
 ```
@@ -28,8 +29,32 @@ SET enable_partitionwise_aggregate = on;
   (13 §3), so that coordinators of both kinds agree.
 - **Co-located** means: same strategy, same number and types of key columns, same operator families and collations (one `PartitionScheme`,
   `find_partition_scheme`, plancat.c), and partitions that match. The names of columns do not matter.
+- **Collations must be the same everywhere**, also in version. Merge Append and merge joins trust the order in which a shard returns text, and
+  range bounds on text are compared by the coordinator. A different order gives wrong results, not slow ones (postgres-fdw.sgml:97, 666).
+  Columns with the "default" collation depend on how each server was initialised. This counts for goopg next to PostgreSQL as well.
 - **Unique keys are the shards' own.** The parent cannot have one (`cannot create unique index on partitioned table`, `contains partitions that
-  are foreign tables`, indexcmds.c:1392). A unique index on every shard that contains the partition key is unique over all.
+  are foreign tables`, indexcmds.c:1392). A unique index on every shard that contains the partition key is unique over all *as long as every row is on its right shard*. An UPDATE of
+  the key breaks that (section 5), and the same key can then be inserted again on the right shard. A CHECK constraint with the bounds on
+  each shard's own table prevents both; for hash that is `satisfies_hash_partition`, for which the parent has to exist on the shard.
+- **Defaults and sequences belong to the parent on the coordinator.** A routed INSERT sends every column of the foreign table, so the defaults and
+  serial columns of the shard's table never apply: a column without a default on the coordinator arrives as NULL.
+- **Reference tables.** Nothing tells the planner that a table is copied to every shard. A copy that is partitioned by the same key joins on the shards;
+  a table on one server or on the coordinator is joined above the Appends, or by parameter (section 2).
+- **Statistics.** `ANALYZE orders` samples every shard through the wrapper and gives the parent and the partitions statistics; `ANALYZE orders_1`
+  one partition. It has to be run by hand after loading and after large changes, as autovacuum never does it. `steps.sql` runs it once, after
+  the loads; its tables are smaller than the sample, so all rows are read and the statistics do not vary.
+
+### Settings for speed
+
+| Setting | Default | Use |
+|---|---|---|
+| `enable_partitionwise_join`, `enable_partitionwise_aggregate` | off | joins and aggregates per shard (sections 3 and 4); more planning time |
+| `async_capable` (server, table) | false | the scans of an Append run at the same time |
+| `fetch_size` (server, table) | 100 | rows for each FETCH |
+| `batch_size` (server, table) | 1 | rows for each remote INSERT |
+| `use_remote_estimate` (server, table) | false | costs from the shard's own EXPLAIN, and parameterized scans. Several round trips to each shard for each plan |
+| `fdw_startup_cost`, `fdw_tuple_cost` (server) | 100, 0.2 | higher values for a real network, so that whole joins and aggregates are sent |
+| `parallel_commit`, `parallel_abort` (server) | false | end the transactions of all shards at the same time |
 
 ## 2. Reads of one table
 
@@ -39,8 +64,9 @@ SET enable_partitionwise_aggregate = on;
 | `WHERE oid IN (1, 2)` | the shards that can hold a value; each gets the whole list |
 | composite key `(a, b)`, `WHERE a = 3` | hash: all shards. Hash needs every key column, range needs a prefix, list the column |
 | two levels, `WHERE tenant = 'b' AND day >= ...` | pruned at each level; the Appends are flattened |
-| generic plan, `WHERE oid = $1` | Append with `Subplans Removed: 2`; the other shards are not contacted |
-| `oid = (SELECT ...)`, inner side of a nested loop | pruned when the value is known. The transactions on *all* shards have been opened before, by `BeginForeignScan` |
+| generic plan, `WHERE oid = $1` | Append with `Subplans Removed: 2`; the other shards are not scanned. With `use_remote_estimate` planning has already sent EXPLAINs to all of them, and so opened transactions there |
+| `oid = (SELECT ...)` | pruned when the value is known. The transactions on *all* shards have been opened before, by `BeginForeignScan` |
+| small local table joined on the key | with `use_remote_estimate`: nested loop over `WHERE oid = $1`, pruned for each value. Without: `postgresGetForeignPaths` makes no parameterized paths (postgres_fdw.c:1053), so all shards are read whole |
 | `ORDER BY amount DESC, oid LIMIT 5` | Merge Append over sorted remote scans. The LIMIT is **not** sent; the coordinator stops fetching, so each shard sends one `fetch_size` |
 
 Conditions, projections and the order of each shard's scan are sent as for one foreign table (05).
@@ -99,7 +125,7 @@ whole query), DISTINCT (sorted remote scans, Merge Append, Unique), window funct
 | `UPDATE`, `DELETE` with shippable conditions and values | `Foreign Update` / `Foreign Delete`: one statement for each shard that is not pruned |
 | with a join | never per shard, because of rule 3 above. One join on the coordinator, then `WHERE ctid = $1` row by row |
 | `UPDATE` of the key, row on a shard | the row is changed **and stays where it is**, now on the wrong shard; nothing checks it (`ExecUpdate`, nodeModifyTable.c:2491; ref/update.sgml:347). To move it: DELETE and INSERT |
-| `UPDATE` of the key, row in a local partition | moves to the shard, by routing. If that shard's partition is also a target of the UPDATE that comes later: `cannot route tuples into foreign table to be updated` |
+| `UPDATE` of the key, row in a local partition | moves to the shard, by routing. If that shard's partition is also a target of the UPDATE, before or after: `cannot route tuples into foreign table to be updated` |
 | MERGE | error: `cannot execute MERGE on relation`, `not supported for foreign tables` |
 | TRUNCATE | sent to every shard |
 
@@ -107,17 +133,32 @@ whole query), DISTINCT (sorted remote scans, Merge Append, Unique), window funct
 local savepoint level becomes a remote one. COMMIT is sent to all shards in pre-commit, one after the other, or at once with
 `parallel_commit`; ROLLBACK likewise with `parallel_abort`. An error at any point before the first remote COMMIT undoes everything.
 
-Failure points that S-8 tests, each with and without `parallel_commit`/`parallel_abort`, and at the top level and in a savepoint:
+**Order.** The shards are committed in the order of the connection hash table, which is not that of first use: the bucket of the user mapping's OID,
+then the time of creation (`hash_seq_search`; 8 buckets, one more for each entry above 8). The order decides which shards survive a failed COMMIT,
+so users can see it. goopg follows it: `connCache.entries` is kept in the order of that table.
 
-| Point | Result of the original |
+**A concurrent change** of a row that a sharded UPDATE or DELETE wants gives 40001 from the shard, since the remote transaction is REPEATABLE READ.
+Only rows of local targets are checked again (EvalPlanQual); see the deviations in the README.
+
+Failure points that S-8 tests. "Before" and "after" mean the position in the order of the commits.
+
+| Point | One after the other (default) | `parallel_commit`, `parallel_abort` |
+|---|---|---|
+| connecting | 08001, and the local transaction aborts | the same |
+| the cached connection turns out dead when its transaction starts | one reconnect, unnoticed (`GetConnection`) | the same |
+| connection lost later in the transaction | error; the other shards roll back; the next transaction connects again | the same |
+| COMMIT fails on one shard (deferred constraint, connection lost) | shards before it stay committed, those after it and the local part roll back | COMMIT has gone to all shards before the first reply is read, so **all others stay committed**; the local part rolls back |
+| the local COMMIT fails after the remote ones: 40001 of SERIALIZABLE, errors of NOTIFY | every shard stays committed (`CallXactCallbacks`, xact.c:2281, comes before :2329 and :2339) | the same |
+| deferred constraints of local tables | checked before the remote COMMITs, so everything rolls back | the same |
+| statement cancelled or timed out | cancel request to the shard, then ABORT; if the shard does not answer in 30 s the connection is closed | cancel requests and ABORTs go to all shards at once |
+
+In a savepoint:
+
+| Point | Result |
 |---|---|
-| connecting | 08001; nothing has happened |
-| cached connection is dead at the start of a transaction | one reconnect, unnoticed (`GetConnection`) |
-| connection lost after the remote transaction began | 08006; the local transaction aborts, the other shards roll back; next transaction reconnects |
-| error of a deferred constraint at the first shard's COMMIT | everything rolls back |
-| the same at a later shard's COMMIT | the shards before it **stay committed**, the local part and the rest roll back |
-| connection lost during COMMIT | the same, and the state of that shard is unknown |
-| cancel or timeout during ROLLBACK | connection is closed and not used again |
+| a shard reports an error | `ROLLBACK TO` undoes the work of all shards since the savepoint; the transaction goes on |
+| connection lost | `ROLLBACK TO` works locally, but the entry stays marked: the next use of that shard, and COMMIT, fail with 08000 `connection to server "s1" was lost` (`pgfdw_reject_incomplete_xact_state_change`, connection.c:1346). Work on other shards can go on until then, and is rolled back |
+| RELEASE fails on one shard | the savepoint is rolled back on all |
 
 ## 6. Limits of the original, kept
 
@@ -137,7 +178,25 @@ Failure points that S-8 tests, each with and without `parallel_commit`/`parallel
 10. UPDATE never moves a row away from a shard (section 5).
 11. A shard gets no DDL from the coordinator, and adding a shard to a hash-partitioned table means moving rows.
 
-## 7. What must be true of goopg
+## 7. goopg today
+
+At 19155cd1c:
+
+| Part | State |
+|---|---|
+| Scans, pruning at all three stages, Merge Append | done (P17-4, -5, -7) |
+| Joins per shard | inner joins of two base tables with equal bounds and one level, local tables only (`partitionwisejoin.go`) |
+| Aggregates per shard | none; `enable_partitionwise_aggregate` is accepted and has no effect |
+| Joins and aggregates sent whole | done for tables of one server, also when pruning leaves one partition |
+| UPDATE and DELETE with a join | right rows; the plan reads the other table once for each target partition and does not send its conditions |
+| INSERT and COPY, transactions, async | done; compared here for the first time over several servers |
+
+Most of what is missing is core work: partitioned join relations, grouping for each child and Finalize over an Append have nothing to do with the
+wrapper and are tested on local tables first. The wrapper is then asked for each child with the calls it has. One larger change
+is needed for S-4: `pushForeignUpper` (`internal/optimizer/foreignupper.go`) works on finished nodes, but the question has to be put at the
+grouping stage, for each child and against the local paths (13 §9).
+
+## 8. What must be true of goopg
 
 The acceptance is `TestPort_PostgresFdwSharding`. It runs `steps.sql` three times against PostgreSQL's own answers:
 
@@ -148,15 +207,20 @@ The acceptance is `TestPort_PostgresFdwSharding`. It runs `steps.sql` three time
 A proxy in front of each shard decodes the protocol, so all shards are measured alike; the remote `EXPLAIN`s of `use_remote_estimate` are left out.
 A new difference fails the test, and one that has gone must be removed from the list. Rows must always be the same; only plans may be listed.
 
-| Task | Sections of `steps.sql` | Goal: no entry left with the reason |
-|---|---|---|
-| S-3 joins | joins on the key | `partitionwise`, `join` |
-| S-4 aggregates | aggregates, order and limit | `partitionwise`, `aggregate`, `group`, `sort` |
-| S-5 writes with joins | UPDATE and DELETE | `dmljoin`, `inherit` |
-| S-6 placement | placement, moved rows, partitions come and go | any |
-| S-7 pruning | one shard for a key, pruning at run time | any |
-| S-8 transactions | its own test, over the same proxy, which can cut a connection at a chosen statement | — |
-| S-9 parallel shards | asynchronous scans | any |
+| Task | Is | Size | Needs | Sections of `steps.sql` | No entry left with |
+|---|---|---|---|---|---|
+| S-1 design, S-2 test | this document, `TestPort_PostgresFdwSharding` | M | — | all | — |
+| S-3 joins | P17-11 | L | P17-7 (done) | joins on the key | `partitionwise`, `join` |
+| S-4 aggregates | P17-12 | L | S-3 | aggregates, order and limit | `partitionwise`, `aggregate`, `group`, `sort` |
+| S-3b unequal bounds | P17-13, `partition_bounds_merge` | L | S-3, after S-4 | joins of `ra` with `rc`; a listed difference until then | `partitionwise` |
+| S-5 writes with joins | P17-10 | L | P16-11 | UPDATE and DELETE | `dmljoin`, `inherit` |
+| S-6 placement | tests, repairs; text keys in all three runs | M | — | placement, moved rows, partitions come and go | any |
+| S-7 pruning | tests, repairs; with and without `use_remote_estimate` | M | P17-4, -5 (done) | one shard for a key, pruning at run time | any |
+| S-8 transactions | its own test over the same proxy, which cuts a connection at a chosen statement; outcomes compared by position in the commit order | M | — | — | — |
+| S-9 parallel shards | `async_capable` on; plans and times | M | S-3, S-4 | asynchronous scans; the others run with it off | `async` |
+| S-10 user documentation | sections 1 to 6 for users | S | all | — | — |
+
+S-6 and S-8 depend on nothing and can start now.
 
 Differences in `Output` lines and names (P18-6 to P18-12) are cosmetic and come last. The costs of goopg must follow PostgreSQL's closely enough to send the same
 joins with the three settings that the script uses: defaults, `fdw_startup_cost` 1000 with `fdw_tuple_cost` 10, and `use_remote_estimate`.
