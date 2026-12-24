@@ -273,7 +273,8 @@ func shiftScopeColumns(e Expr, by int) (Expr, bool) {
 	if by == 0 {
 		return e, true
 	}
-	r := newPlanRewriter(func(n Expr, depth int) (Expr, bool) {
+	var r *planRewriter
+	r = newPlanRewriter(func(n Expr, depth int) (Expr, bool) {
 		switch x := n.(type) {
 		case *ColumnRef:
 			if depth == 0 {
@@ -282,6 +283,10 @@ func shiftScopeColumns(e Expr, by int) (Expr, bool) {
 			}
 		case *OuterColumnRef:
 			if depth > 0 && x.Level == depth {
+				if x.Index == CTIDIndex {
+					r.failed = true // it is no column of a joined row
+					return n, false
+				}
 				x.Index += by
 				return x, true
 			}

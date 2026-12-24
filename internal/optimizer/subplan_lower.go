@@ -201,6 +201,9 @@ func hostRowArg(pad int) outerArg {
 			cp.Level = hops
 			return &cp, true
 		}
+		if o.Index == CTIDIndex {
+			return &CTIDExpr{pos: o.pos}, true
+		}
 		return &ColumnRef{pos: o.pos, Index: o.Index - pad, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx}, true
 	}
 }
