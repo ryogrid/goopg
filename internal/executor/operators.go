@@ -644,7 +644,7 @@ func (o *resultOp) Next() (TupleSlot, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.out[i] = v
+			o.out[i] = ownComputedValue(v)
 		}
 		o.slot.schema = o.schema
 		o.slot.row = o.out

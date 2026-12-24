@@ -211,6 +211,42 @@ func markScanBorrowChain(op Operator) {
 	}
 }
 
+// readsJoinCells reports whether the rows of n can have cells of a join below
+// it. A hash join keeps the strings of its build side in memory that it gives
+// back when it is closed or built again, and that can be before the statement
+// ends: an Append closes each child at its end, a nested loop builds its inner
+// side once for every outer row. A value computed from such a cell can point
+// into it (ownComputedValue).
+func readsJoinCells(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.Join, *optimizer.NestedLoopIndexJoin:
+		return true
+	case *optimizer.Project:
+		return readsJoinCells(p.Child)
+	case *optimizer.Filter:
+		return readsJoinCells(p.Child)
+	case *optimizer.Limit:
+		return readsJoinCells(p.Child)
+	case *optimizer.LockRows:
+		return readsJoinCells(p.Child)
+	case *optimizer.SubqueryScan:
+		return readsJoinCells(p.Child)
+	case *optimizer.ProjectSet:
+		return readsJoinCells(p.Child)
+	case *optimizer.DistinctOn:
+		return readsJoinCells(p.Child)
+	case *optimizer.Gather:
+		return readsJoinCells(p.Child)
+	case *optimizer.CTEDMLPrefix:
+		return readsJoinCells(p.Body)
+	case *optimizer.Result:
+		return p.Child != nil && readsJoinCells(p.Child)
+	case *optimizer.SetOp:
+		return readsJoinCells(p.Left) || readsJoinCells(p.Right)
+	}
+	return false
+}
+
 // onlyScansTables reports that the rows of n hold columns of tables and nothing that
 // was computed, so that none of them shares memory with a row n was opened for.
 func onlyScansTables(n optimizer.Node) bool {

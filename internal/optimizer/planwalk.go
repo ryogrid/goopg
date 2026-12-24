@@ -549,6 +549,21 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 	}
 	var err error
 	switch n := node.(type) {
+	case *SetOp: // a table with its partitions or children
+		if !setOpExpandsTableHierarchy(n) || n.pinnedSchema != nil || n.Prune != nil {
+			return nil, &PlanError{Pos: node.Pos(), Code: "XX000", Message: "remapSourceTableIdx: unsupported plan node"}
+		}
+		so := *n
+		if so.Left, err = remapSourceTableIdx(n.Left, offset); err != nil {
+			return nil, err
+		}
+		if so.Right, err = remapSourceTableIdx(n.Right, offset); err != nil {
+			return nil, err
+		}
+		if so.MergeKeys, err = remapKeys(n.MergeKeys); err != nil {
+			return nil, err
+		}
+		return &so, nil
 	case *Join:
 		jn := *n
 		if jn.Left, err = remapSourceTableIdx(n.Left, offset); err != nil {

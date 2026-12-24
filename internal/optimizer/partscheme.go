@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -90,14 +89,14 @@ func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves, all []*c
 
 // keyType is the i-th partition key column's type.
 func (ps *partScheme) keyType(i int) catalog.Type {
-	return ps.parent.Columns[ps.keyPos[i]].Type
+	return ps.desc.Key.Cols[i].Type
 }
 
 // samePartitionScheme is find_partition_scheme's identity test: the same
 // strategy, key count, and per key the same type, operator class and
 // collation.
 func samePartitionScheme(a, b *partScheme) bool {
-	if a == nil || b == nil || a.exprKey || b.exprKey {
+	if a == nil || b == nil {
 		return false
 	}
 	pa, pb := a.parent, b.parent
@@ -106,7 +105,7 @@ func samePartitionScheme(a, b *partScheme) bool {
 	}
 	for i := range a.keyPos {
 		ta, tb := a.keyType(i), b.keyType(i)
-		if !strings.EqualFold(ta.Name, tb.Name) || ta.IsArray != tb.IsArray {
+		if normalizePushTypeName(ta.Name) != normalizePushTypeName(tb.Name) || ta.IsArray != tb.IsArray {
 			return false
 		}
 		if !strings.EqualFold(sliceAt(pa.PartitionKeyOpClasses, i), sliceAt(pb.PartitionKeyOpClasses, i)) ||
@@ -134,64 +133,6 @@ func partitionBoundsEqual(a, b *partScheme) bool {
 	}
 	same, err := partition.SameBounds(nil, a.desc, a.all, b.desc, b.all)
 	return same && err == nil
-}
-
-// livePairs are the places in a.parts and b.parts of the partitions that
-// pruning left on both sides; an inner join with a pruned one has no rows.
-func livePairs(a, b *partScheme) [][2]int {
-	place := func(ps *partScheme, part *catalog.Table) int {
-		return slices.IndexFunc(ps.parts, func(p *catalog.Table) bool { return p.OID == part.OID })
-	}
-	var pairs [][2]int
-	for i := range a.all {
-		if x, y := place(a, a.all[i]), place(b, b.all[i]); x >= 0 && y >= 0 {
-			pairs = append(pairs, [2]int{x, y})
-		}
-	}
-	return pairs
-}
-
-// partkeyEquiJoined is have_partkey_equi_join (joinrels.c): every partition
-// key column of the outer appendrel is equated, by a mergeable equi-join
-// clause, with the same-numbered key column of the inner one. The appendrels'
-// output columns are named after their parents' columns and tagged with the
-// FROM item they came from, so a key operand is a plain ColumnRef of that
-// source and name. A clause equating key i with key j ≠ i does not count,
-// as upstream's match_expr_to_partition_keys pairs key positions.
-func partkeyEquiJoined(outer, inner *partScheme, outerSrc, innerSrc int16, clauses []*restrictInfo) bool {
-	if outer == nil || inner == nil || outer.exprKey || inner.exprKey || len(outer.keyPos) != len(inner.keyPos) {
-		return false
-	}
-	isKey := func(ps *partScheme, src int16, e Expr) int {
-		cr, ok := e.(*ColumnRef)
-		if !ok || cr.SourceTableIdx != src {
-			return -1
-		}
-		for i, pos := range ps.keyPos {
-			if strings.EqualFold(cr.Name, ps.parent.Columns[pos].Name) {
-				return i
-			}
-		}
-		return -1
-	}
-	matched := make([]bool, len(outer.keyPos))
-	for _, ri := range clauses {
-		if ri == nil || !ri.isEquijoin {
-			continue
-		}
-		for _, sides := range [2][2]Expr{{ri.leftKey, ri.rightKey}, {ri.rightKey, ri.leftKey}} {
-			o, in := isKey(outer, outerSrc, sides[0]), isKey(inner, innerSrc, sides[1])
-			if o >= 0 && o == in {
-				matched[o] = true
-			}
-		}
-	}
-	for _, m := range matched {
-		if !m {
-			return false
-		}
-	}
-	return true
 }
 
 // relPartScheme is the partition scheme of a search rel whose leaf is a

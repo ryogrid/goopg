@@ -136,7 +136,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 # Part two (P14 to P18)
 
 Design: documents 10 to 14, order and owners in [document 15](docs/design/postgres-fdw/15-roadmap-part-two.md). The number says the document: P14 → 10, P15 → 11, P16 → 12, P17 → 13, P18 → 14.
-Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-11.
+Not planned: P15-17 (no entry below needs it). P17-13 is S-3b. P14-14 is part of P16-11.
 
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
 - [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
@@ -152,14 +152,15 @@ three shards with PostgreSQL 18.3 as coordinator: 6 have the same scans and Remo
 PostgreSQL (one shard for a key, top n, UPDATE of all or one shard, join with a small local
 table); joins and aggregates are done above the Append, not per shard.
 
-- [ ] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
-- [ ] S-2 `TestPostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
-- [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
+- [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
+- [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
+- [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
+- [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
-- [ ] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
+- [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
 
@@ -409,7 +410,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
 - [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
-- [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
+- [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
