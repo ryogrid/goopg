@@ -64,7 +64,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// state). The M0107-0003 Phase C.3 mctx token-arena fast path was retired
 	// as fundamentally GC-unsafe — see docs/design/0107-0003d-token-pool-gc-safety.md
 	// — so we no longer acquire a throwaway KindExpr child just to pass it in.
-	stmts, isMove, err := parseWithMove(sql)
+	stmts, err := parser.Parse(sql)
 	if err != nil {
 		// M0054-0001: CREATE DATABASE / DROP DATABASE are intercepted
 		// here (the parser doesn't recognise CREATE DATABASE / ALTER
@@ -758,30 +758,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				stmt = cs
 			}
 		}
-		// DECLARE ... CURSOR FOR select (M0097-0003).
-		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
-			if connTx != nil {
-				stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
-				ectx.Ctx = stmtCtx
-				err := s.declareCursor(ectx, connTx, dc, sql)
-				stmtCancel()
-				ectx.Ctx = commitCtx
-				if err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-				}
-			}
-			if err := w.WriteCommandComplete("DECLARE CURSOR"); err != nil {
-				return err
-			}
-			continue
-		}
 		// FETCH [ALL|n] [FROM|IN] cursor_name (M0097-0003 / M0097-0042).
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
 					stmtCtx, _, stmtCancel := statementContext(ctx, sess)
 					ectx.Ctx = stmtCtx
-					err := s.executeFetch(stmtCtx, w, ectx, cur, fs.Count, fs.Forward, isMove)
+					err := s.executeFetch(stmtCtx, w, ectx, cur, fs)
 					stmtCancel()
 					ectx.Ctx = ctx
 					if err != nil {
@@ -880,6 +863,22 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			stmtCtx = commitCtx
 		}
 		ectx.Ctx = stmtCtx
+
+		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
+			if connTx != nil {
+				err := s.declareCursor(ectx, connTx, dc, sql)
+				ectx.Ctx = commitCtx
+				if err != nil {
+					stmtCancel()
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+				}
+			}
+			stmtCancel()
+			if err := w.WriteCommandComplete("DECLARE CURSOR"); err != nil {
+				return err
+			}
+			continue
+		}
 
 		// COPY inside a multi-statement simple-query batch (psql `\;`).
 		// Intercept before the plan-cache / executeOneSimpleStmt path —
@@ -3948,117 +3947,14 @@ func typeOIDFor(t catalog.Type) uint32 {
 	return builtinWireTypeOID(strings.ToLower(t.Name))
 }
 
-// fetchCursorRows moves a cursor and returns the rows it passes, tracking the
-// position across FETCH FORWARD / FETCH BACKWARD calls. count < 0 means ALL.
-// M0097-0042 cursor position tracking.
-func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEntry, count int64, forward bool) ([]executor.Row, error) {
-	// PortalRunFetch: pull from the cursor's open portal only the rows this
-	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
-	// pulled; one that starts past the end (AtEnd) has drained the portal.
-	if forward && cur.portal != nil {
-		want := -1
-		if count >= 0 {
-			want = cur.Pos + int(count)
-		}
-		if ectx.Ctx != nil {
-			ctx = ectx.Ctx // with the timeouts of the statement
-		}
-		if err := fillCursor(ctx, ectx, cur, want); err != nil {
-			return nil, err
-		}
-	}
-
-	// Determine which rows to emit based on direction and position.
-	//
-	// Cursor position model (PostgreSQL semantics, M0097-0042; the BACKWARD
-	// side corrected 2026-09-18 — M0134-0056's "always exclude rows[pos-1]"
-	// formula was wrong, see the FETCH BACKWARD comment below for the fix):
-	//   cur.Pos     = PostgreSQL tuplestore's `current` (next array index to
-	//                 read forward)
-	//   cur.AtEnd   = PostgreSQL tuplestore's `eof_reached` (a forward fetch
-	//                 has run off the end; cleared by any BACKWARD fetch)
-	//
-	// FETCH FORWARD n from pos P: return rows[P..P+n-1] (0-indexed), new pos = min(P+n, N)
-	//   (where N = total rows; we use N not N+1 as EOF sentinel because len(cur.Rows) == N)
-	// FETCH BACKWARD [n|ALL]: see the tuplestore_gettuple port below.
-	// FETCH FORWARD ALL from pos P: return rows[P..N-1], new pos = N (EOF)
-	total := len(cur.Rows)
-	fetchAll := count < 0
-	var rowsToSend []executor.Row
-	if count == 0 {
-		// The current row again, without a move.
-		if cur.Pos > 0 && !cur.AtEnd {
-			rowsToSend = cur.Rows[cur.Pos-1 : cur.Pos]
-		}
-	} else if forward {
-		// FETCH [FORWARD] [n|ALL]
-		start := cur.Pos
-		if start >= total {
-			start = total
-		}
-		end := total // ALL
-		if !fetchAll {
-			end = start + int(count)
-			if end > total {
-				end = total
-			}
-		}
-		rowsToSend = cur.Rows[start:end]
-		if fetchAll {
-			cur.Pos = total // EOF
-			cur.AtEnd = true // FETCH ALL always ends at EOF (M0134-0074)
-		} else {
-			cur.Pos = end
-			// Too few rows leave the cursor behind the last one.
-			cur.AtEnd = len(rowsToSend) < int(count)
-		}
-	} else {
-		// FETCH BACKWARD [n|ALL]: a direct port of PostgreSQL's in-memory
-		// tuplestore_gettuple backward branch
-		// (postgres/src/backend/utils/sort/tuplestore.c), called once per
-		// row instead of goopg's previous closed-form (and incorrect)
-		// "exclude cur.Pos-1" formula (M0134-0056). The real algorithm's
-		// first call after AtEnd (PG's eof_reached) jumps current to total
-		// WITHOUT charging a decrement — every later call decrements first,
-		// then returns rows[current-1]. That one-decrement asymmetry is
-		// exactly what M0134-0056's uniform formula missed: it always
-		// excluded rows[cur.Pos-1], so the row returned right after
-		// reaching AtEnd (via FETCH ALL, or a finite fetch that ran off the
-		// end) was silently skipped. FETCH BACKWARD ALL must loop until BOF
-		// rather than stop after `total` iterations — capping at `total`
-		// under-runs by exactly one when the entry state is AtEnd, because
-		// its first iteration doesn't consume a decrement either.
-		current := cur.Pos
-		eofReached := cur.AtEnd
-		for i := 0; fetchAll || i < int(count); i++ {
-			if eofReached {
-				current = total
-				eofReached = false
-			} else {
-				if current <= 0 {
-					break
-				}
-				current--
-			}
-			if current <= 0 {
-				break
-			}
-			rowsToSend = append(rowsToSend, cur.Rows[current-1])
-		}
-		cur.Pos = current
-		cur.AtEnd = false // BACKWARD moves toward BOF, not EOF (M0134-0074)
-	}
-	return rowsToSend, nil
-}
-
 // executeFetch answers a FETCH, or a MOVE, on the simple protocol.
-func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, count int64, forward, move bool) error {
-	rows, err := fetchCursorRows(ctx, ectx, cur, count, forward)
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, fs *parser.FetchStmt) error {
+	rows, n, err := cur.fetch(ctx, ectx, fs)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
-	if move {
-		return w.WriteCommandComplete(fmt.Sprintf("MOVE %d", len(rows)))
+	if fs.Move {
+		return w.WriteCommandComplete(fmt.Sprintf("MOVE %d", n))
 	}
 	schema := cur.Schema
 	if schema != nil {
@@ -4068,7 +3964,6 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	}
 
 	out := schemaOutput(ectx, schema)
-	var rowCount int64
 	for _, row := range rows {
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
@@ -4097,37 +3992,15 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 				return err
 			}
 		}
-		rowCount++
 	}
-	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
+	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", n))
 }
 
 // openCursor plans the cursor's SELECT and opens the plan (PortalStart),
 // keeping it as the cursor's portal; FETCH pulls rows from it on demand and
 // the end of the transaction runs or drops it (preCommitPortals, dropPortals).
 // M0149-0031b.
-func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, sessMctx *mmgr.Context) error {
-	stmts, err := parser.Parse(cur.SQL)
-	if err != nil {
-		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor query parse error: %v", err)}
-	}
-	var selectStmt parser.Stmt
-	for _, st := range stmts {
-		if dc, ok := st.(*parser.DeclareCursorStmt); ok {
-			if strings.EqualFold(dc.Name, cursorName) {
-				selectStmt = dc.Query
-				break
-			}
-		}
-		if _, ok := st.(*parser.SelectStmt); ok {
-			selectStmt = st
-			break
-		}
-	}
-	if selectStmt == nil {
-		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor \"%s\" query not found", cursorName)}
-	}
-
+func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query parser.Stmt, sessMctx *mmgr.Context) error {
 	// A cursor's plan is not parallel: DECLARE plans without
 	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
 	// suspended between FETCHes.
@@ -4141,7 +4014,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 		}
 	}
 	planNow := func() (optimizer.Node, error) {
-		return optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
+		return optimizer.PlanWithSettings(query, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}
 	node, planErr := planNow()
 	if planErr == nil {
@@ -4158,6 +4031,13 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	op, buildErr := executor.BuildFastIterator(node)
 	if buildErr != nil {
 		return buildErr
+	}
+	if cur.options&(parser.CursorScroll|parser.CursorNoScroll) == 0 {
+		if sel, ok := query.(*parser.SelectStmt); ok && len(sel.Locking) == 0 && optimizer.SupportsBackwardScan(node) {
+			cur.options |= parser.CursorScroll
+		} else {
+			cur.options |= parser.CursorNoScroll
+		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
