@@ -38,7 +38,7 @@ func TestSortedSetOpCandidate(t *testing.T) {
 	rel.NCols = 3
 	lseed := &Path{Kind: PathPrebuilt, Rows: 100, Cost: Cost{Startup: 10, Total: 100}}
 	rseed := &Path{Kind: PathPrebuilt, Rows: 50, Cost: Cost{Startup: 5, Total: 60}}
-	addSetOpPaths(rel, lseed, rseed, node, cp)
+	addSetOpPaths(rel, lseed, rseed, node, cp, true)
 	if len(rel.Pathlist) != 1 {
 		t.Fatalf("pathlist = %d paths, want the sorted path alone (it dominates on startup)", len(rel.Pathlist))
 	}
@@ -79,7 +79,7 @@ func TestSetOpArmSortedShapes(t *testing.T) {
 // TestSortedSetOpArmRebuildsUnique pins M0146-0005s: a hashed DISTINCT arm
 // still offers the sorted SetOp its Sort + Unique form (PG's arm rel keeps
 // that path for its pathkeys), a presorted arm is used as is, and an arm with
-// no DISTINCT has no sorted form.
+// no DISTINCT gets a Sort.
 func TestSortedSetOpArmRebuildsUnique(t *testing.T) {
 	cp := defaultCostParams()
 	rel := newRelOptInfo(0, 50, 16)
@@ -101,8 +101,36 @@ func TestSortedSetOpArmRebuildsUnique(t *testing.T) {
 	if n, sp := sortedSetOpArm(rel, sorted, seed, cp); n != Node(sorted) || sp != seed {
 		t.Fatal("a presorted arm must be used as is")
 	}
-	if n, sp := sortedSetOpArm(rel, in, seed, cp); n != nil || sp != nil {
-		t.Fatal("an arm without DISTINCT has no sorted form")
+	n, sp := sortedSetOpArm(rel, in, seed, cp)
+	if srt, ok := n.(*Sort); !ok || srt.Child != Node(in) || len(srt.Keys) != 3 || sp.Cost.Startup <= 0 {
+		t.Fatalf("an arm without DISTINCT gets a Sort over all columns, got %T", n)
+	}
+	xid := &pricedNode{sch: Schema{{Name: "x", Type: catalog.Type{Name: "xid"}}}}
+	if n, sp := sortedSetOpArm(rel, xid, seed, cp); n != nil || sp != nil {
+		t.Fatal("a column without an order has no sorted form")
+	}
+}
+
+// TestSetOpHashDisabled: create_setop_path counts the hashed form as disabled if
+// enable_hashagg is off, and once more if the table would not fit into hash_mem.
+func TestSetOpHashDisabled(t *testing.T) {
+	cp := defaultCostParams()
+	in := upperOrderedInput(1000)
+	rel := newRelOptInfo(0, 1000, 16)
+	n := &SetOp{Left: in, Right: in, Op: parser.SetOpExcept}
+	small := cp
+	small.workMem = 1000
+	for _, c := range []struct {
+		cp     costParams
+		enable bool
+		want   int
+	}{{cp, true, 0}, {cp, false, 1}, {small, true, 1}, {small, false, 2}} {
+		if got := setOpHashDisabled(rel, n, c.cp, c.enable); got != c.want {
+			t.Errorf("workMem %d, enable_hashagg %v: %d disabled nodes, want %d", c.cp.workMem, c.enable, got, c.want)
+		}
+	}
+	if got := setOpHashDisabled(rel, &SetOp{Left: in, Right: in, Op: parser.SetOpUnion, All: true}, small, false); got != 0 {
+		t.Errorf("UNION ALL: %d disabled nodes, want 0", got)
 	}
 }
 

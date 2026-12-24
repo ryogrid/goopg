@@ -259,7 +259,16 @@ func (s *simplifier) evalFunction(key foldKey, fn uint32, result Base, inColl ui
 	if inColl != 0 && inColl != parsefunc.DefaultCollationOID {
 		parsefunc.Fail("constant expression with a collation")
 	}
+	if len(args) == 1 && widening[fn] {
+		return &Const{Base: result, Value: args[0].(*Const).Value}
+	}
 	return &Const{Base: result, Value: s.output(result.TypeOID, s.eval(sql(), result.TypeOID))}
+}
+
+// widening has the casts of integers to larger types, which keep the text.
+var widening = map[uint32]bool{
+	313: true, 754: true, 481: true, // int2 to int4 and int8, int4 to int8
+	1782: true, 1740: true, 1781: true, // int2, int4 and int8 to numeric
 }
 
 func (s *simplifier) opSQL(op uint32, args []Node) string {

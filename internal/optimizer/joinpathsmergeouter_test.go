@@ -241,7 +241,7 @@ func TestTrimMergeClausesForInnerPathkeys_StopsAtTheFirstUncoveredKey(t *testing
 // directions.
 func TestMergeInnerSortKeys_CopiesTheOuterDirection(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
-	groups := mergeKeyGroups([]*restrictInfo{equiClauseOn(a, b, 10, 11)}, a)
+	groups := mergeKeyGroups([]*restrictInfo{equiClauseOn(a, b, 10, 11)}, a, nil)
 	desc := []PathKey{{Expr: col(10), SortAsc: false, NullsFirst: true}}
 
 	got := mergeInnerSortKeys(groups, desc, a)
@@ -264,7 +264,7 @@ func TestMergeInnerSortKeys_OneOuterKeyCanOweSeveralInnerKeys(t *testing.T) {
 	c1 := equiClauseOn(a, b, 10, 11)
 	c2 := equiClauseOn(a, b, 10, 21)
 
-	groups := mergeKeyGroups([]*restrictInfo{c1, c2}, a)
+	groups := mergeKeyGroups([]*restrictInfo{c1, c2}, a, nil)
 	if len(groups) != 1 {
 		t.Fatalf("one outer expression is one sort key, got %d groups", len(groups))
 	}
@@ -285,7 +285,7 @@ func TestFindMergeClausesForOuterPathkeys_TakesThePrefixOnly(t *testing.T) {
 	groups := mergeKeyGroups([]*restrictInfo{
 		equiClauseOn(a, b, 10, 11),
 		equiClauseOn(a, b, 30, 31),
-	}, a)
+	}, a, nil)
 
 	if got := findMergeClausesForOuterPathkeys(ascKeys(10, 30), groups, nil, parser.JoinInner); len(got) != 2 {
 		t.Fatalf("both ordering positions have clauses, want 2 matches, got %d", len(got))
@@ -307,7 +307,7 @@ func TestFindMergeClausesForOuterPathkeys_Direction(t *testing.T) {
 	groups := mergeKeyGroups([]*restrictInfo{
 		equiClauseOn(a, b, 10, 11),
 		equiClauseOn(a, b, 30, 31),
-	}, a)
+	}, a, nil)
 	descNF := []PathKey{{Expr: col(10), SortAsc: false, NullsFirst: true}, {Expr: col(30), SortAsc: true}}
 	got := findMergeClausesForOuterPathkeys(descNF, groups, nil, parser.JoinInner)
 	if len(got) != 2 {
@@ -402,7 +402,7 @@ func TestGenerateMergejoinPaths_StrictlyCheaperRuleSuppressesAPointlessTruncatio
 // lost PG's presorted-index-inner merge path.
 func TestFindMergeClausesForOuterPathkeys_MatchesThroughTheOuterClass(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
-	groups := mergeKeyGroups([]*restrictInfo{equiClauseOn(a, b, 10, 11)}, a)
+	groups := mergeKeyGroups([]*restrictInfo{equiClauseOn(a, b, 10, 11)}, a, nil)
 	// The outer is ordered on column 12, a different member of column 10's class.
 	if got := findMergeClausesForOuterPathkeys(ascKeys(12), groups, nil, parser.JoinInner); len(got) != 0 {
 		t.Fatalf("without the outer's classes, column 12 serves no clause; got %d matches", len(got))
