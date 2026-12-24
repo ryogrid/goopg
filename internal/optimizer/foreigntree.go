@@ -19,6 +19,9 @@ type ModifyTree struct {
 	// List is every table to change, in the order of the Append. Partitions that
 	// the planner has excluded are left out.
 	List []ModifyMember
+	// Expanded says that the target has members of its own, with names of their own
+	// in EXPLAIN. Else it is the one table of List.
+	Expanded bool
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows moved to foreign
 	// partitions.
 	CheckRole    uint32
@@ -46,7 +49,9 @@ type ModifyTree struct {
 	lock   *LockRows // what PostgreSQL's target list has for the child
 	root   *catalog.Table
 	op     ForeignOp
-	oldRow bool // foreign members return copies of their rows
+	// foreign says that there are foreign members, and oldRow that they return
+	// copies of their rows.
+	foreign, oldRow bool
 }
 
 func modifyTreeAt(n Node) *ModifyTree {
@@ -104,23 +109,26 @@ func capturesRows(tbl *catalog.Table, event string, old bool) bool {
 // transition table.
 func CapturesNewRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, false) }
 
-// modifyTreeOf is expand_inherited_rtentry for a target: tbl's members if one of
-// them is a foreign table, else nil.
+// modifyTreeOf is expand_inherited_rtentry for a target: tbl and its children, or
+// its partitions. It is nil for a target whose rows no scan identifies: a view with
+// triggers, a system catalog, or a foreign table alone.
 func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog.Table {
 	im := inMemoryCat(cat)
-	if im == nil || only || planStateOf(cat).schemaOnlyPlan() || !im.HasForeignServers() {
+	if im == nil || tbl.View != nil || tbl.Virtual || tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema" {
 		return nil
 	}
 	var members []*catalog.Table
-	if tbl.PartitionMethod != "" {
+	if only {
+		members = []*catalog.Table{tbl}
+	} else if tbl.PartitionMethod != "" {
 		members = collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
 	} else {
 		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
-		if len(members) == 1 {
-			return nil
-		}
 	}
-	if !slices.ContainsFunc(members, func(t *catalog.Table) bool { return t.ForeignServerName != "" }) {
+	if len(members) == 1 && tbl.ForeignServerName != "" {
+		return nil
+	}
+	if planStateOf(cat).schemaOnlyPlan() && slices.ContainsFunc(members, func(t *catalog.Table) bool { return t.ForeignServerName != "" }) {
 		return nil
 	}
 	return members
@@ -128,17 +136,20 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 
 // planTreeChange plans an UPDATE or DELETE of a target with foreign members.
 func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, Node, *foreignChange, error) {
-	tree := &ModifyTree{root: in.tbl, op: op, TableoidColumn: -1, oldRow: op == ForeignUpdate}
+	tree := &ModifyTree{root: in.tbl, op: op, TableoidColumn: -1}
 	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
 	members := map[uint32]*catalog.Table{}
-	for _, m := range modifyTreeOf(cat, in.tbl, in.only) {
+	tables := modifyTreeOf(cat, in.tbl, in.only)
+	tree.Expanded = len(tables) != 1 || tables[0].OID != in.tbl.OID
+	for _, m := range tables {
 		if m.ForeignServerName == "" {
 			continue
 		}
 		m = readThrough(in.tbl, m)
 		members[m.OID] = m
+		tree.foreign = true
 		t := withPartitionTriggers(cat, m)
-		tree.oldRow = tree.oldRow || HasRowTrigger(t, catalog.TriggerBefore, "delete") || HasRowTrigger(t, catalog.TriggerAfter, "delete")
+		tree.oldRow = tree.oldRow || op == ForeignUpdate || HasRowTrigger(t, catalog.TriggerBefore, "delete") || HasRowTrigger(t, catalog.TriggerAfter, "delete")
 	}
 	root := &ForeignTarget{Op: op, Table: in.tbl, OldRow: -1, tree: tree}
 	node, ch, err := planForeignChange(root, in, cat, ps, scope)

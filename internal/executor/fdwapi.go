@@ -178,7 +178,7 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
-	} else if t := treeOf(n); t != nil {
+	} else if t := treeOf(n); t != nil && t.Expanded {
 		op := "Update"
 		if _, ok := n.(*optimizer.Delete); ok {
 			op = "Delete"
@@ -226,7 +226,7 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm
 			for _, p := range foreignModifyProperties(t, verbose) {
 				obj[p.label] = p.value
 			}
-		} else if t := treeOf(n); t != nil {
+		} else if t := treeOf(n); t != nil && t.Expanded {
 			var targets []any
 			for _, m := range t.List {
 				o := map[string]any{"Relation Name": m.Table.Name, "Alias": treeMemberName(m, nm)}

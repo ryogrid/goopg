@@ -292,7 +292,7 @@ type foreignChangeInput struct {
 // into an ordinary query, so that joins and conditions are planned as for a
 // SELECT; what the query returns is replaced by foreignChange.targets.
 func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *foreignChange, error) {
-	if in.currentOf {
+	if in.currentOf && (t.tree == nil || t.tree.foreign) {
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
