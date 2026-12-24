@@ -514,10 +514,6 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execRefreshMatView(s)
 	case *parser.CreateAggregateStmt:
 		return nil, o.execCreateAggregate(s)
-	case *parser.AlterAggregateRenameStmt:
-		return nil, o.execAlterAggregateRename(s)
-	case *parser.AlterAggregateOwnerStmt:
-		return nil, o.execAlterAggregateOwner(s)
 	case *parser.AlterOpClassStmt:
 		return nil, o.execAlterOpClass(s)
 	case *parser.AlterCollationStmt:
@@ -17500,6 +17496,8 @@ func alterFunctionKind(s *parser.AlterFunctionStmt) string {
 		return "procedure"
 	case s.IsRoutine:
 		return "routine"
+	case s.IsAggregate:
+		return "aggregate"
 	}
 	return "function"
 }
@@ -17519,7 +17517,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	switch {
 	case f.agg != nil:
-		return o.alterAggregateAsFunction(s, f.agg)
+		return o.alterAggregate(s, f.agg)
 	case f.builtin() && s.NewOwner != "":
 		// initdb's functions are not in the routine registry.
 		return o.alterBuiltinFunctionOwner(s, f.oid)
@@ -23823,66 +23821,6 @@ func checkIndexConstraintRename(idx *catalog.Index, name string) error {
 
 func statisticsExist(name, schema string) error {
 	return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists in schema \"%s\"", name, cmp.Or(schema, "public"))}
-}
-
-// execAlterAggregateRename handles ALTER AGGREGATE name(args) RENAME TO newname. M0097-0035.
-func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE RENAME requires InMemory catalog"}
-	}
-	oldName := catalog.AggregateLookupName(s.OldName)
-	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
-	old, found := o.aggregateNamed(s.OldName)
-	if found {
-		if other, taken := im.LookupUserAggregateByName(newName); taken {
-			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
-				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
-			}
-			// The registry holds one aggregate of a name.
-			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
-		}
-	}
-	if !found || !im.RenameUserAggregate(oldName, s.NewName) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
-	}
-	// B2.2 slice 2: the rename is a canonical pg_proc heap UPDATE of the
-	// aggregate's prokind='a' row (kind 47 retired).
-	if agg, ok := im.LookupUserAggregateByName(newName); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
-}
-
-// execAlterAggregateOwner handles ALTER AGGREGATE name(args) OWNER TO
-// newowner. M0119-0004 (DU-002, loop #57 ledger follow-up). Mirrors
-// execAlterCollation's "owner" case; name-only match, no overload
-// resolution, matching every other aggregate DDL arm.
-func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
-	}
-	name := catalog.AggregateLookupName(s.Name)
-	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
-	if !strings.EqualFold(s.NewOwner, "current_user") {
-		oid, found := im.RoleOID(s.NewOwner)
-		if !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.NewOwner)}
-		}
-		ownerOID = oid
-	}
-	if _, found := o.aggregateNamed(s.Name); !found || !im.SetUserAggregateOwner(name, ownerOID) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", name)}
-	}
-	// B2.2 slice 2: the owner change is a canonical pg_proc heap UPDATE of
-	// the aggregate's prokind='a' row (kind 49 retired).
-	if agg, ok := im.LookupUserAggregateByName(name); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
 }
 
 // execCreateOpClass registers the hash extended support function for an

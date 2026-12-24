@@ -20,6 +20,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -194,6 +195,19 @@ func resolveUserRoutineOnPath(rs *catalog.Routines, schema, fn, raw string, proc
 			if procedure {
 				if !haveArgs || routineInputArgsMatch(r, want, ctx) {
 					return r.OID, true, nil
+				}
+				continue
+			}
+			if sig := r.Signature(); !seen[sig] {
+				seen[sig] = true
+				found = append(found, r)
+			}
+		}
+		for _, a := range ctx.Catalog.UserAggregatesNamed(parser.ObjectName{Schema: s, Name: fn}, db) {
+			r := RoutineForAggregate(ctx.Catalog, a, s)
+			if procedure {
+				if !haveArgs || slices.Equal(pgProcInputArgOIDs(ctx.Catalog, r), want) {
+					return a.OID, true, nil
 				}
 				continue
 			}

@@ -25,9 +25,9 @@ func TestParseAlterAggregateOwner(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse(%q): %v", tc.sql, err)
 			}
-			ao, ok := stmts[0].(*AlterAggregateOwnerStmt)
-			if !ok {
-				t.Fatalf("stmt type = %T, want *AlterAggregateOwnerStmt", stmts[0])
+			ao, ok := stmts[0].(*AlterFunctionStmt)
+			if !ok || !ao.IsAggregate {
+				t.Fatalf("stmt type = %T, want *AlterFunctionStmt", stmts[0])
 			}
 			if ao.Name.Name != tc.name {
 				t.Errorf("Name.Name = %q, want %q", ao.Name.Name, tc.name)
@@ -46,11 +46,11 @@ func TestParseAlterAggregateRenameStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	ar, ok := stmts[0].(*AlterAggregateRenameStmt)
-	if !ok {
-		t.Fatalf("stmt type = %T, want *AlterAggregateRenameStmt", stmts[0])
+	ar, ok := stmts[0].(*AlterFunctionStmt)
+	if !ok || !ar.IsAggregate {
+		t.Fatalf("stmt type = %T, want *AlterFunctionStmt", stmts[0])
 	}
-	if ar.OldName.Name != "newavg" || ar.NewName != "renamedavg" {
-		t.Errorf("got OldName=%q NewName=%q, want newavg/renamedavg", ar.OldName.Name, ar.NewName)
+	if ar.Name.Name != "newavg" || ar.RenameTo != "renamedavg" {
+		t.Errorf("got OldName=%q NewName=%q, want newavg/renamedavg", ar.Name.Name, ar.RenameTo)
 	}
 }

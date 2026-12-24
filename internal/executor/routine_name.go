@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -176,7 +177,7 @@ func (o *ddlOp) dropRoutines(kind string, items []parser.DropFunctionItem, ifExi
 			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop function %s because it is required by the database system",
 				o.functionSignature(f.oid, it.Name.Name))}
 		case f.agg != nil:
-			roots = append(roots, d.dropAggregateObject(f.agg))
+			roots = append(roots, d.dropAggregateObject(o, f.agg))
 		default:
 			roots = append(roots, d.dropFunctionObject(o, f.r))
 		}
@@ -202,41 +203,54 @@ func (o *ddlOp) functionKind(f *namedFunction) byte {
 	return 'f'
 }
 
-// aggregateNamed finds an aggregate through the search path, which the registry
-// does not know: it has one aggregate of a name.
-func (o *ddlOp) aggregateNamed(name parser.ObjectName) (*catalog.UserAggregate, bool) {
-	im, ok := underlyingInMemory(o.ctx.Catalog)
-	if !ok {
-		return nil, false
-	}
-	a, ok := im.LookupUserAggregateByName(catalog.AggregateLookupName(name))
-	if !ok || catalog.IsTempSchemaName(name.Schema) {
-		return a, ok
-	}
-	schema := cmpOrPublic(im.SchemaNameForOID(a.NamespaceOID))
-	if name.Schema != "" && schema != name.Schema || name.Schema == "" && !RegObjectSchemaVisible(o.ctx, schema) {
-		return nil, false
-	}
-	return a, true
-}
-
 // functionSignature is funcname_signature_string of a function under a name.
 func (o *ddlOp) functionSignature(oid uint32, name string) string {
 	return functionCatalog(o.ctx).FunctionSignature(oid, name)
 }
 
-// alterAggregateAsFunction is ALTER FUNCTION or ALTER ROUTINE on an aggregate,
-// which can be renamed, moved and given away.
-func (o *ddlOp) alterAggregateAsFunction(s *parser.AlterFunctionStmt, a *catalog.UserAggregate) error {
-	switch {
-	case s.RenameTo != "":
-		return o.execAlterAggregateRename(&parser.AlterAggregateRenameStmt{OldName: s.Name, NewName: s.RenameTo})
-	case s.NewOwner != "":
-		return o.execAlterAggregateOwner(&parser.AlterAggregateOwnerStmt{Name: s.Name, NewOwner: s.NewOwner})
-	case s.NewSchema != "":
-		return &ExecError{Code: "0A000", Message: "ALTER AGGREGATE SET SCHEMA is not supported"}
+// alterAggregate renames an aggregate, moves it or gives it away.
+func (o *ddlOp) alterAggregate(s *parser.AlterFunctionStmt, a *catalog.UserAggregate) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return unsupported("ALTER AGGREGATE requires the catalog in memory")
 	}
-	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is an aggregate function", s.Name.String())}
+	changed := *a
+	if s.RenameTo != "" || s.NewSchema != "" {
+		changed.Name = cmp.Or(s.RenameTo, a.Name)
+		schema := aggregateSchemaName(im, a)
+		if s.NewSchema != "" {
+			for _, name := range []string{s.NewSchema, schema} {
+				if err := refuseTempMove(name); err != nil {
+					return err
+				}
+			}
+			if schema == s.NewSchema {
+				return nil
+			}
+			schema = s.NewSchema
+			changed.NamespaceOID = namespaceOIDForSchema(im, schema, o.ctx.CurrentDatabaseOid)
+		}
+		r := RoutineForAggregate(im, &changed, schema)
+		if r.DBOid = a.DBOid; o.sameSignature(im.Routines(), r) != nil {
+			return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", o.functionSignature(a.OID, changed.Name), schema)}
+		}
+	} else if s.NewOwner != "" {
+		changed.Owner = o.currentDDLOwnerOID()
+		if s.NewOwner != "current_user" {
+			if changed.Owner, ok = im.RoleOID(s.NewOwner); !ok {
+				return &ExecError{Code: "42704", Message: fmt.Sprintf("role \"%s\" does not exist", s.NewOwner)}
+			}
+		}
+		if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(a.DBOid, a.OID), a.OwnerOrDefault(), changed.Owner); err != nil {
+			return err
+		}
+	} else {
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is an aggregate function", s.Name.String())}
+	}
+	catalog.Track(im, a)
+	*a = changed
+	updateAggregateProcRow(o.ctx, a)
+	return nil
 }
 
 // functionNamed is LookupFuncName and the pg_proc row of the function: that of a

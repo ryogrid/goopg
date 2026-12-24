@@ -95,10 +95,7 @@ func (c *Catalog) namedFunctions(schema, name string) []ddlFunction {
 		}
 	}
 	if c.mem != nil {
-		for _, a := range c.mem.ListUserAggregates() {
-			if a.Name != name {
-				continue
-			}
+		for _, a := range c.mem.UserAggregatesNamed(parser.ObjectName{Name: name}, c.db) {
 			s := c.schemaName(a.NamespaceOID)
 			pos := where(s)
 			if pos < 0 || schema == "" && c.session != nil && c.session.Hides(s, name) {
