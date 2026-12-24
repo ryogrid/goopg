@@ -215,7 +215,7 @@ func TestRestartTruncatedSequencesOwnedBy(t *testing.T) {
 	if !ok {
 		t.Fatal("tr47 not found")
 	}
-	restartTruncatedSequences(ctx, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), nil)
+	restartTruncatedSequences(ctx, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), false)
 	if got := next(); got != "101" {
 		t.Errorf("nextval after restart = %s, want 101 (the sequence's START)", got)
 	}
