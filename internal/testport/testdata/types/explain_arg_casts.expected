@@ -135,3 +135,62 @@ explain (verbose, costs off) select count(c2) w, c2 x, 5 y, 7.0 z from rt group 
    Remote SQL: SELECT count(c2), c2, 5, 7.0, 9 FROM public.nosuch GROUP BY 2, 3, 5 ORDER BY c2 ASC NULLS LAST
 (4 rows)
 
+-- a sort by the operator of a user
+create operator family my_f using btree;
+CREATE OPERATOR FAMILY
+create function my_cmp(a int, b int) returns int language internal immutable as 'btint4cmp';
+CREATE FUNCTION
+create operator public.<^ (leftarg=int4, rightarg=int4, procedure=int4eq);
+CREATE OPERATOR
+create operator public.=^ (leftarg=int4, rightarg=int4, procedure=int4lt);
+CREATE OPERATOR
+create operator public.>^ (leftarg=int4, rightarg=int4, procedure=int4gt);
+CREATE OPERATOR
+create operator class my_ops for type int using btree family my_f as operator 1 public.<^, operator 3 public.=^, operator 5 public.>^, function 1 my_cmp(int, int);
+CREATE OPERATOR CLASS
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.<^)) from t;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING <^
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^)) from t;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING >^ NULLS FIRST)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING >^
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^) nulls last), array_agg(c1 order by c1 using >) from t;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING >^ NULLS LAST), array_agg(c1 ORDER BY c1 DESC)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING >^ NULLS LAST
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select c1 from t order by c1 using operator(public.>^) nulls last;
+              QUERY PLAN              
+--------------------------------------
+ Sort
+   Output: c1
+   Sort Key: t.c1 USING >^ NULLS LAST
+   ->  Seq Scan on public.t
+         Output: c1
+(5 rows)
+

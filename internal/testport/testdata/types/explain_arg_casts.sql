@@ -19,3 +19,14 @@ explain (verbose, costs off) select c2/10::numeric, sum(c1) from rt group by 1;
 explain (verbose, costs off) select c2, sum(c1) from rt group by c2 having sum(c2/10::numeric)>1;
 explain (verbose, costs off) select c2, percentile_cont(c2/10::numeric) within group (order by c1), round(n), trunc(n) from rt where c2 < 10 group by c2, n order by c2;
 explain (verbose, costs off) select count(c2) w, c2 x, 5 y, 7.0 z from rt group by 2, y, 9.0::int order by 2;
+-- a sort by the operator of a user
+create operator family my_f using btree;
+create function my_cmp(a int, b int) returns int language internal immutable as 'btint4cmp';
+create operator public.<^ (leftarg=int4, rightarg=int4, procedure=int4eq);
+create operator public.=^ (leftarg=int4, rightarg=int4, procedure=int4lt);
+create operator public.>^ (leftarg=int4, rightarg=int4, procedure=int4gt);
+create operator class my_ops for type int using btree family my_f as operator 1 public.<^, operator 3 public.=^, operator 5 public.>^, function 1 my_cmp(int, int);
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.<^)) from t;
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^)) from t;
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^) nulls last), array_agg(c1 order by c1 using >) from t;
+explain (verbose, costs off) select c1 from t order by c1 using operator(public.>^) nulls last;
