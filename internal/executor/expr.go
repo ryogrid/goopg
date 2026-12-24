@@ -9589,10 +9589,11 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 	// the range to it), and a SECOND(p) qualifier additionally rounds the
 	// fractional seconds — both mirror AdjustIntervalForTypmod.
 	if x.Qualified {
-		months, days, micros = truncIntervalToUnit(months, days, micros, x.Unit)
-		if x.HasPrec {
-			micros = roundIntervalMicrosToPrec(micros, x.Prec)
+		d, err := adjustedInterval(months, days, micros, x.Typmod, x.Pos())
+		if err != nil {
+			return Datum{}, err
 		}
+		months, days, micros = d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
 	}
 	x.CachedMonths, x.CachedDays, x.CachedMicros = months, days, micros
 	x.CacheValid = true
@@ -9615,13 +9616,9 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	if v.IsNull() {
 		return NullDatum, nil
 	}
-	lowField, hasPrec, prec := parser.DecodeIntervalCastTypmod(typmod)
 	// Precision-only typmod (`interval(2)`) has no low field, so a bare
 	// magnitude still defaults to seconds (the typmod-free interval default).
-	unit := lowField
-	if unit == "" {
-		unit = "second"
-	}
+	unit := cmp.Or(parser.IntervalTypmodUnit(typmod), "second")
 	var months, days int32
 	var micros int64
 	switch v.Kind {
@@ -9648,65 +9645,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	default:
 		return Datum{}, &ExecError{Code: "22P02", Pos: pos, Message: "cannot cast to interval"}
 	}
-	if lowField != "" {
-		months, days, micros = truncIntervalToUnit(months, days, micros, lowField)
-	}
-	if hasPrec {
-		micros = roundIntervalMicrosToPrec(micros, prec)
-	}
-	return NewIntervalDatumFull(months, days, micros), nil
-}
-
-// truncIntervalToUnit applies SQL interval typmod truncation for the
-// trailing-qualifier form `interval 'N' <unit>`: the qualifier restricts
-// the interval to that field's granularity, discarding (toward zero) every
-// component below it — mirroring PostgreSQL's AdjustIntervalForTypmod
-// (postgres/src/backend/utils/adt/timestamp.c). e.g. `interval '1.5' hour`
-// = 01:00:00 (the 30 minutes below HOUR are dropped), whereas the
-// typmod-free `interval '1.5 hours'` keeps them (01:30:00). Integer-valued
-// literals are unaffected (nothing below the field to drop). Go's truncated
-// integer division gives the toward-zero behavior PG uses for negatives.
-func truncIntervalToUnit(months, days int32, micros int64, unit string) (int32, int32, int64) {
-	switch unit {
-	case "year":
-		return (months / 12) * 12, 0, 0
-	case "month":
-		return months, 0, 0
-	case "day":
-		return months, days, 0
-	case "hour":
-		return months, days, (micros / usecsPerHour) * usecsPerHour
-	case "minute":
-		return months, days, (micros / usecsPerMinute) * usecsPerMinute
-	default:
-		// "second" (and any non-standard unit): no sub-field to drop.
-		return months, days, micros
-	}
-}
-
-// intervalPrecScales[p] = 10^(6-p) microseconds: the quantum a SECOND(p) typmod
-// rounds the interval time field to. Mirrors IntervalScales in PostgreSQL's
-// AdjustIntervalForTypmod (postgres/src/backend/utils/adt/timestamp.c).
-var intervalPrecScales = [7]int64{1000000, 100000, 10000, 1000, 100, 10, 1}
-
-// roundIntervalMicrosToPrec rounds the time (micros) field of an interval to a
-// fractional-seconds precision p (0..6 digits), mirroring the precision arm of
-// PostgreSQL's AdjustIntervalForTypmod: round-half-away-from-zero to 10^(6-p)
-// microseconds (`interval '1.23456789' second(2)` → 00:00:01.23,
-// `interval '1.999999' second(2)` → 00:00:02). p==6 (full precision) is a
-// no-op. Go's truncated `%` matches C for the negative-time branch.
-func roundIntervalMicrosToPrec(micros int64, p int) int64 {
-	if p < 0 || p >= 6 {
-		return micros
-	}
-	scale := intervalPrecScales[p]
-	offset := scale / 2 // == IntervalOffsets[p]
-	if micros >= 0 {
-		micros += offset
-	} else {
-		micros -= offset
-	}
-	return micros - micros%scale
+	return adjustedInterval(months, days, micros, typmod, pos)
 }
 
 // evalInExpr evaluates `expr [NOT] IN (subquery | val_list)`.

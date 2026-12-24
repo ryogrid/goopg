@@ -756,6 +756,12 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
+	if elem, _ := trimArrayTail(name); elem == "interval" && len(given) == 1 && given[0] <= intervalFullPrecision {
+		// interval(p); with fields it is packed already.
+		if typmod, ok := IntervalQualTypmod("", "", int(given[0])); ok {
+			return []int64{typmod}
+		}
+	}
 	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
@@ -2926,7 +2932,10 @@ func tzIntervalValue(body string, q ivQual) string {
 	if !ok {
 		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	months, days, micros, ok = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
+	}
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 

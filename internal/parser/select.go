@@ -3561,7 +3561,12 @@ func (p *parser) tryIntervalTypmodQualifier(pos int, body string) (*IntervalLit,
 		}
 	}
 
-	return &IntervalLit{pos: pos, Value: body, Unit: lowField, Qualified: true, HasPrec: hasPrec, Prec: prec}, consumed, true
+	p1 := -1
+	if hasPrec {
+		p1 = prec
+	}
+	return &IntervalLit{pos: pos, Value: body, Unit: lowField, Qualified: true, HasPrec: hasPrec, Prec: prec,
+		Typmod: packIntervalTypmod(intervalRangeMask(hi, lowField), p1)}, consumed, true
 }
 
 // Interval typmod packing (INTERVAL_TYPMOD, postgres/src/include/utils/timestamp.h):
@@ -3679,27 +3684,18 @@ func (p *parser) parseIntervalQualifier() (typmod int64, matched bool, err error
 	return packIntervalTypmod(intervalRangeMask(hi, lo), prec), true, nil
 }
 
-// DecodeIntervalCastTypmod unpacks a typmod produced by packIntervalTypmod back
-// into the executor-facing (lowField, hasPrec, prec). A typmod of 0 (a
-// bare interval with no qualifier) yields ("", false, 0).
-func DecodeIntervalCastTypmod(typmod int64) (lowField string, hasPrec bool, prec int) {
-	if typmod == 0 {
-		return "", false, 0
-	}
-	rangeMask := int((typmod >> 16) & intervalFullRange)
-	p := int(typmod & intervalFullPrecision)
-	if p != intervalFullPrecision {
-		hasPrec, prec = true, p
-	}
-	if rangeMask != intervalFullRange {
+// IntervalTypmodUnit is the unit of a number without one under a typmod
+// (DecodeInterval's switch over the range), "" if the typmod does not say.
+func IntervalTypmodUnit(typmod int64) string {
+	fields := int(typmod>>16) & intervalFullRange
+	if typmod > 0 && fields != intervalFullRange {
 		for _, f := range []string{"second", "minute", "hour", "day", "month", "year"} {
-			if rangeMask&(1<<intervalFieldTypmodBit[f]) != 0 {
-				lowField = f
-				break
+			if fields&(1<<intervalFieldTypmodBit[f]) != 0 {
+				return f
 			}
 		}
 	}
-	return lowField, hasPrec, prec
+	return ""
 }
 
 // tryConsumeIntervalPrecParen consumes a simple `( <int> )` precision group when

@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
 // simplifier carries the state of eval_const_expressions_context.
@@ -415,9 +416,8 @@ func (s *simplifier) callSQL(f *FuncExpr) string {
 }
 
 // dropLengthCoercion is the planner support function of the length coercions
-// (varchar_support, numeric_support, varbit_support, TemporalSimplify): one
-// that cannot change the value becomes a relabeling. interval_support is left
-// out; the function then ships as written.
+// (varchar_support, numeric_support, varbit_support, interval_support,
+// TemporalSimplify): one that cannot change the value becomes a relabeling.
 func dropLengthCoercion(f *FuncExpr) Node {
 	if len(f.Args) < 2 {
 		return nil
@@ -442,6 +442,16 @@ func dropLengthCoercion(f *FuncExpr) Node {
 		noop = newMod < 4 || oldMod >= 4 && scale(oldMod) == scale(newMod) && precision(newMod) >= precision(oldMod)
 	case 1687: // varbit
 		noop = newMod <= 0 || oldMod > 0 && oldMod <= newMod
+	case 1200: // interval
+		noop = newMod < 0
+		if !noop {
+			oldField, newField := datetime.IntervalLeastField(int64(oldMod)), datetime.IntervalLeastField(int64(newMod))
+			oldPrec, newPrec := int32(0xFFFF), newMod&0xFFFF
+			if oldMod >= 0 {
+				oldPrec = oldMod & 0xFFFF
+			}
+			noop = newField <= oldField && (oldField > 0 || newPrec >= 6 || newPrec >= oldPrec)
+		}
 	case 1961, 1967, 1968, 1969: // timestamp, timestamptz, time, timetz
 		noop = newMod < 0 || newMod == 6 || oldMod >= 0 && newMod >= oldMod
 	}

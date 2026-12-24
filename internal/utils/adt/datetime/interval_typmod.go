@@ -3,7 +3,6 @@ package datetime
 import (
 	"fmt"
 	"math"
-	"strings"
 )
 
 // AdjustIntervalForTypmod applies an interval column's declared typmod to the
@@ -30,15 +29,17 @@ import (
 // column typmod: the one divergence from the time function is that an interval
 // typmod carries a RANGE, so "apply at input" means zeroing fields, not merely
 // rounding one. M0119-0006 (63rd slice).
-func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (int32, int32, int64) {
+//
+// ok is false if the rounding overflows ("interval out of range").
+func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (_, _ int32, _ int64, ok bool) {
 	if typmod < 0 {
-		return months, days, micros
+		return months, days, micros, true
 	}
 	// Typmod has no effect on infinite intervals (PG INTERVAL_NOT_FINITE): the
 	// ±infinity sentinel is all three fields at their signed extreme.
 	if (months == math.MaxInt32 && days == math.MaxInt32 && micros == math.MaxInt64) ||
 		(months == math.MinInt32 && days == math.MinInt32 && micros == math.MinInt64) {
-		return months, days, micros
+		return months, days, micros, true
 	}
 
 	rng := intervalRange(typmod)
@@ -74,24 +75,30 @@ func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (in
 	default:
 		// PG errors "unrecognized interval typmod" — unreachable for a declared
 		// column typmod (see above); leave unchanged rather than guessing.
-		return months, days, micros
+		return months, days, micros, true
 	}
 
 	// Sub-second precision rounding, only when a precision was declared.
 	if prec != intervalFullPrecision {
 		if prec < 0 || prec > maxIntervalPrecision {
-			return months, days, micros
+			return months, days, micros, true
 		}
 		scale := intervalScales[prec]
 		offset := intervalOffsets[prec]
 		if micros >= 0 {
+			if micros > math.MaxInt64-offset {
+				return 0, 0, 0, false
+			}
 			micros += offset
 		} else {
+			if micros < math.MinInt64+offset {
+				return 0, 0, 0, false
+			}
 			micros -= offset
 		}
 		micros -= micros % scale
 	}
-	return months, days, micros
+	return months, days, micros, true
 }
 
 // Interval typmod packing/unpacking constants (postgres/src/include/utils/timestamp.h).
@@ -165,12 +172,17 @@ func IntervalTypmodSQL(typmod int64) string {
 	return fields
 }
 
-// IntervalTypmodOfFields is the type modifier of "day to second" and the like.
-func IntervalTypmodOfFields(fields string) (int64, bool) {
-	for mask, name := range intervalFields {
-		if strings.EqualFold(name[1:], strings.TrimSpace(fields)) {
-			return int64(mask)<<16 | 0xFFFF, true
+// IntervalLeastField is intervaltypmodleastfield: 0 SECOND, 1 MINUTE, 2 HOUR,
+// 3 DAY, 4 MONTH, 5 YEAR.
+func IntervalLeastField(typmod int64) int {
+	if typmod < 0 {
+		return 0
+	}
+	fields := int(typmod>>16) & intervalFullRange
+	for i, mask := range []int{intervalMaskSecond, intervalMaskMinute, intervalMaskHour, intervalMaskDay, intervalMaskMonth, intervalMaskYear} {
+		if fields&mask != 0 {
+			return i
 		}
 	}
-	return -1, false
+	return 0
 }

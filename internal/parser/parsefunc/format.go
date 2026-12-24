@@ -185,9 +185,3 @@ func (c *Catalog) rowTypeReference(oid uint32, t *TypeInfo) string {
 	}
 	return t.Name
 }
-
-// IntervalFieldsTypmod is the type modifier of `interval 'x' day to second` and the like.
-func IntervalFieldsTypmod(fields string) (int32, bool) {
-	typmod, ok := datetime.IntervalTypmodOfFields(fields)
-	return int32(typmod), ok
-}

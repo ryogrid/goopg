@@ -115,7 +115,7 @@ func TestAdjustIntervalForTypmod(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gotMonths, gotDays, gotMicros := AdjustIntervalForTypmod(c.months, c.days, int64(c.micros), c.typmod)
+			gotMonths, gotDays, gotMicros, _ := AdjustIntervalForTypmod(c.months, c.days, int64(c.micros), c.typmod)
 			if gotMonths != c.wantMonths || gotDays != c.wantDays || gotMicros != c.wantMicros {
 				t.Fatalf("AdjustIntervalForTypmod(%d,%d,%d,%d) = (%d,%d,%d), want (%d,%d,%d)",
 					c.months, c.days, c.micros, c.typmod,

@@ -403,7 +403,11 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 			*r = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
 			continue
 		}
-		*r = &CastExpr{pos: (*r).Pos(), Operand: *r, TargetType: name, SourceType: from}
+		cast, err := coerceCast(cat, &CastExpr{pos: (*r).Pos(), Operand: *r, TargetType: name, SourceType: from}, parsefunc.CoerceImplicit)
+		if err != nil {
+			return err
+		}
+		*r = cast
 	}
 	return nil
 }

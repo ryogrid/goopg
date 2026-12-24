@@ -1305,7 +1305,8 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 			// stamps DTK_TIME_M (HOUR|MINUTE|all SECOND slots) whether or not a
 			// seconds subfield is present, so a time word collides with any
 			// preceding HOUR/MINUTE/SECOND field.
-			if minutesFirst && strings.Count(f, ":") == 1 { // DecodeTimeForInterval: mm:ss
+			// DecodeTimeForInterval: mm:ss, which mm:ss.fff always is.
+			if strings.Count(f, ":") == 1 && (minutesFirst || strings.Contains(f, ".")) {
 				if f[0] == '-' || f[0] == '+' {
 					f = f[:1] + "0:" + f[1:]
 				} else {
