@@ -152,8 +152,6 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		// own findScanLeaf walker at Open time.
 		if sl, err := findScanLeaf(o.left); err == nil {
 			scanLeaf = sl
-			// The capture reads sl.currentTID after each outer row.
-			disableFilterReadAhead(o.left)
 		}
 	}
 	if err := o.left.Open(ctx); err != nil {

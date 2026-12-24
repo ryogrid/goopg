@@ -11,13 +11,10 @@ import (
 
 // TestFilterOpCompiledPredicateMatchesInterpreted pins M0122-0012 slice 40:
 // the legacy filterOp now evaluates its predicate compiled (evalFastExpr over
-// a slab built once in newFilterOp) instead of through evalExprSlot, and its
-// batch path (evalFilterBatch) re-evaluates the string rows the per-row twins
-// treat specially. All three are sibling paths and must keep exactly the rows
-// evalExprSlot keeps — across int, text and bpchar(n) columns, padded and
-// unpadded values, bare literals, the shapes the interpreter sniffs (row
-// "(…)", array "{…}", pg_lsn "X/Y", uuid), and NULLs. Every case runs with
-// the batch path on and off.
+// a slab built once in newFilterOp) instead of through evalExprSlot, and must
+// keep exactly the rows evalExprSlot keeps — across int, text and bpchar(n)
+// columns, padded and unpadded values, bare literals, the shapes the
+// interpreter sniffs (row "(…)", array "{…}", pg_lsn "X/Y", uuid), and NULLs.
 func TestFilterOpCompiledPredicateMatchesInterpreted(t *testing.T) {
 	ctx, cleanup := resetFixture(t)
 	defer cleanup()
@@ -69,41 +66,38 @@ func TestFilterOpCompiledPredicateMatchesInterpreted(t *testing.T) {
 		}
 	}
 	for _, c := range cases {
-		for _, batch := range []bool{true, false} {
-			child := &stubRowsOp{schema: schema, rows: rows}
-			f := newFilterOp(&optimizer.Filter{Predicate: c.pred}, child)
-			f.noReadAhead = !batch
-			if len(f.predExprs) == 0 || f.predIdx == noExpr {
-				t.Fatalf("%s: the predicate was not compiled", c.name)
+		child := &stubRowsOp{schema: schema, rows: rows}
+		f := newFilterOp(&optimizer.Filter{Predicate: c.pred}, child)
+		if len(f.predExprs) == 0 || f.predIdx == noExpr {
+			t.Fatalf("%s: the predicate was not compiled", c.name)
+		}
+		if err := f.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var got []int64
+		for {
+			slot, err := f.Next()
+			if err == EOF {
+				break
 			}
-			if err := f.Open(ctx); err != nil {
-				t.Fatal(err)
+			if err != nil {
+				t.Fatalf("%s: %v", c.name, err)
 			}
-			var got []int64
-			for {
-				slot, err := f.Next()
-				if err == EOF {
-					break
-				}
-				if err != nil {
-					t.Fatalf("%s: %v", c.name, err)
-				}
-				got = append(got, slotRow(slot)[0].Int)
+			got = append(got, slotRow(slot)[0].Int)
+		}
+		_ = f.Close()
+		var want []int64
+		for _, r := range rows {
+			v, err := evalExprSlot(c.pred, SlotFromRow(schema, r), ctx)
+			if err != nil {
+				t.Fatalf("%s: interpreted: %v", c.name, err)
 			}
-			_ = f.Close()
-			var want []int64
-			for _, r := range rows {
-				v, err := evalExprSlot(c.pred, SlotFromRow(schema, r), ctx)
-				if err != nil {
-					t.Fatalf("%s: interpreted: %v", c.name, err)
-				}
-				if !v.IsNull() && v.Kind == KindBool && v.BoolValue() {
-					want = append(want, r[0].Int)
-				}
+			if !v.IsNull() && v.Kind == KindBool && v.BoolValue() {
+				want = append(want, r[0].Int)
 			}
-			if fmt.Sprint(got) != fmt.Sprint(want) {
-				t.Fatalf("%s (batch=%v): filter kept %v, interpreted %v", c.name, batch, got, want)
-			}
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%s: filter kept %v, interpreted %v", c.name, got, want)
 		}
 	}
 }

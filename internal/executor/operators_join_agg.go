@@ -943,10 +943,6 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		o.recordBuildTime(ctx, buildStart)
 		return false, nil
 	}
-	if o.preserveCTIDRel != nil {
-		// The build drain reads currentTID after each inner row.
-		disableFilterReadAhead(o.right)
-	}
 	if err := o.right.Open(ctx); err != nil {
 		return false, err
 	}
