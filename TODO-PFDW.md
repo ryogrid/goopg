@@ -346,7 +346,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-37 float4 compared with float8 or a numeric constant is equal where PostgreSQL's is not
 - [ ] P15-38 A bpchar parameter with trailing blanks finds nothing
 - [ ] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
-- [ ] P16-72 An index condition with a value outside the type of the column fails (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 finds 7
+- [x] P16-72 An index condition with a value outside the type of the column fails (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 finds 7
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
