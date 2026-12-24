@@ -672,8 +672,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// ROW(a,b) spellings are FuncCall{Name:"row"} and compare the same
 		// way. Before M0146-0080 they were compared as composite text, so
 		// ROW(1,NULL) = ROW(1,NULL) was TRUE.
-		if lElems, ok := rowCtorElems(x.Left); ok {
-			if rElems, ok := rowCtorElems(x.Right); ok && isRowCompareOp(x.Op) {
+		if lElems, ok := rowConstructor(x.Left); ok {
+			if rElems, ok := rowConstructor(x.Right); ok && isRowCompareOp(x.Op) {
 				return evalRowToRowComparison(x.Op, lElems, rElems, slot, ctx)
 			}
 		}
@@ -716,6 +716,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		right, err := evalExprSlot(x.Right, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if v, ok, err := recordComparison(ctx, x, left, right); ok {
+			return v, err
 		}
 		// When the declared result type is float8/float4, perform the arithmetic in
 		// float64 to match PostgreSQL's float8 semantics (approximate, not exact).
@@ -898,6 +901,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if v, ok := recordNullTest(ctx, x.Operand, operand, x.Negated); ok {
+			return NewBoolDatum(v), nil
+		}
 		isNull := operand.IsNull()
 		if x.Negated {
 			return NewBoolDatum(!isNull), nil // IS NOT NULL
@@ -942,6 +948,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv,
 			declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
 			isBareStringLit(x.Left), isBareStringLit(x.Right))
+		if eq, ok, err := recordComparison(ctx, &optimizer.BinaryOp{Op: parser.OpEq, Left: x.Left, Right: x.Right}, lv, rv); ok {
+			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
+		}
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -9889,6 +9898,9 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NewBoolDatum(result)
 	}
+	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
+		return res, err
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
 	// fails the comparison. M0122-0004.
@@ -10074,6 +10086,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		}
 	}
 
+	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
 		innerSlot, err := op.Next()
@@ -10100,7 +10113,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
 				isBareStringLit(rowOp.Elems[i]), false)
-		}, rowOp.Elems)
+		}, rowOp.Elems, records)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -12960,6 +12973,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	// These PostgreSQL 16+ functions validate whether a string is valid input
 	// for a given type. Stub returns true (best-effort) — returning an error
 	// would cause boolean.sql to hang waiting for a SRF response.
+	case "record_eq", "record_ne", "record_lt", "record_le", "record_gt", "record_ge", "btrecordcmp", "record_image_eq", "record_image_ne",
+		"record_larger", "record_smaller", "hash_record", "hash_record_extended":
+		return evalRecordFunction(x, slot, ctx)
 	case "pg_input_is_valid":
 		// M0097-0018: enhanced to validate xid/xid8 inputs.
 		if len(x.Args) == 2 {
@@ -13113,6 +13129,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
 				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
 					return NewBoolDatum(valid), nil
+				}
+				if fields, ok := compositeCastTarget(ctx, t); ok {
+					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
+					return NewBoolDatum(err == nil), nil
 				}
 				// Check if it's a registered enum type. M0097-0071.
 				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -21569,6 +21589,14 @@ func rowCtorElems(e optimizer.Expr) ([]optimizer.Expr, bool) {
 	return nil, false
 }
 
+// rowConstructor is rowCtorElems without the rows that are one value (RowExpr.Constructor).
+func rowConstructor(e optimizer.Expr) ([]optimizer.Expr, bool) {
+	if r, ok := e.(*optimizer.RowExpr); ok && !r.Constructor {
+		return nil, false
+	}
+	return rowCtorElems(e)
+}
+
 // isRowCompareOp reports whether op is one of the six comparison operators
 // that a row-to-row comparison expands element-wise.
 func isRowCompareOp(op parser.OpCode) bool {
@@ -22439,17 +22467,17 @@ func evalConcat(left, right Datum, pos int, ctx *Context, mode concatMode) (Datu
 		// array || element: append element to array.
 		inner := ls[1 : len(ls)-1]
 		if inner == "" {
-			return NewStringDatum("{" + rs + "}"), nil
+			return NewStringDatum("{" + quoteArrayTextElem(rs) + "}"), nil
 		}
-		return NewStringDatum("{" + inner + "," + rs + "}"), nil
+		return NewStringDatum("{" + inner + "," + quoteArrayTextElem(rs) + "}"), nil
 	}
 	if rsIsArr && !lsIsArr {
 		// element || array: prepend element.
 		inner := rs[1 : len(rs)-1]
 		if inner == "" {
-			return NewStringDatum("{" + ls + "}"), nil
+			return NewStringDatum("{" + quoteArrayTextElem(ls) + "}"), nil
 		}
-		return NewStringDatum("{" + ls + "," + inner + "}"), nil
+		return NewStringDatum("{" + quoteArrayTextElem(ls) + "," + inner + "}"), nil
 	}
 	return NewStringDatum(ls + rs), nil
 }

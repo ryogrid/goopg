@@ -118,7 +118,7 @@ func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo, hash bool) (
 // not mergejoinable.
 func unusableKey(e Expr, hash bool) bool {
 	eq, ok := e.(*BinaryOp)
-	return ok && (hash && eq.NoHash || !hash && eq.NoMerge)
+	return ok && (hash && eq.NoHash || !hash && eq.NoMerge || eq.Op == parser.OpEq && unhashableRecords(eq.Left, eq.Right))
 }
 
 // fullJoinByLoop says that a FULL JOIN runs as a nested loop: a condition is an

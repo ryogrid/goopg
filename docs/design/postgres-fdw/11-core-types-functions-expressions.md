@@ -462,6 +462,12 @@ The plan side (when to fetch `ROW(...)`, attribute 0 in `retrieved_attrs`) is do
 - **Missing row.** `CASE WHEN (r.*)::text IS NOT NULL THEN ROW(...) END` gives NULL, unlike a row of NULLs: `y IS NULL` is true for both, `count(y)` and `y::text` differ. The Datum must keep the difference; NULL is `KindNull`, a row of NULLs the text `(,)`.
 - **Equality.** `t = t` of whole rows is `record_eq` (rowtypes.c:1067): two NULL fields are equal, result never NULL. `ROW(a, b) = ROW(c, d)` in the grammar is field by field with NULL (`make_row_comparison_op`).
   goopg uses the second for both. Decide by the syntax: both sides `RowExpr` → by fields, otherwise `record_eq`/`record_cmp`, typed per field. `row(t.*) = t` is false today because texts are compared.
+  Done as `RowExpr.Constructor` (planner) and `record_cmp.go` (executor):
+  - A record is a text here and does not carry its type. The types of its columns come from the two expressions, through a cast to `record` too. Where they cannot be known (a column of type `record` of a subquery) the old comparison by the look of the text stays.
+  - Sort, Gather Merge, Merge Append, IN, ANY and ALL use the same comparison. GROUP BY, DISTINCT, UNION, min and max still use the texts, which is wrong for equal values with different texts (`1.0` and `1.00`) and for the order of text columns that look like numbers.
+  - A join on records is a hash or merge join only if all columns have types with one text per value; otherwise a nested loop, where PostgreSQL would hash.
+- **Input.** `record_in` applies the length of each column, refuses text after the parenthesis and works for the row type of a table. `ROW(...)::t` coerces column by column (`coerce_record_to_complex`). A literal without a type compared with a record is refused, as `record` has no input.
+- `x IS NULL` of a composite value looks at its columns; the columns of a nested record are not looked at.
 - `(fc(1)).b` of a composite result fails with "malformed record literal"; it is solved with the types of §2.
 
 **Removes** 1290; with document 14 also the 3 join entries and the modify entry "the columns of a row are fetched".

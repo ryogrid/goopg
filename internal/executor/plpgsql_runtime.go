@@ -3533,7 +3533,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			}
 			elems = append(elems, le)
 		}
-		return &optimizer.RowExpr{Elems: elems}, nil
+		return &optimizer.RowExpr{Elems: elems, Constructor: true}, nil
 	default:
 		return nil, &ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)}
 	}

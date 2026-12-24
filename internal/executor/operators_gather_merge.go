@@ -84,6 +84,7 @@ type gatherMergeOp struct {
 	// keyText marks the character-string keys (sortKeyTextFlags) for
 	// mergeKeysLess's string arm.
 	keyText []bool
+	records recordKeys
 	sortErr  error
 	slot     MaterializedSlot
 	launched int
@@ -501,7 +502,7 @@ func (o *gatherMergeOp) advanceRow(src *gmSource) (bool, error) {
 // advance). Comparison errors are captured rather than returned so the
 // comparator stays a strict weak ordering, matching sortOp's own discipline.
 func (o *gatherMergeOp) lessKeys(a, b []Datum) bool {
-	return mergeKeysLess(o.keys, o.keyText, a, b, &o.sortErr)
+	return mergeRecordKeysLess(o.ctx, &o.records, o.keys, o.keyText, a, b, &o.sortErr)
 }
 
 // mergeKeysLess orders two rows by their PRECOMPUTED sort-key values. It is
@@ -518,6 +519,10 @@ func (o *gatherMergeOp) lessKeys(a, b []Datum) bool {
 // (heap_compare_slots → ApplySortComparator). The merge comparator had kept
 // the copying, compareDatumTyped form (M0122-0012 C30).
 func mergeKeysLess(keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp *error) bool {
+	return mergeRecordKeysLess(nil, &recordKeys{}, keys, keyText, a, b, errp)
+}
+
+func mergeRecordKeysLess(ctx *Context, records *recordKeys, keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp *error) bool {
 	for i := range keys {
 		pa, pb := &a[i], &b[i]
 		// NULL placement is `NullsFirst`, NOT `Desc`. The two coincide
@@ -553,7 +558,7 @@ func mergeKeysLess(keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp 
 			var ok bool
 			if cmp, ok = fastCompareDatum(pa, pb); !ok {
 				var err error
-				if cmp, err = compareDatumTyped(*pa, *pb, 0, keys[i].Expr); err != nil {
+				if cmp, err = records.compare(ctx, keys, i, *pa, *pb); err != nil {
 					if *errp == nil {
 						*errp = err
 					}

@@ -51,6 +51,12 @@ const (
 func concatModeOf(l, r optimizer.Expr) concatMode {
 	lt, lok := optimizer.ExprResultType(l)
 	rt, rok := optimizer.ExprResultType(r)
+	if _, row := rowCtorElems(l); row && !lok {
+		lt, lok = catalog.Type{Name: "record"}, true
+	}
+	if _, row := rowCtorElems(r); row && !rok {
+		rt, rok = catalog.Type{Name: "record"}, true
+	}
 	// Array operands (M0146-0125). An untyped NULL or string literal beside
 	// an array adopts the array type, so it is array_cat (a literal that is
 	// not an array is then malformed array input); a typed non-array operand

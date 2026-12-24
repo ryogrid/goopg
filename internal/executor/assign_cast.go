@@ -96,21 +96,26 @@ func evalAssignment(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error)
 	if err != nil {
 		return NullDatum, err
 	}
-	if len(col.Type.Args) == 0 || v.IsNull() {
+	return applyColumnLength(ctx, col.Name, col.Type, v)
+}
+
+// applyColumnLength gives v the length of a type, as the input function does.
+func applyColumnLength(ctx *Context, name string, t catalog.Type, v Datum) (Datum, error) {
+	if len(t.Args) == 0 || v.IsNull() {
 		return v, nil
 	}
-	cols, row := []catalog.Column{{Name: col.Name, Type: col.Type}}, Row{v}
+	cols, row := []catalog.Column{{Name: name, Type: t}}, Row{v}
 	if err := coerceRowForConstraintChecks(cols, row, func(int) bool { return true }, ctx, 0); err != nil {
 		return NullDatum, err
 	}
-	if v = row[0]; v.Kind != KindString || col.Type.IsArray {
+	if v = row[0]; v.Kind != KindString || t.IsArray {
 		return v, nil
 	}
-	s, err := coerceTextLikeDatum(col.Type, v)
+	s, err := coerceTextLikeDatum(t, v)
 	if err != nil {
 		return NullDatum, err
 	}
-	return NewStringDatum(catalog.PadBpchar(col.Type, s)), nil
+	return NewStringDatum(catalog.PadBpchar(t, s)), nil
 }
 
 // uncheckedColumns selects the columns of a new row whose domains are not checked

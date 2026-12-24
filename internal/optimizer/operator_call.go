@@ -188,6 +188,10 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 		return nil, err
 	}
 	if r.Builtin {
+		// The operators for a byte by byte comparison of records (rowtypes.c).
+		if name := map[string]string{"*=": "record_image_eq", "*<>": "record_image_ne"}[op.Name]; name != "" {
+			return &FuncCall{pos: pos, Name: name, Args: args, ReturnType: "bool"}, nil
+		}
 		return nil, unsupported
 	}
 	if op.Schema == "" {
@@ -254,9 +258,13 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArrayOperator looks up the comparison of an array, and any operator of
+// checkArrayOperator refuses a literal compared with a record, and looks up the comparison
+// of an array, and any operator of
 // ARRAY(SELECT ...): the analyzer leaves them to the planner.
 func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+	if err := checkRecordOperand(cat, x.Op, l, r); err != nil {
+		return err
+	}
 	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
 	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
 	check := isSublink(l) || isSublink(r)

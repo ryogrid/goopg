@@ -246,12 +246,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// the strings — producing "(abs,20)" >= "(abs,)" = TRUE instead of NULL.
 		// M0097-0128.
 		// ROW(...) calls take the same path (M0146-0080).
-		if _, okL := rowCtorElems(t.Left); okL {
-			if _, okR := rowCtorElems(t.Right); okR && isRowCompareOp(t.Op) {
-				idx := int32(len(*s))
-				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
-				return idx
-			}
+		// So does the comparison of two records, which needs the types of their columns.
+		if isRowCompareOp(t.Op) && mayBeRecord(ctx, t.Left) && mayBeRecord(ctx, t.Right) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
 		}
 		// Row-constructor = (SELECT ...) must use evalExprSlot's element-wise
 		// comparison path (evalRowFuncCallVsSubqueryExpr). The fast path's
@@ -404,7 +403,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if _, isRow := rowCtorElems(t.Operand); isRow || t.Operand == nil {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx

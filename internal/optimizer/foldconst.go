@@ -92,7 +92,7 @@ func (f *folder) fold(e Expr) Expr {
 	// ── NullTest / BooleanTest over a constant (M0146-0124) ───────────
 	case *IsNullExpr:
 		operand := f.fold(x.Operand)
-		if isNull, ok := constantNullness(operand); ok {
+		if isNull, ok := constantNullness(operand); ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
 			return &BooleanConst{pos: x.pos, Value: isNull != x.Negated}
 		}
 		return &IsNullExpr{pos: x.pos, Operand: operand, Negated: x.Negated}

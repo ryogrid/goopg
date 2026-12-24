@@ -5887,6 +5887,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return quoteLiteral(cash.Out(c)) + "::money"
 			}
 		}
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && mayBeRecord(nil, x) {
+			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType) // of a composite type
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.FuncCall:
 		// An operator implemented as a call (money arithmetic → cash_*) is an

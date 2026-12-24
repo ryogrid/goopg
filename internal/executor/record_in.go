@@ -22,7 +22,7 @@ import (
 // composite type in ctx's catalog. A built-in type name answers false
 // without a catalog lookup.
 func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, bool) {
-	if ctx == nil || targetType == "" {
+	if ctx == nil || ctx.Catalog == nil || targetType == "" {
 		return nil, false
 	}
 	base := compositeFieldBaseTypeName(targetType)
@@ -31,7 +31,7 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" {
 		return nil, false
 	}
-	return compositeKeyFields(ctx, base)
+	return catalog.CompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: base})
 }
 
 // recordIn normalises a composite value's text s against the type's fields
@@ -41,16 +41,16 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int) (string, error) {
 	vals, nulls, err := parseRecordText(s)
 	if err != nil {
-		return "", &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", s), Detail: capitalizeDetail(err.Error())}
+		return "", malformedRecord(s, pos, capitalizeDetail(err.Error()))
+	}
+	if len(vals) == 0 && len(fields) == 1 {
+		vals, nulls = []string{""}, []bool{true} // "()" of a record with one column
 	}
 	if len(vals) < len(fields) {
-		return "", &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", s), Detail: "Too few columns."}
+		return "", malformedRecord(s, pos, "Too few columns.")
 	}
 	if len(vals) > len(fields) {
-		return "", &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", s), Detail: "Too many columns."}
+		return "", malformedRecord(s, pos, "Too many columns.")
 	}
 	parts := make([]string, len(fields))
 	for i := range fields {
@@ -61,7 +61,13 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 			continue
 		}
 		d, err := typedFieldInput(ctx, fields[i].Type, vals[i], pos)
+		if err == nil {
+			d, err = applyColumnLength(ctx, fields[i].Name, fields[i].Type, d)
+		}
 		if err != nil {
+			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+				ee.Pos = pos
+			}
 			return "", err
 		}
 		if !d.IsNull() {

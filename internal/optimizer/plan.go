@@ -867,6 +867,10 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// Constructor marks `(a, b)` and ROW(a, b): two of them compare column by
+	// column, and NULL is unknown (make_row_comparison_op). Any other row is
+	// one value, compared with record_eq, where NULLs are equal.
+	Constructor bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string

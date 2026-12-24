@@ -26,7 +26,7 @@ func markRowCompareSublink(pos int, op parser.OpCode, l, r Expr) (bool, error) {
 		return false, nil
 	}
 	var n int
-	if row, ok := l.(*RowExpr); ok {
+	if row, ok := l.(*RowExpr); ok && row.Constructor {
 		n = len(row.Elems)
 	} else if fc, ok := l.(*FuncCall); ok && !fc.Star && strings.EqualFold(fc.Name, "row") {
 		n = len(fc.Args)
@@ -54,7 +54,7 @@ func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node)
 	if isRow {
 		want = len(elems)
 		if fc, ok := op.(*FuncCall); ok { // ROW(...)
-			row := &RowExpr{pos: fc.pos, Elems: fc.Args}
+			row := &RowExpr{pos: fc.pos, Elems: fc.Args, Constructor: true}
 			for _, a := range fc.Args {
 				row.Types = append(row.Types, exprType(a))
 			}
@@ -73,7 +73,7 @@ func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node)
 	}
 	if whole, ok := op.(*RowExpr); ok && !isRow {
 		// A table's row is one value; without this its columns would be compared.
-		return &RowExpr{pos: whole.pos, Elems: []Expr{whole}, Types: []catalog.Type{{Name: "record"}}}, nil
+		return &RowExpr{pos: whole.pos, Elems: []Expr{whole}, Types: []catalog.Type{{Name: "record"}}, Constructor: true}, nil
 	}
 	left := []Expr{op}
 	if c, ok := op.(*StringConst); ok && c.IsUntyped() && want == 1 && isComparisonName(anyOperatorName(x)) {

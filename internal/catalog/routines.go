@@ -1279,7 +1279,7 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 
 // CompositeFieldType converts a CompositeField.ColType string (parser tokens
 // joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
-// catalog type: the base name, single-spaced, plus the array flag.
+// catalog type: the base name, single-spaced, plus the modifiers and the array flag.
 func CompositeFieldType(colType string) Type {
 	s := strings.ToLower(strings.TrimSpace(colType))
 	isArray := false
@@ -1287,7 +1287,14 @@ func CompositeFieldType(colType string) Type {
 		isArray = true
 		s = s[:i]
 	}
+	var args []int64
 	if i := strings.IndexByte(s, '('); i >= 0 {
+		mods, _, _ := strings.Cut(s[i+1:], ")")
+		for _, m := range strings.Split(mods, ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(m), 10, 64); err == nil {
+				args = append(args, n)
+			}
+		}
 		s = s[:i]
 	}
 	// A schema-qualified field type ("public . tst_comp_basic_t", as the
@@ -1299,7 +1306,7 @@ func CompositeFieldType(colType string) Type {
 	if i := strings.LastIndexByte(s, '.'); i >= 0 {
 		s = s[i+1:]
 	}
-	return Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
+	return Type{Name: strings.Join(strings.Fields(s), " "), Args: args, IsArray: isArray}
 }
 
 // routineRow is the columns of the composite type that r returns, nil if it returns

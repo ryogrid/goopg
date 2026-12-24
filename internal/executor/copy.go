@@ -746,8 +746,14 @@ func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 				rangeColumnType(c.ctx, col.Type.Name) || col.Type.IsArray && hasInputValue(col.Type.Name)
 		}
 	}
-	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return c.coerced[i] }, c.ctx, c.plan.Pos()); err != nil {
-		return err
+	for i, coerced := range c.coerced {
+		if !coerced || row[i].IsNull() {
+			continue
+		}
+		in := row[i]
+		if err := coerceRowForConstraintChecks(c.cols, row, func(j int) bool { return j == i }, c.ctx, 0); err != nil {
+			return c.decodeError(&copyColumnError{c.cols[i].Name, in.AppendValueText(nil), err})
+		}
 	}
 
 	return c.storeCopyRow(row)

@@ -1064,6 +1064,7 @@ type sortOp struct {
 	// compare as plain strings (lessKeyVals, M0122-0012 slice 60). A sortOp
 	// built without it compares through compareDatumTyped as before.
 	keyText []bool
+	records recordKeys
 	// live, when set, marks the only columns of the input rows any reader
 	// of this sort's output reads (buildCompleteChild: its consumers and its
 	// keys). Only those cells are read and detached into the stored row; the
@@ -1545,8 +1546,7 @@ func (o *sortOp) lessKeyVals(a, b []Datum) bool {
 			var ok bool
 			if cmp, ok = fastCompareDatum(pa, pb); !ok {
 				var err error
-				k := &o.keys[i]
-				if cmp, err = compareDatumTyped(*pa, *pb, k.Expr.Pos(), k.Expr); err != nil {
+				if cmp, err = o.records.compare(o.ctx, o.keys, i, *pa, *pb); err != nil {
 					if o.sortErr == nil {
 						o.sortErr = err
 					}
@@ -1833,7 +1833,7 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 // o.sortErr and returns false on error so the comparator stays
 // strict-weak-ordered for the rest of the sort.
 func (o *sortOp) lessRows(a, b Row) bool {
-	for _, k := range o.keys {
+	for i, k := range o.keys {
 		av, err := evalSortKeyValue(k.Source(), a, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
@@ -1857,7 +1857,7 @@ func (o *sortOp) lessRows(a, b Row) bool {
 		if av.IsNull() && bv.IsNull() {
 			continue
 		}
-		cmp, err := compareDatumTyped(av, bv, k.Expr.Pos(), k.Expr)
+		cmp, err := o.records.compare(o.ctx, o.keys, i, av, bv)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err

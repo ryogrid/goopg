@@ -1,0 +1,151 @@
+package optimizer
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+)
+
+// checkRecordOperand refuses a literal without a type that is compared with a record,
+// also with one of a named type: the operator is one of record, which has no input
+// function (record_in).
+func checkRecordOperand(cat catalog.Catalog, op parser.OpCode, l, r Expr) error {
+	switch op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	default:
+		return nil
+	}
+	if cat == nil {
+		return nil
+	}
+	lit, other := l, r
+	if _, ok := lit.(*StringConst); !ok {
+		lit, other = r, l
+	}
+	if s, ok := lit.(*StringConst); !ok || !s.IsUntyped() || s.BitString || !isRecordExpr(cat, other) {
+		return nil
+	}
+	return anonymousRecordInput(lit.Pos())
+}
+
+func anonymousRecordInput(pos int) error {
+	return &PlanError{Pos: pos, Code: "0A000", Message: "input of anonymous composite types is not implemented"}
+}
+
+// isRecordExpr says that e has the type record or a composite one.
+func isRecordExpr(cat catalog.Catalog, e Expr) bool {
+	if _, _, ok := recordElems(e); ok {
+		return true
+	}
+	t := exprType(e)
+	if t.IsArray || t.Name == "" {
+		return false
+	}
+	return strings.EqualFold(t.Name, "record") || catalog.RowTypeColumns(cat, t) != nil
+}
+
+// recordElems are the columns of `(a, b)`, ROW(a, b) or a reference to a row; typed says
+// that the row has the type of a table.
+func recordElems(e Expr) (elems []Expr, typed, ok bool) {
+	if x, ok := e.(*RowExpr); ok {
+		return x.Elems, x.RowTypeOID != 0, true
+	}
+	if x, ok := e.(*FuncCall); ok && !x.Star && x.Op == nil && strings.EqualFold(x.Name, "row") {
+		return x.Args, false, true
+	}
+	return nil, false, false
+}
+
+// castRecord is coerce_record_to_complex (parse_coerce.c) for an explicit cast of a row
+// to a composite type: it gives each column its type. Other casts it returns unchanged.
+func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
+	if cat == nil {
+		return x, nil
+	}
+	if s, ok := x.Operand.(*StringConst); ok && s.IsUntyped() && strings.EqualFold(x.TargetType, "record") {
+		return nil, anonymousRecordInput(s.Pos())
+	}
+	elems, typed, ok := recordElems(x.Operand)
+	if !ok || typed {
+		return x, nil
+	}
+	cols := catalog.RowTypeColumns(cat, catalog.Type{Name: x.TargetType})
+	if cols == nil {
+		return x, nil
+	}
+	c := parsefunc.NewCatalog(cat)
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			out, err = x, nil
+		}
+	}()
+	refuse := func(detail string) error {
+		return &PlanError{Pos: x.pos, Code: "42846", Detail: detail,
+			Message: "cannot cast type record to " + c.FormatTypeBE(c.TypeOID(catalog.Type{Name: x.TargetType}))}
+	}
+	row := &RowExpr{pos: x.Operand.Pos(), Constructor: true}
+	t := argTyper{c}
+	for i, col := range cols {
+		if i >= len(elems) {
+			return nil, refuse("Input has too few columns.")
+		}
+		from, to := t.typeOf(elems[i]), c.TypeOID(col.Type)
+		if !c.CanCoerceType([]uint32{from}, []uint32{to}, parsefunc.CoerceExplicit) {
+			return nil, refuse(fmt.Sprintf("Cannot cast type %s to %s in column %d.", c.FormatTypeBE(from), c.FormatTypeBE(to), i+1))
+		}
+		name := c.GoopgTypeName(to)
+		mod := encodeTypmod(strings.ToLower(col.Type.Name), col.Type.Args)
+		el := elems[i]
+		if from != to || mod != 0 {
+			cast := &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: exprType(el).Name, Typmod: mod, Explicit: true}
+			if from == parsefunc.UnknownOID {
+				cast.SourceType = UnknownTypeName
+				if err := checkConstant(cat, el, name); err != nil {
+					return nil, err
+				}
+			}
+			if el, err = castRecord(cat, cast); err != nil {
+				return nil, err
+			}
+		}
+		row.Elems, row.Types = append(row.Elems, el), append(row.Types, col.Type)
+	}
+	if len(elems) > len(cols) {
+		return nil, refuse("Input has too many columns.")
+	}
+	cp := *x
+	cp.Operand = row
+	return &cp, nil
+}
+
+// unhashableRecords says that l = r compares records whose texts can differ although
+// they are equal, or whose columns are not known. Such a join runs as a nested loop:
+// the texts are what a hash or merge join would compare.
+func unhashableRecords(l, r Expr) bool {
+	le, _, lok := recordElems(l)
+	re, _, rok := recordElems(r)
+	if !lok && !rok {
+		return strings.EqualFold(exprType(l).Name, "record") || strings.EqualFold(exprType(r).Name, "record")
+	}
+	if !lok || !rok || len(le) != len(re) {
+		return true
+	}
+	for i := range le {
+		lt, rt := exprType(le[i]), exprType(re[i])
+		if lt.Name != rt.Name || lt.IsArray || rt.IsArray {
+			return true
+		}
+		switch strings.ToLower(lt.Name) {
+		case "int2", "int4", "int8", "oid", "bool", "text", "varchar", "name", "date", "uuid", "bytea":
+		default:
+			return true
+		}
+	}
+	return false
+}

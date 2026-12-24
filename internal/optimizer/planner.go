@@ -11323,7 +11323,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.RowExpr:
-		row := &RowExpr{pos: x.Pos()}
+		row := &RowExpr{pos: x.Pos(), Constructor: true}
 		for _, elem := range x.Elems {
 			re, err := resolveExprAfterAggregate(elem, agg)
 			if err != nil {
@@ -17437,6 +17437,11 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if _, ok := t.Expr.(*parser.RowExpr); ok {
 		return "row", exprType(e)
 	}
+	if c, ok := e.(*CastExpr); ok {
+		if _, isRow := c.Operand.(*RowExpr); isRow {
+			return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
+		}
+	}
 	// FigureColnameInternal's CASE and COLLATE arms read the parsed
 	// expression, not what it folds to: `case when true then vc end` is
 	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
@@ -20302,7 +20307,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			elems[i] = re
 			types[i] = exprType(re)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types}, nil
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, Constructor: true}, nil
 	case *parser.ExtractExpr:
 		src, err := resolveExpr(x.Source, ctx)
 		if err != nil {
@@ -20596,7 +20601,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				return &TypedStringLit{pos: lit.Pos(), Type: typeName, Value: lit.Value}, nil
 			}
 		}
-		return &CastExpr{pos: x.Pos(), Operand: operand, TargetType: typeName, SourceType: srcType, Typmod: typmod, Explicit: true}, nil
+		return castRecord(ctx.cat, &CastExpr{pos: x.Pos(), Operand: operand, TargetType: typeName, SourceType: srcType, Typmod: typmod, Explicit: true})
 	case *parser.IsNullExpr:
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -21620,7 +21625,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
 	default:
 		return e
 	}
@@ -21896,7 +21901,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
 	default:
 		return e
 	}
