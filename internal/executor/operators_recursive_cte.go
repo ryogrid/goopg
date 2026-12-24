@@ -63,10 +63,8 @@ type recursiveUnionOp struct {
 	output    []Row
 	// seen tracks rows already in output for UNION (non-ALL) dedup.
 	seen map[string]bool
-	// colTrims marks bpchar output columns: UNION dedup hashes the
-	// bcTruelen image so padding-width variants of one value dedup to
-	// one row (hashbpchar parity, M0146).
-	colTrims []bool
+	// forms are those of the output columns in the dedup key of UNION. M0146.
+	forms    keyForms
 	outIdx   int
 	initDone bool
 	done     bool
@@ -116,8 +114,8 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 	if !o.initDone {
 		if !o.plan.UnionAll {
 			o.seen = make(map[string]bool)
-			if o.colTrims == nil {
-				o.colTrims = bpcharSchemaTrims(o.plan.Output())
+			if o.forms == nil {
+				o.forms = schemaKeyForms(o.plan.Output())
 			}
 		}
 		for {
@@ -131,7 +129,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 			row := slotRow(slot)
 			r := cloneRowOwned(row)
 			if !o.plan.UnionAll {
-				key := rowKeyTrimmed(r, nil, o.colTrims)
+				key := rowKeyTrimmed(o.ctx, r, nil, o.forms)
 				if o.seen[key] {
 					continue // skip duplicates in anchor for UNION
 				}
@@ -196,7 +194,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 			r := cloneRowOwned(row)
 			if !o.plan.UnionAll {
 				// UNION semantics: only keep rows not already seen.
-				key := rowKeyTrimmed(r, nil, o.colTrims)
+				key := rowKeyTrimmed(o.ctx, r, nil, o.forms)
 				if o.seen[key] {
 					continue
 				}
@@ -232,18 +230,14 @@ func rowKey(row Row) string {
 // part of the dedup key, exactly as PG dedups on the distinct clause
 // columns rather than the physical tuple. M0143-0009.
 func rowKeyExcluding(row Row, skip map[int]bool) string {
-	return rowKeyTrimmed(row, skip, nil)
+	return rowKeyTrimmed(nil, row, skip, nil)
 }
 
-// rowKeyTrimmed is rowKeyExcluding with per-column bpchar normalisation:
-// trims[i] marks a bpchar-typed column, whose key image is the bcTruelen
-// form — the dedup/grouping twin of hashbpchar. A char(20) 'x' and a
-// char(5) 'x' must render one key or UNION DISTINCT / INTERSECT / EXCEPT /
-// recursive-CTE dedup and hash DISTINCT silently split a group PG merges.
-// trims == nil keeps the historical byte-exact key. M0146 bpchar hash
-// parity.
-func rowKeyTrimmed(row Row, skip map[int]bool, trims []bool) string {
-	return string(appendRowKeyTrimmed(nil, row, skip, trims))
+// rowKeyTrimmed is the key of a row, each column in its form: a char(20) 'x' and a
+// char(5) 'x', or two texts of one array, are the same in UNION, INTERSECT, EXCEPT
+// and DISTINCT. M0146.
+func rowKeyTrimmed(ctx *Context, row Row, skip map[int]bool, forms keyForms) string {
+	return string(appendRowKeyTrimmed(ctx, nil, row, skip, forms))
 }
 
 // appendRowKeyTrimmed appends rowKeyTrimmed's key to buf: the datumKey of each kept
@@ -251,15 +245,13 @@ func rowKeyTrimmed(row Row, skip map[int]bool, trims []bool) string {
 // between them. No text has one, and the key of a bytea has its length. A caller
 // that reuses buf and looks the key up as map[string(buf)] allocates only for a key
 // it keeps (M0122-0012 slice 70: TPC-DS Q75's UNION DISTINCT keyed ~485 K rows).
-func appendRowKeyTrimmed(buf []byte, row Row, skip map[int]bool, trims []bool) []byte {
+func appendRowKeyTrimmed(ctx *Context, buf []byte, row Row, skip map[int]bool, forms keyForms) []byte {
 	start := len(buf)
 	for i, d := range row {
 		if skip[i] {
 			continue
 		}
-		if i < len(trims) && trims[i] {
-			d = trimStringDatum(d)
-		}
+		d = forms.of(ctx, i, d)
 		if len(buf) > start {
 			buf = append(buf, 0)
 		}
