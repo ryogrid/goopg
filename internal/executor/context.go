@@ -733,6 +733,9 @@ type Context struct {
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
+
+	// CursorRows returns the rows of pg_cursors.
+	CursorRows func() [][]string
 	LastSeqVal  int64
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)

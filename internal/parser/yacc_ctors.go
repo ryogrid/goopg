@@ -691,13 +691,8 @@ func NewCloseStmt(pos int, name string) *CloseStmt {
 	return &CloseStmt{pos: pos, Name: name}
 }
 
-func NewDeclareCursorStmt(pos int, name string, query Stmt) *DeclareCursorStmt {
-	return &DeclareCursorStmt{pos: pos, Name: name, Query: query}
-}
-
-// NewFetchStmt — Count < 0 means ALL; Forward false means BACKWARD.
-func NewFetchStmt(pos int, name string, count int64, forward bool) *FetchStmt {
-	return &FetchStmt{pos: pos, CursorName: name, Count: count, Forward: forward}
+func NewDeclareCursorStmt(pos int, name string, options CursorOptions, query Stmt) *DeclareCursorStmt {
+	return &DeclareCursorStmt{pos: pos, Name: name, Options: options, Query: query}
 }
 
 func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string) *AnalyzeStmt {
