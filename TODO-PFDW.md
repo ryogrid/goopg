@@ -330,8 +330,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
 - [x] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
 - [x] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
-- [ ] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
-- [ ] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
+- [x] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
+- [x] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
 - [ ] P18-8 Reltarget and order handed to the wrapper; repeated group key (§6)
 - [ ] P18-10 Range-table numbers when allocated (§8)
 - [ ] G-W3 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
@@ -421,7 +421,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [x] P17-12 Partitionwise aggregation, full and partial (§9)
-- [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
+- [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
 - [ ] P18-12 Catalog scans, `CTE t`, Subquery Scan (§9)
