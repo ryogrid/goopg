@@ -102,7 +102,7 @@ func keyImageType(e, other optimizer.Expr) (catalog.Type, bool) {
 		return catalog.Type{}, false
 	}
 	t, ok := optimizer.ExprResultType(e)
-	if other != nil && (!ok || isBareStringLit(e)) {
+	if other != nil && (!ok || isUnknownOperand(e)) {
 		t, ok = optimizer.ExprResultType(other)
 	}
 	return t, ok && !textIsKey(&t)
@@ -126,7 +126,7 @@ func inImageType(x *optimizer.InExpr) (catalog.Type, bool) {
 	if _, isRow := x.Operand.(*optimizer.RowExpr); isRow {
 		return catalog.Type{}, false
 	}
-	if !isBareStringLit(x.Operand) {
+	if !isUnknownOperand(x.Operand) {
 		return keyImageType(x.Operand, nil)
 	}
 	if x.Plan != nil {
@@ -135,7 +135,7 @@ func inImageType(x *optimizer.InExpr) (catalog.Type, bool) {
 		}
 	}
 	for _, e := range x.List {
-		if !isBareStringLit(e) {
+		if !isUnknownOperand(e) {
 			return keyImageType(e, nil)
 		}
 	}
@@ -154,7 +154,7 @@ func keyImages(ctx *Context, t catalog.Type, values []Datum) []Datum {
 // firstTypedExpr is the first of exprs that is no untyped literal.
 func firstTypedExpr(exprs []optimizer.Expr) optimizer.Expr {
 	for _, e := range exprs {
-		if !isBareStringLit(e) {
+		if !isUnknownOperand(e) {
 			return e
 		}
 	}
@@ -227,7 +227,7 @@ func exprKeyForm(e, other optimizer.Expr) keyForm {
 	if e == nil {
 		return keyForm{}
 	}
-	if declaredBpcharTypmod(e) > 0 || other != nil && isBareStringLit(e) && declaredBpcharTypmod(other) > 0 {
+	if declaredBpcharTypmod(e) > 0 || other != nil && isUnknownOperand(e) && declaredBpcharTypmod(other) > 0 {
 		return keyForm{trim: true}
 	}
 	if t, ok := keyImageType(e, other); ok {

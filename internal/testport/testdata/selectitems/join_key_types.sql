@@ -1,0 +1,26 @@
+-- A join key is checked once, also one of an enum, an oid or a float.
+create type jk_enum as enum ('b', 'a', 'c');
+create table jk1 (c jk_enum, f float8, o oid, i interval);
+create table jk2 (c jk_enum, f float8, o oid, i interval);
+insert into jk1 values ('a', 0, 1, '1 day'), ('b', 'nan', 4294967295, '1 mon'), ('c', 1, 3, '1 s'), (null, null, null, null);
+insert into jk2 values ('c', '-0', 4294967295, '24:00'), ('a', 'nan', 1, '30 days'), ('b', 1, 7, '2 s');
+set enable_hashjoin = off;
+set enable_nestloop = off;
+explain (costs off) select * from jk1 left join jk2 on jk1.c = jk2.c;
+explain (costs off) select * from jk1 full join jk2 on jk1.c = jk2.c and jk1.o = jk2.o;
+explain (costs off) select * from jk1 left join jk2 on jk1.f = jk2.f;
+select * from jk1 join jk2 using (c) order by 1;
+select jk1.f, jk2.f from jk1 join jk2 using (f) order by 1;
+select jk1.o, jk2.o from jk1 join jk2 using (o) order by 1;
+select jk1.i, jk2.i from jk1 join jk2 using (i) order by 1;
+select jk1.c, jk2.c from jk1 full join jk2 on jk1.c = jk2.c and jk1.o = jk2.o order by 1, 2;
+set enable_hashjoin = on;
+set enable_mergejoin = off;
+explain (costs off) select * from jk1 left join jk2 on jk1.f = jk2.f and jk1.o = jk2.o;
+explain (costs off) select * from jk1 left join jk2 on jk1.o = jk2.o and jk1.c = jk2.c;
+select * from jk1 join jk2 using (c) order by 1;
+select jk1.f, jk2.f from jk1 join jk2 using (f) order by 1;
+select jk1.o, jk2.o from jk1 join jk2 using (o) order by 1;
+select jk1.i, jk2.i from jk1 join jk2 using (i) order by 1;
+insert into jk1 (o) values (1::int8), (-1), (5::int2);
+select o from jk1 order by 1;

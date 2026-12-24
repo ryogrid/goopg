@@ -32,6 +32,8 @@ type FdwUpper struct {
 	// Input (OutputRef).
 	GroupBy []Expr
 	Aggs    []AggregateCall
+	// Clause is GROUP BY as written.
+	Clause []FdwGroupItem
 	// Pinned are keys of GROUP BY that a condition pins to a constant. The groups
 	// are the same without them.
 	Pinned []Expr
@@ -52,6 +54,10 @@ type FdwUpper struct {
 	// three lists, and TargetAt which one has all of a Target; -1 is none.
 	ColumnAt, TargetAt []int
 }
+
+// FdwGroupItem is an item of GROUP BY: column Column in the terms of Target, and
+// the entry of Target it stands for, or -1.
+type FdwGroupItem struct{ Column, Target int }
 
 // NumGroupKeys is the length of processed_groupClause: the keys that are neither
 // constants nor another key again.
@@ -349,6 +355,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 		}
 		u.GroupBy = append(u.GroupBy, moved)
 	}
+	var pinnedInputs []int // of u.Pinned
 	pinned := slices.Clone(agg.PrunedGroupInputs)
 	for _, e := range agg.Passthrough {
 		cr, ok := e.(*ColumnRef)
@@ -356,6 +363,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 			return nil, nil
 		}
 		u.Pinned = append(u.Pinned, in.cols[cr.Index])
+		pinnedInputs = append(pinnedInputs, cr.Index)
 		pinned = slices.DeleteFunc(pinned, func(i int) bool { return i == cr.Index })
 	}
 	for _, i := range pinned {
@@ -363,6 +371,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 			return nil, nil
 		}
 		u.Pinned = append(u.Pinned, in.cols[i])
+		pinnedInputs = append(pinnedInputs, i)
 	}
 	if agg.GroupedNoKeys && len(u.Pinned) == 0 {
 		return nil, nil
@@ -384,6 +393,24 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 		if !onlyInitPlans(e) || !inside {
 			return nil, nil
 		}
+	}
+	for _, w := range agg.Written {
+		item := FdwGroupItem{Column: w.Key, Target: w.Target}
+		if w.Key < 0 {
+			at := slices.Index(pinnedInputs, w.Input)
+			if at < 0 {
+				return nil, nil
+			}
+			item.Column = len(u.GroupBy) + len(u.Aggs) + at
+		}
+		is := func(e Expr) bool { cr, ok := e.(*ColumnRef); return ok && cr.Index == item.Column }
+		if item.Target >= len(target) || item.Target >= 0 && !is(target[item.Target]) {
+			item.Target = -1
+		}
+		if item.Target < 0 {
+			item.Target = slices.IndexFunc(target, is)
+		}
+		u.Clause = append(u.Clause, item)
 	}
 	rel := newRelOptInfo(1, u.Rows, tupleWidth(agg.Output()))
 	rel.NCols = len(agg.Output())
@@ -982,13 +1009,16 @@ func exprName(e Expr) string {
 
 // foreignScanIsAll reports a query that one foreign scan answers. It has locked
 // the rows too, so that no LockRows is needed. As in PostgreSQL that is up to a
-// wrapper that plans the final step.
+// wrapper that plans the final step. The local join is no longer needed then.
 func foreignScanIsAll(n Node) bool {
 	for {
 		switch x := n.(type) {
 		case *ForeignScan:
 			_, ok := x.Routine.(FdwUpperRoutine)
-			return ok && x.Planned
+			if ok = ok && x.Planned; ok {
+				x.localJoin, x.localCols = nil, nil
+			}
+			return ok
 		case *Project:
 			n = x.Child
 		case *Filter:

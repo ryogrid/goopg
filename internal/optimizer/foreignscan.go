@@ -113,6 +113,8 @@ type ForeignScan struct {
 	// needKey is the relationKey its columns have in need. The relation can get
 	// another number later, when its query is pulled up.
 	needKey string
+	// outputs is set in a simple subquery until the query around it is known.
+	outputs *subqueryOutputs
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool

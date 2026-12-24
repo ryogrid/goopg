@@ -173,7 +173,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 			typ = "oid"
 		}
 		return v, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typ, s)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typ, s)}
 	case isBoolType(col.Type.Name):
 		// evalCast owns the accepted boolean spellings ("t"/"yes"/"on"/…);
 		// duplicating that list here is exactly the sibling-drift this file's
@@ -181,7 +181,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 		d, err := evalCast(v, "bool", pos, nil)
 		if err != nil {
 			return v, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", s)}
 		}
 		return d, nil
 	case isByteaType(col.Type.Name):
@@ -191,7 +191,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type bytea: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type bytea: \"%s\"", s)}
 		}
 		return NewBytesDatum(b), nil
 	case isTimeTzType(col.Type.Name):
@@ -201,7 +201,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", s)}
 		}
 		return NewTimeTZDatum(t, offsetSecs), nil
 	case isTimeOfDayType(col.Type.Name):
@@ -211,7 +211,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type time: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type time: \"%s\"", s)}
 		}
 		return NewTimeOfDayDatum(t), nil
 	}

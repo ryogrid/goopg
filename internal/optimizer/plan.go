@@ -924,6 +924,9 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Pulled marks the row of a subquery or view that was pulled up, or of a join
+	// with an alias: it is not that of the relation that its columns come from.
+	Pulled bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.
@@ -2001,6 +2004,11 @@ type AggregateCall struct {
 
 func (a AggregateCall) Pos() int { return a.pos }
 
+// GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
+// its input column Input. Target is the entry of the select list that it stands
+// for, or -1.
+type GroupItem struct{ Key, Input, Target int }
+
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
 // Passthrough holds expressions for columns that are functionally determined
@@ -2138,6 +2146,10 @@ type Aggregate struct {
 	// carry it (PG forces the rollup order there).
 	GroupClause []GroupClauseKey
 
+	// Written is GROUP BY as written (parse->groupClause), which has the keys
+	// that are left out of GroupExprs and those that are there twice. It is nil
+	// for grouping sets.
+	Written []GroupItem
 	// PrunedGroupInputs are the input-column indices of the GROUP BY items
 	// that remove_useless_groupby_columns and the redundant-pathkey filter
 	// (groupkeyconst.go) dropped from GroupExprs, ascending. The aggregate
@@ -2871,7 +2883,19 @@ type Values struct {
 	// defaultsFrom is the first column that the VALUES of an INSERT do not
 	// have: from there on the rows have defaults. 0 if this is not such a list.
 	defaultsFrom int
+	// Alias and RTID are of the range table entry of a VirtualSource.
+	Alias string
+	RTID  int32
 }
+
+// IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a
+// system view: the OIDs of the views come from initdb.
+func (n *Values) IsCatalogScan() bool {
+	return n.VirtualSource != nil && n.RTID != 0 && n.VirtualSource.Schema == "pg_catalog" &&
+		n.VirtualSource.OID > 0 && n.VirtualSource.OID < firstGenbkiObjectID
+}
+
+const firstGenbkiObjectID = 10000
 
 // RowCount is the number of rows the node produces as planned: the literal
 // rows, or a virtual catalog's row count at plan time.

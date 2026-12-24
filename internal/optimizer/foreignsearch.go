@@ -44,7 +44,9 @@ func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 // setNeeded finds the columns that something besides quals reads.
 func (c *FdwRelContext) setNeeded(quals []Expr) {
 	c.Needed, c.read = c.Scan.need.columns(c.Scan, quals), nil
-	if c.Scan.copiesRow() {
+	if _, named := c.Scan.need.rowValue(c.Scan); named {
+		c.read = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, quals, nil)
+	} else if c.Scan.copiesRow() {
 		c.read = c.Scan.need.columnsBut(c.Scan, quals, nil)
 	}
 }
@@ -105,6 +107,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
 		// The copy is a whole row there, not its columns.
 		n.Above = c.Scan.need.columnsBut(c.Scan, c.Restrict, nil)
+	}
+	if _, whole := c.Scan.need.rowValue(c.Scan); whole && c.Join == nil && c.Upper == nil {
+		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
@@ -365,11 +370,16 @@ type foreignNeed struct {
 	// implied are conditions that restrictions of the tables stand for
 	// (constantClasses).
 	implied []Expr
+	// withoutList is the need of the same query without its select list.
+	withoutList func() *foreignNeed
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// returned is one more than the number of references before those of the
 	// RETURNING list of a changed foreign table, 0 if there is no such list.
 	returned int
+	// change is the statement if that is an UPDATE or DELETE of a foreign table. The
+	// target has a need of its own there.
+	change *foreignChange
 	// rows says that the row of a pulled-up subquery is read, whose columns can
 	// come from any relation.
 	rows bool
@@ -383,6 +393,9 @@ type foreignConjunct struct {
 	refs       foreignRefs
 	sublink    bool
 	opaque     bool // shares its position with another
+	// twins is the number of others with the same position and references: the
+	// halves of a BETWEEN.
+	twins int
 	// ambiguous says that the same column is at the same position elsewhere.
 	ambiguous bool
 }
@@ -547,7 +560,12 @@ func (n *foreignNeed) addConjunct(c foreignConjunct) {
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
 		if o.pos == c.pos {
-			o.opaque, c.opaque = true, true
+			if !o.sublink && !c.sublink && len(c.refs.seq) > 0 && slices.Equal(o.refs.seq, c.refs.seq) && slices.Equal(o.refs.at, c.refs.at) {
+				o.twins++
+				c.twins++
+			} else {
+				o.opaque, c.opaque = true, true
+			}
 		}
 		// The text of a view has positions of its own.
 		for _, r := range c.refs.at {
@@ -691,7 +709,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		return false
 	}
-	restricts := make(map[int]int, len(quals))
+	restricts, number := make(map[int]int, len(quals)), make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
 	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
@@ -705,6 +723,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		// A subquery that became a join is not in the restriction.
 		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
+		number[q.Pos()]++
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
@@ -714,13 +733,18 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 				continue
 			}
 			refs, isRestriction := restricts[c.pos]
-			if !c.opaque && isRestriction && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
+			if !c.opaque && isRestriction && number[c.pos] > c.twins && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
 				continue
 			}
 			out[i] = reads(&c.refs, i)
 		}
 	}
 	return out
+}
+
+// sameQuery says that both are needs of one query level.
+func (n *foreignNeed) sameQuery(o *foreignNeed) bool {
+	return n == o || n != nil && o != nil && n.change != nil && n.change == o.change
 }
 
 // nameInQuery is the name by which the query refers to the scan's columns.
@@ -769,6 +793,16 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			}
 			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
+		} else if l.target {
+			own = append(own, l) // only its number is missing
+		}
+	}
+	for _, l := range foreignLeavesOf(from) {
+		if l.outputs != nil {
+			if err := l.narrow(need, cat); err != nil {
+				_ = noteFdwError(cat, err)
+				break
+			}
 		}
 	}
 	ctx.foreignNeed = need
@@ -810,6 +844,13 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
 	}
 	need.resolvePulled(ctx.pulledDerived, ctx.bindings)
+	if len(s.Targets) > 0 {
+		need.withoutList = func() *foreignNeed {
+			c := *s
+			c.Targets = nil
+			return statementNeed(&c, ctx)
+		}
+	}
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
 	}

@@ -41,6 +41,9 @@ const (
 	listExact = 1 << iota
 	listSmall
 	listLabel
+	// listMerged: the Materialize below is one that a merge join puts above its
+	// inner input, and asks its input for nothing (create_mergejoin_plan).
+	listMerged
 )
 
 type targetWalker struct {
@@ -50,6 +53,8 @@ type targetWalker struct {
 	// members has the inheritance parents of the scans under LockRows.
 	members map[int32]int32
 	roots   map[int32]bool // foreignRoots
+	// joinedMembers: below the Append of a partitionwise join.
+	joinedMembers bool
 	// late are the columns that expand_inherited_rtentry adds after all others, and
 	// tree is the target of the UPDATE or DELETE.
 	late map[RelOutput]bool
@@ -249,9 +254,12 @@ func dropsExistsTargets(n Node) bool {
 		case *Filter:
 			n = x.Child
 		case *Limit:
+			if x.Offset != nil {
+				return false
+			}
 			n = x.Child
 		case *Values:
-			return len(x.Rows) == 1
+			return x.VirtualSource != nil || len(x.Rows) == 1
 		case *Aggregate, *WindowAgg, *SetOp, *ProjectSet, *RecursiveUnion, *LockRows:
 			return false
 		default:
@@ -434,6 +442,9 @@ func projector(n Node) Node {
 	}
 }
 
+// EntryOfExpr is EntryOf for an expression over the rows of n.
+func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, PrintedNode(n)) }
+
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 	if c, ok := e.(*CastExpr); ok && c.Assigned != nil {
@@ -485,7 +496,7 @@ func sameRow(n Node) Node {
 
 // wholeRow is the entry for a reference to the row of a relation.
 func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
-	if r.Constructor || len(r.Elems) == 0 {
+	if r.Constructor || r.Pulled || len(r.Elems) == 0 {
 		return OutputEntry{}, false
 	}
 	c, ok := r.Elems[0].(*ColumnRef)
@@ -599,6 +610,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 			return EntryOf(x.Child, i)
 		}
 		if i < len(x.Targets) {
+			if _, ok := x.Targets[i].(*ColumnRef); ok && x.Child == nil {
+				break // a column of the relation that it stands for
+			}
 			return exprEntry(x.Targets[i], x.Child, x)
 		}
 	case *Filter:
@@ -669,8 +683,28 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		if !isMemberAppend(x) {
 			return EntryOf(x.Left, i)
 		}
+		if GroupsMembers(x) {
+			// The Append of the partial results of a partition's partitions prints
+			// the names of the first one, that of the query's table its own.
+			e, ok := EntryOf(x.Left, i)
+			if p := appendParents(x); ok && !x.SubpartitionMerge && len(p) == 1 && p[0].RTID != 0 && e.Column.Column != "" {
+				e.Column = RelOutput{RTID: p[0].RTID, Column: e.Column.Column}
+			}
+			return e, ok
+		}
 		if n.Output()[i].Resjunk {
 			return none, false
+		}
+		if c := n.Output()[i]; len(x.PartitionwiseParents) > 1 && c.SourceTableIdx != 0 {
+			// The layout of a partitionwise join need not have the order of
+			// the parents.
+			for _, parent := range x.PartitionwiseParents {
+				if parent.RTID != 0 && slices.ContainsFunc(parent.Output(), func(p SchemaColumn) bool {
+					return p.SourceTableIdx == c.SourceTableIdx && p.Name == c.Name
+				}) {
+					return OutputEntry{Column: RelOutput{RTID: parent.RTID, Column: c.Name}}, true
+				}
+			}
 		}
 		for _, parent := range appendParents(x) {
 			w := visibleWidth(parent.Output())
@@ -933,7 +967,12 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *Limit:
 		out = w.walk(x.Child, need, extra, flags, target)
 	case *Materialize:
-		out = w.walk(x.Child, need, extra, flags|listSmall, target)
+		if flags&listMerged != 0 {
+			flags &^= listMerged
+		} else {
+			flags |= listSmall
+		}
+		out = w.walk(x.Child, need, extra, flags, target)
 	case *Memoize:
 		out = w.walk(x.Child, need, extra, flags|listSmall, target)
 	case *Gather:
@@ -1178,7 +1217,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	for _, at := range up.TargetAt {
 		switch {
 		case at >= 0:
-			out = addEntries(out, w.source(x, at))
+			out = append(out, w.source(x, at)) // a column can be selected twice
 		case len(here) > 0:
 			out, here = append(out, here[0]), here[1:]
 		}
@@ -1189,7 +1228,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 // physical is the row of the table that is scanned, if use_physical_tlist takes
 // that for the list.
 func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]OutputEntry, bool) {
-	if flags&(listExact|listSmall) != 0 {
+	if flags&(listExact|listSmall) != 0 || w.joinedMembers {
 		return nil, false
 	}
 	dropped := false
@@ -1447,6 +1486,9 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 				rightFlags = listSmall
 			}
 		}
+		if _, ok := PrintedNode(right).(*Materialize); ok && j.Algo == JoinAlgoMerge {
+			rightFlags = listMerged
+		}
 		switch j.Type {
 		case JoinTypeRight, JoinTypeRightSemi, JoinTypeRightAnti:
 			first, second = right, left
@@ -1665,16 +1707,33 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	return out
 }
 
+// GroupsMembers reports an Append of the groups of the members, not of their rows.
+func GroupsMembers(x *SetOp) bool {
+	left := x
+	for {
+		l, ok := left.Left.(*SetOp)
+		if !ok || !isMemberAppend(x) {
+			break
+		}
+		left = l
+	}
+	_, ok := projector(left.Left).(*Aggregate)
+	return ok && isMemberAppend(x)
+}
+
 func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []OutputEntry {
 	if !x.All || x.Op != parser.SetOpUnion {
 		w.root(x.Left, false)
 		w.root(x.Right, false)
 		return w.all(x)
 	}
-	member := isMemberAppend(x)
+	member, columns := isMemberAppend(x), w.all(x)
 	mine := func(e OutputEntry) bool {
 		if e.Home == Node(x) {
 			return e.Expr != nil
+		}
+		if GroupsMembers(x) {
+			return hasEntry(columns, e)
 		}
 		if !member {
 			return returns(x, e)
@@ -1692,7 +1751,8 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		out = w.ordered(need, nil, mine)
 	}
 	out = w.sortKeys(out, x.MergeKeys, x)
-	columns := w.all(x)
+	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
+	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	for _, m := range AppendMembers(x) {
 		var list []OutputEntry
 		for _, e := range out {

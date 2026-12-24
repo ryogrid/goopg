@@ -163,7 +163,7 @@ func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (float64,
 		return et.Values[i].SortOrder, nil
 	}
 	return 0, &ExecError{Code: "22P02", Pos: pos,
-		Message: fmt.Sprintf("invalid input value for enum %s: %q", typeDisplay(ctx, &recordColumn{typ: catalog.Type{Name: et.Name}, oid: et.OID}), label)}
+		Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", typeDisplay(ctx, &recordColumn{typ: catalog.Type{Name: et.Name}, oid: et.OID}), label)}
 }
 
 // arrayInElems is array_in + array_out for an array of elemType: each element that is

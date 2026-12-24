@@ -1,0 +1,219 @@
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server lb foreign data wrapper postgres_fdw options (dbname %L, port %L, host %L)', current_database(), current_setting('port'), '127.0.0.1'); end $$;
+DO
+create user mapping for current_user server lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table a (id int primary key, n int, t text);
+CREATE TABLE
+create table b (id int primary key, x int, y text);
+CREATE TABLE
+create table c (id int primary key, z int);
+CREATE TABLE
+insert into a select g, g % 5, 't' || g from generate_series(1, 20) g;
+INSERT 0 20
+insert into b select g, g * 2, 'y' || g from generate_series(1, 10) g;
+INSERT 0 10
+insert into c select g, g from generate_series(1, 5) g;
+INSERT 0 5
+create foreign table fa (id int, n int, t text) server lb options (table_name 'a');
+CREATE FOREIGN TABLE
+create foreign table fb (id int, x int, y text) server lb options (table_name 'b');
+CREATE FOREIGN TABLE
+create foreign table fc (id int, z int) server lb options (table_name 'c');
+CREATE FOREIGN TABLE
+create table loc (id int, v int);
+CREATE TABLE
+insert into loc values (1, 10), (2, 20), (30, 3);
+INSERT 0 3
+create function same(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end';
+CREATE FUNCTION
+create operator === (function = same, leftarg = int, rightarg = int);
+CREATE OPERATOR
+-- An UPDATE or DELETE over a join that the server computes fetches the rows of
+-- all relations as values, and shows how to compute the join here.
+explain (verbose, costs off) update fa set n = case when random() >= 0 then fa.n + b.x else 0 end from fb b where fa.id = b.id and fa.id < 4;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Update on public.fa
+   Remote SQL: UPDATE public.a SET n = $2 WHERE ctid = $1
+   ->  Hash Join
+         Output: CASE WHEN (random() >= '0'::double precision) THEN (fa.n + b.x) ELSE 0 END, fa.ctid, fa.*, b.*
+         Hash Cond: (b.id = fa.id)
+         ->  Foreign Scan on public.fb b
+               Output: b.x, b.*, b.id
+               Remote SQL: SELECT id, x, y FROM public.b
+         ->  Hash
+               Output: fa.n, fa.ctid, fa.*, fa.id
+               ->  Foreign Scan on public.fa
+                     Output: fa.n, fa.ctid, fa.*, fa.id
+                     Remote SQL: SELECT id, n, t, ctid FROM public.a WHERE ((id < 4)) FOR UPDATE
+(13 rows)
+
+update fa set n = case when random() >= 0 then fa.n + b.x else 0 end from fb b where fa.id = b.id and fa.id < 4 returning fa, b, fa.n, b.y;
+    fa    |    b     | n | y  
+----------+----------+---+----
+ (1,3,t1) | (1,2,y1) | 3 | y1
+ (2,6,t2) | (2,4,y2) | 6 | y2
+ (3,9,t3) | (3,6,y3) | 9 | y3
+(3 rows)
+
+UPDATE 3
+explain (verbose, costs off) delete from fa using fb b where fa.id = b.id and random() >= 0 and fa.id = 4 returning fa.t, b, b.x;
+                                                                                                  QUERY PLAN                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on public.fa
+   Output: fa.t, b.*, b.x
+   Remote SQL: DELETE FROM public.a WHERE ctid = $1 RETURNING t
+   ->  Foreign Scan
+         Output: fa.ctid, b.*, b.x
+         Filter: (random() >= '0'::double precision)
+         Relations: (public.fa) INNER JOIN (public.fb b)
+         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.x, r2.y) END, r2.x FROM (public.a r1 INNER JOIN public.b r2 ON (((r2.id = 4)) AND ((r1.id = 4)))) FOR UPDATE OF r1
+         ->  Nested Loop
+               Output: fa.ctid, b.*, b.x
+               ->  Foreign Scan on public.fa
+                     Output: fa.ctid, fa.id
+                     Remote SQL: SELECT id, ctid FROM public.a WHERE ((id = 4)) FOR UPDATE
+               ->  Materialize
+                     Output: b.*, b.x, b.id
+                     ->  Foreign Scan on public.fb b
+                           Output: b.*, b.x, b.id
+                           Remote SQL: SELECT id, x, y FROM public.b WHERE ((id = 4))
+(18 rows)
+
+delete from fa using fb b where fa.id = b.id and random() >= 0 and fa.id = 4 returning fa.t, b, b.x;
+ t  |    b     | x 
+----+----------+---
+ t4 | (4,8,y4) | 8
+(1 row)
+
+DELETE 1
+update fa set t = b.y || (random() * 0)::int from fb b left join fc c on b.id = c.id where fa.id = b.id and b.id > 4 returning fa.*, b.id, c, c.z;
+ id | n |  t   | id |   c   | z 
+----+---+------+----+-------+---
+  5 | 0 | y50  |  5 | (5,5) | 5
+  6 | 1 | y60  |  6 |       |  
+  7 | 2 | y70  |  7 |       |  
+  8 | 3 | y80  |  8 |       |  
+  9 | 4 | y90  |  9 |       |  
+ 10 | 0 | y100 | 10 |       |  
+(6 rows)
+
+UPDATE 6
+-- the same with a trigger, views, subqueries in FROM and local tables
+create function tr() returns trigger language plpgsql as $$ begin raise notice '% % -> %', tg_op, old, new; if tg_op = 'DELETE' then return old; end if; return new; end $$;
+CREATE FUNCTION
+create trigger tr before update or delete on fa for each row execute function tr();
+CREATE TRIGGER
+update fa set n = 0 from fb b where fa.id = b.id and fa.id in (5, 6) returning old.n, new.n, b;
+NOTICE:  UPDATE (5,0,y50) -> (5,0,y50)
+NOTICE:  UPDATE (6,1,y60) -> (6,0,y60)
+ n | n |     b     
+---+---+-----------
+ 0 | 0 | (5,10,y5)
+ 1 | 0 | (6,12,y6)
+(2 rows)
+
+UPDATE 2
+delete from fa using fb b, fc c where fa.id = b.id and b.id = c.id and fa.id = 5 returning fa, b, c;
+NOTICE:  DELETE (5,0,y50) -> <NULL>
+    fa     |     b     |   c   
+-----------+-----------+-------
+ (5,0,y50) | (5,10,y5) | (5,5)
+(1 row)
+
+DELETE 1
+drop trigger tr on fa;
+DROP TRIGGER
+update fa set n = s.x from (select b.id, b.x, c.z from fb b join fc c on b.id = c.id) s where s.id = fa.id and random() >= 0 returning fa.*, s;
+ id | n | t  |    s    
+----+---+----+---------
+  1 | 2 | t1 | (1,2,1)
+  2 | 4 | t2 | (2,4,2)
+  3 | 6 | t3 | (3,6,3)
+(3 rows)
+
+UPDATE 3
+update fa set n = fa.n + l.v from loc l, fb fa2 where fa.id = l.id and fa2.id = l.id and random() >= 0 returning fa, fa2, l;
+    fa     |   fa2    |   l    
+-----------+----------+--------
+ (1,12,t1) | (1,2,y1) | (1,10)
+ (2,24,t2) | (2,4,y2) | (2,20)
+(2 rows)
+
+UPDATE 2
+update fa set (n, t) = (select z, 'q' from fc where fc.id = b.id) from fb b where fa.id = b.id and fa.id < 3 and random() >= 0 returning fa.*;
+ id | n | t 
+----+---+---
+  1 | 1 | q
+  2 | 2 | q
+(2 rows)
+
+UPDATE 2
+select * from a order by id;
+ id | n |  t   
+----+---+------
+  1 | 1 | q
+  2 | 2 | q
+  3 | 6 | t3
+  6 | 0 | y60
+  7 | 2 | y70
+  8 | 3 | y80
+  9 | 4 | y90
+ 10 | 0 | y100
+ 11 | 1 | t11
+ 12 | 2 | t12
+ 13 | 3 | t13
+ 14 | 4 | t14
+ 15 | 0 | t15
+ 16 | 1 | t16
+ 17 | 2 | t17
+ 18 | 3 | t18
+ 19 | 4 | t19
+ 20 | 0 | t20
+(18 rows)
+
+-- a condition that only this server can check, and a command that is sent whole
+explain (verbose, costs off) delete from fa using fb b where fa.n = b.id and b.x === fa.id returning fa.id;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Delete on public.fa
+   Output: fa.id
+   Remote SQL: DELETE FROM public.a WHERE ctid = $1 RETURNING id
+   ->  Hash Join
+         Output: fa.ctid, b.*
+         Hash Cond: (fa.n = b.id)
+         Join Filter: (b.x === fa.id)
+         ->  Foreign Scan on public.fa
+               Output: fa.ctid, fa.n, fa.id
+               Remote SQL: SELECT id, n, ctid FROM public.a FOR UPDATE
+         ->  Hash
+               Output: b.*, b.id, b.x
+               ->  Foreign Scan on public.fb b
+                     Output: b.*, b.id, b.x
+                     Remote SQL: SELECT id, x, y FROM public.b
+(15 rows)
+
+delete from fa using fb b where fa.n = b.id and b.x === fa.id returning fa.id, b;
+ id | b 
+----+---
+(0 rows)
+
+DELETE 0
+explain (verbose, costs off) update fa set t = 'z' from fb b where fa.id = b.id and b.id = 3 returning fa, b;
+                                                                                                   QUERY PLAN                                                                                                    
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Update on public.fa
+   Output: fa.*, b.*
+   ->  Foreign Update
+         Remote SQL: UPDATE public.a r1 SET t = 'z'::text FROM public.b r2 WHERE ((r2.id = 3)) AND ((r1.id = 3)) RETURNING r1.id, r1.n, r1.t, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.x, r2.y) END
+(4 rows)
+
+update fa set t = 'z' from fb b where fa.id = b.id and b.id = 3 returning fa, b;
+   fa    |    b     
+---------+----------
+ (3,6,z) | (3,6,y3)
+(1 row)
+
+UPDATE 1

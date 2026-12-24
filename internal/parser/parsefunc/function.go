@@ -9,8 +9,9 @@ import (
 
 // FuncCandidate is func_get_detail for a function that is not a cast in
 // disguise; nil when none fits. It calls Fail when several fit equally well.
-func (c *Catalog) FuncCandidate(schema, name string, types []uint32) (*Candidate, *ProcInfo) {
-	best, ambiguous := c.selectFunction(FuncName{Schema: schema, Name: name, NArgs: len(types)}, types)
+// variadic says that the last argument is the array of a VARIADIC parameter.
+func (c *Catalog) FuncCandidate(schema, name string, types []uint32, variadic bool) (*Candidate, *ProcInfo) {
+	best, ambiguous := c.selectFunction(FuncName{Schema: schema, Name: name, NArgs: len(types), Variadic: variadic}, types)
 	if ambiguous {
 		Fail("function " + name + " is not unique")
 	}

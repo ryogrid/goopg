@@ -809,11 +809,19 @@ type dmlCTEPlan struct {
 func planDMLCTEBody(stmt parser.Stmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
 	switch s := stmt.(type) {
 	case *parser.InsertStmt:
+		s, err := withInsertDefaults(s, cat)
+		if err != nil {
+			return nil, err
+		}
 		return planInsert(s, cat, ps, scope)
 	case *parser.UpdateStmt:
 		// EX3-03 cut 1: preplanWithClause now carries the enclosing
 		// statement's settings, so the CTE-body UPDATE prices under
 		// them instead of the hard-wired defaults (B-12f's note).
+		s, err := withUpdateDefaults(s, cat)
+		if err != nil {
+			return nil, err
+		}
 		return planUpdate(s, cat, ps, scope)
 	case *parser.DeleteStmt:
 		return planDelete(s, cat, ps, scope)

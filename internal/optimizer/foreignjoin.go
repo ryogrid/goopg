@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"math/bits"
 	"slices"
 
@@ -194,30 +195,41 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 // in one with a relation outside joinrel is in the reltarget of joinrel
 // (generate_base_implied_equalities).
 func (s *searchCtx) classReadAbove(inner, joinrel RelSet) bool {
-	classes := map[int]RelSet{}
-	sides := func(yield func(id int, side RelSet)) {
+	return len(s.classColumnsAbove(inner, joinrel)) > 0
+}
+
+// classColumnsAbove are the members of classes that have relations outside joinrel
+// too, as far as they are columns of rels.
+func (s *searchCtx) classColumnsAbove(rels, joinrel RelSet) []Expr {
+	sides := func(yield func(id int, side RelSet, e Expr)) {
 		for _, ri := range s.clauses.all {
 			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
 				continue
 			}
-			yield(ri.ecID, ri.leftRelids)
-			yield(ri.ecID, ri.rightRelids)
+			yield(ri.ecID, ri.leftRelids, ri.leftKey)
+			yield(ri.ecID, ri.rightRelids, ri.rightKey)
 		}
 	}
-	sides(func(id int, side RelSet) {
-		if relsSubset(side, inner) {
+	classes, above := map[int]RelSet{}, map[int]bool{}
+	sides(func(id int, side RelSet, _ Expr) {
+		if relsSubset(side, rels) {
 			classes[id] |= side
 		}
 	})
-	above := false
-	sides(func(id int, side RelSet) {
+	sides(func(id int, side RelSet, _ Expr) {
 		if in := classes[id]; in != 0 && !relsSubset(side, joinrel) {
 			// The clause of an outer join makes its sides no members of one class.
 			_, sameSide := s.nullableSidesOf(side | in)
-			above = above || sameSide
+			above[id] = above[id] || sameSide
 		}
 	})
-	return above
+	var out []Expr
+	sides(func(id int, side RelSet, e Expr) {
+		if above[id] && relsSubset(side, rels) {
+			out = append(out, e)
+		}
+	})
+	return out
 }
 
 // derivedEquality writes an equality of an equivalence class with the outer side
@@ -355,6 +367,7 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 	for _, list := range done {
 		quals = append(quals, list...)
 	}
+	open = append(open, s.classColumnsAbove(relids, relids)...)
 	return foreignNeedAbove(c, func(*foreignNeed) []Expr { return quals }, open)
 }
 
@@ -387,13 +400,17 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 		if b.Scan.need != nil {
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {
-				if o.Scan.need == b.Scan.need {
+				if o.Scan.need.sameQuery(b.Scan.need) {
 					scans = append(scans, o.Scan)
 				}
 			}
 			quals = append(quals, b.Scan.need.impliedIn(scans...)...)
 		}
-		read := b.Scan.need.columnsAbove(b.Scan, quals)
+		need := b.Scan.need
+		if _, whole := need.rowValue(b.Scan); whole {
+			need = need.withoutRow(b.Scan)
+		}
+		read := need.columnsAbove(b.Scan, quals)
 		for i := range read {
 			if at := c.OutputColumn(b.Offset + i); at >= 0 && read[i] {
 				out[at] = true
@@ -512,11 +529,25 @@ func (c *FdwRelContext) Target() []int {
 		}
 		return out
 	}
-	rank := make([]int, len(c.Needed))
+	rank := map[int]int{}
 	var conds []int // the columns that only conditions read
 	var returned []int
-	for i := range c.Needed {
-		if c.Needed[i] {
+	needed := c.Needed
+	for _, b := range c.BaseContexts() {
+		if at, whole := b.Scan.need.rowValue(b.Scan); whole {
+			rank[-b.Scan.RTIndex] = at
+			if inReturning := b.Scan.need.returned > 0 && at >= b.Scan.need.returned-1; !inReturning {
+				out = append(out, -b.Scan.RTIndex)
+			} else if !b.Scan.copiesRow() {
+				returned = append(returned, -b.Scan.RTIndex)
+			}
+			if c.Join == nil {
+				needed = c.Scan.need.withoutRow(c.Scan).columns(c.Scan, c.Restrict)
+			}
+		}
+	}
+	for i := range needed {
+		if needed[i] {
 			var inList bool
 			if rank[i], inList = c.firstUse(i); inList {
 				if rel, _ := c.Scan.RelColumn(i); rel != nil && rel.need != nil && rel.need.returned > 0 && rank[i] >= rel.need.returned-1 {
@@ -536,7 +567,9 @@ func (c *FdwRelContext) Target() []int {
 	copies := c.rowCopies()
 	slices.SortStableFunc(copies, func(a, b *FdwRelContext) int { return a.Scan.markOrder() - b.Scan.markOrder() })
 	for _, b := range copies {
-		out = append(out, -b.Scan.RTIndex)
+		if !slices.Contains(out, -b.Scan.RTIndex) {
+			out = append(out, -b.Scan.RTIndex)
+		}
 	}
 	return slices.Concat(out, returned, conds)
 }
@@ -568,6 +601,53 @@ func (c *FdwRelContext) RowRefs() []FdwRowRef {
 		}
 	}
 	return out
+}
+
+// RowValues are the relations of a join whose rows the query names in its lists.
+// Target has each as one value, for the columns that are given.
+func (c *FdwRelContext) RowValues() []FdwRowRef {
+	var out []FdwRowRef
+	if c.Join == nil {
+		return nil
+	}
+	for _, b := range c.BaseContexts() {
+		if _, whole := b.Scan.need.rowValue(b.Scan); !whole {
+			continue
+		}
+		r := FdwRowRef{Rel: b}
+		for i, col := range b.Scan.Table.Columns {
+			if at := c.OutputColumn(b.Offset + i); at >= 0 && !col.Dropped {
+				r.Columns = append(r.Columns, at)
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// rowValue finds the first use of the name of scan as a value in the lists of the
+// query, as firstUse counts them.
+func (n *foreignNeed) rowValue(scan *ForeignScan) (at int, ok bool) {
+	if n == nil || n.all || n.rows || n.wholeRow || scan.renamed || scan.member {
+		return 0, false
+	}
+	alias := scan.nameInQuery()
+	if schemaHasColumn(scan.schema, alias) {
+		return 0, false
+	}
+	at = slices.Index(n.refs.seq, foreignRef{"", alias})
+	return at, at >= 0
+}
+
+// withoutRow is n without the uses of the name of scan as a value.
+func (n *foreignNeed) withoutRow(scan *ForeignScan) *foreignNeed {
+	out := *n
+	out.refs.cols = maps.Clone(n.refs.cols)
+	alias := scan.nameInQuery()
+	by := maps.Clone(out.refs.cols[alias])
+	delete(by, "")
+	out.refs.cols[alias] = by
+	return &out
 }
 
 // nullable are the relations an outer join of c can replace by NULLs.
@@ -612,9 +692,10 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 	}
 	alias := rel.nameInQuery()
 	name, key := rel.schema[col].Name, rel.needKey
+	_, whole := rel.need.rowValue(rel)
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {
-			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias) {
+			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias && !whole) {
 				return true
 			}
 			n++
