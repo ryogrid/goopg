@@ -5117,6 +5117,16 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	base := strings.TrimSuffix(name, "extended")
 	switch base {
+	case "hashtid":
+		tid, err := ParseTID(v.StringValue())
+		if err != nil {
+			return Datum{}, err
+		}
+		h := hashTID(tid, seed)
+		if !extended {
+			h = uint64(int32(uint32(h)))
+		}
+		return NewIntDatum(int64(h)), nil
 	case "hashint2":
 		if v.Kind != KindInt {
 			return typeErr()
@@ -18316,7 +18326,8 @@ case "pg_char_to_encoding":
 		"hashint8", "hashint8extended", "hashoid", "hashoidextended",
 		"hashchar", "hashcharextended", "hashfloat4", "hashfloat4extended",
 		"hashfloat8", "hashfloat8extended", "hashname", "hashnameextended",
-		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended":
+		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended",
+		"hashtid", "hashtidextended":
 		return evalHashFunc(name, x, slot, ctx)
 	}
 

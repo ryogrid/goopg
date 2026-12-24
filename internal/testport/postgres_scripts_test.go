@@ -18,7 +18,7 @@ func TestPort_ScriptsOfPostgres(t *testing.T) {
 	n := tapnode.NewGoopg(t, repo, "scripts", "--encoding=UTF8", "--locale=C")
 	n.Start()
 	defer n.Stop("fast")
-	for _, name := range []string{"json_build", "window_exprs"} {
+	for _, name := range []string{"json_build", "window_exprs", "partition_tid"} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := n.PSQL("postgres", "CREATE DATABASE "+name); err != nil {
 				t.Fatal(err)
