@@ -75,7 +75,7 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 }
 
 func isUserTypeName(name string) bool {
-	return name != "" && name != UnknownTypeName && name != "record" && !parsefunc.IsBuiltinType(strings.ToLower(strings.TrimSuffix(name, "[]")))
+	return name != "" && name != UnknownTypeName && name != "record" && !parsefunc.IsBuiltinType(strings.TrimSuffix(name, "[]"))
 }
 
 // coerceCast is ApplyCast for a cast that the planner adds.

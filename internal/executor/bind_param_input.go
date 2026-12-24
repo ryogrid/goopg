@@ -22,7 +22,7 @@ var bindParamInputTypes = map[string]string{
 // BindParamInputType returns the canonical name of a type whose input
 // function Bind runs, or "" for any other type (left to Execute).
 func BindParamInputType(name string) string {
-	return bindParamInputTypes[strings.ToLower(strings.TrimSpace(name))]
+	return bindParamInputTypes[strings.TrimSpace(name)]
 }
 
 // ValidateBindParamInput is exec_bind_message's OidInputFunctionCall for a

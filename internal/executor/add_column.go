@@ -19,7 +19,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 	if err := o.checkTypeFor(temp, c.Type.Name); err != nil {
 		return catalog.Column{}, err
 	}
-	typ, declared, err := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args, IsArray: c.Type.IsArray}, c.Type.Schema, c.Type.Pos())
+	typ, declared, err := resolveDomainColumnType(o.ctx, catalog.Type{Name: c.Type.Name, Args: c.Type.Args, IsArray: c.Type.IsArray}, c.Type.Schema, c.Type.Pos())
 	if err != nil {
 		return catalog.Column{}, err
 	}
@@ -62,7 +62,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 }
 
 func isIdentityType(t catalog.Type) bool {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int2", "smallint", "int4", "integer", "int", "int8", "bigint":
 		return !t.IsArray
 	}
@@ -293,7 +293,7 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if !isRoot {
 		col.Inherited, col.FDWOptions = true, nil
 		if old, exists := ctx.Catalog.LookupColumn(tbl, col.Name); exists {
-			if !strings.EqualFold(old.Type.Name, col.Type.Name) || old.Type.IsArray != col.Type.IsArray || !slices.Equal(old.Type.Args, col.Type.Args) {
+			if old.Type.Name != col.Type.Name || old.Type.IsArray != col.Type.IsArray || !slices.Equal(old.Type.Args, col.Type.Args) {
 				if catalog.TypeNameToOID(old.Type.Name) != catalog.TypeNameToOID(col.Type.Name) || old.Type.IsArray != col.Type.IsArray {
 					return &ExecError{Code: "42804", Message: fmt.Sprintf("child table %q has different type for column %q", tbl.Name, col.Name)}
 				}
@@ -568,7 +568,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	}
 	serial := ""
 	if catalog.IsSerialTypeName(c.Type.Name) {
-		serial = strings.ToLower(c.Type.Name)
+		serial = c.Type.Name
 	}
 	stored := name
 	if stored.Schema == "public" {

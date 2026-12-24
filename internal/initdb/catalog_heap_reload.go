@@ -2521,7 +2521,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 				} else if col.LoadedHasDef {
 					// Serial spelling derives from the base int type; the
 					// auto-increment INSERT path keys on Type.Name.
-					switch strings.ToLower(col.Type.Name) {
+					switch col.Type.Name {
 					case "int2", "smallint":
 						p.ColSpelling = "smallserial"
 					case "int8", "bigint":
@@ -3119,7 +3119,7 @@ func scanRowTypes(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLo
 	for _, row := range rows {
 		d := row.(executor.Row)
 		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int)),
-			Type: catalog.Type{Name: strings.ToLower(d[1].StringValue()), RowTypeOID: uint32(d[0].Int)}}
+			Type: catalog.Type{Name: d[1].StringValue(), RowTypeOID: uint32(d[0].Int)}}
 		types[t.Type.RowTypeOID] = t
 		t.Type.IsArray = true
 		types[uint32(d[14].Int)] = t

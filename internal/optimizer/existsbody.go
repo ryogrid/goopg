@@ -102,7 +102,7 @@ func castsLiteral(e parser.Expr) bool {
 	switch x := e.(type) {
 	case *parser.CastExpr:
 		if _, lit := x.Operand.(*parser.StringConst); lit {
-			switch strings.ToLower(x.Type.Name) {
+			switch x.Type.Name {
 			case "text", "varchar", "character varying":
 				return false
 			}

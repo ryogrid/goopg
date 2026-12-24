@@ -78,7 +78,7 @@ func (a argTyper) expr(e Expr) uint32 {
 	case *ExtractExpr:
 		return parsefunc.NumericOID
 	case *CastExpr:
-		if strings.EqualFold(x.TargetType, "char") && x.Typmod != 0 {
+		if x.TargetType == "char" && x.Typmod != 0 {
 			return parsefunc.BpcharOID
 		}
 		return a.c.TypeOID(catalog.Type{Name: x.TargetType})

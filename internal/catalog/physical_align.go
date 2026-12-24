@@ -1,6 +1,6 @@
 package catalog
 
-import "strings"
+
 
 // PhysicalTypeAlign returns the PG storage alignment (typalign, expressed in
 // bytes) of a column's physical on-disk representation. tname must be the
@@ -127,7 +127,7 @@ func PhysicalTypeIsVarlena(t Type) bool {
 	if t.IsArray {
 		return true
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "char":
 		// Single-byte internal "char": fixed-length (not varlena).
 		// char(N) with length modifier = bpchar (varlena).
@@ -196,7 +196,7 @@ func alignPhysical(off, align int) int {
 // PhysicalTypeAlignName is PhysicalTypeAlign for callers that do not already
 // hold the lowercased type name.
 func PhysicalTypeAlignName(t Type) int {
-	return PhysicalTypeAlign(t, strings.ToLower(t.Name))
+	return PhysicalTypeAlign(t, t.Name)
 }
 
 // doubleAlignedVarlena lists the varlena types (typlen -1) pg_type.dat declares

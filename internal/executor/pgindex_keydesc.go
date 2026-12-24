@@ -125,7 +125,7 @@ func pgIndexKeyTypeOID(col *catalog.Column) (uint32, bool) {
 		// this guard an int4[] key would silently take the int4 comparator.
 		return 0, false
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "bool", "boolean":
 		return catalog.OIDBool, true
 	case "bytea":
@@ -153,7 +153,7 @@ func pgIndexKeyTypeOID(col *catalog.Column) (uint32, bool) {
 		// spelling: the parser forces a length arg on the bpchar-equivalent
 		// unquoted `char`, so an argument-less `char` is the quoted, 1-byte
 		// catalog type. Same discriminator buildUserPGAttributeRow uses.
-		if strings.EqualFold(col.Type.Name, "char") && len(col.Type.Args) == 0 {
+		if col.Type.Name == "char" && len(col.Type.Args) == 0 {
 			return catalog.OIDChar, true
 		}
 		return catalog.OIDBpChar, true

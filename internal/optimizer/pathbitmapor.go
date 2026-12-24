@@ -401,7 +401,7 @@ func crossIntArrayLiteral(col catalog.Type, list []Expr) ([]Expr, string, bool) 
 	if !isStr || !isArrayLiteralString(sc.Value) {
 		return nil, "", false
 	}
-	t := strings.ToLower(strings.TrimSpace(c.TargetType))
+	t := strings.TrimSpace(c.TargetType)
 	if !strings.HasSuffix(t, "[]") {
 		return nil, "", false
 	}
@@ -452,7 +452,7 @@ func crossIntCastKey(c *CastExpr, col catalog.Type) (int64, bool) {
 	}
 	canon := map[string]string{"int": "int4", "integer": "int4", "int4": "int4", "smallint": "int2", "int2": "int2",
 		"bigint": "int8", "int8": "int8"}
-	to, ok1 := canon[strings.ToLower(c.TargetType)]
+	to, ok1 := canon[c.TargetType]
 	colT, ok2 := canon[strings.ToLower(col.Name)]
 	if !ok1 || !ok2 || to == colT {
 		return 0, false
@@ -471,7 +471,7 @@ func crossIntCastKey(c *CastExpr, col catalog.Type) (int64, bool) {
 }
 
 func castIsColumnArrayType(target string, typ catalog.Type) bool {
-	t := strings.ToLower(strings.TrimSpace(target))
+	t := strings.TrimSpace(target)
 	if !strings.HasSuffix(t, "[]") {
 		return false
 	}
@@ -479,7 +479,7 @@ func castIsColumnArrayType(target string, typ catalog.Type) bool {
 	canon := map[string]string{"int": "int4", "integer": "int4", "int4": "int4", "smallint": "int2", "int2": "int2",
 		"bigint": "int8", "int8": "int8", "text": "text"}
 	ce, ok1 := canon[elem]
-	cc, ok2 := canon[strings.ToLower(typ.Name)]
+	cc, ok2 := canon[typ.Name]
 	return ok1 && ok2 && ce == cc
 }
 
@@ -1088,7 +1088,7 @@ func nameComparison(e Expr) (*ColumnRef, parser.OpCode, string, bool) {
 	}
 	lit := func(x Expr) (string, bool) {
 		if c, isCast := x.(*CastExpr); isCast {
-			if !strings.EqualFold(strings.TrimSpace(c.TargetType), "name") {
+			if strings.TrimSpace(c.TargetType) != "name" {
 				return "", false
 			}
 			x = c.Operand

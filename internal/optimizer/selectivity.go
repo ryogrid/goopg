@@ -85,7 +85,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 	case *ColumnRef:
 		// boolvarsel (selfuncs.c): a bare boolean column as a qual
 		// (M0148-0001c3a5 (d)).
-		if !e.Type.IsArray && (strings.EqualFold(e.Type.Name, "bool") || strings.EqualFold(e.Type.Name, "boolean")) {
+		if !e.Type.IsArray && (e.Type.Name == "bool" || e.Type.Name == "boolean") {
 			return boolVarSelectivity(e, child)
 		}
 	case *IsBoolExpr:
@@ -468,7 +468,7 @@ func bothOfOneRelation(left, right Expr, child Node) bool {
 // `char`, `bpchar`, `character`. The trio is the same one the hash-key
 // admission check names (join_exec_keys.go).
 func isBpcharTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "char", "bpchar", "character":
 		return true
 	}
@@ -518,7 +518,7 @@ func statLiteralEqual(stamped, literal, typeName string) bool {
 // float4/float8. ok is false for any other type, or when either side does not
 // parse (numeric 'NaN', 'Infinity'), and the caller keeps the text compare.
 func statNumericEqual(a, b, typeName string) (eq, ok bool) {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "money":
 		ca, errA := cash.In(a)
 		cb, errB := cash.In(b)
@@ -980,7 +980,7 @@ func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
 	case "int4", "int8", "numeric":
 		return x, y, true
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int", "int2", "int4", "int8", "smallint", "integer", "bigint", "numeric", "decimal", "float4", "float8", "real", "double precision":
 		return x, y, true
 	}
@@ -1020,7 +1020,7 @@ func smallInteger(s string) (int64, bool) {
 // here); bool columns cannot use this path and fall back to
 // byte-wise compare in histCmp.
 func numericValue(s, typeName string) (float64, bool) {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "money":
 		// convert_numeric_to_scalar (selfuncs.c) covers CASHOID: the Cash
 		// count. Stats and literals are cash_out text. M0149-0001k5.
@@ -1136,7 +1136,7 @@ func padISODateLiteral(s string) string {
 // NAMEOID). Network types (INETOID and kin) are EXPLICITLY OUT —
 // deferred with the rest of B-03's network variants.
 func isStringScalarType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "text", "varchar", "char", "bpchar", "character varying", "name":
 		return true
 	}
@@ -1343,7 +1343,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 	if !isInt {
 		return nil, false
 	}
-	switch strings.ToLower(c.TargetType) {
+	switch c.TargetType {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
 	default:
 		return nil, false
@@ -1352,7 +1352,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 	if neg {
 		v = -v
 	}
-	wide := strings.EqualFold(c.TargetType, "int8") || strings.EqualFold(c.TargetType, "bigint")
+	wide := c.TargetType == "int8" || c.TargetType == "bigint"
 	return &IntegerConst{pos: ic.pos, Value: v, Wide: wide}, true
 }
 
@@ -1365,7 +1365,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 // M0149-0001j.
 func nameCastLiteral(e Expr) (*StringConst, bool) {
 	c, ok := e.(*CastExpr)
-	if !ok || c.Typmod != 0 || !strings.EqualFold(c.TargetType, "name") {
+	if !ok || c.Typmod != 0 || c.TargetType != "name" {
 		return nil, false
 	}
 	sc, ok := c.Operand.(*StringConst)
@@ -1387,7 +1387,7 @@ func nameCastLiteral(e Expr) (*StringConst, bool) {
 // the form money statistics are stamped in. M0149-0001k5.
 func moneyCastLiteral(e Expr) (*StringConst, bool) {
 	c, ok := e.(*CastExpr)
-	if !ok || !strings.EqualFold(c.TargetType, "money") {
+	if !ok || c.TargetType != "money" {
 		return nil, false
 	}
 	sc, ok := c.Operand.(*StringConst)

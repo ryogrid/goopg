@@ -1807,7 +1807,7 @@ func exprTreeUsesCTID(exprs ...optimizer.Expr) bool {
 // the CastExpr-sourced case (see the round-2 research report for why that's
 // a separate, larger slice).
 func isRegSortFamilyTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "regclass", "regproc", "regprocedure", "regtype", "regoper",
 		"regoperator", "regrole", "regnamespace", "regcollation",
 		"regconfig", "regdictionary":

@@ -3098,7 +3098,7 @@ func (o *ddlOp) execCreateEventTrigger(s *parser.CreateEventTriggerStmt) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(fn.ReturnType.Name, "event_trigger") {
+	if fn.ReturnType.Name != "event_trigger" {
 		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type event_trigger", s.FuncName.String())}
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -3288,7 +3288,7 @@ func resolveAccessMethodHandlerFunc(ctx *Context, funcName parser.ObjectName, am
 	if err != nil {
 		return 0, err
 	}
-	if !strings.EqualFold(r.ReturnType.Name, expectedRet) {
+	if r.ReturnType.Name != expectedRet {
 		return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
 	}
 	return r.OID, nil
@@ -3524,7 +3524,7 @@ func columnTypeStorageCode(cat catalog.Catalog, col catalog.Column) byte {
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
 		typOID = catalog.OIDChar
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "serial", "serial4":
 		typOID = catalog.OIDInt4
 	case "bigserial", "serial8":
@@ -4328,7 +4328,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 				continue
 			}
-			typeName := strings.ToLower(c.Type.Name)
+			typeName := c.Type.Name
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 				if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok {
 					typeName, c.Type.IsArray = base.Name, c.Type.IsArray || base.IsArray
@@ -5378,7 +5378,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			return &ExecError{Code: "42701", Pos: 0,
 				Message: fmt.Sprintf("column name %q conflicts with a system column name", c.Name)}
 		}
-		if strings.EqualFold(c.Type.Name, "unknown") {
+		if c.Type.Name == "unknown" {
 			return &ExecError{Code: "42P16", Pos: s.Pos(),
 				Message: fmt.Sprintf("column %q has pseudo-type unknown", c.Name)}
 		}
@@ -6332,7 +6332,7 @@ func appendLikeChecks(dst []catalog.NamedCheckConstraint, src *catalog.Table) []
 // Mirrors internal/parser's isSerialTypeName (parse_utilcmd.c:751-753,
 // disallow_noinherit_notnull for is_serial). M0134-0005k.
 func isSerialTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		return true
 	default:
@@ -6418,7 +6418,7 @@ func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
 		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
 	}
 	for _, c := range cols {
-		if strings.EqualFold(c.Type.Name, "record") {
+		if c.Type.Name == "record" {
 			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
 		}
 	}
@@ -6507,7 +6507,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		// its length — must not lose the length that tells it from the
 		// one-byte "char". M0149-0001h1a46.
 		cols[i] = catalog.Column{
-			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
+			Name: colName, Type: catalog.Type{Name: typeName, Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
@@ -7812,11 +7812,11 @@ func functionsDependingOnTable(cat catalog.Catalog, dbOid uint32, tableName pars
 	if rs == nil {
 		return nil
 	}
-	tblLower := strings.ToLower(tableName.Name)
+	tblLower := tableName.Name
 	var result []*catalog.Routine
 	for _, r := range rs.ListInDB(dbOid) {
 		for _, td := range r.TableDeps {
-			if strings.ToLower(td.Name) == tblLower {
+			if td.Name == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
 				if tableName.Schema == "" || td.Schema == "" || td.Schema == tableName.Schema {
 					result = append(result, r)
@@ -7869,7 +7869,7 @@ func functionsDependingOnRoutineOID(cat catalog.Catalog, oid uint32) []*catalog.
 // routineCascadeDisplayName formats a routine's name and arg types for DROP CASCADE NOTICE messages.
 // Format: "funcname(argtype1,argtype2,...)" using canonical type names.
 func routineCascadeDisplayName(r *catalog.Routine) string {
-	name := strings.ToLower(r.Name)
+	name := r.Name
 	parts := make([]string, 0, len(r.ArgTypes))
 	for i, t := range r.ArgTypes {
 		mode := ""
@@ -7881,7 +7881,7 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 		}
 		canon := dropCompatCanonicalType(t.Name)
 		if canon == "" {
-			canon = strings.ToLower(t.Name)
+			canon = t.Name
 		}
 		parts = append(parts, canon)
 	}
@@ -11653,9 +11653,9 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		// (operators_ddl.go:1917-1961): split the field's ColType string via
 		// compositeFieldColumnType and resolve any domain to its base type.
 		ctt := compositeFieldColumnType(f.ColType)
-		typeName := strings.ToLower(ctt.Name)
+		typeName := ctt.Name
 		if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok && !ctt.IsArray {
-			typeName, ctt.IsArray = strings.ToLower(base.Name), base.IsArray
+			typeName, ctt.IsArray = base.Name, base.IsArray
 		} else if ok {
 			typeName = im.ResolveColumnType(typeName)
 		}
@@ -15096,7 +15096,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 		if rerr != nil {
 			return nil, keyExecError(rerr, pos)
 		}
-		oid, rerr := regIdentifierOIDFromDatum(d, strings.ToLower(col.Type.Name))
+		oid, rerr := regIdentifierOIDFromDatum(d, col.Type.Name)
 		if rerr != nil {
 			return nil, keyExecError(rerr, pos)
 		}
@@ -15203,13 +15203,13 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not a date at runtime", col.Name)}
 		}
 		return nbtree.EncodeInt4(pgDaysOfDatum(v)), nil
-	case strings.ToLower(col.Type.Name) == "uuid":
+	case col.Type.Name == "uuid":
 		// uuid stored as canonical lowercase-dashes text; sort order matches byte order.
 		if v.Kind != KindString {
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not uuid at runtime", col.Name)}
 		}
 		return nbtree.EncodeVarchar([]byte(v.StringValue())), nil
-	case strings.ToLower(col.Type.Name) == "text":
+	case col.Type.Name == "text":
 		// text type: encode as varchar bytes. M0096-0008.
 		var s string
 		switch v.Kind {
@@ -15221,7 +15221,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not text at runtime", col.Name)}
 		}
 		return nbtree.EncodeVarchar([]byte(s)), nil
-	case strings.ToLower(col.Type.Name) == "name":
+	case col.Type.Name == "name":
 		// name type: encode as varchar bytes (max 63 chars).
 		if v.Kind != KindString {
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not a string at runtime", col.Name)}
@@ -15952,7 +15952,7 @@ func (o *ddlOp) autoIndexNameWithIncludes(tbl *catalog.Table, keyColumns, includ
 }
 
 func isInt4Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4", "integer", "int", "serial", "serial4": // serial/serial4 maps to int4 (M0096-0006)
 		return true
 	default:
@@ -15961,7 +15961,7 @@ func isInt4Type(name string) bool {
 }
 
 func isInt8Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int8", "bigint", "bigserial", "serial8": // bigserial/serial8 maps to int8 (M0096-0006)
 		return true
 	default:
@@ -15970,7 +15970,7 @@ func isInt8Type(name string) bool {
 }
 
 func isNumericType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return true
 	default:
@@ -15981,7 +15981,7 @@ func isNumericType(name string) bool {
 // isVarcharType returns true for the variable-length character types
 // accepted by M0044-0001 B-tree key encoding.
 func isVarcharType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "varchar", "character varying":
 		return true
 	default:
@@ -15992,7 +15992,7 @@ func isVarcharType(name string) bool {
 // isCharType returns true for the fixed-length blank-padded character
 // types accepted by M0044-0002 B-tree key encoding.
 func isCharType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "char", "character", "bpchar":
 		return true
 	default:
@@ -16003,7 +16003,7 @@ func isCharType(name string) bool {
 // isTimestampType returns true for timestamp (without time zone) types
 // accepted by M0044-0003 B-tree key encoding.
 func isTimestampType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamp", "timestamp without time zone":
 		return true
 	default:
@@ -16015,7 +16015,7 @@ func isTimestampType(name string) bool {
 // A date is stored as int32 days since the PG epoch (2000-01-01), so the key
 // is encoded order-preservingly via the int4 path. M0118-0001.
 func isDateType(name string) bool {
-	return strings.ToLower(name) == "date"
+	return name == "date"
 }
 
 // isTimestamptzType returns true for the timestamp-with-time-zone type accepted
@@ -16024,7 +16024,7 @@ func isDateType(name string) bool {
 // timestamp without time zone — so it reuses the timestamp key path
 // (EncodeTimestamp). M0118-0001 (classroom-scheduling).
 func isTimestamptzType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamptz", "timestamp with time zone":
 		return true
 	default:
@@ -16068,7 +16068,7 @@ func datumToFloat64ForKey(v Datum) (f float64, badSyntax, ok bool) {
 }
 
 func isFloat8Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float8", "float4", "real", "double precision", "double", "float":
 		return true
 	default:
@@ -16077,18 +16077,18 @@ func isFloat8Type(name string) bool {
 }
 
 func isTextType(name string) bool {
-	return strings.ToLower(name) == "text"
+	return name == "text"
 }
 
 func isNameType(name string) bool {
-	return strings.ToLower(name) == "name"
+	return name == "name"
 }
 
 // isInetType returns true for the inet network-address type. inet is the base
 // type of the btree/inet_ops opfamily (IntypeOID OIDInet, catalog.go:21907);
 // cidr binary-coerces to the same opclass.
 func isInetType(name string) bool {
-	return strings.ToLower(name) == "inet"
+	return name == "inet"
 }
 
 // isCidrType returns true for the cidr network-address type. cidr's default
@@ -16096,7 +16096,7 @@ func isInetType(name string) bool {
 // the same order-preserving key as inet — only the no-/mask input default
 // differs (cidr's classful mask).
 func isCidrType(name string) bool {
-	return strings.ToLower(name) == "cidr"
+	return name == "cidr"
 }
 
 // isSupportedBTreeKeyType lists the column types accepted by
@@ -16122,7 +16122,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// interval — M0119-0006, the lossy 128-bit comparison span
 		// (btree_interval_key.go).
 		isIntervalTypeName(name) ||
-		strings.ToLower(name) == "uuid" ||
+		name == "uuid" ||
 		// inet / cidr — M0134-0002 C5, the order-preserving network key
 		// (encodeInetBTreeKey / decodeScalarBTreeKey). Both share the
 		// btree/inet_ops opclass (cidr binary-coerces to it).
@@ -16780,7 +16780,7 @@ func resolveOutParamReturnType(s *parser.CreateFunctionStmt) error {
 // sameRoutineType reports whether two parsed type names denote the same type,
 // by pg_type OID when both resolve and by name otherwise.
 func sameRoutineType(a, b parser.ColumnType) bool {
-	an, bn := strings.ToLower(routineArgTypeName(a)), strings.ToLower(routineArgTypeName(b))
+	an, bn := routineArgTypeName(a), routineArgTypeName(b)
 	ao, bo := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn)
 	if co := charTypeOID(a); co != 0 {
 		ao = co
@@ -17073,7 +17073,7 @@ func canonReturnTypeName(name string) string {
 // isPolymorphicTypeName returns true if the given SQL type name is polymorphic
 // (anyarray, anyelement, anynonarray, anyrange, anycompatible, etc.).
 func isPolymorphicTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "anyarray", "anyelement", "anynonarray", "anyrange", "anycompatible",
 		"anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange":
 		return true
@@ -17095,7 +17095,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	funcName := s.Name.Name
-	retTypeRaw := strings.ToLower(s.ReturnType.Name)
+	retTypeRaw := s.ReturnType.Name
 	// Canonicalize type name to PG display form for error messages.
 	retTypeName := canonReturnTypeName(retTypeRaw)
 
@@ -17337,7 +17337,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 	paramType := make(map[string]string, len(args))
 	for _, a := range args {
 		if a.Name != "" {
-			paramType[a.Name] = strings.ToLower(a.Type.Name)
+			paramType[a.Name] = a.Type.Name
 		}
 	}
 
@@ -17357,7 +17357,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 		case *parser.ParamRef:
 			// Positional parameter reference ($1, $2, ...).
 			if n.Number >= 1 && n.Number <= len(args) {
-				return strings.ToLower(args[n.Number-1].Type.Name)
+				return args[n.Number-1].Type.Name
 			}
 		case *parser.IntegerConst:
 			return "integer"
@@ -17365,7 +17365,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 			return "text"
 		case *parser.CastExpr:
 			// Type cast: return the target type.
-			return strings.ToLower(n.Type.Name)
+			return n.Type.Name
 		}
 		return ""
 	}
@@ -19447,7 +19447,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 			return err
 		}
 	}
-	if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
+	if fn.ReturnType.Name != "trigger" {
 		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
 	}
 	trig.FuncOID = fn.OID
@@ -19882,7 +19882,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	if !isKnownSeqType(s.DataType) {
 		// Distinguish "no such type" from "not a valid sequence type" based on
 		// whether the type name looks like a built-in integer alias.
-		if strings.ToLower(s.DataType) != "text" && !strings.HasPrefix(strings.ToLower(s.DataType), "int") {
+		if s.DataType != "text" && !strings.HasPrefix(s.DataType, "int") {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.DataType)}
 		}
@@ -21223,7 +21223,7 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 		if oa == ob {
 			return true
 		}
-	} else if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
+	} else if strings.TrimSpace(a) == strings.TrimSpace(b) {
 		return true
 	}
 	return castUserBinaryCoercible(im, a, b, dbOid...)
@@ -21240,7 +21240,7 @@ func castSameTypeOID(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 	if oa != 0 && ob != 0 {
 		return oa == ob
 	}
-	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
 }
 
 // castUserBinaryCoercible reports whether a registered user CREATE CAST …
@@ -21276,7 +21276,7 @@ func castResolveTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) uint
 		}
 	}
 	oid := catalog.TypeNameToOID(name)
-	if oid != catalog.OIDText || strings.EqualFold(strings.TrimSpace(name), "text") {
+	if oid != catalog.OIDText || strings.TrimSpace(name) == "text" {
 		return oid
 	}
 	return 0
@@ -21483,7 +21483,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if !ok {
 		return t, "", nil
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	schema = im.RealSchemaName(schema)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
@@ -21549,7 +21549,7 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	if t.IsArray && base.IsArray {
 		base.Name += "[]"
 	}
-	t.Name, t.IsArray = strings.ToLower(base.Name), t.IsArray || base.IsArray
+	t.Name, t.IsArray = base.Name, t.IsArray || base.IsArray
 	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
@@ -21567,7 +21567,6 @@ func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, n
 	if im == nil {
 		return false
 	}
-	name = strings.ToLower(name)
 	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
 		return false
 	}
@@ -21600,13 +21599,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 	if dbOid == 0 {
 		dbOid = catalog.DefaultDBOid
 	}
-	name = strings.ToLower(name)
 	if d, ok := im.LookupDomain(name, dbOid); ok && d.TempOwner != "" {
 		return d // of this session, before all others
 	}
 	var cands []*catalog.Domain
 	for _, d := range im.AllDomains() {
-		if d.DBOid == dbOid && d.TempOwner == "" && strings.EqualFold(d.Name, name) {
+		if d.DBOid == dbOid && d.TempOwner == "" && d.Name == name {
 			cands = append(cands, d)
 		}
 	}
@@ -22338,7 +22336,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// CREATE TEXT SEARCH TEMPLATE stays unimplemented (a C-function-loading
 		// feature with no analog here), so no user-defined template can ever be
 		// named.
-		tmplName := strings.ToLower(s.TSDictTemplate.Name)
+		tmplName := s.TSDictTemplate.Name
 		templOID, ok := catalog.BuiltinTSTemplateOID[tmplName]
 		if !ok || tmplName == "" {
 			return &ExecError{Code: "42704", Message: "text search template is required"}
@@ -22394,7 +22392,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// resolves the one real built-in parser (BuiltinTSParserOID); CREATE TEXT
 		// SEARCH PARSER is unimplemented (a C-function-loading feature with no
 		// analog here), so no user-defined parser can ever be named.
-		parserName := strings.ToLower(s.TSConfigParser.Name)
+		parserName := s.TSConfigParser.Name
 		copySourceName := s.TSConfigCopySource.Name
 		if parserName != "" && copySourceName != "" {
 			return &ExecError{Code: "42601", Message: "cannot specify both PARSER and COPY options"}
@@ -22403,7 +22401,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		var copySource *catalog.UserTSConfig
 		if copySourceName != "" {
 			for _, existing := range im.ListUserTSConfigs(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if strings.EqualFold(existing.Name, copySourceName) {
+				if existing.Name == copySourceName {
 					copySource = existing
 					break
 				}
@@ -22674,12 +22672,12 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 // execAlterTSConfigReplaceDict's old/new dictionary lookups. DU-002 slice
 // 446 (M0119-0004); factored out as a replacedict follow-up.
 func resolveTSDictOID(im *catalog.InMemory, dn parser.ObjectName) (uint32, error) {
-	dictNameLower := strings.ToLower(dn.Name)
+	dictNameLower := dn.Name
 	if oid, ok := catalog.BuiltinTSDictOID[dictNameLower]; ok {
 		return oid, nil
 	}
 	for _, ud := range im.ListUserTSDicts() {
-		if strings.EqualFold(ud.Name, dn.Name) {
+		if ud.Name == dn.Name {
 			return ud.OID, nil
 		}
 	}
@@ -22860,7 +22858,7 @@ func (o *ddlOp) resolveTransformFunc(fn parser.ObjectName, args []string, isFrom
 	}
 	routine := procRow(functionCatalog(o.ctx), f.oid)
 	if isFromSQL {
-		if !strings.EqualFold(routine.ReturnType.Name, "internal") {
+		if routine.ReturnType.Name != "internal" {
 			return 0, &ExecError{Code: "42P17", Message: "return data type of FROM SQL function must be internal"}
 		}
 	} else if catalog.TypeNameToOID(routine.ReturnType.Name) != catalog.TypeNameToOID(transformType) {
@@ -23739,7 +23737,7 @@ func dropCompatPGCatalogType(canonical string) string {
 // dropCompatFuncTypeCanon maps type names to function-signature canonical form
 // (e.g. int → int4) as PG uses in error messages. M0097-drop_if_exists.
 func dropCompatFuncTypeCanon(typeName string) string {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int", "int4", "integer", "serial", "serial4":
 		return "int4"
 	case "int2", "smallint", "smallserial", "serial2":
@@ -23758,9 +23756,9 @@ func dropCompatFuncTypeCanon(typeName string) string {
 
 func dropCompatCanonicalType(typeName string) string {
 	if isPolymorphicTypeName(typeName) {
-		return strings.ToLower(typeName)
+		return typeName
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int4", "integer", "int", "serial", "serial4":
 		return "integer"
 	case "int2", "smallint", "smallserial", "serial2":
@@ -24347,7 +24345,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// M0097-0064, M0097-composite.
 		if s.IsComposite {
 			for _, f := range s.CompositeFields {
-				if strings.EqualFold(f.ColType, "unknown") {
+				if f.ColType == "unknown" {
 					return &ExecError{Code: "42P16", Pos: s.Pos(),
 						Message: fmt.Sprintf("column %q has pseudo-type unknown", f.Name)}
 				}
@@ -24409,7 +24407,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if o.ctx.PendingCreatedEnums == nil {
 				o.ctx.PendingCreatedEnums = make(map[string]bool)
 			}
-			o.ctx.PendingCreatedEnums[strings.ToLower(s.Name)] = true
+			o.ctx.PendingCreatedEnums[s.Name] = true
 		}
 		return nil
 	}
@@ -24444,7 +24442,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		if o.ctx.PendingCreatedEnums == nil {
 			o.ctx.PendingCreatedEnums = make(map[string]bool)
 		}
-		o.ctx.PendingCreatedEnums[strings.ToLower(s.Name)] = true
+		o.ctx.PendingCreatedEnums[s.Name] = true
 	}
 	return nil
 }
@@ -24503,7 +24501,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		if err := o.checkTypeFor(ct.TempOwner != "", s.AddAttrType); err != nil {
 			return err
 		}
-		if strings.EqualFold(s.AddAttrType, "unknown") {
+		if s.AddAttrType == "unknown" {
 			return &ExecError{Code: "42P16", Pos: s.Pos(),
 				Message: fmt.Sprintf("column %q has pseudo-type unknown", s.AddAttrName)}
 		}
@@ -24615,7 +24613,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		if err := o.checkTypeFor(ct.TempOwner != "", s.AlterAttrType); err != nil {
 			return err
 		}
-		if strings.EqualFold(s.AlterAttrType, "unknown") {
+		if s.AlterAttrType == "unknown" {
 			return &ExecError{Code: "42P16", Pos: s.Pos(),
 				Message: fmt.Sprintf("column %q has pseudo-type unknown", s.AlterAttrName)}
 		}
@@ -24705,7 +24703,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
 			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				oldK := strings.ToLower(s.Name)
+				oldK := s.Name
 				newK := strings.ToLower(s.RenameTo)
 				// Update PendingCreatedEnums to track the current name so that
 				// isUnsafeEnumValue uses the right key.
@@ -24773,7 +24771,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			// the type was NOT created in the same transaction (newly-created enum values
 			// are immediately safe — only pre-existing-type additions need the guard).
 			// M0097-0022.
-			typeName := strings.ToLower(s.Name)
+			typeName := s.Name
 			if !o.ctx.PendingCreatedEnums[typeName] {
 				if o.ctx.PendingEnumValues == nil {
 					o.ctx.PendingEnumValues = make(map[string]map[string]bool)
@@ -24837,7 +24835,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 						Message: fmt.Sprintf("column %q of relation %q already exists", cmd.Name, s.Name)}
 				}
 			}
-			if strings.EqualFold(cmd.Type, "unknown") {
+			if cmd.Type == "unknown" {
 				return &ExecError{Code: "42P16", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q has pseudo-type unknown", cmd.Name)}
 			}
@@ -24872,7 +24870,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 				return &ExecError{Code: "42703", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q does not exist", cmd.Name, s.Name)}
 			}
-			if strings.EqualFold(cmd.Type, "unknown") {
+			if cmd.Type == "unknown" {
 				return &ExecError{Code: "42P16", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q has pseudo-type unknown", cmd.Name)}
 			}
@@ -26191,7 +26189,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
 		return err
 	}
-	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
+	declaredCatalogType := catalog.Type{Name: act.NewType.Name, Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
 	newCatalogType, newDeclaredType, rerr := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema, act.NewType.Pos())
 	if rerr != nil {
 		return rerr
@@ -26207,7 +26205,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// The type is unchanged only when its typmod is too: numeric(6,3) →
 	// numeric(5,1) rewrites the rows, rounding them to the new scale
 	// (M0146-0087).
-	if strings.EqualFold(oldCatalogType.Name, newCatalogType.Name) && act.UsingExpr == nil &&
+	if oldCatalogType.Name == newCatalogType.Name && act.UsingExpr == nil &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}
@@ -26650,7 +26648,7 @@ func buildFunctionArgsList(r *catalog.Routine) string {
 		if mode == "o" {
 			continue // OUT params excluded from signature
 		}
-		typeName := strings.ToLower(t.Name)
+		typeName := t.Name
 		if canon := dropCompatCanonicalType(typeName); canon != "" {
 			typeName = canon
 		}
@@ -26801,7 +26799,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		localFrom := map[string]string{}
 		for _, rv := range sel.From {
 			if rv.Name != "" {
-				tblName := strings.ToLower(rv.Name)
+				tblName := rv.Name
 				tblSchema := rv.Schema
 				if tblSchema == "" {
 					tblSchema = schema
@@ -26851,7 +26849,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 				case *parser.InsertStmt:
 					// Record INSERT INTO table as a table dependency.
 					if s.Target.Name != "" {
-						tblName := strings.ToLower(s.Target.Name)
+						tblName := s.Target.Name
 						tblSchema := s.Target.Schema
 						if tblSchema == "" {
 							tblSchema = schema

@@ -1034,9 +1034,9 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 // compared (a coarser check than PostgreSQL's exact atttypmod) so the only thing
 // that can trip validateInheritedColumnTypes is a genuine base-type change.
 func canonicalTypeClass(im *catalog.InMemory, t catalog.Type) string {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if im != nil {
-		name = strings.ToLower(im.ResolveColumnType(name))
+		name = im.ResolveColumnType(name)
 	}
 	switch name {
 	case "int", "integer", "int4", "serial", "serial4":
@@ -2438,7 +2438,7 @@ func (o *insertOp) Close() error {
 // bpchar / char(n), name): the targets of PG's automatic I/O conversion
 // assignment cast.
 func isTextLikeColumnType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
 		return true
 	}
@@ -2543,7 +2543,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 		}
 		var coerced Datum
 		var cerr error
-		switch strings.ToLower(col.Type.Name) {
+		switch col.Type.Name {
 		case "int2", "smallint", "smallserial", "serial2":
 			coerced, cerr = evalCast(row[i], "int2", pos, ctx)
 		case "int4", "integer", "int", "serial", "serial4":
@@ -2625,7 +2625,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			if row[i].Kind != KindString {
 				continue
 			}
-			coerced, cerr = evalCast(row[i], strings.ToLower(col.Type.Name), pos, ctx)
+			coerced, cerr = evalCast(row[i], col.Type.Name, pos, ctx)
 		default:
 			continue
 		}

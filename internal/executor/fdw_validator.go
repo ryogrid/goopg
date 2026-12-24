@@ -81,7 +81,7 @@ func callFDWValidator(ctx *Context, validatorOID uint32, options []string, catal
 		return err
 	}
 	// OidFunctionCall2: void is NULL in LANGUAGE sql only.
-	if void := strings.EqualFold(r.ReturnType.Name, "void"); void && strings.EqualFold(r.Language, "sql") || !void && res.IsNull() {
+	if void := r.ReturnType.Name == "void"; void && strings.EqualFold(r.Language, "sql") || !void && res.IsNull() {
 		return &ExecError{Code: "XX000", Message: fmt.Sprintf("function %d returned NULL", validatorOID)}
 	}
 	return nil

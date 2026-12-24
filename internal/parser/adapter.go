@@ -440,6 +440,9 @@ func (l *lexerState) next() lexResult {
 	// time/timestamp/interval are kwlist COL_NAME keywords (TIME/TIMESTAMP/
 	// INTERVAL terminals); date is a plain IDENT. Match on text either way.
 	lower := strings.ToLower(cur.str)
+	if cur.term > 0 && l.i > 0 && l.i <= len(l.toks) && l.toks[l.i-1].Kind == TokenQuotedIdent {
+		lower = l.toks[l.i-1].Value // "Date" is not date
+	}
 	// gram.y's other typed-literal forms (AexprConst: ConstTypename Sconst,
 	// func_name Sconst, func_name '(' func_arg_list ')' Sconst): a type with
 	// modifiers, a pg_catalog-qualified type, DOUBLE PRECISION, and the types

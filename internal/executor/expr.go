@@ -833,7 +833,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// disagreed: this one compared exact strings, that one folds case, so
 		// a ResultType of "INT4" raised 22003 on one evaluator and returned
 		// 2147483648 on the other. The planner lowercases every type name it
-		// emits (planner.go: `strings.ToLower(x.Type.Name)`), so the spelling
+		// emits (planner.go: `x.Type.Name`), so the spelling
 		// is not reachable from SQL today — but "unreachable" is a property of
 		// the planner, not of these two evaluators, and it is not what keeps
 		// them in agreement. One function is. M0127-PS6.2 sibling audit.
@@ -4041,7 +4041,7 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
-	switch strings.ToLower(elemType) {
+	switch elemType {
 	case "text", "varchar", "character varying", "bpchar", "name":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
@@ -5231,7 +5231,7 @@ func datumToFloat64(d Datum) (float64, bool) {
 // (float4 / float8 / real / double precision). Used to select banker's rounding
 // for float→integer casts. M0097-0003.
 func isFloatSourceType(t string) bool {
-	switch strings.ToLower(t) {
+	switch t {
 	case "float", "float4", "float8", "real", "double precision":
 		return true
 	}
@@ -5298,7 +5298,7 @@ func roundNumericToScale(d Datum, scale int16) Datum {
 // the operand came from (a CastExpr target uses the short form, a column ref
 // uses whatever the catalog stores). M0134-0070.
 func byteaIntSourceWidth(typeName string) int {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int2", "smallint":
 		return 2
 	case "int4", "integer", "int":
@@ -5338,7 +5338,7 @@ func byteaToIntN(b []byte, width int, typeName string) (int64, error) {
 }
 
 func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context) (Datum, error) {
-	if d.Kind == KindString && strings.EqualFold(targetType, "macaddr") {
+	if d.Kind == KindString && targetType == "macaddr" {
 		switch sourceType {
 		case optimizer.UnknownTypeName, "text", "varchar", "bpchar":
 			// macaddr_in; only a macaddr8 may have eight bytes.
@@ -5349,12 +5349,12 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 		}
 	}
 	if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
-		switch strings.ToLower(targetType) {
+		switch targetType {
 		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
 			return evalCast(NewStringDatum(timeTZText(d)), targetType, pos, ctx)
 		}
 	}
-	if isTimeOfDaySource(sourceType) && strings.EqualFold(targetType, "interval") && !d.IsNull() {
+	if isTimeOfDaySource(sourceType) && targetType == "interval" && !d.IsNull() {
 		return timeToInterval(d)
 	}
 	if sourceType == "" {
@@ -5388,7 +5388,7 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	// do what upstream's does.
 	if d.Kind == KindInt {
 		// int4 and the OID types share their bits.
-		switch to, from := strings.ToLower(targetType), strings.ToLower(sourceType); {
+		switch to, from := targetType, sourceType; {
 		case to == "oid" && (from == "int4" || from == "integer" || from == "int"):
 			return NewIntDatum(int64(uint32(d.Int))), nil
 		case (to == "int4" || to == "integer" || to == "int") && (from == "oid" || isRegIdentifierTypeName(from)):
@@ -5401,9 +5401,9 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	// `1299::regproc::oid` 1299 — not an oidin error on "-" / "now".
 	// M0149-0001h1a17.
 	if d.Kind == KindString && isRegIdentifierTypeName(sourceType) && ctx != nil && ctx.Catalog != nil {
-		switch strings.ToLower(targetType) {
+		switch targetType {
 		case "oid", "int4", "integer", "int8", "bigint":
-			if out, err := regIdentifierInput(d, strings.ToLower(sourceType), ctx, pos); err == nil && out.Kind == KindInt {
+			if out, err := regIdentifierInput(d, sourceType, ctx, pos); err == nil && out.Kind == KindInt {
 				return evalCast(out, targetType, pos, ctx)
 			}
 		}
@@ -5411,7 +5411,7 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	if d.Kind == KindString && isBpcharTypeName(sourceType) && isTextTargetTypeName(targetType) {
 		return NewStringDatum(bcTrimRight(d.StringValue())), nil
 	}
-	if strings.EqualFold(targetType, "bytea") && d.Kind == KindInt {
+	if targetType == "bytea" && d.Kind == KindInt {
 		switch byteaIntSourceWidth(sourceType) {
 		case 2:
 			b := make([]byte, 2)
@@ -5437,13 +5437,13 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	// Also handle KindString datums produced by the float8 arithmetic path
 	// (e.g. "0.05" from random()*0.1). M0097-0042.
 	// For float4 source, parse via float32 precision to match PostgreSQL semantics. M0097-0147.
-	isFloat4Source := strings.ToLower(sourceType) == "float4" || strings.ToLower(sourceType) == "real"
+	isFloat4Source := sourceType == "float4" || sourceType == "real"
 	if isFloatSourceType(sourceType) && (d.Kind == KindNumeric || d.Kind == KindString) {
 		roundFn := roundFloatToInt
 		if isFloat4Source {
 			roundFn = roundFloat4ToInt
 		}
-		intTarget := strings.ToLower(targetType)
+		intTarget := targetType
 		switch intTarget {
 		case "float8", "double precision", "float":
 			if isFloat4Source { // ftod: from the four bytes, not from their shortest text
@@ -5496,7 +5496,7 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 // is deliberately excluded — it keeps charin/charout first-byte semantics and
 // is not named in the row.
 func isStringTargetType(targetType string) bool {
-	switch strings.ToLower(targetType) {
+	switch targetType {
 	case "text", "varchar", "name", "bpchar":
 		return true
 	}
@@ -5620,11 +5620,10 @@ func formatDatumDateStyle(d Datum, ctx *Context) string {
 // goopg only validated argument compatibility (execParamTypeIncompatible)
 // and then bound the raw literal datum, so e.g. a regclass[] parameter kept
 // its KindString and every OID comparison in the plan silently evaluated
-// false. targetType is normalised here (quotes stripped, lower-cased,
-// typmod parenthesis dropped, trailing "[]" kept) so callers may pass the
-// declared spelling straight from parser.PrepareStmt.ParamTypes or
-// normPrepParamType's output — this function is a thin wrapper and delegates
-// all actual coercion to evalCast; it must not duplicate cast logic.
+// false. targetType is normalised here (quotes stripped, typmod parenthesis
+// dropped, trailing "[]" kept) so callers may pass the declared spelling
+// straight from parser.PrepareStmt.ParamTypes — this function is a thin
+// wrapper and delegates all actual coercion to evalCast; it must not duplicate cast logic.
 //
 // One exception: a scalar (non-array) reg* target — e.g. `PREPARE
 // t(regclass) AS ...; EXECUTE t('tbl')` — is resolved directly via
@@ -5652,7 +5651,6 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 	t := strings.TrimSpace(targetType)
 	quoted := strings.HasPrefix(t, `"`)
 	t = strings.Trim(t, `"`)
-	t = strings.ToLower(t)
 	isArray := strings.HasSuffix(t, "[]")
 	if isArray {
 		t = strings.TrimSuffix(t, "[]")
@@ -5737,7 +5735,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return NewStringDatum(out), nil
 		}
 	}
-	switch strings.ToLower(targetType) {
+	switch targetType {
 	case "bool", "boolean":
 		switch d.Kind {
 		case KindBool:
@@ -6424,7 +6422,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		}
 	case "box", "circle": // siblings of the typed literals
 		if s, ok := datumAsString(d); ok {
-			if strings.EqualFold(targetType, "box") {
+			if targetType == "box" {
 				if hx, hy, lx, ly, ok := parseBoxLiteral(s); ok {
 					return NewStringDatum(boxCanonicalText(hx, hy, lx, ly)), nil
 				}
@@ -6432,7 +6430,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", strings.ToLower(targetType), s)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: %q", targetType, s)}
 		}
 		return d, nil
 	case "point":
@@ -7564,7 +7562,7 @@ func evalExtract(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error)
 	u := src.TimeValue().UTC()
 	field := strings.ToLower(strings.TrimSpace(x.Field))
 	// For time-of-day source types, validate and handle allowed fields only. M0097-0004.
-	srcType := strings.ToLower(x.SourceTypeName)
+	srcType := x.SourceTypeName
 	isTimeOnly := srcType == "time" || srcType == "timetz"
 	// M0134-0076: a timestamptz source extracts in the session TimeZone — PG's
 	// timestamptz_part passes NULL zone to timestamp2tm, which means
@@ -8103,7 +8101,7 @@ func evalToChar(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		return NullDatum, nil
 	}
 	format := fmtArg.StringValue()
-	typeName := strings.ToLower(optimizer.ExprType(x.Args[0]).Name)
+	typeName := optimizer.ExprType(x.Args[0]).Name
 	switch {
 	case srcArg.Kind == KindInterval:
 		return toCharInterval(srcArg, format)
@@ -8333,7 +8331,7 @@ func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) 
 // session's zone (timestamptz_age).
 func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
 	t := d.TimeValue().UTC()
-	switch strings.ToLower(optimizer.ExprType(e).Name) {
+	switch optimizer.ExprType(e).Name {
 	case "timestamptz", "timestamp with time zone":
 		t = t.In(zone)
 		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
@@ -11539,7 +11537,7 @@ func bpcharCatalogType(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "char", "bpchar", "character":
 		return true
 	}
@@ -11670,7 +11668,7 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 	default:
 		return 0
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "char", "bpchar", "character":
 	default:
 		return 0
@@ -12588,7 +12586,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NewStringDatum(pe.Text), nil
 			}
-			if strings.EqualFold(x.ReturnType, "point") && len(sv) > 0 && sv[0] != '{' { // of a box or an lseg
+			if x.ReturnType == "point" && len(sv) > 0 && sv[0] != '{' { // of a box or an lseg
 				first, second, ok := strings.Cut(strings.Trim(sv, "[]"), "),(")
 				switch {
 				case ok && n == 0:
@@ -12753,7 +12751,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, nil
 			}
 			v := strings.TrimSpace(val.StringValue())
-			t := strings.ToLower(strings.TrimSpace(typName.StringValue()))
+			t := inputTypeName(typName.StringValue())
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -15775,7 +15773,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// any other argument type has no scale function.
 		if len(x.Args) == 1 {
 			if t, ok := optimizer.ExprResultType(x.Args[0]); ok && !t.IsArray {
-				switch strings.ToLower(t.Name) {
+				switch t.Name {
 				case "numeric", "decimal", "int2", "int4", "int8", "smallint", "integer", "bigint", "unknown", "":
 				default:
 					return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(),
@@ -18396,7 +18394,7 @@ func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, pos 
 	var ctidTypeName string
 	for _, c := range viewTbl.Columns {
 		if c.Name == "ctid" {
-			ctidTypeName = strings.ToLower(c.Type.Name)
+			ctidTypeName = c.Type.Name
 			break
 		}
 	}
@@ -20265,7 +20263,7 @@ func isValidBoolInput(v string) bool {
 
 // pgFormatTypeName converts internal type names to PG user-visible names.
 func pgFormatTypeName(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "int4", "int", "integer":
 		return "integer"
 	case "int2", "smallint":
@@ -20315,9 +20313,9 @@ func castSourceVector(x *optimizer.CastExpr, v Datum) string {
 	if s := v.StringValue(); s != "" && s[0] == '{' {
 		return ""
 	}
-	from := strings.ToLower(x.SourceType)
+	from := x.SourceType
 	if !strings.HasSuffix(from, "vector") && x.Operand != nil {
-		from = strings.ToLower(optimizer.ExprType(x.Operand).Name)
+		from = optimizer.ExprType(x.Operand).Name
 	}
 	switch from {
 	case "int2vector":
@@ -20400,13 +20398,13 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			return out, err
 		}
 	}
-	if v.Kind == KindString && strings.EqualFold(x.TargetType, "cidr") && strings.EqualFold(castSourceType(x, v).Name, "inet") {
+	if v.Kind == KindString && x.TargetType == "cidr" && castSourceType(x, v).Name == "inet" {
 		return inetToCidr(v.StringValue())
 	}
 	if v.Kind == KindBool {
 		// bool_int4 is an explicit cast only, so evalCast, which assignments
 		// use too, does not know it.
-		if t := strings.ToLower(x.TargetType); t == "int4" || t == "integer" || t == "int" {
+		if t := x.TargetType; t == "int4" || t == "integer" || t == "int" {
 			if v.BoolValue() {
 				return Datum{Kind: KindInt, Int: 1}, nil
 			}
@@ -20418,7 +20416,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// field changes the bare-magnitude default unit during parsing, so it
 	// cannot be applied as a post-hoc truncation of an already-parsed value.
 	// unimplemented_feat #5(d-iv).
-	if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
+	if x.Typmod != 0 && x.TargetType == "interval" {
 		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
 	}
 	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
@@ -20444,7 +20442,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			}
 		}
 	}
-	if t := strings.ToLower(x.TargetType); !v.IsNull() && (isRegIdentifierTypeName(t) || t == "regtype[]") {
+	if t := x.TargetType; !v.IsNull() && (isRegIdentifierTypeName(t) || t == "regtype[]") {
 		return regCast(ctx, x, t, v)
 	}
 	// A cast to an enum type, or to an array of one, runs enum_in. An array
@@ -20490,9 +20488,9 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// which evalCastTyped's (targetType, sourceType) signature has no
 	// slot for. Every hash*()::bit(32) probe in hash_func.sql routes
 	// through this path. M0134-0128.
-	if v.Kind == KindInt && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
+	if v.Kind == KindInt && (castTargetType == "bit" || castTargetType == "varbit" || castTargetType == "bit varying") {
 		srcWidth := 32
-		switch strings.ToLower(x.SourceType) {
+		switch x.SourceType {
 		case "int8", "bigint":
 			srcWidth = 64
 		case "int2", "smallint":
@@ -20519,10 +20517,10 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// zero-pads or truncates bit(n) and truncates bit varying(n), where
 	// an implicit one keeps the length checks below. M0149-0001h1a1.
 	if isB, isVB := isBitSourceType(x.SourceType); (isB || isVB) && x.Explicit && x.Typmod > 0 && v.Kind == KindString &&
-		(strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
-		return NewStringDatum(bitExplicitLength(v.StringValue(), int(x.Typmod), strings.EqualFold(castTargetType, "bit"))), nil
+		(castTargetType == "bit" || castTargetType == "varbit" || castTargetType == "bit varying") {
+		return NewStringDatum(bitExplicitLength(v.StringValue(), int(x.Typmod), castTargetType == "bit")), nil
 	}
-	if v.Kind == KindString && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
+	if v.Kind == KindString && (castTargetType == "bit" || castTargetType == "varbit" || castTargetType == "bit varying") {
 		digits, berr := scanBitInput(v.StringValue())
 		if berr != nil {
 			// bit_in's errposition is the literal's location when the
@@ -20540,10 +20538,10 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		// truncate bit varying(n). Assignment keeps the length errors
 		// below. M0149-0001h1a83.
 		if n := int(x.Typmod); n > 0 && x.Explicit {
-			return NewStringDatum(bitExplicitLength(digits, n, strings.EqualFold(castTargetType, "bit"))), nil
+			return NewStringDatum(bitExplicitLength(digits, n, castTargetType == "bit")), nil
 		}
 		if n := int(x.Typmod); n > 0 {
-			if strings.EqualFold(castTargetType, "bit") {
+			if castTargetType == "bit" {
 				if len(digits) != n {
 					return Datum{}, &ExecError{Code: "22026", Pos: x.Pos(),
 						Message: fmt.Sprintf("bit string length %d does not match type bit(%d)", len(digits), n)}
@@ -20638,7 +20636,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// the planner's encodeTypmod. M0149-0001l: this used to round only,
 	// with no precision check.
 	if x.Typmod > 0 {
-		switch strings.ToLower(x.TargetType) {
+		switch x.TargetType {
 		case "numeric", "decimal":
 			prec, scale := int(x.Typmod>>16), int(int16(x.Typmod&0xFFFF))
 			if prec > 0 {
@@ -20658,7 +20656,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// is 24:00:00, not the truncated 23:59:59.99 the old ns-division here
 	// produced. M0119-0006 (62nd slice).
 	if prec, ok := x.FractionalPrecision(); ok {
-		switch strings.ToLower(x.TargetType) {
+		switch x.TargetType {
 		case "time", "timetz", "time without time zone", "time with time zone":
 			result = roundTimeDatumToPrecision(result, prec)
 		default:
@@ -20817,7 +20815,7 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	// element's from the array OID table, a user type's from its registry
 	// entry. M0149-0001h1a41.
 	if elem, ok := strings.CutSuffix(name, "[]"); ok && !strings.HasSuffix(elem, "[]") {
-		if eoid := pgTypeofOIDForName(cat, elem); eoid != catalog.OIDText || strings.EqualFold(elem, "text") {
+		if eoid := pgTypeofOIDForName(cat, elem); eoid != catalog.OIDText || elem == "text" {
 			if arr := catalog.ArrayOIDForBase(eoid); arr != 0 {
 				return arr
 			}
@@ -20839,7 +20837,7 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	if strings.EqualFold(name, "unknown") {
 		return unknownPseudoTypeOID
 	}
-	if oid := catalog.TypeNameToOID(name); oid != catalog.OIDText || strings.EqualFold(name, "text") {
+	if oid := catalog.TypeNameToOID(name); oid != catalog.OIDText || name == "text" {
 		return oid
 	}
 	// `record` is what pg_typeof(ROW(…)) reports (RECORDOID); TypeNameToOID
@@ -20855,7 +20853,7 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	// likely a user-defined type — pgTypeofDisplayName's default case
 	// returns such a name unchanged (bare, unqualified).
 	if cat != nil {
-		if oid, ok := userTypeOIDForName(cat, strings.ToLower(name)); ok {
+		if oid, ok := userTypeOIDForName(cat, name); ok {
 			return oid
 		}
 	}
@@ -21525,7 +21523,7 @@ func isUnsafeEnumValue(ctx *Context, typeName, label string) bool {
 	if ctx == nil || ctx.PendingEnumValues == nil {
 		return false
 	}
-	pending := ctx.PendingEnumValues[strings.ToLower(typeName)]
+	pending := ctx.PendingEnumValues[typeName]
 	return pending != nil && pending[label]
 }
 
@@ -22104,7 +22102,7 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 // that pg_typeof returns for that type. Mirrors PostgreSQL's format_type_be.
 // M0097-0155.
 func pgTypeofNameFromPlanType(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4", "int", "integer", "serial":
 		return "integer"
 	case "int2", "smallint", "smallserial":
@@ -22171,7 +22169,7 @@ func canonicalTypeName(name string, oid uint32) string {
 		base := canonicalTypeName(name[:len(name)-2], oid)
 		return base + "[]"
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "bool":
 		return "boolean"
 	case "int", "int4":
@@ -22271,7 +22269,7 @@ func evalGetDatabaseEncoding(ctx *Context) (Datum, error) {
 // modifier (an unbounded `bpchar` pads to nothing) while the rtrim cast applies
 // to every bpchar regardless of typmod — upstream's rtrim1 takes no typmod.
 func isBpcharTypeName(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	switch strings.TrimSpace(name) {
 	case "char", "bpchar", "character":
 		return true
 	}
@@ -22299,7 +22297,7 @@ func isBpcharTypeName(name string) bool {
 // comes from the typmod coercion applied at the CastExpr site, which is where
 // this file applies it.
 func isTextTargetTypeName(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	switch strings.TrimSpace(name) {
 	case "text", "varchar", "character varying":
 		return true
 	}

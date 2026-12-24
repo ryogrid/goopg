@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -109,7 +108,7 @@ func redundantConstGroupKeys(groupExprs []Expr, s *parser.SelectStmt, ctx *resol
 			case mergeCols:
 				l, lok := resolveCol(b.Left)
 				r, rok := resolveCol(b.Right)
-				if lok && rok && l.Index != r.Index && strings.EqualFold(l.Type.Name, r.Type.Name) &&
+				if lok && rok && l.Index != r.Index && l.Type.Name == r.Type.Name &&
 					l.Type.IsArray == r.Type.IsArray {
 					union(l.Index, r.Index)
 				}

@@ -30,7 +30,7 @@ func TestResolvePrepareParamType(t *testing.T) {
 	}
 	for _, c := range []struct{ in, want, code string }{
 		{"pg_catalog.oid", "oid", ""},
-		{"PG_CATALOG.int4[]", "int4[]", ""},
+		{"pg_catalog.int4[]", "int4[]", ""},
 		{"pg_catalog.varchar(3)", "varchar(3)", ""},
 		{`pg_catalog."char"`, `"char"`, ""},
 		{"oid", "oid", ""},

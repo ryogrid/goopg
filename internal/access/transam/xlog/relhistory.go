@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -374,7 +373,7 @@ func relationDefsEqual(a, b *RelationDef) bool {
 	for i := range a.Columns {
 		x, y := a.Columns[i], b.Columns[i]
 		if x.Name != y.Name || x.Dropped != y.Dropped || x.NotNull != y.NotNull || x.Typmod != y.Typmod || x.ReplIdent != y.ReplIdent ||
-			x.Generated != y.Generated || x.Type.IsArray != y.Type.IsArray || !strings.EqualFold(x.Type.Name, y.Type.Name) {
+			x.Generated != y.Generated || x.Type.IsArray != y.Type.IsArray || x.Type.Name != y.Type.Name {
 			return false
 		}
 	}

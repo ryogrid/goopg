@@ -15,7 +15,6 @@ import (
 // into everything of the database that uses the type. goopg keeps the types of
 // columns, functions and expressions by name, PostgreSQL by OID.
 func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() error) error {
-	r.old, r.new = strings.ToLower(r.old), strings.ToLower(r.new)
 	if r.refs != nil && len(r.refs.was) == 0 {
 		return rename()
 	}
@@ -93,6 +92,11 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		catalog.Track(im, c)
 		c.SourceType, c.TargetType = r.spelling(c.SourceType), r.spelling(c.TargetType)
 	}
+	for _, t := range im.ListTransforms() {
+		catalog.Track(im, t)
+		t.TypeName = r.spelling(t.TypeName)
+	}
+	im.RekeyTypeNames()
 	for _, a := range (&foreignDDL{ctx: o.ctx, im: im, dbOid: db}).aggregates() {
 		args := slices.Clone(a.ArgTypes)
 		for i := range args {
@@ -161,7 +165,7 @@ func ownsRowType(im *catalog.InMemory, tbl *catalog.Table, dbOid uint32) bool {
 		return false
 	}
 	for _, t := range im.UserRelations(dbOid) {
-		if t != tbl && strings.EqualFold(t.Name, tbl.Name) && !t.IsSequence {
+		if t != tbl && t.Name == tbl.Name && !t.IsSequence {
 			return false
 		}
 	}
@@ -296,7 +300,7 @@ func (r typeRenamer) spelling(name string) string {
 	if i := strings.IndexAny(name, "[("); i >= 0 {
 		end = i
 	}
-	at := strings.LastIndex(strings.ToLower(name[:end]), r.old)
+	at := strings.LastIndex(name[:end], r.old)
 	if at < 0 {
 		return name
 	}
@@ -311,7 +315,7 @@ func (r typeRenamer) expr(e parser.Expr) parser.Expr {
 }
 
 func (r typeRenamer) text(text string) string {
-	if !r.mayName(strings.ToLower(text)) {
+	if !r.mayName(text) {
 		return text
 	}
 	e, err := parser.ParseExpr(text)

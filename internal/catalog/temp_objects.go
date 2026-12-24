@@ -91,7 +91,7 @@ func (c *InMemory) HasPermanentType(name string, dbOid uint32) bool {
 		return true
 	}
 	for _, t := range c.ns(dbOid).tables {
-		if !t.Temp && !t.Virtual && strings.EqualFold(t.Name, name) {
+		if !t.Temp && !t.Virtual && t.Name == name {
 			return true
 		}
 	}
@@ -147,10 +147,9 @@ func AggregateLookupName(name parser.ObjectName) string {
 
 // aggregateKey is the key of AggregateLookupName's result. Caller holds c.mu.
 func (c *InMemory) aggregateKey(name string) string {
-	key := strings.ToLower(name)
-	schema, bare, ok := strings.Cut(key, ".")
+	schema, bare, ok := strings.Cut(name, ".")
 	if !ok || !IsTempSchemaName(schema) {
-		return key
+		return name
 	}
 	owner := c.tempOwner
 	if id, ok := strings.CutPrefix(schema, "pg_temp_"); ok {

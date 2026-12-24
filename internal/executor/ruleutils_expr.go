@@ -501,7 +501,7 @@ func (p *exprPrinter) cast(x *parser.CastExpr) (*ruleNode, error) {
 	}
 	typmod := p.funcs.ColumnTypmod(typ, x.Typmods)
 	if len(x.Typmods) == 0 && !t.IsArray {
-		switch strings.ToLower(name) {
+		switch name {
 		case "char", "character", "bit": // one character
 			if typ == catalog.OIDBpChar || typ == catalog.OIDBit {
 				return nil, errNotPrintable

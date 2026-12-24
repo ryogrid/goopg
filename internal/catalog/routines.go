@@ -219,25 +219,24 @@ func (r *Routine) Signature() string {
 // REPLACE f(integer) finds a routine registered as f(int4) — a PG 18.3
 // primary's pg_proc row replayed on a goopg standby names its types by OID
 // (pgProcRowRoutine). Names that are not builtin types (user types) keep
-// their lowercased spelling. `char` is left alone: unquoted it is bpchar,
+// their spelling. `char` is left alone: unquoted it is bpchar,
 // quoted it is the one-byte "char", and the name alone cannot tell them
 // apart. AI-20261209-094030-005 / M0149-0123.
 func signatureTypeName(name string) string {
-	lower := strings.ToLower(name)
-	base, suffix := lower, ""
+	base, suffix := name, ""
 	if strings.HasSuffix(base, "[]") {
 		base, suffix = strings.TrimSuffix(base, "[]"), "[]"
 	}
 	if base == "char" {
-		return lower
+		return name
 	}
 	oid := TypeNameToOID(base)
 	if oid == OIDText && base != "text" {
-		return lower
+		return name
 	}
 	canon := OIDToTypeName(oid)
 	if canon == "text" && oid != OIDText {
-		return lower
+		return name
 	}
 	return canon + suffix
 }
@@ -717,7 +716,7 @@ func (rs *Routines) LookupWithArgModes(name parser.ObjectName, argTypes []Type, 
 		return r, ok
 	}
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == sig {
+		if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == sig {
 			return r, true
 		}
 	}
@@ -751,7 +750,7 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	// No schema specified: collect matches from all schemas.
 	var out []*Routine
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() {
+		if r.DBOid == db && r.Name == name.Name && r.anywhere() {
 			out = append(out, r)
 		}
 	}
@@ -775,7 +774,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == signature {
+				if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -821,7 +820,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		var allKeys []string
 		for nk, keys := range rs.byName {
 			// nameKey = "<dbOid>\x00schema.name"; check dbOid prefix + name suffix
-			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+name.Name) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -900,7 +899,7 @@ func (rs *Routines) ResolveByName(name parser.ObjectName, dbOid ...uint32) (*Rou
 		prefix := routineDBPrefix(db)
 		var allKeys []string
 		for nk, keys := range rs.byName {
-			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+name.Name) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -949,7 +948,7 @@ func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.anywhere() && r.Signature() == signature {
+				if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -974,7 +973,7 @@ func (rs *Routines) RoutinesReferencingTypes(typeNames []string, dbOid ...uint32
 	want := make(map[string]bool, len(typeNames))
 	for _, n := range typeNames {
 		if n != "" {
-			want[strings.ToLower(n)] = true
+			want[n] = true
 		}
 	}
 	if len(want) == 0 {
@@ -988,9 +987,9 @@ func (rs *Routines) RoutinesReferencingTypes(typeNames []string, dbOid ...uint32
 		if r == nil || r.DBOid != db {
 			continue
 		}
-		used := want[strings.ToLower(r.ReturnType.Name)]
+		used := want[r.ReturnType.Name]
 		for _, at := range r.ArgTypes {
-			used = used || want[strings.ToLower(at.Name)]
+			used = used || want[at.Name]
 		}
 		if used {
 			out = append(out, r)
@@ -1012,7 +1011,7 @@ func (rs *routineStore) put(key string, r *Routine) {
 	rs.remove(key)
 	rs.byKey[key] = r
 	rs.byOID[r.OID] = r
-	rs.names[strings.ToLower(r.Name)]++
+	rs.names[r.Name]++
 }
 
 func (rs *routineStore) remove(key string) {
@@ -1023,7 +1022,7 @@ func (rs *routineStore) remove(key string) {
 	if rs.byOID[r.OID] == r {
 		delete(rs.byOID, r.OID)
 	}
-	name := strings.ToLower(r.Name)
+	name := r.Name
 	if rs.names[name]--; rs.names[name] == 0 {
 		delete(rs.names, name)
 	}
@@ -1035,7 +1034,7 @@ func (rs *routineStore) remove(key string) {
 func (rs *Routines) HasName(name string) bool {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	return len(rs.names) > 0 && rs.names[strings.ToLower(name)] > 0
+	return len(rs.names) > 0 && rs.names[name] > 0
 }
 
 // ErrRoutineNameConflict is returned by RenameRoutine/SetSchema when a
@@ -1269,7 +1268,7 @@ func (rs *Routines) ListInDB(dbOid uint32) []*Routine {
 
 // normalizeDropType normalizes type aliases to canonical names for DROP matching.
 func normalizeDropType(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "int", "integer":
 		return "int4"
 	case "bigint":
@@ -1283,7 +1282,7 @@ func normalizeDropType(t string) string {
 	case "float4", "real":
 		return "float4"
 	}
-	return strings.ToLower(t)
+	return t
 }
 
 // LookupDropCandidates returns routines matching a DROP arg list using
@@ -1320,7 +1319,7 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 			continue
 		}
 		// Name must match
-		if !strings.EqualFold(r.Name, name.Name) {
+		if r.Name != name.Name {
 			continue
 		}
 		if schema != "" && r.Schema != schema || schema == "" && !r.anywhere() {
@@ -1370,7 +1369,7 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 			}
 		}
 	}
-	name := strings.ToLower(typ.Name)
+	name := typ.Name
 	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
 		cols := make([]Column, len(fs))
 		for i, f := range fs {
@@ -1388,7 +1387,7 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 // joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
 // catalog type: the base name, single-spaced, plus the modifiers and the array flag.
 func CompositeFieldType(colType string) Type {
-	s := strings.ToLower(strings.TrimSpace(colType))
+	s := strings.TrimSpace(colType)
 	isArray := false
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		isArray = true
@@ -1432,7 +1431,7 @@ func routineRow(cat Catalog, r *Routine, out []Column) []Column {
 // a table can have the name.
 func RowTypeColumns(cat Catalog, t Type) []Column {
 	// TypeNameToOID gives text for a name it does not know.
-	if name := strings.ToLower(t.Name); name == "" || name == "text" || TypeNameToOID(name) != OIDText {
+	if name := t.Name; name == "" || name == "text" || TypeNameToOID(name) != OIDText {
 		return nil
 	}
 	comp, _ := CompositeColumns(cat, t)

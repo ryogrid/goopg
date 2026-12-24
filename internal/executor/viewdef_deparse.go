@@ -321,13 +321,13 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 			}
 			r.tbl = tbl
 			r.system = catalog.HasSystemColumns(tbl)
-			r.relname = pgQuoteIdent(strings.ToLower(tbl.Name))
-			if !d.visible(schema, strings.ToLower(tbl.Name)) {
+			r.relname = pgQuoteIdent(tbl.Name)
+			if !d.visible(schema, tbl.Name) {
 				r.relname = pgQuoteIdent(schema) + "." + r.relname
 			}
 			r.refname = rv.Alias
 			if r.refname == "" {
-				r.refname = strings.ToLower(rv.Name)
+				r.refname = rv.Name
 			}
 			if catalog.IsStoredName(rv.Schema) && rv.Alias == rv.Name {
 				r.shown = tbl.Name
@@ -1187,7 +1187,7 @@ func (d *viewDeparser) exprColumnType(e parser.Expr) string {
 		}
 		for i, col := range r.cols {
 			if col == c.Column && i < len(r.types) {
-				return strings.ToLower(r.types[i])
+				return r.types[i]
 			}
 		}
 	}

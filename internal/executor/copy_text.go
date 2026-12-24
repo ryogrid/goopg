@@ -691,7 +691,7 @@ func tsZoneModeForType(typeName string) tsZoneMode {
 // applied the zone on the way in while rendering zone-less on the way out would
 // silently relabel the instant — which is exactly the defect that slice fixed.
 func isTimestampTZTypeName(typeName string) bool {
-	switch strings.ToLower(strings.TrimSpace(typeName)) {
+	switch strings.TrimSpace(typeName) {
 	case "timestamptz", "timestamp with time zone":
 		return true
 	}
@@ -764,7 +764,7 @@ func checkTimeCarrierRange(t time.Time) error {
 func dateTimeInputError(err error, typeName, input string, pos int) *ExecError {
 	if errors.Is(err, errTimeCarrierRange) {
 		kind := "timestamp"
-		if strings.EqualFold(typeName, "date") {
+		if typeName == "date" {
 			kind = "date"
 		}
 		return &ExecError{Code: "22008", Pos: pos,

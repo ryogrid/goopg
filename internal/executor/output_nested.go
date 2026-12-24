@@ -32,7 +32,7 @@ func valueOfLiteral(ctx *Context, typ catalog.Type, d Datum) Datum {
 	if d.Kind != KindString || typ.IsArray {
 		return d
 	}
-	name := strings.ToLower(typ.Name)
+	name := typ.Name
 	switch {
 	case name == "date" || name == "timestamp" || name == "timestamptz":
 		if v, err := inputOfText(ctx, typ, d); err == nil {
@@ -77,13 +77,13 @@ func elemInput(ctx *Context, typeName, text string) (Datum, bool) {
 	if !hasInputValue(typeName) {
 		return Datum{}, false
 	}
-	d, err := typedFieldInput(ctx, catalog.Type{Name: strings.ToLower(typeName)}, text, 0)
+	d, err := typedFieldInput(ctx, catalog.Type{Name: typeName}, text, 0)
 	return d, err == nil && d.Kind != KindString
 }
 
 // hasInputValue reports a type for elemInput.
 func hasInputValue(typeName string) bool {
-	name := strings.ToLower(typeName)
+	name := typeName
 	_, datetime := datetimeElemName(name)
 	return datetime || name == "bytea" || isRegIdentifierTypeName(name)
 }

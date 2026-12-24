@@ -129,7 +129,7 @@ func coerceUnnestElem(ctx *Context, d Datum, typeName string) Datum {
 }
 
 func unnestElemNeedsTyping(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "oid", "xid", "xid8",
 		"float", "float4", "real", "float8", "double precision",
 		"date", "time", "timetz", "timestamp", "timestamptz", "interval", "uuid", "bytea":

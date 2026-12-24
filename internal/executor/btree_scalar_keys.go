@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"net"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -55,7 +54,7 @@ import (
 // `serial2` are the sequence-backed spellings of int2, matching how isInt4Type
 // folds in `serial`.
 func isInt2Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial", "serial2":
 		return true
 	default:
@@ -70,7 +69,7 @@ func isInt2Type(name string) bool {
 // resolves NAME→OID on encode through regIdentifierInput exactly like its five
 // siblings, rather than failing a name probe with 22P02.
 func isOidType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "oid":
 		return true
 	default:
@@ -88,7 +87,7 @@ func isRegType(name string) bool { return isRegIdentifierTypeName(name) }
 
 // isBoolType returns true for the boolean type.
 func isBoolType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "bool", "boolean":
 		return true
 	default:
@@ -98,14 +97,14 @@ func isBoolType(name string) bool {
 
 // isByteaType returns true for the binary-string type.
 func isByteaType(name string) bool {
-	return strings.ToLower(name) == "bytea"
+	return name == "bytea"
 }
 
 // isTimeOfDayType returns true for `time without time zone` ONLY. It must not
 // answer for `timetz`, which is a DIFFERENT key encoding (12 bytes, not 8 —
 // see isTimeTzType), nor for `timestamp`, which has its own predicate.
 func isTimeOfDayType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "time", "time without time zone":
 		return true
 	default:
@@ -115,7 +114,7 @@ func isTimeOfDayType(name string) bool {
 
 // isTimeTzType returns true for `time with time zone`.
 func isTimeTzType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timetz", "time with time zone":
 		return true
 	default:

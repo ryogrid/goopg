@@ -122,7 +122,7 @@ func partitionConstNode(ctx *Context, im *catalog.InMemory, t partitionKeyType, 
 
 // unsignedDatum reports whether the Datum of a type is zero-extended.
 func unsignedDatum(typ catalog.Type) bool {
-	switch name := strings.ToLower(typ.Name); name {
+	switch name := typ.Name; name {
 	case "bool", "boolean", "oid", "xid", "cid":
 		return true
 	default:
@@ -354,7 +354,7 @@ func pgBinaryForm(typ catalog.Type) (encode func(text string) ([]byte, error), d
 	if typ.IsArray {
 		return nil, nil
 	}
-	switch name := strings.ToLower(typ.Name); name {
+	switch name := typ.Name; name {
 	case "inet", "cidr":
 		return func(text string) ([]byte, error) {
 				family, addr, bits, err := parseInetKeyText(text, name == "cidr")

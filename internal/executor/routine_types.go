@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -14,7 +13,7 @@ import (
 // another search_path.
 func routineType(ctx *Context, t parser.ColumnType) (catalog.Type, uint32) {
 	typ := catalog.Type{Name: routineArgTypeName(t)} // without the type modifier
-	if oid := charTypeOID(t); oid != 0 || t.Name == "" || t.Schema == "" && parsefunc.IsBuiltinType(strings.ToLower(t.Name)) {
+	if oid := charTypeOID(t); oid != 0 || t.Name == "" || t.Schema == "" && parsefunc.IsBuiltinType(t.Name) {
 		return typ, oid
 	}
 	named := catalog.Type{Name: t.Name, IsArray: t.IsArray}

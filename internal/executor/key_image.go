@@ -280,7 +280,7 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 	if t.IsArray {
 		return arrayKeyEncoder(ctx, catalog.Type{Name: t.Name})
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if elem, ok := strings.CutSuffix(name, "[]"); ok { // the type of a cast
 		return arrayKeyEncoder(ctx, catalog.Type{Name: strings.TrimRight(elem, "[] ")})
 	}
@@ -308,7 +308,7 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		return recordKeyEncoder(ctx, fields)
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		if base, ok := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); ok && (base.IsArray || !strings.EqualFold(base.Name, t.Name)) {
+		if base, ok := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); ok && (base.IsArray || base.Name != t.Name) {
 			return newKeyEncoder(ctx, base)
 		}
 	}
@@ -351,7 +351,7 @@ func memberKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 // arrayKeyEncoder is the order of array_cmp: the elements, their number, the
 // number of dimensions, and the dimensions.
 func arrayKeyEncoder(ctx *Context, elem catalog.Type) keyEncoder {
-	enc, delim := memberKeyEncoder(ctx, elem), array.ElemDelim(strings.ToLower(elem.Name))
+	enc, delim := memberKeyEncoder(ctx, elem), array.ElemDelim(elem.Name)
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
 		a, ok := parseMDArrayText(d.StringValue(), delim)
 		if !ok {

@@ -74,8 +74,8 @@ func TestCompareRowStrings(t *testing.T) {
 
 // TestIsFloat4TypeName verifies the type name helper.
 func TestIsFloat4TypeName(t *testing.T) {
-	yes := []string{"float4", "real", "FLOAT4", "Real"}
-	no := []string{"float8", "double precision", "numeric", "int4", "text", "float"}
+	yes := []string{"float4", "real"}
+	no := []string{"float8", "double precision", "numeric", "int4", "text", "float", "Real"}
 	for _, name := range yes {
 		if !isFloat4TypeName(name) {
 			t.Errorf("isFloat4TypeName(%q) = false, want true", name)

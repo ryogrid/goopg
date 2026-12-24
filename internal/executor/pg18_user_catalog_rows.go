@@ -441,7 +441,7 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
 		typOID = catalog.OIDChar
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		// The live column keeps this spelling, which TypeNameToOID takes for
 		// text; read back as a collated int4 key, the index found nothing.
@@ -866,7 +866,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// type name as the serial spelling (the INSERT auto-gen path keys on it), so
 	// remap atttypid here (and the physical attrs derived from it below) to int4/
 	// int8/int2 like upstream. DU-002 slice 121.
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "serial", "serial4":
 		typOID = catalog.OIDInt4
 	case "bigserial", "serial8":
@@ -2356,7 +2356,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 		schema, name = base[:i], base[i+1:]
 	}
 	inSchema := func(ns uint32) bool {
-		return schema == "" || strings.EqualFold(cat.SchemaNameForOID(typeNamespace(ns)), schema)
+		return schema == "" || cat.SchemaNameForOID(typeNamespace(ns)) == schema
 	}
 	enumOID := uint32(0)
 	enumArrayOID := uint32(0)
@@ -3079,7 +3079,7 @@ func fieldComposite(cat catalog.Catalog, spelled, base string, dbOid ...uint32) 
 		schema = strings.TrimSpace(spelled[:i])
 	}
 	if ct := cat.LookupCompositeType(base, dbOid...); ct != nil &&
-		(schema == "" || strings.EqualFold(cat.SchemaNameForOID(typeNamespace(ct.NamespaceOID)), schema)) {
+		(schema == "" || cat.SchemaNameForOID(typeNamespace(ct.NamespaceOID)) == schema) {
 		return ct
 	}
 	if base, _ = depTypeRef(base); base == "text" {

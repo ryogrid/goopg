@@ -52,7 +52,7 @@ func canonicalizeDateTimeLiterals(n Node, settings PlannerSettings) {
 		}
 		if c, ok := e.(*CastExpr); ok && isUntypedSource(c.SourceType) {
 			if sc, ok := c.Operand.(*StringConst); ok {
-				fix(strings.ToLower(c.TargetType), &sc.Value)
+				fix(c.TargetType, &sc.Value)
 			}
 		}
 	})
@@ -223,7 +223,6 @@ func CurrentTimeLiterals(n Node) []CurrentTimeLiteral {
 	var out []CurrentTimeLiteral
 	seen := map[Expr]bool{}
 	add := func(lit Expr, typ, value string) {
-		typ = strings.ToLower(typ)
 		if seen[lit] || !castTargetTakesStringLiteral(typ) || !namesCurrentTime(value) {
 			return
 		}

@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -39,10 +38,10 @@ func VirtualColumnExpr(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, er
 	if err != nil {
 		return nil, err
 	}
-	if t := ExprType(e); catalog.TypeNameToOID(strings.ToLower(t.Name)) != catalog.TypeNameToOID(strings.ToLower(col.Type.Name)) || t.IsArray != col.Type.IsArray {
+	if t := ExprType(e); catalog.TypeNameToOID(t.Name) != catalog.TypeNameToOID(col.Type.Name) || t.IsArray != col.Type.IsArray {
 		// The length of char(n) is checked when the value is assigned: a cast to
 		// char without one is a cast to char(1).
-		target := strings.ToLower(col.Type.Name)
+		target := col.Type.Name
 		if catalog.TypeNameToOID(target) == catalog.OIDBpChar {
 			target = "bpchar"
 		}
@@ -63,7 +62,7 @@ func VirtualColumnExpr(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, er
 func assignedVirtual(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, error) {
 	e, err := VirtualColumnExpr(cat, tbl, i)
 	if col := &tbl.Columns[i]; err == nil && len(col.Type.Args) > 0 {
-		target := strings.ToLower(col.Type.Name)
+		target := col.Type.Name
 		c := &CastExpr{Operand: e, TargetType: target, SourceType: target, Typmod: encodeTypmod(target, col.Type.Args), Assigned: col}
 		if col.Type.IsArray {
 			c.TargetType, c.SourceType = target+"[]", target+"[]"
