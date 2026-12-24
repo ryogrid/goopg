@@ -41,6 +41,15 @@ func (t targetCost) over(cp costParams, c Cost, rows float64) Cost {
 // (make_window_input_target), or the select list and the sort keys, less what is
 // computed above the Sort (make_sort_input_target).
 func (ctx *resolveContext) scanJoinTarget(s *parser.SelectStmt, cat catalog.Catalog) (t targetCost) {
+	if st := planStateOf(cat); st != nil && st.change != nil && st.change.stmt == s {
+		// Only the SET list is computed here. RETURNING is computed by the change, and
+		// from the new row, so nothing resolved here may stand for it.
+		set := *s
+		set.Targets = s.Targets[:len(st.change.set)]
+		t = ctx.selectListTarget(&set, cat)
+		ctx.resolved = nil
+		return t
+	}
 	var keys []parser.Expr
 	add := func(e parser.Expr) {
 		e = resolveOrderBySubstitution(e, s.Targets)
