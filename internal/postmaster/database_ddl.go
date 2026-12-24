@@ -54,7 +54,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
@@ -2011,22 +2010,13 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
-		if srcOid != 0 {
-			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
-			// (ERRCODE_OBJECT_IN_USE) — real PostgreSQL refuses to copy a
-			// template while another backend is connected to it (mirrors the
-			// DROP DATABASE busy guard further below). Only meaningful once
-			// there is real template content to copy: the pre-existing
-			// empty-template path (tmplTables/tmplSequences/tmplViews == nil,
-			// whether the template genuinely has none or aliases DefaultDBOid)
-			// needs no such guard, preserving
-			// TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds's behavior.
-			if s.cfg.Activity != nil {
-				if s.otherBackendsStay(templateName, liveDBName) {
-					return true, "", &databaseDDLError{
-						code: errcodes.ObjectInUse,
-						msg:  fmt.Sprintf("source database %q is being accessed by other users", templateName),
-					}
+		// createdb: CountOtherDBBackends(src_dboid), ERRCODE_OBJECT_IN_USE.
+		if s.cfg.Activity != nil && templateName != "" {
+			if n := s.otherBackendsStay(templateName, liveDBName); n > 0 {
+				return true, "", &databaseDDLError{
+					code:   errcodes.ObjectInUse,
+					msg:    fmt.Sprintf("source database \"%s\" is being accessed by other users", templateName),
+					detail: busyDatabaseDetail(n),
 				}
 			}
 		}
@@ -2285,20 +2275,17 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// PG: dropdb(), "Attempt to terminate all existing connections to
 		// the target database if the user has requested to do so"
-		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`). Only
-		// WITH (FORCE) exercises this path; a plain DROP DATABASE keeps the
-		// pre-existing single immediate busy check below unchanged — out of
-		// scope here (see waitForDatabaseBackendsToDrain's doc comment).
+		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`).
 		if dropDatabaseHasForce(sql) {
 			s.terminateOtherDBBackends(name)
-			s.waitForDatabaseBackendsToDrain(name)
 		}
 		// PG: dropdb(), CountOtherDBBackends() (ERRCODE_OBJECT_IN_USE).
 		if s.cfg.Activity != nil {
-			if n := s.cfg.Activity.CountByDatName(name); n > 0 {
+			if n := s.otherBackendsStay(name, liveDBName); n > 0 {
 				return true, "", &databaseDDLError{
-					code: errcodes.ObjectInUse,
-					msg:  fmt.Sprintf("database %q is being accessed by other users", name),
+					code:   errcodes.ObjectInUse,
+					msg:    fmt.Sprintf("database \"%s\" is being accessed by other users", name),
+					detail: busyDatabaseDetail(n),
 				}
 			}
 		}
@@ -2413,25 +2400,6 @@ func (s *Server) terminateOtherDBBackends(name string) {
 			continue
 		}
 		s.cancelReg.terminateByPID(uint32(pid))
-	}
-}
-
-// waitForDatabaseBackendsToDrain polls CountByDatName(name) for up to 5
-// seconds (50 tries * 100ms), mirroring CountOtherDBBackends' own retry loop
-// (procarray.c) — the window a just-terminated backend needs to actually
-// unregister itself before tryHandleDatabaseDDL's busy check (immediately
-// following the caller of this function) runs. Unlike upstream, this is
-// only invoked from the WITH (FORCE) path: a plain DROP DATABASE keeps its
-// pre-existing single immediate check (no wait), since CountOtherDBBackends'
-// unconditional 5s retry-wait is a separate, not-yet-ported behaviour change
-// that isn't needed to make FORCE itself work — see M0122-0007 remaining
-// items in fix_plan.md.
-func (s *Server) waitForDatabaseBackendsToDrain(name string) {
-	for tries := 0; tries < 50; tries++ {
-		if s.cfg.Activity.CountByDatName(name) == 0 {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
