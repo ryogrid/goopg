@@ -2583,7 +2583,8 @@ type aggRuntime struct {
 	strDelims   []string
 	strElemKeys [][]Datum
 	// Variance accumulators (var_pop/var_samp/stddev_pop/stddev_samp).
-	// Uses Youngs-Cramer algorithm for float inputs.
+	// Uses Youngs-Cramer algorithm for float inputs. sum and avg over float4
+	// and float8 use them too (float_agg.go).
 	floatSx float64 // running sum of values (Youngs-Cramer Sx)
 	floatM2 float64 // running sum of squared deviations (Youngs-Cramer Sxx)
 	// Exact integer accumulators for var_pop/var_samp/stddev on integer inputs.
@@ -2610,11 +2611,14 @@ type aggRuntime struct {
 	// Regression accumulators for regr_*/covar_*/corr. M0097-0020.
 	// Follows PostgreSQL's float8_regr_accum signature: first arg is y, second is x.
 	regrN     int64   // count of non-NULL (x,y) pairs
-	regrSumX  float64 // Σx
-	regrSumY  float64 // Σy
-	regrSumXX float64 // Σx²
-	regrSumXY float64 // Σx*y
-	regrSumYY float64 // Σy²
+	regrSx    float64 // Σx
+	regrSy    float64 // Σy
+	regrSxx   float64 // Σ(x - avg(x))²
+	regrSyy   float64 // Σ(y - avg(y))²
+	regrSxy   float64 // Σ(x - avg(x))(y - avg(y))
+	// floatInput has the values that are to be added in the order of the
+	// aggregate's ORDER BY or DISTINCT.
+	floatInput *floatInput
 	// userState holds the running state for user-defined aggregates (CREATE AGGREGATE).
 	// Initialized from initcond; updated by sfunc on each row.
 	userState    Datum
@@ -4515,6 +4519,13 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		st.count++
 		st.hasValue = true
 	case "sum", "avg":
+		if kind := floatAggInput(call.InputType.Name); kind != notFloat {
+			f, ok := floatAggValue(arg, kind)
+			if !ok {
+				return &ExecError{Code: "42804", Pos: call.Pos(), Message: fmt.Sprintf("aggregate %s requires numeric argument in v0", name)}
+			}
+			return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
+		}
 		switch arg.Kind {
 		case KindInterval:
 			// interval_accum (timestamp.c do_interval_accum): infinities are
@@ -5064,24 +5075,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				case KindString:
 					f, _ = strconv.ParseFloat(arg.StringValue(), 64)
 				}
-				// For float4 input, round through float32 to match PG's float4_accum
-				// semantics (PG stores float4 as 4-byte IEEE 754; accumulation uses the
-				// float32-precision value, not the original decimal string). M0097-0115.
 				if isFloat4TypeName(call.InputType.Name) {
 					f = float64(float32(f))
 				}
-				// Youngs-Cramer algorithm: numerically stable for large-offset inputs.
-				// tmp = x*N - Sx avoids subtracting two large nearly-equal values.
-				// NaN/Inf propagates through the computation; we mark floatM2 = NaN
-				// so the final result is NaN regardless of count (matches PG behavior).
-				st.count++
-				st.floatSx += f
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					st.floatM2 = math.NaN()
-				} else if st.count > 1 && !math.IsNaN(st.floatM2) {
-					tmp := f*float64(st.count) - st.floatSx
-					st.floatM2 += tmp * tmp / (float64(st.count) * float64(st.count-1))
-				}
+				return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
 			}
 		case "regr_count", "regr_sxx", "regr_syy", "regr_sxy",
 			"regr_avgx", "regr_avgy", "regr_r2", "regr_slope", "regr_intercept",
@@ -5098,19 +5095,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if arg2.IsNull() {
 				break // skip row if either arg is NULL
 			}
-			y := aggDatumToFloat64(arg)
-			x := aggDatumToFloat64(arg2)
-			// For float4 input, round through float32 to match PG's float4_accum. M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				y = float64(float32(y))
-				x = float64(float32(x))
-			}
-			st.regrN++
-			st.regrSumX += x
-			st.regrSumY += y
-			st.regrSumXX += x * x
-			st.regrSumXY += x * y
-			st.regrSumYY += y * y
+			y, _ := floatAggValue(arg, floatAggInput(optimizer.ExprType(call.Arg).Name))
+			x, _ := floatAggValue(arg2, floatAggInput(optimizer.ExprType(call.Arg2).Name))
+			return o.floatTransition(st, call, idx, slot, floatPair{y, x})
 		default:
 			st.count++
 			if arg.Kind == KindInt {
@@ -5840,6 +5827,13 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 	if strings.EqualFold(call.Name, "xmlagg") {
 		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
 	}
+	if st.floatInput != nil {
+		sorted, err := st.addFloatInput(call)
+		if err != nil {
+			return Datum{}, err
+		}
+		st = sorted
+	}
 	return o.finishBuiltinAgg(st, call), nil
 }
 
@@ -5885,7 +5879,12 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, false); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns take precedence.
+		if kind := floatAggInput(call.InputType.Name); kind == isFloat4 {
+			return floatTextDatum(PGFloatOut(st.floatSx, 32))
+		} else if kind == isFloat8 {
+			return floatAggDatum(st.floatSx)
+		}
+		// NaN and infinite numerics take precedence.
 		// M0097-0053.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
@@ -5897,21 +5896,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		numericSum, _ := foldIntLaneIntoNumeric(st)
 		if numericSum.Kind == KindNumeric {
-			// For float4 input, PostgreSQL uses float4 as the transition type
-			// (float4pl accumulation with intermediate float32 rounding). Simulate
-			// this by casting the final sum through float32 and formatting with
-			// float4 precision (6 significant digits). M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				fsum := aggDatumToFloat64(numericSum)
-				return floatTextDatum(strconv.FormatFloat(float64(float32(fsum)), 'g', 6, 32))
-			}
-			// For float8 input, format with 15 significant digits (PostgreSQL's
-			// float8out format) to avoid spurious trailing-digit differences. M0097-0035.
-			switch strings.ToLower(call.InputType.Name) {
-			case "float8", "double precision", "double", "float":
-				fsum := aggDatumToFloat64(numericSum)
-				return floatAggDatum(fsum)
-			}
 			return numericSum
 		}
 		return Datum{Kind: KindInt, Int: st.sum}
@@ -5922,7 +5906,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, true); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns. M0097-0053.
+		if floatAggInput(call.InputType.Name) != notFloat {
+			return floatAggDatum(st.floatSx / float64(st.count))
+		}
+		// NaN and infinite numerics.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
 			return NewStringDatum("NaN")
@@ -5932,17 +5919,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return NewStringDatum("-Infinity")
 		}
 		numericSum, sum := foldIntLaneIntoNumeric(st)
-		// avg(float4/float8) returns float8 — use float64 division and format
-		// with %.15g to match PostgreSQL's float8out. M0097-0020.
-		if strings.EqualFold(call.Type.Name, "float8") || strings.EqualFold(call.Type.Name, "float4") {
-			var fsum float64
-			if numericSum.Kind == KindNumeric {
-				fsum = aggDatumToFloat64(numericSum)
-			} else {
-				fsum = float64(sum)
-			}
-			return floatAggDatum(fsum/float64(st.count))
-		}
 		if numericSum.Kind == KindNumeric {
 			d, err := numericDiv(numericSum, numericFromInt(st.count), call.Pos())
 			if err != nil {
@@ -6080,9 +6056,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, false, true)
 		}
 		varPop := st.floatM2 / float64(st.count)
-		if varPop < 0 {
-			varPop = 0
-		}
 		return floatAggDatum(math.Sqrt(varPop))
 	case "stddev_samp", "stddev":
 		if st.count < 2 {
@@ -6095,103 +6068,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, true, true)
 		}
 		varSamp := st.floatM2 / float64(st.count-1)
-		if varSamp < 0 {
-			varSamp = 0
-		}
 		return floatAggDatum(math.Sqrt(varSamp))
 	}
 
-	// Regression aggregates. M0097-0020.
-	switch strings.ToLower(call.Name) {
-	case "regr_count":
-		return NewIntDatum(st.regrN)
-	case "regr_avgx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumX/float64(st.regrN))
-	case "regr_avgy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumY/float64(st.regrN))
-	case "regr_sxx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		return floatAggDatum(sxx)
-	case "regr_syy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(syy)
-	case "regr_sxy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy)
-	case "covar_pop":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN))
-	case "covar_samp":
-		if st.regrN < 2 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN-1))
-	case "regr_r2":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		r2 := (sxy * sxy) / (sxx * syy)
-		return floatAggDatum(r2)
-	case "regr_slope":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/sxx)
-	case "regr_intercept":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		slope := sxy / sxx
-		intercept := (st.regrSumY - slope*st.regrSumX) / float64(st.regrN)
-		return floatAggDatum(intercept)
-	case "corr":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx <= 0 || syy <= 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/math.Sqrt(sxx*syy))
-	}
-	return NullDatum
+	return st.finishRegr(strings.ToLower(call.Name))
 }
 
 func (o *aggregateOp) Next() (TupleSlot, error) {
@@ -7214,7 +7094,7 @@ func percentileContOneFloat(orderedVals []Datum, n int, pf float64, float4Input 
 		if float4Input {
 			lo = float64(float32(lo))
 		}
-		return strconv.FormatFloat(lo, 'g', 15, 64)
+		return PGFloatOut(lo, 64)
 	}
 	frac := pos - float64(lower)
 	lo := aggDatumToFloat64(orderedVals[lower])
@@ -7224,7 +7104,7 @@ func percentileContOneFloat(orderedVals []Datum, n int, pf float64, float4Input 
 		hi = float64(float32(hi))
 	}
 	result := lo + frac*(hi-lo)
-	return strconv.FormatFloat(result, 'g', 15, 64)
+	return PGFloatOut(result, 64)
 }
 
 // percentileDiscOneFloat computes percentile_disc for a single fraction pf

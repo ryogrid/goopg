@@ -27,3 +27,6 @@ func TestPort_CompareFloat4(t *testing.T) { runCompareScript(t, "compare_float4"
 
 // TestPort_ExecuteParams: the arguments of EXECUTE and their types.
 func TestPort_ExecuteParams(t *testing.T) { runCompareScript(t, "execute_params") }
+
+// TestPort_FloatAggregates: the aggregates over float4 and float8.
+func TestPort_FloatAggregates(t *testing.T) { runCompareScript(t, "float_aggregates") }
