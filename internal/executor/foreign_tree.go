@@ -26,6 +26,9 @@ type changeTree struct {
 	// what recheck made of it, which has no junk columns.
 	row, scanned Row
 	opened       bool
+	// byPlace says that only the ctid of a local row matters, not what is in it: a
+	// DELETE without RETURNING reads it only for triggers and foreign keys.
+	byPlace bool
 }
 
 func newChangeTree(t *optimizer.ModifyTree, plan optimizer.Node, build func(optimizer.Node) (Operator, error)) (*changeTree, error) {
@@ -153,12 +156,14 @@ func (t *changeTree) change(ctx *Context, target *catalog.Table, local func(m *d
 		if !ok {
 			return &ExecError{Code: "XX000", Message: "ctid is NULL"}
 		}
-		stored, err := fetchHeapRow(ctx, m.tbl, ptr)
-		if err != nil {
-			return err
-		}
-		if stored == nil {
-			return &ExecError{Code: "XX000", Message: "failed to fetch tuple being updated"}
+		var stored Row
+		if !t.byPlace || m.rowRead(ctx, "delete") {
+			if stored, err = fetchHeapRow(ctx, m.tbl, ptr); err != nil {
+				return err
+			}
+			if stored == nil {
+				return &ExecError{Code: "XX000", Message: "failed to fetch tuple being updated"}
+			}
 		}
 		if _, err := local(m, ptr, stored, t.joined(oid)); err != nil {
 			return err
@@ -175,6 +180,9 @@ func (t *changeTree) next(ctx *Context) (Row, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if t.byPlace {
+		return slotRow(slot), nil // nothing keeps it beyond the next call
 	}
 	return cloneRowOwned(slotRow(slot)), nil
 }
