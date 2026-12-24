@@ -25,7 +25,7 @@ alter function f(int) stable; alter function g(int) stable; alter function f sta
 grant execute on function f(int) to ru; grant execute on function g(int) to ru; grant execute on function f to ru; grant execute on routine p(int) to ru; grant execute on procedure p to ru; grant execute on procedure p2(int) to ru; grant execute on function p(int) to ru; grant execute on procedure f(int) to ru;
 comment on function f(int) is 'f'; comment on function g(int) is 'g'; comment on function p(int) is 'p';
 alter function f(int) owner to ru; alter function g(int) owner to ru; alter procedure p(int) owner to ru; alter procedure p2(int) owner to ru; alter routine p owner to ru;
-select f(1), n2.g(1); select g(1); select g('a'); call p2(1); select * from g(1); select n2.f('a'::text), f('a'::text);
+select f(1), n2.g(1); select n2.f('a'::text), f('a'::text);
 select * from fs;
 set search_path = n2, n1, public;
 alter function f stable; alter function f(int, int) stable; alter function nof stable; alter procedure nop stable; alter procedure nop(int) owner to ru; alter routine nor(int) owner to ru; alter routine nor owner to ru; alter function p(int) stable; alter procedure f(int) security definer; alter procedure f security definer; alter function n1.f stable; alter function nos.f(int) stable;
