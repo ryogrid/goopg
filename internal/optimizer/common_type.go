@@ -215,11 +215,12 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	switch strings.ToLower(fc.Name) {
 	case "nullif":
 		if len(fc.Args) == 2 {
-			// The result has the type of the first argument, so the executor
-			// casts for the comparison only.
+			// The result has the type of the first argument as the operator =
+			// takes it. For an operator with two types the executor casts.
 			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
 			l, r = coerceDatetimeArrayOperands(l, r)
-			fc.Args[0], fc.Args[1] = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
+			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
+			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
 		}
 		return nil
 	case "coalesce":
@@ -407,6 +408,60 @@ func coerceLiteralOperand(e, other Expr) Expr {
 		return e
 	}
 	return &CastExpr{pos: lit.Pos(), Operand: lit, TargetType: name, SourceType: "unknown"}
+}
+
+// coerceEqualOperand casts e to the input type of the operator = between e and
+// other, if that is not the type of e (transformAExprNullIf).
+func coerceEqualOperand(e, other Expr) Expr {
+	from, to := scalarTypeName(e), equalOperandType(scalarTypeName(e), scalarTypeName(other))
+	if _, isNull := e.(*NullConst); isNull {
+		from = "unknown"
+		if to = scalarTypeName(other); to == "varchar" {
+			to = "text"
+		}
+	}
+	if to == "" || to == from {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from}
+}
+
+// equalOperandType is the type to which = casts a value of type t opposite one of
+// type other, or "". There is an operator for two integers of any size, for float4
+// and float8, for name and text, and for date, timestamp and timestamptz.
+func equalOperandType(t, other string) string {
+	float := other == "float4" || other == "float8"
+	switch t {
+	case "int2", "int4", "int8":
+		switch {
+		case float:
+			return "float8"
+		case other == "numeric" || other == "oid":
+			return other
+		}
+	case "numeric":
+		if float {
+			return "float8"
+		}
+	case "bpchar":
+		if other == "text" {
+			return "text"
+		}
+	case "varchar":
+		if other == "bpchar" {
+			return "bpchar"
+		}
+	case "time":
+		if other == "timetz" || other == "interval" {
+			return other
+		}
+	case "regclass", "regcollation", "regconfig", "regdictionary", "regnamespace", "regoper", "regoperator",
+		"regproc", "regprocedure", "regrole", "regtype":
+		if other == "oid" {
+			return "oid"
+		}
+	}
+	return ""
 }
 
 // coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
