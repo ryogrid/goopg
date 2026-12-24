@@ -91,6 +91,12 @@ func (m *dmlMember) referenced(ctx *Context) bool {
 	return *m.refs
 }
 
+// rowRead says whether event reads the columns of the rows of m, apart from what the
+// statement itself does with them.
+func (m *dmlMember) rowRead(ctx *Context, event string) bool {
+	return tableHasTrigger(m.tbl, "before", event, true) || tableHasTrigger(m.tbl, "after", event, true) || m.referenced(ctx)
+}
+
 // toTarget returns row in the column order of the target.
 func (m *dmlMember) toTarget(ctx *Context, row Row) (Row, error) {
 	if len(m.virtual) == 0 {
@@ -1015,6 +1021,7 @@ func (o *deleteOp) deleteLocal() error {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
 	if o.tree != nil {
+		o.tree.byPlace = len(o.plan.Returning) == 0
 		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
 			return o.deleted(tbl, at, row, from)
 		})
