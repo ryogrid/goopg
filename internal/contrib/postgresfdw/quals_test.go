@@ -15,7 +15,6 @@ import (
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
 	"trim(t) = 'foo'":       "goopg's grammar",
-	"c1 = '0x1F'":           "non-decimal integer literals",
 	"ia = '{{1,2},{3,4}}'":  "multidimensional array literals",
 	"iv = interval '1' day": "interval literals with fields",
 	"m = '12.34'":           "money literals",

@@ -190,7 +190,9 @@ func (t literalTyper) coerce(e *Expr, typ uint32) error {
 		return nil
 	}
 	c := *lit
-	c.Value = text
+	if name != "interval" { // PlannerSettings has no IntervalStyle
+		c.Value = text
+	}
 	*e = &CastExpr{pos: lit.pos, Operand: &c, TargetType: name, SourceType: UnknownTypeName}
 	return nil
 }
