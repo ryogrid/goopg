@@ -16725,7 +16725,11 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Set: tree.assigned(ch), Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt,
+		names, err := returningNames(s.ReturningOptions, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Set: tree.assigned(ch), Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt, OldNewNames: names,
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
 			Tree: tree}, dmlPlans), nil
 	}
@@ -16919,7 +16923,11 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt,
+		names, err := returningNames(s.ReturningOptions, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt, OldNewNames: names,
 			Tree: tree}, dmlPlans), nil
 	}
 	resolveScope, targetAlias := d.scope(), d.alias

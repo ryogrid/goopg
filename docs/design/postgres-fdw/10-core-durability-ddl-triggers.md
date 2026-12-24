@@ -316,8 +316,10 @@ UPDATE, DELETE and MERGE lock the members that the condition does not exclude an
 the levels above them (`lockTargetMembers`), a routed row its partition and the
 levels above (`lockRoutingPathPartitions`), row marks take RowShareLock, and
 checks of foreign keys RowShareLock on the tables they read (`lockForRICheck`).
-VACUUM relies on it when it cuts off the end of a table. Differences: SELECT does
-not exclude partitions, so it locks (and reads) all; a cascade locks all
+VACUUM relies on it when it cuts off the end of a table. A partition that
+pruning at the start of execution leaves out is not locked (`prunedPartitions`):
+the plan of a prepared statement is generic here from its first execution, where
+PostgreSQL makes custom plans, which do not contain it. Differences: a cascade locks all
 partitions of the referencing table; a child that was taken out of an inheritance
 tree while the statement waited for it is not changed any more.
 
@@ -728,6 +730,16 @@ DROP FUNCTION, PROCEDURE and ROUTINE look up all their functions first and drop 
 The owner check and the statement share the result of the lookup (`ddlOp.foundRoutines`), and CREATE OR REPLACE replaces only the function whose owner it has checked (`Routines.CreateReplacing`): with two lookups the statement could change a function that nobody checked, because the name was ambiguous for one of them or because another session moved something in between. For the same reason `ddlOp.qualifyNames` gives a schema to the names of collations, conversions, statistics and text search objects before the check, since their registries take a name without one for public's.
 
 A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
+
+## 25. Page locks of scans
+
+A sequential or bitmap heap scan holds the content lock of a page only while it looks for the visible tuples (`executor/scan_pagemode.go`, the counterpart of `heap_prepare_pagescan` and `BitmapHeapScanNextBlock`). It notes offset, length and attribute count of each tuple that its snapshot sees, releases the lock, keeps the pin, and decodes the rows one by one from the page. A lock that is held while a row is returned is held for as long as the plan above takes, and a statement that reads the page again waits for itself as soon as a writer queues between the two.
+
+Without the lock only what the pin protects may be read: the body of a tuple, since pruning needs the cleanup lock. xmin, xmax and the infomask can change, so whatever depends on them is decided under the lock: visibility, the conflicts of SERIALIZABLE, and which hint bits are missing. The snapshot and the command id are those that the scan was opened with, not the current ones of the context, which a function in the statement can have moved. On a page marked all-visible the tuples are not tested, except on a standby. Hint bits are set for the whole page at once, under the exclusive lock.
+
+Index scans, index-only scans and TID scans fetch one tuple under the lock and evaluate nothing while they hold it.
+
+A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
 
 ## Tasks
 
