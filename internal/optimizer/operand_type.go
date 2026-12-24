@@ -36,6 +36,26 @@ func mixedOperandType(l, r string) string {
 	return ""
 }
 
+// belowComparedCast is e without the cast that asOperandType has added. What
+// matches a clause with a column, or a key, must look below that cast: in
+// PostgreSQL there is none, the operator takes both types.
+func belowComparedCast(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.Compared {
+		return c.Operand
+	}
+	return e
+}
+
+// orderedAs is e without the cast that asOperandType has added if a sort by one is
+// a sort by the other. That is not so for a timestamp, where a zone turns its
+// clock back.
+func orderedAs(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.Compared && (c.SourceType == "float4" || c.SourceType == "date") {
+		return c.Operand
+	}
+	return e
+}
+
 // scalarTypeName is the canonical name of e's type, "" for arrays and what
 // takes its type from the other operand.
 func scalarTypeName(e Expr) string {
@@ -81,6 +101,15 @@ func coerceMixedOperands(l, r Expr) (Expr, Expr) {
 	}
 	return asOperandType(l, lt, to), asOperandType(r, rt, to)
 }
+
+// NewComparison is the resolved `l op r`.
+func NewComparison(op parser.OpCode, l, r Expr) Expr {
+	l, r = coerceMixedOperands(l, r)
+	return &BinaryOp{pos: l.Pos(), Op: op, Left: l, Right: r}
+}
+
+// CoerceInList gives a resolved x IN (...) or x op ANY (...) its casts.
+func CoerceInList(in *InExpr) Expr { return coerceInList(in) }
 
 // coerceArithmeticOperands is coerceMixedOperands for op if it is arithmetic.
 func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {

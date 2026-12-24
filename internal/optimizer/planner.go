@@ -18381,6 +18381,11 @@ func exprType(e Expr) catalog.Type {
 			return x.Type
 		}
 		return catalog.Type{Name: "unknown"}
+	case *ExecParamRef:
+		if x.Type.Name != "" {
+			return x.Type
+		}
+		return catalog.Type{Name: "unknown"}
 	case *NumericConst:
 		return catalog.Type{Name: "numeric"}
 	case *IntegerConst:

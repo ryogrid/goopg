@@ -189,12 +189,12 @@ func constEquatedColumn(conj Expr) (string, bool) {
 	if !ok || x.Op != parser.OpEq {
 		return "", false
 	}
-	if cr, ok := x.Left.(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Right) {
+	if cr, ok := belowComparedCast(x.Left).(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Right) {
 		if _, isNull := x.Right.(*NullConst); !isNull {
 			return cr.Name, true
 		}
 	}
-	if cr, ok := x.Right.(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Left) {
+	if cr, ok := belowComparedCast(x.Right).(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Left) {
 		if _, isNull := x.Left.(*NullConst); !isNull {
 			return cr.Name, true
 		}

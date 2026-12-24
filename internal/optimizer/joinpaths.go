@@ -118,7 +118,19 @@ func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo, hash bool) (
 // not mergejoinable.
 func unusableKey(e Expr, hash bool) bool {
 	eq, ok := e.(*BinaryOp)
-	return ok && (hash && eq.NoHash || !hash && eq.NoMerge || recordEquality(eq) && !(hash && recordTextIsKey(eq)))
+	return ok && (hash && (eq.NoHash || instantsOfTwoTypes(eq)) || !hash && eq.NoMerge || recordEquality(eq) && !(hash && recordTextIsKey(eq)))
+}
+
+// instantsOfTwoTypes reports a comparison of a timestamptz with a timestamp or
+// date. These operators are in no hash operator family, as the instant depends on
+// the zone of the session.
+func instantsOfTwoTypes(eq *BinaryOp) bool {
+	for _, side := range []Expr{eq.Left, eq.Right} {
+		if c, ok := side.(*CastExpr); ok && c.Compared && c.TargetType == "timestamptz" {
+			return true
+		}
+	}
+	return false
 }
 
 // recordEquality reports a comparison of whole rows. PostgreSQL merges and

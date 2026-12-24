@@ -31,5 +31,11 @@ func TestPort_ExecuteParams(t *testing.T) { runCompareScript(t, "execute_params"
 // TestPort_FloatAggregates: the aggregates over float4 and float8.
 func TestPort_FloatAggregates(t *testing.T) { runCompareScript(t, "float_aggregates") }
 
+// TestPort_CompareIndex: index scans find for two types what a sequential scan finds.
+func TestPort_CompareIndex(t *testing.T) { runCompareScript(t, "compare_index") }
+
+// TestPort_ComparePlans: the plans for comparisons of two types.
+func TestPort_ComparePlans(t *testing.T) { runCompareScript(t, "compare_plans") }
+
 // TestPort_FunctionLiterals: date and time literals in functions.
 func TestPort_FunctionLiterals(t *testing.T) { runCompareScript(t, "function_literals") }

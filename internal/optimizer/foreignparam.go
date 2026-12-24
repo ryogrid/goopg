@@ -130,7 +130,7 @@ func (c *FdwRelContext) isConstant(column int) bool {
 					vars = true
 				}
 			})
-			if cr, ok := side[0].(*ColumnRef); ok && cr.Index == column && known && !vars {
+			if cr, ok := belowComparedCast(side[0]).(*ColumnRef); ok && cr.Index == column && known && !vars {
 				return true
 			}
 		}
@@ -149,7 +149,7 @@ func (c *FdwRelContext) keyOf(ri *restrictInfo) *ColumnRef {
 	} else if ri.rightRelids == c.Rel.Relids {
 		key = ri.rightKey
 	}
-	cr, _ := key.(*ColumnRef)
+	cr, _ := belowComparedCast(key).(*ColumnRef)
 	return cr
 }
 
@@ -232,7 +232,7 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 	if ri.leftRelids != rel {
 		key = ri.rightKey
 	}
-	cr, ok := key.(*ColumnRef)
+	cr, ok := belowComparedCast(key).(*ColumnRef)
 	if !ok {
 		return false
 	}
@@ -272,8 +272,11 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 	}
 	if len(c.QueryPathkeys) == 1 {
 		for _, ri := range s.clauses.all {
-			if ri != nil && ri.isEquijoin && ri.ecID != noEquivClass &&
-				(exprEqual(ri.leftKey, c.QueryPathkeys[0].Expr) || exprEqual(ri.rightKey, c.QueryPathkeys[0].Expr)) {
+			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+				continue
+			}
+			left, right := ri.mergeKeys()
+			if exprEqual(left, c.QueryPathkeys[0].Expr) || exprEqual(right, c.QueryPathkeys[0].Expr) {
 				classes[ri.ecID] = true
 			}
 		}
@@ -282,9 +285,9 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 		if ri == nil || !ri.isEquijoin || ri.subplanKey || ri.ecID != noEquivClass && classes[ri.ecID] {
 			continue
 		}
-		key := ri.leftKey
+		key, right := ri.mergeKeys()
 		if !relsSubset(ri.leftRelids, c.Rel.Relids) || relsOverlap(ri.rightRelids, c.Rel.Relids) {
-			key = ri.rightKey
+			key = right
 			if !relsSubset(ri.rightRelids, c.Rel.Relids) || relsOverlap(ri.leftRelids, c.Rel.Relids) {
 				continue
 			}

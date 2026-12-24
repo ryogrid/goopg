@@ -20686,9 +20686,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
-		d := NewTimestampInfinity(v.Int > 0)
-		d.TimeSub = TimeSubTimestampTZ
-		return d, nil
+		return beyondTimestamps(v, TimeSubTimestampTZ), nil
 	}
 	if err != nil {
 		// What fails while the statement runs has no position; a cast that does

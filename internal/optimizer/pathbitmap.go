@@ -476,7 +476,7 @@ func matchBitmapIndexQuals(
 			var local Expr
 			if t, isOuter := outerParamKeyType(val); isOuter {
 				ct := tbl.Columns[cr.Index].Type
-				if t.Name != ct.Name || t.IsArray != ct.IsArray {
+				if (t.Name != ct.Name || t.IsArray != ct.IsArray) && !crossTypeKey(ct, t) {
 					continue
 				}
 				// M0146-0012: that same-type probe is exact, so the conjunct
@@ -964,6 +964,9 @@ func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
 func bitmapConstKey(e Expr) bool {
 	if isConstExpr(e) {
 		return true
+	}
+	if c, isCast := e.(*CastExpr); isCast && c.Compared {
+		return isConstExpr(c.Operand)
 	}
 	_, ok := integerCastLiteral(e)
 	return ok

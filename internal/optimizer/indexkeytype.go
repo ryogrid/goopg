@@ -13,9 +13,11 @@ import (
 // is formed with the column's type, so using the index then finds other rows
 // than the operator does.
 //
-// Some pairs that PG can use are refused because a key of the column's type
-// would not be exact: float4 and float8 with each other, and a timestamptz value
-// for a timestamp column.
+// The executor (probeBound) turns the value into the column's type and changes
+// the operator where the value lies between two values of that type. A pair that
+// PG can use is refused, a timestamptz value for a timestamp column: the order
+// of the instants is not that of the column where a zone turns its clock, so
+// PG's own index scan can miss rows. See lossyRangeKey for its ranges.
 //
 // A type that is not known here (a domain, an enum) is accepted as it is.
 func indexKeyTypeFits(col, val catalog.Type) bool {
@@ -29,18 +31,13 @@ func indexKeyTypeFits(col, val catalog.Type) bool {
 	}
 	switch v {
 	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDInt8:
-		if c == catalog.OIDFloat4 {
-			return v == catalog.OIDInt2
-		}
 		return true
-	case catalog.OIDNumeric:
-		return c == catalog.OIDFloat8
-	case catalog.OIDFloat4, catalog.OIDFloat8, catalog.OIDTimestampTZ:
-		return false
-	case catalog.OIDDate:
-		return c == catalog.OIDTimestamp || c == catalog.OIDTimestampTZ
-	case catalog.OIDTimestamp:
-		return c == catalog.OIDTimestampTZ
+	case catalog.OIDNumeric, catalog.OIDFloat4, catalog.OIDFloat8:
+		return c == catalog.OIDFloat4 || c == catalog.OIDFloat8
+	case catalog.OIDTimestampTZ:
+		return c == catalog.OIDDate
+	case catalog.OIDDate, catalog.OIDTimestamp:
+		return c == catalog.OIDDate || c == catalog.OIDTimestamp || c == catalog.OIDTimestampTZ
 	case catalog.OIDText, catalog.OIDVarChar:
 		return c != catalog.OIDBpChar
 	case catalog.OIDBpChar:
@@ -50,13 +47,77 @@ func indexKeyTypeFits(col, val catalog.Type) bool {
 	return true
 }
 
-// numberFitsFloat4Key reports whether the constant val, if it is a number of the
-// statement, which PG compares with a float4 column as a float8, is a float4 too.
-func numberFitsFloat4Key(val Expr) bool {
-	if _, isNum := val.(*NumericConst); isNum {
+// crossTypeKey reports whether val is another type than col of the operator
+// families float_ops and datetime_ops, and can be a key for col.
+func crossTypeKey(col, val catalog.Type) bool {
+	if col.IsArray || val.IsArray || !indexKeyTypeFits(col, val) {
 		return false
 	}
-	const exact = 1 << 24
-	ic, isInt := val.(*IntegerConst)
-	return !isInt || ic.Value >= -exact && ic.Value <= exact
+	c, v := catalog.TypeNameToOID(strings.TrimSpace(col.Name)), catalog.TypeNameToOID(strings.TrimSpace(val.Name))
+	switch c {
+	case catalog.OIDFloat4, catalog.OIDFloat8:
+		return v == catalog.OIDFloat4 || v == catalog.OIDFloat8
+	case catalog.OIDDate, catalog.OIDTimestamp, catalog.OIDTimestampTZ:
+		return c != v && (v == catalog.OIDDate || v == catalog.OIDTimestamp || v == catalog.OIDTimestampTZ)
+	}
+	return false
+}
+
+// keyChangesOperator reports whether the probe for `col op val` can have
+// another operator than op: a date is `< '2020-01-01 12:00'` if it is
+// `<= '2020-01-01'`. What evaluates the operator itself on an index entry, or
+// takes one operator for several keys, cannot use such a key.
+func keyChangesOperator(col catalog.Column, val Expr) bool {
+	if c, isCast := val.(*CastExpr); isCast {
+		return crossTypeKey(col.Type, catalog.Type{Name: c.TargetType})
+	}
+	return !isUnknownTypedArg(val) && crossTypeKey(col.Type, exprType(val))
+}
+
+// lossyRangeKey reports whether the timestamptz val can bound a scan for the
+// timestamp column col. The bound can admit more rows, so the clause must be
+// checked again.
+func lossyRangeKey(col catalog.Column, val Expr) bool {
+	if col.Type.IsArray || catalog.TypeNameToOID(strings.TrimSpace(col.Type.Name)) != catalog.OIDTimestamp || !isIndexKeyOperand(val) {
+		return false
+	}
+	if c, isCast := val.(*CastExpr); isCast {
+		return commonTypeCanonical(c.TargetType) == "timestamptz"
+	}
+	return scalarTypeName(val) == "timestamptz"
+}
+
+// comparedColumn is the column e consists of, below the cast to the type in
+// which it is compared, and that type.
+func comparedColumn(e Expr) (cr *ColumnRef, to string, ok bool) {
+	if c, isCast := e.(*CastExpr); isCast && c.Compared {
+		to = c.TargetType
+	}
+	cr, ok = belowComparedCast(e).(*ColumnRef)
+	return cr, to, ok
+}
+
+// keyComparedAs gives the value for a column that is compared in the type to
+// the same cast, so that the key says how it is compared.
+func keyComparedAs(val Expr, to string) Expr {
+	if to == "" {
+		return val
+	}
+	if c, isCast := val.(*CastExpr); isCast && c.Compared {
+		return val
+	}
+	from := scalarTypeName(val)
+	if from == "" || from == to {
+		return val
+	}
+	return &CastExpr{pos: val.Pos(), Operand: val, TargetType: to, SourceType: from, Compared: true}
+}
+
+// isKeyOperand reports whether the index key was made of the operand e.
+func isKeyOperand(e, key Expr) bool {
+	if e == key {
+		return true
+	}
+	c, isCast := key.(*CastExpr)
+	return isCast && c.Compared && c.Operand == e
 }
