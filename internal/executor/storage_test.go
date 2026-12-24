@@ -42,6 +42,7 @@ func newStorageFixture(t testing.TB) (*Context, catalog.Catalog, func()) {
 	ctx.Pool = pool
 	ctx.Catalog = cat
 	ctx.TxnMgr = mgrMVCC
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	ctx.Tx = tx
 	ctx.Snap = snap
 

@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -28,6 +29,10 @@ func planErrorAsExec(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
 		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
+	}
+	var ae *analyzer.AnalyzeError
+	if errors.As(err, &ae) {
+		return &ExecError{Code: ae.Code, Message: ae.Message, Detail: ae.Detail, Hint: ae.Hint, Pos: ae.Pos}
 	}
 	return err
 }
@@ -448,7 +453,7 @@ func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 		return err
 	}
 	for _, c := range s.Columns {
-		if err := d.checkColumnType(c.Type); err != nil {
+		if err := checkColumnType(o.ctx, c.Type); err != nil {
 			return err
 		}
 		if len(c.FDWOptions) > 0 {
@@ -462,27 +467,6 @@ func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 	}
 	_, err = transformGenericOptions(o.ctx, fdwOptionsCatalogForeignTbl, nil, s.ForeignOptions, fdw.ValidatorOID)
 	return err
-}
-
-// checkColumnType is the error of typenameTypeId for a type that does not
-// exist. CREATE TABLE lets such names pass; the types that IMPORT FOREIGN SCHEMA
-// finds on another server have to be checked.
-func (d *foreignDDL) checkColumnType(t parser.ColumnType) error {
-	builtin := t.Schema == "" || t.Schema == "pg_catalog"
-	if t.Name == "" || builtin && isBuiltinTypeName(t.Name) || t.Schema != "pg_catalog" && isKnownUserType(d.im, t.Name) {
-		return nil
-	}
-	switch t.Name {
-	case "serial", "serial2", "serial4", "serial8", "bigserial", "smallserial":
-		if t.Schema == "" {
-			return nil // transformColumnDefinition replaces it by an integer type
-		}
-	}
-	name := parser.ObjectName{Schema: t.Schema, Name: t.Name}
-	if _, ok := ctxPlanCatalog(d.ctx).LookupTable(name); ok {
-		return nil // its row type
-	}
-	return &ExecError{Code: "42704", Pos: t.Pos(), Message: fmt.Sprintf("type \"%s\" does not exist", name.String())}
 }
 
 // alterForeignOptions is transformGenericOptions for the options of a foreign

@@ -570,7 +570,7 @@ func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 		if typ.IsArray {
 			return populateArray(ctx, typ, key, v)
 		}
-		if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
+		if fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ)); ok {
 			row, err := populateRecord(ctx, fields, v)
 			if err != nil {
 				return nil, err

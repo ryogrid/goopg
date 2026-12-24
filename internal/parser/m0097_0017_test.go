@@ -419,7 +419,7 @@ func TestAlterTypeMultiSubcommandParsing(t *testing.T) {
 		t.Fatalf("AttrCmds len = %d, want %d (%+v)", len(at.AttrCmds), len(want), at.AttrCmds)
 	}
 	for i, w := range want {
-		if at.AttrCmds[i] != w {
+		if c := at.AttrCmds[i]; c.Kind != w.Kind || c.Name != w.Name || c.Type != w.Type || c.Collation != w.Collation || c.IfExists != w.IfExists {
 			t.Errorf("AttrCmds[%d] = %+v, want %+v", i, at.AttrCmds[i], w)
 		}
 	}

@@ -1373,14 +1373,58 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
 		cols := make([]Column, len(fs))
 		for i, f := range fs {
-			cols[i] = Column{Name: f.Name, Type: CompositeFieldType(f.ColType), Ordinal: i}
+			cols[i] = Column{Name: f.Name, Type: compositeColumnType(cat, f.ColType), Ordinal: i}
 		}
 		return cols, true
 	}
-	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
+	rel := parser.ObjectName{Name: name}
+	if schema, bare, ok := strings.Cut(typ.Name, "."); ok {
+		rel = parser.ObjectName{Schema: schema, Name: bare}
+	}
+	if tbl, ok := cat.LookupTable(rel); ok && tbl != nil {
 		return tbl.Columns, true
 	}
+	if rel.Schema != "" { // the registry of CREATE TYPE has names without a schema
+		if fs := cat.LookupCompositeTypeFields(rel.Name); len(fs) > 0 {
+			return CompositeColumns(cat, Type{Name: rel.Name})
+		}
+	}
 	return nil, false
+}
+
+// compositeColumnType is CompositeFieldType with the schema of a domain, since two
+// schemas can have one of the same name.
+func compositeColumnType(cat Catalog, colType string) Type {
+	t := CompositeFieldType(colType)
+	name, _, _ := strings.Cut(colType, "[")
+	name, _, _ = strings.Cut(name, "(")
+	if !strings.Contains(name, ".") {
+		return t
+	}
+	name = strings.ReplaceAll(strings.TrimSpace(name), " . ", ".")
+	if im := BaseInMemory(cat); im != nil {
+		if d, ok := im.LookupDomain(name, databaseOf(cat)); ok {
+			t.Name = im.DomainReference(d)
+		}
+	}
+	return t
+}
+
+func databaseOf(cat Catalog) uint32 {
+	if sp, ok := cat.(*SearchPathCatalog); ok {
+		return NamespaceDBOid(sp.DBOid)
+	}
+	return DefaultDBOid
+}
+
+// DomainBase is the type under t if t is a domain, else t.
+func DomainBase(cat Catalog, t Type) Type {
+	if im := BaseInMemory(cat); im != nil && !t.IsArray {
+		if base, ok := im.DomainBaseType(t.Name, databaseOf(cat)); ok {
+			return base
+		}
+	}
+	return t
 }
 
 // CompositeFieldType converts a CompositeField.ColType string (parser tokens

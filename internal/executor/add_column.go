@@ -15,6 +15,12 @@ import (
 // columnFromDef makes the catalog column of a column definition, for CREATE
 // TABLE and ADD COLUMN (BuildDescForRelation).
 func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (catalog.Column, error) {
+	if err := checkColumnType(o.ctx, c.Type); err != nil {
+		return catalog.Column{}, err
+	}
+	if err := checkAttributeType(o.ctx, c.Name, c.Type); err != nil {
+		return catalog.Column{}, err
+	}
 	// USAGE on every column type (M0148-0001j3).
 	if err := o.checkTypeFor(temp, c.Type.Name); err != nil {
 		return catalog.Column{}, err

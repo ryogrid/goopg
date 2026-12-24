@@ -24,6 +24,7 @@ func runRoutineDDL(t *testing.T, sql string, cat catalog.Catalog) error {
 	}
 	ctx := NewContext()
 	ctx.Catalog = cat
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	if err := op.Open(ctx); err != nil {
 		return err
 	}
@@ -70,6 +71,10 @@ func TestExecCreateFunctionRegistersInCatalog(t *testing.T) {
 
 func TestCreateFunctionCapturesArgTypeCase(t *testing.T) {
 	cat := catalog.NewInMemory()
+	cat.RegisterSchema("offpath")
+	if err := runRoutineDDL(t, `CREATE TYPE offpath."MyType" AS ENUM ('a')`, cat); err != nil {
+		t.Fatalf("CREATE TYPE: %v", err)
+	}
 	if err := runRoutineDDL(t,
 		`CREATE FUNCTION f_captured(offpath."MyType") RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$`,
 		cat); err != nil {

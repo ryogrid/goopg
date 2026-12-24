@@ -36,10 +36,14 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if x.ReturnType == "" || x.ReturnType == "text" {
 		return NewStringDatum(fields[idx]), nil
 	}
-	if d, ok := elemInput(ctx, x.ReturnType, fields[idx]); ok {
+	typ, err := domainInputType(ctx, x.ReturnType)
+	if err != nil {
+		return NullDatum, err
+	}
+	if d, ok := elemInput(ctx, typ, fields[idx]); ok {
 		return d, nil
 	}
-	return evalCast(NewStringDatum(fields[idx]), x.ReturnType, x.Pos(), ctx)
+	return evalCast(NewStringDatum(fields[idx]), typ, x.Pos(), ctx)
 }
 
 // parseRecordText splits a composite value's text form into its fields —

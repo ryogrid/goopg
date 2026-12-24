@@ -48,13 +48,20 @@ func Parse(src string) (*Block, error) {
 		}
 	}
 	p := &bodyParser{src: src, tokens: toks}
-	return p.parseTopBlock()
+	b, err := p.parseTopBlock()
+	if err != nil {
+		return nil, err
+	}
+	b.Declared = p.declared
+	return b, nil
 }
 
 type bodyParser struct {
 	src    string
 	tokens []parser.Token
 	idx    int
+
+	declared []*Declaration
 }
 
 func (p *bodyParser) cur() parser.Token {
@@ -965,7 +972,8 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Declaration{pos: nameTok.Pos, Name: nameTok.Value, Type: colType}
+	d := &Declaration{pos: nameTok.Pos, typePos: typeStart, Name: nameTok.Value, Type: colType}
+	p.declared = append(p.declared, d)
 	if p.cur().Kind == parser.TokenKeyword && p.cur().Keyword == parser.KwNot {
 		return nil, p.errAt(p.cur().Pos, "NOT NULL declarations are not supported in v0 (Stage A 4b)")
 	}
@@ -980,7 +988,6 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 		p.advance()
 		hasInit = true
 	}
-	_ = typeStart
 	if hasInit {
 		expr, err := p.scanExprToSemicolon("declaration initializer")
 		if err != nil {

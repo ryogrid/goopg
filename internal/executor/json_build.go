@@ -63,7 +63,7 @@ func jsonTypeOf(ctx *Context, typ catalog.Type) (jsonType, error) {
 			return jsonTypeOf(ctx, c.base)
 		}
 		var ok bool
-		if t.fields, ok = compositeCastTarget(ctx, typ.Name); !ok && catalog.TypeNameToOID(typ.Name) == catalog.OIDText {
+		if t.fields, ok = compositeCastTarget(ctx, columnTypeName(ctx, typ)); !ok && catalog.TypeNameToOID(typ.Name) == catalog.OIDText {
 			t.fields, ok = catalog.CompositeColumns(ctx.Catalog, typ)
 		}
 		if ok {

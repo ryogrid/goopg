@@ -435,6 +435,11 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			return NewIntDatum(int64(oid)), nil
 		}
 		if schema != "pg_catalog" {
+			if schema != "" { // several schemas can have a domain of the name
+				if d, ok := ctx.Catalog.LookupDomain(schema + "." + typeName); ok {
+					return NewIntDatum(int64(d.OID)), nil
+				}
+			}
 			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil

@@ -11728,6 +11728,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// `DEFAULT;\n`; scrub that exact line first so this domain-only check stays
 		// precise.
 		dfltScrub := strings.ReplaceAll(res.Stdout, "ATTACH PARTITION public.pdef_def DEFAULT;\n", "")
+		// PostgreSQL begins a CASE on a line of its own.
+		dfltScrub = strings.ReplaceAll(dfltScrub, "DEFAULT \nCASE\n", "")
 		if strings.Contains(dfltScrub, "DEFAULT;\n") || strings.Contains(dfltScrub, "DEFAULT \n") {
 			t.Errorf("pg_dump emitted a spurious empty DEFAULT on the domain (slice-90 pg_get_expr(NULL) regressed)\n  full stdout=%q", res.Stdout)
 		}

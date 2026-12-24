@@ -12,6 +12,7 @@ import (
 func newVMFixture(t testing.TB) (*Context, func()) {
 	t.Helper()
 	ctx, cleanup := newFSMFixture(t)
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	ctx.VM = storage.NewVisibilityMap()
 	// The hook initdb's cluster open installs (internal/initdb/open.go): the
 	// planner's allvisfrac and pg_class.relallvisible read the VM through it.

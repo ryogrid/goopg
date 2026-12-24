@@ -56,7 +56,7 @@ func nestedOutputFunc(ctx *Context, typ catalog.Type) (outputFunc, bool) {
 		f.delim = array.ElemDelim(elem.Name)
 	} else if info, ok := lookupRangeTypeForIO(typ.Name, ctx); ok {
 		f.kind, f.parts = outputRange, []outputFunc{outputFuncFor(ctx, catalog.Type{Name: info.subtype})}
-	} else if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
+	} else if fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ)); ok {
 		f.kind = outputRecord
 		for _, c := range fields {
 			f.parts = append(f.parts, outputFuncFor(ctx, c.Type))
@@ -69,6 +69,19 @@ func nestedOutputFunc(ctx *Context, typ catalog.Type) (outputFunc, bool) {
 		f.names = f.names || p.names
 	}
 	return f, f.needs != 0 || f.names
+}
+
+// domainInputType is the base type of a domain, else typeName: an element or field that
+// is stored has been checked and is a value of the base type.
+func domainInputType(ctx *Context, typeName string) (string, error) {
+	c, err := domainOfType(ctx, typeName)
+	if c == nil || err != nil {
+		return typeName, err
+	}
+	if c.base.IsArray {
+		return c.base.Name + "[]", nil
+	}
+	return c.base.Name, nil
 }
 
 // elemInput is the value of an element of an array, whose text is canonical, for the

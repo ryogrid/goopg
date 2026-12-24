@@ -248,6 +248,9 @@ func tableScope(construct string, cols []catalog.Column) exprScope {
 // bindExprOperators qualifies the user-defined operators of an expression, and
 // returns them.
 func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Expr, map[int]uint32, error) {
+	if err := checkCastTypes(ctx, e); err != nil {
+		return nil, nil, err
+	}
 	if e == nil || !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) {
 		return e, nil, nil
 	}
@@ -292,6 +295,10 @@ func bindTextOperators(ctx *Context, sql string, scope exprScope, what string) (
 	}
 	bound, found, err := bindExprOperators(ctx, e, scope)
 	var pe *optimizer.PlanError
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		return "", withoutPosition(ee)
+	}
 	if errors.As(err, &pe) {
 		// The position is in this text, not in the statement.
 		return "", &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}

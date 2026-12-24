@@ -118,6 +118,30 @@ func comparesByImage(ctx *Context, l, r optimizer.Expr) bool {
 	return ctx == nil || ctx.Catalog == nil || ctx.keyEncoderOf(t) != nil
 }
 
+type inImage struct {
+	typ catalog.Type
+	ok  bool
+}
+
+// inOperandImageType is inImageType, found once and not for each row. The records of a
+// list have no image: recordInList compares them.
+func inOperandImageType(ctx *Context, x *optimizer.InExpr) (catalog.Type, bool) {
+	if ctx == nil {
+		return inImageType(x)
+	}
+	t, known := ctx.inImageTypes[x]
+	if !known {
+		if x.Plan != nil || !mayBeRecord(ctx, x.Operand) {
+			t.typ, t.ok = inImageType(x)
+		}
+		if ctx.inImageTypes == nil {
+			ctx.inImageTypes = make(map[*optimizer.InExpr]inImage)
+		}
+		ctx.inImageTypes[x] = t
+	}
+	return t.typ, t.ok
+}
+
 // inImageType is the type whose images x compares.
 func inImageType(x *optimizer.InExpr) (catalog.Type, bool) {
 	if x.AnyOp != 0 && !isComparisonOpCode(x.AnyOp) {

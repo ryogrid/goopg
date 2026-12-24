@@ -11836,7 +11836,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		typeName := x.Type.Name
+		typeName := castTypeName(agg.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		return resolveCast(agg.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.FuncCall:
@@ -12150,7 +12150,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		typeName := x.Type.Name
+		typeName := castTypeName(win.input.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		return resolveCast(win.input.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.ExtractExpr:
@@ -21295,7 +21295,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		typeName := x.Type.Name
+		typeName := castTypeName(ctx.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		// R34 / K45: a cast whose operand is an UNTYPED string literal is
 		// resolved to a typed literal here, not left as a runtime cast.
