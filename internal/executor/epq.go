@@ -49,6 +49,9 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 	}
 	for _, leaf := range optimizer.RecheckLeaves(n) {
 		if fs, ok := leaf.(*optimizer.ForeignScan); ok {
+			if target, _ := fs.Identified(); target {
+				continue // the version is of a local member
+			}
 			rels := fs.RowCopies()
 			if fs.Rels == nil {
 				rels = fs.BaseRels()

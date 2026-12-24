@@ -40,6 +40,9 @@ func RowMarkColumn(schema Schema) string {
 
 // copiesRow reports a row mark of the scan's query on its table.
 func (n *ForeignScan) copiesRow() bool {
+	if n.tree != nil {
+		return n.tree.oldRow
+	}
 	return n.RowMark != 0 && !n.target || n.need != nil && n.need.rowCopies
 }
 
@@ -58,6 +61,15 @@ func (n *ForeignScan) RowCopies() []*ForeignScan { return n.rowCopies }
 // Marked says that the output ends with copies of rows: those of RowCopies or
 // the scan's own.
 func (n *ForeignScan) Marked() bool { return n.marked }
+
+// Identified says that the output ends with the ctid of a row that the statement
+// changes, and copied that a copy of the row follows.
+func (n *ForeignScan) Identified() (identified, copied bool) {
+	if n.tree == nil || !n.marked {
+		return false, false
+	}
+	return true, n.tree.oldRow
+}
 
 // RecheckQuals is fdw_recheck_quals.
 func (n *ForeignScan) RecheckQuals() []Expr { return n.recheck }
@@ -210,6 +222,9 @@ func planForeignMarks(root Node, cat catalog.Catalog) error {
 			}
 			return
 		}
+		if f, ok := n.(*Filter); ok {
+			pushFilterToOnlyMember(f)
+		}
 		for _, k := range boundaryWalkChildren(n) {
 			walk(k)
 		}
@@ -294,7 +309,7 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 	case *BitmapHeapScan:
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *ForeignScan:
-		if !x.Planned || x.CtidColumn || x.NeedCtid || x.Operation != ForeignSelect || x.grouping != nil {
+		if !x.Planned || x.CtidColumn || x.NeedCtid && x.tree == nil || x.Operation != ForeignSelect || x.grouping != nil {
 			return nil, false, false
 		}
 		if x.Rels == nil {
@@ -375,7 +390,11 @@ func lockOf(leaf Node, locks []LockedRel, scope *rtableScope) *LockedRel {
 	if tbl == nil {
 		return nil
 	}
-	rtid := scope.markedRel(leafRTID(leaf))
+	return lockOfRel(tbl, alias, leafRTID(leaf), locks, scope)
+}
+
+func lockOfRel(tbl *catalog.Table, alias string, rtid int32, locks []LockedRel, scope *rtableScope) *LockedRel {
+	rtid = scope.markedRel(rtid)
 	for i := range locks {
 		lk := &locks[i]
 		if lk.Table == nil {
@@ -686,6 +705,9 @@ func tableOfMark(n Node, ctid string) *catalog.Table {
 	if tbl, _, schema := heapScanOf(n); tbl != nil && RowMarkColumn(*schema) == ctid {
 		return tbl
 	}
+	if fs, ok := n.(*ForeignScan); ok && fs.tree != nil {
+		return fs.Table
+	}
 	for _, k := range boundaryWalkChildren(n) {
 		if tbl := tableOfMark(k, ctid); tbl != nil {
 			return tbl
@@ -702,6 +724,9 @@ func addRecheckMark(leaf Node, id int) bool {
 		id++
 	}
 	if fs, ok := leaf.(*ForeignScan); ok {
+		if fs.tree != nil {
+			return false // by wireRowMarks
+		}
 		fs.marked = true
 		if fs.Rels == nil {
 			add(&fs.schema, copyMarkPrefix, "record")

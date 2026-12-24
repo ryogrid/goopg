@@ -524,6 +524,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				}
 			}
 		}
+		if t := treeOf(node); t != nil && len(t.List) == 1 {
+			// The Append that has the name of the target is not in the plan.
+			found = append(found, entry{rtid: -1, base: t.Alias, node: node})
+		}
 		if base, ok := explainRelBaseName(node); ok {
 			if rtid, ok := explainNodeRTID(node); ok {
 				// The per-level SourceTableIdx rides along for the

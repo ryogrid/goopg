@@ -330,6 +330,8 @@ type Context struct {
 	// pointer (as uintptr). Cleared by the update executor at the start of
 	// each row's SET evaluation so correlated subqueries are re-evaluated
 	// per row while non-correlated ones are evaluated once per row.
+	// directTargets are the scans below the statement that change a foreign table.
+	directTargets map[*optimizer.ForeignScan]*foreignChangeOp
 	MultiAssignSubqCache map[uintptr][]Datum
 
 	// StatsTarget is the effective `default_statistics_target`

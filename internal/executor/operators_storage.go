@@ -4632,7 +4632,7 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -5032,7 +5032,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if err := o.updateLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5072,7 +5072,7 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -5299,7 +5299,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	if err := o.deleteLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}

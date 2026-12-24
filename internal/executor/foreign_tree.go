@@ -2,178 +2,347 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
 )
 
-// foreignTree changes the foreign members of the target of an UPDATE or DELETE,
-// while the operator of the statement changes the local ones. PostgreSQL has one
-// loop over an append of all members. Here the rows of the foreign members are
-// read first, then those of the local ones, and then the changes are made in the
-// order of the members, so that no scan sees a change of the statement. Only a
-// command that a server does alone is run at the time of the changes; it reads
-// nothing else. A nil tree has no foreign members.
+// foreignTree is ExecModifyTable for a target with foreign members: it reads the
+// one plan of the statement, and gives each row to the operator of the statement if
+// it is of a local table, or changes it through the wrapper. A nil tree has no
+// foreign members.
 type foreignTree struct {
-	plan     *optimizer.ModifyTree
-	members  []optimizer.ModifyMember
-	ops      []*foreignChangeOp // nil for local members
-	next     int
-	complete bool
-	changed  int64
+	plan  *optimizer.ModifyTree
+	from  optimizer.Node // the child of the statement's node, and its operator
+	child Operator
+	ops   map[uint32]*foreignChangeOp
+	all   []*foreignChangeOp
+	// direct are the scans that change their table on the server.
+	direct map[*optimizer.ForeignScan]*foreignChangeOp
+
+	row    Row // the one of the child that is being worked on
+	opened bool
 }
 
-func newForeignTree(t *optimizer.ModifyTree, build func(optimizer.Node) (*foreignChangeOp, error)) (*foreignTree, error) {
+func newForeignTree(t *optimizer.ModifyTree, plan optimizer.Node, build func(optimizer.Node) (Operator, error)) (*foreignTree, error) {
 	if t == nil {
 		return nil, nil
 	}
-	tree := &foreignTree{plan: t, members: t.List, ops: make([]*foreignChangeOp, len(t.List))}
-	for i, m := range t.List {
-		if m.Node == nil {
+	tree := &foreignTree{plan: t, from: plan, ops: map[uint32]*foreignChangeOp{}, direct: map[*optimizer.ForeignScan]*foreignChangeOp{}}
+	for _, m := range t.List {
+		if m.Foreign == nil {
 			continue
 		}
-		var err error
-		if tree.ops[i], err = build(m.Node); err != nil {
-			return nil, err
+		op := &foreignChangeOp{foreignModify: foreignModify{target: m.Foreign, event: "update"}}
+		if m.Foreign.Op == optimizer.ForeignDelete {
+			op.event = "delete"
 		}
+		if m.Foreign.Direct {
+			tree.direct[m.Scan.(*optimizer.ForeignScan)] = op
+		}
+		tree.ops[m.Table.OID] = op
+		tree.all = append(tree.all, op)
 	}
-	return tree, nil
+	var err error
+	tree.child, err = build(plan)
+	return tree, err
 }
 
 func (t *foreignTree) open(ctx *Context) error {
 	if t == nil {
 		return nil
 	}
-	left := func(*catalog.Table) bool { return true }
-	if partitionPruningOn(ctx) {
-		left = t.plan.Pruned(ctx.Catalog, ctx)
-	}
-	for i, op := range t.ops {
-		if op == nil {
-			continue
+	for _, op := range t.all {
+		cmd := "UPDATE"
+		if op.target.Op == optimizer.ForeignDelete {
+			cmd = "DELETE"
+		} else {
+			op.setUpdatedColumns()
 		}
-		if !left(t.members[i].Table) {
-			t.ops[i] = nil
-			continue
-		}
-		if err := op.Open(ctx); err != nil {
+		op.ctx = ctx
+		if err := checkForeignTarget(ctx, op.target, cmd); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// read gets the rows of the foreign members.
-func (t *foreignTree) read() error {
-	if t == nil {
-		return nil
-	}
-	for _, op := range t.ops {
-		if op != nil && op.direct == nil {
-			if err := op.drain(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// locals are the local members. What the scans read is locked with the plan.
+func (t *foreignTree) locals(ctx *Context, target *catalog.Table) ([]*dmlMember, error) {
+	return dmlMembersOf(ctx, target, localMembers(t.plan), nil)
 }
 
-// locals puts the local tables of a statement into the order of the members, and
-// leaves out the foreign ones. What is not a member comes last: the condition
-// excludes its rows.
-func (t *foreignTree) locals(tables []*catalog.Table) []*catalog.Table {
-	if t == nil {
-		return tables
-	}
+func localMembers(t *optimizer.ModifyTree) []*catalog.Table {
 	var out []*catalog.Table
-	member := map[uint32]bool{}
-	for _, m := range t.members {
-		member[m.Table.OID] = true
-		if m.Node != nil {
-			continue
-		}
-		for _, tbl := range tables {
-			if tbl.OID == m.Table.OID {
-				out = append(out, tbl)
-				break
-			}
-		}
-	}
-	for _, tbl := range tables {
-		if !member[tbl.OID] && tbl.ForeignServerName == "" {
-			out = append(out, tbl)
+	for _, m := range t.List {
+		if m.Foreign == nil {
+			out = append(out, m.Table)
 		}
 	}
 	return out
 }
 
-// reach makes the changes of the foreign members before tbl, whose row is the
-// next to be changed.
-func (t *foreignTree) reach(tbl *catalog.Table, retRows *[]Row) error {
-	if t == nil || t.next < len(t.ops) && t.ops[t.next] == nil && t.members[t.next].Table.OID == tbl.OID {
-		return nil
+// change makes the changes. give is called with a row that a server has changed:
+// as it was, if that is known, and as it is stored, in the columns of the target.
+func (t *foreignTree) change(ctx *Context, target *catalog.Table, local func(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error),
+	give func(tbl *catalog.Table, old, stored storage.ItemPointer, oldRow, row, from Row) error) error {
+	members, err := t.locals(ctx, target)
+	if err != nil {
+		return err
 	}
-	for i := t.next; i < len(t.ops); i++ {
-		if t.members[i].Table.OID == tbl.OID {
-			return t.run(i, retRows)
+	byOID := map[uint32]*dmlMember{}
+	for _, m := range members {
+		byOID[m.tbl.OID] = m
+	}
+	for _, op := range t.all {
+		columns := optimizer.MemberColumns(target, op.target.Table)
+		op.give = func(oldRow, stored Row) error {
+			// Neither is known if the server does the whole change and RETURNING does
+			// not read it.
+			before, _ := parseRowCTID(t.junk(t.plan.CtidAt))
+			after, _ := parseRowCTID(stored[len(op.target.Table.Columns)])
+			var old Row
+			if oldRow != nil {
+				old = rowInColumns(oldRow, columns)
+			}
+			return give(op.target.Table, before, after, old, rowInColumns(stored, columns), t.joined(op.target.Table.OID))
 		}
 	}
-	return nil
+	saved := ctx.directTargets
+	ctx.directTargets = t.direct
+	defer func() { ctx.directTargets = saved }()
+	t.opened = true
+	if err := t.child.Open(ctx); err != nil {
+		return err
+	}
+	next := t.next
+	if t.collects() {
+		var rows []Row
+		for {
+			row, err := t.next(ctx)
+			if err != nil {
+				return err
+			}
+			if row == nil {
+				break
+			}
+			rows = append(rows, row)
+		}
+		next = func(*Context) (Row, error) {
+			if len(rows) == 0 {
+				return nil, nil
+			}
+			row := rows[0]
+			rows[0], rows = nil, rows[1:]
+			return row, nil
+		}
+	}
+	for {
+		t.row = nil
+		row, err := next(ctx)
+		if err != nil || row == nil {
+			return err
+		}
+		t.row = row
+		oid, err := t.member()
+		if err != nil {
+			return err
+		}
+		if op := t.ops[oid]; op != nil {
+			if err := t.changeForeign(op); err != nil {
+				return err
+			}
+			continue
+		}
+		m := byOID[oid]
+		if m == nil {
+			continue // the table was dropped before it could be locked
+		}
+		ptr, ok := parseRowCTID(t.junk(t.plan.CtidAt))
+		if !ok {
+			return &ExecError{Code: "XX000", Message: "ctid is NULL"}
+		}
+		stored, err := fetchHeapRow(ctx, m.tbl, ptr)
+		if err != nil {
+			return err
+		}
+		if stored == nil {
+			return &ExecError{Code: "XX000", Message: "failed to fetch tuple being updated"}
+		}
+		if _, err := local(m, ptr, stored, t.joined(oid)); err != nil {
+			return err
+		}
+	}
 }
 
-// finish makes all changes that are left.
-func (t *foreignTree) finish(retRows *[]Row) (int64, error) {
+// collects says that the plan has to be read to its end before the first change:
+// an index cannot be changed while it is read.
+func (t *foreignTree) collects() bool {
+	for _, m := range t.plan.List {
+		if _, ok := m.Scan.(*optimizer.SeqScan); !ok && m.Foreign == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *foreignTree) next(ctx *Context) (Row, error) {
+	// The plan evaluates SET (a, b) = (SELECT ...) for each row.
+	clear(ctx.MultiAssignSubqCache)
+	slot, err := t.child.Next()
+	if err == EOF {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cloneRowOwned(slotRow(slot)), nil
+}
+
+func (t *foreignTree) junk(at int) Datum {
+	if at < 0 || t.row == nil {
+		return NullDatum
+	}
+	return t.row[at]
+}
+
+// member is the OID of the table that the row is from.
+func (t *foreignTree) member() (uint32, error) {
+	if len(t.plan.List) == 1 {
+		return t.plan.List[0].Table.OID, nil
+	}
+	d := t.junk(t.plan.TableoidAt)
+	if d.IsNull() {
+		return 0, &ExecError{Code: "XX000", Message: "tableoid is NULL"}
+	}
+	return uint32(d.Int), nil
+}
+
+// given are the new values of the row, by the columns of the target.
+func (t *foreignTree) given() map[int]Datum {
+	out := make(map[int]Datum, len(t.plan.SetColumns))
+	for i, at := range t.plan.SetColumns {
+		out[at] = t.row[i]
+	}
+	return out
+}
+
+// joined is the part of a row of the FROM list behind the columns of the target,
+// as far as RETURNING reads it.
+func (t *foreignTree) joined(member uint32) Row {
+	n := len(t.plan.Root().Columns)
+	if t.plan.Width <= n {
+		return nil
+	}
+	out := nullRow(t.plan.Width - n)
+	if at := t.plan.TableoidColumn; at >= 0 {
+		out[at-n] = Datum{Kind: KindInt, Int: int64(member)}
+	}
+	if t.row != nil {
+		for i, at := range t.plan.Extras {
+			out[at-n] = t.row[len(t.plan.SetColumns)+i]
+		}
+	}
+	return out
+}
+
+// in is joined for a row that is in tbl now, where joined came from joined.
+func (t *foreignTree) in(tbl *catalog.Table, joined Row) Row {
+	if t == nil || t.plan.TableoidColumn < 0 {
+		return joined
+	}
+	out := slices.Clone(joined)
+	out[t.plan.TableoidColumn-len(t.plan.Root().Columns)] = Datum{Kind: KindInt, Int: int64(tbl.OID)}
+	return out
+}
+
+// recheck is EvalPlanQual: it computes the row again for the version of the local
+// table's row at ptr. ok is false if there is none any more.
+func (t *foreignTree) recheck(ctx *Context, ptr storage.ItemPointer) (ok bool, err error) {
+	if !t.plan.Recheck {
+		return false, &ExecError{Code: "XX000", Message: "the plan cannot be computed again for a row that was changed concurrently"}
+	}
+	r, err := newRowRecheck(ctx, t.from, t.row, map[string]storage.ItemPointer{t.plan.Ctid: ptr})
+	if err != nil {
+		return false, err
+	}
+	clear(ctx.MultiAssignSubqCache)
+	row, ok, err := r.row(t.from)
+	if ok && err == nil {
+		t.row = cloneRowOwned(row)
+	}
+	return ok, err
+}
+
+func (t *foreignTree) changeForeign(op *foreignChangeOp) error {
+	if op.state == nil {
+		routine, err := foreignModifyRoutine(op.target)
+		if err != nil {
+			return err
+		}
+		op.input = newForeignRowInput(op.ctx, op.target.Table.Columns)
+		if op.state, err = routine.BeginForeignModify(op.ctx, op.target); err != nil {
+			return err
+		}
+	}
+	var old Row
+	if d := t.junk(t.plan.RowAt); !d.IsNull() {
+		var err error
+		if old, err = foreignRowOf(op.ctx, op.target.Table.Columns, d.StringValue()); err != nil {
+			return err
+		}
+	}
+	tid, ok := parseRowCTID(t.junk(t.plan.CtidAt))
+	return op.changeRow(t.row[:len(t.plan.SetColumns)], tidDatum(tid, ok), old, nil)
+}
+
+// finish ends the changes, and returns the number of rows that give was not called
+// for.
+func (t *foreignTree) finish() (int64, error) {
 	if t == nil {
 		return 0, nil
 	}
-	err := t.run(len(t.ops), retRows)
-	t.complete = err == nil
-	return t.changed, err
-}
-
-func (t *foreignTree) run(end int, retRows *[]Row) error {
-	for ; t.next < end; t.next++ {
-		op := t.ops[t.next]
-		if op == nil {
-			continue
+	var changed int64
+	for _, op := range t.all {
+		if op.state != nil {
+			if err := op.state.End(); err != nil {
+				return 0, err
+			}
+			op.state = nil
 		}
-		if err := op.change(); err != nil {
-			return err
+		if op.target.Direct && !op.target.HasReturning {
+			changed += op.processed
 		}
-		t.changed += op.processed
-		*retRows = append(*retRows, op.retRows...)
-		op.retRows = nil
 	}
-	return nil
+	return changed, nil
 }
 
 // checkRoute refuses to move a row into a foreign table that the statement
 // changes too (postgresBeginForeignInsert).
 func (t *foreignTree) checkRoute(tbl *catalog.Table) error {
-	if t == nil {
-		return nil
-	}
-	for i, m := range t.members {
-		if t.ops[i] != nil && m.Table.OID == tbl.OID {
-			return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot route tuples into foreign table to be updated \"%s\"", tbl.Name)}
-		}
+	if t != nil && t.ops[tbl.OID] != nil {
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot route tuples into foreign table to be updated \"%s\"", tbl.Name)}
 	}
 	return nil
 }
 
 func (t *foreignTree) close() error {
-	if t == nil {
+	if t == nil || !t.opened {
 		return nil
 	}
-	var first error
-	for _, op := range t.ops {
-		if op == nil || op.ctx == nil {
-			continue
-		}
-		op.failed = op.failed || !t.complete
-		if err := op.Close(); err != nil && first == nil {
-			first = err
+	return t.child.Close()
+}
+
+// rowInColumns has row[columns[i]] at i, or NULL if that is -1.
+func rowInColumns(row Row, columns []int) Row {
+	out := make(Row, len(columns))
+	for i, at := range columns {
+		out[i] = NullDatum
+		if at >= 0 {
+			out[i] = row[at]
 		}
 	}
-	return first
+	return out
 }

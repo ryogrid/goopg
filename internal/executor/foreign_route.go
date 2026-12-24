@@ -322,28 +322,20 @@ type foreignParts struct {
 	retOf   map[uint32][]optimizer.Expr
 }
 
-// begin reads the rows of the foreign members, and prepares for moving rows to
-// foreign partitions.
-func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) error {
-	if plan.Tree == nil {
-		return nil
+// begin prepares for moving rows to foreign partitions.
+func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) {
+	if plan.Table.PartitionMethod == "" {
+		return
 	}
-	if plan.Table.PartitionMethod != "" {
-		p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual)
-		if p.route != nil {
-			p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
-		}
+	if p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual); p.route != nil {
+		p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
 	}
-	return p.tree.read()
 }
 
 // reach is called before a row of the local member tbl is changed.
-func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
+func (p *foreignParts) reach(tbl *catalog.Table) error {
 	if p.tree == nil {
 		return nil
-	}
-	if err := p.tree.reach(tbl, retRows); err != nil {
-		return err
 	}
 	p.retFrom = tbl
 	if len(tbl.Triggers) > 0 {
@@ -352,13 +344,13 @@ func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
 	return nil
 }
 
-// end makes the changes that are left, and returns how many rows were changed on
-// servers.
-func (p *foreignParts) end(retRows *[]Row) (int64, error) {
+// end returns how many rows were changed on servers besides those that the
+// statement knows of.
+func (p *foreignParts) end() (int64, error) {
 	if p.tree == nil {
 		return 0, nil
 	}
-	n, err := p.tree.finish(retRows)
+	n, err := p.tree.finish()
 	if err != nil {
 		return 0, err
 	}

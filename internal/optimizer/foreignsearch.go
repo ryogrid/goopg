@@ -621,10 +621,14 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	}
 	leaves := unannotatedForeign(from)
 	need := statementNeed(s, ctx)
+	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.setNeed(need)
+			if l.setNeed(need); l.ownNeed != nil {
+				l.setNeed(l.ownNeed)
+			}
+			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
 		}
 	}

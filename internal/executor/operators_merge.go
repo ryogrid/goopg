@@ -267,7 +267,7 @@ func (o *mergeOp) merge() error {
 	if tbl.View != nil {
 		return o.mergeView(source)
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), "")
 	if err != nil {
 		return err
 	}

@@ -91,6 +91,10 @@ type ForeignTarget struct {
 	// returnedOrder has the FROM list's columns that RETURNING reads.
 	returnedOrder []int
 
+	// tree is set for the description of a target with members, which stands for
+	// them while the statement is planned.
+	tree *ModifyTree
+
 	// Direct says that Child, a ForeignScan, does the work on the server.
 	Direct     bool
 	FdwPrivate any
@@ -112,7 +116,7 @@ func (op ForeignOp) event() string {
 
 // newForeignTarget returns the description of the target of a data-modifying
 // statement, nil if it is not a foreign table, if it is one with children (see
-// planForeignMembers), or if only the row type of the statement matters, and an
+// planTreeChange), or if only the row type of the statement matters, and an
 // error if the table cannot be modified (CheckValidResultRel).
 func newForeignTarget(cat catalog.Catalog, tbl *catalog.Table, only bool, op ForeignOp) (*ForeignTarget, error) {
 	refused := [...]string{"", ForeignInsertRefused, ForeignUpdateRefused, ForeignDeleteRefused}[op]
@@ -267,7 +271,7 @@ func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
 // isTarget says that rv is the item that planForeignChange made for the target,
 // whose description can be that of readThrough.
 func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
-	return rv.Only && rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
+	return c.target.tree == nil && rv.Only && rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
 }
 
 // foreignChangeInput is an UPDATE or DELETE statement on a foreign table.
@@ -282,7 +286,6 @@ type foreignChangeInput struct {
 	currentOf bool
 
 	dmlTarget
-	member *foreignMember
 }
 
 // planForeignChange plans the subplan of an UPDATE or DELETE. Its parts are put
@@ -305,9 +308,6 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	if t.View != nil {
 		ch.scanAlias = strings.ToLower(t.Table.Name)
 	}
-	if m := in.member; m != nil {
-		ch.alias, ch.scanAlias = m.alias, m.scanAlias
-	}
 	t.Alias = ch.scanAlias
 	schema := t.Table.Schema
 	if schema == "" {
@@ -316,7 +316,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 
 	s := parser.NewSelectStmt(in.pos)
 	rv := parser.NewRangeVar(in.target.Pos(), schema, t.Table.Name, ch.scanAlias)
-	rv.Only = true
+	rv.Only = t.tree == nil || in.only
 	s.From = append([]parser.RangeVar{rv}, in.from...)
 	for _, rv := range s.From {
 		fe := parser.FromExpr{Base: rv}
@@ -327,9 +327,15 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	s.Where = in.where
 	// These only tell the planner which columns are read.
-	s.Targets = []parser.ResTarget{{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})}}
-	if t.Op == ForeignUpdate {
-		s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewStarExpr(in.pos, "", ch.scanAlias)})
+	if t.tree != nil {
+		// The members have the identity of their rows in junk columns, as the
+		// scans of tables whose rows are locked.
+		s.Locking = []*parser.LockingClause{{Strength: parser.LockStrengthForUpdate, Targets: []string{ch.scanAlias}}}
+	} else {
+		s.Targets = []parser.ResTarget{{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})}}
+		if t.Op == ForeignUpdate {
+			s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewStarExpr(in.pos, "", ch.scanAlias)})
+		}
 	}
 	for _, a := range in.set {
 		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
@@ -341,6 +347,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	saved := st.change
 	st.change = ch
 	defer func() { st.change = saved }()
+	ps.KeepAppendRelsWhole = false // the rows of this plan are identified like those of a SELECT
 	node, err := planSelectWithSettings(s, cat, ps, scope)
 	if err != nil {
 		return nil, nil, err
@@ -356,7 +363,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	t := ch.target
 	n := len(t.Table.Columns)
-	if len(ctx.bindings) == 0 || ctx.bindings[0].table.OID != t.Table.OID || ctx.bindings[0].ctidColIdx != n || ctx.bindings[0].offset != 0 {
+	if len(ctx.bindings) == 0 || ctx.bindings[0].table.OID != t.Table.OID || t.tree == nil && ctx.bindings[0].ctidColIdx != n || ctx.bindings[0].offset != 0 {
 		return errors.New("the target is not the first relation of the subplan")
 	}
 	b := &ctx.bindings[0]
@@ -371,11 +378,16 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	t.Width = len(ctx.schema)
 	reads := ch.readsTarget()
 	t.ReadsView = reads
+	sublinks := false
+	walkForeignExpr(ch.viewQual, func(x Expr) { sublinks = sublinks || len(ExprSubplans(x)) > 0 })
+	if t.tree != nil {
+		t.tree.bind(ch, from, ctx, len(ch.viewCols) > 0 || sublinks)
+		ch.bound = true
+		return nil
+	}
 	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
 		t.OldRow = len(ch.assigned()) + 1
 	}
-	sublinks := false
-	walkForeignExpr(ch.viewQual, func(x Expr) { sublinks = sublinks || len(ExprSubplans(x)) > 0 })
 	for _, scan := range foreignLeavesOf(from) {
 		if scan.RTIndex != t.RTIndex {
 			// A row mark carries the whole row (ROW_MARK_COPY).
@@ -385,12 +397,9 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 			continue
 		}
 		scan.target = true
-		// PostgreSQL joins the append of a tree's members. A join of one member
-		// that also changes it would show its rows to the joins of the others.
-		scan.joinsHere = t.Root != nil
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
-		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
+		scan.SkipPrivilegeCheck = !reads && ch.viewQual == nil
 		// What a sublink of the view's condition reads is not in the statement.
 		if t.OldRow >= 0 || len(ch.viewCols) > 0 || sublinks {
 			scan.need = &foreignNeed{all: true, wholeRow: true}
@@ -538,7 +547,14 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 		}
 	}
 	n := len(table.Columns)
-	column(n)
+	others := n + 1 // where the columns of the other relations begin
+	if t.tree == nil {
+		column(n)
+	} else if ctx.bindings[0].tableOidColIdx != n {
+		others = n
+	} else {
+		t.tree.TableoidColumn = n
+	}
 	if t.OldRow >= 0 {
 		t.OldRow = len(exprs)
 		for i := 0; i < n; i++ {
@@ -547,12 +563,17 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 	}
 	if len(ch.returning) > 0 {
 		var err error
+		if t.tree != nil {
+			// The row can have moved from the only member of the plan to another one:
+			// the executor puts the member in the place of the target.
+			ctx.bindings[0].singleLeafOID = 0
+		}
 		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ch.options, ctx); err != nil {
 			return nil, nil, err
 		}
 		read := make([]bool, len(ctx.schema))
 		AddColumns(ch.outExprs, read)
-		for i := n + 1; i < len(read); i++ {
+		for i := others; i < len(read); i++ {
 			if read[i] {
 				t.Extras = append(t.Extras, i)
 				column(i)
@@ -560,8 +581,12 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 		}
 	}
 	t.setReturned(ch.outExprs, ch.checkQual)
+	if t.tree != nil {
+		t.tree.Width = len(ctx.schema)
+		t.setTreeReturned(ch)
+	}
 	t.setReturnedOrder(ch.outExprs)
-	if t.Op == ForeignUpdate {
+	if t.Op == ForeignUpdate && t.tree == nil {
 		if err := t.setUpdatedColumns(); err != nil {
 			return nil, nil, err
 		}
@@ -607,14 +632,19 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 	var first error
 	forEachPlanNodeDeep(root, func(n Node) {
 		var t *ForeignTarget
+		var tree *ModifyTree
 		var child *Node
 		switch x := n.(type) {
 		case *Insert:
 			t = x.Foreign
 		case *Update:
-			t, child = x.Foreign, &x.Child
+			t, tree, child = x.Foreign, x.Tree, &x.Child
 		case *Delete:
-			t, child = x.Foreign, &x.Child
+			t, tree, child = x.Foreign, x.Tree, &x.Child
+		}
+		if tree != nil && first == nil {
+			first = planTreeTargets(tree, child, cat)
+			return
 		}
 		if t == nil || first != nil {
 			return
@@ -648,10 +678,7 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 // nothing is left to do above the scan: it returns what the wrapper needs if the
 // command could be done on the server alone.
 func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
-	if child == nil || t.CheckOptions || t.Captured || t.OldNewAt > 0 || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
-		return nil
-	}
-	if hasStoredGenerated(t.Table) {
+	if child == nil || !t.canBeDirect() {
 		return nil
 	}
 	p, ok := (*child).(*Project)
@@ -678,15 +705,20 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
 	return &ForeignDirect{Scan: scan, Values: t.Values}
 }
 
+func (t *ForeignTarget) canBeDirect() bool {
+	return !t.CheckOptions && !t.Captured && t.OldNewAt == 0 && !hasStoredGenerated(t.Table) &&
+		!HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) && !HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event())
+}
+
 // hasForeignTarget reports whether n modifies a foreign table.
 func hasForeignTarget(n Node) bool {
 	switch x := n.(type) {
 	case *Insert:
 		return x.Foreign != nil
 	case *Update:
-		return x.Foreign != nil
+		return x.Foreign != nil || x.Tree != nil
 	case *Delete:
-		return x.Foreign != nil
+		return x.Foreign != nil || x.Tree != nil
 	}
 	return false
 }
