@@ -6406,6 +6406,26 @@ func resultColumnType(t catalog.Type) catalog.Type {
 	return t
 }
 
+// declareResultDomains gives the columns made from a result that are of a domain its
+// base type, as columns declared with one have it.
+func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return
+	}
+	for i := range cols {
+		c := &cols[i]
+		if isBuiltinTypeName(c.Type.Name) {
+			continue
+		}
+		if d, ok := im.LookupDomain(c.Type.Name, o.ctx.CurrentDatabaseOid); ok {
+			if base, ok := im.DomainBaseType(c.Type.Name, o.ctx.CurrentDatabaseOid); ok {
+				c.Type, c.DeclaredTypeName = domainColumnType(c.Type, base), im.DomainReference(d)
+			}
+		}
+	}
+}
+
 // checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
 // a query has given.
 func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
@@ -6510,6 +6530,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
+	o.declareResultDomains(cols)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
@@ -7466,6 +7487,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return err
 		}
 	}
+	o.declareResultDomains(cols)
 	if err := checkAttributeNamesTypes(cols, true); err != nil {
 		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
 			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
@@ -20339,6 +20361,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		}
 		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
+	o.declareResultDomains(cols)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}

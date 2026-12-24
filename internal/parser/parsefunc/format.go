@@ -171,8 +171,17 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 	}
 	if t.Subscript == 'a' && oid != Int2VectorOID && oid != OIDVectorOID {
 		if e := c.Type(t.Elem); e != nil {
-			return e.Name + "[]"
+			return c.rowTypeReference(t.Elem, e) + "[]"
 		}
+	}
+	return c.rowTypeReference(oid, t)
+}
+
+// rowTypeReference has the schema of a composite type if the name alone is that of
+// another one: tables in several schemas can have it.
+func (c *Catalog) rowTypeReference(oid uint32, t *TypeInfo) string {
+	if oid >= FirstGenbkiObjectID && t.TypType == 'c' && t.Schema != "" && c.userType(t.Name, false) != oid {
+		return t.Schema + "." + t.Name
 	}
 	return t.Name
 }

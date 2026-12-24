@@ -64,7 +64,7 @@ func mayBeRecord(ctx *Context, e optimizer.Expr) bool {
 	if ctx == nil {
 		return catalog.TypeNameToOID(compositeFieldBaseTypeName(t.Name)) == catalog.OIDText && !isCharacterStringType(t)
 	}
-	_, ok = compositeCastTarget(ctx, t.Name)
+	_, ok = compositeCastTarget(ctx, columnTypeName(ctx, t))
 	return ok
 }
 
@@ -101,7 +101,7 @@ func recordColumnsOfType(ctx *Context, c *parsefunc.Catalog, t catalog.Type, dep
 	if t.IsArray || depth > 20 {
 		return nil
 	}
-	fields, ok := compositeCastTarget(ctx, t.Name)
+	fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, t))
 	if !ok {
 		return nil
 	}

@@ -489,6 +489,12 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 	} else if b != nil {
 		oid = b.OID // an array type by its own name
 	} else {
+		if t.RowTypeOID != 0 { // a column has the OID of its table type
+			if isArray {
+				return t.RowTypeOID - 1
+			}
+			return t.RowTypeOID
+		}
 		return c.userType(name, isArray)
 	}
 	if isArray {
