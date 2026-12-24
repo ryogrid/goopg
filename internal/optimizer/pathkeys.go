@@ -232,7 +232,7 @@ func makeCandidatePathkeys(sortlist []SortKey) []PathKey {
 		// isPlainConst, NOT isConstantExpr: see pathkeyRedundantIn — a
 		// volatile zero-arg function must survive here so has_volatile_pathkey
 		// can reject the aggregate later.
-		if isPlainConst(stripPureRelabel(k.Expr)) {
+		if k.Constant || isPlainConst(stripPureRelabel(k.Expr)) {
 			continue
 		}
 		pk := PathKey{Expr: k.Expr, SortAsc: !k.Desc, NullsFirst: k.NullsFirst}

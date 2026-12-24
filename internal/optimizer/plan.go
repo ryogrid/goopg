@@ -1961,6 +1961,9 @@ type AggregateCall struct {
 	ExplicitArray bool
 	Star          bool
 	Distinct      bool
+	// constantArgs says which arguments of a DISTINCT aggregate have one value for
+	// all rows, by aggregateArgExprs.
+	constantArgs []bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).
@@ -2006,8 +2009,12 @@ func (a AggregateCall) Pos() int { return a.pos }
 
 // GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
 // its input column Input. Target is the entry of the select list that it stands
-// for, or -1.
-type GroupItem struct{ Key, Input, Target int }
+// for, or -1. Expr is the item over the input of the Aggregate as it was when the
+// query was planned; later changes of the plan do not renumber it.
+type GroupItem struct {
+	Key, Input, Target int
+	Expr               Expr
+}
 
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
@@ -2329,6 +2336,10 @@ type WindowAgg struct {
 	RunCondition Expr
 	PartitionBy []Expr
 	OrderBy     []SortKey
+	// partition is PARTITION BY as written, with the constant items that
+	// PartitionBy is without. For EXPLAIN only: later changes of the plan do not
+	// renumber it.
+	partition   []Expr
 	Funcs       []WindowFunc
 	// Presorted says the plan has ALREADY ordered this node's input by
 	// PartitionBy ++ OrderBy, so `windowOp` must not sort again.
@@ -2527,9 +2538,9 @@ type Project struct {
 	// late says that this is the select list and computes something.
 	late bool
 	// orderBy are the keys of the level's ORDER BY as they were over Child when
-	// the select list was made. For EXPLAIN only: later changes of the plan do
-	// not renumber them.
-	orderBy []Expr
+	// the select list was made, also those that no Sort has since they are
+	// Constant. For EXPLAIN only: later changes of the plan do not renumber them.
+	orderBy []SortKey
 	// virtual is set on the projection of a child table until dropUnusedVirtual
 	// has seen it.
 	virtual *virtualMember
@@ -2782,6 +2793,10 @@ type SortKey struct {
 	// Input is the input column that has the key's value already. Expr still
 	// says what the key is, for the comparison and for EXPLAIN.
 	Input *ColumnRef
+	// Constant is set for a key that has one value for all rows
+	// (pathkey_is_redundant), in the ORDER BY of an aggregate: its input need not
+	// be sorted by it.
+	Constant bool
 }
 
 // Source is the expression whose value is the key.
@@ -4260,6 +4275,9 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
+	// Constant says which output columns have one value for all rows, so that
+	// they need not be compared (pathkey_is_redundant). nil if there are none.
+	Constant []bool
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`
@@ -4268,6 +4286,18 @@ type Distinct struct {
 	// the merge. The emitted *DistinctOn carries the flag; see its comment
 	// for the walk contract.
 	PartialUnique bool
+}
+
+// Keys is the distinct clause without redundant items: processed_distinctClause.
+func (n *Distinct) Keys() []SortKey {
+	keys := n.SortKeys
+	if len(keys) != len(n.schema) {
+		keys = distinctAllColKeys(n)
+	}
+	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool {
+		c, ok := k.Expr.(*ColumnRef)
+		return ok && c.Index < len(n.Constant) && n.Constant[c.Index]
+	})
 }
 
 func (n *Distinct) Pos() int       { return n.pos }

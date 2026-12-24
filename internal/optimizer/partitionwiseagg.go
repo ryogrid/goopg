@@ -322,7 +322,7 @@ func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, 
 	}
 	setCheapest(g.rel)
 	best := g.rel.CheapestTotal
-	n, c, err := foreignGrouping(g.spec, quals, PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows}, cat)
+	n, c, err := foreignGrouping(g.spec, quals, nil, PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows}, cat)
 	if n == nil || err != nil {
 		return err
 	}

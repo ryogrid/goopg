@@ -147,7 +147,11 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 			return text
 		}
 	}
-	if e.Expr != nil && isConstExpr(e.Expr) && !e.Nullable {
+	_, typed := e.Expr.(*optimizer.TypedStringLit)
+	if c, ok := e.Expr.(*optimizer.CastExpr); ok {
+		_, typed = c.Operand.(*optimizer.StringConst)
+	}
+	if e.Expr != nil && (typed || isConstExpr(e.Expr)) && !e.Nullable {
 		return formatKeyExprQual(e.Expr, reg, qualify)
 	}
 	if e.Home == at && !e.Remote || at == nil {

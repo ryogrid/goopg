@@ -1501,6 +1501,14 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			if !ok {
 				return nil, false
 			}
+			if fs, ok := node.(*optimizer.ForeignScan); ok {
+				if u, agg := fs.Grouping(); u != nil {
+					if crossedJoin || col.Index < 0 || col.Index >= len(u.Out) {
+						return nil, false
+					}
+					return groupedExpr(u.Out[col.Index].Expr, agg, reg, true, false)
+				}
+			}
 			out := n.Output()
 			if col.Index < 0 || col.Index >= len(out) || out[col.Index].Name != col.Name ||
 				out[col.Index].SourceTableIdx == 0 ||
@@ -1710,6 +1718,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				return nil, false
 			}
 			if tc.SourceTableIdx == 0 {
+				if fs, ok := c.(*optimizer.ForeignScan); ok {
+					if u, _ := fs.Grouping(); u != nil {
+						depth-- // together they are the Aggregate
+					}
+				}
 				cur = tc
 				node = c
 				continue
@@ -3156,13 +3169,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// M0141-S2b-4d: the hashed DISTINCT's `Group Key:` (explain.c
 		// show_agg_keys) lists the distinct clause in PG's order — the ORDER
 		// BY items first (Distinct.SortKeys), else every output column.
-		keys := p.SortKeys
-		if len(keys) != len(p.Output()) {
-			keys = keys[:0:0]
-			for i, c := range p.Output() {
-				keys = append(keys, optimizer.SortKey{Expr: &optimizer.ColumnRef{Index: i, Name: c.Name, Type: c.Type}})
-			}
-		}
+		keys := p.Keys()
 		// Rendered as the *optimizer.Aggregate arm renders a HashAggregate's
 		// keys: a ColumnRef chases past republishing layers to the source PG
 		// prints, and no OUTER_VAR wrap (the hash sits on its input). A

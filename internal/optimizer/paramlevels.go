@@ -3,6 +3,7 @@ package optimizer
 import (
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // A nested loop that binds a parameter pushes its outer row on the executor's
@@ -126,8 +127,22 @@ func (r *planRewriter) node(n Node, depth int) Node {
 	} else {
 		changed = r.fields(cp.Elem(), depth)
 	}
-	if fs, ok := cp.Interface().(*ForeignScan); ok {
-		// The unexported part, which reflection does not set.
+	// The unexported parts, which reflection does not set.
+	switch x := cp.Interface().(type) {
+	case *Project:
+		keys := slices.Clone(x.orderBy)
+		for i := range keys {
+			if e := r.expr(keys[i].Expr, depth); e != keys[i].Expr {
+				keys[i].Expr = e
+				x.orderBy, changed = keys, true
+			}
+		}
+	case *WindowAgg:
+		if es, ch := r.exprs(x.partition, depth); ch {
+			x.partition, changed = es, true
+		}
+	case *ForeignScan:
+		fs := x
 		if es, ch := r.exprs(fs.recheck, depth); ch {
 			fs.recheck, changed = es, true
 		}

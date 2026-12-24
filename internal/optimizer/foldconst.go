@@ -378,6 +378,9 @@ func (f *folder) foldPlan(node Node) {
 		}
 		f.foldPlan(n.Child)
 	case *Project:
+		for i := range n.orderBy {
+			n.orderBy[i].Expr = f.fold(n.orderBy[i].Expr)
+		}
 		for i, t := range n.Targets {
 			n.Targets[i] = f.fold(t)
 		}
@@ -400,6 +403,9 @@ func (f *folder) foldPlan(node Node) {
 		// it will be folded when foldPlanConstantsInner visits that Filter node.
 		for i, g := range n.GroupExprs {
 			n.GroupExprs[i] = f.fold(g)
+		}
+		for i := range n.Written {
+			n.Written[i].Expr = f.fold(n.Written[i].Expr)
 		}
 		for i, a := range n.Aggs {
 			if a.Arg != nil {
