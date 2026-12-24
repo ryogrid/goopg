@@ -49,6 +49,10 @@ type planCache struct {
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
 	doorkeeper [planCacheDoorkeeperSize]atomic.Uint64
+	// valueFree has the statements with parameters whose plan the values cannot
+	// change (optimizer.PlanIgnoresValues). As in doorkeeper, a lost mark costs a
+	// plan and a wrong one is found when the generic plan is made.
+	valueFree [planCacheDoorkeeperSize]atomic.Uint64
 }
 
 // cachedPlan is a plan with the relations it uses and the lock epoch it was
@@ -57,8 +61,8 @@ type cachedPlan struct {
 	node  optimizer.Node
 	rels  []optimizer.PlanRelation
 	epoch uint64
-	// forAll says that the plan serves all values of the parameters (valuesDoNotMatter).
-	forAll bool
+	// valueFree is optimizer.PlanIgnoresValues(node).
+	valueFree bool
 }
 
 type planCacheShard struct {
@@ -151,13 +155,19 @@ func (pc *planCache) lookup(key string) (cachedPlan, bool) {
 	return e, true
 }
 
+func (pc *planCache) markValueFree(key string) {
+	h := hashKey64(key)
+	pc.valueFree[h&planCacheDoorkeeperMask].Store(h)
+}
+
+func (pc *planCache) isValueFree(key string) bool {
+	h := hashKey64(key)
+	return h != 0 && pc.valueFree[h&planCacheDoorkeeperMask].Load() == h
+}
+
 // Put stores node, planned after the lock epoch was epoch, under key. If the
 // shard is full, the oldest entry is evicted.
 func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
-	pc.put(key, cachedPlan{node: node, epoch: epoch})
-}
-
-func (pc *planCache) put(key string, e cachedPlan) {
 	// Admission filter first: this is the whole point, so it must run BEFORE
 	// the shard write lock is taken. Skipping a Put is always safe — the key
 	// maps deterministically to the same plan, so a skipped store loses at
@@ -165,7 +175,12 @@ func (pc *planCache) put(key string, e cachedPlan) {
 	if !pc.admit(key) {
 		return
 	}
-	e.rels = optimizer.PlanRelations(e.node)
+	pc.store(key, node, epoch)
+}
+
+// store is Put for a key that is known to come again.
+func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
+	e := cachedPlan{node, optimizer.PlanRelations(node), epoch, optimizer.PlanIgnoresValues(node)}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()

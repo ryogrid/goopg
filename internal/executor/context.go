@@ -47,10 +47,6 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
-	// PlanPrepared makes the custom or the generic plan of the prepared statement
-	// that runs, by calling plan with the catalog for either; nil for any other
-	// statement.
-	PlanPrepared func(cat catalog.Catalog, plan func(catalog.Catalog) (optimizer.Node, error)) (optimizer.Node, error)
 	// Now is the wall-clock value `current_timestamp` and friends
 	// resolve to. Captured once at statement start so retries see
 	// consistent values, matching upstream.

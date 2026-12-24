@@ -9,6 +9,9 @@ import (
 // fdwJoinDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwJoinDiffers = differs(map[string][]string{
+	"PostgreSQL compares the two values of one class itself": {
+		`SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.id = (SELECT 8)`,
+	},
 	"a hashed subquery is planned before the columns of the outer query are known, and its scan starts later": {
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},

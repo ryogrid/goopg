@@ -760,7 +760,7 @@ type preparedStatementDef struct {
 	// literals is the TimeZone and DateStyle in force at PREPARE, under which
 	// EXECUTE plans the statement's date/time literals.
 	literals *executor.PreparedLiteralSettings
-	choice   *planChoice
+	plans    *planSource
 }
 
 // SetLiteralSettings records the settings the statement's literals are read
@@ -794,7 +794,7 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	if _, exists := ps.stmts[name]; exists {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), choice: newPlanChoice(max(len(paramTypes), inferParamCount(sql)))}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), plans: &planSource{}}
 	return true
 }
 
@@ -885,16 +885,15 @@ func (ps *preparedStatements) ListRows() [][]string {
 		if len(def.resultTypes) > 0 {
 			resultTypesArr = typeArray(def.resultTypes)
 		}
-		generic, custom := def.choice.counts()
 		rows = append(rows, []string{
-			name,                           // 0: name
-			def.sql,                        // 1: statement
-			"",                             // 2: prepare_time (not tracked)
-			paramTypesArr,                  // 3: parameter_types
-			resultTypesArr,                 // 4: result_types
-			"true",                         // 5: from_sql
-			strconv.FormatInt(generic, 10), // 6: generic_plans
-			strconv.FormatInt(custom, 10),  // 7: custom_plans
+			name,           // 0: name
+			def.sql,        // 1: statement
+			"",             // 2: prepare_time (not tracked)
+			paramTypesArr,  // 3: parameter_types
+			resultTypesArr, // 4: result_types
+			"true",         // 5: from_sql
+			strconv.FormatInt(def.plans.genericPlans, 10), // 6: generic_plans
+			strconv.FormatInt(def.plans.customPlans, 10),  // 7: custom_plans
 		})
 	}
 	// Sort by name for deterministic output matching pg_prepared_statements ORDER BY name.

@@ -6,7 +6,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -126,35 +125,4 @@ func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Dat
 		}
 	}
 	return out
-}
-
-// ParamValues returns the constants that a custom plan has in place of the parameters
-// of ctx.
-func ParamValues(ctx *Context, cat catalog.Catalog) optimizer.ParamValues {
-	params := ctx.Params
-	types := parsefunc.NewCatalog(cat)
-	return func(n, pos int) (out optimizer.Expr) {
-		typ := optimizer.DeclaredParamType(cat, n)
-		if oid := types.TypeOID(typ); oid != 0 {
-			typ = catalog.Type{Name: types.GoopgTypeName(oid)}
-		}
-		if n < 1 || n > len(params) || !optimizer.HasConstForm(typ) {
-			return nil
-		}
-		defer func() {
-			if recover() != nil {
-				out = nil
-			}
-		}()
-		return constOf(ctx, cat, pos, typ, params[n-1])
-	}
-}
-
-// PlanTotalCost is the total cost that EXPLAIN shows for a statement.
-func PlanTotalCost(n optimizer.Node) float64 {
-	if x, ok := n.(*optimizer.Explain); ok {
-		n = x.Child
-	}
-	_, _, total, _ := explainCostFields(n, optimizer.EstimateRows(n))
-	return total
 }

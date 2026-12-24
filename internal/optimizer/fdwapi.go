@@ -213,7 +213,7 @@ func (c *FdwRelContext) QualCost(clauses []Expr) (startup, perTuple float64) {
 // Tuples and the selectivity of Restrict.
 func (c *FdwRelContext) SetBaserelSizeEstimates() {
 	c.Rel.Rows = clampRowEst(c.Tuples * c.Selectivity(c.Restrict))
-	c.Rel.Width = c.NeededWidth()
+	c.Rel.Width = max(c.NeededWidth(), 1)
 }
 
 // AddColumns marks the columns that exprs, in the relation's coordinates, read
@@ -281,7 +281,7 @@ func (c *FdwRelContext) NeededWidth() int {
 		}
 		width += w
 	}
-	return max(width, 1)
+	return width
 }
 
 // foreignRelStats is what get_relation_info leaves in rel->pages and
@@ -301,13 +301,4 @@ func foreignRowsGuess(tbl *catalog.Table) int64 {
 		return int64(tuples)
 	}
 	return int64(math.Trunc(float64(10*blockSizeBytes) / float64(tableDataWidth(tbl)+24)))
-}
-
-// DeclaredParamType is the type of $n in the statement planned with cat; its
-// name is "unknown" if none was declared.
-func DeclaredParamType(cat catalog.Catalog, n int) catalog.Type {
-	if t, ok := paramDeclaredType(cat, n); ok {
-		return t
-	}
-	return catalog.Type{Name: UnknownTypeName}
 }

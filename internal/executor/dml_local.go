@@ -142,7 +142,7 @@ func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Ex
 
 // lockTargetMembers locks what the Update, Delete or Merge n changes besides its
 // target, which is locked.
-func lockTargetMembers(ctx *Context, n optimizer.Node) error {
+func lockTargetMembers(ctx *Context, n optimizer.Node, pruned map[uint32]bool) error {
 	var target *catalog.Table
 	var only bool
 	var cond optimizer.Expr
@@ -161,7 +161,7 @@ func lockTargetMembers(ctx *Context, n optimizer.Node) error {
 		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
 	}
 	if t := treeOf(n); t != nil {
-		for _, tbl := range localMembers(t) {
+		for _, tbl := range localMembers(t, pruned) {
 			if err := lockTargetMember(ctx, target, tbl); err != nil {
 				return err
 			}

@@ -65,6 +65,13 @@ func (f *folder) fold(e Expr) Expr {
 	// ── Cast expression ────────────────────────────────────────────────
 	case *CastExpr:
 		operand := f.fold(x.Operand)
+		if x.Typmod == 0 && isConstOfType(operand, x.TargetType) {
+			return operand
+		}
+		// varchar has the representation of text.
+		if lit, ok := operand.(*TypedStringLit); ok && x.Typmod == 0 && lit.Type == "varchar" && x.TargetType == "text" {
+			return &StringConst{pos: lit.pos, Value: lit.Value, Type: catalog.Type{Name: "text"}}
+		}
 		out := x.withOperand(operand)
 		if v := f.simplify(out); v != nil {
 			return v

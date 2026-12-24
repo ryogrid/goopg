@@ -766,11 +766,13 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 // wholeHeapRow decodes all of a tuple of rel, with its out-of-line values.
 func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) (Row, error) {
 	row, err := DecodeHeapTupleRow(cols, tup, nil)
-	if err == nil && needsDetoast(row) {
-		row, err = DetoastRow(ctx, rel, cols, row)
-	}
 	if err != nil {
-		return nil, err
+		return nil, scanDecodeError(err)
+	}
+	if needsDetoast(row) {
+		if row, err = DetoastRow(ctx, rel, cols, row); err != nil {
+			return nil, err
+		}
 	}
 	applyEnumColumns(row, ctx.enumColumns(cols))
 	return row, nil

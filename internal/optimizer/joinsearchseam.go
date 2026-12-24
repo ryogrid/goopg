@@ -2825,7 +2825,7 @@ func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
 	}
 	if isPlainArithmetic(p) {
 		// estimate_expression_value; an error is raised when the clause is resolved.
-		e, err := resolveLimit(p, &resolveContext{cat: cat}, "LIMIT")
+		e, err := resolveLimit(p, &resolveContext{cat: cat}, cat, "LIMIT")
 		if err == nil && cat != nil {
 			e, err = foldValue(&CastExpr{pos: e.Pos(), Operand: e, TargetType: "int8", SourceType: exprType(e).Name}, cat)
 		}

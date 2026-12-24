@@ -509,6 +509,22 @@ func bestCoveringAggSet(grouppathkeys []PathKey, candidates [][]PathKey) ([]Path
 	return bestpathkeys, bestaggs
 }
 
+// addPresortedPlainAggPaths adds an aggregate without groups over each path of the
+// input that comes in the order want of its sorted aggregates, or in a part of it
+// (add_paths_to_grouping_rel, make_ordered_path).
+func addPresortedPlainAggPaths(grouped *RelOptInfo, aggNode *Aggregate, child Node, want []PathKey, inputRows float64, inWidth int, cp costParams, split aggSplit) {
+	for _, in := range presortedInputs(grouped, child, want, inputRows, cp) {
+		spec := *aggNode
+		addAggPath(grouped, &Path{
+			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &spec,
+			Rel: grouped, Rows: 1, DisabledNodes: in.DisabledNodes,
+			Cost: costAggNode(cp, &spec, AggStrategyHashed, inputRows, in.Cost.Startup, in.Cost.Total,
+				0, 1, inWidth, aggClauseCosts(cp, &spec, split)),
+			Pathkeys: in.Pathkeys, Children: []*Path{in},
+		}, groupAggSearchProducer)
+	}
+}
+
 // groupKeysSortKeys is one SortKey per group expression, in the order and
 // direction a plain sorted aggregate consumes: PG's processed_groupClause
 // (Aggregate.GroupClause, groupclause.go — ORDER BY's prefix first, each key
@@ -776,6 +792,9 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, split)),
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
+		if presorted {
+			addPresortedPlainAggPaths(grouped, aggNode, child, pathkeysForSortKeys(presortedKeys), inputRows, inWidth, cp, split)
+		}
 		return
 	}
 

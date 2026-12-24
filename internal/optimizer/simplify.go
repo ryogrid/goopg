@@ -383,17 +383,6 @@ func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 	return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: text, Type: unknownType()}, TargetType: typ, SourceType: UnknownTypeName, Explicit: true}
 }
 
-// HasConstForm tells whether a value of type t can be a constant of a plan: reg* types
-// depend on the catalogs, money on lc_monetary, and a record has no literal.
-func HasConstForm(t catalog.Type) bool {
-	switch name := strings.ToLower(strings.TrimSuffix(t.Name, "[]")); name {
-	case "", UnknownTypeName, "record", "money":
-		return false
-	default:
-		return !strings.HasPrefix(name, "reg") && !strings.HasPrefix(name, "any")
-	}
-}
-
 // LiteralSetting is the value that a setting has for the literals of the statement cat
 // is planning. A prepared statement keeps those of its PREPARE.
 func LiteralSetting(cat catalog.Catalog, name string) string {

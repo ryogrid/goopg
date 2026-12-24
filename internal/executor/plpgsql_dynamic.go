@@ -15,9 +15,9 @@ import (
 // it, until the returned function is called.
 func hideParams(ctx *Context) (restore func()) {
 	cat, params := ctx.PlanCatalog, ctx.Params
-	if sp, ok := cat.(*catalog.SearchPathCatalog); ok && (sp.ParamTypes != nil || sp.ParamValues != nil) {
+	if sp, ok := cat.(*catalog.SearchPathCatalog); ok && (sp.ParamTypes != nil || sp.ParamValueOf != nil) {
 		cp := *sp
-		cp.ParamTypes, cp.ParamValues = nil, nil
+		cp.ParamTypes, cp.ParamValueOf = nil, nil
 		ctx.PlanCatalog = &cp
 	}
 	ctx.Params = nil

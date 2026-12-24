@@ -562,6 +562,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		restorePlanCatalog := ectx.PlanCatalog
 		restoreParams := ectx.Params
 		disablePlanCache := false
+		var prepared *planSource // of the EXECUTE that stmt stands for
 		if es, ok := stmt.(*parser.ExplainStmt); ok {
 			if ex, exok := es.Inner.(*parser.ExecuteStmt); exok {
 				if prepStmts == nil {
@@ -581,8 +582,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				es.Inner = prepDef.stmt
 				ectx.Params = params
 				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
-				ectx.PlanPrepared = prepDef.choice.prepared(ectx, sess, prepDef.stmt, prepDef.sql, nil)
-				disablePlanCache = true
+				disablePlanCache, prepared = true, prepDef.plans
 				// fall through to executeOneSimpleStmt below
 			}
 		}
@@ -717,8 +717,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					ectx.Params = params
 					ectx.PreparedLiterals = prepDef.literals
 					ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
-					ectx.PlanPrepared = prepDef.choice.prepared(ectx, sess, prepDef.stmt, prepDef.sql, nil)
-					disablePlanCache = true
+					disablePlanCache, prepared = true, prepDef.plans
 				} else {
 					return s.writeQueryError(w, "26000", fmt.Sprintf("prepared statement %q does not exist", es.Name))
 				}
@@ -779,7 +778,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				ectx.Params = params
 				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
-				disablePlanCache = true
+				disablePlanCache, prepared = true, prepDef.plans
 				cs.SelectSource = selStmt
 				cs.ExecuteSource = nil
 				stmt = cs
@@ -955,13 +954,25 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// session's GUCs. See applyParallelPostPass.
 			precached = applyParallelPostPass(precached, sess, ectx)
 		}
+		if prepared != nil && len(ectx.Params) == 0 {
+			prepared.genericPlans++
+		} else if prepared != nil {
+			var perr error
+			if precached, perr = s.planExecute(ectx, sess, stmt, prepared); perr != nil {
+				stmtCancel()
+				ectx.Ctx = commitCtx
+				ectx.Params = restoreParams
+				ectx.PlanCatalog = restorePlanCatalog
+				ectx.PreparedLiterals = restoreLiterals
+				return s.writePlanError(w, perr)
+			}
+		}
 		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
 		stmtCancel()
 		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
 		ectx.PlanCatalog = restorePlanCatalog
 		ectx.PreparedLiterals = restoreLiterals
-		ectx.PlanPrepared = nil
 		if err != nil {
 			if errors.Is(err, errQueryErrorSent) {
 				// Error + ReadyForQuery already sent to the client (M0097-0003).
@@ -2050,6 +2061,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.DBOid = ctx.CurrentDatabaseOid
 	wrapped.Settings = getSetting
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
+	wrapped.ParamValueOf = paramValuesOf(ctx.PlanCatalog)
 	wrapped.FdwSession = ctx
 	if role := ctx.NonSuperuserRole; role != "" {
 		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(base, role, ctx.CurrentDatabaseOid, schema) }
@@ -3467,13 +3479,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		plan := func(cat catalog.Catalog) (optimizer.Node, error) {
 			return optimizer.PlanWithSettings(stmt, cat, ctxPlannerSettings(ctx))
 		}
-		planPrepared := ctx.PlanPrepared
-		if planPrepared == nil {
-			planPrepared = func(cat catalog.Catalog, plan func(catalog.Catalog) (optimizer.Node, error)) (optimizer.Node, error) {
-				return plan(cat)
-			}
-		}
-		node, err := planPrepared(ctxPlanCatalog(ctx, s.cfg.Catalog), plan)
+		node, err := plan(ctxPlanCatalog(ctx, s.cfg.Catalog))
 		if err != nil {
 			return nil, err
 		}

@@ -84,9 +84,8 @@ func (o *updateOp) syncPgClassRelStats(newRow Row) {
 		merged.Analyzed = true
 	}
 
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.InExplicitTransaction() {
-		sess.RecordRelStatsUndo(RelStatsUndoEntry{Table: rel, Stats: rel.Stats})
-	}
+	was := rel.Stats
+	recordCatalogUndo(o.ctx, func() { rel.Stats = was })
 	// Pointer-replace, as UpdateRelStats does: a concurrent planner never
 	// sees a torn struct.
 	rel.Stats = &merged
@@ -100,11 +99,4 @@ func (o *updateOp) syncPgClassRelStats(newRow Row) {
 	if o.ctx.OnCommitDDL != nil {
 		o.ctx.OnCommitDDL()
 	}
-}
-
-// RelStatsUndoEntry is one relation's Stats before a pg_class UPDATE replaced
-// them inside an explicit transaction; ROLLBACK puts them back (M0146-0064).
-type RelStatsUndoEntry struct {
-	Table *catalog.Table
-	Stats *catalog.TableStats
 }

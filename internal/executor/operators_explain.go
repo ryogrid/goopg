@@ -526,11 +526,12 @@ func (o *explainOp) Close() error { return nil }
 // default). `EXPLAIN (COSTS OFF) ...` therefore renders bare
 // node labels, matching upstream `COSTS OFF` output.
 func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, hashMem int64, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{rel: newExplainNamesSized(n, rtableSize, opts.Verbose), cte: collectCTEHoist(n), hashMemLimit: hashMem}
+	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
+	reg.rel = newExplainNamesOf(n, rtableSize, opts.Verbose, reg.planID)
 	reg.root = n
 	depth = emitRootSRFResult(n, depth, rows, opts, reg)
 	walkPlanFiltered(n, depth, rows, opts, nil, nil, reg)
@@ -5996,8 +5997,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return quoteLiteral(cash.Out(c)) + "::money"
 			}
 		}
-		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && mayBeRecord(nil, x) {
-			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType) // of a composite type
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
+			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
@@ -6609,6 +6610,20 @@ func integerConstText(c *optimizer.IntegerConst) string {
 	return intConstText(c.Value)
 }
 
+// literalTypeName is format_type_with_typemod for the type of a '...'::type literal.
+func literalTypeName(typ string) string {
+	if elem, isArray := strings.CutSuffix(typ, "[]"); isArray {
+		return literalTypeName(elem) + "[]"
+	}
+	if name, ok := castTypeName(typ, 0); ok {
+		return name
+	}
+	if name := typedLiteralTypeName(typ); name != typ || name == "interval" {
+		return name
+	}
+	return pgQuoteIdent(typ)
+}
+
 // typedLiteralTypeName is format_type's spelling of a typed literal's type
 // where goopg's short name differs (`'…'::timestamp without time zone`).
 func typedLiteralTypeName(t string) string {
@@ -7025,7 +7040,7 @@ func formatTextConcatExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) 
 		}
 		s := formatExprQual(e, reg, qualify)
 		if k != "text" {
-			s = "(" + s + ")::text"
+			s = relabeledText(e, s)
 		}
 		return s
 	}
@@ -7101,7 +7116,7 @@ func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (str
 		}
 		s := formatExprQual(e, reg, qualify)
 		if stringTypeName(e) == "varchar" {
-			s = "(" + s + ")::text"
+			s = relabeledText(e, s)
 		}
 		return s
 	}
@@ -7275,6 +7290,14 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeBE(to)
 	}
 	return operand(x.Left, lt, li), operand(x.Right, rt, ri), true
+}
+
+// relabeledText shows the cast of e, printed as s, to text. A constant is relabeled itself.
+func relabeledText(e optimizer.Expr, s string) string {
+	if lit, ok := e.(*optimizer.TypedStringLit); ok && lit.Type == "varchar" {
+		return quoteLiteral(lit.Value) + "::text"
+	}
+	return "(" + s + ")::text"
 }
 
 // nullConstTypeLabel is format_type's name for a typed NULL Const of t, or
@@ -7971,11 +7994,12 @@ func schemaColumnNames(n optimizer.Node) []string {
 // from the instrumentation table. Loops > 0 means the operator
 // ran at least once. Total time is in milliseconds.
 func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{rel: newExplainNamesSized(n, rtableSize, opts.Verbose), cte: collectCTEHoist(n), hashMemLimit: hashMem}
+	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
+	reg.rel = newExplainNamesOf(n, rtableSize, opts.Verbose, reg.planID)
 	reg.root = n
 	reg.sortStats, reg.sortWorkers = sortStats, sortWorkers
 	reg.memoWorkers = memoWorkers
