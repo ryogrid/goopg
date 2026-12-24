@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -120,6 +121,16 @@ func (c *derivedPullupCandidate) inView() bool {
 		}
 	}
 	return false
+}
+
+// catalog is cat for the relations that the body of c names (ViewCatalog).
+func (c *derivedPullupCandidate) catalog(cat catalog.Catalog) catalog.Catalog {
+	for ; c != nil; c = c.parent {
+		if c.view != nil {
+			cat = ViewCatalog(cat, c.view)
+		}
+	}
+	return cat
 }
 
 // derivedPullupDisabled is the per-call fallback switch: planFromClause
@@ -575,6 +586,10 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 	// way, so a simple subquery or inlinable CTE inside it is flattened too.
 	var expand func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int)
 	expand = func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int) {
+		cat := cat
+		if parent != nil {
+			cat = parent.catalog(cat)
+		}
 		for _, it := range items {
 			src := it
 			var cteEntry *plannedCTE
@@ -727,7 +742,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			bodyBindings = append(bodyBindings, b)
 		}
 		bodyCtx := newResolveContext(bodyBindings, schema, ps)
-		bodyCtx.cat = cat
+		bodyCtx.cat = c.catalog(cat)
 		bodyCtx.rtScope = scope
 		// The body of a view was parsed alone.
 		if !c.inView() {
@@ -967,16 +982,59 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 			ctx.neededColsKnown = false
 		}
 		if ctx.outputColsKnown {
-			for _, e := range r.cols {
-				walkExprTree(e, func(x Expr) {
-					if cr, ok := x.(*ColumnRef); ok {
-						ctx.outputCols[cr.Name] = true
-						ctx.outputCols[neededUnqualKey(cr.Name)] = true
-					}
-				})
+			addPulledOutputNames(r, ctx.outputCols)
+			if !collectPulledSublinkNames(r, ctx.outputCols) {
+				ctx.outputColsKnown = false
 			}
 		}
 	}
+}
+
+// addPulledOutputNames adds the names of the columns that r's outputs read.
+func addPulledOutputNames(r *pulledDerivedRel, dst map[string]bool) {
+	for _, e := range r.cols {
+		walkExprTree(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				dst[cr.Name] = true
+				dst[neededUnqualKey(cr.Name)] = true
+			}
+		})
+	}
+}
+
+// collectPulledSublinkNames adds the names in the sublinks of r's body and of the
+// bodies pulled up into it, which are read above the joins like those of the
+// statement (outputColumnNames).
+func collectPulledSublinkNames(r *pulledDerivedRel, dst map[string]bool) bool {
+	if r.body == nil {
+		return true
+	}
+	names := map[string]bool{}
+	if !collectSublinkOuterNames(r.body.Where, names) {
+		return false
+	}
+	for _, t := range r.body.Targets {
+		if !collectSublinkOuterNames(t.Expr, names) {
+			return false
+		}
+	}
+	for _, it := range r.body.FromExprs {
+		for _, jn := range it.Joins {
+			if !collectSublinkOuterNames(jn.On, names) {
+				return false
+			}
+		}
+	}
+	maps.Copy(dst, names)
+	for _, in := range r.inner {
+		if len(names) > 0 {
+			addPulledOutputNames(in, dst)
+		}
+		if !collectPulledSublinkNames(in, dst) {
+			return false
+		}
+	}
+	return true
 }
 
 // collectPulledColumnNames collects the names of r's body and of the bodies

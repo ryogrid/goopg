@@ -7,8 +7,11 @@ import (
 	"math/rand"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
@@ -79,20 +82,6 @@ func (s *SampleReservoir) Offer(read func() (Row, error)) error {
 	return nil
 }
 
-// treeHasForeignMember reports a foreign table below tbl in its inheritance
-// tree. Only such a tree is sampled as a whole.
-func treeHasForeignMember(ctx *Context, tbl *catalog.Table) bool {
-	if !optimizer.HasForeignServers(ctx.Catalog) {
-		return false
-	}
-	for _, t := range relationTree(ctx, tbl)[1:] {
-		if t.ForeignServerName != "" {
-			return true
-		}
-	}
-	return false
-}
-
 // analyzeRel is analyze_rel for a table that is locked.
 func analyzeRel(ctx *Context, tbl *catalog.Table, verbose bool) error {
 	if tbl.ForeignDroppedColumn {
@@ -116,8 +105,8 @@ func analyzeRel(ctx *Context, tbl *catalog.Table, verbose bool) error {
 			return err
 		}
 	}
-	if treeHasForeignMember(ctx, tbl) {
-		return analyzeForeignTree(ctx, tbl, verbose)
+	if tree := relationTree(ctx, tbl); len(tree) > 1 {
+		return analyzeTree(ctx, tree, verbose)
 	}
 	return nil
 }
@@ -234,27 +223,84 @@ type treeMember struct {
 	pages   uint32
 }
 
-// analyzeForeignTree is do_analyze_rel with inh, for a tree with a foreign
-// member.
-func analyzeForeignTree(ctx *Context, root *catalog.Table, verbose bool) error {
+// analyzeTree is do_analyze_rel with inh: the statistics of the first table of
+// tree with its children.
+func analyzeTree(ctx *Context, tree []*catalog.Table, verbose bool) error {
+	root := tree[0]
+	stats, sampled, err := sampleTree(ctx, tree, verbose)
+	if err != nil || stats == nil {
+		return err
+	}
+	ctx.Catalog.SetTableStats(root, stats)
+	if sampled {
+		_ = persistInhStats(ctx, root, stats)
+	}
+	if root.PartitionMethod != "" {
+		_ = persistRelSize(ctx, root, stats.RowCount, stats.Pages)
+		relStats.resetAnalyzeTriggers(root.OID)
+		relStats.reportAnalyze(root.OID)
+	}
+	return nil
+}
+
+// AnalyzeTreeSampled is AnalyzeRelationSampled for the statistics of tbl with
+// its children. There are none if tbl has no children, if one is a foreign
+// table, which needs a session, or if one is busy.
+func AnalyzeTreeSampled(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table) ([]catalog.ColumnStats, error) {
+	ctx := &Context{Pool: pool, TxnMgr: mgr, Catalog: cat}
+	tree := relationTree(ctx, tbl)
+	if len(tree) == 1 {
+		return nil, nil
+	}
+	for _, t := range tree[1:] {
+		if t.ForeignServerName != "" {
+			return nil, nil
+		}
+		if t.PartitionMethod != "" {
+			continue
+		}
+		rel := cat.RelFileNode(t)
+		release, ok := vacuum.TryLockRelationForVacuum(rel)
+		if !ok {
+			return nil, nil
+		}
+		defer release()
+		if cat.RelFileNode(t) != rel || RelationLockedExclusively(rel.DBOid, t.OID) {
+			return nil, nil
+		}
+	}
+	stats, sampled, err := sampleTree(ctx, tree, false)
+	if err != nil || !sampled {
+		return nil, err
+	}
+	return stats.InhColumns, nil
+}
+
+// sampleTree gives the statistics of the first table of tree new values for the
+// tree. Those of the columns stay as they are without a row (sampled).
+func sampleTree(ctx *Context, tree []*catalog.Table, verbose bool) (stats *catalog.TableStats, sampled bool, err error) {
+	root := tree[0]
 	analyzeInfo(ctx, verbose, "analyzing \"%s\" inheritance tree", schemaQualify(root.QualifiedName()))
 	var members []treeMember
 	var totalPages float64
-	for _, t := range relationTree(ctx, root) {
+	for _, t := range tree {
 		if t.PartitionMethod != "" || t.Temp && t.TempOwner != "" && t.TempOwner != sessionTempOwner(ctx) {
 			continue
 		}
 		rel := ctx.Catalog.RelFileNode(t)
 		if t != root {
-			if err := ctx.acquireRelLockMaybeTransient(rel, lmgr.AccessShareLock); err != nil {
-				return err
+			// ANALYZE of several tables ends a transaction after each, and with it
+			// these locks.
+			if err := ctx.acquireRelLockHeld(rel, lmgr.AccessShareLock); err != nil {
+				return nil, false, err
 			}
+			defer ctx.releaseStatementRelLock(rel, lmgr.AccessShareLock)
 		}
 		m := treeMember{tbl: t}
 		if t.ForeignServerName != "" {
 			var err error
 			if m.acquire, m.pages, err = foreignAcquireFunc(ctx, t); err != nil {
-				return err
+				return nil, false, err
 			}
 			if m.acquire == nil {
 				continue
@@ -262,7 +308,7 @@ func analyzeForeignTree(ctx *Context, root *catalog.Table, verbose bool) error {
 		} else {
 			n, err := ctx.Pool.NBlocks(rel)
 			if err != nil {
-				return err
+				return nil, false, err
 			}
 			m.pages, m.acquire = uint32(n), acquireLocalSample
 		}
@@ -271,7 +317,7 @@ func analyzeForeignTree(ctx *Context, root *catalog.Table, verbose bool) error {
 	}
 	if len(members) == 0 {
 		analyzeInfo(ctx, verbose, "skipping analyze of \"%s\" inheritance tree --- this inheritance tree contains no analyzable child tables", schemaQualify(root.QualifiedName()))
-		return nil
+		return nil, false, nil
 	}
 
 	target, rng := foreignSampleSettings(ctx, root)
@@ -290,14 +336,14 @@ func analyzeForeignTree(ctx *Context, root *catalog.Table, verbose bool) error {
 		sample := newSampleReservoir(n, rng)
 		memberRows, err := m.acquire(ctx, m.tbl, sample)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		analyzeInfo(ctx, verbose && m.tbl.ForeignServerName != "", "\"%s\": table contains %.0f rows, %d rows in sample", m.tbl.Name, memberRows, sample.Len())
 		rows = append(rows, convertToParentRows(root, m.tbl, sample.rows)...)
 		totalRows += memberRows
 	}
 
-	stats := &catalog.TableStats{}
+	stats = &catalog.TableStats{}
 	if root.Stats != nil {
 		cp := *root.Stats
 		stats = &cp
@@ -308,16 +354,7 @@ func analyzeForeignTree(ctx *Context, root *catalog.Table, verbose bool) error {
 	if len(rows) > 0 {
 		stats.InhColumns = computeSampleStats(root, rows, target, int64(totalRows), true, ctx)
 	}
-	ctx.Catalog.SetTableStats(root, stats)
-	if len(rows) > 0 {
-		_ = persistInhStats(ctx, root, stats)
-	}
-	if root.PartitionMethod != "" {
-		_ = persistRelSize(ctx, root, stats.RowCount, stats.Pages)
-		relStats.resetAnalyzeTriggers(root.OID)
-		relStats.reportAnalyze(root.OID)
-	}
-	return nil
+	return stats, len(rows) > 0, nil
 }
 
 // acquireLocalSample is acquire_sample_rows for a member of a tree.

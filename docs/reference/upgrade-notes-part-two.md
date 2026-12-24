@@ -656,6 +656,17 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
+Two more gave wrong rows whenever a statement had a certain form:
+
+- `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
+  the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
+  rows of the table.
+- A list of column aliases that uses the name of another column of the table, as in
+  `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
+  an `UPDATE` through a view of this form could change the wrong column.
+
+Look for such statements in applications and views, and check what they have written.
+
 ## DDL waits for open transactions
 
 `DROP TABLE`, `CREATE INDEX`, `TRUNCATE` and the like now take PostgreSQL's locks outside

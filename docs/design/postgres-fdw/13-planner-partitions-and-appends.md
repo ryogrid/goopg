@@ -481,6 +481,17 @@ goopg stores virtual generated columns, with the value of the table that has the
 
 Known difference: `attinhcount` of a column that a child defines too is 0.
 
+## 13. Statistics of a tree
+
+`ANALYZE` took the statistics of a tree (`pg_statistic.stainherit`) only if it had a foreign member, and the planner read none: a scan of a partitioned table had no statistics, one of an inheritance parent those of the parent's own rows.
+
+- `analyzeRel` samples every table with children a second time with them (`analyzeTree`, `acquire_inherited_sample_rows`). A partitioned table is a target like any other. A named table brings its inheritance children too (`childTargets`, `expand_vacuum_rel`), for VACUUM as well. Without a row the old statistics stay.
+- The planner reads `InhColumns`, and nothing else, for a relation that is scanned with its children (`inheritedStats`; `rte->inh` in `examine_simple_variable`), also when pruning leaves one member. The members use their own. `rel->tuples` is the sum over the members.
+- The joins of partitionwise join are estimated with the statistics of the two partitions (`withStatisticsOf`), and an equality between columns of one relation with DEFAULT_EQ_SEL, as eqsel does.
+- Autovacuum takes them for an inheritance parent that it analyzes, unless a child is foreign or busy; like its other statistics they are not in `pg_statistic`. As in PostgreSQL it does not analyze partitioned tables.
+- With these estimates a plan over the whole tables can be cheaper than the partitionwise join. PostgreSQL drops the other paths of a partitioned top relation (`apply_scanjoin_target_to_paths`), so it takes the partitionwise one; that is left to P17-11.
+- Not done: extended statistics of a tree (`stxdinherit`) are neither built nor used; ANALYZE and VACUUM do not know `ONLY`'s effect on the list of children.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. Each is one commit or a few. "Up" is the upstream list (loopback and remote), line numbers as there. A line that also has the reason `output`, `unique` or `columns`
@@ -505,6 +516,7 @@ disappears only when that area is done too; the reason named here is then remove
 | P17-12 | Partitionwise aggregation, full and partial (§9) | P17-11 | L | `groupingpaths.go`, `partialaggpaths.go`, `foreignupper.go`, executor of Finalize, `dispatch.go` | regress `partition_aggregate`; results equal with the setting off and on | up 3343, 3348, 3354, 3359, 3980, 3987 (`partitionwise`); TODO P9/P10: partitionwise |
 | P17-13 | Optional: `partition_bounds_merge`; `predtest` for partial indexes (§5, §8) | P17-6, P17-11 | L | `partition/merge.go`, `predicate_implication.go`, `pathbitmapor.go` | regress `partition_join` (advanced part); plan gates | none |
 | P17-20 | Constraints of a new table are kept as written and applied in PostgreSQL's order: `PARTITION OF` with NO INHERIT, keys, REFERENCES and EXCLUDE; foreign keys of a partition for rows through its parent; columns merged with those of INHERITS parents (§12) | – | M | `parser/column_constraints.go`, `create_table_build.go`, `executor/table_constraints.go`, `ri_event.go`, `operators_ddl.go` | `TestPort_TableScripts`, `TestConstraintsSurviveRestart` | – |
+| P17-22 | Statistics of partitioned tables and inheritance trees (§13) | – | M | `executor/foreign_analyze.go`, `operators_analyze.go`, `operators_vacuum.go`, `optimizer/inheritedstats.go` | `TestPort_TableScripts`, `TestAnalyzeTreeSampled`; isolation `vacuum-*` | – |
 
 The order is that of the waves in document 15 §5.
 Lines 3343 and 3354 also need PostgreSQL's choice between sorted and hashed grouping over ordered foreign paths; recheck them after P17-7.
