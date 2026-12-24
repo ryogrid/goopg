@@ -543,6 +543,21 @@ func costAgg(cp costParams, strategy AggStrategy, inputRows, inputStartup, input
 		legacyAggCosts(cp, nAggs))
 }
 
+// costAggNode is costAggClause for one of the arms of agg. A GROUP BY of
+// constants only (GroupedNoKeys) goes through the arms of the plain aggregate,
+// but PostgreSQL has AGG_SORTED with no columns there, or a Group without
+// aggregates: the group starts with its first row. Serial, partial and finalize
+// arms have to agree, or one of them wins by its startup cost alone.
+func costAggNode(cp costParams, agg *Aggregate, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, inWidth int, ac aggCosts) Cost {
+	if agg.GroupedNoKeys && numGroupCols == 0 {
+		if len(agg.Aggs) == 0 {
+			return Cost{Startup: inputStartup, Total: inputTotal}
+		}
+		strategy = AggStrategySorted
+	}
+	return costAggClause(cp, strategy, inputRows, inputStartup, inputTotal, numGroupCols, numGroups, len(agg.Aggs), inWidth, ac)
+}
+
 // costAggClause is cost_agg (costsize.c) over the AggClauseCosts that
 // get_agg_clause_costs computed for the node's split mode (aggClauseCosts,
 // M0146-0221). costAgg prices every aggregate at one cpu_operator_cost per
