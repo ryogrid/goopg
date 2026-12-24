@@ -254,3 +254,26 @@ select t1.id from fjc_p1 t1 where (select count(*) from fjc_p1 t5, lateral (sele
   3
 (1 row)
 
+-- The target of a change below an Incremental Sort.
+set enable_hashjoin = off;
+SET
+begin; with d as (delete from fjc_p t1 using fjc_p t2 where not exists (select from fjc_p t3 where t1.id = t3.id and t3.s = t2.s) and t1.id = t2.id returning t1.id, t2.w) select * from d order by 1; rollback;
+BEGIN
+ id | w 
+----+---
+  3 |  
+(1 row)
+
+ROLLBACK
+begin; with d as (update fjc_p t1 set w = 7 from fjc_p t2 where not exists (select from fjc_p t3 where t1.id = t3.id and t3.v = t2.w) and t1.id = t2.id returning t1.id, t2.w) select * from d order by 1; rollback;
+BEGIN
+ id | w 
+----+---
+  1 | 2
+  2 | 2
+  3 |  
+  6 | 6
+  7 | 1
+(5 rows)
+
+ROLLBACK

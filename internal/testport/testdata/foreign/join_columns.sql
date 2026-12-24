@@ -38,3 +38,7 @@ begin; update fjc_p t1 set w = 9 from fjc_l t2 where t1.id = t1.v and t1.id = t2
 begin; delete from fjc_p1 t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;
 -- A subquery in a condition that is sent as a parameter has scans to plan, too.
 select t1.id from fjc_p1 t1 where (select count(*) from fjc_p1 t5, lateral (select count(*) as k from fjc_p1 t7 where t5.id is null) t6) = t1.id;
+-- The target of a change below an Incremental Sort.
+set enable_hashjoin = off;
+begin; with d as (delete from fjc_p t1 using fjc_p t2 where not exists (select from fjc_p t3 where t1.id = t3.id and t3.s = t2.s) and t1.id = t2.id returning t1.id, t2.w) select * from d order by 1; rollback;
+begin; with d as (update fjc_p t1 set w = 7 from fjc_p t2 where not exists (select from fjc_p t3 where t1.id = t3.id and t3.v = t2.w) and t1.id = t2.id returning t1.id, t2.w) select * from d order by 1; rollback;
