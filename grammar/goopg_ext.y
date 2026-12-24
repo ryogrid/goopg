@@ -2087,10 +2087,7 @@ call_stmt:
 
    Legacy is the parity target and is NARROWER than gram.y in several places,
    so the grammar is deliberately narrowed to match rather than widened to
-   upstream: a cursor may carry only [NO] SCROLL
-   before CURSOR (not BINARY / INSENSITIVE / ASENSITIVE), CLUSTER takes no
-   parenthesised option list, and MOVE is parsed-and-discarded as a
-   CompatNoopStmt with an empty body.
+   upstream: CLUSTER takes no parenthesised option list.
    ========================================================================= */
 
 savepoint_stmt:
@@ -2147,34 +2144,31 @@ close_stmt:
 		CLOSE ColId              { $$ = NewCloseStmt($<p>1, $2) }
 	| CLOSE ALL                  { $$ = NewCloseStmt($<p>1, "") }
 
-/* DECLARE name [NO] SCROLL CURSOR [WITH|WITHOUT HOLD] FOR <stmt>. gram.y also
-   accepts BINARY / INSENSITIVE / ASENSITIVE here; legacy rejects all three
-   ("expected CURSOR"), so they stay rejected. */
 /* The body is SelectStmt, not `stmt`: legacy's DECLARE calls parseSelect, and
    routing it through `stmt` would run intoWrap over it — turning
    `DECLARE c CURSOR FOR SELECT 1 INTO t` into a CREATE TABLE instead of the
    error legacy raises. */
 declare_stmt:
-		DECLARE ColId opt_cursor_scroll CURSOR opt_cursor_hold FOR SelectStmt
+		DECLARE ColId cursor_options CURSOR opt_cursor_hold FOR SelectStmt
 			{
 				sel, _ := $7.(*SelectStmt)
 				checkStrayInto(yylex, sel, "SELECT ... INTO is not allowed here", false)
-				$$ = NewDeclareCursorStmt($<p>1, $2, $7)
+				$$ = NewDeclareCursorStmt($<p>1, $2, CursorOptions($3|$5), $7)
 			}
 
-opt_cursor_scroll:
-		/* empty */   { }
-	| SCROLL          { }
-	| NO SCROLL       { }
+cursor_options:
+		/* empty */                  { $$ = 0 }
+	| cursor_options NO SCROLL       { $$ = $1 | int64(CursorNoScroll) }
+	| cursor_options SCROLL          { $$ = $1 | int64(CursorScroll) }
+	| cursor_options BINARY          { $$ = $1 | int64(CursorBinary) }
+	| cursor_options ASENSITIVE      { $$ = $1 | int64(CursorAsensitive) }
+	| cursor_options INSENSITIVE     { $$ = $1 | int64(CursorInsensitive) }
 
 opt_cursor_hold:
-		/* empty */       { }
-	| WITH HOLD           { }
-	| WITHOUT HOLD        { }
+		/* empty */       { $$ = 0 }
+	| WITH HOLD           { $$ = int64(CursorHold) }
+	| WITHOUT HOLD        { $$ = 0 }
 
-/* FETCH's direction and count collapse into (Count, Forward): ALL is -1, a
-   bare cursor is 1, and the backward directions only flip Forward — PRIOR and
-   LAST are Count=1 backward, exactly as parser.go records them. */
 fetch_stmt:
 		FETCH fetch_arg          { $$ = fetchStmt($<p>1, $2, false) }
 	| MOVE fetch_arg             { $$ = fetchStmt($<p>1, $2, true) }
@@ -2184,24 +2178,24 @@ fetch_arg:
 	   sharing the optional cursor_from used below: an EMPTY nonterminal here
 	   would reduce right after FETCH and decide before the direction word is
 	   visible — 16 extra shift/reduce conflicts. */
-		cursor_ref                                   { $$ = &fetchSpec{count: 1, forward: true, name: $1} }
-	| FROM cursor_ref                                { $$ = &fetchSpec{count: 1, forward: true, name: $2} }
-	| IN_P cursor_ref                                { $$ = &fetchSpec{count: 1, forward: true, name: $2} }
-	| ALL cursor_from cursor_ref                     { $$ = &fetchSpec{count: -1, forward: true, name: $3} }
-	| signed_iconst cursor_from cursor_ref           { $$ = &fetchSpec{count: $1, forward: true, name: $3} }
-	| NEXT cursor_from cursor_ref                    { $$ = &fetchSpec{count: 1, forward: true, name: $3} }
-	| PRIOR cursor_from cursor_ref                   { $$ = &fetchSpec{count: 1, forward: false, name: $3} }
-	| FIRST_P cursor_from cursor_ref                 { $$ = &fetchSpec{count: 1, forward: true, name: $3} }
-	| LAST_P cursor_from cursor_ref                  { $$ = &fetchSpec{count: 1, forward: false, name: $3} }
-	| ABSOLUTE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| RELATIVE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| FORWARD fetch_count cursor_from cursor_ref     { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| BACKWARD fetch_count cursor_from cursor_ref    { $$ = &fetchSpec{count: $2, forward: false, name: $4} }
+		cursor_ref                                   { $$ = &fetchSpec{FetchForward, 1, $1} }
+	| FROM cursor_ref                                { $$ = &fetchSpec{FetchForward, 1, $2} }
+	| IN_P cursor_ref                                { $$ = &fetchSpec{FetchForward, 1, $2} }
+	| ALL cursor_from cursor_ref                     { $$ = &fetchSpec{FetchForward, FetchAll, $3} }
+	| signed_iconst cursor_from cursor_ref           { $$ = &fetchSpec{FetchForward, $1, $3} }
+	| NEXT cursor_from cursor_ref                    { $$ = &fetchSpec{FetchForward, 1, $3} }
+	| PRIOR cursor_from cursor_ref                   { $$ = &fetchSpec{FetchBackward, 1, $3} }
+	| FIRST_P cursor_from cursor_ref                 { $$ = &fetchSpec{FetchAbsolute, 1, $3} }
+	| LAST_P cursor_from cursor_ref                  { $$ = &fetchSpec{FetchAbsolute, -1, $3} }
+	| ABSOLUTE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{FetchAbsolute, $2, $4} }
+	| RELATIVE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{FetchRelative, $2, $4} }
+	| FORWARD fetch_count cursor_from cursor_ref     { $$ = &fetchSpec{FetchForward, $2, $4} }
+	| BACKWARD fetch_count cursor_from cursor_ref    { $$ = &fetchSpec{FetchBackward, $2, $4} }
 
 fetch_count:
 		/* empty */      { $$ = int64(1) }
 	| signed_iconst      { $$ = $1 }
-	| ALL                { $$ = int64(-1) }
+	| ALL                { $$ = int64(FetchAll) }
 
 cursor_from:
 		/* empty */   { }
