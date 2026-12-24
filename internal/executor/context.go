@@ -179,6 +179,10 @@ type Context struct {
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
+
+	// inImageTypes holds the results of inOperandImageType.
+	inImageTypes map[*optimizer.InExpr]inImage
+
 	// inListPlanMeta holds each subquery IN's per-item comparison metadata
 	// (inListItemsEval): uniform across the items, so it is built once and
 	// resliced per row instead of allocated at the subquery's result size

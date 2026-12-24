@@ -9795,8 +9795,8 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	}
 	var imageType catalog.Type
 	imaged := false
-	if operand.Kind == KindString && !isTextColumn(x.Operand) && (x.Plan != nil || !mayBeRecord(ctx, x.Operand)) {
-		imageType, imaged = inImageType(x) // recordInList compares the records of a list
+	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+		imageType, imaged = inOperandImageType(ctx, x)
 	}
 	if imaged {
 		operand = keyImage(ctx, imageType, operand)
