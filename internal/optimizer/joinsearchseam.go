@@ -2798,38 +2798,14 @@ func chainCarriesLateral(n Node) bool {
 // `buildInitialRels`). Resolving the clauses early instead is not a free
 // reordering: `resolveExpr` on a `LIMIT (SELECT …)` plans a subquery, and doing
 // that twice would plan it twice. So the clause is read at the PARSE level and
-// only a literal is treated as known.
-//
-// That is upstream's own division, one const-fold short of it: PG runs
-// `estimate_expression_value` first, so `LIMIT 5 + 5` and a bound `LIMIT $1`
-// are constants to PG and are the 10 % punt here — the same gap
-// `limitClauseEstimate` already carries (ledger row 2026-08-05), now reachable
-// from production rather than only from a test.
-func searchTupleFraction(limit, offset parser.Expr) float64 {
-	l, o := limitParseConst(limit), limitParseConst(offset)
+// only constants are treated as known (limitParseConst).
+func searchTupleFraction(limit, offset parser.Expr, cat catalog.Catalog) float64 {
+	l, o := limitParseConst(limit, cat), limitParseConst(offset, cat)
 	if l == nil && o == nil {
 		return 0
 	}
 	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, 0)
 	return tf
-}
-
-// limitParseConst renders an unresolved LIMIT/OFFSET clause as the resolved
-// node `limitClauseEstimate` reads: nil for an absent clause, the literal for a
-// constant one, and a `*ParamRef` — which `constInt` declines — for anything
-// else, so a present-but-unknown clause takes the 10 % punt rather than reading
-// as absent.
-func limitParseConst(p parser.Expr) Expr {
-	if p == nil {
-		return nil
-	}
-	if _, isNull := p.(*parser.NullConst); isNull {
-		return &NullConst{}
-	}
-	if ic, isInt := p.(*parser.IntegerConst); isInt {
-		return &IntegerConst{Value: ic.Value}
-	}
-	return &ParamRef{}
 }
 
 // seamLeafBinding builds the `rangeBinding` for a seam leaf that the pull-up

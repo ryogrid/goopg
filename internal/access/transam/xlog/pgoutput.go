@@ -1020,27 +1020,28 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 			return nil, 0, fmt.Errorf("timestamp: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		ts := pgoPhysEpoch().Add(time.Duration(micros) * time.Microsecond)
-		return []byte(ts.UTC().Format("2006-01-02 15:04:05.000000")), 8, nil
+		if t.Name == "timestamptz" { // the zone of the subscriber can be another
+			return []byte(datetime.FormatTimestampTZUTC(micros)), 8, nil
+		}
+		return []byte(datetime.FormatTimestamp(micros)), 8, nil
 	case "date":
 		if len(data) < 4 {
 			return nil, 0, fmt.Errorf("date: short read")
 		}
 		days := int32(binary.LittleEndian.Uint32(data[:4]))
-		ts := pgoPhysEpoch().AddDate(0, 0, int(days))
-		return []byte(ts.UTC().Format("2006-01-02 15:04:05.000000")), 4, nil
+		return []byte(datetime.FormatDate(days)), 4, nil
 	case "time":
 		if len(data) < 8 {
 			return nil, 0, fmt.Errorf("time: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		return []byte(time.UnixMicro(micros).UTC().Format("15:04:05.000000")), 8, nil
+		return []byte(datetime.FormatTime(micros)), 8, nil
 	case "timetz":
 		if len(data) < 12 {
 			return nil, 0, fmt.Errorf("timetz: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		return []byte(time.UnixMicro(micros).UTC().Format("15:04:05.000000")), 12, nil
+		return []byte(datetime.FormatTimeTZ(micros, int32(binary.LittleEndian.Uint32(data[8:12])))), 12, nil
 	case "interval":
 		// Sibling of executor.encodeValuePG's "interval" arm: PG's fixed
 		// 16-byte {time int64, day int32, month int32}. Before interval columns

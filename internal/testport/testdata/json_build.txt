@@ -1,0 +1,73 @@
+{}|[]|{}|[]
+{"a" : 1, "b" : [1,null], "c" : null, "d" : 1.50, "e" : true, "f" : "x\"y"}
+{"a": 2, "b": [1, null], "c": null, "d": 1.50, "e": true, "f": "x\"y", "bb": "NaN"}
+["a", 1, "b", 1.2, 1.2, true, null, {"f1":1,"f2":2}, {"a": [1 , 2]}, "2020-01-01T10:00:00", "2020-01-02", "1 day", "\\x01"]
+["a", 1, "b", 1.2, 1.2, true, null, {"f1": 1, "f2": 2}, {"a": [1, 2]}, "2020-01-01T10:00:00", "2020-01-02", "1 day"]
+{"1" : 2, "1.5" : 3, "true" : 4, "2020-01-01" : 5}
+{"1": 2, "1.5": 3, "true": 4, "2020-01-01": 5}
+ERROR:  argument list must have even number of elements
+HINT:  The arguments of json_build_object() must consist of alternating keys and values.
+ERROR:  argument list must have even number of elements
+HINT:  The arguments of jsonb_build_object() must consist of alternating keys and values.
+ERROR:  null value not allowed for object key
+ERROR:  argument 3: key must not be null
+ERROR:  key value must be scalar, not array, composite, or json
+ERROR:  key value must be scalar, not array, composite, or json
+ERROR:  key value must be scalar, not array, composite, or json
+{"a" : "b", "c" : "d"}|[1, 2, 3, null]|[]
+{"a": "b", "c": null}|["a", null]|{}
+|
+ERROR:  null value not allowed for object key
+ERROR:  argument 3: key must not be null
+ERROR:  argument list must have even number of elements
+HINT:  The arguments of json_build_object() must consist of alternating keys and values.
+ERROR:  VARIADIC argument must be an array
+LINE 1: select json_build_array(variadic 1);
+                                         ^
+ERROR:  VARIADIC argument must be an array
+LINE 1: select json_build_array(variadic 'a');
+                                         ^
+ERROR:  VARIADIC argument must be an array
+LINE 1: select json_build_array(variadic null);
+                                         ^
+ERROR:  function json_build_array(integer, integer[]) does not exist
+LINE 1: select json_build_array(1, variadic array[1]);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+["2020-01-01"]|{"2020-01-01T01:00:00" : "2020-01-02T01:00:00"}
+{"k" : "a", "v" : [1.5,null], "j" : {"x": 1}, "t" : {"g":1,"k":"a","v":[1.5,null],"j":{"x": 1}}}
+{"k" : "b", "v" : null, "j" : [], "t" : {"g":1,"k":"b","v":null,"j":[]}}
+{"k" : null, "v" : [], "j" : null, "t" : {"g":2,"k":null,"v":[],"j":null}}
+{"j": {"x": 1}, "k": "a", "t": {"g": 1, "j": {"x": 1}, "k": "a", "v": [1.5, null]}, "v": [1.5, null]}
+{"j": [], "k": "b", "t": {"g": 1, "j": [], "k": "b", "v": null}, "v": null}
+{"j": null, "k": null, "t": {"g": 2, "j": null, "k": null, "v": []}, "v": []}
+1|{"n" : 2, "l" : ["a","b"], "g" : 1}
+2|{"n" : 1, "l" : [null], "g" : 2}
+1|{"l": [{"k": "a"}, {"k": "b"}], "n": 2}
+2|{"l": [{"k": null}], "n": 1}
+ERROR:  function jsonb_build_array(integer, bigint, integer[]) does not exist
+LINE 1: select jsonb_build_array(g, row_number() over (order by g, k...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+[1, 1]
+[1, 2]
+[2, 3]
+[1, 2]
+[2, 1]
+json|jsonb
+{"a": 1, "b": 2}|t|1
+{"a" : 1, "b" : "a"}|[1, 1]
+{"a" : 1, "b" : "b"}|[1, 1]
+{"a" : 2, "b" : null}|[2, 1]
+o|jsonb
+a|json
+ERROR:  functions in index expression must be marked IMMUTABLE
+{"n": 3}
+{"z" : 1}
+Seq Scan on public.t
+  Output: json_build_object('a', g)
+[1, [1]]
+[{"a":1,"b":"x"}, [{"a":1,"b":"x"}]]|{"c" : null}
+[1, 2]
+["a"]
+["b"]

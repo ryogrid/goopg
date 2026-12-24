@@ -5117,6 +5117,16 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	base := strings.TrimSuffix(name, "extended")
 	switch base {
+	case "hashtid":
+		tid, err := ParseTID(v.StringValue())
+		if err != nil {
+			return Datum{}, err
+		}
+		h := hashTID(tid, seed)
+		if !extended {
+			h = uint64(int32(uint32(h)))
+		}
+		return NewIntDatum(int64(h)), nil
 	case "hashint2":
 		if v.Kind != KindInt {
 			return typeErr()
@@ -15761,6 +15771,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalJSONRow(x, slot, ctx, false)
 	case "to_json", "to_jsonb", "row_to_json", "array_to_json":
 		return evalToJSON(name, x, slot, ctx)
+	case "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object":
+		return evalJSONBuild(name, x, slot, ctx)
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /
@@ -18336,7 +18348,8 @@ case "pg_char_to_encoding":
 		"hashint8", "hashint8extended", "hashoid", "hashoidextended",
 		"hashchar", "hashcharextended", "hashfloat4", "hashfloat4extended",
 		"hashfloat8", "hashfloat8extended", "hashname", "hashnameextended",
-		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended":
+		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended",
+		"hashtid", "hashtidextended":
 		return evalHashFunc(name, x, slot, ctx)
 	}
 

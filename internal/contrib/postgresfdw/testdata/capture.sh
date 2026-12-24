@@ -35,7 +35,7 @@ psql -d postgres -c "DROP DATABASE IF EXISTS $DB" -c "CREATE DATABASE $DB" \
 		-e "s/^);/) SERVER s OPTIONS (schema_name 'S 1', table_name 'T 1');/" schema.sql
 	cat <<'SQL'
 ALTER EXTENSION postgres_fdw ADD OPERATOR === (int, int);
-SELECT format('ALTER EXTENSION postgres_fdw ADD FUNCTION %s', oid::regprocedure) FROM pg_proc WHERE proname LIKE '%\_ext' \gexec
+SELECT format('ALTER EXTENSION postgres_fdw ADD %s %s', CASE prokind WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END, oid::regprocedure) FROM pg_proc WHERE proname LIKE '%\_ext' \gexec
 CREATE FUNCTION remote(q text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE j json; p json;
 BEGIN

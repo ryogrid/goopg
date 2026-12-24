@@ -1,6 +1,11 @@
 package optimizer
 
 import (
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -224,21 +229,21 @@ func preprocessLimit(lim *Limit, tupleFraction float64) (float64, limitEstimates
 // it be 0 would read as "no clause"), while a negative OFFSET is treated as
 // absent, which is also what the executor does with it.
 //
-// goopg reads the resolved expression directly where upstream calls
-// `estimate_expression_value`, which additionally CONST-FOLDS: `LIMIT 5 + 5`
-// and a bound `LIMIT $1` are constants to PG and are the 10% punt here (ledger
-// row 2026-08-05).
+// limitConstant is the part of `estimate_expression_value` that clauses need:
+// `LIMIT 5 + 5` and postgres_fdw's `LIMIT 10::bigint` are constants. A bound
+// `LIMIT $1` is one to PG as well, and the 10% punt here (ledger row
+// 2026-08-05).
 func limitClauseEstimate(e Expr, isCount bool) int64 {
 	if e == nil {
 		return 0
 	}
-	if _, isNull := e.(*NullConst); isNull {
-		// LIMIT ALL, and a null OFFSET, which the executor also ignores.
-		return 0
-	}
-	v, ok := constInt(e)
+	v, isNull, ok := limitConstant(e)
 	if !ok {
 		return -1
+	}
+	if isNull {
+		// LIMIT ALL, and a null OFFSET, which the executor also ignores.
+		return 0
 	}
 	if isCount {
 		if v <= 0 {
@@ -250,6 +255,74 @@ func limitClauseEstimate(e Expr, isCount bool) int64 {
 		return 0
 	}
 	return v
+}
+
+// limitConstant is the value of a clause that has only constants in it.
+func limitConstant(e Expr) (v int64, isNull, ok bool) {
+	e = FoldConstants(e)
+	if v, ok := constInt(e); ok {
+		return v, false, true
+	}
+	if _, null := e.(*NullConst); null {
+		return 0, true, true
+	}
+	cast, isCast := e.(*CastExpr)
+	if !isCast || !limitNumberType(cast.TargetType) {
+		return 0, false, false
+	}
+	var text string
+	if c, isNum := cast.Operand.(*NumericConst); isNum {
+		text = c.Value
+	} else if c, isString := cast.Operand.(*StringConst); isString {
+		text = c.Value
+	} else {
+		return limitConstant(cast.Operand)
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.Abs(f) >= math.MaxInt64 {
+		return 0, false, false
+	}
+	return int64(math.Round(f)), false, true
+}
+
+func limitNumberType(name string) bool {
+	switch commonTypeCanonical(name) {
+	case "int2", "int4", "int8", "numeric", "float4", "float8":
+		return true
+	}
+	return false
+}
+
+// limitParseConst is limitConstant for a clause that is not resolved yet: nil
+// for an absent one, and a *ParamRef, which limitConstant declines, for one
+// that is not constant. Only numbers and their operators and casts, and the
+// parameters of a custom plan, are resolved, which needs no subplan.
+func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
+	if p == nil {
+		return nil
+	}
+	var simple func(e parser.Expr) bool
+	simple = func(e parser.Expr) bool {
+		switch x := e.(type) {
+		case *parser.IntegerConst, *parser.NullConst, *parser.NumericConst, *parser.StringConst:
+			return true
+		case *parser.ParamRef:
+			return paramValue(cat, x.Number) != nil
+		case *parser.CastExpr:
+			return simple(x.Operand) && limitNumberType(x.Type.Name)
+		case *parser.UnaryOp:
+			return simple(x.Operand)
+		case *parser.BinaryOp:
+			return simple(x.Left) && simple(x.Right)
+		}
+		return false
+	}
+	if simple(p) {
+		if e, err := resolveLimit(p, &resolveContext{}, cat, "LIMIT"); err == nil {
+			return e
+		}
+	}
+	return &ParamRef{}
 }
 
 // limitTuplesFromEstimates is the absolute half of `preprocess_limit`'s
@@ -287,43 +360,16 @@ func limitTuplesFromEstimates(count, offset int64, withTies bool) float64 {
 // limitTuplesForOrderedSort resolves the statement's LIMIT/OFFSET against
 // the FROM-clause context and returns the `limit_tuples` bound C-13b hands
 // the ORDERED upper rel, or -1. Resolution here mirrors the `*Limit` build
-// below (same `resolveExpr`, same `limitClauseEstimate` states: 0 absent,
-// positive estimate, -1 present-but-not-constant); on a resolution error it
-// returns -1 and the later build raises the error itself.
-func limitTuplesForOrderedSort(s *parser.SelectStmt, ctx *resolveContext) float64 {
+// below (same `limitClauseEstimate` states: 0 absent, positive estimate, -1
+// present-but-not-constant); on a resolution error it returns -1 and the later
+// build raises the error itself.
+func limitTuplesForOrderedSort(s *parser.SelectStmt, cat catalog.Catalog) float64 {
 	if s == nil || s.WithTies || len(s.DistinctOn) > 0 {
 		return -1
 	}
-	var count, offset int64
-	if s.Limit != nil {
-		count = limitBoundClause(s.Limit, ctx, true)
-	}
-	if s.Offset != nil {
-		offset = limitBoundClause(s.Offset, ctx, false)
-	}
+	count := limitClauseEstimate(limitParseConst(s.Limit, cat), true)
+	offset := limitClauseEstimate(limitParseConst(s.Offset, cat), false)
 	return limitTuplesFromEstimates(count, offset, false)
-}
-
-// limitBoundClause estimates one LIMIT/OFFSET clause for the bound. Only
-// bare literals (`*parser.IntegerConst`, `*parser.NullConst`) are resolved:
-// they resolve without touching subqueries or CTE references, while
-// anything else — a `LIMIT (SELECT …)`, a parameter, a column — would plan
-// or probe real work only to be discarded here (the `*Limit` build resolves
-// it again below). Skipping resolution is outcome-identical: goopg does not
-// const-fold LIMIT expressions (ledger 2026-08-05) and `constInt` accepts
-// only `*IntegerConst`, so every non-literal estimates as present-but-not-
-// constant (-1) through the resolver too.
-func limitBoundClause(e parser.Expr, ctx *resolveContext, isCount bool) int64 {
-	switch e.(type) {
-	case *parser.IntegerConst, *parser.NullConst:
-		r, err := resolveExpr(e, ctx)
-		if err != nil {
-			return -1
-		}
-		return limitClauseEstimate(r, isCount)
-	default:
-		return -1
-	}
 }
 
 // compareFractionalPathCosts is `compare_fractional_path_costs`

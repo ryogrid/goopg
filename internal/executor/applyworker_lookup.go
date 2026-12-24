@@ -23,6 +23,7 @@ package executor
 // several identical rows removed all of them and inserted one back.
 
 import (
+	"slices"
 	"sort"
 
 	"golang.org/x/text/collate"
@@ -128,12 +129,54 @@ func applyFindTupleSkip(ctx *Context, rel storage.RelFileNode, tbl *catalog.Tabl
 // index entry (_bt_check_unique), which counts no scan.
 func applyFindTupleOpts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, skip *storage.ItemPointer, countScan bool) (*applyFoundTuple, error) {
 	colls := nondeterministicCollators(ctx, cols)
+	keyRow = applyStoredForm(ctx, cols, keyRow)
 	if idx != nil && tbl != nil {
 		if found, used, err := applyFindTupleByIndex(ctx, rel, tbl, cols, keyRow, idx, colls, skip, countScan); used || err != nil {
 			return found, err
 		}
 	}
 	return applyFindTupleSeq(ctx, rel, cols, keyRow, colls, skip)
+}
+
+// applyStoredForm returns keyRow with its values as a scan gives them: what
+// arrives is the text of most types.
+func applyStoredForm(ctx *Context, cols []catalog.Column, keyRow Row) Row {
+	out := slices.Clone(keyRow)
+	for i, d := range out {
+		if i >= len(cols) || d.Kind != KindString {
+			continue
+		}
+		enc, err := encodeValuePGCtx(cols[i].Type, d, ctx, 0)
+		if err != nil {
+			continue
+		}
+		if v, _, err := decodePhysicalPGValueMctx(cols[i].Type, enc, nil); err == nil {
+			out[i] = v
+		}
+	}
+	return out
+}
+
+// applyRowMatches is rowMatchesKeyCollated for a stored row, whose out-of-line
+// values are read only if the rest matches. The row that matches has them.
+func applyRowMatches(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row, keyRow Row, colls []*collate.Collator) (Row, bool, error) {
+	if !needsDetoast(row) {
+		return row, rowMatchesKeyCollated(row, keyRow, colls), nil
+	}
+	inline := slices.Clone(keyRow)
+	for i := range inline {
+		if i < len(row) && row[i].Kind == KindToastPointer {
+			if inline[i].Kind == KindNull && inline[i].Int != 0 {
+				return row, false, nil
+			}
+			inline[i] = NullDatum
+		}
+	}
+	if !rowMatchesKeyCollated(row, inline, colls) {
+		return row, false, nil
+	}
+	full, err := DetoastRow(ctx, rel, cols, row)
+	return full, err == nil && rowMatchesKeyCollated(full, keyRow, colls), err
 }
 
 // applyFindTupleByIndex is RelationFindReplTupleByIndex. used is false when
@@ -209,8 +252,10 @@ func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.T
 			}
 			if err := DecodeHeapTupleRowInto(scanRow, cols, t, nil); err != nil {
 				bad = unreadableTuple(rel, here, err)
-			} else if rowMatchesKeyCollated(scanRow, keyRow, colls) {
-				found = &applyFoundTuple{ptr: here, row: append(Row(nil), scanRow...), xmin: uint32(t.Header.Xmin)}
+			} else if row, ok, err := applyRowMatches(ctx, rel, cols, scanRow, keyRow, colls); err != nil {
+				bad = err
+			} else if ok {
+				found = &applyFoundTuple{ptr: here, row: slices.Clone(row), xmin: uint32(t.Header.Xmin)}
 			}
 			return false
 		})
@@ -254,10 +299,14 @@ func applyIndexHasEntryFor(ctx *Context, idx *catalog.Index, tbl *catalog.Table,
 func applyFindTupleSeq(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, keyRow Row, colls []*collate.Collator, skip *storage.ItemPointer) (*applyFoundTuple, error) {
 	var found *applyFoundTuple
 	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
-		if (skip == nil || ptr != *skip) && rowMatchesKeyCollated(row, keyRow, colls) {
+		if skip != nil && ptr == *skip {
+			return false, nil
+		}
+		row, ok, err := applyRowMatches(ctx, rel, cols, row, keyRow, colls)
+		if ok {
 			found = &applyFoundTuple{ptr: ptr, row: row, xmin: uint32(tuple.Header.Xmin)}
 		}
-		return found != nil, nil
+		return ok, err
 	})
 	return found, err
 }

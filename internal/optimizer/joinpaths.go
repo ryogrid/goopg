@@ -471,7 +471,11 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	}
 	// PostgreSQL never plans NOT IN as an anti join; its NULL semantics are in the
 	// hash join and the nested loop only.
-	mergeDeclined := jt == parser.JoinAnti && sjinfo != nil && sjinfo.NullAware
+	nullAware := jt == parser.JoinAnti && sjinfo != nil && sjinfo.NullAware
+	// PG makes no path of a method that is switched off, unless only that method
+	// can do the join. (A disabled nested loop is the way out.)
+	mergeDeclined := nullAware || !cp.enableMergeJoin && jt != parser.JoinFull
+	hashDeclined := !cp.enableHashJoin && jt != parser.JoinFull && !nullAware
 	// M0146-0224: the unique-inner and semi/anti factor tests read the join
 	// quals only; the pushed-down restrictions stay in `clauses` for the
 	// producers to price.
@@ -644,7 +648,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// just one ... arbitrarily keep only the old path"), so the arm order
 	// decides such ties: TPC-DS Q8's nested loop (28512.75) and hash join
 	// (28305.93) are 0.7% apart and PG keeps the nested loop, filed first.
-	if !pathParamByRel(i, outer) {
+	if !pathParamByRel(i, outer) && !hashDeclined {
 		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)
 		if len(keys) > 0 {
 			final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, jt, keys, clauses)
@@ -672,7 +676,9 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	}
 	// M0146-0049d3: hash_inner_and_outer's parameterised pairing
 	// (paramjoin.go), admitted by this joinrel's param_source_rels.
-	addParameterizedHashJoinPaths(s, joinrel, outer, inner, cp, jt, clauses, paramSrc, uniq, sjinfo)
+	if !hashDeclined {
+		addParameterizedHashJoinPaths(s, joinrel, outer, inner, cp, jt, clauses, paramSrc, uniq, sjinfo)
+	}
 	// M0145-0008 follow-up census (nlicensus.go): the full candidate set for a
 	// semi/anti joinrel, after every arm has filed. Off unless
 	// GOOPG_NLI_CENSUS=1.
@@ -726,7 +732,7 @@ func rightSemiAntiForDirection(sjinfo *SpecialJoinInfo, outer, inner *RelOptInfo
 //     the right jointypes are neither JOIN_SEMI nor JOIN_ANTI there.
 func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, clauses []*restrictInfo, cp costParams, sjinfo *SpecialJoinInfo, rjt parser.JoinType) {
 	o, i := outer.CheapestTotal, inner.CheapestTotal
-	if o == nil || i == nil || pathParamByRel(o, inner) || pathParamByRel(i, outer) {
+	if o == nil || i == nil || !cp.enableHashJoin || pathParamByRel(o, inner) || pathParamByRel(i, outer) {
 		return
 	}
 	keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)

@@ -30,7 +30,7 @@ func boundForSQL(t *testing.T, sql string) float64 {
 	}
 	// Literals resolve without touching the context; the empty context
 	// proves it — a literal that read bindings would fail here.
-	return limitTuplesForOrderedSort(sel, newResolveContext(nil, nil, DefaultPlannerSettings()))
+	return limitTuplesForOrderedSort(sel, nil)
 }
 
 // TestLimitTuplesForOrderedSort pins the resolver end to end on parsed SQL:
@@ -50,13 +50,13 @@ func TestLimitTuplesForOrderedSort(t *testing.T) {
 		{"SELECT a FROM t ORDER BY a FETCH FIRST 10 ROWS WITH TIES", -1},
 		{"SELECT a FROM t ORDER BY a LIMIT $1", -1},
 		{"SELECT a FROM t ORDER BY a LIMIT (SELECT 10)", -1},
-		{"SELECT a FROM t ORDER BY a LIMIT 10 + 5", -1},
+		{"SELECT a FROM t ORDER BY a LIMIT 10 + 5", 15},
 	} {
 		if got := boundForSQL(t, tc.sql); got != tc.want {
 			t.Errorf("%s: bound = %v, want %v", tc.sql, got, tc.want)
 		}
 	}
-	if got := limitTuplesForOrderedSort(nil, newResolveContext(nil, nil, DefaultPlannerSettings())); got != -1 {
+	if got := limitTuplesForOrderedSort(nil, nil); got != -1 {
 		t.Errorf("nil statement: bound = %v, want -1", got)
 	}
 }

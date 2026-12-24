@@ -1,0 +1,42 @@
+[1, 1]
+[2, 2]
+{1,1}
+{2,2}
+{1,1}
+{2,2}
+{1,1}
+{2,2}
+(1,1)
+(2,2)
+1
+2
+a1
+b2
+{1}|{{1,2},{1,2}}
+{1}|{{2,2},{1,2}}
+f
+f
+{1}
+{1,2}
+t
+t
+[1]|{"a" : [1]}
+[1, 2]|{"a" : [1, 2]}
+b|1
+b|2
+{1}|{1,2}
+{1}|1
+{2}|2
+{{2}}|{2}|(b,1)
+{{1}}|{1}|(a,1)
+2|b
+1|a
+2|{2}|2
+a|a
+1
+2
+ERROR:  column "t.g" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select (array[g, 2])[1] from t group by k;
+                      ^
+a|1
+b|1

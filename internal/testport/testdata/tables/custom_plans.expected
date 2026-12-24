@@ -350,3 +350,64 @@ SELECT f(6), f(106), f(NULL);
 
 DROP TABLE a, b, skew, ty, made CASCADE;
 DROP TABLE
+-- LIMIT $1 is known to the join search
+RESET plan_cache_mode;
+RESET
+CREATE TABLE lb (id int PRIMARY KEY, g int, v text);
+CREATE TABLE
+INSERT INTO lb SELECT i, i % 100, 'v' || i FROM generate_series(1, 20000) i;
+INSERT 0 20000
+CREATE TABLE lc (id int PRIMARY KEY, w text);
+CREATE TABLE
+INSERT INTO lc SELECT i, 'w' || i FROM generate_series(1, 20000) i;
+INSERT 0 20000
+VACUUM ANALYZE lb; VACUUM ANALYZE lc;
+VACUUM
+VACUUM
+SET max_parallel_workers_per_gather = 0;
+SET
+PREPARE l(int) AS SELECT * FROM lb JOIN lc USING (id) LIMIT $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE l(1);
+                 QUERY PLAN                 
+--------------------------------------------
+ Limit
+   ->  Nested Loop
+         ->  Seq Scan on lb
+         ->  Index Scan using lc_pkey on lc
+               Index Cond: (id = lb.id)
+(5 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE l(20000);
+             QUERY PLAN             
+------------------------------------
+ Limit
+   ->  Hash Join
+         Hash Cond: (lb.id = lc.id)
+         ->  Seq Scan on lb
+         ->  Hash
+               ->  Seq Scan on lc
+(6 rows)
+
+PREPARE m(int) AS SELECT * FROM lb ORDER BY g, id LIMIT $1;
+ERROR:  prepared statement "m" already exists
+EXPLAIN (COSTS OFF) EXECUTE m(1);
+ERROR:  relation "a" does not exist
+LINE 1: EXPLAIN (COSTS OFF) EXECUTE m(1);
+                                        ^
+SET plan_cache_mode = force_generic_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE l(1);
+                 QUERY PLAN                 
+--------------------------------------------
+ Limit
+   ->  Merge Join
+         Merge Cond: (lb.id = lc.id)
+         ->  Index Scan using lb_pkey on lb
+         ->  Index Scan using lc_pkey on lc
+(5 rows)
+
+DROP TABLE lb, lc;
+DROP TABLE
+RESET plan_cache_mode;
+RESET
