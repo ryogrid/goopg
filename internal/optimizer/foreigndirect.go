@@ -36,6 +36,7 @@ type ForeignReturned struct {
 func (d *ForeignDirect) scan(t *ForeignTarget) *ForeignScan {
 	n := *d.Scan
 	n.Operation = t.Op
+	n.rowCopies, n.recheck, n.localJoin, n.localCols, n.marked = nil, nil, nil, nil, false
 	if d.Table != nil {
 		n.Table, n.relCols, n.schema, n.Needed, n.Above = d.Table, d.relCols, nil, nil, nil
 		for _, c := range d.Table.Columns {
@@ -80,7 +81,7 @@ func (t *ForeignTarget) directJoin(p *Project, scan *ForeignScan) *ForeignDirect
 		d.Table.Columns = append(d.Table.Columns, col)
 		d.relCols = append(d.relCols, foreignRelCol{target, i})
 	}
-	for _, e := range p.Targets[len(p.Targets)-len(t.Extras):] {
+	for _, e := range p.Targets[t.extrasAt():][:len(t.Extras)] {
 		cr, ok := e.(*ColumnRef)
 		if !ok || cr.Index < 0 || cr.Index >= len(scan.relCols) {
 			return nil

@@ -22,6 +22,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	agg := &catalog.UserAggregate{
 		Name:             s.Name.Name,
 		NamespaceOID:     nsOID,
+		DBOid:            catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Owner:            o.currentDDLOwnerOID(),
 		NumDirectArgs:    s.NumDirect,
 		SFunc:            s.SFunc,
@@ -181,11 +182,6 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 		}
 		agg.OID, agg.Owner = old.OID, old.Aggregate.Owner
 		deleteAggregateCatalogRows(o.ctx, agg.OID)
-	} else if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		// The registry holds one aggregate of a name.
-		if _, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
-			return unsupported("a second aggregate with the name \"%s\" is not supported", s.Name.Name)
-		}
 	}
 	o.ctx.Catalog.RegisterUserAggregate(agg)
 	// B2.2 slice 2 (doc 02d §1): the aggregate journals PG-style — a

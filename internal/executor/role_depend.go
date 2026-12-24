@@ -68,7 +68,7 @@ func roleDependencies(ctx *Context, im *catalog.InMemory, role string) ([]string
 // database, which only their catalog knows.
 func sharedDependencies(ctx *Context, im *catalog.InMemory) ([]catalog.SharedDependency, error) {
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	deps := im.SharedDependencies(dbOid)
+	deps := im.SharedDependencies()
 	if _, err := loMetaTable(ctx); err != nil || ctx.Pool == nil {
 		return deps, nil
 	}

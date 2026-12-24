@@ -19,15 +19,13 @@ func (o *ddlOp) sameSignature(rs *catalog.Routines, r *catalog.Routine) *catalog
 	if !ok {
 		return nil
 	}
-	agg, ok := im.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: r.Schema, Name: r.Name}))
-	if !ok || im.SchemaNameForOID(agg.NamespaceOIDOrDefault()) != r.Schema {
-		return nil
+	args := pgProcInputArgOIDs(o.ctx.Catalog, r)
+	for _, agg := range im.UserAggregatesNamed(parser.ObjectName{Schema: r.Schema, Name: r.Name}, r.DBOid) {
+		if old := RoutineForAggregate(o.ctx.Catalog, agg, r.Schema); slices.Equal(pgProcInputArgOIDs(o.ctx.Catalog, old), args) {
+			return old
+		}
 	}
-	old := RoutineForAggregate(o.ctx.Catalog, agg, r.Schema)
-	if !slices.Equal(pgProcInputArgOIDs(o.ctx.Catalog, old), pgProcInputArgOIDs(o.ctx.Catalog, r)) {
-		return nil
-	}
-	return old
+	return nil
 }
 
 // checkReplacement is what ProcedureCreate checks if there is a function with the

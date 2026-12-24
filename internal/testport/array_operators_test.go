@@ -82,6 +82,15 @@ create table a2 (i int, b bigint, a int[], a8 int8[], t text[]); insert into a2 
 		`prepare q5 as select i from a2 where a @> $1; execute q5(array[1]); execute q5('{2}')`,
 		`prepare q6 as select i from a2 where i = any($1); execute q6(array[1,2]); execute q6('{1}')`,
 		`prepare q7(int[]) as select i from a2 where a = $1; execute q7(array[1,2]); execute q7(null)`,
+		`select i from a1 where a8 in (array[1,2], '{3}')`,
+		`select i from a1 where a8 is distinct from array[1]`,
+		`select i from a1 where v @> array['a']`,
+		`select count(*) from a1 group by a having a @> array[1::int8]`,
+		`select count(*) from a1 group by a having a = any(array[array[1,2]])`,
+		`select count(*) from a1 group by a having a in (array[1.5], array[2])`,
+		`select count(*) from a1 group by a having a is distinct from array[1::int8]`,
+		`select array(select 1::int8) @> array[1]`,
+		`select array_agg(i) @> array[1] from a1`,
 		`update a2 set a = array[7, 8] where a = array[3]; select a from a2 where a = array[7, 8]; delete from a2 where a = array[7, 8]; select count(*) from a2`,
 	}
 	results := map[string][]string{}

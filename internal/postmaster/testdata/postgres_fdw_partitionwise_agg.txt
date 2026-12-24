@@ -61,10 +61,10 @@ SELECT count(*), sum(n), sum(s), min(m), max(m) FROM g1
   = Append
   =   ->  Foreign Scan
   =         Relations: Aggregate on ((public.o1 o) INNER JOIN (public.i1 i))
-  =         Remote SQL: SELECT r#1.id, sum(r#2.qty) FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3)))) GROUP BY 1
+  =         Remote SQL: SELECT r5.id, sum(r8.qty) FROM (r.o1 r5 INNER JOIN r.i1 r8 ON (((r5.id = r8.id)) AND ((r5.cust = 3)))) GROUP BY 1
   =   ->  Foreign Scan
   =         Relations: Aggregate on ((public.o2 o_1) INNER JOIN (public.i2 i_1))
-  =         Remote SQL: SELECT r#1.id, sum(r#2.qty) FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3)))) GROUP BY 1
+  =         Remote SQL: SELECT r6.id, sum(r9.qty) FROM (r.o2 r6 INNER JOIN r.i2 r9 ON (((r6.id = r9.id)) AND ((r6.cust = 3)))) GROUP BY 1
   =   ->  GroupAggregate
   =         Group Key: o_2.id
   =         ->  Sort
@@ -76,8 +76,8 @@ SELECT count(*), sum(n), sum(s), min(m), max(m) FROM g1
   =                           ->  Seq Scan on public.o3 o_2
   =                                 Filter: (o_2.cust = 3)
 SELECT o.id, sum(i.qty) FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 GROUP BY o.id ORDER BY 1
-  s1: SELECT r#1.id, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3))))
-  s2: SELECT r#1.id, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3))))
+  s1: SELECT r5.id, r8.qty FROM (r.o1 r5 INNER JOIN r.i1 r8 ON (((r5.id = r8.id)) AND ((r5.cust = 3))))
+  s2: SELECT r6.id, r9.qty FROM (r.o2 r6 INNER JOIN r.i2 r9 ON (((r6.id = r9.id)) AND ((r6.cust = 3))))
   = 3|9
   = 17|7
   = 31|5
@@ -195,8 +195,8 @@ SELECT count(*), sum(id) FROM o
   s2: SELECT id FROM r.o2
   = 210|22155
 SELECT o.cust, sum(i.qty), count(*) FROM o JOIN i ON o.id = i.id AND i.line = 1 GROUP BY o.cust ORDER BY 1
-  s1: SELECT r#1.cust, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1))))
-  s2: SELECT r#1.cust, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1))))
+  s1: SELECT r5.cust, r8.qty FROM (r.o1 r5 INNER JOIN r.i1 r8 ON (((r5.id = r8.id)) AND ((r8.line = 1))))
+  s2: SELECT r6.cust, r9.qty FROM (r.o2 r6 INNER JOIN r.i2 r9 ON (((r6.id = r9.id)) AND ((r9.line = 1))))
   = 0|40|15
   = 1|45|16
   = 2|49|15

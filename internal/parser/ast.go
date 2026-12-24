@@ -2539,30 +2539,6 @@ type AggregateMoving struct {
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
 func (s *CreateAggregateStmt) stmtNode() {}
 
-// AlterAggregateRenameStmt renames a user-defined aggregate. M0097-0035.
-// ALTER AGGREGATE name(argtype_list) RENAME TO newname
-type AlterAggregateRenameStmt struct {
-	pos     int
-	OldName ObjectName
-	NewName string
-}
-
-func (s *AlterAggregateRenameStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateRenameStmt) stmtNode() {}
-
-// AlterAggregateOwnerStmt changes a user-defined aggregate's owner. M0119-0004
-// (DU-002, loop #57 ledger follow-up).
-// ALTER AGGREGATE name(argtype_list) OWNER TO { new_owner | CURRENT_ROLE |
-// CURRENT_USER | SESSION_USER }
-type AlterAggregateOwnerStmt struct {
-	pos      int
-	Name     ObjectName
-	NewOwner string // "current_user" sentinel resolves to the invoking role, mirrors AlterCollationStmt
-}
-
-func (s *AlterAggregateOwnerStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateOwnerStmt) stmtNode() {}
-
 // CreateOpClassStmt models CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE
 // type USING method [FAMILY family_name] AS entry [, entry ...]. Originally
 // captured only the FUNCTION 2 (hash extended) entry for hash partitioning
@@ -4431,6 +4407,7 @@ type AlterFunctionStmt struct {
 	Args        []FunctionArg // nil means no arg list given (applies to all overloads)
 	IsProcedure bool
 	IsRoutine   bool   // ALTER ROUTINE: applies to both functions and procedures (M0097-0022)
+	IsAggregate bool   `dump:"omitempty"` // ALTER AGGREGATE
 	RenameTo    string // RENAME TO new_name (M0097-0022)
 	NewOwner    string // OWNER TO new_owner; "current_user" sentinel for CURRENT_USER/SESSION_USER/CURRENT_ROLE (M0097-0150)
 	NewSchema   string // SET SCHEMA new_schema (M0097-0150)

@@ -93,3 +93,26 @@ PREPARE sj(int) AS SELECT x.note, i.qty FROM (SELECT * FROM o) x JOIN i USING (i
 EXPLAIN (COSTS OFF) EXECUTE sj(17)
 RESET plan_cache_mode
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200
+# the entries of partitions in the range table come after all of the query, those of pruned ones are missing
+SET enable_partitionwise_join = on
+CREATE TABLE sp (id int, w int) PARTITION BY RANGE (id)
+CREATE TABLE sp1 PARTITION OF sp FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE sp11 PARTITION OF sp1 FOR VALUES FROM (0) TO (50) SERVER s1 OPTIONS (schema_name 'r', table_name 'i1')
+CREATE FOREIGN TABLE sp12 PARTITION OF sp1 FOR VALUES FROM (50) TO (100) SERVER s1 OPTIONS (schema_name 'r', table_name 'i1')
+CREATE FOREIGN TABLE sp2 PARTITION OF sp FOR VALUES FROM (100) TO (200) SERVER s2 OPTIONS (schema_name 'r', table_name 'i2')
+ALTER FOREIGN TABLE sp11 ALTER w OPTIONS (column_name 'qty')
+ALTER FOREIGN TABLE sp12 ALTER w OPTIONS (column_name 'qty')
+ALTER FOREIGN TABLE sp2 ALTER w OPTIONS (column_name 'qty')
+CREATE TABLE got (id int, w int)
+\plan SELECT a.id, b.w FROM sp a JOIN sp b ON a.id = b.id
+\plan SELECT a.id, b.w FROM sp a JOIN sp b ON a.id = b.id WHERE a.id IN (3, 120)
+\plan SELECT a.id, b.w FROM sp a JOIN sp b ON a.id = b.id WHERE a.id > 60 AND b.id > 60
+\plan SELECT a.id, b.w FROM sp a LEFT JOIN sp b ON a.id = b.id WHERE a.id > 100
+\plan SELECT o.id FROM o WHERE o.id < 200 AND EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.qty = 5)
+\plan SELECT o.id FROM o WHERE o.id < 200 AND o.id IN (SELECT i.id FROM i WHERE i.qty = 5)
+\plan SELECT o.note, x.qty FROM (SELECT * FROM o WHERE cust = 2) o JOIN (SELECT * FROM i WHERE line = 1) x ON o.id = x.id WHERE o.id < 200
+\plan INSERT INTO got SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.id < 200
+\plan INSERT INTO got SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.id < 200 ORDER BY 1 LIMIT 3
+\plan INSERT INTO got SELECT o.id, min(i.qty) FROM o JOIN i ON o.id = i.id WHERE o.id < 200 GROUP BY o.id
+CREATE VIEW vj AS SELECT o.id, max(i.qty) AS q FROM o JOIN i ON o.id = i.id WHERE o.id IN (3, 205) GROUP BY o.id
+\plan SELECT a.id, b.w, vj.q FROM sp a JOIN sp b ON a.id = b.id LEFT JOIN vj ON vj.id = a.id WHERE a.id IN (3, 120)

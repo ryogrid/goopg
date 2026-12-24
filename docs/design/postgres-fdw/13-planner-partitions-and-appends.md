@@ -436,7 +436,7 @@ is read is not joined by partitions, which includes every query with a row mark 
 A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order, unless it is the table to change). So joins with a whole row or a row mark
 and grouping by other columns are sent, too; PostgreSQL keeps an Append with one child and does these here. The rows are the same.
 
-Open: a subquery below an outer join is not pulled up, so its partitions are not seen; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen.
 
 `enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
 while `pg_settings` said off. Planning without a session has them off too.

@@ -313,10 +313,6 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 		obj.name = p.d.visibleName(m.schema, m.name)
 		obj.written = obj.name
 		return obj
-	case "aggregate":
-		if a, ok := p.o.aggregateNamed(name); ok {
-			return member(p.d.aggregateMember(a))
-		}
 	case "operator class", "operator family", "text search configuration", "text search dictionary":
 		var am uint32
 		if method != "" {
@@ -505,11 +501,6 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		if err := p.createIn(role, orPublic(s.Name.Schema)); err != nil {
 			return err
 		}
-		// The registry has one aggregate of a name, whatever its schema: this
-		// statement replaces that one.
-		if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); ok && !d.owns(a.OwnerOrDefault()) {
-			return notOwner("function", s.Name.Name)
-		}
 	case *parser.AlterFunctionStmt:
 		obj, err := p.routine(alterFunctionKind(s), s.Name, s.Args)
 		if err != nil {
@@ -531,10 +522,6 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 			obj.kind = "function"
 		}
 		return p.alter(obj, s.RenameTo, s.NewOwner, s.NewSchema)
-	case *parser.AlterAggregateRenameStmt:
-		return p.rename(p.aggregateAsFunction(s.OldName))
-	case *parser.AlterAggregateOwnerStmt:
-		return p.changeOwner(p.aggregateAsFunction(s.Name), s.NewOwner)
 	case *parser.DropFunctionStmt:
 		for _, t := range append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...) {
 			if err := p.dropRoutine("function", t.Name, t.Args); err != nil {
@@ -698,14 +685,6 @@ func hasPolicy(t *catalog.Table, name string) bool {
 
 func hasTrigger(t *catalog.Table, name string) bool {
 	return slices.ContainsFunc(t.Triggers, func(x catalog.Trigger) bool { return x.Name == name })
-}
-
-func (p *ddlPermissions) aggregateAsFunction(name parser.ObjectName) *ownedObject {
-	obj := p.named("aggregate", name, nil, "")
-	if obj != nil {
-		obj.kind = "function"
-	}
-	return obj
 }
 
 func (p *ddlPermissions) createTable(s *parser.CreateTableStmt) error {
