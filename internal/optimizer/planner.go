@@ -517,7 +517,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt,
 		*parser.CreateExtensionStmt, *parser.AlterExtensionStmt, *parser.AlterExtensionSchemaStmt,
 		*parser.AlterExtensionContentsStmt, *parser.LoadStmt,
-		*parser.CreateCollationStmt, *parser.AlterCollationStmt, *parser.AlterConversionStmt,
+		*parser.CreateCollationStmt, *parser.AlterCollationStmt, *parser.AlterOpClassStmt, *parser.AlterConversionStmt,
 		*parser.CreateTablespaceStmt, *parser.DropTablespaceStmt, *parser.AlterTablespaceStmt,
 		*parser.CreateOpClassStmt, *parser.AlterOperatorSetStmt, *parser.AlterOpFamilyAddStmt,
 		*parser.AlterOpFamilyDropStmt,

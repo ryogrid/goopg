@@ -520,6 +520,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterAggregateRename(s)
 	case *parser.AlterAggregateOwnerStmt:
 		return nil, o.execAlterAggregateOwner(s)
+	case *parser.AlterOpClassStmt:
+		return nil, o.execAlterOpClass(s)
 	case *parser.AlterCollationStmt:
 		return nil, o.execAlterCollation(s)
 	case *parser.AlterConversionStmt:
