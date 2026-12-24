@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -208,18 +209,12 @@ const CTIDIndex = -1
 // ctid of a relation of ctx.
 func readsCtid(e Expr, ctx *resolveContext) (found Expr) {
 	walkExprTree(e, func(x Expr) {
-		if found != nil {
-			return
+		is := func(b rangeBinding) bool {
+			c, ok := x.(*ColumnRef)
+			return ok && b.ctidColIdx > 0 && c.Index == b.offset+b.ctidColIdx
 		}
-		switch c := x.(type) {
-		case *CTIDExpr:
-			found = c
-		case *ColumnRef:
-			for _, b := range ctx.bindings {
-				if b.ctidColIdx > 0 && c.Index == b.offset+b.ctidColIdx {
-					found = c
-				}
-			}
+		if _, own := x.(*CTIDExpr); found == nil && (own || slices.ContainsFunc(ctx.bindings, is)) {
+			found = x
 		}
 	})
 	return found
