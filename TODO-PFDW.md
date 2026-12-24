@@ -136,7 +136,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 # Part two (P14 to P18)
 
 Design: documents 10 to 14, order and owners in [document 15](docs/design/postgres-fdw/15-roadmap-part-two.md). The number says the document: P14 → 10, P15 → 11, P16 → 12, P17 → 13, P18 → 14.
-Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-11.
+Not planned: P15-17 (no entry below needs it). P17-13 is S-3b. P14-14 is part of P16-11.
 
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
 - [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
@@ -153,9 +153,10 @@ PostgreSQL (one shard for a key, top n, UPDATE of all or one shard, join with a 
 table); joins and aggregates are done above the Append, not per shard.
 
 - [ ] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
-- [ ] S-2 `TestPostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
+- [ ] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
 - [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
+- [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
