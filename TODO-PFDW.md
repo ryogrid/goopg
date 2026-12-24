@@ -347,6 +347,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-40 A cast or assignment of float4 or float8 to numeric keeps 17 digits (PostgreSQL 15 and 6); float8 2.5 assigned to an integer gives 3 instead of 2
 - [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets; `DO` fails for a variable declared `r text := ''`
 - [ ] P16-77 A condition `a = '{1,2}'` on an `int[]` column with an index does not use the index; PREPARE of a comparison without an operator fails at EXECUTE only
+- [ ] P15-46 A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
 - [x] P15-43 `int[] = array[1,2]` fails with "operator does not exist: integer = int8[]"
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
