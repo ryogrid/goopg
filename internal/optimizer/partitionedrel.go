@@ -136,7 +136,7 @@ func (s *searchCtx) sameConstantKeys(a, b []Expr) bool {
 	}
 	left := constants(a)
 	return len(left) > 0 && slices.ContainsFunc(constants(b), func(e Expr) bool {
-		return slices.ContainsFunc(left, func(o Expr) bool { return exprEqual(o, e) })
+		return slices.ContainsFunc(left, func(o Expr) bool { return exprEqual(o, e) || sameInitPlan(o, e) })
 	})
 }
 

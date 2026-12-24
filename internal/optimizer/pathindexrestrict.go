@@ -630,10 +630,7 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// already produce the column's own type, since the probe encodes the
 	// key's Datum against the column with no further coercion (M0146-0060).
 	if t, isRuntime := runtimeKeyType(val); isRuntime {
-		// The probe encodes the key's runtime Datum against the column's
-		// btree byte key with no cast in between, so the key must carry
-		// the column's own type; a cross-type comparison stays a filter.
-		return sameKeyType(t, col.Type)
+		return runtimeKeyFits(col.Type, t)
 	}
 	if c, isCast := val.(*CastExpr); isCast {
 		if isConstantPlanExpr(c) && castTargetIsColumnType(c, col) {
@@ -731,6 +728,19 @@ func partialIndexUsable(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 // castTargetIsColumnType reports whether a cast produces the column's type.
 func castTargetIsColumnType(c *CastExpr, col catalog.Column) bool {
 	return sameKeyType(catalog.Type{Name: c.TargetType}, col.Type)
+}
+
+// runtimeKeyFits reports whether a value of type val that is known when the scan
+// starts can be a key of a column of type col. Types that are not built in must
+// be the same.
+func runtimeKeyFits(col, val catalog.Type) bool {
+	if sameKeyType(val, col) {
+		return true
+	}
+	if col.IsArray || val.IsArray || catalog.TypeNameToOID(col.Name) == 0 || catalog.TypeNameToOID(val.Name) == 0 {
+		return false
+	}
+	return indexKeyTypeFits(col, val)
 }
 
 // sameKeyType compares types by pg_type OID where both names resolve, else by

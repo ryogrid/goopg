@@ -839,18 +839,54 @@ func setOpArmSortedAllCols(n Node) bool {
 	default:
 		return false
 	}
+	if len(child.Output()) != ncols {
+		return false
+	}
+	// The columns of the arm in those of child, which may be a projection of
+	// the sorted rows.
+	cols := make([]Expr, ncols)
+	for i, c := range child.Output() {
+		cols[i] = &ColumnRef{Index: i, Name: c.Name, Type: c.Type}
+	}
+	for {
+		proj, ok := child.(*Project)
+		if !ok {
+			break
+		}
+		for i := range cols {
+			if cols[i], ok = substituteProjectTargets(cols[i], proj.Targets); !ok {
+				return false
+			}
+		}
+		child = proj.Child
+	}
 	// M0146-0005bg: a parallel DISTINCT's leader Unique reads a Gather
 	// Merge of the workers' sorted dedups, merged on every output column
 	// (create_partial_distinct_paths' `Unique -> Gather Merge`), which is
 	// as sorted as a Sort on those columns.
-	if gm, ok := child.(*GatherMerge); ok {
-		return len(gm.Output()) == ncols && sortKeysAllColsAsc(gm.Keys, ncols)
+	switch x := child.(type) {
+	case *GatherMerge:
+		return sortKeysAre(x.Keys, cols)
+	case *Sort:
+		return sortKeysAre(x.Keys, cols)
 	}
-	srt, ok := child.(*Sort)
-	if !ok || len(srt.Output()) != ncols {
+	return false
+}
+
+// sortKeysAre reports whether keys begin with the columns cols, each ascending
+// with NULLS LAST.
+func sortKeysAre(keys []SortKey, cols []Expr) bool {
+	if len(keys) < len(cols) {
 		return false
 	}
-	return sortKeysAllColsAsc(srt.Keys, ncols)
+	for i, c := range cols {
+		cr, isCol := keys[i].Expr.(*ColumnRef)
+		want, ok := c.(*ColumnRef)
+		if !isCol || !ok || cr.Index != want.Index || keys[i].Desc || keys[i].NullsFirst {
+			return false
+		}
+	}
+	return true
 }
 
 // sortKeysAllColsAsc reports whether keys begin with output columns

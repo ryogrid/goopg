@@ -232,9 +232,9 @@ func (r *resolver) expr(e optimizer.Expr) Node {
 		return r.outer(x, x.Level<<16|x.Index, x.Type)
 	case *optimizer.SubqueryExpr:
 		// An InitPlan's parameter. Its value is not named by a coordinate, so
-		// the node identifies it.
+		// the plan identifies it, which copies of the node share.
 		if x.IsNonCorrelated && !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
-			return r.outer(x, int(reflect.ValueOf(x).Pointer()), x.Plan.Output()[0].Type)
+			return r.outer(x, int(reflect.ValueOf(x.Plan).Pointer()), x.Plan.Output()[0].Type)
 		}
 	case *optimizer.CollateExpr:
 		arg := r.expr(x.Operand)
