@@ -2913,47 +2913,57 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 
 // evalExprWithCatalog is evalExprViaSQL with the names in e looked up in cat.
 func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datum, error) {
+	d, _, err := evalTypedExpr(e, ctx, cat)
+	return d, err
+}
+
+// evalTypedExpr is evalExprWithCatalog with the type of e.
+func evalTypedExpr(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datum, catalog.Type, error) {
+	var typ catalog.Type
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
 	plan, err := planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, cat) })
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, typ, err
+	}
+	if out := plan.Output(); len(out) > 0 {
+		typ = out[0].Type
 	}
 	op, err := buildStatementScoped(plan)
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, typ, err
 	}
 	if err := op.Open(ctx); err != nil {
 		op.Close()
-		return Datum{}, err
+		return Datum{}, typ, err
 	}
 	defer op.Close()
 	slot, nerr := op.Next()
 	if nerr != nil && nerr != EOF {
-		return Datum{}, nerr
+		return Datum{}, typ, nerr
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, nil
+		return Datum{}, typ, nil
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, nil
+		return Datum{}, typ, nil
 	}
 	d := row[0].MaterializeArena()
-	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
+	if d.Kind == KindString && !typ.IsArray {
 		// The interpreter's own floats are numeric Datums, which an assignment
 		// to an integer rounds; it takes text for a literal.
-		if t := canonicalNumberType(out[0].Type.Name); t == "float8" || t == "float4" {
+		if t := canonicalNumberType(typ.Name); t == "float8" || t == "float4" {
 			if text := d.StringValue(); strings.Trim(text, "-.0123456789") == "" {
 				if m, scale, err := parseNumeric(text); err == nil && m.Sign() != 0 {
-					return newNumeric(m, int(scale)), nil
+					return newNumeric(m, int(scale)), typ, nil
 				}
 			}
 		}
 	}
-	return d, nil
+	return d, typ, nil
 }
 
 // evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A cast that
@@ -3369,7 +3379,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, err
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
-		if mixesFloat(x.Op, left, right) {
+		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil

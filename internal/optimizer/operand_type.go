@@ -1,0 +1,273 @@
+package optimizer
+
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// The executor compares and calculates with the values alone. Where these do
+// not say what the types do, the operand gets the cast that the operator of
+// PostgreSQL makes inside (float48eq, timestamp_cmp_timestamptz_internal) or
+// that oper() adds: a float4 is widened, a timestamp or date becomes the
+// instant it is in the session's zone.
+
+// mixedOperandType is the type in which values of the types l and r are
+// compared, "" if they can be compared as they are.
+func mixedOperandType(l, r string) string {
+	if l == r {
+		return ""
+	}
+	number := func(n string) bool {
+		switch n {
+		case "int2", "int4", "int8", "numeric", "float4", "float8":
+			return true
+		}
+		return false
+	}
+	switch {
+	case l == "timestamptz" && (r == "timestamp" || r == "date"), r == "timestamptz" && (l == "timestamp" || l == "date"):
+		return "timestamptz"
+	case (l == "float4" || r == "float4") && number(l) && number(r):
+		return "float8"
+	case l == "float8" && (r == "numeric" || r == "int8"), r == "float8" && (l == "numeric" || l == "int8"):
+		return "float8"
+	}
+	return ""
+}
+
+// scalarTypeName is the canonical name of e's type, "" for arrays and what
+// takes its type from the other operand.
+func scalarTypeName(e Expr) string {
+	if isUnknownTypedArg(e) {
+		return ""
+	}
+	t := exprType(e)
+	if t.IsArray || strings.HasSuffix(t.Name, "[]") {
+		return ""
+	}
+	return commonTypeCanonical(t.Name)
+}
+
+func arrayElementTypeName(e Expr) string {
+	t := exprType(e)
+	if isUnknownTypedArg(e) || !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return ""
+	}
+	return commonTypeCanonical(strings.TrimSuffix(t.Name, "[]"))
+}
+
+// asOperandType casts e, unless its value is the same in the type to.
+func asOperandType(e Expr, from, to string) Expr {
+	if from == "" || from == to {
+		return e
+	}
+	if c, ok := e.(*IntegerConst); ok && c.Value > -1e15 && c.Value < 1e15 {
+		return e
+	}
+	if c, ok := e.(*NumericConst); ok && len(c.Value) <= 15 {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Compared: true}
+}
+
+// coerceMixedOperands casts the operands of a comparison, or of a calculation
+// with floating-point numbers, where mixedOperandType asks for it.
+func coerceMixedOperands(l, r Expr) (Expr, Expr) {
+	lt, rt := scalarTypeName(l), scalarTypeName(r)
+	to := mixedOperandType(lt, rt)
+	if to == "" {
+		return l, r
+	}
+	return asOperandType(l, lt, to), asOperandType(r, rt, to)
+}
+
+// coerceArithmeticOperands is coerceMixedOperands for op if it is arithmetic.
+func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+		if lt, rt := scalarTypeName(l), scalarTypeName(r); mixedOperandType(lt, rt) == "float8" {
+			return asOperandType(l, lt, "float8"), asOperandType(r, rt, "float8")
+		}
+	}
+	return l, r
+}
+
+// coerceInList does it for x IN (...) and x op ANY|ALL (array). An item with a
+// column is compared by itself (transformAExprIn), so the result can be an OR
+// of comparisons.
+func coerceInList(in *InExpr) Expr {
+	if in.Plan != nil || len(in.List) == 0 {
+		return in
+	}
+	from := scalarTypeName(in.Operand)
+	if in.Quantified && !in.SplicedArray {
+		if len(in.List) != 1 {
+			return in
+		}
+		elem := arrayElementTypeName(in.List[0])
+		if to := mixedOperandType(from, elem); to != "" {
+			in.Operand = asOperandType(in.Operand, from, to)
+			if elem != to {
+				in.List[0] = &CastExpr{pos: in.List[0].Pos(), Operand: in.List[0], TargetType: to + "[]", SourceType: elem + "[]"}
+			}
+		}
+		return in
+	}
+	if in.SplicedArray {
+		elem, types, ok, err := selectCommonType("ARRAY", in.List)
+		if err != nil || !ok {
+			return in
+		}
+		to := mixedOperandType(from, elem)
+		for i, e := range in.List {
+			if mixedOperandType(types[i], elem) != "" {
+				e = asOperandType(e, types[i], elem)
+			}
+			if to != "" && types[i] != "" {
+				e = asOperandType(e, elem, to)
+			}
+			in.List[i] = e
+		}
+		if to != "" {
+			in.Operand = asOperandType(in.Operand, from, to)
+		}
+		return in
+	}
+	var constants, columns []Expr
+	mixed := false
+	for _, e := range in.List {
+		if exprContainsColumnRef(e) {
+			columns = append(columns, e)
+			mixed = mixed || mixedOperandType(from, scalarTypeName(e)) != ""
+		} else {
+			constants = append(constants, e)
+		}
+	}
+	common, types, ok, err := selectCommonType("IN", append([]Expr{in.Operand}, constants...))
+	if err != nil || !ok {
+		return in
+	}
+	op := in.Operand
+	if mixedOperandType(from, common) != "" {
+		if len(columns) == 0 {
+			in.Operand = asOperandType(op, from, common)
+		} else {
+			mixed = true
+		}
+	}
+	if !mixed {
+		if len(columns) == 0 && common != "float4" { // numeric constants keep the digits that a float4 prints
+			for i, e := range constants {
+				if mixedOperandType(types[i+1], common) != "" {
+					in.List[i] = asOperandType(e, types[i+1], common)
+				}
+			}
+		}
+		return in
+	}
+	compare, combine := parser.OpEq, parser.OpOr
+	if in.Negated {
+		compare, combine = parser.OpNe, parser.OpAnd
+	}
+	var out Expr
+	if len(constants) == 1 {
+		columns = append(constants, columns...)
+	} else if len(constants) > 1 {
+		rest := *in
+		rest.List = constants
+		out = coerceInList(&rest)
+	}
+	for _, e := range columns {
+		l, r := coerceComparisonOperands(op, e)
+		var c Expr = &BinaryOp{pos: in.pos, Op: compare, Left: l, Right: r}
+		if out != nil {
+			c = &BinaryOp{pos: in.pos, Op: combine, Left: out, Right: c}
+		}
+		out = c
+	}
+	return out
+}
+
+// coerceCaseOperands does it for the values of CASE x WHEN.
+func coerceCaseOperands(c *CaseExpr) {
+	if c.Operand == nil {
+		return
+	}
+	from, to := scalarTypeName(c.Operand), ""
+	for _, w := range c.Whens {
+		if t := mixedOperandType(from, scalarTypeName(w.When)); t != "" {
+			to = t
+		}
+	}
+	if to == "" {
+		return
+	}
+	c.Operand = asOperandType(c.Operand, from, to)
+	for i, w := range c.Whens {
+		c.Whens[i].When = asOperandType(w.When, scalarTypeName(w.When), to)
+	}
+}
+
+// coerceAnySublink does it for x IN (SELECT ...) and x op ANY|ALL (SELECT ...).
+// It returns the left side and the subquery.
+func coerceAnySublink(op Expr, inner Node) (Expr, Node) {
+	left := []Expr{op}
+	row, isRow := op.(*RowExpr)
+	if isRow {
+		left = append([]Expr(nil), row.Elems...)
+	}
+	cols := inner.Output()
+	var targets []Expr
+	n := 0
+	for i, c := range cols {
+		if c.Resjunk || n >= len(left) {
+			continue
+		}
+		lt, rt := scalarTypeName(left[n]), ""
+		if !c.Type.IsArray {
+			rt = commonTypeCanonical(c.Type.Name)
+		}
+		if to := mixedOperandType(lt, rt); to != "" {
+			left[n] = asOperandType(left[n], lt, to)
+			if rt != to {
+				if targets == nil {
+					targets = identityResultTargets(cols)
+				}
+				targets[i] = asOperandType(targets[i], rt, to)
+			}
+		}
+		n++
+	}
+	if isRow {
+		coerced := &RowExpr{pos: row.pos, Elems: left}
+		for _, e := range left {
+			coerced.Types = append(coerced.Types, exprType(e))
+		}
+		op = coerced
+	} else {
+		op = left[0]
+	}
+	if targets == nil {
+		return op, inner
+	}
+	schema := append(Schema(nil), cols...)
+	for i := range schema {
+		schema[i].Type = exprType(targets[i])
+	}
+	return op, &Project{pos: inner.Pos(), Child: inner, Targets: targets, schema: schema}
+}
+
+// MixedOperandType is the type to which a comparison of l and r casts them,
+// with their own types, or "".
+func MixedOperandType(l, r Expr) (to, lt, rt string) {
+	lt, rt = scalarTypeName(l), scalarTypeName(r)
+	return mixedOperandType(lt, rt), lt, rt
+}
+
+// OperandsNeedCasts tells whether op compares or calculates with values of two
+// types that the planner casts.
+func OperandsNeedCasts(op parser.OpCode, l, r Expr) bool {
+	to := mixedOperandType(scalarTypeName(l), scalarTypeName(r))
+	return to != "" && (isDateTimeComparison(op) || to == "float8")
+}

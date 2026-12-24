@@ -142,8 +142,5 @@ func checkFloatRange(op parser.OpCode, l, r, result float64) error {
 
 // floatAggDatum is a float8 that an aggregate or window function returns.
 func floatAggDatum(f float64) Datum {
-	if math.IsInf(f, 0) || math.IsNaN(f) {
-		return floatTextDatum(PGFloatOut(f, 64))
-	}
-	return floatTextDatum(strconv.FormatFloat(f, 'g', 15, 64))
+	return floatTextDatum(PGFloatOut(f, 64))
 }
