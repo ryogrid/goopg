@@ -854,6 +854,15 @@ func (c *Catalog) isPreferred(category byte, oid uint32) bool {
 	return pref && (category == cat || category == 0)
 }
 
+// RangeSubtype is the type of the bounds of a range or multirange type, or 0.
+func (c *Catalog) RangeSubtype(oid uint32) uint32 {
+	if r, ok := c.rangeByOID(oid); ok {
+		return r.sub
+	}
+	r, _ := c.rangeByMultirange(oid)
+	return r.sub
+}
+
 func (c *Catalog) rangeByOID(oid uint32) (rangeInfo, bool) {
 	for _, r := range c.ranges {
 		if r.oid == oid {

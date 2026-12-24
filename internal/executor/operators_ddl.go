@@ -11158,7 +11158,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
-				def, err := bindDefault(o.ctx, act.DefaultExpr)
+				var typ catalog.Type
+				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
+					typ = tbl.Columns[n].Type
+				}
+				def, err := bindDefault(o.ctx, act.DefaultExpr, typ)
 				if err != nil {
 					return err
 				}
@@ -16918,7 +16922,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i]), exprScope{})
+			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i]), exprScope{target: scalarTypeName(argTypes[i])})
 		}
 	}
 	volatile := s.Volatile
@@ -16960,6 +16964,10 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		retTypeName += "[]"
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
+	body := s.Body
+	if s.BeginAtomic || s.IsReturnForm {
+		body = bindBodyLiterals(o.ctx, body, &catalog.Routine{Name: s.Name.Name, ArgTypes: argTypes, ArgModes: argModes, ArgNames: argNames})
+	}
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:         schema,
@@ -16975,7 +16983,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		ReturnsSet:      s.ReturnsSet,
 		ReturnsTable:    s.ReturnsTable,
 		Language:        lang,
-		Body:            s.Body,
+		Body:            body,
 		BeginAtomic:     s.BeginAtomic,
 		IsReturnForm:    s.IsReturnForm,
 		IsWindow:        s.Window,
@@ -17731,7 +17739,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(a.Default), exprScope{})
+			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(a.Default), exprScope{target: scalarTypeName(argTypes[i])})
 		}
 	}
 	procSchema := s.Name.Schema
@@ -17779,6 +17787,10 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			}
 		}
 	}
+	body := s.Body
+	if s.BeginAtomic {
+		body = bindBodyLiterals(o.ctx, body, &catalog.Routine{Name: s.Name.Name, ArgTypes: argTypes, ArgModes: argModes, ArgNames: argNames})
+	}
 	r := &catalog.Routine{
 		DBOid:           catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:          procSchema,
@@ -17790,7 +17802,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		ArgModes:        argModes,
 		ArgDefaults:     argDefaults,
 		Language:        lang,
-		Body:            s.Body,
+		Body:            body,
 		BeginAtomic:     s.BeginAtomic,
 		IsProcedure:     true,
 		SecurityDefiner: s.SecurityDefiner,
@@ -20333,7 +20345,10 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// → pg_get_viewdef) and aborts the whole dump if it returns empty. Mirrors
 	// the plain-view path (vt.ViewDef = s.RawDef). M0110-0001 (DU-002 slice 60).
 	tbl.ViewDef = s.RawDef
-	if text, q, ok := bindViewNames(o.ctx, s.RawDef); ok {
+	if text, q, ok := bindViewDateTimeLiterals(o.ctx, tbl.ViewDef, o.planCatalog()); ok {
+		tbl.ViewDef, tbl.View = text, q
+	}
+	if text, q, ok := bindViewNames(o.ctx, tbl.ViewDef); ok {
 		tbl.ViewDef, tbl.View = text, q
 	}
 	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
@@ -25396,7 +25411,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			checks[i].Expr = expr
 		}
 	}
-	def, err := bindDefault(o.ctx, s.Default)
+	def, err := bindDefault(o.ctx, s.Default, baseType)
 	if err != nil {
 		return err
 	}
@@ -25637,7 +25652,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		return nil
 	case "setdefault":
-		def, err := bindDefault(o.ctx, s.DefaultExpr)
+		var base catalog.Type
+		if d, ok := cat.LookupDomain(name, dbOid); ok {
+			base = d.Base
+		}
+		def, err := bindDefault(o.ctx, s.DefaultExpr, base)
 		if err != nil {
 			return err
 		}

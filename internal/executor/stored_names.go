@@ -589,9 +589,10 @@ func ViewQueryText(sel *parser.SelectStmt) (string, *parser.SelectStmt, bool) {
 	return text, query, true
 }
 
-// bindExprNames is storeNames for an expression over the relations of scope. One
+// bindExprNames is storeNames, and bindExprLiterals, for an expression over the relations of scope. One
 // that the planner cannot resolve stays as it is.
 func bindExprNames(ctx *Context, sql string, scope exprScope) string {
+	sql = bindExprLiterals(ctx, sql, scope)
 	e, err := parser.ParseExpr(sql)
 	if err != nil || len(parser.NameRefs(&e)) == 0 {
 		return sql
@@ -623,10 +624,13 @@ func bindExprNames(ctx *Context, sql string, scope exprScope) string {
 // bindTreeNames is bindExprNames for an expression kept as a parse tree, and as
 // the text src unless that is empty.
 func bindTreeNames(ctx *Context, e parser.Expr, src string, scope exprScope) (parser.Expr, string) {
-	if e == nil || len(parser.NameRefs(&e)) == 0 {
+	if e == nil {
 		return e, src
 	}
 	sql := cmp.Or(src, defaultExprToSQL(e))
+	if len(parser.NameRefs(&e)) == 0 && !strings.Contains(sql, "'") {
+		return e, src
+	}
 	if back, err := parser.ParseExpr(sql); err != nil || !sameParse(reflect.ValueOf(&back), reflect.ValueOf(&e)) {
 		return e, src
 	}

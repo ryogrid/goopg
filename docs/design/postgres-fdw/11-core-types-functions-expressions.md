@@ -323,6 +323,8 @@ The values travel with the planning catalog (`SearchPathCatalog.ParamValues`, as
 
 The class is found once per text and kept with the parameter types. Gate: `pgbench -M simple`, `extended` and `prepared` within 2 % (document 15 §6), and the join above, whose loss in `extended` is expected and reported, not hidden.
 
+**Literals in stored text (P15-26 c).** goopg stores the text of views, defaults, checks, generated columns, index predicates, WHEN, domains and parsed function bodies, where PostgreSQL stores constants. `optimizer.StoredLiterals` finds the date/time literals in the resolved expression, also in domains, arrays and ranges and next to an operand that gives them their type; `rewriteDateTimeLiterals` writes their values in ISO form into the text when the object is made. Not done: multiranges, which have no input function yet, and literals with `E''` or `U&''`.
+
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:
 - DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. money is not folded, as it depends on `lc_monetary`;
   `default_text_search_config` is due with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.

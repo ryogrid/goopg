@@ -239,6 +239,8 @@ type exprScope struct {
 	construct string
 	tables    []*catalog.Table
 	aliases   []string
+	// target is the type that the expression is assigned to, for a default.
+	target string
 }
 
 func tableScope(construct string, cols []catalog.Column) exprScope {
@@ -267,14 +269,21 @@ func bindCheck(ctx *Context, sql string, cols []catalog.Column) (string, error) 
 	return bindExprNames(ctx, text, tableScope("CHECK", cols)), nil
 }
 
-// bindDefault binds the operators and the names of a default.
-func bindDefault(ctx *Context, e parser.Expr) (parser.Expr, error) {
+// bindDefault binds the operators, the names and the literals of a default of type t.
+func bindDefault(ctx *Context, e parser.Expr, t catalog.Type) (parser.Expr, error) {
 	bound, err := bindTreeOperators(ctx, e, exprScope{}, "a default expression")
 	if err != nil {
 		return nil, err
 	}
-	bound, _ = bindTreeNames(ctx, bound, "", exprScope{})
+	bound, _ = bindTreeNames(ctx, bound, "", exprScope{target: scalarTypeName(t)})
 	return bound, nil
+}
+
+func scalarTypeName(t catalog.Type) string {
+	if t.IsArray {
+		return t.Name + "[]"
+	}
+	return t.Name
 }
 
 // bindTextOperators is bindTreeOperators for an expression kept as text.
@@ -399,7 +408,7 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 		return err
 	}
 	for i := range cols {
-		if cols[i].DefaultExpr, err = bindDefault(o.ctx, cols[i].DefaultExpr); err != nil {
+		if cols[i].DefaultExpr, err = bindDefault(o.ctx, cols[i].DefaultExpr, cols[i].Type); err != nil {
 			return planErrorAsExec(err)
 		}
 		if cols[i].GeneratedExpr, err = bindGenerated(o.ctx, cols[i], cols); err != nil {

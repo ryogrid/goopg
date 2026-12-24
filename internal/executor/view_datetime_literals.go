@@ -44,57 +44,13 @@ func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) 
 	if !ok {
 		return "", nil, false
 	}
-	settings := optimizer.DefaultPlannerSettings()
-	settings.TimeZone = timeZoneFromCtx(ctx)
-	settings.DateStyle = "ISO, " + dateStyleOrder(ctx)
-	settings.LiteralClock = nowFromCtx(ctx)
-	if ctx.GetSetting != nil {
-		settings.IntervalStyle, _ = ctx.GetSetting("intervalstyle")
-	}
-	if set := abbrevSetFromCtx(ctx); set != "" {
-		settings.TimezoneAbbreviations = set
-	}
-	plan, err := optimizer.PlanWithSettings(sel, optimizer.WithSchemaOnly(cat), settings)
+	plan, err := optimizer.PlanWithSettings(sel, optimizer.WithSchemaOnly(cat), storedLiteralSettings(ctx))
 	if err != nil || plan == nil {
 		return "", nil, false
 	}
-	var rewrites []viewLiteralRewrite
-	seen := map[int]bool{}
-	note := func(pos int, value string) {
-		if pos < 0 || pos >= len(rawDef) || seen[pos] {
-			return
-		}
-		start, end, old, ok := quotedLiteralAt(rawDef, pos)
-		if !ok || old == value {
-			return
-		}
-		seen[pos] = true
-		rewrites = append(rewrites, viewLiteralRewrite{start: start, end: end, text: "'" + strings.ReplaceAll(value, "'", "''") + "'"})
-	}
-	optimizer.WalkPlanExprsDeep(plan, func(e optimizer.Expr) {
-		switch x := e.(type) {
-		case *optimizer.TypedStringLit:
-			if isDateTimeLiteralType(x.Type) {
-				note(x.Pos(), x.Value)
-			}
-		case *optimizer.CastExpr:
-			if sc, ok := x.Operand.(*optimizer.StringConst); ok && isDateTimeLiteralType(x.TargetType) {
-				note(sc.Pos(), sc.Value)
-			}
-		}
-	})
-	if len(rewrites) == 0 {
+	out, ok := rewriteDateTimeLiterals(ctx, cat, rawDef, func(fn func(optimizer.Expr)) { optimizer.WalkPlanExprsDeep(plan, fn) })
+	if !ok {
 		return "", nil, false
-	}
-	sort.Slice(rewrites, func(i, j int) bool { return rewrites[i].start > rewrites[j].start })
-	out := rawDef
-	last := len(out) + 1
-	for _, r := range rewrites {
-		if r.end > last { // overlapping spans: give up rather than guess
-			return "", nil, false
-		}
-		out = out[:r.start] + r.text + out[r.end:]
-		last = r.start
 	}
 	reparsed, err := parser.Parse(out)
 	if err != nil || len(reparsed) != 1 {
@@ -105,6 +61,130 @@ func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) 
 		return "", nil, false
 	}
 	return out, newSel, true
+}
+
+// storedLiteralSettings are the session's settings for the literals of an object that is
+// created now.
+func storedLiteralSettings(ctx *Context) optimizer.PlannerSettings {
+	settings := optimizer.DefaultPlannerSettings()
+	settings.TimeZone = timeZoneFromCtx(ctx)
+	settings.DateStyle = "ISO, " + dateStyleOrder(ctx)
+	settings.LiteralClock = nowFromCtx(ctx)
+	if ctx.GetSetting != nil {
+		settings.IntervalStyle, _ = ctx.GetSetting("intervalstyle")
+	}
+	if set := abbrevSetFromCtx(ctx); set != "" {
+		settings.TimezoneAbbreviations = set
+	}
+	return settings
+}
+
+// rewriteDateTimeLiterals puts the values of the date/time literals that walk finds in the
+// place of the literals in sql.
+func rewriteDateTimeLiterals(ctx *Context, cat catalog.Catalog, sql string, walk func(func(optimizer.Expr))) (string, bool) {
+	var rewrites []viewLiteralRewrite
+	seen := map[int]bool{}
+	iso := *ctx // reads as the session does and writes what every session reads
+	iso.GetSetting = func(name string) (string, bool) {
+		if strings.EqualFold(name, "datestyle") {
+			return "ISO, " + dateStyleOrder(ctx), true
+		}
+		if ctx.GetSetting == nil {
+			return "", false
+		}
+		return ctx.GetSetting(name)
+	}
+	convert := func(typ, value string) (string, bool) {
+		t := typeFromSpelling(typ)
+		v, err := evalCast(NewStringDatum(value), typ, 0, &iso)
+		if err != nil || v.IsNull() {
+			return "", false
+		}
+		return recordFieldText(&iso, t, v), true
+	}
+	optimizer.StoredLiterals(cat, storedLiteralSettings(ctx), walk, convert, func(pos int, value string) {
+		if pos < 0 || pos >= len(sql) || seen[pos] {
+			return
+		}
+		start, end, old, ok := quotedLiteralAt(sql, pos)
+		if !ok || old == value {
+			return
+		}
+		seen[pos] = true
+		rewrites = append(rewrites, viewLiteralRewrite{start: start, end: end, text: "'" + strings.ReplaceAll(value, "'", "''") + "'"})
+	})
+	if len(rewrites) == 0 {
+		return "", false
+	}
+	sort.Slice(rewrites, func(i, j int) bool { return rewrites[i].start > rewrites[j].start })
+	last := len(sql) + 1
+	for _, r := range rewrites {
+		if r.end > last { // overlapping spans: give up rather than guess
+			return "", false
+		}
+		sql = sql[:r.start] + r.text + sql[r.end:]
+		last = r.start
+	}
+	return sql, true
+}
+
+// bindBodyLiterals is bindViewDateTimeLiterals for the body of a routine that is parsed
+// at CREATE, with the parameters of r.
+func bindBodyLiterals(ctx *Context, body string, r *catalog.Routine) string {
+	if !strings.Contains(body, "'") {
+		return body
+	}
+	stmts, err := parser.Parse(body)
+	if err != nil {
+		return body
+	}
+	c := *ctx
+	c.PlanCatalog = nil
+	args, names := routineInputParams(r)
+	bindRoutineScope(&c, r, args)
+	cat := optimizer.WithSchemaOnly(ctxPlanCatalog(&c))
+	text, ok := rewriteDateTimeLiterals(ctx, cat, body, func(fn func(optimizer.Expr)) {
+		for _, s := range stmts {
+			if plan, err := optimizer.PlanWithSettings(bindSQLFuncParams(&c, s, r.Name, names), cat, storedLiteralSettings(ctx)); err == nil && plan != nil {
+				optimizer.WalkStatementExprs(plan, fn)
+			}
+		}
+	})
+	if !ok {
+		return body
+	}
+	if _, err := parser.Parse(text); err != nil {
+		return body
+	}
+	return text
+}
+
+// bindExprLiterals is bindViewDateTimeLiterals for an expression over scope: a default, a
+// condition or the like keeps the values that its literals have when it is made.
+func bindExprLiterals(ctx *Context, sql string, scope exprScope) string {
+	if !strings.Contains(sql, "'") {
+		return sql
+	}
+	e, err := parser.ParseExpr(sql)
+	if err != nil {
+		return sql
+	}
+	cat := optimizer.WithSchemaOnly(optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx))
+	r, err := optimizer.ResolveExprOver(e, cat, "", scope.tables, scope.aliases)
+	if err != nil {
+		return sql
+	}
+	if lit, ok := r.(*optimizer.StringConst); ok { // takes the type of the column
+		r = &optimizer.CastExpr{Operand: lit, TargetType: scope.target}
+	}
+	text, ok := rewriteDateTimeLiterals(ctx, cat, sql, func(fn func(optimizer.Expr)) { optimizer.WalkExprDeep(r, fn) })
+	if !ok {
+		return sql
+	}
+	if _, err := parser.ParseExpr(text); err != nil {
+		return sql
+	}
+	return text
 }
 
 // quotedLiteralAt finds the plain single-quoted string literal a literal
@@ -138,16 +218,6 @@ func quotedLiteralAt(s string, pos int) (start, end int, value string, ok bool) 
 		b.WriteByte(s[j])
 	}
 	return 0, 0, "", false
-}
-
-func isDateTimeLiteralType(t string) bool {
-	switch strings.ToLower(t) {
-	case "date", "time", "timetz", "timestamp", "timestamptz", "interval",
-		"time without time zone", "time with time zone",
-		"timestamp without time zone", "timestamp with time zone":
-		return true
-	}
-	return false
 }
 
 // dateStyleOrder is the input field order of the session DateStyle (MDY,
