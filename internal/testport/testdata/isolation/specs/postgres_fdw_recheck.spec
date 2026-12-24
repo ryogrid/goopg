@@ -61,9 +61,10 @@ step s1_filter { SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.v <> 'new' FOR UPD
 step s1_cross { SELECT l.v, ft.v FROM l, ft WHERE l.v || ft.v <> 'newt1' AND ft.i = 1 FOR UPDATE OF l; }
 # sorted
 step s1_sort { SELECT l.v, ft.i FROM l, ft WHERE l.i <= ft.i ORDER BY ft.i DESC FOR UPDATE OF l; }
-# semi and anti joins, whose inner side is read again
+# semi and anti joins: the row of the inner side is kept
 step s1_exists { SELECT l.* FROM l WHERE EXISTS (SELECT FROM ft WHERE ft.i = l.i AND ft.v IS NOT NULL) FOR UPDATE; }
 step s1_notexists { SELECT l.* FROM l WHERE NOT EXISTS (SELECT FROM ft WHERE ft.i = l.i + 1) FOR UPDATE; }
+step s1_in { SELECT l.* FROM l WHERE l.i IN (SELECT i FROM fu) FOR UPDATE; }
 step s1_commit { COMMIT; }
 
 permutation s0_v s1_expr s0_commit s1_commit
@@ -83,3 +84,5 @@ permutation s0_i s1_exists s0_commit s1_commit
 permutation s0_v s1_exists s0_commit s1_commit
 permutation s0_i s1_notexists s0_commit s1_commit
 permutation s0_del s1_left s0_commit s1_commit
+permutation s0_i s1_in s0_commit s1_commit
+permutation s0_v s1_in s0_commit s1_commit

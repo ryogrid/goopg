@@ -1,6 +1,9 @@
 package misc
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // SetPrivilegeHook installs set_config_option's PGC_SUSET check (guc.c):
 // a PGC_SUSET parameter may be SET, SET LOCAL, RESET or applied from a
@@ -28,14 +31,24 @@ func (s *SessionRegistry) PopRole() {
 	}
 }
 
-// CheckSetPrivilege reports the error SET name would raise for lack of
-// privilege, without setting anything — CREATE / ALTER FUNCTION ... SET
-// validates a clause this way (validate_option_array_item). An unknown name
-// passes; the value check reports it.
+// CheckSetPrivilege is the privilege check of validate_option_array_item, for a
+// setting that is stored: in a routine, or for a role or database. Besides the
+// PGC_SUSET parameters it covers names that no loaded library has defined: such
+// a name can turn out to be a PGC_SUSET parameter later.
 func (s *SessionRegistry) CheckSetPrivilege(name string) error {
-	v, ok := s.lookupVariable(name)
+	lname := strings.ToLower(name)
+	if mapped, ok := mapOldGUCNames[lname]; ok {
+		lname = mapped
+	}
+	v, ok := s.global.Get(lname)
 	if !ok {
-		return nil
+		v, ok = s.lookupModuleVar(lname)
+	}
+	switch pg, isPG := pgGUCs[lname]; {
+	case isPG:
+		v = &Variable{Name: pg.Name, Context: pg.Context}
+	case !ok:
+		v = &Variable{Name: name, Context: ContextSuset}
 	}
 	return s.checkSetPrivilege(v)
 }

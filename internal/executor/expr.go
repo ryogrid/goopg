@@ -788,19 +788,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			if err := checkFloatRange(x.Op, lf, rf, fResult); err != nil {
 				return Datum{}, err
 			}
-			fs := PGFloatOut(fResult, bits)
-			if fs == "-0" {
-				return negativeZero, nil
-			}
-			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
-			// representation (no trailing ".0"). For scientific notation or fractional
-			// values, keep as string for float-format display.
-			if m, s, ok := parseNumericFast(fs); ok {
-				return Datum{Kind: KindNumeric, Int: m, Scale: s}, nil
-			}
-			// Scientific notation or fractional float: keep as string so dispatch
-			// can format it with strconv.FormatFloat rather than big.Int decimal expansion.
-			return NewStringDatum(fs), nil
+			return floatTextDatum(PGFloatOut(fResult, bits)), nil
 		}
 		// Two character-string operands compare as text, whatever their
 		// values look like (M0146-0053; the compiled twin reads the same
@@ -6077,6 +6065,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return NewStringDatum("false"), nil
 		case KindInt:
 			return NewStringDatum(strconv.FormatInt(d.Int, 10)), nil
+		case KindNumeric:
+			return NewStringDatum(numericText(d)), nil
 		case KindTime:
 			if isTimeOnlyValue(d.TimeValue()) {
 				return NewStringDatum(string(appendTimeOnlyValueText(nil, d.TimeValue()))), nil
@@ -6533,7 +6523,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// M0097-0056: prevents 'foo'::numeric from succeeding silently.
 		switch d.Kind {
 		case KindNumeric:
-			d.Flags &^= flagNegativeZero // numeric has no -0
+			d.Flags &^= flagNegativeZero | flagFloatExp // numeric has neither
 			return d, nil
 		case KindInt:
 			return numericFromInt(d.Int), nil
@@ -10467,7 +10457,9 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 		case x.IsNonCorrelated:
 			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
 		default:
-			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, subqueryCacheKey(row))
+			// All sublinks of the statement share the store: the row alone
+			// is the key of another sublink too.
+			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
 		}
 		// Correlated results may be cached only when the inner plan is
 		// free of volatile functions and LockRows (Stage 9 cacheability
@@ -15849,7 +15841,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				m, sc, perr := parseNumeric(sv)
 				if perr == nil {
-					return newNumeric(m, int(sc)), nil
+					r := newNumeric(m, int(sc))
+					r.Flags |= v.Flags & flagFloatExp
+					return r, nil
 				}
 			}
 			return v, nil
@@ -16155,7 +16149,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		sessionPRNGMu.Lock()
 		v := sessionPRNG.Float64()
 		sessionPRNGMu.Unlock()
-		return NewStringDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
 
 	case "setseed":
 		// setseed(double precision) — seed ∈ [-1, 1]. M0097-0071.
@@ -16204,7 +16198,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 		result := mean + stddev*z
-		return NewStringDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
 
 	// ── float8 aggregate state functions ─────────────────────────────────
 	// These back stddev, variance, regression aggregates in PostgreSQL.

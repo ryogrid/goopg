@@ -71,7 +71,7 @@ func checkForeignTarget(ctx *Context, t *optimizer.ForeignTarget, cmd string) er
 	if t.Root != nil || ctx.permsChecked {
 		return lockForeignTarget(ctx, t.Table)
 	}
-	role := ctx.NonSuperuserRole
+	role := privilegeRole(ctx)
 	if t.View != nil {
 		if !dmlPrivilegePermitted(ctx, t.View, cmd) || t.ReadsView && !dmlPrivilegePermitted(ctx, t.View, "SELECT") {
 			return &ExecError{Code: "42501", Message: "permission denied for view " + t.View.Name}

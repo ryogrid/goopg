@@ -278,7 +278,7 @@ func (v *Variable) canonicalizeType(current, value string) (string, error) {
 			suffix = ""
 		}
 		f, err := strconv.ParseFloat(numStr, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || suffix != "" && v.Unit == UnitNone {
 			return "", fmt.Errorf("invalid value for parameter %q: %q", v.Name, value)
 		}
 		// Convert unit suffix for time-unit GUCs (e.g. vacuum_cost_delay in ms).

@@ -177,6 +177,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column
@@ -627,6 +642,36 @@ ALTER TABLE w1 DROP COLUMN tmp;
 Do this before anything else is done with the directory in PostgreSQL: its VACUUM
 removes the marked rows, and the table can then only come from a backup. `pg_dump` from
 goopg and a restore in PostgreSQL avoids the problem altogether.
+
+## Updates and rows that were lost under load
+
+Older versions had two defects that gave no error. The results cannot be corrected
+afterwards; compare with another source if the numbers matter:
+
+- An `UPDATE` or `DELETE` that waited for another transaction's `UPDATE` of the same row
+  could change nothing and report `UPDATE 0`, about once in 50000 updates of a row that
+  25 clients change all the time. Counters and balances can be too low or too high.
+- A query with a nested loop over a hash join over a filtered subquery could leave out
+  up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
+  Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
+
+Four more gave wrong rows whenever a statement had a certain form:
+
+- `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
+  the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
+  rows of the table.
+- A list of column aliases that uses the name of another column of the table, as in
+  `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
+  an `UPDATE` through a view of this form could change the wrong column.
+- `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
+  ignored, and the values went into the first columns of the table in their order. With
+  `ON CONFLICT` the wrong row could be updated, or a new one inserted.
+- Two conditions `x IN (SELECT ...)`, `NOT IN`, `= ANY` or `op ALL` in one statement whose
+  subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
+  `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
+  could change or delete the wrong rows.
+
+Look for such statements in applications and views, and check what they have written.
 
 ## DDL waits for open transactions
 

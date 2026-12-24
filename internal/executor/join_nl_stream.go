@@ -143,6 +143,19 @@ type nlJoinStream struct {
 // the general join path (which is what lockRowsOp sits above) and off for the
 // keyless semi/anti path, matching which of the two old drains captured TIDs.
 func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
+	var scanLeaf currentTIDProvider
+	if captureCTID {
+		// The ctid side-channel is an optimisation for LockRows;
+		// if an unrecognised operator sits between the join and its
+		// scan leaf, skip the capture rather than failing the join.
+		// LockRows will diagnose the unsupported shape through its
+		// own findScanLeaf walker at Open time.
+		if sl, err := findScanLeaf(o.left); err == nil {
+			scanLeaf = sl
+			// The capture reads sl.currentTID after each outer row.
+			disableFilterReadAhead(o.left)
+		}
+	}
 	if err := o.left.Open(ctx); err != nil {
 		return err
 	}
@@ -212,24 +225,13 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		o:         o,
 		inner:     inner,
 		mat:       mat,
+		scanLeaf:  scanLeaf,
 		lw:        len(o.left.Schema()),
 		rw:        len(o.right.Schema()),
 		semiAnti:  o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti,
 		anti:      o.plan.Type == optimizer.JoinTypeAnti,
 		fillOuter: o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull,
 		fillInner: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
-	}
-	if captureCTID {
-		// The ctid side-channel is an optimisation for LockRows;
-		// if an unrecognised operator sits between the join and its
-		// scan leaf, skip the capture rather than failing the join.
-		// LockRows will diagnose the unsupported shape through its
-		// own findScanLeaf walker at Open time.
-		if sl, err := findScanLeaf(o.left); err == nil {
-			m.scanLeaf = sl
-			// The capture reads sl.currentTID after each outer row.
-			disableFilterReadAhead(o.left)
-		}
 	}
 	m.armOuterDefer()
 	o.nlStream = m
@@ -505,6 +507,13 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		// S4a (D3.2): one qualifying inner tuple decides this outer tuple.
 		// Never emit the joined row (the join's schema is outer-only) and
 		// never scan further inner tuples.
+		if marks := m.o.plan.InnerMarks(); len(marks) > 0 && !m.anti {
+			if err := m.finishOuterRow(); err != nil {
+				return nil, false, err
+			}
+			m.phase = nlPhaseOuter
+			return rowWithMarks(m.outerRow, inner, marks), true, nil
+		}
 		return m.finishOuter()
 	}
 	if m.fillInner {

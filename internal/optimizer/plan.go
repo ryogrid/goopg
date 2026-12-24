@@ -4,6 +4,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1076,7 +1077,7 @@ type SeqScan struct {
 	// querying role). Unset (PrivilegeCheckRoleSet == false) means "use the
 	// querying session's own role", the direct-table-scan default. M0122-0008
 	// (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge
@@ -1270,7 +1271,7 @@ type IndexScan struct {
 	schema   Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name. M0122-0008 (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SmallDim — see SeqScan's field of the same name (M0125-0043). An
 	// IndexScan substituted for a SeqScan by a later pass copies it from the
@@ -1346,6 +1347,7 @@ type NestedLoopIndexJoin struct {
 	// insertion gate requires ANALYZE stats, which are in-memory and
 	// restart-lost).
 	InnerMemo *Memoize
+	marks     []int // as those of a Join
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1568,7 +1570,7 @@ type IndexOnlyScan struct {
 	schema   Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name. M0122-0008 (view-owner privilege gap).
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1).
 	// Field exists for the §4 minimal set; stamping of IndexOnlyScan
@@ -1785,6 +1787,9 @@ type Join struct {
 	// SJInfo is the placeholder SpecialJoinInfo of a SEMI or ANTI join that the
 	// outer-join reduction made (demotedAntiSJInfo); nil for other joins.
 	SJInfo *SpecialJoinInfo
+	// marks are the junk columns of the inner side that a semi join returns
+	// behind the outer row, by their position there (EvalPlanQual).
+	marks  []int
 	schema Schema
 }
 
@@ -1819,13 +1824,47 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 func (n *Join) Output() Schema {
 	if n.Type == JoinTypeSemi || n.Type == JoinTypeAnti {
 		if n.Left != nil {
-			return n.Left.Output()
+			return withInnerMarks(n.Left, n.Right, n.marks)
 		}
 	}
 	if n.Type.IsRightSemiAnti() && n.Right != nil {
-		return n.Right.Output()
+		return withInnerMarks(n.Right, n.Left, n.marks)
 	}
 	return n.schema
+}
+
+// InnerMarks are the columns of the inner side that a semi join returns behind
+// the outer row.
+func (n *Join) InnerMarks() []int { return n.marks }
+
+// InnerMarks is that of a Join.
+func (n *NestedLoopIndexJoin) InnerMarks() []int { return n.marks }
+
+func withInnerMarks(outer, inner Node, marks []int) Schema {
+	if len(marks) == 0 {
+		return outer.Output()
+	}
+	from := inner.Output()
+	out := slices.Clone(outer.Output())
+	for _, at := range marks {
+		out = append(out, from[at])
+	}
+	return out
+}
+
+// marksOf are the junk columns of the inner side of a semi join. An anti join
+// has no row there, and an inner row is read again if it has none.
+func marksOf(t JoinType, inner Node) []int {
+	if t != JoinTypeSemi && t != JoinTypeRightSemi {
+		return nil
+	}
+	var out []int
+	for i, c := range inner.Output() {
+		if c.Resjunk {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // AggregateCall is one aggregate function invocation in an Aggregate node.
@@ -3247,7 +3286,7 @@ type Insert struct {
 	Foreign *ForeignTarget
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows that are routed
 	// to foreign partitions.
-	CheckRole    string
+	CheckRole    uint32
 	CheckRoleSet bool
 }
 
@@ -4099,6 +4138,8 @@ type DistinctOn struct {
 	Child   Node
 	KeyCols []int // indices into the output schema for DISTINCT ON keys
 	schema  Schema
+	// semiJoin: it makes the inner side of a semi join unique (create_unique_path).
+	semiJoin bool
 	// PartialUnique marks the per-worker dedup node of the parallel
 	// `Unique -> Gather Merge -> Unique` distinct shape (M0146-0027 slice
 	// 2) — the `*Aggregate.PartialGroup` counterpart. A marked node
@@ -4269,7 +4310,7 @@ type BitmapHeapScan struct {
 	schema        Schema
 	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
 	// same name.
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge

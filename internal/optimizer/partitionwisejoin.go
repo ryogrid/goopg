@@ -100,7 +100,8 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 			fill[k] = v
 		}
 		fills = append(fills, fill)
-		rows, width := s.builder.sizeJoinRel(c1, c2, clauses, nil)
+		own, ownClauses := s.withStatisticsOf(clauses, map[int]*catalog.Table{i1: ps1.parts[at[0]], i2: ps2.parts[at[1]]})
+		rows, width := own.calcJoinrelSize(s.cat, c1, c2, ownClauses, nil)
 		if !(rows >= 1) {
 			rows = 1
 		}
@@ -133,6 +134,26 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 	pa.pwFills = fills
 	addPath(joinrel, pa, "partitionwise-join")
 	return nil
+}
+
+// withStatisticsOf is the search with the partitions at their parents' places,
+// for the selectivity of clauses between them: PG estimates a child join with
+// the children's statistics (adjust_appendrel_attrs over the restrictlist).
+func (s *searchCtx) withStatisticsOf(clauses []*restrictInfo, parts map[int]*catalog.Table) (*searchCtx, []*restrictInfo) {
+	own := *s
+	own.relInfos = slices.Clone(s.relInfos)
+	for i, tbl := range parts {
+		info := &own.relInfos[i]
+		info.table, info.statsTable = tbl, nil
+		info.baseRows = max(tableRows(tbl), 1)
+	}
+	copies := make([]*restrictInfo, len(clauses))
+	for i, ri := range clauses {
+		cp := *ri
+		cp.normSelecValid = false
+		copies[i] = &cp
+	}
+	return &own, copies
 }
 
 // baseRelIndex is the search position of a base rel (its one relid bit).
@@ -199,7 +220,7 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 	rel.baseOffset = parent.baseOffset
 	cinfo := pinfo
 	cinfo.table = tbl
-	cinfo.appendrel = false
+	cinfo.statsTable, cinfo.appendrel = nil, false
 	cinfo.baseRows = childRelTuples(member, tbl)
 	cinfo.localFilter = memberLocalFilter(member)
 	cinfo.hasLocalFilter = cinfo.localFilter != nil

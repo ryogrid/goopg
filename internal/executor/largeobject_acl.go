@@ -11,8 +11,8 @@ import (
 // GRANT / REVOKE … ON LARGE OBJECT (M0149-0001h1a slice 3): a port of
 // aclchk.c's ExecGrant_Largeobject. A large object's ACL lives only in its
 // pg_largeobject_metadata row (lomacl) — large-object OIDs are chosen by the
-// user and may equal any other object's OID, so goopg's OID-keyed ACL store
-// cannot hold them. Each statement:
+// user and may equal any other object's OID, so goopg's ACL store
+// does not hold them. Each statement:
 //
 //  1. resolves the objects (42704 "large object %u does not exist"), then the
 //     grantees (42704 role), then the privileges (0LP01 "invalid privilege
@@ -40,6 +40,11 @@ func loParseACL(im *catalog.InMemory, text string, owner uint32) ([]aclItem, err
 		return []aclItem{{Grantee: owner, Grantor: owner, Mode: loPrivAll}}, nil
 	}
 	return aclParseItems(im, text)
+}
+
+func largeObjectACLObject(im *catalog.InMemory, owner uint32, text string) (aclObject, error) {
+	items, err := loParseACL(im, text, owner)
+	return aclObject{owner: owner, acl: items, stored: true}, err
 }
 
 // execLargeObjectACLChange runs GRANT / REVOKE … ON LARGE OBJECT.
@@ -224,27 +229,7 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		if err != nil {
 			return err
 		}
-		var merged []aclItem
-		for _, it := range items {
-			if it.Grantee == owner {
-				it.Grantee = newOwner
-			}
-			if it.Grantor == owner {
-				it.Grantor = newOwner
-			}
-			dup := false
-			for i := range merged {
-				if merged[i].Grantee == it.Grantee && merged[i].Grantor == it.Grantor {
-					merged[i].Mode |= it.Mode
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				merged = append(merged, it)
-			}
-		}
-		newACL = aclFormatItems(im, merged)
+		newACL = aclFormatItems(im, catalog.ACLNewOwner(items, owner, newOwner))
 	}
 	return loRewriteMetadata(ctx, tbl, loid, newOwner, newACL)
 }

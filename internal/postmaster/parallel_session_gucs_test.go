@@ -141,9 +141,8 @@ func TestSessionDebugParallelQuery(t *testing.T) {
 // Today the GUC→behaviour chain is tested as two disjoint halves — SET→reader
 // (above) and context-field→behaviour (elsewhere) — with the
 // `ectx.X = sessionX(sess)` line covered by neither. That gap is exactly how
-// the pre-existing inconsistency survived, where FreezeMinAge and
-// EnableOpportunisticPrune are assigned on the simple-query path but never on
-// the extended one. This test applies the assignment block the way dispatch
+// the pre-existing inconsistency survived, where EnableOpportunisticPrune is
+// assigned on the simple-query path but never on the extended one. This test applies the assignment block the way dispatch
 // does and asserts every field lands, so a field added to one path and
 // forgotten on the other fails here.
 func TestParallelGUCsReachExecutorContext(t *testing.T) {

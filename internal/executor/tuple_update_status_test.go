@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -171,5 +172,79 @@ func TestRowTargetSettle(t *testing.T) {
 				t.Errorf("status %d row %q err %v, want %d %q", st, got, err, c.want, c.row)
 			}
 		})
+	}
+}
+
+// An update that is not HOT marks the old version first and writes its t_ctid
+// later. Whoever looks at the row while that and the commit happen must not take
+// it for deleted: the change of a waiting UPDATE was lost.
+func TestRowTargetSettleDuringUpdate(t *testing.T) {
+	ctx, cat, cleanup := newDDLFixture(t)
+	defer cleanup()
+	for _, sql := range []string{"CREATE TABLE it (a int)", "INSERT INTO it VALUES (1), (2)"} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ctx.TxnMgr.Commit(ctx.Tx); err != nil {
+		t.Fatal(err)
+	}
+	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "it"})
+	rel := cat.RelFileNode(tbl)
+	old, next := storage.ItemPointer{Offset: 1}, storage.ItemPointer{Offset: 2}
+	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Pool.Unpin(s)
+	change := func(fn func(page storage.Page) error) {
+		s.Lock()
+		defer s.Unlock()
+		if err := fn(s.Page()); err != nil {
+			t.Error(err)
+		}
+	}
+	for range 60000 {
+		updater, err := ctx.TxnMgr.Begin(transam.IsolationReadCommitted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updater.XID, err = ctx.TxnMgr.AssignXID(updater); err != nil {
+			t.Fatal(err)
+		}
+		if ctx.Tx, err = ctx.TxnMgr.Begin(transam.IsolationReadCommitted); err != nil {
+			t.Fatal(err)
+		}
+		// The new version is there before, which nobody can see.
+		change(func(page storage.Page) error {
+			raw, err := storage.PageGetItemRawNoCopy(page, next.Offset)
+			if err != nil {
+				return err
+			}
+			binary.LittleEndian.PutUint32(raw, uint32(updater.XID))
+			if err := storage.PageSetHeapTupleCtid(page, old.Offset, old); err != nil {
+				return err
+			}
+			return storage.PageSetHeapTupleXmax(page, old.Offset, updater.XID)
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := stampOldCtid(ctx, rel, old.Block, old.Offset, next); err != nil {
+				t.Error(err)
+			}
+			if err := ctx.TxnMgr.Commit(updater); err != nil {
+				t.Error(err)
+			}
+		}()
+		target := &rowTarget{ctx: ctx, rel: rel, cols: tbl.Columns, ptr: old, req: multixact.StatusUpdate}
+		st, _, _, err := target.settle()
+		<-done
+		if err != nil || st != tmOK || target.ptr != next {
+			t.Fatalf("status %d at %v, err %v; want the new version %v", st, target.ptr, err, next)
+		}
+		if err := ctx.TxnMgr.Commit(ctx.Tx); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

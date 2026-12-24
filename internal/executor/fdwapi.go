@@ -272,16 +272,15 @@ func (c *Context) FdwSetting(name string) (string, bool) {
 }
 
 // FdwUserOID implements optimizer.FdwSession.
-func (c *Context) FdwUserOID(checkAsUser string, set bool) uint32 {
+func (c *Context) FdwUserOID(checkAsUser uint32, set bool) uint32 {
 	im, ok := c.Catalog.(*catalog.InMemory)
-	if !ok || set && checkAsUser == "" {
+	if !ok {
 		return catalog.BootstrapSuperuserOID
 	}
 	if !set {
 		return currentRoleOID(im, c)
 	}
-	oid, _ := im.RoleOID(checkAsUser)
-	return oid
+	return aclOwnerOrBootstrap(checkAsUser)
 }
 
 // foreignScanOp is nodeForeignscan.c.

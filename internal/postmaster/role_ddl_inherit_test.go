@@ -28,8 +28,8 @@ import (
 // the leading space would match the NAME and report NOINHERIT here.
 func TestCreateRoleInheritDefaultsTrue(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE regress_test_def_inherit", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE regress_test_def_inherit", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	a, ok := im.LookupRoleAttrs("regress_test_def_inherit")
@@ -62,9 +62,9 @@ func TestCreateAndAlterRoleNoInherit(t *testing.T) {
 		{"ALTER ROLE regress_test_inherit WITH INHERIT", true},
 		{"ALTER ROLE regress_test_inherit WITH NOINHERIT", false},
 	} {
-		handled, err := s.tryHandleRoleDDL(step.sql, "postgres", nil)
-		if !handled || err != nil {
-			t.Fatalf("%s: handled=%v err=%v", step.sql, handled, err)
+		err := s.runRoleDDL(step.sql, "postgres", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", step.sql, err)
 		}
 		if got := inherit(step.sql); got != step.want {
 			t.Errorf("%s: rolinherit = %v, want %v", step.sql, got, step.want)
@@ -77,11 +77,11 @@ func TestCreateAndAlterRoleNoInherit(t *testing.T) {
 // later ALTER that never mentions INHERIT must not resurrect it.
 func TestAlterRoleUnrelatedAttrPreservesInherit(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE erin WITH NOINHERIT", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE erin: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE erin WITH NOINHERIT", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE erin: %v", err)
 	}
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE erin WITH CREATEDB", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE erin: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE erin WITH CREATEDB", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE erin: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	a, _ := im.LookupRoleAttrs("erin")
@@ -98,11 +98,11 @@ func TestAlterRoleUnrelatedAttrPreservesInherit(t *testing.T) {
 // catalog's pg_authid VirtualRows builder, not the on-disk global/1260 heap.
 func TestPgAuthidVirtualRowReportsRolinherit(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE frank WITH NOINHERIT", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE frank: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE frank WITH NOINHERIT", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE frank: %v", err)
 	}
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE grace", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE grace: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE grace", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE grace: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	tbl, ok := im.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_authid"})
@@ -143,8 +143,8 @@ func TestGrantRoleMembershipInheritOptionDefaultsToGranteeRolinherit(t *testing.
 		"CREATE ROLE inheriting_member",
 		"CREATE ROLE noinherit_member WITH NOINHERIT",
 	} {
-		if handled, err := s.tryHandleRoleDDL(sql, "postgres", nil); !handled || err != nil {
-			t.Fatalf("%s: handled=%v err=%v", sql, handled, err)
+		if err := s.runRoleDDL(sql, "postgres", nil); err != nil {
+			t.Fatalf("%s: %v", sql, err)
 		}
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
@@ -178,8 +178,8 @@ func TestGrantRoleMembershipInheritOptionDefaultsToGranteeRolinherit(t *testing.
 func TestGrantRoleMembershipExplicitInheritOverridesRolinherit(t *testing.T) {
 	s := newTestRoleServer()
 	for _, sql := range []string{"CREATE ROLE target_role", "CREATE ROLE ni_member WITH NOINHERIT"} {
-		if handled, err := s.tryHandleRoleDDL(sql, "postgres", nil); !handled || err != nil {
-			t.Fatalf("%s: handled=%v err=%v", sql, handled, err)
+		if err := s.runRoleDDL(sql, "postgres", nil); err != nil {
+			t.Fatalf("%s: %v", sql, err)
 		}
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)

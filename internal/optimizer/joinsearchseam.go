@@ -734,9 +734,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(conjuncts, synth...)
 	}
 	foreign := planStateOf(cat).hasForeignLeaves()
-	if foreign {
-		conjuncts = foreignConstantClasses(conjuncts, scans)
-	}
+	outerRefs := !ctx.existsSublinkBody || foreign
+	conjuncts = constantClasses(conjuncts, scans, outerRefs)
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
 	ecInner := append([]Expr(nil), conjuncts...)
@@ -800,7 +799,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// are then exactly the ones the closure above could see, none of which
 		// sits on a nullable side (a WHERE conjunct reaching one was held
 		// above, and the ON conjuncts are not in the list yet).
-		derived, redundant := deriveOuterLinkConstants(outerLinks, conjuncts, spans)
+		derived, redundant := deriveOuterLinkConstants(outerLinks, conjuncts, spans, outerRefs)
 		derived = append(derived, belowFull...)
 		for _, lk := range outerLinks {
 			for _, c := range splitAnd(lk.pred) {
@@ -926,11 +925,12 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 		delayedQuals = append(delayedQuals, newDelayedQual(delayedCondition{c, scope}, outerLinks, ctx.joinInfoList, spans))
 	}
+	conjuncts, ecInner, semiQuals = semiConstantClasses(conjuncts, ecInner, semiQuals, spans, ctx.joinInfoList, outerNullable, scans, outerRefs)
 	reduced := reducedPulledEqualities(ecInner, semiQuals, spans, leafRangeRelSet(nReal, len(scans)), ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, reduced...)
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
-	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, ctx.scalarSublinkBody, nReal)
+	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
@@ -954,6 +954,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			local[n] = localizeExprToLeaf(p, at)
 		}
 		scans[i] = pruneAppendRel(scans[i], local, cat, ctx.settings)
+	}
+	for _, lk := range outerLinks {
+		if lk.jointype != parser.JoinFull && constantFalseConjunct(lk.pred) {
+			// populate_joinrel_with_paths marks the nullable side as dummy.
+			for i := range nReal {
+				if relsSubset(leafRangeRelSet(i, i+1), lk.nullable) && !isDummyRelNode(scans[i]) {
+					scans[i] = dummyRelResult(scans[i])
+				}
+			}
+		}
 	}
 	for i := range nReal {
 		scans[i] = excludeLeaf(scans[i], locals.byBinding[i], rangeBinding{offset: spans[i].lo}, cat, ctx.settings.ConstraintExclusion)
@@ -1024,7 +1034,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// at 0 — and a lone GROUP BY / DISTINCT output column is marked
 		// isunique (:5865-5883). leafBaseScan strips a leaf-local *Filter
 		// wrapper without touching the classification.
-		if isSubplanLeaf(scans[i]) {
+		// A table that is scanned with its children has its own (statsTable).
+		if relInfos[i].statsTable == nil && isSubplanLeaf(scans[i]) {
 			if t := EstimateRows(scans[i]); t > 0 {
 				relInfos[i].leafTuples = float64(t)
 				if r := EstimateRows(leaves[i]); r > 0 {
@@ -1423,26 +1434,21 @@ func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInf
 // that can still meet has `pres = const` (the preserved leaf's restriction)
 // and `null = const` (the derived one), so `pres = null` holds for it
 // already. PG throws back a constant-TRUE clause with the removed clause's
-// required_relids only so the join is not seen as clauseless; here a clause
-// is reported redundant only when its link keeps another spanning conjunct,
-// which does that job. TPC-DS Q78's `ss_sold_year = ws_sold_year` is the
+// required_relids only so the join is not seen as clauseless; here the
+// SpecialJoinInfo does that. TPC-DS Q78's `ss_sold_year = ws_sold_year` is the
 // case: PG merges on item and customer alone, and the year no longer
 // multiplies into the join's selectivity.
-func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []leafSpan) ([]Expr, map[Expr]bool) {
+func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []leafSpan, outerRefs bool) ([]Expr, map[Expr]bool) {
 	if len(links) == 0 {
 		return nil, nil
 	}
-	constByIdent := make(map[columnIdent]Expr)
+	constants := make(map[columnIdent]Expr)
 	for _, c := range conjuncts {
-		cr, konst, ok := isColumnRefConstEquality(c)
-		if !ok {
-			continue
-		}
-		if _, dup := constByIdent[identOf(cr)]; !dup {
-			constByIdent[identOf(cr)] = konst
+		if m, konst, id := memberIsFixed(c, outerRefs); m != nil && constants[id] == nil {
+			constants[id] = konst
 		}
 	}
-	if len(constByIdent) == 0 {
+	if len(constants) == 0 {
 		return nil, nil
 	}
 	var anyNullable RelSet
@@ -1451,17 +1457,10 @@ func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []
 	}
 	var out []Expr
 	redundant := make(map[Expr]bool)
-	seen := make(map[columnIdent]bool)
+	seen := make(map[columnIdent]Expr)
 	for _, lk := range links {
-		ons := splitAnd(lk.pred)
-		spanning := 0
-		for _, c := range ons {
-			if rs, ok := relidsOfExpr(c, spans); ok && relsOverlap(rs, lk.preserved) && relsOverlap(rs, lk.nullable) {
-				spanning++
-			}
-		}
-		for _, c := range ons {
-			a, b, ok := isColumnRefEquality(c) // same-type bare refs only
+		for _, c := range splitAnd(lk.pred) {
+			a, b, ok := ecEquality(c)
 			if !ok {
 				continue
 			}
@@ -1470,7 +1469,7 @@ func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []
 			if !okA || !okB || ra == 0 || rb == 0 {
 				continue
 			}
-			var pres, null *ColumnRef
+			var pres, null Expr
 			var rpres, rnull RelSet
 			switch {
 			case relsSubset(ra, lk.preserved) && relsSubset(rb, lk.nullable):
@@ -1485,20 +1484,22 @@ func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []
 			if relsOverlap(rpres, anyNullable) || relsOverlap(rnull, lowerNullable(lk, links)) {
 				continue
 			}
-			konst, ok := constByIdent[identOf(pres)]
-			if !ok || seen[identOf(null)] {
+			from, _ := memberKey(pres)
+			to, _ := memberKey(null)
+			konst := constants[from]
+			if konst == nil {
 				continue
 			}
 			d := &BinaryOp{Op: parser.OpEq, Left: null, Right: konst}
-			if !conjunctIsLocalEligible(d) || tableForCol(d, spans) < 0 {
+			if !conjunctLocalEligibility(d, true) || tableForCol(d, spans) < 0 {
 				continue
 			}
-			out = append(out, d)
-			seen[identOf(null)] = true
-			if spanning > 1 {
-				redundant[c] = true
-				spanning--
+			// Another value for the same member is a contradiction to be found.
+			if seen[to] == nil || !exprEqual(seen[to], konst) {
+				out = append(out, d)
+				seen[to] = konst
 			}
+			redundant[c] = true
 		}
 	}
 	return out, redundant
@@ -1551,7 +1552,7 @@ func outerOnQualsOK(links []outerChainLink, spans []leafSpan) bool {
 		}
 		for _, c := range splitAnd(lk.pred) {
 			rs, ok := relidsOfExpr(c, spans)
-			if !ok || rs == 0 && lk.jointype != parser.JoinFull || !relsSubset(rs, lk.preserved|lk.nullable) {
+			if !ok || !relsSubset(rs, lk.preserved|lk.nullable) {
 				return false
 			}
 			switch {

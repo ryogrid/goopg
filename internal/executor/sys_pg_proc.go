@@ -389,7 +389,7 @@ func procACLDatum(cat catalog.Catalog, r *catalog.Routine) Datum {
 	if !ok {
 		return NullDatum
 	}
-	return aclDatum(im, im.ProcACLText(r.OID, im.RoleNameForOID(r.OwnerOrDefault())))
+	return storedACLDatum(im, catalog.ObjectACLKey(r.DBOid, r.OID))
 }
 
 // pgProcArgMetaJSON serializes the Routine metadata the 30 physical columns

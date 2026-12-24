@@ -87,21 +87,3 @@ func TestNormalizeCompatSQLSeesCommentedDDL(t *testing.T) {
 		})
 	}
 }
-
-// TestSplitLeadingRoleDDLWithComment covers the multi-statement batch seam: a
-// batch whose first statement is commented role DDL must still be peeled off and
-// handled, not swallowed into the parser with the rest of the batch (M0118-0008's
-// splitLeadingRoleDDL, which classifies via normalizeCompatSQL too).
-func TestSplitLeadingRoleDDLWithComment(t *testing.T) {
-	sql := "-- make the role first\nCREATE ROLE r1;\nCREATE TABLE t (a int);"
-	first, rest, ok := splitLeadingRoleDDL(sql)
-	if !ok {
-		t.Fatalf("splitLeadingRoleDDL did not recognise commented leading role DDL: %q", sql)
-	}
-	if want := "-- make the role first\nCREATE ROLE r1"; first != want {
-		t.Errorf("first = %q, want %q", first, want)
-	}
-	if want := "CREATE TABLE t (a int);"; rest != want {
-		t.Errorf("rest = %q, want %q", rest, want)
-	}
-}

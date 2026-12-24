@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -31,7 +30,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
 	// identical pre-parse check (dispatch.go) for the full explanation.
 	if kind, _ := classifyDatabaseDDL(query); kind == databaseDDLDrop {
-		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sess); handled {
+		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
 			return res, qerr
 		}
 	}
@@ -79,7 +78,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			// parser grammar (same string-prefix wire-dispatch bypass the
 			// simple-query path uses in dispatchSimpleQueryViaExecutor) — try
 			// that bypass here too before surfacing a syntax error. M0119-0004.
-			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sess); handled {
+			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
 				return res, qerr
 			}
 			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.DBName, connTx.actingRole(), connTx.SessionUser); handled {
@@ -451,7 +450,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	ectx.PubSub = s.cfg.PubSub
 	ectx.Activity = s.cfg.Activity // shows what the statement waits for
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.SyncRep = s.cfg.SyncRep
 	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
@@ -472,6 +470,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
+	s.wireServerDDL(ectx, sess)
 	// ON COMMIT DROP at COMMIT changes the catalog with no DDL statement to
 	// trip the per-statement invalidation (sibling of the simple-query wiring
 	// in dispatch.go); runOnCommit calls this hook so a plan cached before the
@@ -736,9 +735,6 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 		_, eff, ok := sess.GetDisplay(name)
 		return eff, ok
 	})
-	if qerr := checkAlterSettingName(sess, query); qerr != nil {
-		return nil, qerr, true
-	}
 	if handled, notice, herr := s.tryHandleDatabaseDDLWith(st, query, dbName, actingRole, resolveCurrentGUC); handled {
 		if herr != nil {
 			hint, detail := "", ""
@@ -748,22 +744,6 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint, Detail: detail}, true
 		}
 		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice}, nil, true
-	}
-	if handled, herr := s.tryHandleRoleDDL(query, dbName, resolveCurrentGUC, actingRole, st.sessionUser()); handled {
-		if herr != nil {
-			return nil, &extendedQueryError{Code: roleErrorSQLState(herr), Message: herr.Error(), Detail: roleErrorDetail(herr), Hint: roleErrorHint(herr), Position: roleErrorPos(herr)}, true
-		}
-		norm := normalizeCompatSQL(query)
-		var tag string
-		switch {
-		case strings.HasPrefix(norm, "create "):
-			tag = "CREATE ROLE"
-		case strings.HasPrefix(norm, "alter "):
-			tag = "ALTER ROLE"
-		default:
-			tag = "DROP ROLE"
-		}
-		return &extendedQueryResult{CommandTag: tag}, nil, true
 	}
 	return nil, nil, false
 }

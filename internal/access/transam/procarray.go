@@ -52,7 +52,12 @@ type procSlot struct {
 	pinnedSnap   atomic.Bool   // true once an RR/SSI snapshot is pinned for the txn
 	connHeld     atomic.Uint32 // slotFree, slotOfConn or slotOfTxn
 	snapMu       sync.Mutex    // one snapshot of the transaction at a time
-	_pad         [12]byte      // explicit pad to 64 B
+	// oldestMulti is the next MultiXactId when the transaction got its xid
+	// (OldestMemberMXactId): it is in none before. Zero is a restored prepared
+	// transaction, which can be in any.
+	oldestMulti atomic.Uint32
+	serial      atomic.Uint32 // counts the transactions that ended here
+	_pad        [4]byte       // explicit pad to 64 B
 }
 
 // ProcArray is the shared array of per-backend transaction slots.
@@ -78,6 +83,7 @@ const (
 
 // release ends the transaction in the slot, whose other fields are cleared.
 func (s *procSlot) release() {
+	s.serial.Add(1)
 	s.inTxn.Store(0)
 	s.connHeld.CompareAndSwap(slotOfTxn, slotFree)
 }

@@ -1,8 +1,6 @@
 package executor
 
 import (
-	"slices"
-
 	"github.com/goopg/goopg/internal/catalog"
 )
 
@@ -12,15 +10,11 @@ import (
 // foreignServerACLObject is object_aclmask's view of a foreign server:
 // acldefault('S') gives PUBLIC nothing.
 func foreignServerACLObject(im *catalog.InMemory, srv *catalog.ForeignServer) aclObject {
-	owner := aclOwnerOrBootstrap(srv.Owner)
-	return aclObject{owner: owner, aclText: im.ForeignServerACLText(srv.OID, im.RoleNameForOID(owner)),
-		letters: "U", defaultOwner: "U"}
+	return storedACLObject(im, catalog.ObjectACLKey(srv.DBOid, srv.OID), aclObject{owner: aclOwnerOrBootstrap(srv.Owner), defaultOwner: "U"})
 }
 
 func fdwACLObject(im *catalog.InMemory, f *catalog.ForeignDataWrapper) aclObject {
-	owner := aclOwnerOrBootstrap(f.Owner)
-	return aclObject{owner: owner, aclText: im.ForeignDataWrapperACLText(f.OID, im.RoleNameForOID(owner)),
-		letters: "U", defaultOwner: "U"}
+	return storedACLObject(im, catalog.ObjectACLKey(f.DBOid, f.OID), aclObject{owner: aclOwnerOrBootstrap(f.Owner), defaultOwner: "U"})
 }
 
 // userMappingsViewRows is the pg_user_mappings view (system_views.sql) for the
@@ -99,38 +93,4 @@ func evalHasForeignPrivilege(fn string, args []Datum, ctx *Context, pos int) (Da
 		return Datum{}, err
 	}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
-}
-
-// changeACLOwner is aclnewowner: every mention of the old owner becomes the
-// new one, and entries that turn out the same are merged. t is the object
-// before the change; one with the default ACL keeps it.
-func (d *foreignDDL) changeACLOwner(t aclTarget, newOwner uint32) error {
-	if t.aclText(d.im) == "" {
-		return nil
-	}
-	if err := claimACLChange(d.ctx, d.im, t.obj.OID); err != nil {
-		return err
-	}
-	items, err := t.items(d.im, 0)
-	if err != nil {
-		return err
-	}
-	var merged []aclItem
-	for _, it := range items {
-		if it.Grantee == t.owner {
-			it.Grantee = newOwner
-		}
-		if it.Grantor == t.owner {
-			it.Grantor = newOwner
-		}
-		i := slices.IndexFunc(merged, func(m aclItem) bool { return m.Grantee == it.Grantee && m.Grantor == it.Grantor })
-		if i < 0 {
-			merged = append(merged, it)
-		} else {
-			merged[i].Mode |= it.Mode
-		}
-	}
-	t.owner = newOwner
-	t.store(d.ctx, d.im, merged)
-	return nil
 }

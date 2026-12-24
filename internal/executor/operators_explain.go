@@ -1282,7 +1282,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			// map a position onto the other input's same-named column
 			// (regress partition_join: `t2.b` read as `t1.b`). Verify the
 			// whole row, name and relation, before stepping.
-			if !joinOutputIsConcat(n.Output(), lout, right.Output(), leftOnly) {
+			out := n.Output()
+			if leftOnly {
+				out = out[:min(len(out), len(lout))] // without the marks for LockRows
+			}
+			if !joinOutputIsConcat(out, lout, right.Output(), leftOnly) {
 				return nil, false
 			}
 			next, idx := left, col.Index

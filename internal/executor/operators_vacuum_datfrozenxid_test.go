@@ -13,7 +13,7 @@ import (
 
 // writeSyntheticPgDatabaseFile writes a minimal one-row pg_database heap page
 // to <dataDir>/global/1262, mirroring internal/initdb's
-// bootstrapPostgresDatabase closely enough for persistDatFrozenXID to locate
+// bootstrapPostgresDatabase closely enough for updateDatabase to locate
 // and rewrite the row.
 func writeSyntheticPgDatabaseFile(t *testing.T, dataDir string, oid uint32, name string, datfrozenxid int64) {
 	t.Helper()
@@ -136,50 +136,53 @@ func newDatFrozenXIDFixture(t *testing.T) (*Context, string, func()) {
 	return ctx, dir, cleanup
 }
 
-// TestPersistDatFrozenXIDAdvances is the DoD test for M0117-0008 Part B: a
-// user table's advanced RelFrozenXID must propagate to the on-disk
-// pg_database.datfrozenxid tuple as an in-place overwrite (same tuple
-// identity, no new MVCC version), mirroring vac_update_datfrozenxid.
-func TestPersistDatFrozenXIDAdvances(t *testing.T) {
+// TestDatabaseFrozenIDs: datfrozenxid and datminmxid become the oldest of the
+// tables that pg_class has, in place, and never go back.
+func TestDatabaseFrozenIDs(t *testing.T) {
 	ctx, dir, cleanup := newDatFrozenXIDFixture(t)
 	defer cleanup()
-
 	writeSyntheticPgDatabaseFile(t, dir, 5, "postgres", 3)
+	commitTx(t, ctx)
+	ctx.TxnMgr.SetNextXID(1000)
+	beginTx(t, ctx)
 
-	if _, err := ctx.Catalog.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{
-		{Name: "id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
-	}); err != nil {
-		t.Fatalf("CreateTable: %v", err)
+	classRel := classHeap(5)
+	if err := os.MkdirAll(filepath.Join(dir, "base", "5"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: "t"})
-	if !ok {
-		t.Fatal("LookupTable: not found")
+	add := func(name string, xid storage.TransactionID, temp bool) *catalog.Table {
+		tbl, err := ctx.Catalog.CreateTable(parser.ObjectName{Name: name}, []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl.RelFrozenXID, tbl.RelMinMXID, tbl.Temp = xid, 1, temp
+		if _, err := writeHeapRowCanonical(ctx, classRel, pgClassColumnsPG18(), buildUserPGClassRow(ctx.Catalog, tbl)); err != nil {
+			t.Fatal(err)
+		}
+		return tbl
 	}
-	tbl.RelFrozenXID = storage.TransactionID(500)
-
-	if err := persistDatFrozenXID(ctx); err != nil {
-		t.Fatalf("persistDatFrozenXID: %v", err)
+	young, old := add("young", 700, false), add("old", 500, false)
+	store := frozenStore{pool: ctx.Pool, mgr: ctx.TxnMgr}
+	check := func(what string, want int64) {
+		t.Helper()
+		if err := store.updateDatabase(5, func(oid uint32) bool { return oid == young.OID || oid == old.OID }); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if got := readPgDatabaseDatFrozenXID(t, ctx.Pool); got != want {
+			t.Fatalf("%s: datfrozenxid = %d, want %d", what, got, want)
+		}
 	}
-
-	if got := readPgDatabaseDatFrozenXID(t, ctx.Pool); got != 500 {
-		t.Fatalf("datfrozenxid = %d, want 500", got)
+	check("two tables", 500)
+	add("orphan", 400, true)
+	check("temporary table of a session that is gone", 500)
+	if now, err := store.updateRelation(5, old.OID, FrozenIDs{XID: 800, Multi: 1}); err != nil || now.XID != 800 {
+		t.Fatalf("updateRelation: %+v, %v", now, err)
 	}
-
-	// Idempotent: calling again with the same horizon must not error and
-	// must leave the value unchanged (PG's dirty-guard: no write when the
-	// on-disk value already equals/precedes-not the new horizon).
-	if err := persistDatFrozenXID(ctx); err != nil {
-		t.Fatalf("persistDatFrozenXID (second call): %v", err)
+	check("the old table is vacuumed", 700)
+	if now, err := store.updateRelation(5, old.OID, FrozenIDs{XID: 600, Multi: 1}); err != nil || now.XID != 600 {
+		t.Fatalf("updateRelation: %+v, %v", now, err)
 	}
-	if got := readPgDatabaseDatFrozenXID(t, ctx.Pool); got != 500 {
-		t.Fatalf("datfrozenxid after second call = %d, want unchanged 500", got)
+	if ids, ok, err := store.relation(5, old.OID); !ok || err != nil || ids.XID != 800 {
+		t.Fatalf("relfrozenxid went back: %+v, %v, %v", ids, ok, err)
 	}
-}
-
-// TestPersistDatFrozenXIDEmitsCanonicalWAL verifies the in-place overwrite is
-// WAL-logged via the XLOG_HEAP_INPLACE canonical record when LogCanonical is
-// wired, so a crash or standby replays the same advance (M0117-0008 Part B;
-// cf. feedback_m0106_continuous_pg_compat).
-func TestPersistDatFrozenXIDEmitsCanonicalWAL(t *testing.T) {
-	t.Skip("canonical WAL emission removed 2026-07-15 (native\u2192PG (rmid,info) dispatch); intentional, not a regression \u2014 see docs/design/wal-native-pg-format/04 + .ralph/deferral_ledger.md")
 }

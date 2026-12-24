@@ -384,7 +384,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				continue
 			}
 			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
-				if acl := cat.ProcACLText(uint32(oid)); acl != "" && acl != r[7] {
+				if acl := cat.ObjectACLText(catalog.ObjectACLKey(db, uint32(oid))); acl != "" && acl != r[7] {
 					row := append([]string(nil), r...)
 					row[7] = acl
 					rows[i] = row
@@ -508,7 +508,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				userRoutineTypeOIDStr(cat, r.ReturnType.Name, r.ReturnTypeOID, r.DBOid),
 				strings.Join(inArgOIDs, " "),
 				fmt.Sprintf("%d", len(inArgOIDs)), // pronargs
-				cat.ProcACLText(r.OID, cat.RoleNameForOID(r.OwnerOrDefault())), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
+				cat.ObjectACLText(catalog.ObjectACLKey(r.DBOid, r.OID)), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
 				fmt.Sprintf("%d", r.OwnerOrDefault()), // proowner: ALTER FUNCTION/PROCEDURE ... OWNER TO, else bootstrap superuser. M0097-0150.
 				r.Body,
 				volatile,

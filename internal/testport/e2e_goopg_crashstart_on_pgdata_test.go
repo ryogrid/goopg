@@ -29,6 +29,7 @@ package testport
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -204,24 +205,9 @@ func TestE2E_GoopgCrashStartOnPGDataDir(t *testing.T) {
 	}
 }
 
-// TestE2E_GoopgCrashStartOnPGDataDir_Concurrent is the M0131-S24 re-arm
-// trigger, written as code rather than as a ledger sentence.
-//
-// S24 (durable pg_multixact SLRU + multixact_redo) was deferred out of M0131
-// because RM_MULTIXACT (rmid 6) records are produced by CONCURRENCY, not by
-// any statement in the single-session S28 workload: two sessions holding
-// FOR SHARE on one row, or two sessions inserting children that reference the
-// same parent row (FK RI takes FOR KEY SHARE). goopg's reader takes the safe
-// path for rmid 6 — it decodes, falls through replayDecodedXLogRecord's
-// default: and refuses — so this test would not merely mis-read rows, it would
-// fail to start at all.
-//
-// Un-skipping this test re-opens M0131-S24. Do not delete it.
+// TestE2E_GoopgCrashStartOnPGDataDir_Concurrent replays WAL of a PostgreSQL that
+// crashed with rows locked by several transactions (RM_MULTIXACT).
 func TestE2E_GoopgCrashStartOnPGDataDir_Concurrent(t *testing.T) {
-	t.Skip("re-arm trigger for M0131-S24: goopg has no durable pg_multixact SLRU " +
-		"and no multixact_redo, so replaying a PG crash tail that contains RM_MULTIXACT (rmid 6) " +
-		"records refuses to start (internal/wal/recovery.go replayDecodedXLogRecord default:)")
-
 	repo := repoRoot(t)
 	binDir := filepath.Join(repo, "postgres", "local_install", "bin")
 	pgcluster.Available(t, binDir)
@@ -244,8 +230,9 @@ func TestE2E_GoopgCrashStartOnPGDataDir_Concurrent(t *testing.T) {
 		t.Fatalf("pg.Start: %v", err)
 	}
 
-	pg.Exec(t, `CREATE TABLE public.s24_parent (id integer PRIMARY KEY)`)
-	pg.Exec(t, `INSERT INTO public.s24_parent VALUES (1)`)
+	pg.Exec(t, `CREATE TABLE public.s24_parent (id integer PRIMARY KEY, v integer)`)
+	pg.Exec(t, `INSERT INTO public.s24_parent VALUES (1, 0), (2, 0), (3, 0), (4, 0)`)
+	pg.Exec(t, `CHECKPOINT`)
 
 	// Two overlapping FOR SHARE locks on one row: the second locker cannot
 	// reuse the first's plain xmax, so heap_lock_tuple builds a MultiXactId
@@ -270,6 +257,27 @@ func TestE2E_GoopgCrashStartOnPGDataDir_Concurrent(t *testing.T) {
 	if _, err := tx2.ExecContext(ctx, "SELECT id FROM public.s24_parent WHERE id = 1 FOR SHARE"); err != nil {
 		t.Fatalf("session 2 FOR SHARE: %v", err)
 	}
+	// Rows 2 to 4 get a multi with an updater: it commits, only its subtransaction
+	// rolls back, and it is open at the crash.
+	open, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		tx  *sql.Tx
+		sql string
+	}{
+		{tx2, "SELECT id FROM public.s24_parent WHERE id > 1 FOR KEY SHARE"},
+		{tx1, "UPDATE public.s24_parent SET v = 1 WHERE id = 2"},
+		{tx1, "SAVEPOINT s"},
+		{tx1, "UPDATE public.s24_parent SET v = 1 WHERE id = 3"},
+		{tx1, "ROLLBACK TO s"},
+		{open, "UPDATE public.s24_parent SET v = 1 WHERE id = 4"},
+	} {
+		if _, err := step.tx.ExecContext(ctx, step.sql); err != nil {
+			t.Fatalf("%s: %v", step.sql, err)
+		}
+	}
 	if err := tx1.Commit(); err != nil {
 		t.Fatalf("commit 1: %v", err)
 	}
@@ -277,7 +285,11 @@ func TestE2E_GoopgCrashStartOnPGDataDir_Concurrent(t *testing.T) {
 		t.Fatalf("commit 2: %v", err)
 	}
 
-	wantCount := pg.QueryScalar(t, "SELECT count(*) FROM public.s24_parent")
+	const rows = "SELECT string_agg(id || ':' || v, ' ' ORDER BY id) FROM public.s24_parent"
+	want := pg.QueryScalar(t, rows)
+	if want != "1:0 2:1 3:0 4:0" {
+		t.Fatalf("PostgreSQL has %s", want)
+	}
 
 	if err := pg.KillHard(); err != nil {
 		t.Fatalf("pg.KillHard: %v", err)
@@ -300,8 +312,11 @@ func TestE2E_GoopgCrashStartOnPGDataDir_Concurrent(t *testing.T) {
 	}
 	qctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if got := coldStartScalar(t, qctx, g, "SELECT count(*) FROM public.s24_parent"); got != wantCount {
-		t.Fatalf("goopg count(*) after multixact replay = %q, PG said %q", got, wantCount)
+	if got := coldStartScalar(t, qctx, g, rows); got != want {
+		t.Fatalf("after replay: %q, PostgreSQL had %q", got, want)
+	}
+	if got := coldStartScalar(t, qctx, g, "WITH u AS (UPDATE public.s24_parent SET v = v + 10 RETURNING v) SELECT sum(v) FROM u"); got != "41" {
+		t.Fatalf("UPDATE of the rows: sum %s, want 41", got)
 	}
 }
 

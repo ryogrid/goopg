@@ -58,7 +58,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -75,59 +75,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if qerr := checkAlterSettingName(sess, sql); qerr != nil {
-			var extra []libpq.ErrorField
-			if qerr.Detail != "" {
-				extra = append(extra, libpq.ErrorField{Code: libpq.FieldDetail, Value: qerr.Detail})
-			}
-			return s.writeQueryError(w, qerr.Code, qerr.Message, extra...)
-		}
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
-		}
-		// A multi-statement batch whose FIRST statement is CREATE/DROP ROLE
-		// (which the parser does not recognise, so the whole batch lands here)
-		// must not be swallowed wholesale by the single-statement role-DDL
-		// intercept below — that would drop the trailing statements (e.g. the
-		// CREATE TABLE in a "CREATE ROLE x; CREATE TABLE y" isolation setup).
-		// Peel the leading role statement off, handle it, then recurse on the
-		// remainder so every statement runs. M0118-0008.
-		if first, rest, ok := splitLeadingRoleDDL(sql); ok {
-			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
-				if herr != nil {
-					return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
-				}
-				normFirst := normalizeCompatSQL(first)
-				tag := "CREATE ROLE"
-				if !strings.HasPrefix(normFirst, "create ") {
-					tag = "DROP ROLE"
-				}
-				if err := w.WriteCommandComplete(tag); err != nil {
-					return err
-				}
-				return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, rest, connTx, prepStmts)
-			}
-		}
-		// Role DDL (CREATE/DROP ROLE/USER) is not yet in the parser but needs
-		// actual role tracking so DROP ROLE fails on nonexistent roles.
-		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
-			if herr != nil {
-				return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
-			}
-			norm := normalizeCompatSQL(sql)
-			var tag string
-			switch {
-			case strings.HasPrefix(norm, "create "):
-				tag = "CREATE ROLE"
-			case strings.HasPrefix(norm, "alter "):
-				tag = "ALTER ROLE"
-			default:
-				tag = "DROP ROLE"
-			}
-			if err := w.WriteCommandComplete(tag); err != nil {
-				return err
-			}
-			return w.ReadyForQuery()
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
 			if tag == "CREATE SCHEMA" {
@@ -401,7 +350,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.PubSub = s.cfg.PubSub
 	ectx.LockMgr = s.cfg.LockMgr
 	ectx.BackendID = backendID
@@ -479,16 +427,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
 	ectx.DataDir = s.cfg.DataDir
-	// Keep the connection-time role set + auth UserStore in sync when the
-	// executor's execDropCompat role arm drops a role (DROP ROLE parses as a
-	// generic DropStmt, bypassing tryHandleRoleDDL). root-0021.
-	ectx.OnRoleDropped = func(name string) {
-		_ = s.unregisterRole(name, true)
-		s.removeRoleCredential(name)
-	}
-	ectx.CompatDDL = func(c *executor.Context, sql string) (bool, error) {
-		return s.compatDDLInFunction(c, sql, sess)
-	}
+	s.wireServerDDL(ectx, sess)
 	// ON COMMIT DROP at transaction COMMIT changes the catalog with no DDL
 	// statement to trip the per-statement invalidation below; runOnCommit
 	// calls this hook so a plan cached before the commit (referencing the
@@ -1155,23 +1094,6 @@ func sessionStatsTarget(sess *misc.SessionRegistry) int {
 // sessionOpportunisticPrune reads the goopg.enable_opportunistic_prune GUC
 // (M0046-0002). Returns true (enabled) when sess is nil or the GUC value
 // can't be parsed, matching the BootVal "on" default.
-// sessionFreezeMinAge reads vacuum_freeze_min_age (M0046-0005).
-// Returns 50_000_000 (50M XIDs) when sess is nil or the GUC is missing.
-func sessionFreezeMinAge(sess *misc.SessionRegistry) int64 {
-	if sess == nil {
-		return 50_000_000
-	}
-	_, eff, ok := sess.Get("vacuum_freeze_min_age")
-	if !ok {
-		return 50_000_000
-	}
-	v, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64)
-	if err != nil || v < 0 {
-		return 50_000_000
-	}
-	return v
-}
-
 // sessionSyncCommitMode reads the effective `synchronous_commit` GUC from
 // the session registry and maps it to a SyncRepMode. Empty or unknown values
 // fall back to SyncRepRemoteFlush (treat as "on"), matching upstream.
@@ -2200,8 +2122,6 @@ func compatNoopCommandTag(sql string) (string, bool) {
 	switch {
 	case isUserMappingDDL(norm):
 		return "", false
-	case strings.HasPrefix(norm, "create user "), strings.HasPrefix(norm, "create role "):
-		return "CREATE ROLE", true
 	case strings.HasPrefix(norm, "create schema "), norm == "create schema":
 		return "CREATE SCHEMA", true // name extraction done separately in registerCompatNoopSchema
 	case strings.HasPrefix(norm, "grant "), norm == "grant":
@@ -2212,12 +2132,8 @@ func compatNoopCommandTag(sql string) (string, bool) {
 		return "CREATE DATABASE", true
 	case strings.HasPrefix(norm, "alter database "):
 		return "ALTER DATABASE", true
-	case strings.HasPrefix(norm, "alter user "), strings.HasPrefix(norm, "alter role "):
-		return "ALTER ROLE", true
 	case strings.HasPrefix(norm, "drop database "):
 		return "DROP DATABASE", true
-	case strings.HasPrefix(norm, "drop user "), strings.HasPrefix(norm, "drop role "):
-		return "DROP ROLE", true
 	case strings.HasPrefix(norm, "comment on "):
 		return "COMMENT", true
 	case strings.HasPrefix(norm, "security label "):
@@ -2342,7 +2258,7 @@ func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser
 			}
 			owner = oid
 		}
-		if err := executor.CheckCreateSchema(im, s.rights(who).oid, owner, database); err != nil {
+		if err := executor.CheckCreateSchema(im, rightsOf(im, who).oid, owner, database); err != nil {
 			return roleErrFrom(err)
 		}
 	}

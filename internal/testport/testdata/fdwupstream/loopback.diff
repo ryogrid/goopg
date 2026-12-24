@@ -805,8 +805,8 @@
 # SELECT t1."C 1" FROM "S 1"."T 1" t1, LATERAL (SELECT DISTINCT t2.c1, t3.c1 FROM ft1 t2, ft2 t3 WHERE t2.c1 = t3.c1 AND t2.c2 = t1.c2) q ORDER BY t1."C 1" OFFSET 10 LIMIT 10;
 -                                                                                   QUERY PLAN                                                                                   
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                        QUERY PLAN                                                                         
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                                QUERY PLAN                                                                                
++--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Limit
     Output: t1."C 1"
 -   ->  Nested Loop
@@ -824,21 +824,20 @@
 +               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c1
 +               ->  Seq Scan on "S 1"."T 1" t1
 +                     Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
-+               ->  Unique
++               ->  HashAggregate
 +                     Output: t2.c1, t3.c1
-+                     ->  Sort
++                     Group Key: t2.c1, t3.c1
++                     ->  Foreign Scan
                             Output: t2.c1, t3.c1
 -                           Group Key: t2.c1
-+                           Sort Key: t2.c1, t3.c1
-                            ->  Foreign Scan
+-                           ->  Foreign Scan
 -                                 Output: t2.c1, t3.c1
-+                                 Output: t2.c1, t2.c2, t3.c1
-+                                 Filter: (t2.c2 = t1.c2)
-                                  Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
+-                                 Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
 -                                 Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r1.c2 = $1::integer))))
 -(17 rows)
-+                                 Remote SQL: SELECT r1."C 1", r2."C 1", r1.c2 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
-+(19 rows)
++                           Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
++                           Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r1.c2 = $1::integer))))
++(16 rows)
 #### 685 sort,output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1 AND CURRENT_USER = SESSION_USER) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
@@ -3877,9 +3876,7 @@
 # SELECT t1.a,t2.b,t3.c FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) INNER JOIN fprt1 t3 ON (t2.b = t3.a) WHERE t1.a % 25 =0 ORDER BY 1,2,3;
 -                                             QUERY PLAN                                              
 ------------------------------------------------------------------------------------------------------
-+                             QUERY PLAN                             
-+--------------------------------------------------------------------
-  Sort
+- Sort
 -   Sort Key: t1.a, t3.c
 -   ->  Append
 -         ->  Foreign Scan
@@ -3887,23 +3884,28 @@
 -         ->  Foreign Scan
 -               Relations: ((ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)) INNER JOIN (ftprt1_p2 t3_2)
 -(7 rows)
++                          QUERY PLAN                          
++--------------------------------------------------------------
++ Incremental Sort
 +   Sort Key: t1.a, t2.b, t3.c
++   Presorted Key: t1.a
 +   ->  Nested Loop
-+         Join Filter: (t1.a = t2.b)
-+         ->  Append
-+               ->  Foreign Scan on ftprt2_p1 t2_1
-+               ->  Foreign Scan on ftprt2_p2 t2_2
-+         ->  Materialize
-+               ->  Hash Join
-+                     Hash Cond: (t3.a = t1.a)
++         Join Filter: (t1.a = t3.a)
++         ->  Nested Loop
++               Join Filter: (t1.a = t2.b)
++               ->  Append
++                     ->  Foreign Scan on ftprt1_p1 t1_1
++                     ->  Sort
++                           Sort Key: t1_2.a
++                           ->  Foreign Scan on ftprt1_p2 t1_2
++               ->  Materialize
 +                     ->  Append
-+                           ->  Foreign Scan on ftprt1_p1 t3_1
-+                           ->  Foreign Scan on ftprt1_p2 t3_2
-+                     ->  Hash
-+                           ->  Append
-+                                 ->  Foreign Scan on ftprt1_p1 t1_1
-+                                 ->  Foreign Scan on ftprt1_p2 t1_2
-+(17 rows)
++                           ->  Foreign Scan on ftprt2_p1 t2_1
++                           ->  Foreign Scan on ftprt2_p2 t2_2
++         ->  Append
++               ->  Foreign Scan on ftprt1_p1 t3_1
++               ->  Foreign Scan on ftprt1_p2 t3_2
++(19 rows)
 #### 3289 partitionwise,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.a,t2.b,t2.c FROM fprt1 t1 LEFT JOIN (SELECT * FROM fprt2 WHERE a < 10) t2 ON (t1.a = t2.b and t1.b = t2.a) WHERE t1.a < 10 ORDER BY 1,2,3;
@@ -3961,26 +3963,25 @@
 # SELECT t1.a,t1.b FROM fprt1 t1, LATERAL (SELECT t2.a, t2.b FROM fprt2 t2 WHERE t1.a = t2.b AND t1.b = t2.a) q WHERE t1.a%25 = 0 ORDER BY 1,2;
 -                              QUERY PLAN                               
 ------------------------------------------------------------------------
-+                       QUERY PLAN                       
-+--------------------------------------------------------
-  Sort
-    Sort Key: t1.a, t1.b
--   ->  Append
+- Sort
+-   Sort Key: t1.a, t1.b
++                    QUERY PLAN                    
++--------------------------------------------------
++ Nested Loop
++   Join Filter: ((t1.a = t2.b) AND (t1.b = t2.a))
+    ->  Append
 -         ->  Foreign Scan
 -               Relations: (ftprt1_p1 t1_1) INNER JOIN (ftprt2_p1 t2_1)
 -         ->  Foreign Scan
 -               Relations: (ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)
 -(7 rows)
-+   ->  Hash Join
-+         Hash Cond: ((t2.b = t1.a) AND (t2.a = t1.b))
++         ->  Foreign Scan on ftprt1_p1 t1_1
++         ->  Foreign Scan on ftprt1_p2 t1_2
++   ->  Materialize
 +         ->  Append
 +               ->  Foreign Scan on ftprt2_p1 t2_1
 +               ->  Foreign Scan on ftprt2_p2 t2_2
-+         ->  Hash
-+               ->  Append
-+                     ->  Foreign Scan on ftprt1_p1 t1_1
-+                     ->  Foreign Scan on ftprt1_p2 t1_2
-+(11 rows)
++(9 rows)
 #### 3304 join
 # EXPLAIN (COSTS OFF)
 # SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
@@ -4021,24 +4022,19 @@
 -               ->  Foreign Scan on ftprt1_p1 t1_1
 -               ->  Foreign Scan on ftprt1_p2 t1_2
 -         ->  Materialize
-+   ->  Incremental Sort
++   ->  Sort
 +         Sort Key: t1.a, t2.b
-+         Presorted Key: t1.a
 +         ->  Nested Loop
 +               Join Filter: (t1.a = t2.b)
                 ->  Append
--                     ->  Foreign Scan on ftprt2_p1 t2_1
--                     ->  Foreign Scan on ftprt2_p2 t2_2
+                      ->  Foreign Scan on ftprt2_p1 t2_1
+                      ->  Foreign Scan on ftprt2_p2 t2_2
 -(10 rows)
-+                     ->  Foreign Scan on ftprt1_p1 t1_1
-+                     ->  Sort
-+                           Sort Key: t1_2.a
-+                           ->  Foreign Scan on ftprt1_p2 t1_2
 +               ->  Materialize
 +                     ->  Append
-+                           ->  Foreign Scan on ftprt2_p1 t2_1
-+                           ->  Foreign Scan on ftprt2_p2 t2_2
-+(15 rows)
++                           ->  Foreign Scan on ftprt1_p1 t1_1
++                           ->  Foreign Scan on ftprt1_p2 t1_2
++(12 rows)
 #### 3348 partitionwise
 # EXPLAIN (COSTS OFF)
 # SELECT a, sum(b), min(b), count(*) FROM pagg_tab GROUP BY a HAVING avg(b) < 22 ORDER BY 1;

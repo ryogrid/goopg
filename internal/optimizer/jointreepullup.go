@@ -809,7 +809,7 @@ func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, c
 	st := mustPlanState(cat)
 	defer func(prev *resolveContext, lock lockScope) { st.parent, st.lock = prev, lock }(st.parent, st.lock)
 	// The locking clauses of the query do not cover the tables of a sublink.
-	st.parent, st.lock = parent, lockScope{}
+	st.parent, st.lock = parent, lockScope{marks: len(st.lock.clauses) > 0 || st.lock.marks}
 	var node Node
 	var bodyCtx *resolveContext
 	var err error
@@ -1330,7 +1330,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		} else {
 			pu.outerQuals = append(pu.outerQuals, outerOnly...)
 		}
-		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, *searchQuals, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue

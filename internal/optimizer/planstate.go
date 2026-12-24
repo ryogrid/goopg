@@ -66,7 +66,7 @@ type planState struct {
 	// viewOwner is the role whose privileges apply to the tables of the view
 	// body being planned (checkAsUser); viewOwnerSet is false outside a view
 	// and in a security_invoker view.
-	viewOwner    string
+	viewOwner    uint32
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.
 	viewBarrier bool
@@ -129,6 +129,9 @@ type lockScope struct {
 	inherited inheritedLock
 	clauses   []*parser.LockingClause
 	filtered  bool // the level has a WHERE clause
+	// marks says that this is a pulled up sublink of a level that locks rows:
+	// its tables are not locked, but have row marks.
+	marks bool
 }
 
 // on is the strongest lock on the relation called name.

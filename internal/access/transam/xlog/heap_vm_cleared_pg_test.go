@@ -88,7 +88,7 @@ func TestPGHeapRecordsClearVMBits(t *testing.T) {
 		mgr := storage.NewManager(storage.ManagerConfig{DataDir: t.TempDir()})
 		defer mgr.Close()
 		allVisibleHeapPage(t, mgr, rel, 0, 100)
-		framed, err := EncodeHeapDeletePGVis(rel, 0, 1, 61, nil, true)
+		framed, err := EncodeHeapDeletePGVis(rel, 0, 1, xmaxOf(61), nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,7 +159,7 @@ func TestHeapEncodersSetVMClearedFlags(t *testing.T) {
 	}
 	ins, _ := EncodeHeapInsertPGVis(rel, 0, 1, tuple, true, true)
 	insPlain, _ := EncodeHeapInsertPG(rel, 0, 1, tuple, true)
-	del, _ := EncodeHeapDeletePGVis(rel, 0, 1, 71, nil, true)
+	del, _ := EncodeHeapDeletePGVis(rel, 0, 1, xmaxOf(71), nil, true)
 	hot, _ := EncodeHeapHotUpdatePGVis(rel, 0, 1, 2, 72, tuple, true)
 	upd, _ := EncodeHeapUpdatePGVis(rel, 0, 1, 3, 2, 73, tuple, true, true, false)
 	same, _ := EncodeHeapUpdatePGVis(rel, 0, 1, 0, 2, 73, tuple, true, true, false)

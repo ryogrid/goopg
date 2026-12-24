@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -59,6 +60,8 @@ type ApplyWorker struct {
 	// The worker's locks and waits (applyworker_locks.go). heldRels are the
 	// relations that the open transaction has locked, by OID.
 	proc     *ApplyProc
+	// tracksFlush: see SetFlushTracking.
+	tracksFlush bool
 	ctx      context.Context
 	heldRels map[uint32]lmgr.Mode
 	// parallel hands streamed transactions to paWorkers.
@@ -211,6 +214,46 @@ func (w *ApplyWorker) CheckSubscription() error {
 		return nil
 	}
 	return w.applyCheckOwnerSuperuser()
+}
+
+// SetFlushTracking says that the feedback to the publisher waits for the local
+// flush of a commit (LocalCommitLSN, LocalFlushLSN), so that the worker may
+// commit as the subscription's synchronous_commit says. Without it a commit
+// always waits for its flush.
+func (w *ApplyWorker) SetFlushTracking(on bool) { w.tracksFlush = on }
+
+// asyncCommit is whether subsynccommit, which PG's worker sets as its
+// synchronous_commit, is off, the default.
+func (w *ApplyWorker) asyncCommit() bool {
+	if !w.tracksFlush || w.proc == nil || w.proc.WAL == nil || w.pubsub == nil {
+		return false
+	}
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
+	if !ok || sub == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(sub.SubSyncCommit())) {
+	case "off", "false", "no", "0":
+		return true
+	}
+	return false
+}
+
+// LocalCommitLSN is the end of the commit record of the last remote transaction
+// applied (XactLastCommitEnd).
+func (w *ApplyWorker) LocalCommitLSN() uint64 {
+	if w == nil || w.txnMgr == nil || w.subOID == 0 {
+		return 0
+	}
+	return w.txnMgr.ReplOriginLocalLSN(ReplOriginID(w.subOID))
+}
+
+// LocalFlushLSN is GetFlushRecPtr; without WAL nothing is ever pending.
+func (w *ApplyWorker) LocalFlushLSN() uint64 {
+	if w == nil || w.proc == nil || w.proc.WAL == nil {
+		return math.MaxUint64
+	}
+	return w.proc.WAL.FlushedLSN()
 }
 
 // SetStatHandle attaches a pg_stat_subscription handle to this
@@ -1149,7 +1192,11 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 		}
 		w.txnMgr.SetTxnOriginProgress(w.currentTx, remoteEnd, int64(m.CommitTime))
 		w.stopSkipping()
-		if err := w.txnMgr.Commit(w.currentTx); err != nil {
+		commit := w.txnMgr.Commit
+		if w.asyncCommit() {
+			commit = w.txnMgr.CommitAsync
+		}
+		if err := commit(w.currentTx); err != nil {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
 		w.releaseLocks()

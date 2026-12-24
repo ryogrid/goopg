@@ -394,7 +394,7 @@ func (d *foreignDDL) alterFdwOwner(name string, to parser.RoleSpec) error {
 	if aclOwnerOrBootstrap(old.Owner) == newOwner {
 		return nil
 	}
-	if err := d.changeACLOwner(fdwACLTarget(old), newOwner); err != nil {
+	if err := changeACLOwner(d.ctx, d.im, catalog.ObjectACLKey(old.DBOid, old.OID), aclOwnerOrBootstrap(old.Owner), newOwner); err != nil {
 		return err
 	}
 	f := *old
@@ -510,7 +510,7 @@ func (d *foreignDDL) alterServerOwner(name string, to parser.RoleSpec) error {
 			return err
 		}
 	}
-	if err := d.changeACLOwner(serverACLTarget(old), newOwner); err != nil {
+	if err := changeACLOwner(d.ctx, d.im, catalog.ObjectACLKey(old.DBOid, old.OID), aclOwnerOrBootstrap(old.Owner), newOwner); err != nil {
 		return err
 	}
 	srv := *old

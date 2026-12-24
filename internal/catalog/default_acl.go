@@ -27,9 +27,15 @@ type ACLItem struct {
 
 // ACLItemsText renders items as aclitem[] text.
 func (c *InMemory) ACLItemsText(items []ACLItem) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.aclItemsTextLocked(items)
+}
+
+func (c *InMemory) aclItemsTextLocked(items []ACLItem) string {
 	texts := make([]string, len(items))
 	for i, it := range items {
-		texts[i] = aclitem.Text(c.RoleNameForOID(it.Grantee), aclitem.PrivLetters(it.Mode), c.RoleNameForOID(it.Grantor))
+		texts[i] = aclitem.Text(c.roleTextLocked(it.Grantee), aclitem.PrivLetters(it.Mode), c.roleTextLocked(it.Grantor))
 	}
 	return aclitem.Array(texts)
 }
@@ -179,128 +185,4 @@ func (c *InMemory) parameterACLRows() [][]string {
 		rows = append(rows, []string{foreignOIDText(p.OID), p.Name, c.ACLItemsText(p.Items)})
 	}
 	return rows
-}
-
-// SnapshotColumnACL is SnapshotACLEntry for pg_attribute.attacl.
-// M0146-0161a.
-func (c *InMemory) SnapshotColumnACL(relOID uint32, attNum int16) func() {
-	key := attrACLKey{relOID: relOID, attNum: attNum}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	acls := map[string]map[string]bool{}
-	for role, privs := range c.attrACLs[key] {
-		acls[role] = maps.Clone(privs)
-	}
-	order := slices.Clone(c.attrACLOrder[key])
-	grantors := maps.Clone(c.attrACLGrantor[key])
-	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		delete(c.attrACLs, key)
-		delete(c.attrACLOrder, key)
-		delete(c.attrACLGrantor, key)
-		if len(acls) > 0 {
-			c.attrACLs[key], c.attrACLOrder[key] = acls, order
-		}
-		if len(grantors) > 0 {
-			c.attrACLGrantor[key] = grantors
-		}
-	}
-}
-
-// RemoveColumnACL forgets the privileges on column gone of a table and moves
-// those of the columns behind it, up to last, to the number before theirs. It
-// returns the function that takes both back.
-func (c *InMemory) RemoveColumnACL(relOID uint32, gone, last int16) func() {
-	undos := make([]func(), 0, last-gone+1)
-	for n := gone; n <= last; n++ {
-		undos = append(undos, c.SnapshotColumnACL(relOID, n))
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for n := gone; n <= last; n++ {
-		to, from := attrACLKey{relOID: relOID, attNum: n}, attrACLKey{relOID: relOID, attNum: n + 1}
-		moveEntry(c.attrACLs, to, from, n < last)
-		moveEntry(c.attrACLOrder, to, from, n < last)
-		moveEntry(c.attrACLGrantor, to, from, n < last)
-	}
-	return func() {
-		for _, undo := range undos {
-			undo()
-		}
-	}
-}
-
-func moveEntry[K comparable, V any](m map[K]V, to, from K, have bool) {
-	v, ok := m[from]
-	delete(m, to)
-	if ok && have {
-		m[to] = v
-		delete(m, from)
-	}
-}
-
-// SnapshotACLEntry captures every per-OID ACL map entry for aclOID (the
-// privileges, their order, grantors and the owner-revoked / emptied flags)
-// and returns a function that puts them back, for a ROLLBACK (M0149-0001h1a).
-func (c *InMemory) SnapshotACLEntry(aclOID uint32) func() {
-	c.mu.RLock()
-	var acls map[string]map[string]bool
-	if m, ok := c.tableACLs[aclOID]; ok {
-		acls = make(map[string]map[string]bool, len(m))
-		for role, privs := range m {
-			cp := make(map[string]bool, len(privs))
-			for p, v := range privs {
-				cp[p] = v
-			}
-			acls[role] = cp
-		}
-	}
-	var grantor map[string]string
-	if m, ok := c.tableACLGrantor[aclOID]; ok {
-		grantor = make(map[string]string, len(m))
-		for k, v := range m {
-			grantor[k] = v
-		}
-	}
-	items, hasItems := c.aclItems[aclOID]
-	order, hasOrder := c.tableACLOrder[aclOID]
-	order = append([]string(nil), order...)
-	emptied, hasEmptied := c.relACLEmptied[aclOID]
-	revoked, hasRevoked := c.relACLOwnerRevoked[aclOID]
-	c.mu.RUnlock()
-	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if acls != nil {
-			c.tableACLs[aclOID] = acls
-		} else {
-			delete(c.tableACLs, aclOID)
-		}
-		if grantor != nil {
-			c.tableACLGrantor[aclOID] = grantor
-		} else {
-			delete(c.tableACLGrantor, aclOID)
-		}
-		if hasItems {
-			c.aclItems[aclOID] = items
-		} else {
-			delete(c.aclItems, aclOID)
-		}
-		if hasOrder {
-			c.tableACLOrder[aclOID] = order
-		} else {
-			delete(c.tableACLOrder, aclOID)
-		}
-		if hasEmptied {
-			c.relACLEmptied[aclOID] = emptied
-		} else {
-			delete(c.relACLEmptied, aclOID)
-		}
-		if hasRevoked {
-			c.relACLOwnerRevoked[aclOID] = revoked
-		} else {
-			delete(c.relACLOwnerRevoked, aclOID)
-		}
-	}
 }

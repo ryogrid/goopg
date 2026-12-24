@@ -693,11 +693,6 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return nil, err
 				}
 				m := o.member(writeTbl, rel)
-				if m.referenced(o.ctx) {
-					if err := waitForReferencingInserts(o.ctx, writeTbl, conflictRow, updatedForLeaf); err != nil {
-						return nil, err
-					}
-				}
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
 					if !errors.Is(err, errConflictRowChanged) {
 						return nil, err

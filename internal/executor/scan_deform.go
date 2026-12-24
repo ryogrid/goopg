@@ -722,7 +722,7 @@ func deformSplitPredicate(pred optimizer.Expr, leftW, rightW int) (left, right i
 // residual half; the keys inside it double-cover by union, which is safe.
 func deformJoinBounds(p *optimizer.Join, incoming int) (left, right int) {
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)
-	if leftW <= 0 || rightW <= 0 {
+	if leftW <= 0 || rightW <= 0 || len(p.InnerMarks()) > 0 {
 		return deformBoundFull, deformBoundFull
 	}
 	var leftAbove, rightAbove int

@@ -31,7 +31,7 @@ The core gets no knowledge of `postgres_fdw` and no special case for foreign tab
 |---|---|
 | Core operators resolve through `init()` of `contrib/postgresfdw/rexpr`; `postmaster/param_deduce.go` imports it | P15-1, with a test that no core package imports `contrib/postgresfdw` (`cmd/goopg` registers it) |
 | `boundParams` of postgres_fdw decides between custom and generic plan | P15-6 |
-| `keepWrittenSides`, `foreignClausePlaces`, `semiAcrossOuterJoin`, `foreignConstantClasses` correct plans only when a foreign table is present | P16-2, P16-5, P16-13 make them general |
+| `keepWrittenSides`, `foreignClausePlaces`, `semiAcrossOuterJoin` correct plans only when a foreign table is present | P16-2, P16-5 make them general (`foreignConstantClasses` is general since P16-13) |
 | The core computes the remote fetch list (`ForeignScan.Target()`) | P18-8 |
 
 A change of the core is tested with local tables; the fdw lists are only the second check.

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"encoding/binary"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -15,12 +16,12 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 	for _, name := range dc.DatabaseNames {
 		oc.Objects = append(oc.Objects, parser.ObjectName{Name: strings.Trim(name, `"`)})
 	}
-	return o.execObjectACLChange(oc)
+	return o.execObjectACLChange(oc, nil)
 }
 
 func databaseACLTarget(im *catalog.InMemory, name string) (aclTarget, bool) {
 	oid, ok := im.ResolveDatabaseOid(name)
-	return aclTarget{obj: ACLObject{Kind: ACLDatabase, OID: oid}, kind: catalog.ACLKindDatabase, name: name,
+	return aclTarget{obj: ACLObject{Kind: ACLDatabase, OID: oid}, name: name,
 		owner: aclOwnerOrBootstrap(im.DatabaseOwner(name)), allowed: "CTc", worldPrivs: "Tc"}, ok && oid != 0
 }
 
@@ -32,7 +33,7 @@ func databaseACLTarget(im *catalog.InMemory, name string) (aclTarget, bool) {
 // single relfilenode under global/, not duplicated per connected database —
 // so unlike resyncTypeACLHeapRow there is no per-DB mirror step. Uses the
 // same delete-old(xmax stamp)+insert-new MVCC row-version pattern as
-// resyncTypeACLHeapRow — NOT persistDatFrozenXID's in-place overwrite, which
+// resyncTypeACLHeapRow — NOT datfrozenxid's in-place overwrite, which
 // intentionally violates MVCC to mirror PG's own non-transactional
 // vac_update_datfrozenxid; a GRANT is an ordinary transactional DDL
 // statement and must produce a fresh row version like any other UPDATE. A
@@ -51,26 +52,7 @@ func resyncDatabaseACLHeapRow(ctx *Context, im *catalog.InMemory, dbOid uint32) 
 	if err != nil || !found {
 		return err
 	}
-	// Fill datacl (the final pg_database column) from the projected ACL text.
-	// PG keeps datacl NULL until the array is non-empty; an owner-side
-	// REVOKE ALL yields the non-NULL empty array "{}" (encoded as an empty
-	// _aclitem).
-	aclText := im.DatabaseACLText(dbOid)
-	daclIdx := len(row) - 1
-	if aclText == "" {
-		row[daclIdx] = NullDatum
-	} else {
-		blob, encErr := encodeAclItemArrayText(aclText, func(roleName string) uint32 {
-			if roid, ok := im.RoleOID(roleName); ok {
-				return roid
-			}
-			return 0
-		})
-		if encErr != nil {
-			return encErr
-		}
-		row[daclIdx] = NewBytesDatum(blob)
-	}
+	row[len(row)-1] = storedACLDatum(im, catalog.ACLKey{OID: dbOid})
 	// Stamp the stale row's xmax with this txn's writer XID, then append the
 	// rebuilt row as a fresh MVCC version.
 	if err := ctx.MaterializeWriterXID(); err != nil {
@@ -85,7 +67,7 @@ func resyncDatabaseACLHeapRow(ctx *Context, im *catalog.InMemory, dbOid uint32) 
 
 // deleteDatabaseFromCatalogHeap stamps xmax on the live pg_database tuple
 // whose oid column matches dbOid, mirroring deleteTypeFromCatalogHeap. It
-// reuses pgDatabaseTupleOID (operators_vacuum_datfrozenxid.go) to read the
+// uses pgDatabaseTupleOID to read the
 // oid column (ordinal 0, offset 0) directly from raw physical tuple data.
 // M0119-0004-ACLHEAP (datacl half).
 func deleteDatabaseFromCatalogHeap(ctx *Context, dbOid uint32, xmax storage.TransactionID) {
@@ -158,3 +140,6 @@ func readDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Colu
 	}
 	return nil, false, nil
 }
+
+// pgDatabaseTupleOID is the oid column of a pg_database row.
+func pgDatabaseTupleOID(data []byte) uint32 { return binary.LittleEndian.Uint32(data) }

@@ -28,7 +28,7 @@ func TestParseGrantObjectACL(t *testing.T) {
 			Privileges: []string{"USAGE"}, Objects: []ObjectName{name("", "w")}, Grantees: []string{"bar"}}},
 		{"GRANT SELECT(a), INSERT ON t TO bar", &ObjectACLChange{ObjClass: "table",
 			Privileges: []string{"INSERT"}, Objects: []ObjectName{name("", "t")}, Grantees: []string{"bar"}}},
-		{"GRANT SELECT(a) ON t TO bar", nil},
+		{"GRANT SELECT(a) ON t TO bar", &ObjectACLChange{ObjClass: "table", Objects: []ObjectName{name("", "t")}, Grantees: []string{"bar"}}},
 		{"GRANT TEMP ON DATABASE postgres TO PUBLIC", nil},
 		{"GRANT USAGE ON LANGUAGE sql TO bar", nil},
 		{"GRANT a TO b", nil},

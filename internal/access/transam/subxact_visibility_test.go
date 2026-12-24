@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/transam/multixact"
@@ -277,5 +278,34 @@ func TestTupleVisibleSubxactMultiXact(t *testing.T) {
 				t.Errorf("TupleVisibleSubxact = %v, want %v; header=%+v", got, c.want, c.h)
 			}
 		})
+	}
+}
+
+// TestSubxactMapDescendants: the subtransactions of a transaction are found
+// without a look at those of others, and truncation forgets them.
+func TestSubxactMapDescendants(t *testing.T) {
+	m := NewSubxactMap()
+	for _, l := range [][2]storage.TransactionID{{11, 10}, {12, 11}, {13, 12}, {14, 10}, {21, 20}, {14, 10}, {15, 20}, {15, 10}} {
+		m.Register(l[0], l[1])
+	}
+	m.MarkAborted(12)
+	check := func(what string, top storage.TransactionID, committedOnly bool, want ...storage.TransactionID) {
+		t.Helper()
+		if got := m.descendants(top, committedOnly); !slices.Equal(got, want) {
+			t.Errorf("%s: subtransactions of %d: %v, want %v", what, top, got, want)
+		}
+	}
+	check("all", 10, false, 11, 12, 13, 14, 15)
+	check("committed", 10, true, 11, 14, 15)
+	check("inner", 11, false, 12, 13)
+	check("none", 13, false)
+	check("other", 20, false, 21)
+	if err := m.Truncate(14); err != nil {
+		t.Fatal(err)
+	}
+	check("truncated", 10, false, 14, 15)
+	check("truncated", 11, false)
+	if m.IsSubxact(13) || !m.IsSubxact(14) || m.nParents.Load() != 3 {
+		t.Errorf("parents %v, count %d", m.parents, m.nParents.Load())
 	}
 }

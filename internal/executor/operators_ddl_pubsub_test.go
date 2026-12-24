@@ -181,7 +181,7 @@ func TestCreateSubscriptionOwnerTracksEffectiveRole(t *testing.T) {
 	im.GrantRoleMembership(rolePgCreateSubscription, roleOID, catalog.BootstrapSuperuserOID, nil, nil, nil)
 	ctx.CurrentDatabase = "postgres"
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
-	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")
+	grantCreateOnDatabase(im, dbOid, "sub_owner")
 
 	ctx.NonSuperuserRole = "sub_owner"
 	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app password=x' PUBLICATION p1 WITH (enabled = false)"

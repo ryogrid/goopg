@@ -69,7 +69,7 @@ type ForeignTarget struct {
 
 	// PrivilegeCheckRole is as in SeqScan. View is the view the statement
 	// names instead of the table.
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	View                  *catalog.Table
 	// ReadsView says that the statement reads columns of View.
@@ -155,7 +155,7 @@ type ForeignInsertOptions struct {
 	Returned                   []bool
 	HasReturning, CheckOptions bool
 	DoNothing                  bool
-	PrivilegeCheckRole         string
+	PrivilegeCheckRole         uint32
 	PrivilegeCheckRoleSet      bool
 }
 
@@ -201,13 +201,13 @@ func (t *ForeignTarget) setViewChain(chain []*catalog.Table) {
 }
 
 // viewCheckRole is the role that the table below a chain of views is used as.
-func viewCheckRole(chain []*catalog.Table) (string, bool) {
+func viewCheckRole(chain []*catalog.Table) (uint32, bool) {
 	if len(chain) == 0 {
-		return "", false
+		return 0, false
 	}
 	last := chain[len(chain)-1]
 	if last.SecurityInvokerSet && last.SecurityInvoker {
-		return "", false
+		return 0, false
 	}
 	return last.Owner, true
 }
@@ -374,6 +374,8 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
 		t.OldRow = len(ch.assigned()) + 1
 	}
+	sublinks := false
+	walkForeignExpr(ch.viewQual, func(x Expr) { sublinks = sublinks || len(ExprSubplans(x)) > 0 })
 	for _, scan := range foreignLeavesOf(from) {
 		if scan.RTIndex != t.RTIndex {
 			// A row mark carries the whole row (ROW_MARK_COPY).
@@ -389,7 +391,8 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
-		if t.OldRow >= 0 || len(ch.viewCols) > 0 {
+		// What a sublink of the view's condition reads is not in the statement.
+		if t.OldRow >= 0 || len(ch.viewCols) > 0 || sublinks {
 			scan.need = &foreignNeed{all: true, wholeRow: true}
 			continue
 		}

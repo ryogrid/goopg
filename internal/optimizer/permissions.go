@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -19,7 +20,7 @@ type RelPermission struct {
 	// Role is checked instead of the user who runs the statement if RoleSet
 	// (checkAsUser): the owner of the view that names the relation. A plan is
 	// shared by all sessions, so the running user is known only at execution.
-	Role    string
+	Role    uint32
 	RoleSet bool
 
 	Select, Insert, Update, Delete bool
@@ -29,8 +30,10 @@ type RelPermission struct {
 	// The columns read and written as indexes into Table.Columns. No column at
 	// all means that a right on any column is enough.
 	Selected, Inserted, Updated []int
-	// AllColumns is a whole-row reference, SystemColumn one to a system column.
-	AllColumns, SystemColumn bool
+	// AllColumns is a whole-row reference.
+	AllColumns bool
+	// SystemColumns are the names of those read.
+	SystemColumns []string
 
 	depth int
 	// ctes are the CTEs around the relation. One that nothing refers to is not
@@ -127,14 +130,18 @@ func stampPermissions(n Node, perms []RelPermission, schemas []parser.ObjectName
 
 // statementPermissions lists the relations of stmt with what it needs on them.
 // It resolves names only, and reports no error: the planner does. A name that it
-// cannot resolve counts for every relation that could have it.
-func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) []RelPermission {
+// cannot resolve counts for every relation that could have it. The one error is
+// a view that reads itself, which cannot be planned.
+func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) ([]RelPermission, error) {
 	switch stmt.(type) {
 	case *parser.CreateTableStmt, *parser.CreateMatViewStmt, *parser.DeclareCursorStmt:
-		return nil // their query is planned, and checked, on its own
+		return nil, nil // their query is planned, and checked, on its own
 	}
 	c := &permCollector{cat: cat}
 	c.statement(stmt, nil)
+	if c.circle != nil {
+		return nil, &PlanError{Code: "42P17", Message: fmt.Sprintf("infinite recursion detected in rules for relation \"%s\"", c.circle.Name)}
+	}
 	out := make([]RelPermission, 0, len(c.perms))
 	for _, p := range c.perms {
 		if slices.ContainsFunc(p.ctes, func(o *permOutput) bool { return !o.used }) {
@@ -146,7 +153,14 @@ func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) []RelPermission
 	}
 	// The rewriter adds the relations of a view after those of the query.
 	slices.SortStableFunc(out, func(a, b RelPermission) int { return a.depth - b.depth })
-	return out
+	return out, nil
+}
+
+// circularView reports a view that reads itself.
+func circularView(v *catalog.Table, cat catalog.Catalog) bool {
+	c := &permCollector{cat: cat}
+	c.viewBody(v)
+	return c.circle != nil
 }
 
 // checkSchemaUsage is the check of LookupExplicitNamespace for the names of a
@@ -208,9 +222,10 @@ func searchPathOf(cat catalog.Catalog) *catalog.SearchPathCatalog {
 type permCollector struct {
 	cat     catalog.Catalog
 	perms   []*RelPermission
-	role    string
+	role    uint32
 	roleSet bool
-	views   int // depth of view expansion
+	views   []uint32       // the views being expanded (activeRIRs)
+	circle  *catalog.Table // the first view found in its own expansion
 	depth   int
 	ctes    []*permOutput // the CTEs being read
 }
@@ -597,18 +612,23 @@ func renamed(cols, aliases []string) []string {
 // (RelationBuildRuleLock), also when another view names it.
 func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
 	role, set, depth, cat := c.role, c.roleSet, c.depth, c.cat
-	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat; c.views-- }()
+	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat }()
 	defer ignoreSchemaUsage(cat)()
 	c.cat = ViewCatalog(cat, v)
-	c.views++
 	c.depth += 100 // after the query's own
 	c.role, c.roleSet = v.Owner, true
 	if v.SecurityInvokerSet && v.SecurityInvoker {
-		c.role, c.roleSet = "", false
+		c.role, c.roleSet = 0, false
 	}
-	if c.views <= int(maxViewPlanDepth) { // the planner reports the circle
-		read()
+	if slices.Contains(c.views, v.OID) {
+		if c.circle == nil {
+			c.circle = v
+		}
+		return
 	}
+	c.views = append(c.views, v.OID)
+	read()
+	c.views = c.views[:len(c.views)-1]
 }
 
 func (c *permCollector) viewBody(v *catalog.Table) *permOutput {
@@ -889,6 +909,12 @@ func (r *permRel) wholeRow() {
 	}
 }
 
+func (p *RelPermission) systemColumn(name string) {
+	if p.Select = true; !slices.Contains(p.SystemColumns, name) {
+		p.SystemColumns = append(p.SystemColumns, name)
+	}
+}
+
 func isSystemColumn(name string) bool {
 	switch strings.ToLower(name) {
 	case "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid":
@@ -911,7 +937,7 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 				switch {
 				case r.column(x.Column) || r.perm == nil:
 				case isSystemColumn(x.Column):
-					r.perm.Select, r.perm.SystemColumn = true, true
+					r.perm.systemColumn(x.Column)
 				default: // a function of the row, written as a column
 					r.wholeRow()
 				}
@@ -938,7 +964,8 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 		found := false
 		for _, r := range s.rels {
 			if r.perm != nil {
-				r.perm.Select, r.perm.SystemColumn, found = true, true, true
+				r.perm.systemColumn(x.Column)
+				found = true
 			}
 		}
 		if found {

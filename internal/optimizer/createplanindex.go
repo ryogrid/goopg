@@ -97,7 +97,7 @@ type scanIdentity struct {
 	// for the same reason smallDim is: it is a property of the RELATION, so
 	// a leaf rebuilt as a different physical scan must not lose it.
 	uniqueKeys            [][]string
-	privilegeCheckRole    string
+	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
 	// The `*SeqScan`-only fields (M0127-P5.5-d). Populated only when the leaf's

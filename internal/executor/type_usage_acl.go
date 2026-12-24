@@ -69,11 +69,8 @@ func typeUsagePermitted(ctx *Context, spelling string) (bool, string) {
 	if !found {
 		return true, ""
 	}
-	if im.TypeACLText(oid) == "" {
-		return true, name // NULL typacl: acldefault grants PUBLIC USAGE
-	}
-	obj := aclObject{owner: aclOwnerOrBootstrap(owner), aclText: im.TypeACLText(oid, im.RoleNameForOID(aclOwnerOrBootstrap(owner))), letters: "U"}
-	return aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{letter: 'U'}}), name
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, oid), aclObject{owner: aclOwnerOrBootstrap(owner), defaultPublic: "U"})
+	return !obj.stored || aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{letter: 'U'}}), name
 }
 
 // checkTypeUsage is aclcheck_error_type for a failed USAGE check: 42501
