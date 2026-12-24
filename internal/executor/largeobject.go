@@ -253,6 +253,9 @@ func evalHasLargeObjectPrivilege(args []Datum, ctx *Context, pos int) (Datum, er
 	if loCompatPrivileges(ctx) {
 		return NewBoolDatum(true), nil
 	}
-	obj := aclObject{owner: owner, aclText: acl, letters: "rw", defaultOwner: "rw"}
+	obj, err := largeObjectACLObject(im, owner, acl)
+	if err != nil {
+		return Datum{}, err
+	}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

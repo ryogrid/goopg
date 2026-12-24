@@ -200,7 +200,10 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		if err := checkSchemaUsage(schemas, cat); err != nil {
 			return nil, 0, err
 		}
-		perms = statementPermissions(stmt, cat)
+		var err error
+		if perms, err = statementPermissions(stmt, cat); err != nil {
+			return nil, 0, err
+		}
 	}
 	st.permsTaken = true
 	if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
@@ -491,7 +494,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.DropCompatStmt,
 		*parser.CreateSequenceStmt, *parser.AlterSequenceStmt,
 		*parser.CreateMatViewStmt, *parser.RefreshMatViewStmt,
-		*parser.CompatNoopStmt,
+		*parser.CompatNoopStmt, *parser.RoleStmt,
 		*parser.CreateFdwStmt, *parser.AlterFdwStmt,
 		*parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
 		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt,
@@ -5417,7 +5420,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			Hint:    "Create the view again.",
 		}
 	}
-	if tbl.View != nil && !tbl.IsMatView {
+	// CREATE VIEW may read a view that reads itself; only its columns count.
+	if tbl.View != nil && !tbl.IsMatView && !(planStateOf(cat).schemaOnlyPlan() && circularView(tbl, cat)) {
 		// Cycle guard: prevent infinite recursion on circular view definitions.
 		depth := viewPlanDepth.Add(1)
 		defer viewPlanDepth.Add(-1)

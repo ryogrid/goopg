@@ -59,7 +59,7 @@ func storeDefaultACL(ctx *Context, im *catalog.InMemory, d catalog.DefaultACL, d
 	stampByOID(ctx, rel, d.OID)
 	if !drop {
 		row := Row{NewIntDatum(int64(d.OID)), NewIntDatum(int64(d.RoleOID)), NewIntDatum(int64(d.SchemaOID)),
-			NewStringDatum(string(d.ObjType)), aclDatum(im, im.ACLItemsText(d.Items))}
+			NewStringDatum(string(d.ObjType)), aclItemsDatum(d.Items)}
 		if _, err := writeHeapRowCanonical(ctx, rel, PGDefaultACLColumnsPG18(), row); err != nil {
 			return fmt.Errorf("pg_default_acl: %w", err)
 		}
@@ -85,7 +85,7 @@ func storeParameterACL(ctx *Context, im *catalog.InMemory, p catalog.ParameterAC
 	if drop {
 		return nil
 	}
-	row := Row{NewIntDatum(int64(p.OID)), NewStringDatum(p.Name), aclDatum(im, im.ACLItemsText(p.Items))}
+	row := Row{NewIntDatum(int64(p.OID)), NewStringDatum(p.Name), aclItemsDatum(p.Items)}
 	tid, err := writeHeapRowCanonical(ctx, rel, PGParameterACLColumnsPG18(), row)
 	if err != nil {
 		return fmt.Errorf("pg_parameter_acl: %w", err)

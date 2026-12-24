@@ -54,7 +54,7 @@ type ForeignScan struct {
 	LockParentOID         uint32
 	SkipIfVanished        bool
 	InheritParentOID      uint32
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
 	// none of its columns.
@@ -217,7 +217,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	restoreUsage := ignoreSchemaUsage(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
-		st.viewOwner, st.viewOwnerSet = "", false
+		st.viewOwner, st.viewOwnerSet = 0, false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
@@ -277,7 +277,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	// The conditions of a security barrier come first, whatever their cost.
 	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
-		len(rv.Columns) > len(view.Columns) {
+		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
 	cat = ViewCatalog(cat, view)

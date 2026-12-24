@@ -35,6 +35,32 @@ func PrivLetters(mode uint64) string {
 	return sb.String()
 }
 
+// Mode is PrivLetters reversed.
+func Mode(letters string) (uint64, error) {
+	var mode uint64
+	for i := 0; i < len(letters); i++ {
+		bit := strings.IndexByte(rightsChars, letters[i])
+		if bit < 0 {
+			return 0, fmt.Errorf("aclitem: unknown privilege char %q in %q", letters[i:i+1], letters)
+		}
+		mode |= 1 << bit
+		if i+1 < len(letters) && letters[i+1] == '*' {
+			mode |= 1 << (bit + 32)
+			i++
+		}
+	}
+	return mode, nil
+}
+
+// MustMode is Mode for letters known to be valid.
+func MustMode(letters string) uint64 {
+	mode, err := Mode(letters)
+	if err != nil {
+		panic(err)
+	}
+	return mode
+}
+
 // Putid is acl.c putid: a name of only [A-Za-z0-9_] is bare, anything else is
 // double-quoted with embedded quotes doubled; PUBLIC (empty) stays empty.
 func Putid(name string) string {

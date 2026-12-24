@@ -494,7 +494,7 @@ func (c *InMemory) PGForeignDataWrapperRowsForDBOid(dbOid uint32) [][]string {
 	for _, f := range c.ListForeignDataWrappers(NamespaceDBOid(dbOid)) {
 		owner := foreignOwner(f.Owner)
 		out = append(out, []string{foreignOIDText(f.OID), f.Name, foreignOIDText(owner), foreignOIDText(f.HandlerOID), foreignOIDText(f.ValidatorOID),
-			c.ForeignDataWrapperACLText(f.OID, c.RoleNameForOID(owner)), optionsArrayLiteral(f.Options)})
+			c.ObjectACLText(ObjectACLKey(dbOid, f.OID)), optionsArrayLiteral(f.Options)})
 	}
 	return out
 }
@@ -511,7 +511,7 @@ func (c *InMemory) PGForeignServerRowsForDBOid(dbOid uint32) [][]string {
 	for _, s := range c.ListForeignServers(dbOid) {
 		owner := foreignOwner(s.Owner)
 		out = append(out, []string{foreignOIDText(s.OID), s.Name, foreignOIDText(owner), foreignOIDText(c.ForeignDataWrapperOID(s.FdwName, s.DBOid)),
-			text(s.Type), text(s.Version), c.ForeignServerACLText(s.OID, c.RoleNameForOID(owner)), optionsArrayLiteral(s.Options)})
+			text(s.Type), text(s.Version), c.ObjectACLText(ObjectACLKey(dbOid, s.OID)), optionsArrayLiteral(s.Options)})
 	}
 	return out
 }

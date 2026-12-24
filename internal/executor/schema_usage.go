@@ -21,18 +21,17 @@ func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string)
 		return true
 	}
 	db := catalog.NamespaceDBOid(dbOid)
-	oid := im.SchemaOID(schema, db)
-	if oid == 0 {
-		return true
-	}
-	obj := schemaACLObject(im, schema, oid, db)
-	// This runs for each statement, and mostly PUBLIC has USAGE. A quoted role
-	// name could look like the item.
-	if acl := obj.aclText; (strings.HasPrefix(acl, "{=U") || strings.Contains(acl, ",=U")) && !strings.Contains(acl, `"`) {
-		return true
-	}
 	roleOID, _ := im.RoleOID(role)
-	return aclAnyHeld(im, roleOID, obj, []privWant{{letter: 'U'}})
+	return im.Rights(catalog.RightsKey{Role: roleOID, Schema: schema, DB: db}, func() uint64 {
+		oid := im.SchemaOID(schema, db)
+		if oid == 0 {
+			return 1
+		}
+		if aclAnyHeld(im, roleOID, schemaACLObject(im, schema, oid, db), []privWant{{letter: 'U'}}) {
+			return 1
+		}
+		return 0
+	}) != 0
 }
 
 func schemaInPath(ctx *Context, schema string) bool {

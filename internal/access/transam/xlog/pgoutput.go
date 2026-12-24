@@ -92,6 +92,14 @@ type RelationFilter interface {
 	Allows(rel *RelationDef, kind ChangeKind) bool
 }
 
+// PositionedFilter is implemented by a RelationFilter that depends on the place
+// of a change in the WAL. SetPosition is called before the change that ends at
+// lsn, and returns whether the answers may differ from those for the one before:
+// the Relation messages are then sent again, as after an invalidation.
+type PositionedFilter interface {
+	SetPosition(lsn uint64) (changed bool)
+}
+
 // GenColsFilter is implemented by a RelationFilter that knows the
 // publications' publish_generated_columns: PublishesStoredGenerated
 // reports whether rel's publications publish its STORED generated columns
@@ -371,6 +379,7 @@ func (p *PgOutput) Change(c Change) error {
 		// the walsender. M0149-0042b.
 		return nil
 	}
+	p.positionFilter(c.LSN)
 	if p.filter != nil && !p.filter.Allows(rel, c.Kind) {
 		// Out of the slot's publication set (or excluded by
 		// publish=... flags). No `R` is emitted either —
@@ -458,6 +467,15 @@ func (p *PgOutput) Change(c Change) error {
 	return fmt.Errorf("pgoutput: unknown change kind %d", c.Kind)
 }
 
+// positionFilter tells the filter which change it is asked about. It is called
+// only for a relation that can be published, as get_rel_sync_entry, which loads
+// the publications and warns about a missing one.
+func (p *PgOutput) positionFilter(lsn uint64) {
+	if pf, ok := p.filter.(PositionedFilter); ok && pf.SetPosition(lsn) {
+		clear(p.emittedRel)
+	}
+}
+
 // truncate is pgoutput_truncate: of the truncated relations, those that
 // are publishable and published with publish = 'truncate' get their
 // Relation message (if not yet sent) and are listed in one `T` message
@@ -473,6 +491,7 @@ func (p *PgOutput) truncate(c Change) error {
 		if changed {
 			delete(p.emittedRel, rel.OID)
 		}
+		p.positionFilter(c.LSN)
 		if p.filter != nil && !p.filter.Allows(rel, ChangeTruncate) {
 			continue
 		}

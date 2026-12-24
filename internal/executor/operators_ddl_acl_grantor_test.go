@@ -17,7 +17,7 @@ func catalogWithRoles(roles ...string) *catalog.InMemory {
 	return cat
 }
 
-// attrACLTestTable creates a minimal one-column table for execAttrACLChange
+// attrACLTestTable creates a minimal one-column table for execObjectACLChange
 // tests, mirroring the CreateTable fixture shape used across the executor
 // package (e.g. applyworker_test.go's TestPrimaryKeyOnlyRow).
 func attrACLTestTable(t *testing.T, cat *catalog.InMemory, name string) *catalog.Table {
@@ -35,9 +35,7 @@ func attrACLTestTable(t *testing.T, cat *catalog.InMemory, name string) *catalog
 // grantor-wiring follow-up (M0119-0004-ACLHEAP): a GRANT ON TYPE issued while
 // impersonating a non-superuser role (o.ctx.NonSuperuserRole, the SET
 // ROLE/SET SESSION AUTHORIZATION-tracked effective role) stamps that role as
-// the aclitem's grantor instead of the hardcoded owner, mirroring
-// TestRelaclTextGrantor/TestAttrACLTextGrantor for the shared tableACLs/
-// tableACLGrantor store typacl also renders through.
+// the aclitem's grantor instead of the hardcoded owner.
 func TestExecTypeACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	et, err := cat.RegisterEnum("acl_grantor_enum", []string{"a", "b"})
@@ -65,7 +63,7 @@ func TestExecTypeACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	}
 
 	want := "{=U/postgres,postgres=U/postgres,bob=U*/postgres,charlie=U/bob}"
-	if got := cat.TypeACLText(et.OID); got != want {
+	if got := cat.ObjectACLText(catalog.ObjectACLKey(catalog.DefaultDBOid, et.OID)); got != want {
 		t.Fatalf("typacl after impersonated GRANT = %q; want %q", got, want)
 	}
 }
@@ -93,7 +91,7 @@ func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	}
 
 	want := "{=Tc/postgres,postgres=CTc/postgres,bob=c*/postgres,charlie=c/bob}"
-	if got := cat.DatabaseACLText(dbOid); got != want {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: dbOid}); got != want {
 		t.Fatalf("datacl after impersonated GRANT = %q; want %q", got, want)
 	}
 }
@@ -159,7 +157,7 @@ func TestExecACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 		t.Fatalf("execTypeACLChange with GRANTED BY bob (as bob): %v", err)
 	}
 	want := "{=U/postgres,postgres=U/postgres,bob=U*/postgres,charlie=U/bob}"
-	if got := cat.TypeACLText(et.OID); got != want {
+	if got := cat.ObjectACLText(catalog.ObjectACLKey(catalog.DefaultDBOid, et.OID)); got != want {
 		t.Fatalf("typacl = %q; want %q", got, want)
 	}
 }
@@ -191,7 +189,7 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "0A000" {
 		t.Fatalf("execTypeACLChange error = %v; want 0A000 ExecError", err)
 	}
-	if got := cat.TypeACLText(et.OID); got != "" {
+	if got := cat.ObjectACLText(catalog.ObjectACLKey(catalog.DefaultDBOid, et.OID)); got != "" {
 		t.Fatalf("typacl after rejected GRANT = %q; want \"\" (NULL)", got)
 	}
 
@@ -207,7 +205,7 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "0A000" {
 		t.Fatalf("execDatabaseACLChange error = %v; want 0A000 ExecError", err)
 	}
-	if got := cat.DatabaseACLText(dbOid); got != "" {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: dbOid}); got != "" {
 		t.Fatalf("datacl after rejected GRANT = %q; want \"\" (NULL)", got)
 	}
 
@@ -231,20 +229,21 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 func TestExecAttrACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_noop")
-	tbl.Owner = "bob" // who may not grant on the table of another
+	tbl.Owner = roleOID(&Context{Catalog: cat}, "bob") // who may not grant on the table of another
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 
-	ac := &parser.AttrACLChange{
-		Privileges: []parser.ColumnPrivilege{{Privilege: "SELECT", Columns: []string{"a"}}},
-		TableNames: []parser.ObjectName{{Name: "attracl_grantedby_noop"}},
+	columns := []parser.ColumnPrivilege{{Privilege: "SELECT", Columns: []string{"a"}}}
+	ac := &parser.ObjectACLChange{
+		ObjClass:   "table",
+		Objects:    []parser.ObjectName{{Name: "attracl_grantedby_noop"}},
 		Grantees:   []string{"charlie"},
 		GrantedBy:  "bob",
 	}
-	if err := op.execAttrACLChange(ac); err != nil {
-		t.Fatalf("execAttrACLChange with GRANTED BY bob (as bob): %v", err)
+	if err := op.execObjectACLChange(ac, columns); err != nil {
+		t.Fatalf("execObjectACLChange with GRANTED BY bob (as bob): %v", err)
 	}
 	want := "{charlie=r/bob}"
-	if got := cat.AttrACLText(tbl.OID, 1); got != want {
+	if got := cat.ObjectACLText(catalog.ColumnACLKey(catalog.DefaultDBOid, tbl.OID, 1)); got != want {
 		t.Fatalf("attacl = %q; want %q", got, want)
 	}
 }
@@ -258,18 +257,19 @@ func TestExecAttrACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_err")
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 
-	ac := &parser.AttrACLChange{
-		Privileges: []parser.ColumnPrivilege{{Privilege: "SELECT", Columns: []string{"a"}}},
-		TableNames: []parser.ObjectName{{Name: "attracl_grantedby_err"}},
+	columns := []parser.ColumnPrivilege{{Privilege: "SELECT", Columns: []string{"a"}}}
+	ac := &parser.ObjectACLChange{
+		ObjClass:   "table",
+		Objects:    []parser.ObjectName{{Name: "attracl_grantedby_err"}},
 		Grantees:   []string{"charlie"},
 		GrantedBy:  "alice",
 	}
-	if err := op.execAttrACLChange(ac); err == nil {
-		t.Fatal("execAttrACLChange with GRANTED BY alice (as bob): want error, got nil")
+	if err := op.execObjectACLChange(ac, columns); err == nil {
+		t.Fatal("execObjectACLChange with GRANTED BY alice (as bob): want error, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "0A000" {
-		t.Fatalf("execAttrACLChange error = %v; want 0A000 ExecError", err)
+		t.Fatalf("execObjectACLChange error = %v; want 0A000 ExecError", err)
 	}
-	if got := cat.AttrACLText(tbl.OID, 1); got != "" {
+	if got := cat.ObjectACLText(catalog.ColumnACLKey(catalog.DefaultDBOid, tbl.OID, 1)); got != "" {
 		t.Fatalf("attacl after rejected GRANT = %q; want \"\" (NULL)", got)
 	}
 }

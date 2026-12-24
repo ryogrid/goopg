@@ -49,14 +49,6 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		}
 		return resyncTableClassHeapRowForIndexSet(ctx, tbl)
 	case ACLSchema:
-		if err := syncSchemaACL(ctx, im, obj); err != nil || obj.OID >= catalog.FirstUserOID || dbOid == catalog.DefaultDBOid {
-			return err
-		}
-		// The store is keyed by OID, and public has the same one in every
-		// database, so its ACL is cluster-wide here. The default database's
-		// row is the one read back.
-		ctx.CurrentDatabaseOid = catalog.DefaultDBOid
-		defer func() { ctx.CurrentDatabaseOid = dbOid }()
 		return syncSchemaACL(ctx, im, obj)
 	case ACLFunction:
 		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {

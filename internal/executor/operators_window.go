@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -523,13 +522,13 @@ func (o *windowOp) evalWindowFuncs() error {
 						o.rows[i][colIdx] = NewStringDatum("0")
 					} else {
 						result := float64(rank-1) / float64(total-1)
-						o.rows[i][colIdx] = NewStringDatum(strconv.FormatFloat(result, 'g', 15, 64))
+						o.rows[i][colIdx] = floatAggDatum(result)
 					}
 				case "cume_dist":
 					total := int64(pEnd - pStart)
 					np := int64(frameEnd[localIdx] - pStart)
 					result := float64(np) / float64(total)
-					o.rows[i][colIdx] = NewStringDatum(strconv.FormatFloat(result, 'g', 15, 64))
+					o.rows[i][colIdx] = floatAggDatum(result)
 				case "first_value":
 					start, end := pStart, frameEnd[localIdx]
 					if o.plan.Frame != nil {

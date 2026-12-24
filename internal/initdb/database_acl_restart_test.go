@@ -40,7 +40,7 @@ func TestDatabaseACLSurvivesRestartViaCatalogHeap(t *testing.T) {
 	runDDL(t, rt1, "GRANT ALL ON DATABASE postgres TO PUBLIC")
 	cat1 := rt1.Catalog.(*catalog.InMemory)
 	want1 := "{=CTc/postgres,postgres=CTc/postgres}"
-	if got, want := cat1.DatabaseACLText(cat1.DBOID()), want1; got != want {
+	if got, want := cat1.ObjectACLText(catalog.ACLKey{OID: cat1.DBOID()}), want1; got != want {
 		rt1.Close()
 		t.Fatalf("datacl before restart = %q, want %q", got, want)
 	}
@@ -56,7 +56,7 @@ func TestDatabaseACLSurvivesRestartViaCatalogHeap(t *testing.T) {
 	}
 	defer rt2.Close()
 	cat2 := rt2.Catalog.(*catalog.InMemory)
-	if got, want := cat2.DatabaseACLText(cat2.DBOID()), want1; got != want {
+	if got, want := cat2.ObjectACLText(catalog.ACLKey{OID: cat2.DBOID()}), want1; got != want {
 		t.Errorf("datacl after restart = %q, want %q", got, want)
 	}
 	// Paired control: template1 was never granted at runtime, so after the
@@ -64,7 +64,7 @@ func TestDatabaseACLSurvivesRestartViaCatalogHeap(t *testing.T) {
 	// `{=c/postgres,postgres=CTc/postgres}` (initdb's REVOKE CREATE,TEMPORARY
 	// … FROM public; seeded since M0149-0001h) — not the GRANT above and not
 	// an array the reload invented.
-	if got, want := cat2.DatabaseACLText(1), "{=c/postgres,postgres=CTc/postgres}"; got != want {
+	if got, want := cat2.ObjectACLText(catalog.ACLKey{OID: 1}), "{=c/postgres,postgres=CTc/postgres}"; got != want {
 		t.Errorf("template1 datacl after restart = %q, want %q", got, want)
 	}
 }

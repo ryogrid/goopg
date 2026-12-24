@@ -732,7 +732,7 @@ func nextSequenceValue(ctx *Context, name string, checkACL bool) (Datum, error) 
 	// for an in-progress nextval. M0118-0008 (sequence-ddl isolation spec).
 	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
 		// nextval requires USAGE or UPDATE (sequence.c nextval_internal ~649-655).
-		if checkACL && !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "USAGE", "UPDATE") {
+		if checkACL && !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "USAGE", "UPDATE") {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 		if err := ctx.acquireSequenceLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
@@ -779,7 +779,7 @@ func evalCurrval(args []Datum, ctx *Context) (Datum, error) {
 	}
 	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
 		// currval requires SELECT or USAGE (sequence.c currval_oid ~876-881).
-		if !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "SELECT", "USAGE") {
+		if !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "SELECT", "USAGE") {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 	}
@@ -820,7 +820,7 @@ func evalSetval(args []Datum, ctx *Context) (Datum, error) {
 	}
 	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
 		// setval requires UPDATE only (sequence.c do_setval ~960-964).
-		if !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", ctx.NonSuperuserRole) {
+		if !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", privilegeRole(ctx)) {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 	}
@@ -875,7 +875,7 @@ func evalLastval(ctx *Context) (Datum, error) {
 	// session" (sequence.c lastval ~918-923) — the ACL check (SELECT or
 	// USAGE) still applies to that resolved sequence.
 	if tbl := resolveSeqCatalogTable(ctx, ctx.LastSeqName, dbOid); tbl != nil {
-		if !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "SELECT", "USAGE") {
+		if !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "SELECT", "USAGE") {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 	}

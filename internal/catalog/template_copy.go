@@ -64,6 +64,7 @@ func sameExtension(a, b Extension) bool {
 func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string) (*TemplateObjects, error) {
 	src, dst = NamespaceDBOid(src), NamespaceDBOid(dst)
 	t := &TemplateObjects{OIDs: make(map[ObjectAddress]uint32), Members: make(map[ObjectAddress]uint32), src: src}
+	c.copyInitdbACLs(src, dst)
 
 	for _, r := range c.routines.List() {
 		if r.DBOid != src {
@@ -247,51 +248,13 @@ func (t *TemplateObjects) copied(c *InMemory, class, old, oid, dst uint32) {
 	t.OIDs[ObjectAddress{class, old}] = oid
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.copyACLLocked(old, oid)
+	c.copyACLLocked(ObjectACLKey(t.src, old), ObjectACLKey(dst, oid))
 	c.copyCommentLocked(class, old, oid, t.src, dst)
 }
 
 func (c *InMemory) copyCommentLocked(class, old, oid, src, dst uint32) {
 	if s := c.comments[commentKey{DBOid: src, ClassOID: class, ObjOID: old}]; s != "" {
 		c.comments[commentKey{DBOid: dst, ClassOID: class, ObjOID: oid}] = s
-	}
-}
-
-// CopyObjectACL gives a copied object the privileges of the original.
-func (c *InMemory) CopyObjectACL(old, oid uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.copyACLLocked(old, oid)
-}
-
-// copyACLLocked copies what forgetACLLocked forgets.
-func (c *InMemory) copyACLLocked(old, oid uint32) {
-	if acl, ok := c.tableACLs[old]; ok {
-		byRole := make(map[string]map[string]bool, len(acl))
-		for role, privileges := range acl {
-			byRole[role] = maps.Clone(privileges)
-		}
-		c.tableACLs[oid] = byRole
-	}
-	copyEntry(c.tableACLGrantor, old, oid, maps.Clone)
-	copyEntry(c.tableACLOrder, old, oid, slices.Clone)
-	copyEntry(c.aclItems, old, oid, slices.Clone)
-	same := func(b bool) bool { return b }
-	copyEntry(c.relACLEmptied, old, oid, same)
-	copyEntry(c.relACLOwnerRevoked, old, oid, same)
-	copyEntry(c.aclOwnerDisplay, old, oid, func(s string) string { return s })
-	for from := range maps.Clone(c.attrACLs) {
-		if from.relOID != old {
-			continue
-		}
-		to := attrACLKey{relOID: oid, attNum: from.attNum}
-		byRole := make(map[string]map[string]bool, len(c.attrACLs[from]))
-		for role, privileges := range c.attrACLs[from] {
-			byRole[role] = maps.Clone(privileges)
-		}
-		c.attrACLs[to] = byRole
-		copyEntry(c.attrACLOrder, from, to, slices.Clone)
-		copyEntry(c.attrACLGrantor, from, to, maps.Clone)
 	}
 }
 
@@ -318,12 +281,6 @@ func (c *InMemory) CopyComments(t *TemplateObjects, dst uint32, newOID func(old 
 		c.mu.Lock()
 		c.comments[k] = text
 		c.mu.Unlock()
-	}
-}
-
-func copyEntry[K comparable, V any](m map[K]V, old, oid K, clone func(V) V) {
-	if v, ok := m[old]; ok {
-		m[oid] = clone(v)
 	}
 }
 

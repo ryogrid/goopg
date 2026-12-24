@@ -2567,6 +2567,16 @@ type DoStmt struct {
 func (s *DoStmt) Pos() int  { return s.pos }
 func (s *DoStmt) stmtNode() {}
 
+// RoleStmt is CREATE or ALTER ROLE / USER / GROUP.
+type RoleStmt struct {
+	pos   int
+	Alter bool
+	Text  string // the statement, from Pos on
+}
+
+func (s *RoleStmt) Pos() int  { return s.pos }
+func (s *RoleStmt) stmtNode() {}
+
 // CompatNoopStmt is a compatibility stub for SQL statements that goopg
 // accepts syntactically but does not execute (GRANT, REVOKE, COMMENT ON,
 // SECURITY LABEL, etc.). The executor silently succeeds. M0097-0016.

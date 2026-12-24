@@ -89,8 +89,7 @@ func (d *foreignDDL) tableMember(t *catalog.Table) *memberObject {
 		kind = "foreign table"
 	}
 	schema := cmpOrPublic(t.Schema)
-	owner, _ := d.im.RoleOID(t.Owner)
-	m := &memberObject{addr: catalog.ObjectAddress{Class: describeClassRelation, OID: t.OID}, name: t.Name, schema: schema, owner: owner,
+	m := &memberObject{addr: catalog.ObjectAddress{Class: describeClassRelation, OID: t.OID}, name: t.Name, schema: schema, owner: t.OwnerOID(),
 		kind: kind, desc: kind + " " + d.visibleName(schema, t.Name), sql: strings.ToUpper(kind) + " " + quotedName(schema, t.Name), table: t}
 	if t.RowTypeOID != 0 && !t.IsSequence {
 		m.types = d.typeAddresses(t.RowTypeOID, t.RowTypeOID-1)

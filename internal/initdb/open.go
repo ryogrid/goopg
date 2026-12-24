@@ -711,6 +711,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 	}
 
+	if err := xlog.RemoveTempSegments(filepath.Join(abs, "pg_wal")); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: remove temporary WAL segments: %w", err)
+	}
 	walCfg := xlog.Config{
 		WALDir:              filepath.Join(abs, "pg_wal"),
 		SegmentSize:         opts.WALSegmentSize, // 0 → wal.DefaultSegmentSize
@@ -1533,6 +1537,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// The stats entries of the objects it dropped go in too
 			// (XACT_XINFO_HAS_DROPPED_STATS, pgstat_get_transactional_drops),
 			// so a standby drops them when it replays the commit. M0149-0032b.
+			// nrels > 0 (RecordTransactionCommit): the files go right after the
+			// commit, so its record must be on disk, or a crash leaves a table
+			// without its old and its new file.
+			waitLocalFlush = waitLocalFlush || len(dropped) > 0
 			droppedStats := txnMgr.PendingStatsDrops(xid, true)
 			// The committed subtransactions go into the record
 			// (XACT_XINFO_HAS_SUBXACTS), so replay stamps them committed with
@@ -2013,8 +2021,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// same crash-consistent path B4.1-B4.4 use — replaces the retired raw-file
 	// LoadRolesFromAuthidHeap + WAL-tail replayRoleDDLRecords (kinds 67/68/72).
 	//
-	// Roles come before the user tables, whose owner is stored as a role OID
-	// and kept as a name (Table.Owner). M0146-0162.
+	// Roles come before the user tables.
 	if err := reloadRolesFromAuthidHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -4520,10 +4527,8 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// Restore pg_class.relowner: every relation came back owned by the
 		// bootstrap superuser, so its owner lost access to it at each
 		// restart. M0146-0162.
-		if recovered.physical && tr.RelOwner != catalog.BootstrapSuperuserOID {
-			if owner, ok := cat.RoleNameAtOID(tr.RelOwner); ok {
-				tbl.Owner = owner
-			}
+		if recovered.physical {
+			tbl.Owner = tr.RelOwner
 		}
 		// Restore storage parameters (fillfactor, autovacuum_*, and for
 		// views security_barrier/security_invoker/check_option) from the

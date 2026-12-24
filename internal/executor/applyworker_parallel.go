@@ -129,6 +129,7 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 	child.logger = w.logger
 	child.prepared, child.twoPhase = w.prepared, w.twoPhase
 	child.paChild = true
+	child.tracksFlush = w.tracksFlush
 	child.setting = w.setting
 	parent := w.ctx
 	if parent == nil {

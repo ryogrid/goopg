@@ -1,7 +1,7 @@
 package postmaster
 
 // Unit coverage for ALTER ROLE/USER ... RENAME TO (root-0021 follow-up,
-// M0119-0004): the parsing helper plus tryHandleRoleDDL's error/success
+// M0119-0004): the parsing helper plus runRoleDDL's error/success
 // paths, exercised directly against an in-process *Server (no TCP/wire
 // handshake needed — renameRole only touches Server fields + the catalog).
 
@@ -45,8 +45,8 @@ func newTestRoleServer() *Server {
 
 func TestAlterRoleRenameSuccess(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE foo LOGIN PASSWORD 'secret'", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE foo LOGIN PASSWORD 'secret'", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	oid, ok := im.RoleOID("foo")
@@ -54,15 +54,15 @@ func TestAlterRoleRenameSuccess(t *testing.T) {
 		t.Fatal("role foo not registered in catalog")
 	}
 
-	handled, err := s.tryHandleRoleDDL("ALTER ROLE foo RENAME TO bar", "postgres", nil)
-	if !handled || err != nil {
-		t.Fatalf("ALTER ROLE RENAME TO: handled=%v err=%v", handled, err)
+	err := s.runRoleDDL("ALTER ROLE foo RENAME TO bar", "postgres", nil)
+	if err != nil {
+		t.Fatalf("ALTER ROLE RENAME TO: %v", err)
 	}
 
-	if s.roleExists("foo") {
+	if s.cfg.Catalog.(*catalog.InMemory).HasRole("foo") {
 		t.Error("old name foo still registered after rename")
 	}
-	if !s.roleExists("bar") {
+	if !s.cfg.Catalog.(*catalog.InMemory).HasRole("bar") {
 		t.Fatal("new name bar not registered after rename")
 	}
 	newOID, ok := im.RoleOID("bar")
@@ -83,11 +83,11 @@ func TestAlterRoleRenameSuccess(t *testing.T) {
 
 func TestAlterRoleRenameErrors(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE foo: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE foo: %v", err)
 	}
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE existing LOGIN", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE existing: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE existing LOGIN", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE existing: %v", err)
 	}
 
 	cases := []struct {
@@ -102,10 +102,7 @@ func TestAlterRoleRenameErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			handled, err := s.tryHandleRoleDDL(tc.sql, "postgres", nil)
-			if !handled {
-				t.Fatalf("%s: expected handled=true", tc.sql)
-			}
+			err := s.runRoleDDL(tc.sql, "postgres", nil)
 			if err == nil {
 				t.Fatalf("%s: expected an error", tc.sql)
 			}
@@ -116,7 +113,7 @@ func TestAlterRoleRenameErrors(t *testing.T) {
 	}
 	// foo must still be registered under its original name — none of the
 	// error cases above should have mutated the registry.
-	if !s.roleExists("foo") {
+	if !s.cfg.Catalog.(*catalog.InMemory).HasRole("foo") {
 		t.Error("foo should still exist after all rename error cases")
 	}
 }
