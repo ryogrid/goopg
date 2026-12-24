@@ -987,7 +987,7 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		marks, identity := x.RowMarkOutputs()
 		w.addedLate(identity)
 		for _, m := range slices.Concat(marks, identity) {
-			need = addEntries(need, markEntry(m))
+			need = append(need, markEntry(m)) // again if the query selects it too
 		}
 		out = w.walk(x.Child, need, extra, listExact, target)
 	case *Distinct:
