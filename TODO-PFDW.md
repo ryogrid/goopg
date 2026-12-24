@@ -363,6 +363,11 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-48 Accepted, but errors in PostgreSQL: `INSERT ... SELECT row(...)` into a column of a composite type, `row(1,2) = row(1,'x'::text)`, DISTINCT and GROUP BY of a composite type with a json column
 - [ ] P15-49 `CREATE TABLE`, `CREATE DOMAIN`, `CREATE TYPE` and `CREATE FUNCTION` accept types that do not exist and make text of them; with a schema the name loses its case in the message
 - [ ] P15-50 Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
+- [ ] P15-52 An error in the body of a function, DO or rule has no position in the statement, and shows the whole body as QUERY where PostgreSQL shows the statement or expression with a caret
+- [ ] P15-53 Ranges: no `isempty`, `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`; a range type of a user has no constructor function and no btree index; `subtype_diff` and `canonical` of CREATE TYPE are ignored
+- [ ] P15-54 A numeric with a negative scale (`numeric(3,-1)`) is a syntax error, and so is SETOF before the type of an argument
+- [ ] P15-55 hstore has only its type: the operators, the other functions, the casts and the operator classes are missing; COPY in binary format refuses arrays of types of users
+- [ ] P15-56 A cast accepts a type of a user that search_path does not find: `'a'::ee` with only `x.ee`
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`

@@ -3863,7 +3863,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		for _, f := range ct.Fields {
 			derived = append(derived, parser.ColumnDef{
 				Name:      f.Name,
-				Type:      compositeFieldColumnType(f.ColType),
+				Type:      splitTypeName(compositeFieldColumnType(f.ColType)),
 				Collation: f.Collation,
 			})
 		}
@@ -16755,6 +16755,15 @@ func checkRoutineTypes(ctx *Context, args []parser.FunctionArg, ret *parser.Colu
 }
 
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	if c.ReturnType, err = columnTypeReference(o.ctx, s.ReturnType); err != nil {
+		return err
+	}
+	c.Args, s = args, &c
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
 	for _, a := range s.Args {
@@ -17585,6 +17594,12 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	c.Args, s = args, &c
 	for _, a := range s.Args {
 		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
 			return err
@@ -24184,7 +24199,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
-			if err := attributeTypeName(o.ctx, s.RangeSubtype, 0); err != nil {
+			def, err := rangeDefinition(o.ctx, cat, s)
+			if err != nil {
 				return err
 			}
 			// Resolve the type's schema to a namespace OID so pg_type
@@ -24199,19 +24215,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if nsOID == 0 {
 				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
-			rt, err := cat.RegisterRangeTypeIn(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, nsOID, o.ctx.CurrentDatabaseOid)
-			if err != nil {
-				// RegisterRangeType reports option-resolution failures (missing
-				// default/named opclass, datatype mismatch, unsupported/missing
-				// collation) via *catalog.RangeTypeOptionError carrying PG's own
-				// SQLSTATE; fall back to 42704 for anything else. DU-002
-				// (M0110-0001, slice 429 follow-up sub-item (a)).
-				code := "42704"
-				if rte, ok := err.(*catalog.RangeTypeOptionError); ok {
-					code = rte.Code
-				}
-				return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
-			}
+			def.NamespaceOID = nsOID
+			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
 			rt.Owner = o.currentDDLOwnerOID()
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err

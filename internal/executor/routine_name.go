@@ -72,6 +72,10 @@ func (o *ddlOp) lookupFuncWithArgs(kind string, name parser.ObjectName, args []p
 }
 
 func (o *ddlOp) findFuncWithArgs(kind string, name parser.ObjectName, args []parser.FunctionArg, missingOK bool) (*namedFunction, error) {
+	args, err := columnTypeReferences(o.ctx, args)
+	if err != nil {
+		return nil, err
+	}
 	if name.Schema != "" {
 		if err := checkSchemaUsage(o.ctx, name.Schema, 0); err != nil {
 			return nil, err
