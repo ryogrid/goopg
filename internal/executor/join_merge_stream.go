@@ -803,7 +803,13 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		m.leftMatched = true
 		if m.leftOnly {
 			m.groupIdx = m.groupCount // one match decides
-			return m.lr.row, !m.fillLeft, nil
+			if m.fillLeft {
+				return nil, false, nil // an anti join
+			}
+			if marks := m.o.plan.InnerMarks(); len(marks) > 0 {
+				return rowWithMarks(m.lr.row, g, marks), true, nil
+			}
+			return m.lr.row, true, nil
 		}
 		if m.fillRight {
 			m.groupMatched[i] = true
