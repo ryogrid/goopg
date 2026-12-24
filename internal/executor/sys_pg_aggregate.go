@@ -27,21 +27,29 @@ func PGAggregateColumnsPG18() []catalog.Column {
 	return pgAggregateColumnsPG18()
 }
 
-// routineForAggregate synthesizes the *catalog.Routine whose pg_proc row
+// RoutineForAggregate synthesizes the *catalog.Routine whose pg_proc row
 // represents this aggregate (prokind='a'). Field choices mirror the virtual
 // pg_proc view's aggregate rows (initdb/pg_proc_view.go DU-002 slice 405):
 // prolang=internal (cost 1), prosrc=aggregate_dummy (PG's real stub),
 // provolatile='i', proparallel='u', proisstrict=false (NULL handling lives
 // in the transfn). prorettype follows PG's DefineAggregate: the finalfn's
 // return type when one is given, else the state type.
-func routineForAggregate(cat catalog.Catalog, agg *catalog.UserAggregate, schema string) *catalog.Routine {
+func RoutineForAggregate(cat catalog.Catalog, agg *catalog.UserAggregate, schema string) *catalog.Routine {
 	rettype := agg.SType
 	if _, ft := ResolveAggFuncOIDAndRetType(cat, agg.FinalFunc); ft != "" {
 		rettype = ft
 	}
-	argTypes := make([]catalog.Type, len(agg.ArgTypes))
+	argTypes, argOIDs := make([]catalog.Type, len(agg.ArgTypes)), make([]uint32, len(agg.ArgTypes))
 	for i, t := range agg.ArgTypes {
-		argTypes[i] = catalog.Type{Name: t}
+		argTypes[i], argOIDs[i] = catalog.Type{Name: t}, RoutineTypeOID(cat, t)
+	}
+	var modes []string
+	if agg.Variadic && len(argTypes) > 0 {
+		modes = make([]string, len(argTypes))
+		for i := range modes {
+			modes[i] = "i"
+		}
+		modes[len(modes)-1] = "v"
 	}
 	return &catalog.Routine{
 		OID:        agg.OID,
@@ -53,7 +61,11 @@ func routineForAggregate(cat catalog.Catalog, agg *catalog.UserAggregate, schema
 		Volatile:   "i",
 		Parallel:   "u",
 		ArgTypes:   argTypes,
+		ArgTypeOIDs: argOIDs,
+		ArgNames:   agg.ArgNames,
+		ArgModes:   modes,
 		ReturnType: catalog.Type{Name: rettype},
+		ReturnTypeOID: RoutineTypeOID(cat, rettype),
 		Owner:      agg.Owner,
 		Aggregate:  agg,
 	}
@@ -86,7 +98,7 @@ func writeAggregateCatalogRows(ctx *Context, agg *catalog.UserAggregate, schema 
 	if !catalogHeapSyncAvailable(ctx) || isTempSchemaName(schema) {
 		return nil
 	}
-	if err := syncRoutineToCatalogHeap(ctx, routineForAggregate(ctx.Catalog, agg, schema)); err != nil {
+	if err := syncRoutineToCatalogHeap(ctx, RoutineForAggregate(ctx.Catalog, agg, schema)); err != nil {
 		return err
 	}
 	tid, err := writeHeapRowCanonical(ctx, pgAggregateRel(ctx), pgAggregateColumnsPG18(), buildUserPGAggregateRow(ctx, agg))
@@ -108,7 +120,7 @@ func updateAggregateProcRow(ctx *Context, agg *catalog.UserAggregate) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := syncRoutineToCatalogHeap(ctx, routineForAggregate(ctx.Catalog, agg, aggregateSchemaName(ctx.Catalog, agg))); err != nil {
+	if err := syncRoutineToCatalogHeap(ctx, RoutineForAggregate(ctx.Catalog, agg, aggregateSchemaName(ctx.Catalog, agg))); err != nil {
 		return
 	}
 	mirrorAggregateCatalogFiles(ctx)

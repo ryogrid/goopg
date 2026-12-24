@@ -2439,8 +2439,7 @@ type DropCompatStmt struct {
 	IfExists bool
 	Names    []ObjectName
 	Behavior DropBehavior
-	// ArgTypes holds parsed argument types for AGGREGATE and OPERATOR.
-	// AGGREGATE: [argtype]; OPERATOR: [leftType, rightType] ("" = missing/NONE).
+	// ArgTypes holds [leftType, rightType] of an OPERATOR ("" = missing/NONE).
 	ArgTypes []string
 	// UsingMethod holds the access method name for DROP OPERATOR CLASS/FAMILY.
 	// E.g. "btree", "hash", "gist". M0097-0071.
@@ -2453,20 +2452,21 @@ type DropCompatStmt struct {
 	TransformLang string
 }
 
-// CreateAggregateStmt is a minimal representation of CREATE AGGREGATE used to
-// validate that the basetype (input type) is specified.  Full aggregate
-// implementation is out of scope; we just reject missing basetype. M0097-regress.
+// CreateAggregateStmt is CREATE AGGREGATE. Args is nil if no input type is given,
+// and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
 	Name            ObjectName
-	HasBaseType     bool
-	BaseType        string // e.g. "int4"
-	Variadic        bool   // true when declared with VARIADIC arg (variadic agg)
-	SType           string // state type (e.g. "int4")
+	Args            []FunctionArg
+	OrderedSet      bool        // ORDER BY among the arguments
+	NumDirect       int         // arguments before ORDER BY
+	Hypothetical    bool
+	Unknown         []string `dump:"omitempty"` // options to warn about
+	SType           *ColumnType // state type
 	SFunc           string // state transition function name
 	FinalFunc       string // final function name
 	CombineFunc     string // combine function name (for parallel aggregation)
-	InitCond        string // initial condition string (e.g. "0" or "{0,0}")
+	InitCond        *string // nil without INITCOND
 	FinalFuncModify string // FINALFUNC_MODIFY: "read_only"/"shareable"/"read_write" (lower-cased, "" if unspecified)
 	Parallel        string // PARALLEL: "safe"/"restricted"/"unsafe" (lower-cased, "" if unspecified = unsafe)
 	SerialFunc      string // SERIALFUNC name ("" if unspecified)
@@ -4460,7 +4460,7 @@ type DropProcedureStmt struct {
 	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
-	ObjKind  string // "procedure" or "routine" (default "procedure")
+	ObjKind  string // "procedure", "routine" or "aggregate" (default "procedure")
 }
 
 func (s *DropProcedureStmt) Pos() int  { return s.pos }

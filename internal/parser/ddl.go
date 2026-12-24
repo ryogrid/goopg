@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1105,56 +1106,12 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 	isNewStyle := p.aggregateIsNewStyle()
 
 	if isNewStyle {
-		// New style: parse "(type1, type2, ...)" as arg types.
-		p.advance() // consume "("
-		var argTypes []string
-		isVariadic := false
-		for p.cur().Kind != TokenSymbol || p.cur().Value != ")" {
-			if p.cur().Kind == TokenEOF {
-				break
-			}
-			// Detect VARIADIC keyword in arg list.
-			if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwVariadic {
-				isVariadic = true
-				p.advance()
-				continue // skip parameter name following VARIADIC
-			}
-			// Skip parameter name (identifier before type).
-			// Pattern: "VARIADIC name type" — skip ident if followed by another ident/keyword.
-			if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-				next := p.peek(1)
-				if (next.Kind == TokenIdent || next.Kind == TokenKeyword) && next.Value != ")" && next.Value != "," {
-					p.advance()
-					continue
-				}
-			}
-			// Collect type tokens until ',' or ')'.
-			tok := p.cur()
-			p.advance()
-			argTypes = append(argTypes, strings.ToLower(tok.Value))
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "," {
-				p.advance()
-			}
-		}
-		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-			p.advance() // consume ")"
-		}
-		if len(argTypes) > 0 {
-			stmt.HasBaseType = true
-			stmt.BaseType = argTypes[0]
-			stmt.Variadic = isVariadic
-		}
-		// For zero-arg new-style: CREATE AGGREGATE name (*) (...)
-		// The arg list was just "*".
-		if len(argTypes) == 1 && argTypes[0] == "*" {
-			stmt.HasBaseType = true
-			stmt.BaseType = "*"
+		if stmt.Args, stmt.OrderedSet, stmt.NumDirect, err = p.parseAggregateArgs(); err != nil {
+			return nil, err
 		}
 		// Now parse the options block "(sfunc=F, stype=S, ...)".
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			if err := p.parseAggregateOptions(stmt); err != nil {
-				return nil, err
-			}
+		if err := p.parseAggregateOptions(stmt); err != nil {
+			return nil, err
 		}
 	} else {
 		// Old style: parse "(basetype=T, sfunc=F, stype=S, ...)".
@@ -1163,6 +1120,81 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// parseAggregateArgs is aggr_args. The list is empty for the star. direct counts
+// the arguments before ORDER BY.
+func (p *parser) parseAggregateArgs() (args []FunctionArg, orderedSet bool, direct int, err error) {
+	if !p.acceptSymbol("(") {
+		return nil, false, 0, p.errSyntaxAtCur()
+	}
+	args = []FunctionArg{}
+	if p.cur().Value == "*" && p.cur().Kind != TokenQuotedIdent {
+		p.advance()
+		if !p.acceptSymbol(")") {
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+		return args, false, 0, nil
+	}
+	for {
+		if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwOrder {
+			p.advance()
+			if orderedSet || !p.acceptKeyword(KwBy) {
+				return nil, false, 0, p.errSyntaxAtCur()
+			}
+			orderedSet, direct = true, len(args)
+		}
+		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+		arg, err := p.parseFunctionArg()
+		if err != nil {
+			return nil, false, 0, err
+		}
+		args = append(args, arg)
+		switch {
+		case p.acceptSymbol(","), p.cur().Kind == TokenKeyword && p.cur().Keyword == KwOrder:
+		case p.acceptSymbol(")"):
+			if orderedSet {
+				all, serr := joinOrderedSetArgs(args[:direct], args[direct:])
+				if serr != nil {
+					return nil, false, 0, serr
+				}
+				args = all
+			}
+			return args, orderedSet, direct, nil
+		default:
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+	}
+}
+
+// hasLengthOne says that a type written without a length means length 1: the
+// keywords CHARACTER and BIT (CharacterWithoutLength, BitWithoutLength).
+func hasLengthOne(name string) bool {
+	return strings.EqualFold(name, "char") || strings.EqualFold(name, "character") || strings.EqualFold(name, "bit")
+}
+
+// joinOrderedSetArgs is makeOrderedSetArgs.
+func joinOrderedSetArgs(direct, ordered []FunctionArg) ([]FunctionArg, *SyntaxError) {
+	if n := len(direct); n > 0 && direct[n-1].Mode == FuncArgVariadic {
+		a, b := direct[n-1].Type, ordered[0].Type
+		if len(ordered) != 1 || ordered[0].Mode != FuncArgVariadic || a.Schema != b.Schema || a.Name != b.Name || a.IsArray != b.IsArray {
+			return nil, &SyntaxError{Pos: b.pos, Raw: true, Code: "0A000", Message: "an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type"}
+		}
+		return direct, nil
+	}
+	return append(slices.Clone(direct), ordered...), nil
+}
+
+// aggregateType is the def_arg of BASETYPE or STYPE.
+func (p *parser) aggregateType() (ColumnType, error) {
+	t := p.cur()
+	if t.Kind == TokenStringLit || t.Kind == TokenKeyword && strings.EqualFold(t.Value, "any") {
+		p.advance()
+		return ColumnType{pos: t.Pos, Name: strings.ToLower(t.Value)}, nil
+	}
+	return p.parseColumnType()
 }
 
 // aggregateIsNewStyle peeks ahead to determine if the current '(' block is
@@ -1191,88 +1223,109 @@ func (p *parser) aggregateIsNewStyle() bool {
 // parseAggregateOptions parses the "(key=value, ...)" option list for a
 // CREATE AGGREGATE statement, consuming the enclosing parentheses.
 func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
-	if p.cur().Kind != TokenSymbol || p.cur().Value != "(" {
+	if !p.acceptSymbol("(") {
 		return p.errSyntaxAtCur()
 	}
-	p.advance() // consume "("
-	for p.cur().Kind != TokenSymbol || p.cur().Value != ")" {
-		if p.cur().Kind == TokenEOF {
-			break
+	for {
+		tok := p.cur()
+		if tok.Kind != TokenIdent && tok.Kind != TokenQuotedIdent && tok.Kind != TokenKeyword {
+			return p.errSyntaxAtCur()
 		}
-		// Parse key = value pair.
-		keyTok := p.cur()
 		p.advance()
-		// "=" is TokenOperator in goopg's lexer (not TokenSymbol).
+		key := identText(tok)
+		if tok.Kind == TokenKeyword {
+			key = strings.ToLower(tok.Value)
+		}
+		value := ""
+		var typ *ColumnType
 		if p.cur().Kind == TokenOperator && p.cur().Value == "=" {
-			p.advance() // consume "="
-			valTok := p.cur()
-			if valTok.Kind != TokenEOF {
-				p.advance()
-			}
-			key := strings.ToLower(keyTok.Value)
-			// valStr is the raw value; for string literals the lexer stores
-			// the literal without surrounding quotes already.
-			valStr := valTok.Value
-			for p.cur().Kind == TokenSymbol && p.cur().Value == "." { // a name with a schema
-				p.advance()
-				valStr += "." + p.cur().Value
-				p.advance()
-			}
-			switch key {
-			case "basetype":
-				stmt.HasBaseType = true
-				stmt.BaseType = strings.ToLower(valStr)
-			case "stype", "stype1":
-				stmt.SType = strings.ToLower(valStr)
-			case "sfunc", "sfunc1":
-				stmt.SFunc = strings.ToLower(valStr)
-			case "finalfunc":
-				stmt.FinalFunc = strings.ToLower(valStr)
-			case "initcond", "initcond1":
-				stmt.InitCond = valStr
-			case "combinefunc":
-				stmt.CombineFunc = strings.ToLower(valStr)
-			case "finalfunc_modify":
-				stmt.FinalFuncModify = strings.ToLower(valStr)
-			case "parallel":
-				stmt.Parallel = strings.ToLower(valStr)
-			case "serialfunc":
-				stmt.SerialFunc = strings.ToLower(valStr)
-			// Accepted but ignored options.
-			case "sspace", "deserialfunc",
-				"mstype", "msfunc", "minvfunc", "mfinalfunc", "minitcond",
-				"sortop", "hypothetical", "mspace":
-				// ignore
-			}
-			// If the value token is followed by '(', skip the arg list
-			// (e.g. COMBINEFUNC = balkifnull(int8, int8)). M0097-0035.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				depth := 1
-				p.advance() // consume "("
-				for depth > 0 && p.cur().Kind != TokenEOF {
-					if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-						depth++
-					} else if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-						depth--
-					}
-					if depth > 0 {
-						p.advance()
-					}
-				}
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-					p.advance() // consume final ")"
-				}
-			}
-		}
-		// Skip optional comma.
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "," {
 			p.advance()
+			var err error
+			if key == "basetype" || key == "stype" || key == "stype1" || key == "mstype" {
+				var t ColumnType
+				t, err = p.aggregateType()
+				typ = &t
+			} else {
+				value, err = p.aggregateOptionValue()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		switch key {
+		case "basetype":
+			if typ == nil {
+				return p.errSyntaxAtCur()
+			}
+			if stmt.Args = []FunctionArg{}; !strings.EqualFold(typ.Name, "any") {
+				stmt.Args = append(stmt.Args, FunctionArg{pos: typ.pos, Type: *typ})
+			}
+		case "stype", "stype1":
+			stmt.SType = typ
+		case "sfunc", "sfunc1":
+			stmt.SFunc = value
+		case "finalfunc":
+			stmt.FinalFunc = value
+		case "initcond", "initcond1":
+			stmt.InitCond = &value
+		case "combinefunc":
+			stmt.CombineFunc = value
+		case "finalfunc_modify":
+			stmt.FinalFuncModify = strings.ToLower(value)
+		case "parallel":
+			stmt.Parallel = strings.ToLower(value)
+		case "serialfunc":
+			stmt.SerialFunc = value
+		case "hypothetical":
+			stmt.Hypothetical = !slices.Contains([]string{"false", "off", "0"}, strings.ToLower(value))
+		case "sspace", "deserialfunc", "finalfunc_extra", "mstype", "msfunc", "minvfunc", "mfinalfunc",
+			"mfinalfunc_extra", "mfinalfunc_modify", "minitcond", "sortop", "mspace":
+			// goopg does without them
+		default:
+			stmt.Unknown = append(stmt.Unknown, key)
+		}
+		switch {
+		case p.acceptSymbol(","):
+		case p.acceptSymbol(")"):
+			return nil
+		default:
+			return p.errSyntaxAtCur()
 		}
 	}
-	if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-		p.advance() // consume ")"
+}
+
+// aggregateOptionValue is the def_arg of an option that is not a type: a name, a
+// string or a number.
+func (p *parser) aggregateOptionValue() (string, error) {
+	sign := ""
+	if t := p.cur(); t.Kind == TokenOperator && (t.Value == "-" || t.Value == "+") {
+		if p.advance(); t.Value == "-" {
+			sign = "-"
+		}
+		return sign + p.advance().Value, nil
 	}
-	return nil
+	if t := p.cur(); t.Kind == TokenSymbol || t.Kind == TokenEOF {
+		return "", p.errSyntaxAtCur()
+	}
+	value := p.cur().Value
+	p.advance()
+	for p.acceptSymbol(".") { // a name with a schema
+		value += "." + p.cur().Value
+		p.advance()
+	}
+	if p.acceptSymbol("(") { // COMBINEFUNC = f(int8, int8)
+		for depth := 1; depth > 0; p.advance() {
+			switch t := p.cur(); {
+			case t.Kind == TokenEOF:
+				return "", p.errSyntaxAtCur()
+			case t.Kind == TokenSymbol && t.Value == "(":
+				depth++
+			case t.Kind == TokenSymbol && t.Value == ")":
+				depth--
+			}
+		}
+	}
+	return value, nil
 }
 
 // parseCreateOpFamilyTail picks up after "CREATE OPERATOR FAMILY". Grammar:
@@ -4966,8 +5019,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 	// M0119-0006 (77th slice): `character` was missing from this default, so
 	// a bare `character`/`nchar` column was character(-1) where PG 18.3
 	// makes it character(1).
-	if first.Kind != TokenQuotedIdent && len(ct.Args) == 0 &&
-		(strings.EqualFold(ct.Name, "char") || strings.EqualFold(ct.Name, "character")) {
+	if first.Kind != TokenQuotedIdent && len(ct.Args) == 0 && hasLengthOne(ct.Name) {
 		ct.Args = []int64{1}
 	}
 	// FLOAT [ (precision) ] → float4/float8 (gram.y opt_float). A quoted
@@ -5760,64 +5812,6 @@ func (p *parser) parseDrop() (Stmt, error) {
 	// DROP AGGREGATE [IF EXISTS] name ( argtype_list ) [CASCADE|RESTRICT]
 	// PG requires the parenthesised argument-type list; without it the grammar
 	// produces a syntax error at the token following the name.
-	if p.acceptIdentKeyword("aggregate") {
-		ifExists := false
-		if p.acceptKeyword(KwIf) {
-			if _, err := p.expectKeyword(KwExists); err != nil {
-				return nil, err
-			}
-			ifExists = true
-		}
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Require "(" — anything else (including ";") is a syntax error.
-		if p.cur().Kind != TokenSymbol || p.cur().Value != "(" {
-			return nil, p.errSyntaxAtCur()
-		}
-		p.advance() // consume "("
-		// Parse the argument type name (e.g. "int4", "*", "nonesuch").
-		var argType string
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
-			argType = "*"
-			p.advance()
-		} else if tok, err2 := p.parseIdent(); err2 == nil {
-			argType = tok.Value
-			// Read schema-qualified type: schema.type (e.g. no_such_schema.no_such_type).
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "." {
-				p.advance()
-				if tok2, err3 := p.parseIdent(); err3 == nil {
-					argType = argType + "." + tok2.Value
-				}
-			}
-		}
-		// Skip rest of arg list until matching ")".
-		depth := 1
-		for depth > 0 && p.cur().Kind != TokenEOF {
-			switch {
-			case p.cur().Kind == TokenSymbol && p.cur().Value == "(":
-				depth++
-			case p.cur().Kind == TokenSymbol && p.cur().Value == ")":
-				depth--
-				if depth == 0 {
-					continue
-				}
-			}
-			p.advance()
-		}
-		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-			p.advance() // consume ")"
-		}
-		behavior := DropDefault
-		switch {
-		case p.acceptKeyword(KwCascade):
-			behavior = DropCascade
-		case p.acceptKeyword(KwRestrict):
-		}
-		return &DropCompatStmt{pos: t.Pos, ObjType: "aggregate", IfExists: ifExists,
-			Names: []ObjectName{name}, Behavior: behavior, ArgTypes: []string{argType}}, nil
-	}
 	// DROP OPERATOR [CLASS|FAMILY] [IF EXISTS] ... M0097-0071.
 	// Handles DROP OPERATOR name (type, type), DROP OPERATOR CLASS name USING method,
 	// and DROP OPERATOR FAMILY name USING method.

@@ -75,10 +75,14 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 		rows := make([][]string, 0, len(bkiRows)+16)
 		rows = append(rows, bkiRows...)
 		for _, agg := range cat.ListUserAggregates() {
+			initCond := catalog.VirtualNull
+			if agg.InitCond != nil {
+				initCond = *agg.InitCond
+			}
 			rows = append(rows, []string{
 				fmt.Sprintf("%d", agg.OID),
-				"n",
-				"0",
+				agg.KindChar(),
+				fmt.Sprint(agg.NumDirectArgs),
 				aggFuncNameOrDash(agg.SFunc),
 				aggFuncNameOrDash(agg.FinalFunc),
 				aggFuncNameOrDash(agg.CombineFunc),
@@ -92,11 +96,11 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 				executor.AggFinalModifyChar(agg.FinalFuncModify),
 				"r", // aggmfinalmodify (moving-aggregate not modeled)
 				"0", // aggsortop
-				fmt.Sprintf("%d", executor.AggregateTypeOID(agg.SType)),
+				fmt.Sprintf("%d", executor.RoutineTypeOID(cat, agg.SType)),
 				"0", // aggtransspace
 				"0", // aggmtranstype
 				"0", // aggmtransspace
-				nullableAggText(agg.InitCond),
+				initCond,
 				catalog.VirtualNull, // aggminitval (NULL; no moving-aggregate initcond parsed)
 			})
 		}

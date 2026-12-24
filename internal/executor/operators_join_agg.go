@@ -2,11 +2,11 @@ package executor
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3989,18 +3989,22 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 			} else {
 				deduped = st.distinctUserAggRows
 			}
-			state := userAggInitState(ua)
+			state, serr := userAggInitState(ua, o.ctx)
+			if serr != nil {
+				return nil, serr
+			}
+			moved := false
 			for _, row := range deduped {
 				argSlice := row[nSortKeys:]
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-				if sfuncRaised(serr) {
+				newState, called, serr := advanceUserAgg(ua, moved, sfuncArgs, o.ctx)
+				if serr != nil {
 					return nil, serr
 				}
-				if serr == nil {
-					state = newState
+				if called {
+					state, moved = newState, true
 				}
 			}
 			ss = slotState{state: state, computed: true}
@@ -4332,18 +4336,17 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if call.UserAgg != nil {
 			// User-defined star aggregate (e.g. newcnt(*)) — call sfunc with state only.
 			ua := call.UserAgg
-			if !st.userStateSet {
-				st.userState = userAggInitState(ua)
-				st.userStateSet = true
+			if err := o.initUserAgg(st, ua); err != nil {
+				return err
 			}
-			newState, serr := executeAggFunc(ua, aggTransition, []Datum{st.userState}, o.ctx)
-			if sfuncRaised(serr) {
+			newState, called, serr := advanceUserAgg(ua, st.hasValue, []Datum{st.userState}, o.ctx)
+			if serr != nil {
 				return serr
 			}
-			if serr == nil {
+			if called {
 				st.userState = o.retain(newState)
+				st.hasValue = true
 			}
-			st.hasValue = true
 			return nil
 		}
 		if name != "count" {
@@ -4429,7 +4432,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 	// STRICT means "returns null on null input" — sfunc not called when any arg is NULL.
 	// This includes the state (first sfunc arg): if state is NULL, skip all subsequent rows.
 	if call.UserAgg != nil && call.UserAgg.SFuncStrict {
-		if st.userStateSet && st.userState.IsNull() {
+		if st.hasValue && st.userState.IsNull() {
 			return nil // state went NULL; sfunc cannot be called (state is first arg, strict)
 		}
 		if arg.IsNull() {
@@ -4897,23 +4900,12 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 					}
 					row = append(row, o.retain(kv))
 				}
-				// Then arg values.
-				row = append(row, o.retain(arg))
-				// Arg2
-				if call.Arg2 != nil {
-					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					row = append(row, o.retain(a2))
+				args, err := o.userAggArgs(call, arg, slot)
+				if err != nil {
+					return err
 				}
-				// ExtraArgs
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					row = append(row, o.retain(ev))
+				for _, a := range args {
+					row = append(row, o.retain(a))
 				}
 				st.distinctUserAggRows = append(st.distinctUserAggRows, row)
 				st.hasValue = true
@@ -4921,51 +4913,14 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			}
 			ua := call.UserAgg
 			// Initialize state from InitCond on first call.
-			if !st.userStateSet {
-				st.userState = userAggInitState(ua)
-				st.userStateSet = true
+			if err := o.initUserAgg(st, ua); err != nil {
+				return err
 			}
-			// Build args: [state, arg1, arg2, ...extraArgs].
-			sfuncArgs := []Datum{st.userState}
-			if ua.Variadic {
-				// For variadic aggregates, bundle all input args into a single array
-				// (the sfunc expects state + VARIADIC anyarray). M0097-0117.
-				var elems []string
-				elems = append(elems, fieldText(o.ctx, call.InputType, arg))
-				if call.Arg2 != nil {
-					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(call.Arg2), a2))
-				}
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(ea), ev))
-				}
-				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
-			} else {
-				sfuncArgs = append(sfuncArgs, arg)
-				// Evaluate optional second argument.
-				if call.Arg2 != nil {
-					arg2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					sfuncArgs = append(sfuncArgs, arg2)
-				}
-				// Evaluate any extra arguments beyond the second (3-arg+ user aggregates).
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					sfuncArgs = append(sfuncArgs, ev)
-				}
+			args, err := o.userAggArgs(call, arg, slot)
+			if err != nil {
+				return err
 			}
+			sfuncArgs := append([]Datum{st.userState}, args...)
 			if call.Distinct && call.Presorted {
 				// nodeAgg's EEOP_AGG_PRESORTED_DISTINCT_* step: an input equal
 				// to one already seen in this group makes no transition call.
@@ -4989,14 +4944,14 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				}
 				st.presortedSeen[k] = struct{}{}
 			}
-			newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-			if sfuncRaised(serr) {
+			newState, called, serr := advanceUserAgg(ua, st.hasValue, sfuncArgs, o.ctx)
+			if serr != nil {
 				return serr
 			}
-			if serr == nil {
-				st.userState = newState
+			if called {
+				st.userState = o.retain(newState)
+				st.hasValue = true
 			}
-			st.hasValue = true
 			return nil
 		}
 		// Variance/stddev aggregates: accumulate float sum and sum of squares.
@@ -5782,34 +5737,35 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				return false
 			})
 			// Initialize state and call sfunc for each deduped+sorted row.
-			state := userAggInitState(ua)
+			state, serr := userAggInitState(ua, o.ctx)
+			if serr != nil {
+				return NullDatum, serr
+			}
+			moved := false
 			for _, row := range deduped {
 				argSlice := row[nSortKeys:]
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-				if sfuncRaised(serr) {
+				newState, called, serr := advanceUserAgg(ua, moved, sfuncArgs, o.ctx)
+				if serr != nil {
 					return NullDatum, serr
 				}
-				if serr == nil {
-					state = newState
+				if called {
+					state, moved = newState, true
 				}
 			}
 			if ua.FinalFunc == "" {
 				return state, nil
 			}
 			result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-			if sfuncRaised(ferr) {
-				return NullDatum, ferr
-			}
 			if ferr != nil {
-				return NullDatum, nil
+				return NullDatum, ferr
 			}
 			return result, nil
 		}
-		if !st.hasValue {
-			return NullDatum, nil
+		if err := o.initUserAgg(st, ua); err != nil {
+			return NullDatum, err
 		}
 		state := st.userState
 		// No combine call here. PG runs the COMBINEFUNC only in the combine
@@ -5823,11 +5779,8 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		}
 		// Call the final function.
 		result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-		if sfuncRaised(ferr) {
-			return NullDatum, ferr
-		}
 		if ferr != nil {
-			return NullDatum, nil
+			return NullDatum, ferr
 		}
 		return result, nil
 	}
@@ -6511,53 +6464,19 @@ func canonicalBigNumericKey(m *big.Int, scale int) string {
 	return string(b)
 }
 
-// userAggInitState returns the initial state Datum for a user-defined aggregate.
-// An empty InitCond gives NullDatum; a numeric string like "0" gives NewIntDatum(0);
-// an array literal like "{0,0}" or "{}" gives NewStringDatum(initcond).
-func userAggInitState(ua *catalog.UserAggregate) Datum {
-	ic := ua.InitCond
-	if ic == "" {
-		return NullDatum
+// userAggInitState is GetAggInitVal: INITCOND read as a value of the state type,
+// NULL without one.
+func userAggInitState(ua *catalog.UserAggregate, ctx *Context) (Datum, error) {
+	if ua.InitCond == nil {
+		return NullDatum, nil
 	}
-	// Try to parse as an integer.
-	if n, err := strconv.ParseInt(ic, 10, 64); err == nil {
-		return NewIntDatum(n)
+	ic := NewStringDatum(*ua.InitCond)
+	switch t := strings.ToLower(ua.SType); {
+	case strings.HasSuffix(t, "[]"), strings.HasPrefix(t, "any"), t == "internal":
+		return ic, nil // arrays are kept as text
+	default:
+		return evalCast(ic, ua.SType, 0, ctx)
 	}
-	// Otherwise treat as string (covers arrays, empty array, text, etc.).
-	return NewStringDatum(ic)
-}
-
-// errSFuncNotFound is executeAggFunc's "there was no routine to call"
-// outcome. It must stay distinguishable from "a routine ran and raised",
-// because the aggregate paths propagate the two in OPPOSITE directions
-// (M0125-0025): a raise aborts the statement, a missing routine keeps the
-// historical fall-through that lets an aggregate with no FINALFUNC, or one
-// whose state/final function goopg models inline, finish normally.
-//
-// It Unwraps to its *ExecError so errors.As still reaches the 42883, but it is
-// never propagated to a client by design — every call site swallows it — so a
-// bare `err.(*ExecError)` assertion elsewhere cannot see it.
-type errSFuncNotFound struct{ inner *ExecError }
-
-func (e *errSFuncNotFound) Error() string { return e.inner.Error() }
-func (e *errSFuncNotFound) Unwrap() error { return e.inner }
-
-// sfuncRaised reports whether err came from a user-defined state, final or
-// combine function that WAS found, invoked, and failed — the only
-// executeAggFunc failure that may reach the client.
-//
-// PG has no equivalent choice to make: advance_transition_function invokes the
-// transition function through FunctionCallInvoke
-// (postgres/src/backend/executor/nodeAgg.c), so an ereport(ERROR) inside it
-// aborts the statement with the function's own SQLSTATE. goopg needs the
-// distinction only because executeAggFunc doubles as the lookup for the
-// built-in state functions it models inline above.
-func sfuncRaised(err error) bool {
-	if err == nil {
-		return false
-	}
-	var nf *errSFuncNotFound
-	return !errors.As(err, &nf)
 }
 
 // aggFuncKind is one of the functions of an aggregate.
@@ -6584,12 +6503,18 @@ type aggRoutineKey struct {
 	kind aggFuncKind
 }
 
-// aggRoutine is the user's function that CREATE AGGREGATE meant
-// (lookup_agg_function), or nil.
-func aggRoutine(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Context) *catalog.Routine {
+// aggFunc is the function that CREATE AGGREGATE meant (lookup_agg_function):
+// the user's, or a call of a built-in one with the columns of a row.
+type aggFunc struct {
+	routine *catalog.Routine
+	builtin optimizer.Expr
+	strict  bool
+}
+
+func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Context) aggFunc {
 	key := aggRoutineKey{ua, kind}
-	if r, ok := ctx.aggRoutines[key]; ok {
-		return r
+	if f, ok := ctx.aggRoutines[key]; ok {
+		return f
 	}
 	types := []string{ua.SType}
 	switch kind {
@@ -6602,38 +6527,94 @@ func aggRoutine(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Con
 	if schema, f, ok := strings.Cut(name.Name, "."); ok {
 		name = parser.ObjectName{Schema: schema, Name: f}
 	}
-	var found *catalog.Routine
+	var found aggFunc
 	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
 	if len(types) == nargs {
-		args := make([]parsefunc.Arg, nargs)
+		args, columns := make([]parsefunc.Arg, nargs), make([]catalog.Type, nargs)
 		for i, t := range types {
-			args[i].Type = c.TypeOID(catalog.Type{Name: t})
+			args[i].Type = c.StoredTypeOID(t)
+			columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
 		}
-		if fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, args); err == nil && fn.ProcInfo != nil {
-			found = c.Routine(fn.OID)
+		if fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name, Variadic: ua.Variadic}, args); err == nil && fn.ProcInfo != nil {
+			found.strict = fn.Strict
+			if found.routine = c.Routine(fn.OID); found.routine == nil {
+				found.builtin = optimizer.BuiltinFunctionCall(c, fn.ProcInfo, columns)
+			}
 		}
 	}
-	if rs := routineRegistry(ctx); found == nil && rs != nil {
+	if rs := routineRegistry(ctx); found == (aggFunc{}) && rs != nil {
 		for _, r := range rs.LookupByName(name) {
 			if len(r.ArgTypes) == nargs {
-				found = r
+				found.routine, found.strict = r, r.Strict
 				break
 			}
 		}
 	}
 	if ctx.aggRoutines == nil {
-		ctx.aggRoutines = map[aggRoutineKey]*catalog.Routine{}
+		ctx.aggRoutines = map[aggRoutineKey]aggFunc{}
 	}
 	ctx.aggRoutines[key] = found
 	return found
 }
 
+// userAggArgs are the values of a user's aggregate, of which arg is the first. The
+// trailing ones of a variadic aggregate become an array.
+func (o *aggregateOp) userAggArgs(call *optimizer.AggregateCall, arg Datum, slot TupleSlot) ([]Datum, error) {
+	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
+	if call.Arg2 == nil {
+		exprs = exprs[:1]
+	}
+	args := make([]Datum, 1, len(exprs))
+	args[0] = arg
+	for _, e := range exprs[1:] {
+		v, err := evalExprSlot(e, slot, o.ctx)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, v)
+	}
+	ua := call.UserAgg
+	fixed := len(ua.ArgTypes) - 1
+	if !ua.Variadic || call.ExplicitArray || fixed < 0 || fixed >= len(args) || strings.EqualFold(ua.ArgTypes[fixed], "any") {
+		return args, nil
+	}
+	elems := make([]string, 0, len(args)-fixed)
+	for i := fixed; i < len(args); i++ {
+		elems = append(elems, fieldText(o.ctx, optimizer.ExprType(exprs[i]), args[i]))
+	}
+	return append(args[:fixed], NewStringDatum(formatTextArray(elems))), nil
+}
+
+func (o *aggregateOp) initUserAgg(st *aggRuntime, ua *catalog.UserAggregate) (err error) {
+	if !st.userStateSet {
+		st.userState, err = userAggInitState(ua, o.ctx)
+		st.userStateSet = err == nil
+	}
+	return err
+}
+
+// advanceUserAgg is advance_transition_function. args starts with the state;
+// moved says that a transition took place before. called is false if the row
+// changes nothing.
+func advanceUserAgg(ua *catalog.UserAggregate, moved bool, args []Datum, ctx *Context) (state Datum, called bool, err error) {
+	if ua.SFuncStrict {
+		if slices.ContainsFunc(args[1:], func(d Datum) bool { return d.IsNull() }) {
+			return args[0], false, nil
+		}
+		if args[0].IsNull() {
+			if moved || len(args) == 1 {
+				return args[0], false, nil
+			}
+			return args[1], true, nil // the first value is the first state
+		}
+	}
+	state, err = executeAggFunc(ua, aggTransition, args, ctx)
+	return state, err == nil, err
+}
+
 // executeAggFunc invokes the state-transition, final or combine function of a
 // user-defined aggregate.  Built-in SQL/PG functions are handled inline;
 // user-defined SQL functions are executed via executeStoredRoutine.
-//
-// A non-nil error means one of two different things; use sfuncRaised to tell
-// them apart before deciding whether to propagate.
 func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, ctx *Context) (Datum, error) {
 	funcName := kind.of(ua)
 	switch strings.ToLower(funcName) {
@@ -6648,19 +6629,6 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 		if len(args) >= 1 {
 			n, _ := datumInt64(args[0])
 			return NewIntDatum(n + 1), nil
-		}
-	case "int4pl", "int8pl":
-		// int4pl/int8pl(int,int) → sum
-		if len(args) == 2 {
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			return NewIntDatum(a + b), nil
-		}
-	case "int2pl":
-		if len(args) == 2 {
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			return NewIntDatum(a + b), nil
 		}
 	case "int2_sum", "int4_sum":
 		// int2_sum/int4_sum(int8, int2/int4) → int8 (numeric.c): NOT strict —
@@ -6727,10 +6695,15 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 			return NewIntDatum(a), nil
 		}
 	}
-	if r := aggRoutine(ua, kind, len(args), ctx); r != nil {
-		return executeStoredRoutine(r, args, ctx, 0)
+	switch f := lookupAggFunc(ua, kind, len(args), ctx); {
+	case f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }):
+		return NullDatum, nil
+	case f.routine != nil:
+		return executeStoredRoutine(f.routine, args, ctx, 0)
+	case f.builtin != nil:
+		return evalExpr(f.builtin, Row(args), ctx)
 	}
-	return NullDatum, &errSFuncNotFound{&ExecError{Code: "42883", Message: fmt.Sprintf("aggregate state function %q does not exist", funcName)}}
+	return NullDatum, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s of aggregate %s does not exist", funcName, ua.Name)}
 }
 
 // formatAvgInt8 formats sum/count as a PostgreSQL numeric with 16 decimal places.

@@ -295,7 +295,7 @@ func (d *foreignDDL) aggregates() []*catalog.UserAggregate {
 }
 
 func (d *foreignDDL) dropAggregateObject(a *catalog.UserAggregate) *dropObject {
-	desc := aggregateDependencyDesc(a)
+	desc := d.aggregateSignature(a)
 	args := desc[strings.LastIndexByte(desc, '('):]
 	return &dropObject{class: depClassProc, oid: a.OID,
 		desc: "function " + d.qualified(cmpSchema(d.im.SchemaNameForOID(a.NamespaceOID)), a.Name) + args,

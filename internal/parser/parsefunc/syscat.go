@@ -978,18 +978,21 @@ func (c *Catalog) HasUserRoutine(schema, name string) bool {
 	return len(c.userRoutines(schema, name)) > 0
 }
 
+// StoredTypeOID is the type that a name of StoredTypeName means.
+func (c *Catalog) StoredTypeOID(name string) uint32 {
+	if t := c.TypeOID(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")}); t != 0 {
+		return t
+	}
+	return pseudoTypes[strings.ToLower(name)]
+}
+
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
 // certain.
 func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 	if a.OID == 0 || a.Variadic && len(a.ArgTypes) == 0 {
 		return nil
 	}
-	typ := func(name string) uint32 {
-		if t := c.TypeOID(catalog.Type{Name: name}); t != 0 {
-			return t
-		}
-		return pseudoTypes[strings.ToLower(name)]
-	}
+	typ := c.StoredTypeOID
 	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
 	for _, n := range a.ArgTypes {
 		t := typ(n)

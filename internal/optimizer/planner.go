@@ -10825,6 +10825,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// and `my_sum(x)` each run their own transition calls.
 		type stateKey struct {
 			sfunc, stype, argKey, initcond string
+			noInitcond bool
 			distinct                       bool
 			filterKey                      string
 			orderKey                       string
@@ -10863,7 +10864,10 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				distinct:  pa.Distinct,
 				filterKey: filterK,
 				orderKey:  orderK,
-				initcond:  pa.UserAgg.InitCond, // aggregates with different INITCONDs must not share state
+				noInitcond: pa.UserAgg.InitCond == nil,
+			}
+			if pa.UserAgg.InitCond != nil {
+				sk.initcond = *pa.UserAgg.InitCond // aggregates with different INITCONDs must not share state
 			}
 			if slot, exists := slotByKey[sk]; exists {
 				pa.SharedStateSlot = slot
@@ -12986,6 +12990,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					Arg:                argExpr,
 					Arg2:               argExpr2,
 					ExtraArgs:          extraArgs,
+					ExplicitArray:      fc.ExplicitArray(),
 					Distinct:           fc.Distinct,
 					Type:               outType,
 					Filter:             filterExpr,

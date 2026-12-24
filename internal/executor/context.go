@@ -96,7 +96,7 @@ type Context struct {
 	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
 	// search path of a function body (Routine.BodyPath).
 	callerPlanCatalog catalog.Catalog
-	aggRoutines       map[aggRoutineKey]*catalog.Routine
+	aggRoutines       map[aggRoutineKey]aggFunc
 
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
