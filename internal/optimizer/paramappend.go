@@ -554,6 +554,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		Left:      in.outer,
 		Right:     moveBelowParamLoop(kind, in.inner),
 		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		schema:    in.publishedSchema(jt),
 	}
 	return j, in.publishedLayout(jt)

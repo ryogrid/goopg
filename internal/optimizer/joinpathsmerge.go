@@ -479,6 +479,7 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 
 	addPath(joinrel, &Path{
 		Kind:          PathMergeJoin,
+		InnerUnique: cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		DisabledNodes: disabledNodesFor(!cp.enableMergeJoin, op, ip),
 		Rel:      joinrel,

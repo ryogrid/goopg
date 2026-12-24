@@ -261,6 +261,7 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathHashJoin,
+		InnerUnique: cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		Rel:           joinrel,
 		Rows:          rows,
@@ -503,6 +504,7 @@ func tryPartialMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, oute
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathMergeJoin,
+		InnerUnique: cp.innerUnique,
 		Jointype:      jt,
 		Rel:           joinrel,
 		Rows:          rows,
@@ -636,6 +638,7 @@ func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o,
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathHashJoin,
+		InnerUnique: cp.innerUnique,
 		Jointype:      jt,
 		Rel:           joinrel,
 		Rows:          rows,

@@ -35,6 +35,10 @@ import (
 // (C3.2/C4); until then the defaults are used.
 type costParams struct {
 	ctx               context.Context // of the statement
+	// innerUnique is extra->inner_unique of the pair of relations whose join
+	// paths are being made (JoinPathExtraData): the inner one has at most one
+	// row for a row of the outer one. Each join path keeps it.
+	innerUnique bool
 	seqPageCost       float64
 	randomPageCost    float64
 	cpuTupleCost      float64

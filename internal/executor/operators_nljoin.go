@@ -314,6 +314,7 @@ func (o *nestedLoopIndexJoinOp) Next() (TupleSlot, error) {
 				o.innerExhausted = true
 				continue
 			}
+			o.innerExhausted = o.plan.InnerUnique // single_match
 			return o.virtualOut, nil
 		}
 

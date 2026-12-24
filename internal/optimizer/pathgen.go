@@ -169,6 +169,7 @@ func addHashJoinPathPair(joinRel, probe, build *RelOptInfo, p, b *Path, cp costP
 	// final_cost_hashjoin, M0146-0012a slice C).
 	addPath(joinRel, &Path{
 		Kind: PathHashJoin,
+		InnerUnique: cp.innerUnique,
 		// C-03b: the join this path performs, decided by `addPathsToJoinrel`
 		// from the SpecialJoinInfo and this direction's orientation. PG passes
 		// `jointype` into every `try_*_path` the same way (joinpath.c:2398
@@ -316,6 +317,7 @@ func addNestLoopPathFor(joinRel, outer, inner *RelOptInfo, o, i *Path, cp costPa
 	}
 	addPath(joinRel, &Path{
 		Kind:          PathNestLoop,
+		InnerUnique: cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		SJInfo:        sjinfo,
 		DisabledNodes: disabledNodesFor(!cp.enableNestLoop, o, i),

@@ -1346,7 +1346,9 @@ type NestedLoopIndexJoin struct {
 	// insertion gate requires ANALYZE stats, which are in-memory and
 	// restart-lost).
 	InnerMemo *Memoize
-	marks     []int // as those of a Join
+	// InnerUnique is that of a Join.
+	InnerUnique bool
+	marks       []int // as those of a Join
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1392,8 +1394,8 @@ func (n *NestedLoopIndexJoin) Output() Schema { return n.schema }
 // KeyExprs are the probe-key expressions (they reference OUTER columns
 // and are evaluated against the bound outer slot — the same expressions
 // the aliased Child probe — an *IndexScan or, since M0146-0005bq, an
-// *IndexOnlyScan — consumes as Key/Keys). SingleRow marks a
-// provably-unique probe (entries complete after the first row, PG's
+// *IndexOnlyScan — consumes as Key/Keys). SingleRow marks
+// the inner side of an InnerUnique join (entries complete after the first row, PG's
 // `singlerow`). EstEntries is the planner's cache-population estimate
 // for initial sizing (cost_memoize_rescan analog); the executor clamps
 // by the runtime memory budget.
@@ -1670,6 +1672,10 @@ type Join struct {
 	Left      Node
 	Right     Node
 	Predicate Expr
+	// InnerUnique is Join.inner_unique: at most one row of the inner side
+	// satisfies Predicate for an outer row, so the executor reads no further
+	// after the first.
+	InnerUnique bool
 
 	// ParallelAware is PG's `Plan.parallel_aware` for this node: the join
 	// participates in parallelism itself rather than merely sitting under a

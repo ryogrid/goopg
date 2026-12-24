@@ -1936,6 +1936,9 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			// HJ_SCAN_BUCKET. A build row already matched is skipped; a new
 			// match is marked, and RIGHT SEMI emits the build row alone while
 			// RIGHT ANTI emits nothing (its sweep emits the unmarked rows).
+			if o.plan.InnerUnique {
+				o.lazyMatchIdx = len(o.lazyMatches) // single_match
+			}
 			if o.plan.Type.IsRightSemiAnti() {
 				if mi < len(o.lazyMatchedCur) {
 					if o.lazyMatchedCur[mi] {

@@ -658,6 +658,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		Left:      in.outer,
 		Right:     in.inner,
 		Predicate: in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		// M0146-0002: the build side is partial and built cooperatively.
 		ParallelHash: p.ParallelHash,
 		// `HashKeys[0] IS (LeftKey, RightKey), by pointer` (plan.go:840) — the
@@ -854,6 +855,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		Left:      in.outer,
 		Right:     in.inner,
 		Predicate: in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		HashKeys:  pairs,
 		schema:    in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.

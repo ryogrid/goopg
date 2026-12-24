@@ -168,6 +168,7 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 		// one join a plain nested loop is the ONLY available path for
 		// (`Join.Predicate` is documented nil for CROSS JOIN, plan.go:812).
 		Predicate: in.joinPredicate("PathNestLoop", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		schema:    in.publishedSchema(jt),
 		SJInfo:    p.SJInfo,
 	}
@@ -227,6 +228,7 @@ func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 		Lateral: true,
 		Left:    in.outer,
 		Right:   inner,
+		InnerUnique: p.InnerUnique,
 		schema:  in.publishedSchema(jt),
 		SJInfo:  p.SJInfo,
 	}, in.publishedLayout(jt)
@@ -441,6 +443,7 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		Left:      in.outer,
 		Right:     moveBelowParamLoop("NLI", is),
 		Predicate: in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		schema:    in.publishedSchema(jtNLI),
 	}
 	return j, in.publishedLayout(jtNLI)
@@ -488,9 +491,10 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 		Outer:     in.outer,
 		Inner:     is,
 		Predicate: in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		schema:    in.publishedSchema(jtNLI),
 	}
-	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys)
+	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys, p.InnerUnique)
 	stampPlanCost(nli.InnerMemo, memoPath)
 	return nli, in.publishedLayout(jtNLI)
 }
@@ -506,14 +510,10 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 // one column and probe on another — a cache that returns the wrong rows, not a
 // slow one.
 //
-// `SingleRow` is decided here and not on the path because it is a property of
-// the INDEX the probe ended up using (a unique index checked immediately, with
-// every index column bound: a deferrable one may hold duplicates), which is a fact about the built node; the path-level decision was only
-// ever whether a cache pays. (The deleted legacy `maybeAttachMemoize` applied
-// the same test; M0147-0051.)
-func memoizeNodeFor(memoPath *Path, is Node, keys []Expr) *Memoize {
-	idx, _, _, _ := nliInnerProbe(is)
-	singleRow := idx != nil && idx.Unique && idx.IsImmediate() && len(keys) == len(idx.Columns)
+// singleRow is the join's InnerUnique, as create_memoize_path gets
+// extra->inner_unique: that join reads one row and leaves, so an entry has to be
+// complete then. Any other join reads to the end.
+func memoizeNodeFor(memoPath *Path, is Node, keys []Expr, singleRow bool) *Memoize {
 	return &Memoize{
 		pos:        is.Pos(),
 		Child:      is,
@@ -618,6 +618,7 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		// not copy — R48 doctrine). In the corpus equi-probe shape Residual
 		// is nil and combineAnd(nil) is nil, so the join line vanishes.
 		Predicate: in.joinPredicate("PathNestLoop(NLI-bitmap)", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		schema: in.publishedSchema(jt),
 	}, in.publishedLayout(jt)
 }
