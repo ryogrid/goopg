@@ -135,7 +135,7 @@
 %type <str>	vacuum_opt_name opt_opt_value
 %type <strs>	opt_prep_types prep_type_list lock_mode_words
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
-%type <i64>	fetch_count
+%type <i64>	fetch_count cursor_options opt_cursor_hold
 %type <node>	opt_reindex_opts reindex_opt_list reindex_opt
 %type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list

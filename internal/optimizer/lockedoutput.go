@@ -18,6 +18,9 @@ type RelOutput struct {
 	RTID   int32
 	Rel    Node
 	Column string
+	// Row is the name that RETURNING has for the old or the new row, if it is a
+	// column of one.
+	Row string
 }
 
 // relOutputs has the lists by node. members has the inheritance parents of the

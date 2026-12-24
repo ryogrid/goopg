@@ -194,6 +194,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	}
 	ids, subs := collectLevel(root)
 	place(ids)
+	switch root.(type) {
+	case *Update, *Delete:
+		// The WHERE clause is resolved before SET and RETURNING, but planned after.
+		placeSubplans(NodeSubplans(root))
+	}
 	placeSubplans(subs)
 
 	remap := make(map[int32]int32, len(order))
@@ -211,6 +216,21 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 					r.RTID = nw
 				}
 				foreignDone[r] = true
+			}
+			if _, agg := fs.Grouping(); agg != nil {
+				// What it groups is not in the plan.
+				for _, leaf := range RecheckLeaves(agg.Child) {
+					in, ok := leaf.(*ForeignScan)
+					if !ok {
+						continue
+					}
+					for _, r := range in.BaseRels() {
+						if nw, ok := remap[r.RTID]; ok && r != fs && !foreignDone[r] {
+							r.RTID = nw
+						}
+						foreignDone[r] = true
+					}
+				}
 			}
 			if fs.localJoin != nil {
 				// Its scans are of the same relations.

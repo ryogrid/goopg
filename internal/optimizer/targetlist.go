@@ -1,0 +1,1635 @@
+package optimizer
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// The target lists of a finished plan as PostgreSQL would have them, for
+// EXPLAIN VERBOSE (design postgres-fdw/14 §7). The rows of goopg's nodes have
+// all columns of their inputs, and expressions are computed by a Project that
+// EXPLAIN does not show. PlanTargets goes down the plan once, as
+// create_plan_recurse does, with what each node has to return.
+
+// OutputEntry is an entry of the target list of a node. It is a column of a
+// relation, or else what the node Home computes: Expr over the rows of Over, or
+// output column Index of the aggregation Agg or the window functions Window.
+// Remote says that a foreign server computes all of it.
+type OutputEntry struct {
+	Column RelOutput
+	Expr   Expr
+	Over   Node
+	Agg    *Aggregate
+	Window *WindowAgg
+	Index  int
+	Home   Node
+	Remote bool
+	// Nullable says that an outer join above Home can put NULL in its place: a
+	// constant is then a value of Home too.
+	Nullable bool
+	// Type is what a constant is coerced to.
+	Type *catalog.Type
+}
+
+// The flags of create_plan_recurse. A scan may return the whole row of its
+// table unless listExact or listSmall says otherwise; with listLabel only if
+// the columns to sort or group by are plain and distinct.
+const (
+	listExact = 1 << iota
+	listSmall
+	listLabel
+)
+
+type targetWalker struct {
+	lists map[Node][]OutputEntry
+	done  map[Node]bool // roots of query levels
+	level *targetLevel
+	// members has the inheritance parents of the scans under LockRows.
+	members map[int32]int32
+	// used is what the level above reads of a subquery.
+	used map[*SubqueryScan][]OutputEntry
+	// unused are the columns that the next subquery returns as NULL.
+	unused map[int]bool
+}
+
+// targetLevel is what the walk knows of a query level.
+type targetLevel struct {
+	root  Node
+	lists map[Node][]OutputEntry
+	// attrs are the columns in the order in which PostgreSQL enters them in the
+	// target lists of the relations, once a join needs that.
+	attrs map[RelOutput]int
+	// labels are the columns that the node above sorts or groups by.
+	labels []OutputEntry
+	// windows says that the walk is below the first WindowAgg.
+	windows bool
+	// unknown says that the level has a node that is not handled here.
+	unknown bool
+}
+
+// PlanTargets returns the target lists of the nodes that are below root. A node
+// without an entry is not covered.
+func PlanTargets(root Node) map[Node][]OutputEntry {
+	w := &targetWalker{lists: map[Node][]OutputEntry{}, done: map[Node]bool{}, used: map[*SubqueryScan][]OutputEntry{}}
+	w.root(root, false)
+	forEachPlanNodeDeep(root, func(n Node) {
+		for _, l := range NodeSublinks(n) {
+			_, exists := l.Expr.(*ExistsExpr)
+			w.root(l.Plan, exists)
+		}
+		switch x := n.(type) {
+		case *CTEScan:
+			w.root(x.Child, false)
+		case *SubqueryScan:
+			if _, known := w.lists[x]; known && !w.done[x.Child] {
+				w.unused = unusedColumns(x, w.used[x])
+			}
+			w.root(x.Child, false)
+			w.unused = nil
+		}
+	})
+	return w.lists
+}
+
+// unusedColumns are the columns of a subquery that remove_unused_subquery_outputs
+// makes NULL.
+func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
+	key := map[OutputEntry]bool{}
+	for n := x.Child; ; {
+		var keys []SortKey
+		switch y := n.(type) {
+		case *Limit:
+			n = y.Child
+			continue
+		case *Project:
+			for _, k := range y.orderBy {
+				k, ok := relocated(k, y.Child.Output())
+				if e, found := exprEntry(k, y.Child, nil); ok && found {
+					key[e] = true
+				}
+			}
+			n = y.Child
+			continue
+		case *LockRows:
+			n = y.Child
+			continue
+		case *Filter:
+			n = y.Child
+			continue
+		case *DistinctOn:
+			for _, i := range y.KeyCols {
+				e, _ := EntryOf(y, i)
+				key[e] = true
+			}
+			n = y.Child
+			continue
+		case *Aggregate:
+			for i := range y.GroupExprs {
+				e, _ := EntryOf(y, i)
+				key[e] = true
+			}
+			n = y.Child
+			continue
+		case *WindowAgg, *Distinct, *SetOp, *RecursiveUnion, *ProjectSet:
+			return nil
+		case *Sort:
+			keys, n = y.Keys, y.Child
+		case *IncrementalSort:
+			keys, n = y.Keys, y.Child
+		}
+		if keys == nil {
+			break
+		}
+		for i := range keys {
+			if e, ok := exprEntry(keys[i].Source(), n, nil); ok {
+				key[e] = true
+			}
+		}
+	}
+	out := map[int]bool{}
+	for i, c := range x.schema {
+		e, ok := EntryOf(x.Child, i)
+		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
+			return u.Column.Column == "*" || u.Column.Column == c.Name
+		}) {
+			out[i] = true
+		}
+	}
+	return out
+}
+
+// root handles the plan n of a query level.
+func (w *targetWalker) root(n Node, exists bool) {
+	if n == nil || w.done[n] {
+		return
+	}
+	w.done[n] = true
+	switch n.(type) {
+	case *Update, *Delete:
+		if _, ok := changedRowOf(n); !ok {
+			return
+		}
+	case *Merge, *CTEDMLPrefix, *WorkTableScan:
+		return
+	}
+	outer := w.level
+	w.level = &targetLevel{root: n, lists: map[Node][]OutputEntry{}}
+	defer func() { w.level = outer }()
+	if r, ok := changedRowOf(n); ok {
+		switch x := n.(type) {
+		case *Insert:
+			w.insert(x)
+		case *Update:
+			w.change(r, x.Set, x.Returning)
+		case *Delete:
+			w.change(r, nil, x.Returning)
+		}
+		w.keep()
+		return
+	}
+	var list []OutputEntry
+	if !exists || !dropsExistsTargets(n) {
+		list = w.all(n)
+		if w.unused != nil {
+			home := projector(n)
+			for changed := true; changed; {
+				switch x := home.(type) {
+				case *Limit:
+					home = projector(x.Child)
+				case *LockRows:
+					home = projector(x.Child)
+				case *DistinctOn:
+					home = projector(x.Child)
+				default:
+					changed = false
+				}
+			}
+			for i := range w.unused {
+				list[i] = OutputEntry{Expr: &NullConst{}, Home: home, Type: &n.Output()[i].Type}
+			}
+		}
+		w.unused = nil
+		list = w.orderedBy(list, n)
+	}
+	w.walk(n, append(list, unlockedMarks(n)...), nil, listExact, true)
+	w.keep()
+}
+
+// keep stores the lists of the level, if it is all known.
+func (w *targetWalker) keep() {
+	if !w.level.unknown {
+		for at, l := range w.level.lists {
+			w.lists[at] = l
+		}
+	}
+}
+
+// dropsExistsTargets is the part of simplify_EXISTS_query about the select list,
+// which nobody reads.
+func dropsExistsTargets(n Node) bool {
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Values:
+			return len(x.Rows) == 1
+		case *Aggregate, *WindowAgg, *SetOp, *ProjectSet, *RecursiveUnion, *LockRows:
+			return false
+		default:
+			return true
+		}
+	}
+}
+
+// unlockedMarks are the row marks of a foreign relation that the server locks,
+// so that the plan has no LockRows.
+func unlockedMarks(n Node) []OutputEntry {
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Sort:
+			n = x.Child
+		case *ForeignScan:
+			var out []OutputEntry
+			if x.Operation != ForeignSelect || x.target ||
+				!slices.ContainsFunc(x.BaseRels(), func(r *ForeignScan) bool { return r.RowMark != 0 }) {
+				return nil
+			}
+			for _, rel := range x.BaseRels() {
+				if !rel.target {
+					out = append(out, OutputEntry{Column: leafOutput(rel, "*")})
+				}
+			}
+			return out
+		default:
+			return nil
+		}
+	}
+}
+
+// orderedBy adds the keys of the level's ORDER BY to the select list, if there
+// is no Sort that does it: the rows can come in this order.
+func (w *targetWalker) orderedBy(list []OutputEntry, n Node) []OutputEntry {
+	for {
+		switch x := n.(type) {
+		case *Limit:
+			n = x.Child
+		case *LockRows:
+			n = x.Child
+		case *Project:
+			below := PrintedNode(x.Child)
+			if l, ok := below.(*Limit); ok {
+				below = PrintedNode(l.Child)
+			}
+			switch below.(type) {
+			case *Sort, *IncrementalSort, *GatherMerge, *Aggregate, *WindowAgg, *ProjectSet:
+				if !x.isResult() {
+					return list
+				}
+			}
+			for _, k := range x.orderBy {
+				k, ok := relocated(k, x.Child.Output())
+				if e, found := exprEntry(k, x.Child, below); ok && found {
+					list = addEntries(list, e)
+				}
+			}
+			return list
+		default:
+			return list
+		}
+	}
+}
+
+// relocated is e with its columns looked up by name in schema: e was not kept up
+// to date while the plan was changed.
+func relocated(e Expr, schema Schema) (Expr, bool) {
+	found := true
+	out, ok := moveColumns(e, func(int) (int, bool) { return 0, true })
+	if !ok {
+		return nil, false
+	}
+	var names []*ColumnRef
+	walkExprTree(e, func(x Expr) {
+		if c, ok := x.(*ColumnRef); ok {
+			names = append(names, c)
+		}
+	})
+	i := 0
+	walkExprTree(out, func(x Expr) {
+		c, ok := x.(*ColumnRef)
+		if !ok {
+			return
+		}
+		same := func(s SchemaColumn) bool { return s.Name == names[i].Name && s.SourceTableIdx == names[i].SourceTableIdx }
+		c.Index = names[i].Index
+		if c.Index >= len(schema) || !same(schema[c.Index]) {
+			// A column of a view has another source.
+			if at := slices.IndexFunc(schema, same); at >= 0 || c.Index >= len(schema) || schema[c.Index].Name != c.Name {
+				c.Index = at
+			}
+			found = found && c.Index >= 0
+		}
+		i++
+	})
+	return out, found && i == len(names)
+}
+
+// all are the entries of the whole row of n.
+func (w *targetWalker) all(n Node) []OutputEntry {
+	var out []OutputEntry
+	for i, c := range n.Output() {
+		if !c.Resjunk {
+			out = append(out, w.source(n, i))
+		}
+	}
+	return out
+}
+
+// source finds what output column i of n is.
+func (w *targetWalker) source(n Node, i int) OutputEntry {
+	e, ok := EntryOf(n, i)
+	if !ok {
+		w.level.unknown = true
+	}
+	return e
+}
+
+// isResult says that n is a Result in PostgreSQL's plan, since a Sort cannot
+// compute it. EXPLAIN does not show the node.
+func (n *Project) isResult() bool {
+	if !n.late {
+		return false
+	}
+	switch PrintedNode(n.Child).(type) {
+	case *Sort, *IncrementalSort:
+		return true
+	}
+	return false
+}
+
+// PrintedNode is the node that EXPLAIN shows for n.
+func PrintedNode(n Node) Node {
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			if cs, ok := x.Child.(*CTEScan); ok {
+				return cs
+			}
+			n = x.Child
+		case *CTEScan:
+			if !x.Inlined() {
+				return n
+			}
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// projector is the node below n that computes what n sorts or groups by.
+func projector(n Node) Node {
+	for {
+		n = PrintedNode(n)
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *IncrementalSort:
+			n = x.Child
+		case *Materialize:
+			n = x.Child
+		case *GatherMerge:
+			n = x.Child
+		case *Gather:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// exprEntry is e over the rows of over, computed by home.
+func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
+	if c, ok := e.(*ColumnRef); ok && over != nil {
+		return EntryOf(over, c.Index)
+	}
+	if o, ok := e.(*TableOidExpr); ok && over != nil && o.SourceTableIdx != 0 {
+		if leaf := scanOfSource(over, o.SourceTableIdx); leaf != nil {
+			return OutputEntry{Column: leafOutput(leaf, "tableoid")}, true
+		}
+	}
+	if r, ok := e.(*RowExpr); ok && over != nil {
+		if c, ok := wholeRow(r, func(i int) OutputEntry { c, _ := EntryOf(over, i); return c }); ok {
+			return c, true
+		}
+	}
+	return OutputEntry{Expr: e, Over: sameRow(over), Home: home}, true
+}
+
+// sameRow is the node below n that makes the row n passes on, so that one
+// expression over both is one entry.
+func sameRow(n Node) Node {
+	for {
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *IncrementalSort:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Materialize:
+			n = x.Child
+		case *Gather:
+			n = x.Child
+		case *GatherMerge:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// wholeRow is the entry for a reference to the row of a relation.
+func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
+	if !r.Whole || len(r.Elems) == 0 {
+		return OutputEntry{}, false
+	}
+	c, ok := r.Elems[0].(*ColumnRef)
+	if !ok {
+		return OutputEntry{}, false
+	}
+	e := column(c.Index)
+	if e.Column.Column == "" {
+		return OutputEntry{}, false
+	}
+	e.Column.Column = "*"
+	return e, true
+}
+
+// WholeRow says which relation's row r is, for an expression over the rows of
+// over.
+func WholeRow(r *RowExpr, over Node) (RelOutput, bool) {
+	e, ok := wholeRow(r, func(i int) OutputEntry { c, _ := EntryOf(over, i); return c })
+	return e.Column, ok
+}
+
+// scanOfSource finds the scan whose columns have the number src.
+func scanOfSource(n Node, src int16) Node {
+	if so, ok := n.(*SetOp); ok && !isMemberAppend(so) {
+		return nil
+	}
+	if s := n.Output(); isTargetLeaf(n) {
+		if len(s) > 0 && s[0].SourceTableIdx == src {
+			return n
+		}
+		return nil
+	}
+	kids, _ := planChildNodes(n)
+	for _, k := range kids {
+		if found := scanOfSource(k, src); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func isTargetLeaf(n Node) bool {
+	switch x := n.(type) {
+	case *SetOp:
+		return isMemberAppend(x)
+	case *SubqueryScan, *CTEScan:
+		return true
+	}
+	kids, _ := planChildNodes(n)
+	return len(kids) == 0
+}
+
+// joinColumn finds output column i of a join in one of its inputs.
+func joinColumn(n Node, i int) (Node, int) {
+	var outer, inner Node
+	var marks []int
+	switch x := n.(type) {
+	case *Join:
+		outer, inner, marks = x.Left, x.Right, x.marks
+		if x.Type.IsRightSemiAnti() {
+			outer, inner = x.Right, x.Left
+		}
+	case *NestedLoopIndexJoin:
+		outer, inner, marks = x.Outer, x.Inner, x.marks
+	}
+	w := len(outer.Output())
+	switch {
+	case i < w:
+		return outer, i
+	case len(marks) == 0:
+		return inner, i - w
+	case i-w < len(marks):
+		return inner, marks[i-w]
+	}
+	return nil, 0
+}
+
+// EntryOf finds what output column i of n is: it goes down to the relation that
+// has the column, or to the node that computes it.
+func EntryOf(n Node, i int) (OutputEntry, bool) {
+	none := OutputEntry{}
+	if r, ok := changedRowOf(n); ok {
+		return r.returned(i)
+	}
+	if n == nil || i < 0 || i >= len(n.Output()) {
+		return none, false
+	}
+	switch x := n.(type) {
+	case *Project:
+		if i >= len(x.Targets) {
+			return none, false
+		}
+		if x.isResult() {
+			return exprEntry(x.Targets[i], x.Child, x)
+		}
+		return exprEntry(x.Targets[i], x.Child, PrintedNode(x.Child))
+	case *Result:
+		if len(x.Targets) == 0 && x.Child != nil {
+			return EntryOf(x.Child, i)
+		}
+		if i < len(x.Targets) {
+			return exprEntry(x.Targets[i], x.Child, x)
+		}
+	case *Filter:
+		if cs, ok := x.Child.(*CTEScan); ok {
+			if b, isConst := x.Predicate.(*BooleanConst); !isConst || !b.Value {
+				return OutputEntry{Column: leafOutput(cs, cs.schema[i].Name)}, true
+			}
+		}
+		return EntryOf(x.Child, i)
+	case *CTEScan:
+		if x.Inlined() {
+			return EntryOf(x.Child, i)
+		}
+	case *Sort:
+		return EntryOf(x.Child, i)
+	case *IncrementalSort:
+		return EntryOf(x.Child, i)
+	case *Limit:
+		return EntryOf(x.Child, i)
+	case *Materialize:
+		return EntryOf(x.Child, i)
+	case *Memoize:
+		return EntryOf(x.Child, i)
+	case *Gather:
+		return EntryOf(x.Child, i)
+	case *GatherMerge:
+		return EntryOf(x.Child, i)
+	case *Distinct:
+		return EntryOf(x.Child, i)
+	case *DistinctOn:
+		return EntryOf(x.Child, i)
+	case *LockRows:
+		for at, c := range x.Child.Output() {
+			if c.Resjunk {
+				continue
+			}
+			if i == 0 {
+				return EntryOf(x.Child, at)
+			}
+			i--
+		}
+		return none, false
+	case *Join, *NestedLoopIndexJoin:
+		side, at := joinColumn(n, i)
+		e, ok := EntryOf(side, at)
+		if e.Expr != nil && nullableSide(n, side) {
+			e.Nullable = true
+		}
+		return e, ok
+	case *Aggregate:
+		switch g := len(x.GroupExprs); {
+		case i < g:
+			return exprEntry(x.GroupExprs[i], x.Child, projector(x.Child))
+		case i < x.GroupingMaskColOffset()+len(x.GroupingMasks):
+			return OutputEntry{Agg: x, Index: i, Home: n}, true
+		default:
+			if at := i - x.GroupingMaskColOffset() - len(x.GroupingMasks); at < len(x.Passthrough) {
+				return exprEntry(x.Passthrough[at], x.Child, n)
+			}
+		}
+		return none, false
+	case *WindowAgg:
+		if i < len(x.Child.Output()) {
+			return EntryOf(x.Child, i)
+		}
+		return OutputEntry{Window: x, Index: i - len(x.Child.Output()), Home: n}, true
+	case *SetOp:
+		if !isMemberAppend(x) {
+			return EntryOf(x.Left, i)
+		}
+		if n.Output()[i].Resjunk {
+			return none, false
+		}
+		for _, parent := range appendParents(x) {
+			w := visibleWidth(parent.Output())
+			if i < w {
+				if parent.RTID == 0 {
+					return EntryOf(x.Left, i)
+				}
+				return OutputEntry{Column: RelOutput{RTID: parent.RTID, Column: parent.Output()[i].Name}}, true
+			}
+			i -= w
+		}
+		return none, false
+	case *RecursiveUnion:
+		return EntryOf(x.Anchor, i)
+	case *ForeignScan:
+		if up, agg := x.Grouping(); up != nil {
+			if i >= len(up.Out) {
+				return none, false
+			}
+			if c, ok := up.Out[i].Expr.(*ColumnRef); ok {
+				e, ok := EntryOf(agg, c.Index)
+				if e.Home != nil {
+					e.Home, e.Remote = n, true
+				}
+				return e, ok
+			}
+			return OutputEntry{Expr: up.Out[i].Expr, Over: agg, Home: n, Remote: true}, true
+		}
+		if rel, col := x.RelColumn(i); rel != nil && col < len(rel.schema) {
+			return OutputEntry{Column: leafOutput(rel, rel.schema[col].Name)}, true
+		}
+		if x.Rels != nil {
+			return none, false
+		}
+	case *Values:
+		if x.VirtualSource != nil {
+			break
+		}
+		if (len(x.Rows) == 1 || x.defaultsFrom > 0 && i >= x.defaultsFrom) && i < len(x.Rows[0]) {
+			return OutputEntry{Expr: x.Rows[0][i], Home: n}, true
+		}
+		return OutputEntry{Column: leafOutput(n, fmt.Sprintf("column%d", i+1))}, true
+	case *ProjectSet, *Merge, *CTEDMLPrefix:
+		return none, false
+	}
+	return OutputEntry{Column: leafOutput(n, n.Output()[i].Name)}, true
+}
+
+// nullableSide says that the outer join n can return NULLs for side.
+func nullableSide(n, side Node) bool {
+	switch x := n.(type) {
+	case *Join:
+		return x.Type == JoinTypeFull || side == x.Right && x.Type == JoinTypeLeft || side == x.Left && x.Type == JoinTypeRight
+	case *NestedLoopIndexJoin:
+		return side != x.Outer && x.Type == JoinTypeLeft
+	}
+	return false
+}
+
+// NestLoopConstant says that column i of the input row of n, a constant, went
+// through no outer join, and that n is a nested loop: it evaluates the constant
+// itself, where a sort or a hash table refers to the input's.
+func NestLoopConstant(n Node, i int) bool {
+	var left, right Node
+	switch x := n.(type) {
+	case *Join:
+		left, right = x.Left, x.Right
+		if x.Algo == JoinAlgoHash || x.Algo == JoinAlgoMerge {
+			return false
+		}
+	case *NestedLoopIndexJoin:
+		left, right = x.Outer, x.Inner
+	default:
+		return false
+	}
+	if w := len(left.Output()); i >= w {
+		left, i = right, i-w
+	}
+	e, ok := EntryOf(left, i)
+	return ok && !e.Nullable
+}
+
+func sameEntry(a, b OutputEntry) bool {
+	a.Nullable, b.Nullable = false, false
+	return a == b || a.Expr != nil && b.Expr != nil && a.Over == b.Over && a.Home == b.Home && exprEqual(a.Expr, b.Expr)
+}
+
+func hasEntry(list []OutputEntry, e OutputEntry) bool {
+	return slices.ContainsFunc(list, func(o OutputEntry) bool { return sameEntry(o, e) })
+}
+
+func addEntries(list []OutputEntry, more ...OutputEntry) []OutputEntry {
+	for _, e := range more {
+		if !hasEntry(list, e) {
+			list = append(list, e)
+		}
+	}
+	return list
+}
+
+// reads adds what e reads from a row of over.
+func (w *targetWalker) reads(list []OutputEntry, e Expr, over Node) []OutputEntry {
+	return w.readsFrom(list, e, func(i int) OutputEntry { return w.source(over, i) })
+}
+
+func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, column func(int) OutputEntry) []OutputEntry {
+	if e == nil {
+		return list
+	}
+	var row map[Expr]bool // read as a part of a whole row
+	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if r, ok := x.(*RowExpr); ok && depth == 0 {
+			if c, ok := wholeRow(r, column); ok {
+				list = addEntries(list, c)
+				if row == nil {
+					row = map[Expr]bool{}
+				}
+				for _, el := range r.Elems {
+					row[el] = true
+				}
+			}
+		}
+		if c, ok := x.(*ColumnRef); ok && depth == 0 && !row[x] {
+			list = addEntries(list, column(c.Index))
+		}
+		if c, ok := x.(*OuterColumnRef); ok && c.Level == depth && depth > 0 {
+			list = addEntries(list, column(c.Index))
+		}
+	})
+	return list
+}
+
+// Input is the node that the arguments of the aggregates are written for.
+func (n *Aggregate) Input() Node {
+	if n.Mode == AggModeFinal && n.PartialSource != nil {
+		return n.PartialSource.Child
+	}
+	return n.Child
+}
+
+// callExprs are the expressions of an aggregate call.
+func (a *AggregateCall) callExprs() []Expr {
+	out := append([]Expr{a.Arg, a.Arg2}, a.ExtraArgs...)
+	for _, k := range a.OrderBy {
+		out = append(out, k.Expr)
+	}
+	for _, k := range a.WithinGroupOrderBy {
+		out = append(out, k.Expr)
+	}
+	return append(out, a.Filter)
+}
+
+// inputs adds what is read from below home to compute e there.
+func (w *targetWalker) inputs(list []OutputEntry, e OutputEntry, home Node) []OutputEntry {
+	switch {
+	case e.Home != home || home == nil:
+		return addEntries(list, e)
+	case e.Agg != nil:
+		at := e.Index - len(e.Agg.GroupExprs)
+		if at >= 0 && at < len(e.Agg.Aggs) {
+			for _, x := range e.Agg.Aggs[at].callExprs() {
+				list = w.reads(list, x, e.Agg.Input())
+			}
+		}
+	case e.Window != nil:
+		f := &e.Window.Funcs[e.Index]
+		for _, x := range append(slices.Clone(f.Args), f.Filter) {
+			list = w.reads(list, x, e.Window.Child)
+		}
+	case e.Over != nil:
+		for _, r := range w.reads(nil, e.Expr, e.Over) {
+			list = w.inputs(list, r, home)
+		}
+	}
+	return list
+}
+
+func (w *targetWalker) inputsOf(list []OutputEntry, home Node) []OutputEntry {
+	var out []OutputEntry
+	for _, e := range list {
+		out = w.inputs(out, e, home)
+	}
+	return out
+}
+
+// owns says that the scan leaf returns e.
+func owns(leaf Node, e OutputEntry) bool {
+	if e.Column.Column == "" {
+		return e.Home == leaf
+	}
+	if fs, ok := leaf.(*ForeignScan); ok && fs.Rels != nil {
+		return slices.ContainsFunc(fs.Rels, func(rel *ForeignScan) bool { return owns(rel, e) })
+	}
+	return e.Column == leafOutput(leaf, e.Column.Column)
+}
+
+// walk sets the lists of n and the nodes below it. need has what is read above
+// n, extra what a condition above the node that n stands for reads. With target,
+// need is the list to return; else it is about more relations than n has, and
+// the order is that of the relations.
+func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target bool) []OutputEntry {
+	need = slices.Clip(need)
+	var out []OutputEntry
+	switch n.(type) {
+	case *Aggregate, *WindowAgg, *Distinct, *DistinctOn:
+		if !target {
+			// A subquery that has no node of its own: the list is the subquery's.
+			var own []OutputEntry
+			agg, _ := n.(*Aggregate)
+			for i, e := range w.all(n) {
+				if hasEntry(need, e) || agg != nil && i < len(agg.GroupExprs) {
+					own = append(own, e)
+				}
+			}
+			for _, e := range need {
+				if e.Home == n || returns(n, e) {
+					own = addEntries(own, e)
+				}
+			}
+			need = own
+		}
+	}
+	switch x := n.(type) {
+	case nil:
+		return nil
+	case *Project:
+		if x.isResult() {
+			// make_sort_input_target: first what is not left to the Result.
+			var below, late []OutputEntry
+			for _, e := range need {
+				if e.Home == Node(x) {
+					late = append(late, e)
+				} else {
+					below = addEntries(below, e)
+				}
+			}
+			w.walk(x.Child, addEntries(below, w.inputsOf(late, x)...), extra, flags, true)
+			return need
+		}
+		return w.walk(x.Child, need, extra, flags, target)
+	case *Filter:
+		if cs, ok := x.Child.(*CTEScan); ok {
+			out = w.leaf(cs, need, flags, target)
+			w.level.lists[cs] = out
+			break
+		}
+		return w.walk(x.Child, need, w.reads(slices.Clip(extra), x.Predicate, x.Child), flags, target)
+	case *Sort:
+		out = w.walk(x.Child, w.sortKeys(need, x.Keys, x.Child), extra, flags|listSmall, target)
+	case *IncrementalSort:
+		out = w.walk(x.Child, w.sortKeys(need, x.Keys, x.Child), extra, flags|listSmall, target)
+	case *Limit:
+		out = w.walk(x.Child, need, extra, flags, target)
+	case *Materialize:
+		out = w.walk(x.Child, need, extra, flags|listSmall, target)
+	case *Memoize:
+		out = w.walk(x.Child, need, extra, flags|listSmall, target)
+	case *Gather:
+		out = w.gather(n, x.Child, need, extra, target)
+	case *GatherMerge:
+		out = w.gather(n, x.Child, w.sortKeys(need, x.Keys, x.Child), extra, target)
+	case *LockRows:
+		w.members = x.members
+		if keys, below, ok := levelSort(PrintedNode(x.Child)); ok {
+			need = w.sortKeys(need, keys, *below) // ORDER BY is in the list before the marks
+		}
+		marks, identity := x.RowMarkOutputs()
+		for _, m := range slices.Concat(marks, identity) {
+			need = addEntries(need, OutputEntry{Column: m})
+		}
+		out = w.walk(x.Child, need, extra, listExact, target)
+	case *Distinct:
+		w.level.labels = w.all(n)
+		out = addEntries(w.all(n), need...)
+		w.walk(x.Child, out, extra, listLabel, true)
+	case *DistinctOn:
+		var keys []OutputEntry
+		for _, i := range x.KeyCols {
+			keys = append(keys, w.source(n, i))
+		}
+		w.level.labels = keys
+		out = w.walk(x.Child, addEntries(need, keys...), extra, flags|listLabel, target)
+	case *Aggregate:
+		out = w.aggregate(x, need, extra)
+	case *WindowAgg:
+		out = w.window(x, need, extra)
+	case *Join:
+		out = w.join(x, x.Left, x.Right, need, extra, target)
+	case *NestedLoopIndexJoin:
+		inner := x.Inner
+		if x.InnerMemo != nil {
+			inner = x.InnerMemo
+		}
+		out = w.join(x, x.Outer, inner, need, extra, target)
+	case *Result:
+		if x.Child == nil {
+			out = w.leaf(n, need, listExact, target)
+			break
+		}
+		out = need
+		if !target {
+			out = w.ordered(need, nil, func(e OutputEntry) bool { return returns(x.Child, e) || e.Home == n })
+		}
+		w.walk(x.Child, w.inputsOf(out, n), extra, 0, target)
+	case *SetOp:
+		out = w.setOp(x, need, target)
+	case *RecursiveUnion:
+		w.root(x.Anchor, false)
+		w.root(x.Recursive, false)
+		out = need
+	case *CTEScan:
+		if !x.Inlined() {
+			out = w.leaf(n, need, flags, target)
+			break
+		}
+		w.root(x.Child, false)
+		return w.all(n)
+	case *ProjectSet:
+		w.level.unknown = true
+	case *ForeignScan:
+		out = w.foreign(x, need, flags, target)
+	default:
+		if sq, ok := n.(*SubqueryScan); ok {
+			for _, e := range append(need, extra...) {
+				if owns(sq, e) {
+					w.used[sq] = append(w.used[sq], e)
+				}
+			}
+		}
+		out = w.leaf(n, need, flags, target)
+	}
+	w.level.lists[n] = out
+	return out
+}
+
+// sortKeys adds the keys to the list of a node that sorts the rows of child.
+func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) []OutputEntry {
+	for i := range keys {
+		over := child
+		if keys[i].Input == nil {
+			over = UnplacedInput(child)
+		}
+		e, ok := exprEntry(keys[i].Source(), over, projector(child))
+		if !ok {
+			w.level.unknown = true
+		}
+		if c, isCollate := e.Expr.(*CollateExpr); isCollate {
+			// A collation is part of the sort operation. Another one than that
+			// of the operand also needs a RelabelType, which is not the column.
+			// A name has collation "C".
+			t, known := ExprResultType(c.Operand)
+			if !known || t.Name == "name" && c.CollationName == "C" {
+				if e, ok = exprEntry(c.Operand, over, projector(child)); !ok {
+					w.level.unknown = true
+				}
+			}
+		}
+		list = addEntries(list, e)
+	}
+	return list
+}
+
+// ordered are the entries of list that keep wants, in the order of the
+// relation's columns. Those of a foreign join are its relations' one after the
+// other.
+func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep func(OutputEntry) bool) []OutputEntry {
+	var out []OutputEntry
+	for _, e := range list {
+		if keep(e) {
+			out = append(out, e)
+		}
+	}
+	at := func(e OutputEntry) int {
+		if i, ok := w.level.attrs[e.Column]; ok {
+			return i
+		}
+		return len(w.level.attrs)
+	}
+	if joined != nil {
+		attr := at
+		at = func(e OutputEntry) int {
+			rel := slices.IndexFunc(joined.Rels, func(r *ForeignScan) bool { return owns(r, e) })
+			return rel*(len(w.level.attrs)+1) + attr(e)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b OutputEntry) int { return at(a) - at(b) })
+	return out
+}
+
+// leaf is the list of a scan.
+func (w *targetWalker) leaf(n Node, need []OutputEntry, flags int, target bool) []OutputEntry {
+	var out []OutputEntry
+	if target {
+		for _, e := range need {
+			if owns(n, e) {
+				out = append(out, e)
+			}
+		}
+	} else {
+		joined, _ := n.(*ForeignScan)
+		if joined != nil && joined.Rels == nil {
+			joined = nil
+		}
+		out = w.ordered(need, joined, func(e OutputEntry) bool { return owns(n, e) })
+	}
+	if w.members[leafRTID(n)] != 0 {
+		// expand_inherited_rtentry adds these after all others.
+		late := []string{"tableoid"}
+		if _, ok := n.(*ForeignScan); ok {
+			late = []string{"*", "tableoid"}
+		}
+		slices.SortStableFunc(out, func(a, b OutputEntry) int {
+			return slices.Index(late, a.Column.Column) - slices.Index(late, b.Column.Column)
+		})
+	}
+	if row, ok := w.physical(n, out, flags); ok {
+		return row
+	}
+	return out
+}
+
+// foreign is the list of a foreign scan. That of a grouping has all that the
+// query computes from the groups.
+func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, target bool) []OutputEntry {
+	up, _ := x.Grouping()
+	if up == nil {
+		out := w.leaf(x, need, flags, target)
+		if _, all := w.physical(x, out, flags); !all && !target {
+			// attr_needed: also the columns of join clauses that the plan does
+			// not have here.
+			for i, c := range x.Output() {
+				if i < len(x.Above) && x.Above[i] && !c.Resjunk && !systemColumn(c.Name) {
+					out = addEntries(out, w.source(x, i))
+				}
+			}
+		}
+		if x.localJoin != nil {
+			w.walk(x.localJoin, out, nil, listExact, true)
+		}
+		return out
+	}
+	whole := func(e OutputEntry) bool {
+		for i := range up.Out {
+			if sameEntry(w.source(x, i), e) {
+				return true
+			}
+		}
+		return false
+	}
+	var out, here []OutputEntry
+	for _, e := range need {
+		if !whole(e) {
+			here = append(here, e)
+		}
+	}
+	for _, at := range up.TargetAt {
+		switch {
+		case at >= 0:
+			out = addEntries(out, w.source(x, at))
+		case len(here) > 0:
+			out, here = append(out, here[0]), here[1:]
+		}
+	}
+	return append(out, here...)
+}
+
+// physical is the row of the table that is scanned, if use_physical_tlist takes
+// that for the list.
+func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]OutputEntry, bool) {
+	if flags&(listExact|listSmall) != 0 {
+		return nil, false
+	}
+	dropped := false
+	switch x := n.(type) {
+	case *SeqScan:
+		if x.LockParentOID != 0 || x.InheritParentOID != 0 {
+			return nil, false // RELOPT_OTHER_MEMBER_REL
+		}
+		dropped = tableDropsColumn(x.Table)
+	case *TidScan:
+		if x.LockParentOID != 0 {
+			return nil, false
+		}
+		dropped = tableDropsColumn(x.Table)
+	case *IndexScan:
+		dropped = tableDropsColumn(x.Table)
+	case *BitmapHeapScan:
+		if len(list) == 0 {
+			return nil, false
+		}
+		dropped = tableDropsColumn(x.Table)
+	case *ForeignScan:
+		if x.Rels != nil || x.LockParentOID != 0 || x.InheritParentOID != 0 {
+			return nil, false
+		}
+		dropped = tableDropsColumn(x.Table)
+		if up, _ := x.Grouping(); up != nil {
+			return nil, false
+		}
+	case *IndexOnlyScan, *Values, *SubqueryScan, *CTEScan, *MaterializedCTEScan, *WorkTableScan, *GenerateSeries,
+		*GenerateSubscripts, *FromUnnest, *UserSrfScan:
+	default:
+		return nil, false
+	}
+	labels := map[RelOutput]bool{}
+	for _, e := range list {
+		if e.Column.Column == "" || systemColumn(e.Column.Column) {
+			return nil, false
+		}
+	}
+	if flags&listLabel != 0 {
+		for _, e := range w.level.labels {
+			if e.Column.Column == "" || labels[e.Column] {
+				return nil, false
+			}
+			labels[e.Column] = true
+		}
+	}
+	if dropped {
+		// build_physical_tlist gives up: the list the relation has by itself.
+		if w.level.attrs == nil {
+			w.level.attrs = w.attrs(n, list, nil)
+		}
+		return w.ordered(list, nil, func(OutputEntry) bool { return true }), true
+	}
+	var out []OutputEntry
+	for i, c := range n.Output() {
+		if c.Resjunk || systemColumn(c.Name) {
+			continue
+		}
+		if cs, ok := n.(*CTEScan); ok {
+			out = append(out, OutputEntry{Column: leafOutput(cs, c.Name)})
+			continue
+		}
+		out = append(out, w.source(n, i))
+	}
+	return out, len(out) > 0
+}
+
+func systemColumn(name string) bool {
+	switch name {
+	case "*", "ctid", "tableoid", "xmin", "xmax", "cmin", "cmax":
+		return true
+	}
+	return false
+}
+
+// returns says that e comes out of n.
+func returns(n Node, e OutputEntry) bool {
+	found := false
+	forEachPlanNode(n, func(at Node) bool {
+		if so, ok := at.(*SetOp); ok {
+			if isMemberAppend(so) {
+				for _, p := range appendParents(so) {
+					found = found || p.RTID != 0 && p.RTID == e.Column.RTID
+				}
+			} else if kids, _ := planChildNodes(so); len(kids) > 0 {
+				found = found || returns(kids[0], e)
+			}
+			return false
+		}
+		if cs, ok := at.(*CTEScan); ok && !cs.Inlined() || isTargetLeaf(at) {
+			found = found || owns(at, e)
+			return ok && cs.Inlined()
+		}
+		found = found || e.Home != nil && e.Home == at
+		return !found
+	})
+	return found
+}
+
+// forEachPlanNode visits n and what is below it while visit returns true.
+func forEachPlanNode(n Node, visit func(Node) bool) {
+	if n == nil || !visit(n) {
+		return
+	}
+	kids, _ := planChildNodes(n)
+	for _, k := range kids {
+		forEachPlanNode(k, visit)
+	}
+}
+
+func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []OutputEntry {
+	var groups []OutputEntry
+	for i := range x.GroupExprs {
+		groups = append(groups, w.source(x, i))
+	}
+	list := addEntries(need, groups...)
+	if x.Mode == AggModePartial {
+		list = w.all(x)
+	}
+	var input []OutputEntry
+	if x.Mode == AggModeFinal && x.PartialSource != nil {
+		input = w.all(x.PartialSource)
+	} else {
+		// make_group_input_target: first the keys, in the order of the select
+		// list, then what the rest is computed from.
+		for _, e := range list {
+			if hasEntry(groups, e) {
+				input = addEntries(input, e)
+			}
+		}
+		for _, e := range slices.Concat(list, extra) {
+			if !hasEntry(groups, e) {
+				input = w.inputs(input, e, x)
+			}
+		}
+	}
+	w.level.labels = groups
+	w.walk(x.Child, input, nil, listLabel, true)
+	return list
+}
+
+// window is make_window_input_target: the keys of the windows and the columns
+// of the select list, then what else is needed.
+// windowKeys are the columns of ORDER BY and PARTITION BY.
+func (w *targetWalker) windowKeys(x *WindowAgg) []OutputEntry {
+	keys := w.sortKeys(nil, x.OrderBy, x.Child)
+	for _, e := range x.PartitionBy {
+		k, _ := exprEntry(e, x.Child, projector(x.Child))
+		keys = addEntries(keys, k)
+	}
+	return keys
+}
+
+func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputEntry {
+	keys := w.windowKeys(x)
+	if up := w.level.windows; !up {
+		// The keys of all windows are in the query's list (transformWindowDefinitions).
+		w.level.windows = true
+		defer func() { w.level.windows = up }()
+		need = addEntries(need, keys...)
+		for below := projector(x.Child); ; {
+			b, ok := below.(*WindowAgg)
+			if !ok {
+				break
+			}
+			need = addEntries(need, w.windowKeys(b)...)
+			below = projector(b.Child)
+		}
+	}
+	// make_window_input_target: first the keys of windows and groups, in the
+	// order of the query's list.
+	first := slices.Clone(keys)
+	for below := projector(x.Child); ; {
+		if b, ok := below.(*WindowAgg); ok {
+			first = append(first, w.windowKeys(b)...)
+			below = projector(b.Child)
+			continue
+		}
+		if agg, ok := below.(*Aggregate); ok {
+			for i := range agg.GroupExprs {
+				first = append(first, w.source(agg, i))
+			}
+		} else if fs, ok := below.(*ForeignScan); ok {
+			if up, agg := fs.Grouping(); up != nil {
+				for i, o := range up.Out {
+					if c, ok := o.Expr.(*ColumnRef); ok && c.Index < len(agg.GroupExprs) {
+						first = append(first, w.source(fs, i))
+					}
+				}
+			}
+		}
+		break
+	}
+	var input []OutputEntry
+	for _, e := range need {
+		if hasEntry(first, e) {
+			input = append(input, e)
+		}
+	}
+	input = addEntries(input, keys...)
+	// The functions of the windows below come after all columns.
+	var below []OutputEntry
+	for _, e := range slices.Concat(need, extra) {
+		if e.Window != nil && e.Window != x {
+			below = append(below, e)
+			continue
+		}
+		input = w.inputs(input, e, x)
+	}
+	for i := range x.Funcs {
+		input = w.inputs(input, OutputEntry{Window: x, Index: i, Home: x}, x)
+	}
+	input = addEntries(input, below...)
+	w.level.labels = keys
+	w.walk(x.Child, input, nil, listLabel|listSmall, true)
+	return need
+}
+
+// gather is for a Gather, which computes what the workers may not.
+func (w *targetWalker) gather(n, child Node, need, extra []OutputEntry, target bool) []OutputEntry {
+	here := func(e OutputEntry) bool { return e.Home == n }
+	if !slices.ContainsFunc(need, here) {
+		return w.walk(child, need, extra, listExact, target)
+	}
+	below := w.walk(child, w.inputsOf(need, n), extra, listExact, target)
+	var out []OutputEntry
+	for _, e := range need {
+		if target || here(e) || hasEntry(below, e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, target bool) []OutputEntry {
+	if w.level.attrs == nil {
+		w.level.attrs = w.attrs(n, need, extra)
+	}
+	below := addEntries(w.inputsOf(need, n), extra...)
+	for _, q := range joinQuals(n) {
+		below = w.readsFrom(below, q, w.pair(left, right))
+	}
+	below = w.parameters(below, left, right)
+	leftFlags, rightFlags := 0, 0
+	first, second := left, right
+	inner := true
+	if j, ok := n.(*Join); ok {
+		inner = j.Type == JoinTypeInner
+		if j.Algo == JoinAlgoHash {
+			if j.BuildLeft {
+				leftFlags = listSmall
+			} else {
+				rightFlags = listSmall
+			}
+		}
+		switch j.Type {
+		case JoinTypeRight, JoinTypeRightSemi, JoinTypeRightAnti:
+			first, second = right, left
+		}
+	} else if nl, ok := n.(*NestedLoopIndexJoin); ok {
+		inner = nl.Type == JoinTypeInner
+	}
+	if r := minRTID(right); inner && r != 0 && r < minRTID(left) {
+		first, second = right, left
+	}
+	lists := map[Node][]OutputEntry{
+		left:  w.walk(left, below, nil, leftFlags, false),
+		right: w.walk(right, below, nil, rightFlags, false),
+	}
+	if target {
+		return need
+	}
+	var out []OutputEntry
+	for _, side := range []Node{first, second} {
+		list := lists[side]
+		if isTargetLeaf(PrintedNode(side)) {
+			// The row of the table that a scan returns is not its reltarget.
+			list = w.ordered(list, nil, func(OutputEntry) bool { return true })
+		}
+		for _, e := range list {
+			if hasEntry(need, e) {
+				out = append(out, e)
+			}
+		}
+	}
+	for _, e := range need {
+		if e.Home == n {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// pair finds the columns of the row of two inputs.
+func (w *targetWalker) pair(left, right Node) func(int) OutputEntry {
+	return func(i int) OutputEntry {
+		if at := len(left.Output()); i >= at {
+			return w.source(right, i-at)
+		}
+		return w.source(left, i)
+	}
+}
+
+// parameters adds what right reads from the current row of left.
+func (w *targetWalker) parameters(list []OutputEntry, left, right Node) []OutputEntry {
+	walkPlanExprsDeep(right, 1, func(e Expr, depth int) {
+		if o, ok := e.(*OuterColumnRef); ok && o.Level == depth && o.Index < len(left.Output()) {
+			list = addEntries(list, w.source(left, o.Index))
+		}
+	})
+	return w.paramColumns(list, left, right, 1)
+}
+
+// paramColumns adds the columns of the scans below n that a clause with a
+// parameter of the join compares. The scan checks the clause, but it is a join
+// clause: attr_needed has its columns. The keys of an index scan directly below
+// the join are ColumnRefs over left.
+func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int) []OutputEntry {
+	outer := func(e Expr) bool {
+		found := false
+		walkExprTree(e, func(x Expr) {
+			o, ok := x.(*OuterColumnRef)
+			found = found || ok && o.Level == depth
+		})
+		return found
+	}
+	keys := func(idx *catalog.Index, keys []Expr, first int) {
+		for i, k := range keys {
+			if at := first + i; k != nil && at < len(idx.Columns) && idx.Columns[at] != "" {
+				read := outer(k)
+				if depth == 1 && len(left.Output()) > 0 {
+					for _, e := range w.reads(nil, k, left) {
+						list, read = addEntries(list, e), true
+					}
+				}
+				if !read {
+					continue
+				}
+				list = addEntries(list, OutputEntry{Column: leafOutput(n, idx.Columns[at])})
+			}
+		}
+	}
+	ranges := func(idx *catalog.Index, prefix []Expr, low, high Expr) {
+		keys(idx, prefix, 0)
+		keys(idx, []Expr{low}, len(prefix))
+		keys(idx, []Expr{high}, len(prefix))
+	}
+	switch x := n.(type) {
+	case nil:
+		return list
+	case *NestedLoopIndexJoin:
+		return w.paramColumns(w.paramColumns(list, left, x.Outer, depth), left, x.Inner, depth+1)
+	case *Filter:
+		for _, q := range splitConjuncts(x.Predicate, nil) {
+			if outer(q) {
+				list = w.reads(list, q, x.Child)
+			}
+		}
+	case *IndexScan:
+		keys(x.Index, []Expr{x.Key}, 0)
+		keys(x.Index, x.Keys, x.SkipPrefix)
+		ranges(x.Index, x.RangePrefix, x.LowKey, x.HighKey)
+	case *IndexOnlyScan:
+		keys(x.Index, []Expr{x.Key}, 0)
+		keys(x.Index, x.Keys, 0)
+		ranges(x.Index, nil, x.LowKey, x.HighKey)
+	}
+	kids, _ := planChildNodes(n)
+	for _, k := range kids {
+		list = w.paramColumns(list, left, k, depth)
+	}
+	return list
+}
+
+func joinQuals(n Node) []Expr {
+	var quals []Expr
+	add := func(e Expr) {
+		for _, c := range splitConjuncts(e, nil) {
+			if c != nil && !slices.Contains(quals, c) {
+				quals = append(quals, c)
+			}
+		}
+	}
+	switch x := n.(type) {
+	case *Join:
+		add(x.Predicate)
+		add(x.LeftKey)
+		add(x.RightKey)
+		for _, k := range x.HashKeys {
+			add(k.Left)
+			add(k.Right)
+		}
+	case *NestedLoopIndexJoin:
+		add(x.Predicate)
+	}
+	return quals
+}
+
+// tableDropsColumn reports a dropped column: build_physical_tlist gives up then.
+func tableDropsColumn(t *catalog.Table) bool {
+	return t == nil || t.ForeignDroppedColumn || len(t.DroppedBefore) > 0 || slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.Dropped })
+}
+
+// attrs numbers the columns in the order in which they get into the target lists
+// of their relations: those of the select list, then those of the join clauses
+// as written (build_base_rel_tlists, deconstruct_jointree).
+func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]int {
+	var list []OutputEntry
+	var plain func(OutputEntry)
+	plain = func(e OutputEntry) {
+		if e.Home == nil {
+			list = addEntries(list, e)
+			return
+		}
+		for _, r := range w.inputs(nil, e, e.Home) {
+			plain(r)
+		}
+	}
+	for _, e := range w.all(w.level.root) {
+		plain(e)
+	}
+	for _, e := range slices.Concat(need, extra) {
+		plain(e)
+	}
+	type clause struct {
+		pos   int
+		reads []OutputEntry
+	}
+	var clauses []clause
+	add := func(e Expr, column func(int) OutputEntry) {
+		pos := 0
+		walkExprTree(e, func(x Expr) {
+			if c, ok := x.(*ColumnRef); ok && c.pos > 0 && (pos == 0 || c.pos < pos) {
+				pos = c.pos
+			}
+		})
+		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, column)})
+	}
+	forEachPlanNode(top, func(n Node) bool {
+		switch x := n.(type) {
+		case *Join:
+			for _, q := range joinQuals(x) {
+				add(q, w.pair(x.Left, x.Right))
+			}
+		case *NestedLoopIndexJoin:
+			for _, q := range joinQuals(x) {
+				add(q, w.pair(x.Outer, x.Inner))
+			}
+			clauses = append(clauses, clause{reads: w.parameters(nil, x.Outer, x.Inner)})
+		case *Filter:
+			for _, q := range splitConjuncts(x.Predicate, nil) {
+				add(q, func(i int) OutputEntry { return w.source(x.Child, i) })
+			}
+		}
+		return !isTargetLeaf(n)
+	})
+	slices.SortStableFunc(clauses, func(a, b clause) int { return a.pos - b.pos })
+	for _, c := range clauses {
+		for _, e := range c.reads {
+			plain(e)
+		}
+	}
+	out := map[RelOutput]int{}
+	for _, e := range list {
+		if _, ok := out[e.Column]; !ok {
+			out[e.Column] = len(out)
+		}
+	}
+	return out
+}
+
+func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []OutputEntry {
+	if !x.All || x.Op != parser.SetOpUnion {
+		w.root(x.Left, false)
+		w.root(x.Right, false)
+		return w.all(x)
+	}
+	member := isMemberAppend(x)
+	mine := func(e OutputEntry) bool {
+		if e.Home == Node(x) {
+			return e.Expr != nil
+		}
+		if !member {
+			return returns(x, e)
+		}
+		return slices.ContainsFunc(appendParents(x), func(p *SetOp) bool { return p.RTID == e.Column.RTID && p.RTID != 0 })
+	}
+	var out []OutputEntry
+	if target {
+		for _, e := range need {
+			if mine(e) {
+				out = append(out, e)
+			}
+		}
+	} else {
+		out = w.ordered(need, nil, mine)
+	}
+	out = w.sortKeys(out, x.MergeKeys, x)
+	columns := w.all(x)
+	for _, m := range AppendMembers(x) {
+		var list []OutputEntry
+		for _, e := range out {
+			if e.Home == Node(x) { // computed by each member
+				list = append(list, OutputEntry{Expr: e.Expr, Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
+				continue
+			}
+			at := slices.IndexFunc(columns, func(c OutputEntry) bool { return sameEntry(c, e) })
+			if at >= 0 && !(member && systemColumn(e.Column.Column)) {
+				list = append(list, w.source(m, at))
+				continue
+			}
+			// A column that is not in the row.
+			for _, leaf := range RecheckLeaves(m) {
+				if len(x.PartitionwiseParents) == 0 || w.members[leafRTID(leaf)] == e.Column.RTID {
+					list = addEntries(list, OutputEntry{Column: leafOutput(leaf, e.Column.Column)})
+				}
+			}
+		}
+		w.walk(m, list, nil, listExact, true)
+	}
+	return out
+}

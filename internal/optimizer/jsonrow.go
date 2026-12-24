@@ -2,9 +2,11 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // JSONRowFuncName is the internal function that makes the JSON object of a row
@@ -40,13 +42,15 @@ func jsonRow(e Expr) Expr {
 
 // jsonFunctionArgs prepares the arguments of the functions that make JSON of any
 // value. to_json and to_jsonb take anyelement, which an untyped literal is not.
-func jsonFunctionArgs(fc *FuncCall) error {
+func jsonFunctionArgs(fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
 	name := strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.")
 	switch name {
 	case "to_json", "row_to_json", "array_to_json":
 		fc.ReturnType = "json"
 	case "to_jsonb":
 		fc.ReturnType = "jsonb"
+	case "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object":
+		return jsonBuildArgs(fc, name, x, resolve)
 	default:
 		return nil
 	}
@@ -60,6 +64,49 @@ func jsonFunctionArgs(fc *FuncCall) error {
 	}
 	fc.Args[0] = jsonRow(fc.Args[0])
 	return nil
+}
+
+// jsonBuildArgs is jsonFunctionArgs for the functions of (VARIADIC "any").
+func jsonBuildArgs(fc *FuncCall, name string, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
+	fc.ReturnType, _, _ = strings.Cut(name, "_")
+	fc.Variadic = slices.Contains(x.Variadic, true) || x.VariadicArray != nil
+	if !fc.Variadic {
+		for i, arg := range fc.Args {
+			fc.Args[i] = jsonRow(arg)
+		}
+		return nil
+	}
+	if x.VariadicArray != nil { // Args has its elements, each with a type of its own
+		arr, err := resolve(x.VariadicArray)
+		if err != nil {
+			return err
+		}
+		n := len(fc.Args)
+		for n > 0 && x.Variadic[n-1] {
+			n--
+		}
+		fc.Args = append(fc.Args[:n:n], arr)
+	}
+	if len(fc.Args) != 1 {
+		return noSuchFunction(name, fc.Args, fc.pos)
+	}
+	arg := fc.Args[0]
+	if t, ok := ExprResultType(arg); checkAnyElement(arg) != nil || ok && !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return &PlanError{Pos: arg.Pos(), Code: "42804", Message: "VARIADIC argument must be an array"}
+	}
+	return nil
+}
+
+func noSuchFunction(name string, args []Expr, pos int) error {
+	types := make([]string, len(args))
+	for i, arg := range args {
+		name, dims, _ := strings.Cut(typeNameWithArray(exprType(arg)), "[")
+		if types[i] = catalog.ArgTypeDisplayAlias(name); dims != "" {
+			types[i] += "[]"
+		}
+	}
+	return &PlanError{Pos: pos, Code: "42883", Message: fmt.Sprintf("function %s(%s) does not exist", name, strings.Join(types, ", ")),
+		Hint: "No function matches the given name and argument types. You might need to add explicit type casts."}
 }
 
 func checkAnyElement(arg Expr) error {
@@ -110,12 +157,7 @@ func (a jsonAggregate) args(name string, args []Expr, distinct bool, pos int) er
 		want = 2
 	}
 	if len(args) != want {
-		types := make([]string, len(args))
-		for i, arg := range args {
-			types[i] = catalog.ArgTypeDisplayAlias(typeNameWithArray(exprType(arg)))
-		}
-		return &PlanError{Pos: pos, Code: "42883", Message: fmt.Sprintf("function %s(%s) does not exist", name, strings.Join(types, ", ")),
-			Hint: "No function matches the given name and argument types. You might need to add explicit type casts."}
+		return noSuchFunction(name, args, pos)
 	}
 	if !a.Object {
 		if err := checkAnyElement(args[0]); err != nil {

@@ -48,7 +48,7 @@ func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returni
 	}
 	r := &foreignRouter{ctx: ctx, parent: parent, leaves: map[uint32]*foreignLeaf{}, captures: optimizer.CapturesNewRows(parent, event)}
 	r.opts.HasReturning, r.opts.CheckOptions = len(returning) > 0, check != nil
-	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt, false)
+	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt)
 	exprs := returning
 	if check != nil {
 		exprs = append(exprs[:len(exprs):len(exprs)], check)

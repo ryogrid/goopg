@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"math"
 	"slices"
 
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -249,23 +250,48 @@ func (s *DeallocateStmt) stmtNode() {}
 
 // ── CURSOR (M0097-0003) ─────────────────────────────────────────────────────
 
-// DeclareCursorStmt — `DECLARE name [SCROLL|NO SCROLL] CURSOR [WITH|WITHOUT HOLD] FOR query`.
+// DeclareCursorStmt — `DECLARE name [options] CURSOR [WITH|WITHOUT HOLD] FOR query`.
 type DeclareCursorStmt struct {
-	pos   int
-	Name  string
-	Query Stmt // the SELECT
+	pos     int
+	Name    string
+	Options CursorOptions
+	Query   Stmt // the SELECT statement
 }
 
 func (s *DeclareCursorStmt) Pos() int  { return s.pos }
 func (s *DeclareCursorStmt) stmtNode() {}
 
-// FetchStmt — `FETCH [FORWARD|BACKWARD] [ALL|n] [FROM|IN] cursor_name`.
-// Count < 0 means ALL (fetch all remaining rows).
+// CursorOptions are the CURSOR_OPT_ flags of a DECLARE CURSOR statement.
+type CursorOptions int64
+
+const (
+	CursorBinary CursorOptions = 1 << iota
+	CursorScroll
+	CursorNoScroll
+	CursorInsensitive
+	CursorAsensitive
+	CursorHold
+)
+
+type FetchDirection uint8
+
+const (
+	FetchForward FetchDirection = iota
+	FetchBackward
+	FetchAbsolute // Count is a row, from the end if it is negative
+	FetchRelative
+)
+
+// FetchAll is the Count of ALL.
+const FetchAll = math.MaxInt64
+
+// FetchStmt — `FETCH|MOVE [direction] [FROM|IN] cursor_name`.
 type FetchStmt struct {
 	pos        int
 	CursorName string
-	Count      int64 // < 0 means ALL
-	Forward    bool  // true = FORWARD (default), false = BACKWARD
+	Direction  FetchDirection
+	Count      int64
+	Move       bool
 }
 
 func (s *FetchStmt) Pos() int  { return s.pos }
@@ -1232,7 +1258,10 @@ type InsertStmt struct {
 	// rung 17.
 	DefaultValues bool
 	Overriding    OverridingKind `dump:"omitempty"`
-	OnConflict    *OnConflictClause
+	// Written is how many columns the rows had before the planner added those
+	// that take their default; 0 if it added none.
+	Written    int `dump:"omitempty"`
+	OnConflict *OnConflictClause
 	Returning     []ResTarget
 	// ReturningOptions are the entries of RETURNING WITH (…).
 	ReturningOptions []ReturningOption `dump:"omitempty"`

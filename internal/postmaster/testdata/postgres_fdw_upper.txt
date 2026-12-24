@@ -1223,3 +1223,18 @@ SELECT id FROM t1 WHERE id = 4 LIMIT 2
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION
+CREATE SEQUENCE sorted_once
+SELECT a - a - nextval('sorted_once') AS s, count(*) > 0 FROM t1 GROUP BY a ORDER BY 1
+  = -5|t
+  = -4|t
+  = -2|t
+  = -1|t
+  = NULL|t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a FROM public.t1
+  s1: EXPLAIN SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT (count(*) > 0), a FROM public.t1 GROUP BY 2
+  s1: DECLARE c1 CURSOR FOR SELECT (count(*) > 0), a FROM public.t1 GROUP BY 2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

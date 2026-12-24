@@ -180,6 +180,10 @@ func SublinkIsInitPlan(e Expr) bool {
 		return x.IsNonCorrelated
 	case *ExistsExpr:
 		return sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam)
+	case *MultiAssignSubqRow:
+		return x.IsNonCorrelated
+	case *MultiAssignSubqElem:
+		return x.Row.IsNonCorrelated
 	}
 	return false
 }
