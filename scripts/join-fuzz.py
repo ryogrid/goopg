@@ -3,10 +3,9 @@
 
     scripts/join-fuzz.py [--setup] GOOPG_PORT PG_PORT
 
---setup creates the tables t0 to t5 and the views v1 to v9 in both servers (drops
-tables of these
-names, with their views). Both listen on 127.0.0.1 and accept user postgres; psql comes from PATH
-or $PSQL. Environment:
+--setup creates the tables t0 to t5 and the views v1 to v9 in both servers. It drops
+tables of these names, with their views. Both servers listen on 127.0.0.1 and accept
+user postgres; psql comes from PATH or $PSQL. Environment:
 
     SEED=1    start of the random numbers
     T=50      seconds to run; N=1000 runs a fixed number of queries instead

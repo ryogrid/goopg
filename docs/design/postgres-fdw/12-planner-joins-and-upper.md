@@ -232,6 +232,17 @@ A panic in planning should be an XX000 error of the statement and not the end of
 **Done.** The assertion is deleted, and with it the whole by-name pass (`reconcileNLILayout`, `reresolve*ByName`), which had no other caller. The set of needed columns is not "unknown" for nested bodies but complete:
 `collectPulledColumnNames` follows the bodies pulled up into a body, and `collectSublinkBodyNames` the derived tables in the FROM list of a sublink ("unknown" would have cost index-only scans).
 `planPanicAsError` in `Plan` and `PlanSchemaOnly` makes a panic an XX000 error and logs the stack; it sits in the planner and not in the postmaster because PL/pgSQL, foreign keys and DDL plan from inside the executor.
+With views in the generator (P16-13) the set was still incomplete for a whole row two derived tables down, the row of a subquery in a sublink, the names in a view used in a sublink, a UNION ALL with an alias list, and a
+sublink in the condition of a pulled-up subquery. All are added. `fill` in `relfromjoinlist.go` also refused a column that nobody reads because another relation has a column of that name that is read.
+
+### 2.11 The query of a view and the names of the statement
+
+    WITH t1 AS (SELECT 1 AS a) DELETE FROM v                      -- v AS SELECT a FROM t2 WHERE a IN (SELECT a FROM t1): read the CTE
+    SELECT (SELECT max(w) FROM v) FROM (SELECT 1 AS x) r          -- v AS SELECT length(x::text) AS w FROM t4 x: read r.x
+
+The body of a view was planned with the CTEs and columns of the statement in sight. **Done** (`hideStatementScope`): in FROM, in a pulled-up view, and for the conditions and columns of an updatable view. The sublinks in the condition of
+an updatable view stay subplans (`keepSublinks`), because the pull-up resolves their queries again, in the statement; PostgreSQL makes joins of them. A pulled-up view also reads no temporary table of the same name (`ViewCatalog`).
+Names without a schema still follow the `search_path` of the session (P14-47).
 
 ### 2.10 The value map of a scalar sublink
 
@@ -506,13 +517,13 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 - **Tables**, analyzed, all but t0 and t5 with 4 to 6 rows and NULLs: `t0(a,b)` empty; `t1(a primary key, b, c)`; `t2(a, b, d not null)`, index (b,a); `t3(a unique not null, e)`; `t4(a, b, f)`, index (a). With `BIG=1` also
   **`t5(a primary key, b, c)`, 3000 rows**, `b = nullif(i%50,7)` with an index, `c = nullif(i%7,3)`: small outer sides then take an index on it. At most one t5 in a query, or it runs into the timeout.
 - **Grammar**: random and recursive. A node is `N(parts, alts)`: parts are texts and nodes, alts are simpler replacements (`true` for a condition, one side for a join, `1` for a value, nothing for a WHERE).
-  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation) or LATERAL.
+  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation), a view (v1 to v9) or LATERAL; it can have an alias list, and conditions and values can read its whole row.
   - With `BIG=1` half of the joins inside a sublink or LATERAL have a key that **mixes a sibling and an outer column**: `s.a = i.a + o.a`.
   - Values: columns, constants, `coalesce`, `+1`, scalar sublinks (an aggregate, an aggregate of outer columns, `ORDER BY 1 LIMIT 1`, and with `BIG=1` a bare `SELECT value FROM t WHERE t.x = outer` without LIMIT, where the value may read the outer row: §2.10).
   - Conditions: comparisons, IS NULL, IS DISTINCT FROM, AND, OR, NOT, EXISTS, IN, NOT IN, ANY, ALL; in sublinks half of the WHERE conditions compare with an outer column.
 - **Verdict**: PostgreSQL first. An error there other than 21000 discards the query. Then sorted rows are compared; two errors are equal if the SQLSTATE is. Classes: `W` other rows, `M` missing error, `E` plus the message with numbers and names masked.
 - **Shrinking**: replace nodes by their alternatives as long as the class stays the same, at most 400 attempts, for the first K queries of a class.
-- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
+- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct, row, view, alias). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
 - **Comparing two builds**: same seed with `N` and `K=0`, then `diff` of the two `LOG` files. A run limited by time does not compare the same queries.
 
 ## Tasks
