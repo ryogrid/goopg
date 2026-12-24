@@ -10306,6 +10306,22 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
+	case x.Quantified && !x.SplicedArray && len(x.List) == 1:
+		var bp int64
+		t, ok := optimizer.ExprResultType(x.List[0])
+		if p, isParam := x.List[0].(*optimizer.ParamRef); isParam {
+			t, ok = p.Type, true
+		}
+		if ok {
+			name, isArray := strings.CutSuffix(t.Name, "[]")
+			if (isArray || t.IsArray) && bpcharCatalogType(catalog.Type{Name: name}) {
+				bp = 1
+			}
+		}
+		lit := isBareStringLit(x.List[0])
+		for i := range itemBP {
+			itemBP[i], itemLit[i] = bp, lit
+		}
 	case len(values) == len(x.List):
 		for i, e := range x.List {
 			itemBP[i] = declaredBpcharTypmod(e)
@@ -10527,13 +10543,16 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		if v.Kind == KindString {
 			s := v.StringValue()
 			if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
-				elems := parseTextArray(s)
+				elems := parseTextArrayElems(s)
+				if arr, ok := parseMDArrayText(s, ','); ok {
+					elems = arr.elems // of all dimensions
+				}
 				out := make([]Datum, len(elems))
 				for i, el := range elems {
-					if el == "NULL" {
+					if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
 						out[i] = NullDatum
 					} else {
-						out[i] = NewStringDatum(el)
+						out[i] = NewStringDatum(el.Text)
 					}
 				}
 				return out, nil

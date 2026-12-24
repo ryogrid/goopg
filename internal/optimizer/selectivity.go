@@ -16,6 +16,7 @@
 package optimizer
 
 import (
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -121,6 +122,13 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		// is priced per element, as scalararraysel deconstructs the
 		// constant array; the probe splits it the same way
 		// (saopElementsFor).
+		if runtimeArrayOperand(e) {
+			sel := runtimeArraySelectivity(e, cr, child)
+			if e.Negated {
+				return 1 - sel
+			}
+			return sel
+		}
 		if len(e.List) == 1 {
 			// An empty literal (`'{}'`) prices 0, as scalararraysel's merge
 			// over no elements does (M0148-0001c3a4 (i)).
@@ -170,6 +178,16 @@ func inListSelectivity(e *InExpr, cr *ColumnRef, stats *catalog.ColumnStats, tup
 	return inListMergeSelectivity(e, func(elem Expr) float64 {
 		return inListElementSelectivity(e, cr, elem, stats, tuples, child)
 	})
+}
+
+// runtimeArraySelectivity is scalararraysel for an array of unknown contents:
+// ten elements of unknown value.
+func runtimeArraySelectivity(e *InExpr, cr *ColumnRef, child Node) float64 {
+	s2 := inListElementSelectivity(e, cr, &ParamRef{}, columnStatsForChild(cr.Index, child), columnRawRowsForChild(cr.Index, child), child)
+	if e.AllOp {
+		return clampProbability(math.Pow(s2, defaultArrayLength))
+	}
+	return clampProbability(1 - math.Pow(1-s2, defaultArrayLength))
 }
 
 // inListMergeSelectivity is scalararraysel's merge (selfuncs.c:1821): OR
@@ -242,6 +260,9 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 	eq := func() float64 {
 		if sel, ok := uniqueEqSelectivity(cr, elem, child); ok {
 			return sel
+		}
+		if _, isParam := elem.(*ParamRef); isParam {
+			return varEqNonConstSelectivity(stats, tuples)
 		}
 		return eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
 	}

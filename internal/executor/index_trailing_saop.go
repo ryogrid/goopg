@@ -22,7 +22,8 @@ import (
 func trailingSAOPPred(ref *optimizer.ColumnRef, ts *optimizer.TrailingSAOP) optimizer.Expr {
 	var pred optimizer.Expr
 	if len(ts.Elems) > 0 {
-		pred = &optimizer.InExpr{Operand: ref, List: append([]optimizer.Expr(nil), ts.Elems...)}
+		pred = &optimizer.InExpr{Operand: ref, List: append([]optimizer.Expr(nil), ts.Elems...),
+			Quantified: optimizer.SAOPArrayKey(ts.Elems)}
 	}
 	for _, q := range ts.ColQuals {
 		var qe optimizer.Expr
