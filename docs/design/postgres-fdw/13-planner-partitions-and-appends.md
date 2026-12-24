@@ -268,6 +268,15 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   `enable_partition_pruning` is also read then. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
   if all are removed, the Append has no child in EXPLAIN (checked:
   `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. No request is sent to a removed member.
+  A foreign partition keeps the conditions with values of the execution as recheck conditions even if they are sent, so that its Append can prune by them.
+- **Constants of joins.** A constant on the key reaches the other relation by the equivalence class, also into the relation of IN, EXISTS and NOT EXISTS (`deriveOuterLinkConstants`).
+  Parameters and the values of InitPlans are such constants too (`memberIsFixed`).
+- **Subqueries, views, CTEs.** Conditions on their columns go into them before they are planned (`pushWhereQualsIntoSubqueries`), so that the partitions inside are pruned. This includes a simple
+  subquery that PostgreSQL pulls up and goopg does not (JOIN USING, outer joins).
+  Only conditions on plain columns, and none with a sublink; PostgreSQL also moves those with an InitPlan.
+- **Joins.** `a JOIN b USING (k) WHERE k = $1` prunes both sides: a parameter is a constant of an equivalence class. With a partitionwise join it asks all
+  shards, as in PostgreSQL, because an Append of joins is not pruned at run time; only an outer join with such a condition is never partitionwise.
+  PostgreSQL avoids this with a custom plan, which goopg does not make for prepared statements.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
   It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader
@@ -410,7 +419,8 @@ relations, so that joins of joins, and grouping above, find children. Change:
 4. For every child pair `makeJoinRel`'s steps run in PostgreSQL's order: local paths, then `addForeignJoinPaths` (`foreignjoin.go:113`), which works from the two
    `foreign` contexts of its inputs. The child relations have them after 3, so the wrapper is asked per pair and nothing in the wrapper changes. `foreign_join_ok` sees child
    relations; the names in `Relations: (public.ftprt1_p1 t1_1) INNER JOIN …` come from the child's alias.
-5. Different but compatible bounds: `partition_bounds_merge` (partbounds.c:1118), as a later task. Until then such joins stay whole, which is a slower plan and not a wrong one.
+5. Different but compatible bounds (P17-13): `Key.Merge` (`partition/merge.go`) is `partition_bounds_merge` (partbounds.c:1118) for lists and ranges. It gives the bounds of the join and the pairs of
+   partitions, or nothing if one partition would have two partners. A join keeps them in its `relPartition`, so that joins above it merge again.
 6. Paths: cheapest total, cheapest startup and ordered paths of the children through the same function that builds appends for base relations
    (`generate_partitionwise_join_paths` calls `add_paths_to_append_rel`). No partial paths of children: goopg makes parallel plans by a Gather that is put on finished paths, so partitionwise
    joins stay serial there. Difference to PostgreSQL only with parallel workers; the difference tests run without.
@@ -423,15 +433,17 @@ and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`);
 Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
 is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
 
-Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
-conditions are not sent; different bounds (5); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order, unless it is the table to change). So joins with a whole row or a row mark
+and grouping by other columns are sent, too; PostgreSQL keeps an Append with one child and does these here. The rows are the same.
+
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
 `enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
 while `pg_settings` said off. Planning without a session has them off too.
 
 ## 9. Partitionwise aggregation
 
-`enable_partitionwise_aggregate` is read nowhere. PostgreSQL: `create_ordinary_grouping_paths` (planner.c:4031) chooses FULL if GROUP BY contains all
+`enable_partitionwise_aggregate` was read nowhere before P17-12. PostgreSQL: `create_ordinary_grouping_paths` (planner.c:4031) chooses FULL if GROUP BY contains all
 partition keys with the same collation, else PARTIAL if the aggregates allow it, else none; no grouping sets. `create_partitionwise_grouping_paths` (:8064)
 calls it for each child with translated target and HAVING, and appends the results: FULL into the grouped relation, PARTIAL into the partially
 grouped one, above which a Finalize Aggregate runs. The wrapper is asked in each call: `UPPERREL_GROUP_AGG` (:4152) and `UPPERREL_PARTIAL_GROUP_AGG` (:7625).
@@ -446,6 +458,18 @@ grouped one, above which a Finalize Aggregate runs. The wrapper is asked in each
   invokes `GetForeignUpperPaths` with the child's context. The original ignores the partial stage (`postgresGetForeignUpperPaths` handles GROUP_AGG, ORDERED and FINAL only), so partial aggregates run locally over foreign scans, which
   gives the plans of lines 3980 and 3987. Moving the top level to the stage is not needed here.
 - The parent's name is not used by any scan, so PostgreSQL gives it to the first child: `r, r_1, r_2, r_3`, and `Group Key: r_1.b`. In goopg the name assignment is by source position; extend the per-level map of EXPLAIN to child relations.
+
+Built in P17-12 (`partitionwiseagg.go`, `groupPartitions`; children are lowered through `createplanpartitionwise.go`). Grouping stays a stage after the search: it reads the relation that the
+search left (`relPartition`, section 8) instead of being given it as a parameter, and files its paths beside those of `createGroupingPaths`. FULL or PARTIAL is decided per level: `ev` by tenant, then
+by day, grouped by tenant gives a whole grouping per tenant, each a Finalize over partial groupings of its days. A partition that is partitioned itself is a member with a `part` of its own (`partitionBuilder`,
+`partitionedrel.go`), which joins and groupings go down into; `flattenAppends` is `accumulate_append_subpath`. A child whose grouping is complete is offered to its wrapper (`foreignGrouping`), with HAVING; partial ones never are, as in the original.
+DISTINCT is a Unique or a hash over the appends (PostgreSQL has no partitionwise DISTINCT); `addPresortedDistinctPaths` takes every input that has the order, so that the shards sort.
+
+Rules of PostgreSQL that decide plans here: an ordered Append starts with the sum of its children's startup costs, another with that of the first; one child alone has no Append and no cost of one;
+the size of a partition that was never analyzed is guessed for each partition, not divided; the join selectivities of a merge join are those of the partition's own columns. `get_variable` names the column of an Append after
+the topmost parent if that is one of the Append's relations, else after the first child (`Group Key: ev_1.tenant`, `SetOp.SubpartitionMerge`).
+
+Open: aggregates that only HAVING reads are fetched too, and the columns are asked in another order; the names of columns inside an expression over the Append of a sub-partitioned partition; no parameterized paths of sub-partitioned members; no partial (parallel) paths of children.
 
 ## 10. Entries that remain
 

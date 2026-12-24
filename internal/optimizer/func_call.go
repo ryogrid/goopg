@@ -338,10 +338,14 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 }
 
 // concreteTypes resolves the polymorphic types of a routine's parameters, of
-// output parameters too (resolve_polymorphic_argtypes), and result; nil when it
-// has none.
+// output parameters too (resolve_polymorphic_argtypes), and result, and names
+// its domains so that they are found under any search_path; nil when it has
+// none.
 func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []uint32) *RoutineTypes {
-	resolve := func(t catalog.Type) catalog.Type {
+	resolve := func(t catalog.Type, known uint32) catalog.Type {
+		if name := c.DomainReference(known); name != "" {
+			return catalog.Type{Name: name}
+		}
 		if !strings.HasPrefix(t.Name, "any") {
 			return t
 		}
@@ -351,10 +355,14 @@ func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []
 		}
 		return catalog.Type{Name: c.GoopgTypeName(c.EnforceGenericTypeConsistency(slices.Clone(actual), slices.Clone(declared), oid))}
 	}
-	out := &RoutineTypes{Args: make([]catalog.Type, len(r.ArgTypes)), Return: resolve(r.ReturnType)}
+	out := &RoutineTypes{Args: make([]catalog.Type, len(r.ArgTypes)), Return: resolve(r.ReturnType, r.ReturnTypeOID)}
 	changed := out.Return.Name != r.ReturnType.Name
 	for i, t := range r.ArgTypes {
-		out.Args[i] = resolve(t)
+		known := uint32(0)
+		if i < len(r.ArgTypeOIDs) {
+			known = r.ArgTypeOIDs[i]
+		}
+		out.Args[i] = resolve(t, known)
 		changed = changed || out.Args[i].Name != t.Name
 	}
 	if !changed {

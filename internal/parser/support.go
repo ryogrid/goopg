@@ -2003,7 +2003,7 @@ func parenExcludeElem(l yyLexer, from, to int, withOp string) excludeElem {
 		}
 		switch tk.Kind {
 		case TokenIdent, TokenKeyword:
-			el.cols = append(el.cols, strings.ToLower(tk.Value))
+			el.cols = append(el.cols, tk.Value)
 		case TokenOperator:
 			if firstOp == "" {
 				firstOp = tk.Value
@@ -2890,25 +2890,19 @@ func tzIntervalValue(body string, q ivQual) string {
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 
-// fetchSpec carries FETCH/MOVE's direction+count before they collapse into the
-// two fields FetchStmt actually stores.
+// fetchSpec is fetch_args of gram.y.
 type fetchSpec struct {
-	count   int64
-	forward bool
-	name    string
+	direction FetchDirection
+	count     int64
+	name      string
 }
 
-// fetchStmt builds FETCH, or the parsed-and-discarded CompatNoopStmt legacy
-// records for MOVE (which reaches the executor as a no-op with an empty body).
 func fetchStmt(pos int, v any, isMove bool) Stmt {
-	if isMove {
-		return NewCompatNoopStmt(pos, "MOVE")
-	}
 	f, _ := v.(*fetchSpec)
 	if f == nil {
-		f = &fetchSpec{count: 1, forward: true}
+		f = &fetchSpec{count: 1}
 	}
-	return NewFetchStmt(pos, f.name, f.count, f.forward)
+	return &FetchStmt{pos: pos, CursorName: f.name, Direction: f.direction, Count: f.count, Move: isMove}
 }
 
 // vacTarget / vacTargets carry VACUUM's and ANALYZE's `rel [(cols)]` list.
@@ -2991,7 +2985,7 @@ func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
 }
 
 // typeNameOf renders a PREPARE parameter type back to the plain name legacy
-// stores in ParamTypes (no schema, no typmod).
+// stores in ParamTypes (no typmod).
 func typeNameOf(v any) string {
 	tw, _ := v.(*typeWithArgs)
 	if tw == nil {
@@ -2999,6 +2993,14 @@ func typeNameOf(v any) string {
 	}
 	if tw.ct.schema != "" {
 		return tw.ct.schema + "." + tw.ct.name
+	}
+	// CHAR(n) is bpchar here, a parameter having no typmod; quoted, "char" is
+	// the one-byte type.
+	switch elem, _ := trimArrayTail(tw.ct.name); {
+	case tw.quoted && elem == "char":
+		return `"char"` + tw.ct.name[len(elem):]
+	case !tw.quoted && (elem == "char" || elem == "character"):
+		return "character" + tw.ct.name[len(elem):]
 	}
 	return tw.ct.name
 }
@@ -3870,6 +3872,10 @@ func altTypeOwner(name string) alterTypeOp {
 	return func(a *AlterTypeStmt) { a.NewOwner = n }
 }
 
+func altTypeSchema(name string) alterTypeOp {
+	return func(a *AlterTypeStmt) { a.NewSchema = name }
+}
+
 func altTypeAddAttr(name, typ, collation string) alterTypeOp {
 	n, ty, c := name, typ, collation
 	return func(a *AlterTypeStmt) {
@@ -3885,6 +3891,14 @@ func altDomAction(action string) alterDomainOp {
 	a := action
 	return func(name string) *AlterDomainStmt {
 		return NewAlterDomainStmt(0, name, a)
+	}
+}
+
+func altDomSchema(name string) alterDomainOp {
+	return func(domain string) *AlterDomainStmt {
+		st := NewAlterDomainStmt(0, domain, "schema")
+		st.NewName = name
+		return st
 	}
 }
 
@@ -4186,8 +4200,8 @@ func partBoundValues(l yyLexer, exprs []Expr) []Expr {
 		if !ok || cr.Schema != "" || cr.Table != "" {
 			continue
 		}
-		isMax := strings.EqualFold(cr.Column, "maxvalue")
-		if !isMax && !strings.EqualFold(cr.Column, "minvalue") {
+		isMax := cr.Column == "maxvalue"
+		if !isMax && cr.Column != "minvalue" {
 			continue
 		}
 		if isQuotedIdentAt(l, cr.Pos()) {
@@ -4203,7 +4217,7 @@ func partBoundValues(l yyLexer, exprs []Expr) []Expr {
 // has no definition of its own, and merely an attribute of one when it does.
 func elemsDefineColumn(elems []*tableElem, name string) bool {
 	for _, e := range elems {
-		if e != nil && e.col != nil && strings.EqualFold(e.col.name, name) {
+		if e != nil && e.col != nil && e.col.name == name {
 			return true
 		}
 	}

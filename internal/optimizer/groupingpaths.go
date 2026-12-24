@@ -19,7 +19,6 @@ package optimizer
 // (`createAggPlan`, createplansimple.go).
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -152,6 +151,19 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	if best == nil {
 		return nil, errCouldNotImplementGroupBy()
 	}
+	var whole Node
+	appended, err := addPartitionwiseGroupingPaths(grouped, aggNode, having, cat, cp, ps, tupleFraction)
+	if err != nil {
+		return nil, err
+	}
+	if appended {
+		if p := getCheapestFractionalPath(grouped, tupleFraction); p.Kind == PathAgg {
+			best = p
+		} else {
+			// aggNode still gets the best plan without: an ORDER BY may bring it back.
+			whole, _ = createPlanNode(p)
+		}
+	}
 	node, _ := createPlanNode(best)
 	built, ok := node.(*Aggregate)
 	if !ok || built == nil {
@@ -174,6 +186,9 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// search, which offers a derived leaf over this aggregate the rel's other
 	// surviving paths (set_subquery_pathlist).
 	recordGroupedRel(cat, aggNode, grouped, best)
+	if whole != nil {
+		return whole, nil
+	}
 	return aggNode, nil
 }
 
@@ -597,7 +612,7 @@ func aggInputPGWidth(child Node, agg *Aggregate) int {
 	for _, c := range cols {
 		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
 		// average the same way.
-		if sw := int(stawidths[strings.ToLower(c.Name)]); sw > 0 {
+		if sw := int(stawidths[c.Name]); sw > 0 {
 			w += sw
 			continue
 		}
@@ -660,6 +675,10 @@ func inputPathParallelSafe(grouped *RelOptInfo, n Node) bool {
 }
 
 func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child Node, cat catalog.Catalog, cp costParams, ps PlannerSettings) {
+	split := aggSplitSimple
+	if aggNode.Mode == AggModePartial {
+		split = aggSplitInitialSerial
+	}
 	inputRows := seed.Rows
 	inputStartup, inputTotal := seed.Cost.Startup, seed.Cost.Total
 	numGroups := grouped.Rows
@@ -756,7 +775,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 			Rel: grouped, Rows: 1,
 			Cost: costAggNode(cp, &plainSpec, AggStrategyHashed, inputRows, plainStartup, plainTotal,
-				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, aggSplitSimple)),
+				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, split)),
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
 		return
@@ -844,7 +863,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &presortedSpec,
 						Rel: grouped, Rows: numGroups,
 						Cost: costAggClause(cp, AggStrategySorted, inputRows, sorted.Cost.Startup, sorted.Cost.Total,
-							len(presortedSpec.GroupExprs), numGroups, len(presortedSpec.Aggs), inWidth, aggClauseCosts(cp, &presortedSpec, aggSplitSimple)),
+							len(presortedSpec.GroupExprs), numGroups, len(presortedSpec.Aggs), inWidth, aggClauseCosts(cp, &presortedSpec, split)),
 						// M0146-0189: the group keys' pathkeys, as every other
 						// grouping arm files (the sort and search-candidate arms,
 						// the partial split). The seed's own keys name the same
@@ -885,7 +904,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &sortSpec,
 						Rel: grouped, Rows: numGroups,
 						Cost: costAggClause(cp, AggStrategySorted, inputRows, sortedInput.Cost.Startup, sortedInput.Cost.Total,
-							len(sortSpec.GroupExprs), numGroups, len(sortSpec.Aggs), inWidth, aggClauseCosts(cp, &sortSpec, aggSplitSimple)),
+							len(sortSpec.GroupExprs), numGroups, len(sortSpec.Aggs), inWidth, aggClauseCosts(cp, &sortSpec, split)),
 						Pathkeys: sortedInput.Pathkeys, Children: []*Path{sortedInput},
 					}, groupAggSortedProducer)
 				}
@@ -933,7 +952,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 							Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &candSpec,
 							Rel: grouped, Rows: numGroups,
 							Cost: costAggClause(cp, AggStrategySorted, inputRows, in.Cost.Startup, in.Cost.Total,
-								len(candSpec.GroupExprs), numGroups, len(candSpec.Aggs), inWidth, aggClauseCosts(cp, &candSpec, aggSplitSimple)),
+								len(candSpec.GroupExprs), numGroups, len(candSpec.Aggs), inWidth, aggClauseCosts(cp, &candSpec, split)),
 							Pathkeys: groupPathkeys, Children: []*Path{in},
 						}, groupAggSearchProducer)
 					}
@@ -950,7 +969,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 					Rel: grouped, Rows: numGroups,
 					DisabledNodes: ma.DisabledNodes,
 					Cost: costAggClause(cp, AggStrategySorted, inputRows, ma.Cost.Startup, ma.Cost.Total,
-						len(maSpec.GroupExprs), numGroups, len(maSpec.Aggs), inWidth, aggClauseCosts(cp, &maSpec, aggSplitSimple)),
+						len(maSpec.GroupExprs), numGroups, len(maSpec.Aggs), inWidth, aggClauseCosts(cp, &maSpec, split)),
 					Pathkeys: pathkeysForSortKeys(keys), Children: []*Path{ma},
 				}, groupAggMergeProducer)
 			}
@@ -978,7 +997,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 					Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: idxSpec,
 					Rel: grouped, Rows: numGroups,
 					Cost: costAggClause(cp, AggStrategySorted, inputRows, idxSeed.Cost.Startup, idxSeed.Cost.Total,
-						len(idxSpec.GroupExprs), numGroups, len(idxSpec.Aggs), idxWidth, aggClauseCosts(cp, idxSpec, aggSplitSimple)),
+						len(idxSpec.GroupExprs), numGroups, len(idxSpec.Aggs), idxWidth, aggClauseCosts(cp, idxSpec, split)),
 					Pathkeys: pathkeysForSortKeys(keys), Children: []*Path{idxSeed},
 				}, groupAggSortedIdxProducer)
 			}
@@ -1100,7 +1119,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 		// R47 slice 1: per-candidate spec clone (see PLAIN arm).
 		hashSpec := *aggNode
 		hashCost := costAggClause(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal,
-			len(hashSpec.GroupExprs), numGroups, len(hashSpec.Aggs), inWidth, aggClauseCosts(cp, &hashSpec, aggSplitSimple))
+			len(hashSpec.GroupExprs), numGroups, len(hashSpec.Aggs), inWidth, aggClauseCosts(cp, &hashSpec, split))
 		if aggNode.GroupingSets != nil {
 			if c, ok := groupingSetsHashedCost(cp, &hashSpec, inputRows, inputStartup, inputTotal, inWidth); ok {
 				hashCost = c

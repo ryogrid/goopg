@@ -335,3 +335,14 @@ func stampCmax(ctx *Context, page storage.Page, slot uint16, hdr storage.HeapTup
 	}
 	return storage.PageSetHeapTupleCmax(page, slot, cid, false)
 }
+
+// setTupleDeleted marks a version, whose header is hdr, as deleted by xmax in
+// this command. Without the command id the field keeps the one of the command
+// that inserted the version, and this transaction goes on seeing the row if
+// that one is not lower than its own.
+func setTupleDeleted(ctx *Context, page storage.Page, slot uint16, hdr storage.HeapTupleHeader, xmax storage.TransactionID) error {
+	if err := storage.PageSetHeapTupleXmax(page, slot, xmax); err != nil {
+		return err
+	}
+	return stampCmax(ctx, page, slot, hdr)
+}

@@ -75,7 +75,7 @@ func (s *BasicSession) TakeDeferredTriggerEventsMatching(all bool, names []strin
 	for _, e := range s.deferredTrigEvents {
 		match := false
 		for _, n := range names {
-			if strings.EqualFold(n, e.TrigName) {
+			if n == e.TrigName {
 				match = true
 				break
 			}

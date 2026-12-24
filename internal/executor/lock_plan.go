@@ -56,8 +56,12 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	for {
 		added := false
 		path := uint32(0) // the parent of partitions whose ancestors are locked
+		var pruned map[uint32]bool
+		if slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Root != 0 }) {
+			pruned = prunedPartitions(ctx, node)
+		}
 		for _, r := range rels {
-			if held[r.Table.OID] {
+			if held[r.Table.OID] || r.Root != 0 && pruned[r.Table.OID] {
 				continue
 			}
 			mode := lmgr.AccessShareLock
@@ -77,7 +81,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 				return nil, err
 			}
 			if r.Modify != nil {
-				if err := lockTargetMembers(ctx, r.Modify); err != nil {
+				if err := lockTargetMembers(ctx, r.Modify, pruned); err != nil {
 					return nil, err
 				}
 			}
@@ -189,8 +193,8 @@ func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation)
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	lost := false
 	for t, d := range defs {
-		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table == t })
-		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || now != t || !reflect.DeepEqual(d, ctx.relDefinition(t)) {
+		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table.OID == t.OID })
+		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || !reflect.DeepEqual(d, ctx.relDefinition(now)) {
 			return false
 		}
 	}
@@ -211,6 +215,9 @@ func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optim
 	if ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
 			ps.EnablePartitionwiseJoin = v == "on"
+		}
+		if v, ok := ctx.GetSetting("enable_partitionwise_aggregate"); ok {
+			ps.EnablePartitionwiseAggregate = v == "on"
 		}
 	}
 	node, err := optimizer.PlanWithSettings(stmt, cat, ps)

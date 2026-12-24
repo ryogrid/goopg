@@ -186,7 +186,7 @@ func fillStatsArgs(x *optimizer.FuncCall, slot SlotView, ctx *Context, spec []st
 		}
 		argnum := -1
 		for j, a := range spec {
-			if strings.EqualFold(a.name, name) {
+			if a.name == name {
 				argnum = j
 				break
 			}

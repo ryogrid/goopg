@@ -197,7 +197,7 @@ func validatePartitionKey(s *parser.CreateTableStmt, cols []catalog.Column, ctx 
 	// Build column lookup map.
 	colsByName := make(map[string]catalog.Column, len(cols))
 	for _, c := range cols {
-		colsByName[strings.ToLower(c.Name)] = c
+		colsByName[c.Name] = c
 	}
 
 	// System-column name set: single source of truth is isSystemColumn in
@@ -234,7 +234,7 @@ func validatePartitionKey(s *parser.CreateTableStmt, cols []catalog.Column, ctx 
 			continue
 		}
 
-		lower := strings.ToLower(colName)
+		lower := colName
 
 		// System column check.
 		if isSystemColumn(lower) {
@@ -267,6 +267,9 @@ func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, cols []c
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
+	}
+	if err := bindPartitionKey(ctx, pb, cols); err != nil {
+		return err
 	}
 	tbl := &catalog.Table{Columns: cols, DBOid: ctx.CurrentDatabaseOid, PartitionMethod: strings.ToUpper(pb.Method),
 		PartitionKey: pb.KeyCols, PartitionKeyExprs: pb.KeyExprs}
@@ -517,9 +520,9 @@ func partKeyHasIntegerType(parent *catalog.Table) bool {
 	if len(parent.PartitionKey) == 0 {
 		return false
 	}
-	keyCol := strings.ToLower(parent.PartitionKey[0])
+	keyCol := parent.PartitionKey[0]
 	for _, col := range parent.Columns {
-		if strings.ToLower(col.Name) == keyCol {
+		if col.Name == keyCol {
 			switch strings.ToLower(col.Type.Name) {
 			case "int", "int2", "int4", "int8", "integer", "bigint", "smallint":
 				return true
@@ -534,9 +537,9 @@ func partKeyFirstTypeName(parent *catalog.Table) string {
 	if len(parent.PartitionKey) == 0 {
 		return "unknown"
 	}
-	keyCol := strings.ToLower(parent.PartitionKey[0])
+	keyCol := parent.PartitionKey[0]
 	for _, col := range parent.Columns {
-		if strings.ToLower(col.Name) == keyCol {
+		if col.Name == keyCol {
 			switch strings.ToLower(col.Type.Name) {
 			case "int", "int4":
 				return "integer"
@@ -636,7 +639,7 @@ func funcExprContainsName(expr parser.Expr, funcName string) bool {
 // has_partition_attrs (postgres/src/backend/catalog/partition.c:255):
 // expression key via pull_varattnos (optimizer/util/var.c:296) + bms_overlap.
 func partitionKeyExprUsesColumn(e parser.Expr, colLower string) bool {
-	return anyColumnRef(reflect.ValueOf(e), func(c *parser.ColumnRef) bool { return strings.EqualFold(c.Column, colLower) })
+	return anyColumnRef(reflect.ValueOf(e), func(c *parser.ColumnRef) bool { return c.Column == colLower })
 }
 
 // partitionKeyUsesColumn reports whether tbl (a partitioned table) references
@@ -650,7 +653,7 @@ func (o *ddlOp) partitionKeyUsesColumn(tbl *catalog.Table, colLower string) bool
 		return false
 	}
 	for _, keyCol := range tbl.PartitionKey {
-		if strings.EqualFold(keyCol, colLower) {
+		if keyCol == colLower {
 			return true
 		}
 	}

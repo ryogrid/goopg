@@ -68,6 +68,9 @@ CREATE FOREIGN TABLE ev_remote PARTITION OF ev FOR VALUES IN ('there')
     SERVER sales_db OPTIONS (table_name 'ev_remote');
 ```
 
+[Sharding with `postgres_fdw`](postgres-fdw-sharding.md) explains how to divide a table over
+several servers this way.
+
 To remove everything: `DROP EXTENSION postgres_fdw CASCADE`. This drops servers,
 user mappings and foreign tables on goopg. The remote tables are not touched.
 
@@ -218,8 +221,7 @@ The text after `remote SQL command:` is the statement that failed on the remote 
 
 Results are the same as far as is known; most differences are about speed.
 
-- **More is computed by goopg.** Joins and aggregates are not done per partition when the
-  partitions are foreign tables. `UPDATE ... FROM` and `DELETE ... USING` are not sent
+- **More is computed by goopg.** `UPDATE ... FROM` and `DELETE ... USING` are not sent
   as a whole if they contain an outer join, a subquery or a view. Some constant
   expressions keep a condition local.
 - **`EXPLAIN VERBOSE`** can list more columns under `Output:` than PostgreSQL does. The
@@ -231,11 +233,6 @@ Results are the same as far as is known; most differences are about speed.
 - **`WITH` that changes data** runs to its end before the main statement starts.
 - **Text search** functions such as `to_tsvector` do not exist in goopg, and rows cannot be sorted by
   a user-defined operator class.
-- **`TRUNCATE`** of local and foreign tables in one statement truncates the foreign ones first.
-- **`ANALYZE`** of several tables runs in one transaction, and a column list does not
-  limit the work for a foreign table.
-- **User-defined operators** cannot be used in generated columns, index expressions and
-  predicates, statistics expressions and partition keys.
 - **Connections.** GSSAPI and OAuth logins are refused. Certificates with SHA-1
   signatures are rejected.
 
@@ -249,8 +246,4 @@ with a warning.
 The original `postgres_fdw` of PostgreSQL 18 can use goopg as its remote server. The
 quick start works unchanged on PostgreSQL, with the address of goopg in
 `CREATE SERVER`. A test compares scans, joins, writes, `COPY`, cursors, savepoints,
-errors and `IMPORT FOREIGN SCHEMA` with PostgreSQL as the remote server. One known
-difference matters for speed: `UPDATE` and `DELETE` with the condition `ctid = $1`,
-which `postgres_fdw` sends for each row when it cannot push down the whole statement,
-read the whole table in goopg (a `SELECT` with it does not). So do a `DELETE` by a key, and an `UPDATE` by anything
-but one key value.
+errors and `IMPORT FOREIGN SCHEMA` with PostgreSQL as the remote server.

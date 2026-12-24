@@ -52,6 +52,9 @@ type ModifyTree struct {
 	// foreign says that there are foreign members, and oldRow that they return
 	// copies of their rows.
 	foreign, oldRow bool
+	// Pruned says that List lacks members which initial pruning took out of the
+	// Append below. Only EXPLAIN has such a tree.
+	Pruned bool
 }
 
 func modifyTreeAt(n Node) *ModifyTree {
@@ -70,6 +73,21 @@ func (t *ModifyTree) Locked(child Node) *LockRows {
 	lr := *t.lock
 	lr.Child = child
 	return &lr
+}
+
+// Result is the projection of child, the plan of the statement, if PostgreSQL has a
+// Result for it above the Append of an inheritance tree, which is first.
+func (t *ModifyTree) Result(child Node) (proj *Project, first Node) {
+	lr := t.Locked(child)
+	if proj, first = lr.Projection(); proj == nil || !lr.NeedsResult(first, lr.PlanTargets(proj, nil)) {
+		return nil, nil
+	}
+	return proj, first
+}
+
+// Changes says that c is a column of one of the tables to change.
+func (t *ModifyTree) Changes(c RelOutput) bool {
+	return slices.ContainsFunc(t.List, func(m ModifyMember) bool { return c == leafOutput(m.Scan, c.Column) })
 }
 
 // Root is the target.
@@ -148,8 +166,7 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 		m = readThrough(in.tbl, m)
 		members[m.OID] = m
 		tree.foreign = true
-		t := withPartitionTriggers(cat, m)
-		tree.oldRow = tree.oldRow || op == ForeignUpdate || HasRowTrigger(t, catalog.TriggerBefore, "delete") || HasRowTrigger(t, catalog.TriggerAfter, "delete")
+		tree.oldRow = tree.oldRow || op == ForeignUpdate || HasRowTrigger(m, catalog.TriggerBefore, "delete") || HasRowTrigger(m, catalog.TriggerAfter, "delete")
 	}
 	root := &ForeignTarget{Op: op, Table: in.tbl, OldRow: -1, tree: tree}
 	node, ch, err := planForeignChange(root, in, cat, ps, scope)
@@ -228,7 +245,7 @@ func (t *ForeignTarget) setTreeReturned(ch *foreignChange) {
 		exprs = append(exprs, ch.checkQual)
 	}
 	if t.OldNewAt > 0 {
-		t.Returned[n] = ReturnedColumns(ch.outExprs, n, n, t.OldNewAt, t.Op == ForeignDelete)[n]
+		t.Returned[n] = ReturnedColumns(ch.outExprs, n, n, t.OldNewAt)[n]
 	}
 	for _, e := range exprs {
 		WalkExprHostScope(e, func(x Expr) {
@@ -424,7 +441,7 @@ func memberColumn(leaf *catalog.Table, c catalog.Column) int {
 	if c.Dropped {
 		return -1
 	}
-	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && strings.EqualFold(l.Name, c.Name) })
+	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && l.Name == c.Name })
 }
 
 // MemberColumns maps root's columns to leaf's, -1 if there is none.
@@ -460,41 +477,6 @@ func identity(n int) []int {
 	out := make([]int, n)
 	for i := range out {
 		out[i] = i
-	}
-	return out
-}
-
-// withPartitionTriggers returns tbl with the row-level triggers of the
-// partitioned tables above it. PostgreSQL has a copy of them on each partition
-// (CloneRowTriggersToPartition).
-func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Table {
-	im := inMemoryCat(cat)
-	if im == nil {
-		return tbl
-	}
-	out := tbl
-	oid := tbl.OID
-	for range 64 {
-		parentOID, ok := im.PartitionParentOf(oid)
-		if !ok {
-			break
-		}
-		parent, ok := im.LookupTableByOID(parentOID, catalog.NamespaceDBOid(tbl.DBOid))
-		if !ok {
-			break
-		}
-		for _, trig := range parent.Triggers {
-			if !trig.ForEachRow || slices.ContainsFunc(out.Triggers, func(t catalog.Trigger) bool { return t.Name == trig.Name }) {
-				continue
-			}
-			if out == tbl {
-				merged := *tbl
-				merged.Triggers = slices.Clone(tbl.Triggers)
-				out = &merged
-			}
-			out.Triggers = append(out.Triggers, trig)
-		}
-		oid = parentOID
 	}
 	return out
 }

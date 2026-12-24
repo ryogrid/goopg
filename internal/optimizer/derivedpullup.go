@@ -311,7 +311,7 @@ func expandPullupBodyStars(sub *parser.SelectStmt, cat catalog.Catalog) ([]parse
 		item := parser.FromExpr{Base: rv}
 		if conv, _, ok := cteAsDerivedItem(item, cat); ok {
 			item = conv
-		} else if e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; rv.Subquery == nil && rv.Schema == "" && e != nil {
+		} else if e := plannedCTEsOf(cat)[rv.Name]; rv.Subquery == nil && rv.Schema == "" && e != nil {
 			// A CTE that is not inlined here — a shared or MATERIALIZED one,
 			// or the worktable of an enclosing recursive CTE — reads as a
 			// CTE scan, whose `*` expands to the CTE's planned columns
@@ -396,7 +396,7 @@ func expandPullupBodyStars(sub *parser.SelectStmt, cat catalog.Catalog) ([]parse
 		want := pullupStarQualifier(t.Expr)
 		matched := false
 		for _, it := range items {
-			if want != "" && !strings.EqualFold(it.qual, want) {
+			if want != "" && it.qual != want {
 				continue
 			}
 			matched = true
@@ -800,7 +800,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 				// colnames do (addRangeTableEntryForSubquery).
 				name = c.columns[ti]
 			}
-			key := strings.ToLower(name)
+			key := name
 			if seen[key] {
 				return nil, nil, nil, false
 			}
@@ -881,7 +881,7 @@ func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level 
 			continue
 		}
 		for i, n := range r.names {
-			if strings.EqualFold(n, x.Column) {
+			if n == x.Column {
 				out = append(out, pulledDerivedRef(r.cols[i], x.Pos(), level))
 			}
 		}
@@ -890,7 +890,7 @@ func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level 
 }
 
 func (r *pulledDerivedRel) named(table, schema string) bool {
-	return strings.EqualFold(table, r.alias) && (schema == "" || schema == r.schema)
+	return table == r.alias && (schema == "" || schema == r.schema)
 }
 
 // pulledDerivedAliasMatches reports whether a qualifier names a pulled-up

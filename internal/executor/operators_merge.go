@@ -604,7 +604,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 
-	if err := checkPartitionConstraint(o.ctx, insertTbl, insertTbl.Columns, row, tbl); err != nil {
+	if err := checkRoutedRow(o.ctx, tbl, insertTbl, row); err != nil {
 		return err
 	}
 

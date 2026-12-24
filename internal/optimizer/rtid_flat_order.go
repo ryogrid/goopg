@@ -3,6 +3,7 @@ package optimizer
 import (
 	"reflect"
 	"sort"
+	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -85,7 +86,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			// A partitionwise join's Append stands for its two parent
 			// appendrels (apprelids): their RTEs stay in the range table
 			// although no plan node carries them (M0148-0001c3a9).
-			if so, ok := n.(*SetOp); ok {
+			if so, ok := n.(*SetOp); ok && !so.SubpartitionMerge {
 				for _, par := range so.PartitionwiseParents {
 					if par != nil && par.RTID != 0 {
 						own = append(own, par.RTID)
@@ -198,6 +199,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	}
 	ids, subs := collectLevel(root)
 	place(ids)
+	switch root.(type) {
+	case *Update, *Delete:
+		// The WHERE clause is resolved before SET and RETURNING, but planned after.
+		placeSubplans(NodeSubplans(root))
+	}
 	placeSubplans(subs)
 
 	remap := make(map[int32]int32, len(order))
@@ -215,6 +221,21 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 					r.RTID = nw
 				}
 				foreignDone[r] = true
+			}
+			if _, agg := fs.Grouping(); agg != nil {
+				// What it groups is not in the plan.
+				for _, leaf := range RecheckLeaves(agg.Child) {
+					in, ok := leaf.(*ForeignScan)
+					if !ok {
+						continue
+					}
+					for _, r := range in.BaseRels() {
+						if nw, ok := remap[r.RTID]; ok && r != fs && !foreignDone[r] {
+							r.RTID = nw
+						}
+						foreignDone[r] = true
+					}
+				}
 			}
 			if fs.localJoin != nil {
 				// Its scans are of the same relations.
@@ -295,11 +316,26 @@ func rtidField(n Node) reflect.Value {
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return reflect.Value{}
 	}
-	f := v.Elem().FieldByName("RTID")
-	if !f.IsValid() || f.Kind() != reflect.Int32 || !f.CanSet() {
+	at := rtidFieldOf(v.Type().Elem())
+	if at < 0 {
 		return reflect.Value{}
 	}
-	return f
+	return v.Elem().Field(at)
+}
+
+var rtidFields sync.Map // of reflect.Type
+
+// rtidFieldOf is the number of the field RTID of a node type, or -1.
+func rtidFieldOf(t reflect.Type) int {
+	if at, ok := rtidFields.Load(t); ok {
+		return at.(int)
+	}
+	at := -1
+	if f, ok := t.FieldByName("RTID"); ok && len(f.Index) == 1 && f.Type.Kind() == reflect.Int32 {
+		at = f.Index[0]
+	}
+	rtidFields.Store(t, at)
+	return at
 }
 
 func nodeRTID(n Node) int32 {

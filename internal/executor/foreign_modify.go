@@ -3,7 +3,6 @@ package executor
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -446,7 +445,7 @@ func (o *foreignChangeOp) Open(ctx *Context) error {
 func (o *foreignChangeOp) setUpdatedColumns() {
 	o.updCols = map[string]bool{}
 	for _, i := range o.target.UpdatedColumns {
-		o.updCols[strings.ToLower(o.target.Table.Columns[i].Name)] = true
+		o.updCols[o.target.Table.Columns[i].Name] = true
 	}
 }
 

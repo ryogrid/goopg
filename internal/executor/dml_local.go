@@ -91,6 +91,12 @@ func (m *dmlMember) referenced(ctx *Context) bool {
 	return *m.refs
 }
 
+// rowRead says whether event reads the columns of the rows of m, apart from what the
+// statement itself does with them.
+func (m *dmlMember) rowRead(ctx *Context, event string) bool {
+	return tableHasTrigger(m.tbl, "before", event, true) || tableHasTrigger(m.tbl, "after", event, true) || m.referenced(ctx)
+}
+
 // toTarget returns row in the column order of the target.
 func (m *dmlMember) toTarget(ctx *Context, row Row) (Row, error) {
 	if len(m.virtual) == 0 {
@@ -142,7 +148,7 @@ func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Ex
 
 // lockTargetMembers locks what the Update, Delete or Merge n changes besides its
 // target, which is locked.
-func lockTargetMembers(ctx *Context, n optimizer.Node) error {
+func lockTargetMembers(ctx *Context, n optimizer.Node, pruned map[uint32]bool) error {
 	var target *catalog.Table
 	var only bool
 	var cond optimizer.Expr
@@ -161,7 +167,7 @@ func lockTargetMembers(ctx *Context, n optimizer.Node) error {
 		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
 	}
 	if t := treeOf(n); t != nil {
-		for _, tbl := range localMembers(t) {
+		for _, tbl := range localMembers(t, pruned) {
 			if err := lockTargetMember(ctx, target, tbl); err != nil {
 				return err
 			}
@@ -500,7 +506,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			return false, err
 		}
 		newRow = ret
-		if err := computeStoredGenerated(ctx, m.tbl, m.cols, newRow); err != nil {
+		if err := m.computeGenerated(ctx, newRow); err != nil {
 			return false, err
 		}
 		otherColumns = true
@@ -639,7 +645,30 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row, at storage.ItemPo
 		}
 		return row, nil
 	}
-	return row, computeStoredGenerated(ctx, m.tbl, m.cols, row)
+	return row, m.computeGenerated(ctx, row)
+}
+
+// computeGenerated is computeStoredGenerated for a row that may have out-of-line
+// values.
+func (m *dmlMember) computeGenerated(ctx *Context, row Row) error {
+	if !needsDetoast(row) {
+		return computeStoredGenerated(ctx, m.tbl, m.cols, row)
+	}
+	generated := func(c catalog.Column) bool { return c.GeneratedExpr != "" }
+	if !slices.ContainsFunc(m.cols, generated) {
+		return nil
+	}
+	full, err := m.detoasted(ctx, row)
+	if err != nil {
+		return err
+	}
+	err = computeStoredGenerated(ctx, m.tbl, m.cols, full)
+	for i, c := range m.cols {
+		if generated(c) {
+			row[i] = full[i]
+		}
+	}
+	return err
 }
 
 // leaves returns the other partition that newRow belongs to, and the row in its
@@ -733,14 +762,14 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		// RETURNING.
 		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, oldParent, o.tree.in(dst, joined)))
 	}
-	if tableHasTrigger(dst, "before", "insert", true) {
-		ret, ok, err := fireTriggers(ctx, dst, "before", "insert", nil, row)
-		if err != nil || !ok {
-			return err
-		}
-		row = ret
+	row, ok, err := beforeInsertInPartition(ctx, dst, row, o.route.flush)
+	if err != nil || !ok {
+		return err
 	}
 	if err := computeStoredGenerated(ctx, dst, dst.Columns, row); err != nil {
+		return err
+	}
+	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
 	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
@@ -940,16 +969,6 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			if err := queueAfterRowEvent(ctx, m.tbl, "delete", row, nil, nil, action); err != nil {
 				return false, err
 			}
-			if m.partition {
-				// Until partitions have copies of their parent's triggers (P14-5).
-				old, err := m.toTarget(ctx, row)
-				if err != nil {
-					return false, err
-				}
-				if err := queueAfterRowTriggers(ctx, o.plan.Table, "delete", old, nil, nil); err != nil {
-					return false, err
-				}
-			}
 			break
 		}
 		latest, gone, err := o.merge.settleRow(t, "deleted")
@@ -1002,6 +1021,7 @@ func (o *deleteOp) deleteLocal() error {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
 	if o.tree != nil {
+		o.tree.byPlace = len(o.plan.Returning) == 0
 		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
 			return o.deleted(tbl, at, row, from)
 		})
@@ -1038,7 +1058,7 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	if err != nil || s == nil {
 		return false, err
 	}
-	old, err := tup.MarshalBinary()
+	old, err := loggedOldTuple(t.ctx, t.rel, t.cols, tup)
 	if err == nil {
 		if moved {
 			err = stampMovedPartitionOldTuple(t.ctx, s.Page(), t.ptr.Offset)

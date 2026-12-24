@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"os"
-	"strings"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -352,7 +351,7 @@ func existsToAny(ex *ExistsExpr, hostRow Schema) *InExpr {
 	// an in-range index pointing at the wrong column is the silent case.
 	baseSchema := base.Output()
 	if subCol.Index < 0 || subCol.Index >= len(baseSchema) ||
-		!strings.EqualFold(baseSchema[subCol.Index].Name, subCol.Name) {
+		baseSchema[subCol.Index].Name != subCol.Name {
 		return nil
 	}
 
@@ -466,7 +465,7 @@ func resolveHostColumnIdx(hostRow Schema, name string, idx int, srcIdx int16) (i
 	// Exact hit at the recorded index, confirmed by name and (when the
 	// binder recorded one) by FROM-binding identity.
 	if idx >= 0 && idx < len(hostRow) &&
-		strings.EqualFold(hostRow[idx].Name, name) &&
+		hostRow[idx].Name == name &&
 		(srcIdx == 0 || hostRow[idx].SourceTableIdx == srcIdx) {
 		return idx, true
 	}
@@ -474,7 +473,7 @@ func resolveHostColumnIdx(hostRow Schema, name string, idx int, srcIdx int16) (i
 	if srcIdx != 0 {
 		found, n := -1, 0
 		for i, c := range hostRow {
-			if strings.EqualFold(c.Name, name) && c.SourceTableIdx == srcIdx {
+			if c.Name == name && c.SourceTableIdx == srcIdx {
 				found, n = i, n+1
 			}
 		}
@@ -485,7 +484,7 @@ func resolveHostColumnIdx(hostRow Schema, name string, idx int, srcIdx int16) (i
 	}
 	found, n := -1, 0
 	for i, c := range hostRow {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			found, n = i, n+1
 		}
 	}

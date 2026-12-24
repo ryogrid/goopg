@@ -1,0 +1,18 @@
+create schema an; set search_path=an;
+create table t(a int, b int, c text); insert into t select i, i%5, 'x' from generate_series(1,1000) i;
+analyze t(b); select attname,n_distinct from pg_stats where schemaname='an' and tablename='t' order by 1;
+analyze t; insert into t select 5000, i, 'y'||i from generate_series(1,1000) i;
+analyze t(c); select attname,n_distinct from pg_stats where schemaname='an' and tablename='t' order by 1;
+select reltuples from pg_class where oid='t'::regclass;
+begin; analyze t; rollback; select attname,n_distinct from pg_stats where schemaname='an' and tablename='t' order by 1;
+vacuum (analyze) t(a); select attname,n_distinct from pg_stats where schemaname='an' and tablename='t' order by 1;
+create table p(a int, b int) partition by range(a); create table p1 partition of p for values from (0) to (10); create table p2 partition of p for values from (10) to (20); insert into p select i, i from generate_series(0,19) i;
+analyze p(b); select tablename,attname,inherited,n_distinct from pg_stats where schemaname='an' and tablename like 'p%' order by 1,2,3;
+create table bad(a int); create function f(int) returns int language plpgsql immutable as $$begin if $1=3 then raise exception 'boom'; end if; return $1; end$$;
+create table z1(a int); insert into z1 select generate_series(1,10); create table z2(a int); create index on z2(f(a)); 
+analyze z1, z2(nosuch); select count(*) from pg_stats where tablename='z1';
+analyze z1, z2; select count(*) from pg_stats where tablename='z1';
+create function g() returns void language plpgsql as $$begin analyze z1, t; end$$; select g();
+vacuum nosuch; analyze nosuch;
+begin; vacuum t; rollback;
+drop table t,p,z1,z2,bad; drop function f; drop function g; drop schema an;

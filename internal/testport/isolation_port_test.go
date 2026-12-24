@@ -1088,10 +1088,7 @@ func TestPort_IsolationVacuumNoCleanupLock(t *testing.T) {
 // (a) block on the partition-tree AccessExclusiveLock acquired top-down and
 // (b) keep the dropped index's pg_class row + the dropper's lock visible to a
 // third observing session's `pg_locks JOIN pg_class` until the dropping
-// transaction commits. The latter is the transactional-DDL visibility piece:
-// execDropIndex defers the catalog/relfile/WAL removal of a non-CONCURRENTLY
-// DROP INDEX issued inside an explicit transaction to COMMIT
-// (ApplyPendingIndexDrops), so the index stays in the shared catalog meanwhile.
+// transaction commits.
 // Byte-identical to PG 18.3 (design 0118-0074).
 func TestPort_IsolationPartitionDropIndexLocking(t *testing.T) {
 	root := repoRoot(t)

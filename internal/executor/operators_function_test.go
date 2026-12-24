@@ -310,69 +310,32 @@ func runRoutineDDLInSession(t *testing.T, ctx *Context, sql string, cat catalog.
 	}
 }
 
-// TestExecDropProcedureDeferredToCommit pins the loop #74 unification: DROP
-// PROCEDURE inside an explicit transaction defers its registry removal to
-// COMMIT exactly like DROP FUNCTION (M0118-0009 `stats`) — the procedure
-// stays resolvable until ApplyDeferredRoutineDrops runs, which is the single
-// chokepoint that also WAL-logs the removal (never invoked on ROLLBACK).
-func TestExecDropProcedureDeferredToCommit(t *testing.T) {
+// DROP PROCEDURE in a transaction block takes the procedure away at once from
+// its own transaction, and ROLLBACK brings it back. (That other sessions keep
+// it until the commit is in TestPort_UncommittedDDLIsHidden.)
+func TestExecDropProcedureInTransaction(t *testing.T) {
 	cat := catalog.NewInMemory()
-	if err := runRoutineDDL(t,
-		`CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`,
-		cat); err != nil {
+	if err := runRoutineDDL(t, `CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`, cat); err != nil {
 		t.Fatal(err)
 	}
-
 	sess := NewBasicSession()
 	sess.BeginExplicitTransaction(transam.Transaction{}, transam.Snapshot{})
 	ctx := NewContext()
 	ctx.Catalog = cat
 	ctx.Session = sess
-
 	if err := runRoutineDDLInSession(t, ctx, `DROP PROCEDURE p(int)`, cat); err != nil {
-		t.Fatalf("DROP PROCEDURE (deferred): %v", err)
-	}
-
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); !ok {
-		t.Fatal("procedure must remain resolvable/callable until COMMIT")
-	}
-
-	ApplyDeferredRoutineDrops(ctx, sess)
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); ok {
-		t.Fatal("procedure must be removed after ApplyDeferredRoutineDrops (COMMIT)")
-	}
-}
-
-// TestExecDropProcedureRollbackLeavesEntry confirms the ROLLBACK side of the
-// same unification: discarding the deferred entry (TakeDeferredRoutineDrops,
-// as done by operators_tx.go execRollback / dispatch.go's simple-query
-// TxRollback / EndExplicitTransaction) never touches the registry, so the
-// procedure survives — unlike the pre-loop-#74 immediate-mutation design,
-// which needed a separate rollback-undo (AddPendingRoutineDrop/Create) to
-// achieve the same outcome.
-func TestExecDropProcedureRollbackLeavesEntry(t *testing.T) {
-	cat := catalog.NewInMemory()
-	if err := runRoutineDDL(t,
-		`CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`,
-		cat); err != nil {
 		t.Fatal(err)
 	}
-
-	sess := NewBasicSession()
-	sess.BeginExplicitTransaction(transam.Transaction{}, transam.Snapshot{})
-	ctx := NewContext()
-	ctx.Catalog = cat
-	ctx.Session = sess
-
-	if err := runRoutineDDLInSession(t, ctx, `DROP PROCEDURE p(int)`, cat); err != nil {
-		t.Fatalf("DROP PROCEDURE (deferred): %v", err)
+	has := func() bool {
+		_, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}})
+		return ok
 	}
-
-	sess.TakeDeferredRoutineDrops() // ROLLBACK: discard without applying
-	sess.EndExplicitTransaction()
-
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); !ok {
-		t.Fatal("procedure must survive ROLLBACK — the registry was never mutated")
+	if has() {
+		t.Error("the procedure is there after DROP PROCEDURE")
+	}
+	ProcessRollbackUndos(ctx, sess)
+	if !has() {
+		t.Error("the procedure is gone after ROLLBACK")
 	}
 }
 

@@ -70,7 +70,11 @@ func unknownLitCoercion(t *optimizer.BinaryOp, flags uint8) (Datum, DatumKind, b
 	if flags&2 != 0 {
 		litExpr, other = t.Right, t.Left
 	}
-	lit := litExpr.(*optimizer.StringConst).Value
+	sc, ok := litExpr.(*optimizer.StringConst)
+	if !ok { // an untyped parameter
+		return Datum{}, 0, false
+	}
+	lit := sc.Value
 	if looksLikePgLSN(lit) {
 		return Datum{}, 0, false
 	}

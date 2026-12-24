@@ -283,7 +283,7 @@ func buildPGConstraintRowForTableCheck(tbl *catalog.Table, nc catalog.NamedCheck
 func buildPGConstraintRowForNotNull(tbl *catalog.Table, nc catalog.NamedNotNullConstraint) (Row, error) {
 	var colOrd int16
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, nc.ColName) {
+		if col.Name == nc.ColName {
 			colOrd = int16(i + 1)
 			break
 		}
@@ -367,7 +367,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 			}
 			ord, found := int16(0), false
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, colName) {
+				if col.Name == colName {
 					ord = int16(i + 1)
 					found = true
 					break
@@ -451,7 +451,7 @@ func buildPGConstraintRowForExclude(tbl *catalog.Table, idx *catalog.Index) (Row
 			}
 			ord, found := int16(0), false
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, colName) {
+				if col.Name == colName {
 					ord = int16(i + 1)
 					found = true
 					break
@@ -710,7 +710,7 @@ func resolveFKCatalogKeys(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKe
 
 	attnum := func(t *catalog.Table, name string) (int16, bool) {
 		for i, col := range t.Columns {
-			if strings.EqualFold(col.Name, name) {
+			if col.Name == name {
 				return int16(i + 1), true
 			}
 		}

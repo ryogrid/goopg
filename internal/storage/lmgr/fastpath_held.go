@@ -169,6 +169,10 @@ func (lm *LockManager) beginStrongLocked(t LockTag, st *lockState, m Mode) (end 
 // transaction has begun to change a relation.
 func (lm *LockManager) ExclusiveEpoch() uint64 { return lm.exclusiveEpoch.Load() }
 
+// CatalogChanged moves ExclusiveEpoch: a transaction has changed relations, or
+// its changes have become visible, whatever locks it holds.
+func (lm *LockManager) CatalogChanged() { lm.exclusiveEpoch.Add(1) }
+
 // noteExclusiveLocked counts the grant or release of the modes in mask. It has
 // to run before a release becomes visible to a fast-path locker.
 func (lm *LockManager) noteExclusiveLocked(mask Mask) {

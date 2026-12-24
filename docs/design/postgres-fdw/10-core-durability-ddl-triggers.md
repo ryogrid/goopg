@@ -183,6 +183,9 @@ The pg_namespace heap has the true name.
 
 **As built (P14-3).** Schemas (kind 1) are exact. Sequences of serial and identity columns are found by the OID of table and column, not by name, which also covers their part of kind 5. Two types of the same name in two schemas are still one (kind 4).
 
+**As built (P14-12).** Columns, fields, constraints, indexes, triggers, aliases, CTEs, windows, cursors, enum labels, sequences and PL/pgSQL variables (kinds 2 and 3) are compared with `==`; there is no helper. `quotedNames` and `explainIdent` quote where PostgreSQL does.
+`TestNoCaseFoldingOfIdentifiers` finds the usual ways to fold such a name again. Names of types, functions, aggregates and roles still fold (kinds 4 and 5).
+
 **Risk.** A place that relied on folding because a *caller* builds a name in upper case (virtual catalogs, `"char"` types, information_schema, internal SQL). Therefore after each kind: the whole regress runner against the pinned results, not picked cases,
 and `rg` for the removed helper. A vet-style test `TestNoCaseFoldingOfIdentifiers` lists the remaining allowed files and fails for new ones.
 
@@ -224,25 +227,22 @@ transaction, and the remote session already gets `???` as the type name. ALTER T
 
 **PostgreSQL.** Catalog rows are MVCC; `systable_beginscan` reads with a catalog snapshot, `AcceptInvalidationMessages` runs at lock time.
 
-**The real fix** is smaller than a versioned catalog, because the locks allow only one uncommitted writer for an object: keep the *before-image*. The journal already computes (map, key, old, new) for every change of a transaction.
-- `inMemoryState` gets `uncommitted map[entryRef]beforeImage{xid, old any, had bool}`; the journal adds an entry at the first change of a key and removes it at commit or abort. Later changes of the same transaction keep the first image.
-- Every session reads through a view that knows its top-level XID, as DDL statements already do with `WithUndo`. A lookup that hits an entry with another XID returns the before-image; the usual case costs one test of an atomic counter ("no uncommitted DDL anywhere").
-- `*catalog.Table` and other pointers are changed in place in about 66 assignments; these must become copy-on-write (`im.MutateTable(oid, func(*Table))`), otherwise the before-image changes too. This is most of the work.
-- Commit publishes under one lock, so that another session sees all or nothing.
+**The fix** is smaller than a versioned catalog, because the locks allow only one uncommitted writer for an object: keep the *image*, what was there before. As built (`catalog/uncommitted.go`):
+- The undo journal already compares the registries before and after each change of a DDL statement. The same comparison gives, for each registry entry and each object changed in place, the image of the first change of the transaction. It stays until the transaction ends (`transam.Manager.AtEnd`), also
+  through PREPARE TRANSACTION.
+- While there are images, the handle of another session reads a *view*: a copy of the state in which the registries with a change are copied and the images put in place of the changes. Views are cached per session group and remade after a change. A handle chooses its state when it takes the lock for
+  reading, so all users of the maps stay as they are; without uncommitted DDL this costs one test of an atomic counter. The first plan of this section was a look for an image at every lookup, and `MutateTable` for the 66 places that change a table in place. That would have touched each of
+  the 420 accesses, and one forgotten would have been a silent error.
+- A commit publishes under the lock, so another session sees all or nothing.
+- It covers all registries of the catalog, the routines and the publications at once (P14-9 and P14-18).
+- The five lists that delayed a change to the commit (DROP INDEX, TABLE and FUNCTION, ATTACH PARTITION, [NO] INHERIT) are gone. The own transaction did not see its own change with them.
+- *Plan cache.* A session with uncommitted DDL has its own fingerprint in the cache. Every change of what a session sees moves the epoch of the plans (`PlansOutdated`): the DDL statement, the commit, abort and ROLLBACK TO. `LockPlan` plans again when the epoch has moved since planning.
 
-- *Plan cache.* `s.pc` (`postmaster/plancache.go`) is shared by all sessions, and `Invalidate` runs at the end of the DDL *statement* (`dispatch.go:3738`, `dispatch_extended.go:666`), not at commit. Today that works, since everybody sees the change at once. With before-images another
-  session would put a plan of the old state into the cache after that, and use it after the commit. So: a session with uncommitted DDL neither reads nor fills the cache (a flag at its first journal entry), and commit, abort and ROLLBACK TO clear it *after* publishing. `Put` compares a
-  catalog generation taken before planning, or a plan made across the commit slips in. Prepared statements keep the same generation. Test: B runs `SELECT *` four times before, during and after A's transaction with DROP or ADD COLUMN, for commit and rollback.
-
-Size: about 60 registries, 420 direct accesses to the six largest maps, plus ALTER TABLE's lock level (`AlterTableGetLockLevel`). XL as a whole (3000 to 5000 lines), but it can be done by registry, each step complete.
-
-**Smallest correct step (P14-9):** the mechanism with the four type registries (enum, composite, domain, range) and `MutateTable` for column lists. It hides CREATE and DROP TYPE, ADD, DROP and ALTER COLUMN, and removes line 3199 as far as the type name; that line also lacks
-`CONTEXT: importing foreign table "t5"`, which belongs to the error context of document 11 (P15-11). Not chosen: delaying the drop to the commit as `SetTablePendingDropXID` does for tables. The own transaction must not see the type any more, which the script requires.
-Then tables and indexes, functions, schemas, roles and ACLs, in that order (P14-18).
+**Differences that remain.** Two transactions that change the same object without a common lock, or create the same name: PostgreSQL waits for the first one, goopg fails at once ("tuple concurrently updated", "already exists").
 
 **CREATE ROLE and ROLLBACK.** `postmaster/role_ddl.go:107` uses `s.cfg.Catalog`, not the session's view, so the journal does not see it; the role remains. Credentials and `registerRole` are a second copy. Move the statement to `ddlOp` and derive the credential from the catalog (S, P14-8).
 
-**Risk.** Visibility of a before-image to code that needs the newest state: unique names (PostgreSQL waits on the unique index, then 23505; goopg must wait on the writer's XID), DROP of an object that another session is creating, autovacuum. Isolation tests with DDL cover most of it.
+**Tests.** `TestPort_UncommittedDDLIsHidden` (about 85 commands, two sessions, commit, rollback and savepoint), `TestPort_UncommittedDDLSessions` (plans, PREPARE TRANSACTION), `catalog/uncommitted_test.go`, and the isolation tests with DDL.
 
 ## 9. Triggers
 
@@ -272,8 +272,10 @@ have it (`suppress_redundant_updates_trigger`, `tsvector_update_trigger`), firin
 as text in a tree that PostgreSQL can read and that raises an error with the text when it fires there; the text is the source text where goopg cannot deparse. ALTER TABLE renumbers `tgattr` and `tgqual`; DROP COLUMN (2BP01, or CASCADE) and ALTER COLUMN TYPE (0A000) look for triggers. A running standby
 reads pg_trigger again after DDL of the primary. Functions that PostgreSQL made are loaded at start too, not only by a standby; without that no trigger of such a cluster could fire. goopg writes no pg_depend rows for triggers.
 
-**Upgrade.** Clusters of 79d9d5008 have no pg_trigger rows and nothing to convert. But a cluster written between P14-4 and P14-5 has parent triggers without clones. P14-5 therefore creates missing clones at load: for each row trigger of a partitioned table that is not internal and each partition without a row with
-that `tgparentid`, in the first transaction after recovery (not on a standby, where they are added in memory only). A name that is taken on the partition gives a WARNING and no clone.
+Not done: copies for directories of an older version (no upgrade work).
+
+**As built (P14-5), row triggers.** `executor/row_trigger_clones.go`. CREATE OR REPLACE TRIGGER and ALTER TRIGGER ... RENAME exist. The WHEN condition is checked as `CreateTriggerFiringOn` does: PostgreSQL crashes on a stored condition that reads a row which the event does not have. ATTACH ... DEFAULT did not
+copy indexes and foreign keys; it does now. Firing a statement trigger with REFERENCING raises 0A000 until P14-17.
 **Risk.** Trigger order: by name among the leaf's triggers; the clone has the parent's name, so the order changes only where goopg fired parent triggers separately. Deferred triggers keep the leaf's OID. pg_dump must not dump clones (`tgparentid <> 0`).
 **Tests.** Matrix of operation × through parent or leaf × created before, after, attached, detached, two levels; regress `triggers`; upstream lines of foreign partitions unchanged.
 
@@ -314,8 +316,10 @@ UPDATE, DELETE and MERGE lock the members that the condition does not exclude an
 the levels above them (`lockTargetMembers`), a routed row its partition and the
 levels above (`lockRoutingPathPartitions`), row marks take RowShareLock, and
 checks of foreign keys RowShareLock on the tables they read (`lockForRICheck`).
-VACUUM relies on it when it cuts off the end of a table. Differences: SELECT does
-not exclude partitions, so it locks (and reads) all; a cascade locks all
+VACUUM relies on it when it cuts off the end of a table. A partition that
+pruning at the start of execution leaves out is not locked (`prunedPartitions`):
+the plan of a prepared statement is generic here from its first execution, where
+PostgreSQL makes custom plans, which do not contain it. Differences: a cascade locks all
 partitions of the referencing table; a child that was taken out of an inheritance
 tree while the statement waited for it is not changed any more.
 
@@ -327,6 +331,10 @@ Change: always add all columns, typed NULLs without a row; also for statement tr
 **System columns.** `xmin`, `xmax`, `cmin`, `cmax` give 42703 on every table. Only `ctid` and `tableoid` exist (`optimizer/ctidcolumn.go`). Change: extend `wrapWithCtid`/`statementCtidNeed` to a set of system columns: the need is computed per statement, the scan appends the wanted ones from the tuple header.
 Values as `heap_getsysattr` (access/common/heaptuple.c): xmin and xmax raw (also multixact), cmin and cmax the raw command id. Index-only scans are not possible with them; `heapSystemColumnNames` (`pathindexonly.go:176`) has the list. NULL on the nullable side, by the mechanism that P16-6 makes for `tableoid`. RETURNING reads the new version's header.
 Also refuse them as column names (42701 `column name "xmin" conflicts with a system column name`).
+
+**As built.** Scans append only `ctid` and `tableoid`, as before. `xmin`, `xmax`, `cmin` and `cmax` are the internal function `__goopg_tuple_header(tableoid, ctid)`, which reads the header of that version again (`optimizer/ctidcolumn.go`, `executor/header_column.go`).
+So joins, locks and rechecks carry nothing new, and a statement without them pays nothing; one that reads them pins the page once more for each row and column. INSERT ... ON CONFLICT DO UPDATE locks the new version as PostgreSQL does, so that `xmax = 0` tells an inserted row from an updated one.
+Differences that stay: every statement counts as a command id; `DISTINCT ON (cmin)` is refused; the catalogs that goopg makes up in memory have no `xmin` (0A000); a pushed join computes the header columns locally; WHEN of a trigger knows only `tableoid`.
 
 **RETURNING WITH.** `grammar/pg_grammar.y:4088`: add `returning_with_clause`, `returning_options`, `returning_option_kind` (gram.y:12377). `resolveReturning` (`optimizer/returning_oldnew.go:30`) has the names `old` and `new` built in; pass them from the parse node. `transformReturningClause` (analyze.c:2645):
 42601 `OLD cannot be specified multiple times`; 42712 for a name that is in use; if renamed, `old.x` is a missing FROM entry (42P01). If a table is called `old`, the default name is not added. INSERT, UPDATE, DELETE, MERGE and ON CONFLICT share the rule.
@@ -724,6 +732,16 @@ The owner check and the statement share the result of the lookup (`ddlOp.foundRo
 
 A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
 
+## 25. Page locks of scans
+
+A sequential or bitmap heap scan holds the content lock of a page only while it looks for the visible tuples (`executor/scan_pagemode.go`, the counterpart of `heap_prepare_pagescan` and `BitmapHeapScanNextBlock`). It notes offset, length and attribute count of each tuple that its snapshot sees, releases the lock, keeps the pin, and decodes the rows one by one from the page. A lock that is held while a row is returned is held for as long as the plan above takes, and a statement that reads the page again waits for itself as soon as a writer queues between the two.
+
+Without the lock only what the pin protects may be read: the body of a tuple, since pruning needs the cleanup lock. xmin, xmax and the infomask can change, so whatever depends on them is decided under the lock: visibility, the conflicts of SERIALIZABLE, and which hint bits are missing. The snapshot and the command id are those that the scan was opened with, not the current ones of the context, which a function in the statement can have moved. On a page marked all-visible the tuples are not tested, except on a standby. Hint bits are set for the whole page at once, under the exclusive lock.
+
+Index scans, index-only scans and TID scans fetch one tuple under the lock and evaluate nothing while they hold it.
+
+A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.
@@ -739,7 +757,7 @@ Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upst
 | P14-6 | ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6) | – | M | `catalog/catalog.go`, `acl_restore.go`, `initdb/acl_reload.go`, callers in §6 | template and clone, before and after a restart | TODO: template and clone share ACLs |
 | P14-7 | Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10) | c: P14-1 | S + M + M | `parser/analyzer/analyzer.go`, `optimizer/planner.go`, `epqplan.go`, `executor/operators_lockrows.go`, `epq.go` | texts against PostgreSQL; two-session specs per node kind | TODO: FOR UPDATE over aggregates or UNION; "short read" (stale) |
 | P14-8 | Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8) | P14-4 | M | new `executor/sys_pg_{description,default_acl,parameter_acl,language}.go`, `sys_pg_rewrite.go`, `postmaster/role_ddl.go` | parity test extended | none |
-| P14-9 | Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8) | P14-20, P14-2 | L | `catalog/undo_journal.go`, `catalog.go`, `executor/ddl_catalog_undo.go`, `operators_ddl.go` | two-session script of the kinds covered; plan cache with two sessions; race gate | Up 3199 (with P15-11 for its CONTEXT) |
+| P14-9 | Images of uncommitted changes, views for the other sessions; plan cache; lock levels of ALTER TABLE (§8) | P14-20, P14-2 | L | `catalog/undo_journal.go`, `catalog.go`, `executor/ddl_catalog_undo.go`, `operators_ddl.go` | two-session script of the kinds covered; plan cache with two sessions; race gate | Up 3199 (with P15-11 for its CONTEXT) |
 | P14-10 | OLD/NEW without a row; `RETURNING WITH` (§11) | – | S + S | `executor/plpgsql_runtime.go`, `grammar/pg_grammar.y`, `optimizer/returning_oldnew.go` | statements of §11; regress `returning`, `triggers` | TODO: OLD/NEW, RETURNING WITH |
 | P14-11 | System columns (§11) | P16-6 | M | `optimizer/ctidcolumn.go`, `planner.go`, `pathindexonly.go`, scan operators | values against PostgreSQL in savepoints, combo ids, multixacts; plan gates | TODO: `xmax` |
 | P14-12 | Column names exact, then aliases, CTEs, windows (§5.2, 5.3) | merge of M0149 | L | `catalog`, `optimizer/planner.go`, `parser/analyzer`, `executor/operators_ddl.go`, `copy.go`, `plpgsql_runtime.go` | all of regress; `n` and `"N"` in every statement kind | TODO: columns that differ in case |
@@ -747,7 +765,7 @@ Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upst
 | P14-15 | Data-modifying WITH row by row, EXPLAIN as CTE (§12) | P14-1, P16-11 | M | `executor/operators_cte_dml.go`, `operators_storage.go`, `operators_merge.go`, `operators_explain.go` | upstream statements on local tables; regress `with` | Up 3838, 3847, 3856 (`cteorder`); reason `cte` of 1613, 4155 (`output` stays) |
 | P14-16 | Types, functions, roles and the other names exact, types by schema (§5.4, 5.5) | P14-12, P15-2 | L | `catalog/catalog.go`, `routines.go`, `pubsub.go`, `executor` | all of regress | Up 1310, 1311 (`typeschema`) as far as they need the type's schema |
 | P14-17 | Transition tables for statement triggers (§9) | P14-5 | M | `executor/operators_trigger.go`, `after_trigger.go`, `plpgsql_runtime.go` | regress `triggers` | none |
-| P14-18 | Before-images for the remaining registries, one commit each (§8) | P14-9 | XL | `catalog`, all users of the maps | two-session script, 23 of 23; isolation family | TODO: DDL seen before commit |
+| P14-18 | The remaining registries (§8; done with P14-9) | P14-9 | XL | `catalog`, all users of the maps | two-session script, 23 of 23; isolation family | TODO: DDL seen before commit |
 | P14-19 | View and expression deparser over the query tree (§14) | P15-2, P14-16 | L | `executor/viewdef_deparse.go`, `expr.go`, `internal/nodes` | round trips; regress `create_view`, `rules` | TODO: pg_get_viewdef |
 
 P14-14 is merged into P16-11 (document 12); §13 is part of its specification. With it go reason `epq` of up 1557, 1600, 1621, 1630, the change of 713, 718, 728, 733 to `join`, and the TODO entry about the join in EXPLAIN. P14-7b, c come before it.

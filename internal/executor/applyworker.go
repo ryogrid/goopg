@@ -675,7 +675,7 @@ func remoteUpdatedColumns(cols []catalog.Column, unchanged, missing []bool) map[
 		if (i < len(unchanged) && unchanged[i]) || (i < len(missing) && missing[i]) {
 			continue
 		}
-		out[strings.ToLower(c.Name)] = true
+		out[c.Name] = true
 	}
 	return out
 }
@@ -696,7 +696,7 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 	if len(m.OldTuple) == 0 {
 		return nil
 	}
-	keyRow, _, _, err := r.decodeTuple(m.OldTuple)
+	keyRow, err := r.decodeOldTuple(m.OldTuple)
 	if err != nil {
 		return fmt.Errorf("applyworker: decode delete old-tuple for %q: %w", r.local.Name, err)
 	}
@@ -777,7 +777,7 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 		// become NullDatum wildcards in the key — those columns
 		// never exist on the publisher side so they can't
 		// participate in row-locator matching.
-		oldKeyRow, _, _, err = r.decodeTuple(m.OldTuple)
+		oldKeyRow, err = r.decodeOldTuple(m.OldTuple)
 		if err != nil {
 			return fmt.Errorf("applyworker: decode update old-tuple for %q: %w", r.local.Name, err)
 		}
@@ -1148,14 +1148,36 @@ func rowMatchesKey(row, keyRow Row) bool {
 		if i >= len(row) {
 			return false
 		}
-		if k.IsNull() {
-			continue
-		}
-		if !applyDatumEqual(row[i], k) {
+		if !applyColumnMatches(row[i], k) {
 			return false
 		}
 	}
 	return true
+}
+
+// keyNull is a NULL that the row has to have too: that of a REPLICA IDENTITY FULL
+// old row. Other NULLs of a key row stand for columns that it does not have.
+var keyNull = Datum{Kind: KindNull, Int: 1}
+
+func applyColumnMatches(d, key Datum) bool {
+	if key.IsNull() {
+		return key.Int == 0 || d.IsNull()
+	}
+	return applyDatumEqual(d, key)
+}
+
+// decodeOldTuple is decodeTuple for an old row, by which the local row is found.
+func (r *applyRel) decodeOldTuple(tup []xlog.DecodedColumn) (Row, error) {
+	row, _, _, err := r.decodeTuple(tup)
+	if err != nil || r.remote.Replident != 'f' {
+		return row, err
+	}
+	for i, col := range tup {
+		if col.Status == 'n' {
+			row[r.localIdx[i]] = keyNull
+		}
+	}
+	return row, nil
 }
 
 // applyDatumEqual compares two Datums for equality by kind and value.
@@ -1177,8 +1199,11 @@ func applyDatumEqual(a, b Datum) bool {
 		return a.BoolValue() == b.BoolValue()
 	case KindString:
 		return a.StringValue() == b.StringValue()
+	case KindToastPointer:
+		return false
 	}
-	return false
+	c, err := compareDatum(a, b, 0)
+	return err == nil && c == 0
 }
 
 func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
@@ -1526,7 +1551,7 @@ func BinaryInputUnavailable(cat catalog.Catalog, cols []catalog.Column, dbOid ui
 			continue
 		}
 		ct := im.LookupCompositeType(c.Type.Name, dbOid)
-		if ct == nil || len(ct.Fields) > 0 || ct.ReceiveFunc != "" {
+		if ct == nil || ct.Base == nil || ct.Base.Receive != 0 {
 			continue
 		}
 		name := ct.Name

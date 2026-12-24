@@ -51,7 +51,7 @@ func (s *searchCtx) baseRelIndex(rel *RelOptInfo) (int, bool) {
 // appendChildRel is the child rel of partition i: parent's relids, offset and
 // width, the member leaf, and that leaf's rows and sequential-scan cost
 // (set_append_rel_size / set_rel_pathlist on the child).
-func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Filter, out Schema, pinfo baseRelInfo, ps *partScheme, i int) (*RelOptInfo, map[int]Expr) {
+func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Filter, out Schema, pinfo baseRelInfo, tbl *catalog.Table) (*RelOptInfo, map[int]Expr) {
 	if _, isScan := leafBaseScan(memberScanRoot(member)).(*SeqScan); !isScan {
 		return nil, nil
 	}
@@ -73,7 +73,6 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 			member = f
 		}
 	}
-	tbl := ps.parts[i]
 	// A member whose only projection is the tableoid wrapper is planned on
 	// its bare `[Filter →] scan`, as PG plans a child rel on the child
 	// table itself: every base-rel scan producer (index, parameterised
@@ -178,7 +177,7 @@ func (s *searchCtx) childNeededColumns(rel *RelOptInfo, tbl *catalog.Table) []ca
 	for _, sc := range scan.Output() {
 		found := false
 		for _, c := range tbl.Columns {
-			if strings.EqualFold(c.Name, sc.Name) {
+			if c.Name == sc.Name {
 				out = append(out, c)
 				found = true
 				break
@@ -374,7 +373,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			var fill map[int]Expr
 			pathlist := func() bool { return true }
 			if top, isProject := m.(*Project); ps != nil && !foreign && isProject && isTableoidWrapper(top) {
-				c, fill = s.appendChildRel(rel, m, f, so.Output(), s.relInfos[i], ps, j)
+				c, fill = s.appendChildRel(rel, m, f, so.Output(), s.relInfos[i], ps.parts[j])
 			} else {
 				c, pathlist = s.memberRel(rel, m, f, so.Output(), s.relInfos[i])
 			}
@@ -472,7 +471,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	// (slice 10).
 	for len(qk) > 1 {
 		c, ok := qk[0].Expr.(*ColumnRef)
-		if !ok || !pinned[strings.ToLower(c.Name)] {
+		if !ok || !pinned[c.Name] {
 			break
 		}
 		qk = qk[1:]
@@ -554,6 +553,12 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 		}
 	}
 	pa := newPartitionwiseAppendPath(rel, ordered, s.cp)
+	// cost_append: an ordered one starts with the sum of all startups, as a
+	// LIMIT may need rows of several children.
+	pa.Cost.Startup = 0
+	for _, c := range ordered {
+		pa.Cost.Startup += c.Cost.Startup
+	}
 	pa.pwParents = []*SetOp{so}
 	pa.pwFills = ofills
 	pa.Pathkeys = qk
@@ -580,10 +585,10 @@ func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]
 	// column. All key columns pinned leaves no partition pathkey, which
 	// partitions_are_ordered then matches trivially (slice 10).
 	k := 0
-	for k < len(ps.keyPos) && pinned[strings.ToLower(ps.parent.Columns[ps.keyPos[k]].Name)] {
+	for k < len(ps.keyPos) && pinned[ps.parent.Columns[ps.keyPos[k]].Name] {
 		k++
 	}
-	if k < len(ps.keyPos) && !strings.EqualFold(col.Name, ps.parent.Columns[ps.keyPos[k]].Name) {
+	if k < len(ps.keyPos) && col.Name != ps.parent.Columns[ps.keyPos[k]].Name {
 		return false
 	}
 	// partitions_are_ordered: a default partition, or a LIST partition with a
@@ -606,7 +611,7 @@ func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]
 func stripPinnedPathkeys(keys []PathKey, pinned map[string]bool) []PathKey {
 	for len(keys) > 0 {
 		c, ok := keys[0].Expr.(*ColumnRef)
-		if !ok || !pinned[strings.ToLower(c.Name)] {
+		if !ok || !pinned[c.Name] {
 			break
 		}
 		keys = keys[1:]
@@ -625,7 +630,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 	out := map[string]bool{}
 	for _, conj := range flattenExprAnd(restriction) {
 		if name, _, ok := booleanIndexQual(conj); ok {
-			out[strings.ToLower(name)] = true
+			out[name] = true
 			continue
 		}
 		bin, ok := conj.(*BinaryOp)
@@ -634,7 +639,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 		}
 		cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
 		if ok && cr.Name != "" && isConstExpr(val) {
-			out[strings.ToLower(cr.Name)] = true
+			out[cr.Name] = true
 		}
 	}
 	return out
@@ -703,6 +708,7 @@ func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, parents []*SetO
 // the whole query (pathnode->limit_tuples), and cost_merge_append prices the
 // merge over the children's startup and total costs.
 func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, parents []*SetOp, subs []*Path, fills []map[int]Expr, qk []PathKey) *Path {
+	subs, fills = flattenAppends(subs, fills)
 	limit := -1.0
 	if s.nrels == 1 && s.tupleFraction >= 1 {
 		limit = s.tupleFraction
@@ -873,6 +879,38 @@ func cheapestUnparameterized(rel *RelOptInfo) *Path {
 	return best
 }
 
+// flattenAppends is accumulate_append_subpath: the Append or Merge Append of a
+// partition that is partitioned itself gives way to its children.
+func flattenAppends(subs []*Path, fills []map[int]Expr) ([]*Path, []map[int]Expr) {
+	if !slices.ContainsFunc(subs, func(p *Path) bool { return p.Kind == PathPartitionwiseAppend }) {
+		return subs, fills
+	}
+	var out []*Path
+	var outFills []map[int]Expr
+	fillOf := func(list []map[int]Expr, i int) map[int]Expr {
+		if i < len(list) {
+			return list[i]
+		}
+		return nil
+	}
+	for i, p := range subs {
+		if p.Kind != PathPartitionwiseAppend {
+			out, outFills = append(out, p), append(outFills, fillOf(fills, i))
+			continue
+		}
+		for j, c := range p.Children {
+			fill := fillOf(p.pwFills, j)
+			if above := fillOf(fills, i); len(above) > 0 {
+				both := maps.Clone(above)
+				maps.Copy(both, fill)
+				fill = both
+			}
+			out, outFills = append(out, c), append(outFills, fill)
+		}
+	}
+	return out, outFills
+}
+
 // newPartitionwiseAppendPath is create_append_path over the child joins,
 // costed as cost_append's unordered arm (costsize.c): the first child's
 // startup, the sum of the children's totals and rows, plus cpu_tuple_cost *
@@ -890,7 +928,10 @@ func newPartitionwiseAppendPath(joinrel *RelOptInfo, children []*Path, cp costPa
 		disabled += c.DisabledNodes
 	}
 	p.Rows = rows
-	p.Cost.Total = total + cp.cpuTupleCost*appendCPUCostMultiplier*rows
+	p.Cost.Total = total
+	if len(children) > 1 { // a single one stands alone, see create_append_path
+		p.Cost.Total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
+	}
 	p.DisabledNodes = disabled
 	return p
 }

@@ -37,7 +37,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -220,6 +219,9 @@ func stripTrivialSubqueryScans(root Node, derived []Node, force bool) Node {
 	// Filter.
 	trivial := make(map[*SubqueryScan]bool, len(leaves))
 	for _, l := range leaves {
+		if l.scan.kept {
+			continue
+		}
 		if l.scan.appendRel != nil {
 			// M0146-0093: a member wrapper stays only where the appendrel
 			// exists in PG and its needed columns are not the member's
@@ -455,7 +457,7 @@ func subqueryStripTlistReset(n Node) bool {
 func leafLocalPosition(out Schema, cr *ColumnRef) (int, bool) {
 	pos := -1
 	for i, c := range out {
-		if !strings.EqualFold(c.Name, cr.Name) {
+		if c.Name != cr.Name {
 			continue
 		}
 		if pos >= 0 {

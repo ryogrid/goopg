@@ -101,10 +101,18 @@ func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool, nm *exp
 
 // foreignModifyLabel completes the first line of an INSERT, UPDATE or DELETE.
 func foreignModifyLabel(t *optimizer.ForeignTarget, label string) string {
-	if t == nil || t.Alias == "" || strings.EqualFold(t.Alias, t.Table.Name) {
+	if t == nil || t.Alias == "" || t.Alias == t.Table.Name {
 		return label
 	}
 	return label + " " + sqlkeywords.QuoteIdentifier(t.Alias)
+}
+
+// modifyTargetLabel adds the alias of the target to label.
+func modifyTargetLabel(label string, t *catalog.Table, alias string) string {
+	if alias == "" || alias == t.Name {
+		return label
+	}
+	return label + " " + sqlkeywords.QuoteIdentifier(alias)
 }
 
 // foreignTargetOf is the target of a data-modifying node, if it is foreign.
@@ -143,8 +151,8 @@ func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) 
 	if dname := nm.disambiguatedName(p); dname != "" {
 		return node + scanTargetRef(rel, dname)
 	}
-	if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-		return node + rel + " " + p.Alias
+	if p.Alias != "" && p.Alias != p.Table.Name {
+		return node + rel + " " + explainIdent(p.Alias)
 	}
 	return node + rel
 }
@@ -217,7 +225,7 @@ func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
 	if name, ok := explainRelBaseName(m.Scan); ok {
 		return name
 	}
-	return strings.ToLower(m.Table.Name)
+	return m.Table.Name
 }
 
 // foreignExplainObject adds a foreign scan's properties to a node of the other

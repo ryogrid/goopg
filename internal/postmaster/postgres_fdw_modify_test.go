@@ -17,9 +17,7 @@ const fdwModifyFile = "testdata/postgres_fdw_modify.txt"
 // fdwModifyDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwModifyDiffers = differs(map[string][]string{
 	"EXPLAIN writes INSERT, Result and target lists differently for local tables too": {
-		`EXPLAIN INSERT INTO t (a) VALUES (1)`, `EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO t (a, b) VALUES (1, 'x') RETURNING a`,
-		`EXPLAIN (VERBOSE, COSTS OFF) UPDATE t2 SET c = 1 WHERE localf(a) = 3 RETURNING a`,
-		`\sql INSERT INTO t2 SELECT a + 200, b, c FROM t2 WHERE a < 100`,
+		`EXPLAIN INSERT INTO t (a) VALUES (1)`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t2 SET c = 7 WHERE a = 3`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) INSERT INTO batch VALUES (1, 'x')`,
 	},

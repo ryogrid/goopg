@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/common/pglz"
@@ -173,13 +174,31 @@ type externalFunc func(col ColumnDef, ptr []byte) (status byte, text []byte, err
 // newTupleExternal handles a new tuple: the rebuilt value, or unchanged
 // (logicalrep_write_tuple's VARATT_IS_EXTERNAL_ONDISK arm).
 //
-// Two cases stay errors, because the subscriber would lose data without
+// Two cases are errors, because the subscriber would lose data without
 // noticing. An INSERT always writes its own chunks, and a subscriber stores
-// an unchanged column of one as NULL. An unchanged replica identity column
-// leaves the subscriber unable to find the row, or a row filter testing
-// NULL: PG logs that column, flattened, in the old tuple
-// (ExtractReplicaIdentity), and goopg does not (M0149-0118).
-func (p *PgOutput) newTupleExternal(c Change) externalFunc {
+// an unchanged column of one as NULL. An unchanged replica identity column is in
+// the old tuple; without one the subscriber could not find the row.
+//
+// With fill, an unchanged value is taken from the old tuple if that has it, as
+// pgoutput_row_filter does for the filter and for an UPDATE sent as an INSERT.
+func (p *PgOutput) newTupleExternal(rel *RelationDef, c Change, fill bool) externalFunc {
+	var old []DecodedColumn // read at the first use
+	fromOld := func(name string) ([]byte, bool, error) {
+		if old == nil {
+			_, body, err := p.encodeOldTuple(rel, c.OldTuple, nil)
+			if err == nil {
+				old, err = decodeTupleBody(&reader{buf: body})
+			}
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		i := slices.IndexFunc(rel.Columns, func(d ColumnDef) bool { return d.Name == name })
+		if i < 0 || i >= len(old) || old[i].Status != pgoColText {
+			return nil, false, nil
+		}
+		return old[i].Bytes, true, nil
+	}
 	toastRel := catalog.ToastRelOID(c.Rel.RelOid)
 	return func(col ColumnDef, ptr []byte) (byte, []byte, error) {
 		val, ok, err := c.toast.value(toastRel, ptr)
@@ -190,17 +209,20 @@ func (p *PgOutput) newTupleExternal(c Change) externalFunc {
 			return pgoColText, toastValueText(col.Type, val), nil
 		case c.Kind != ChangeUpdate:
 			return 0, nil, fmt.Errorf("no chunks for an out-of-line value of an inserted row")
-		case col.ReplIdent:
-			return 0, nil, fmt.Errorf("unchanged out-of-line value in a replica identity column is not supported")
+		case col.ReplIdent && len(c.OldTuple) == 0:
+			return 0, nil, fmt.Errorf("no old row for an unchanged out-of-line value of the replica identity")
+		case fill && len(c.OldTuple) > 0:
+			if text, ok, err := fromOld(col.Name); err != nil || ok {
+				return pgoColText, text, err
+			}
 		}
 		return pgoColUnchanged, nil, nil
 	}
 }
 
-// oldTupleExternal handles an old tuple. PG logs old tuples with their
-// out-of-line values flattened; goopg logs the pointer (M0149-0118), so a
-// column the subscriber identifies the row by is an error. The others are
-// NULL in a key-only old tuple.
+// oldTupleExternal handles an old tuple, which is logged with the values of the
+// replica identity in it (loggedOldTuple). The others are NULL in a key-only old
+// tuple.
 func oldTupleExternal(keyOnly bool) externalFunc {
 	return func(col ColumnDef, _ []byte) (byte, []byte, error) {
 		if keyOnly && !col.ReplIdent {

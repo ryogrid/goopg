@@ -96,9 +96,19 @@ func IsQueryLevelTop(n Node) bool {
 // top, a Subquery Scan's or CTE scan's body, and never enters a sublink's
 // plan.
 func LevelInitPlansOf(n Node) []SublinkRef {
-	top, ok := n.(initPlanCharger)
-	if !ok || !top.isQueryLevelTop() {
-		return nil
+	var modified Node // what a ModifyTable reads is of its level
+	switch x := n.(type) {
+	case *Insert:
+		modified = x.Source
+	case *Update:
+		modified = x.Child
+	case *Delete:
+		modified = x.Child
+	case *Merge:
+	default:
+		if top, ok := n.(initPlanCharger); !ok || !top.isQueryLevelTop() {
+			return nil
+		}
 	}
 	var out []SublinkRef
 	seen := map[Node]bool{}
@@ -107,7 +117,7 @@ func LevelInitPlansOf(n Node) []SublinkRef {
 		if x == nil {
 			return
 		}
-		if x != n {
+		if x != n && x != modified {
 			if lt, ok := x.(initPlanCharger); ok && lt.isQueryLevelTop() {
 				return
 			}

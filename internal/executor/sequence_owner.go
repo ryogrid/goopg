@@ -39,7 +39,13 @@ func loadSequence(name string, dbOid uint32) *seqState {
 func (s *seqState) ownedBy(table uint32, column string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.owner.table == table && (column == "" || strings.EqualFold(s.owner.column, column))
+	return s.owner.table == table && (column == "" || s.owner.column == column)
+}
+
+func (s *seqState) ownedBySome() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.owner.table != 0
 }
 
 // ownedSequences returns the registered names of the sequences of a column, or
@@ -152,7 +158,7 @@ func (o *ddlOp) sequenceMoved(seq *catalog.Table, old string, defaults []sequenc
 	saveSequences(o.ctx, false, dbOid, old, name)
 	if RenameSequence(old, name, dbOid) {
 		if o.ctx.WAL != nil {
-			dropSequenceCatalogHeapRow(o.ctx, foldSeqName(old), dbOid)
+			dropSequenceCatalogHeapRow(o.ctx, localSeqName(old), dbOid)
 		}
 		WALLogSequenceState(o.ctx, name)
 	}
@@ -217,6 +223,24 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 		}
 	}
 	return found
+}
+
+// serialDefaults returns the default of the serial column that owns the sequence.
+func serialDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	dbOid := ctxSeqDBOid(ctx)
+	name := sequenceName(seq)
+	for _, tbl := range im.UserTableHandles(dbOid) {
+		for _, c := range tbl.Columns {
+			if !c.Dropped && c.DefaultExpr == nil && catalog.IsSerialTypeName(c.Type.Name) && columnSequence(im, tbl, c.Name, dbOid) == name {
+				return []sequenceDefault{{table: tbl, column: c.Name}}
+			}
+		}
+	}
+	return nil
 }
 
 // nextvalNames calls f for the constant arguments of nextval in e. A cast to
@@ -294,7 +318,7 @@ func ownerColumn(cat catalog.Catalog, p xlog.SequenceStatePayload) (*catalog.Tab
 		return nil, 0
 	}
 	for i := range tbl.Columns {
-		if !tbl.Columns[i].Dropped && strings.EqualFold(tbl.Columns[i].Name, p.OwnerColumn) {
+		if !tbl.Columns[i].Dropped && tbl.Columns[i].Name == p.OwnerColumn {
 			return tbl, i
 		}
 	}
@@ -323,7 +347,7 @@ func (o *ddlOp) releaseColumnSequence(s *seqState, owner seqOwner) error {
 	recordCatalogUndo(o.ctx, func() { tbl.Columns = cols })
 	tbl.Columns = slices.Clone(cols)
 	for i := range tbl.Columns {
-		if !tbl.Columns[i].Dropped && strings.EqualFold(tbl.Columns[i].Name, old.column) {
+		if !tbl.Columns[i].Dropped && tbl.Columns[i].Name == old.column {
 			tbl.Columns[i] = sharedSerialColumn(o.ctx, tbl, tbl.Columns[i])
 		}
 	}
@@ -375,7 +399,7 @@ func AdoptColumnSequences(im *catalog.InMemory, dbOid uint32) []string {
 			if c.Dropped || !c.IdentityColumn && !c.LoadedHasDef {
 				continue
 			}
-			obj := parser.ObjectName{Schema: tbl.Schema, Name: strings.ToLower(tbl.Name + "_" + c.Name + "_seq")}
+			obj := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name + "_" + c.Name + "_seq"}
 			seq, ok := im.LookupTable(obj, dbOid)
 			if !ok || !seq.IsSequence || loadSequence(sequenceName(seq), dbOid) != nil {
 				continue

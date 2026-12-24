@@ -308,7 +308,7 @@ func (o *reindexOp) checkDatabasePermission() error {
 	if !ok || !strings.EqualFold(o.stmt.ObjectType, "DATABASE") && !strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
 		return nil
 	}
-	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
 		return nil // reported by the statement
 	}
 	if !mayReindexAll(im, o.ctx, im.DatabaseOwner(o.ctx.CurrentDatabase)) {
@@ -1092,7 +1092,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 // them), as are other sessions' temporary tables (RELATION_IS_OTHER_TEMP);
 // a relation dropped meanwhile is skipped. M0095-0004n2b.
 func (o *reindexOp) reindexDatabase() error {
-	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
 		return &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "can only reindex the currently open database"}
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)

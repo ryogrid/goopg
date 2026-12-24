@@ -774,7 +774,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
 			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
-				isBareStringLit(x.Left), isBareStringLit(x.Right)), nil
+				isUnknownOperand(x.Left), isUnknownOperand(x.Right)), nil
 		}
 		// pg_lsn arithmetic/comparison: detect KindString "X/Y" pattern.
 		if (left.Kind == KindString && looksLikePgLSN(left.StringValue())) ||
@@ -801,7 +801,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
-			isBareStringLit(x.Left), isBareStringLit(x.Right))
+			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
 		if x.Op == parser.OpConcat {
 			// `||` resolved from the static operand types (M0146-0074);
@@ -918,7 +918,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// compare on their bcTruelen images here too.
 		lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv,
 			declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
-			isBareStringLit(x.Left), isBareStringLit(x.Right))
+			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -5117,6 +5117,16 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	base := strings.TrimSuffix(name, "extended")
 	switch base {
+	case "hashtid":
+		tid, err := ParseTID(v.StringValue())
+		if err != nil {
+			return Datum{}, err
+		}
+		h := hashTID(tid, seed)
+		if !extended {
+			h = uint64(int32(uint32(h)))
+		}
+		return NewIntDatum(int64(h)), nil
 	case "hashint2":
 		if v.Kind != KindInt {
 			return typeErr()
@@ -5662,6 +5672,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 		return d, nil
 	}
 	t := strings.TrimSpace(targetType)
+	quoted := strings.HasPrefix(t, `"`)
 	t = strings.Trim(t, `"`)
 	t = strings.ToLower(t)
 	isArray := strings.HasSuffix(t, "[]")
@@ -5677,6 +5688,9 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 		t = t[:i]
 	}
 	t = strings.TrimSpace(t)
+	if !quoted && (t == "char" || t == "character") {
+		t = "bpchar" // of any length; only "char" with quotes is the one-byte type
+	}
 	if !isArray && d.Kind == KindString && ctx != nil && isRegIdentifierTypeName(t) {
 		return regIdentifierInput(d, t, ctx, 0)
 	}
@@ -8415,11 +8429,11 @@ func buildConstraintDefString(idx *catalog.Index) string {
 			if op == "" {
 				op = "="
 			}
-			pairs = append(pairs, col+" WITH "+op)
+			pairs = append(pairs, pgQuoteIdent(col)+" WITH "+op)
 		}
 		def := "EXCLUDE USING " + idx.Method + " (" + strings.Join(pairs, ", ") + ")"
 		if len(idx.IncludeColumns) > 0 {
-			def += " INCLUDE (" + strings.Join(idx.IncludeColumns, ", ") + ")"
+			def += " INCLUDE (" + quotedNames(idx.IncludeColumns) + ")"
 		}
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
@@ -8440,7 +8454,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		}
 		return def
 	}
-	keyCols := "(" + strings.Join(idx.Columns, ", ") + ")"
+	keyCols := "(" + quotedNames(idx.Columns) + ")"
 	var keyword string
 	if idx.Primary {
 		keyword = "PRIMARY KEY"
@@ -8457,7 +8471,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 	}
 	def += " " + keyCols
 	if len(idx.IncludeColumns) > 0 {
-		def += " INCLUDE (" + strings.Join(idx.IncludeColumns, ", ") + ")"
+		def += " INCLUDE (" + quotedNames(idx.IncludeColumns) + ")"
 	}
 	// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 	// deferrable constraint and additionally ` INITIALLY DEFERRED` when the
@@ -8510,12 +8524,12 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 	}
 	var refQualified string
 	if refSchema != "" && !RegObjectSchemaVisible(ctx, refSchema) {
-		refQualified = refSchema + "." + refName
+		refQualified = pgQuoteIdent(refSchema) + "." + pgQuoteIdent(refName)
 	} else {
-		refQualified = refName
+		refQualified = pgQuoteIdent(refName)
 	}
-	def := "FOREIGN KEY (" + strings.Join(fk.Columns, ", ") + ") REFERENCES " +
-		refQualified + "(" + strings.Join(refCols, ", ") + ")"
+	def := "FOREIGN KEY (" + quotedNames(fk.Columns) + ") REFERENCES " +
+		refQualified + "(" + quotedNames(refCols) + ")"
 	// MATCH FULL is emitted between the REFERENCES column list and the ON
 	// UPDATE/DELETE clauses, mirroring pg_get_constraintdef_worker
 	// (ruleutils.c). MATCH SIMPLE (the default, confmatchtype='s') and the
@@ -8594,6 +8608,12 @@ func fkActionClause(a parser.FKAction) string {
 // or REFERENCING transition-table clauses, so neither is emitted.
 // DU-002 slice 319.
 func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
+	return triggerDef(tbl, trig, nil, nil)
+}
+
+// triggerDef is buildTriggerDefString with a table or a function without its
+// schema if the schema is on the search path given for it.
+func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string) string {
 	var b strings.Builder
 	// A CONSTRAINT TRIGGER deparses as `CREATE CONSTRAINT TRIGGER` (ruleutils.c
 	// pg_get_triggerdef_worker, gated on a valid tgconstraint). DU-002 slice 327.
@@ -8656,8 +8676,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(pgQuoteIdent(schema))
-	b.WriteByte('.')
+	if !slices.Contains(tablePath, schema) {
+		b.WriteString(pgQuoteIdent(schema))
+		b.WriteByte('.')
+	}
 	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
@@ -8717,8 +8739,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		if fnSchema == "" {
 			fnSchema = "public"
 		}
-		b.WriteString(pgQuoteIdent(fnSchema))
-		b.WriteByte('.')
+		if !slices.Contains(functionPath, fnSchema) {
+			b.WriteString(pgQuoteIdent(fnSchema))
+			b.WriteByte('.')
+		}
 	}
 	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
@@ -9821,7 +9845,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		return Datum{}, err
 	}
 	opBP := declaredBpcharTypmod(x.Operand)
-	opLit := isBareStringLit(x.Operand)
+	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
 		if len(values) == 0 {
 			// Vacuous quantification over an empty list.
@@ -10056,7 +10080,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 			}
 			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
-				isBareStringLit(rowOp.Elems[i]), false)
+				isUnknownOperand(rowOp.Elems[i]), false)
 		}, rowOp.Elems)
 		if err != nil {
 			return Datum{}, err
@@ -10318,18 +10342,18 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 				bp = 1
 			}
 		}
-		lit := isBareStringLit(x.List[0])
+		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
 			itemBP[i], itemLit[i] = bp, lit
 		}
 	case len(values) == len(x.List):
 		for i, e := range x.List {
 			itemBP[i] = declaredBpcharTypmod(e)
-			itemLit[i] = isBareStringLit(e)
+			itemLit[i] = isUnknownOperand(e)
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
-		lit := isBareStringLit(x.List[0])
+		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
 			itemBP[i] = bp
 			itemLit[i] = lit
@@ -11178,14 +11202,44 @@ func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
 // assignment and caches the full result row in ctx.MultiAssignSubqCache keyed
 // by the *MultiAssignSubqRow pointer. The cache is cleared per-row by the
-// update executor before evaluating SET expressions.
+// update executor before evaluating SET expressions; an uncorrelated subquery
+// is evaluated once.
 func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
+	if x.IsNonCorrelated {
+		// An initplan, as an uncorrelated ARRAY sublink.
+		stat := ctx.subPlanStat(x)
+		stat.Calls++
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == x.NCols {
+			stat.CacheHits++
+			return cached, nil
+		}
+		stat.CacheMisses++
+		row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctx.subqCachePut(cacheKey, true, row)
+		return row, nil
+	}
 	key := uintptr(unsafe.Pointer(x))
 	if ctx.MultiAssignSubqCache != nil {
 		if cached, ok := ctx.MultiAssignSubqCache[key]; ok {
 			return cached, nil
 		}
 	}
+	row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.MultiAssignSubqCache == nil {
+		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
+	}
+	ctx.MultiAssignSubqCache[key] = row
+	return row, nil
+}
+
+func evalMultiAssignSubqRowOnce(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
 	defer ctx.pushOuterRow(slot, 0)()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -11204,10 +11258,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		for i := range nulls {
 			nulls[i] = NullDatum
 		}
-		if ctx.MultiAssignSubqCache == nil {
-			ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-		}
-		ctx.MultiAssignSubqCache[key] = nulls
 		return nulls, nil
 	}
 	if err != nil {
@@ -11226,10 +11276,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		}
 		return nil, err2
 	}
-	if ctx.MultiAssignSubqCache == nil {
-		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-	}
-	ctx.MultiAssignSubqCache[key] = result
 	return result, nil
 }
 
@@ -11270,7 +11316,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 	opLit := false
 	if hasOperand {
 		opBP = declaredBpcharTypmod(x.Operand)
-		opLit = isBareStringLit(x.Operand)
+		opLit = isUnknownOperand(x.Operand)
 	}
 	for _, w := range x.Whens {
 		whenVal, err := evalExprSlot(w.When, slot, ctx)
@@ -11280,7 +11326,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 		var matched bool
 		if hasOperand {
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, whenVal,
-				opBP, declaredBpcharTypmod(w.When), opLit, isBareStringLit(w.When))
+				opBP, declaredBpcharTypmod(w.When), opLit, isUnknownOperand(w.When))
 			eq, err := compareEq(o, vv)
 			if err != nil {
 				return Datum{}, err
@@ -11498,6 +11544,15 @@ func isBareStringLit(e optimizer.Expr) bool {
 	return ok && sc.IsUntyped()
 }
 
+// isUnknownOperand reports whether e has the type unknown for a comparison: a
+// bare literal, or a parameter whose type nobody declared.
+func isUnknownOperand(e optimizer.Expr) bool {
+	if p, ok := e.(*optimizer.ParamRef); ok {
+		return !p.Type.IsArray && (p.Type.Name == "" || p.Type.Name == optimizer.UnknownTypeName)
+	}
+	return isBareStringLit(e)
+}
+
 // bpcharCatalogType reports whether a catalog.Type names the bpchar
 // family — the plan-schema twin of declaredBpcharTypmod's name check,
 // used where only a plan output column (no expression) remains, e.g.
@@ -11624,6 +11679,15 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		name = n.Type.Name
 		if len(n.Type.Args) > 0 {
 			typmod = n.Type.Args[0]
+		}
+	case *optimizer.ParamRef, *optimizer.SubqueryExpr, *optimizer.CaseExpr:
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return 0
+		}
+		name = t.Name
+		if len(t.Args) > 0 {
+			typmod = t.Args[0]
 		}
 	case *optimizer.CastExpr:
 		name = n.TargetType
@@ -11765,6 +11829,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalMathCall(x, slot, ctx)
 	}
 	switch name {
+	case optimizer.TupleHeaderFuncName:
+		return headerColumn(x, slot, ctx)
 	case optimizer.FieldSelectFuncName:
 		return evalFieldSelect(x, slot, ctx)
 	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
@@ -12374,7 +12440,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if !loVal.IsNull() {
 				loStr := loVal.StringValue()
 				for i, v := range vals {
-					if strings.EqualFold(v.Label, loStr) {
+					if v.Label == loStr {
 						vals = vals[i:]
 						break
 					}
@@ -12383,7 +12449,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if !hiVal.IsNull() {
 				hiStr := hiVal.StringValue()
 				for i, v := range vals {
-					if strings.EqualFold(v.Label, hiStr) {
+					if v.Label == hiStr {
 						vals = vals[:i+1]
 						break
 					}
@@ -13087,7 +13153,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 					if et, isEnum := im.LookupEnum(t); isEnum {
 						for _, ev := range et.Values {
-							if strings.EqualFold(ev.Label, v) {
+							if ev.Label == v {
 								return NewBoolDatum(true), nil
 							}
 						}
@@ -13768,6 +13834,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			v, _ := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32)
 			targetOID = uint32(v)
 		}
+		pretty := 0 // with it, the table has its schema only if it needs one
+		if len(x.Args) > 1 {
+			d, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || d.IsNull() {
+				return NullDatum, err
+			}
+			if d.BoolValue() {
+				pretty = 1
+			}
+		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
@@ -13777,7 +13853,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
 						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
-					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
+					path := searchPathSchemas(ctx)
+					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path))), nil
 				}
 			}
 		}
@@ -13847,6 +13924,21 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if nc.NotEnforced {
 						def += " NOT ENFORCED"
 					} else if nc.NotValid {
+						def += " NOT VALID"
+					}
+					return NewStringDatum(def), nil
+				}
+			}
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+				for _, nn := range tbl.NotNullConstraints {
+					if nn.OID == 0 || nn.OID != targetOID {
+						continue
+					}
+					def := "NOT NULL " + pgQuoteIdent(nn.ColName)
+					if nn.NoInherit {
+						def += " NO INHERIT"
+					}
+					if nn.NotValid {
 						def += " NOT VALID"
 					}
 					return NewStringDatum(def), nil
@@ -14492,7 +14584,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if tbl.VirtualRows == nil {
 			return NullDatum, nil
 		}
-		rows := tbl.VirtualRows()
+		rows := virtualRowsOf(ctx, tbl)
 		if len(rows) == 0 || len(rows[0]) < 3 || rows[0][2] != "t" {
 			return NullDatum, nil
 		}
@@ -15718,6 +15810,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalJSONRow(x, slot, ctx, false)
 	case "to_json", "to_jsonb", "row_to_json", "array_to_json":
 		return evalToJSON(name, x, slot, ctx)
+	case "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object":
+		return evalJSONBuild(name, x, slot, ctx)
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /
@@ -18293,7 +18387,8 @@ case "pg_char_to_encoding":
 		"hashint8", "hashint8extended", "hashoid", "hashoidextended",
 		"hashchar", "hashcharextended", "hashfloat4", "hashfloat4extended",
 		"hashfloat8", "hashfloat8extended", "hashname", "hashnameextended",
-		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended":
+		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended",
+		"hashtid", "hashtidextended":
 		return evalHashFunc(name, x, slot, ctx)
 	}
 
@@ -18533,7 +18628,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, pos int, ctx *Context) (Datum, error) {
 	var ctidTypeName string
 	for _, c := range viewTbl.Columns {
-		if strings.EqualFold(c.Name, "ctid") {
+		if c.Name == "ctid" {
 			ctidTypeName = strings.ToLower(c.Type.Name)
 			break
 		}
@@ -19970,6 +20065,15 @@ func pgQuoteLiteral(s string) string {
 	}
 	escaped := strings.ReplaceAll(s, `'`, `''`)
 	return `'` + escaped + `'`
+}
+
+// quotedNames is a list of quoted names (decompile_column_index_array).
+func quotedNames(names []string) string {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = pgQuoteIdent(n)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // pgQuoteIdent quotes a SQL identifier if necessary (uppercase, spaces, special chars). M0097-0003.
@@ -21812,7 +21916,7 @@ func evalRecordInList(x *optimizer.InExpr, slot SlotView, ctx *Context) (d Datum
 // normalisation: each pair of a row comparison resolves under its own type rule,
 // as scalar `=`.
 func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
-	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isBareStringLit(l), isBareStringLit(r))
+	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
 	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 
@@ -22672,7 +22776,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 			// of real pg_dump 18.3's `RANGE ((((a + b) * c)))` (verified
 			// byte-identical). The opclass/collation suffixes below are appended
 			// AFTER the wrap, matching PG's append order (DU-002 slice 300).
-			if _, isFunc := keyExpr.(*parser.FuncCall); !isFunc {
+			if f, isFunc := keyExpr.(*parser.FuncCall); !isFunc || f.Operator != nil {
 				part = "(" + part + ")"
 			}
 		} else {

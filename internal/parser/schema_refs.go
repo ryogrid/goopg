@@ -27,6 +27,19 @@ func BareNames(stmt Stmt) map[string]bool {
 	return c.bare
 }
 
+// HasSubquery reports a query that is not the statement itself: a subquery, a
+// CTE or the operand of a set operation.
+func HasSubquery(stmt Stmt) bool {
+	c := &schemaRefs{noPos: true}
+	if _, ok := stmt.(*SelectStmt); ok {
+		c.queries--
+	}
+	if stmt != nil {
+		c.statement(stmt)
+	}
+	return c.queries > 0
+}
+
 func (c *schemaRefs) statement(stmt Stmt) {
 	v := reflect.ValueOf(stmt)
 	for v.Kind() == reflect.Pointer && !v.IsNil() {
@@ -38,6 +51,9 @@ func (c *schemaRefs) statement(stmt Stmt) {
 	if queryTypes[v.Type()] {
 		c.noPos = false
 	}
+	if v.Type() == selectStmtType {
+		c.queries++
+	}
 	c.fields(v, strings.HasPrefix(v.Type().Name(), "Create"))
 }
 
@@ -47,6 +63,8 @@ type schemaRefs struct {
 	// noPos: the names of the current node are looked up without a parse state,
 	// so that errors show no position.
 	noPos bool
+	// queries counts the SelectStmts.
+	queries int
 }
 
 var (
@@ -57,6 +75,7 @@ var (
 	rowsFromType   = reflect.TypeFor[RowsFromEntry]()
 	columnRefType  = reflect.TypeFor[ColumnRef]()
 	starExprType   = reflect.TypeFor[StarExpr]()
+	selectStmtType = reflect.TypeFor[SelectStmt]()
 )
 
 func (c *schemaRefs) add(pos int, schema, name string) {
@@ -155,6 +174,9 @@ func (c *schemaRefs) value(v reflect.Value) {
 			if e.Operator != nil {
 				c.add(e.pos, e.Operator.Schema, e.Operator.Name)
 			}
+		}
+		if v.Type() == selectStmtType {
+			c.queries++
 		}
 		if noPos := c.noPos; queryTypes[v.Type()] {
 			c.noPos = false

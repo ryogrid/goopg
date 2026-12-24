@@ -1,0 +1,392 @@
+package executor
+
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// The Output lines of EXPLAIN VERBOSE, from the target lists that the planner
+// derives (optimizer.PlanTargets).
+
+// targetList is the Output of n, or false if its target list is not known.
+func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, bool) {
+	if reg.names() == nil || reg.root == nil {
+		return nil, false
+	}
+	if reg.targets == nil {
+		reg.targets = optimizer.PlanTargets(reg.root)
+	}
+	if _, ok := reg.targets[n]; !ok {
+		return nil, false
+	}
+	if so, isSetOp := n.(*optimizer.SetOp); isSetOp && setOpRendersAsAppend(so) {
+		return nil, true // "The tlist of an Append isn't real helpful"
+	}
+	switch n.(type) {
+	case *optimizer.RecursiveUnion, *optimizer.BitmapIndexScan:
+		return nil, true
+	}
+	return reg.listText(reg.targets[n], n, qualify), true
+}
+
+func (reg *subPlanReg) listText(list []optimizer.OutputEntry, at optimizer.Node, qualify bool) []string {
+	out := make([]string, len(list))
+	for i, e := range list {
+		out[i] = reg.entryText(e, at, qualify)
+	}
+	return out
+}
+
+// theHash stands for the Hash node, which goopg's plans do not have.
+var theHash = &optimizer.Result{}
+
+// hashOutput is the Output of the Hash node over input: all that comes from
+// there.
+func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string, bool) {
+	n := optimizer.PrintedNode(input)
+	if _, ok := reg.targetList(n, qualify); !ok {
+		return nil, false
+	}
+	reg.names().parent[nodePtr(theHash)] = reg.names().parent[nodePtr(n)]
+	return reg.listText(reg.targets[n], theHash, qualify), true
+}
+
+func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {
+	if !opts.Verbose {
+		return
+	}
+	if cols, ok := reg.hashOutput(input, reg.names().qualifyTlist()); ok && len(cols) > 0 {
+		*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", indent*2) + "Output: " + strings.Join(cols, ", "))})
+	}
+}
+
+// entryText deparses an entry in the target list of the node at. What another
+// node computes is in parentheses, as get_special_variable prints it, and its
+// sublinks belong to that node.
+func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qualify bool) string {
+	if e.Column.Column != "" {
+		text := reg.columnText(e.Column, qualify)
+		if rel, ok := strings.CutSuffix(text, ".*"); ok && e.Column.Row == "" {
+			for up := at; up != nil; up = reg.names().parent[nodePtr(up)] {
+				lr, ok := up.(*optimizer.LockRows)
+				if t := treeOf(up); t != nil && (up != at || !t.Changes(e.Column)) {
+					lr, ok = t.Locked(planChildren(up)[0]), true
+				}
+				if ok {
+					leaves := optimizer.RecheckLeaves(at)
+					return lr.RowText(e.Column, rel, at != theHash && len(leaves) == 1 && leaves[0] == at)
+				}
+			}
+		}
+		return text
+	}
+	if c, ok := e.Expr.(*optimizer.CollateExpr); ok {
+		// The RelabelType of a sort key with another collation. It is implicit:
+		// only a reference to it shows it.
+		operand := e
+		operand.Expr = c.Operand
+		if e.Home == at {
+			return reg.computedText(operand, at, qualify)
+		}
+		text, typ := reg.computedText(operand, e.Home, qualify), "text"
+		if t, ok := optimizer.ExprResultType(c.Operand); ok {
+			mod := int64(0)
+			if len(t.Args) > 0 {
+				mod = t.Args[0]
+			}
+			if name, ok := castTypeName(t.Name, mod); ok {
+				typ = name
+			}
+		}
+		return "((" + text + ")::" + typ + ")"
+	}
+	if e.Type != nil && reg.constant != nil {
+		if text, ok := reg.constant(e.Expr, *e.Type); ok {
+			return text
+		}
+	}
+	if e.Expr != nil && isConstExpr(e.Expr) && !e.Nullable {
+		return formatKeyExprQual(e.Expr, reg, qualify)
+	}
+	if e.Home == at && !e.Remote || at == nil {
+		return reg.computedText(e, at, qualify)
+	}
+	queued := len(reg.pending)
+	known := make(map[optimizer.Node]bool, len(reg.planQueued))
+	for p := range reg.planQueued {
+		known[p] = true
+	}
+	if at = e.Home; e.Remote {
+		at = nil
+	}
+	text := reg.computedText(e, at, qualify)
+	for _, p := range reg.pending[queued:] {
+		delete(reg.num, p.expr)
+		if !known[p.plan] {
+			delete(reg.planQueued, p.plan)
+		}
+	}
+	reg.pending = reg.pending[:queued]
+	return "(" + text + ")"
+}
+
+// constText is get_const_expr for a constant that is assigned to a column of
+// type t, or false if e is not one.
+func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
+	if t.Name == "regclass" {
+		return regclassText(ctx, e)
+	}
+	e = optimizer.FoldConstants(e)
+	for x := e; !isConstExpr(x); {
+		c, ok := x.(*optimizer.CastExpr)
+		if !ok {
+			return "", false
+		}
+		x = c.Operand
+	}
+	if lit, ok := e.(*optimizer.StringConst); ok && t.Name == "bytea" && !t.IsArray {
+		e = optimizer.NewCastExpr(0, lit, t.Name, true) // byteain, not a text assigned to bytea
+	}
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return "", false
+	}
+	oid := columnTypeOID(im, &catalog.Table{}, t)
+	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
+	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)
+	d, err := evalExpr(e, nil, ctx)
+	if err == nil && !d.IsNull() {
+		d, err = assignTo(ctx, &catalog.Column{Type: t}, d)
+	}
+	if err != nil {
+		return "", false
+	}
+	if d.IsNull() {
+		return "NULL" + label, true
+	}
+	v := OutputText(ctx, t, d)
+	switch digit := v != "" && '0' <= v[0] && v[0] <= '9'; oid {
+	case catalog.OIDBool:
+		if v == "t" || v == "true" {
+			return "true", true
+		}
+		return "false", true
+	case catalog.OIDInt4:
+		if digit {
+			return v, true
+		}
+	case catalog.OIDNumeric:
+		if digit && strings.ContainsAny(v, "eE.") {
+			if typmod < 0 {
+				label = ""
+			}
+			return v + label, true
+		}
+	}
+	return quoteLiteral(v) + label, true
+}
+
+// regclassText prints the sequence that is the argument of a call.
+func regclassText(ctx *Context, e optimizer.Expr) (string, bool) {
+	var oid uint32
+	switch x := e.(type) {
+	case *optimizer.IntegerConst:
+		oid = uint32(x.Value)
+	case *optimizer.StringConst:
+		d, err := evalExpr(optimizer.NewCastExpr(0, x, "regclass", true), nil, ctx)
+		if err != nil {
+			return "", false // the call reports it
+		}
+		if d.Kind != KindInt {
+			return "", false
+		}
+		oid = uint32(d.Int)
+	default:
+		return "", false
+	}
+	return quoteLiteral(regclassOIDToName(ctx, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), oid)) + "::regclass", true
+}
+
+func isConstExpr(e optimizer.Expr) bool {
+	switch e.(type) {
+	case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
+		return true
+	}
+	return false
+}
+
+// columnText names a column of a relation.
+func (reg *subPlanReg) columnText(c optimizer.RelOutput, qualify bool) string {
+	nm := reg.names()
+	if c.Column == "*" && c.Row != "" {
+		return explainIdent(c.Row) + ".*"
+	}
+	if c.Column == "*" {
+		return relOutputNames([]optimizer.RelOutput{c}, nm)[0]
+	}
+	if r, ok := c.Rel.(*optimizer.Result); ok {
+		// The relations that it stands for have no scan.
+		for _, col := range r.Output() {
+			if col.Name == c.Column {
+				return nm.columnIn(r, col.SourceTableIdx, col.Name, qualify)
+			}
+		}
+	}
+	name := nm.shown(c.RTID, c.Column)
+	if !strings.ContainsAny(name, "(*") {
+		name = pgQuoteIdent(name)
+	}
+	if c.Row != "" {
+		return explainIdent(c.Row) + "." + name
+	}
+	if !qualify {
+		return name
+	}
+	if c.Rel == nil {
+		if rel := nm.bySource[c.RTID]; rel != "" {
+			return explainIdent(rel) + "." + name
+		}
+		return name
+	}
+	if rel, _, ok := strings.Cut(relOutputNames([]optimizer.RelOutput{c}, nm)[0], "."); ok {
+		return rel + "." + name
+	}
+	return name
+}
+
+// computedText deparses what is computed at the node at, or elsewhere as a whole
+// if at is nil.
+func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, qualify bool) string {
+	defer reg.enter(e.Home)()
+	expr := func(x optimizer.Expr, over optimizer.Node) string {
+		return reg.exprText(x, over, at, qualify)
+	}
+	switch {
+	case e.Agg != nil:
+		i := e.Index - len(e.Agg.GroupExprs)
+		if i >= len(e.Agg.Aggs) {
+			call, ok := groupingMaskCall(e.Agg, e.Index)
+			if !ok {
+				return e.Agg.Output()[e.Index].Name
+			}
+			return expr(call, e.Agg.Child)
+		}
+		call := &e.Agg.Aggs[i]
+		if t, ok := optimizer.ExprResultType(call.Arg); ok && t.Name == "bytea" && strings.EqualFold(call.Name, "string_agg") && reg.constant != nil {
+			// The delimiter is of the type of the values.
+			if text, ok := reg.constant(call.Arg2, t); ok {
+				plain := expr
+				expr = func(x optimizer.Expr, over optimizer.Node) string {
+					if x == call.Arg2 {
+						return text
+					}
+					return plain(x, over)
+				}
+			}
+		}
+		return partialAggPrefix(e.Agg, e.Index) + aggregateText(call, e.Agg.Input(), expr)
+	case e.Window != nil:
+		f := &e.Window.Funcs[e.Index]
+		args := make([]string, len(f.Args))
+		for i, a := range f.Args {
+			args[i] = expr(a, e.Window.Child)
+		}
+		text := strings.ToLower(f.Name) + "(" + strings.Join(args, ", ") + ")"
+		if f.Star {
+			text = strings.ToLower(f.Name) + "(*)"
+		}
+		if f.Filter != nil {
+			text += " FILTER (WHERE " + expr(f.Filter, e.Window.Child) + ")"
+		}
+		return text + " OVER " + pgQuoteIdent(e.Window.Name)
+	}
+	return expr(e.Expr, e.Over)
+}
+
+// exprText deparses x, an expression over the rows of over, at the node at.
+func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, qualify bool) string {
+	if over == nil {
+		return formatKeyExprQual(x, reg, qualify)
+	}
+	// The columns print as what they are, and the sublinks of x are not copied,
+	// since their numbers go by the expression.
+	if reg.boundaryKeyName == nil {
+		reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
+	}
+	optimizer.WalkExprTree(x, func(sub optimizer.Expr) {
+		if r, ok := sub.(*optimizer.RowExpr); ok {
+			if c, ok := optimizer.WholeRow(r, over); ok {
+				if reg.rowNames == nil {
+					reg.rowNames = map[*optimizer.RowExpr]string{}
+				}
+				reg.rowNames[r] = reg.columnText(c, qualify)
+			}
+			return
+		}
+		if c, ok := optimizer.TargetColumn(over, sub); ok {
+			if reg.targetText == nil {
+				reg.targetText = map[optimizer.Expr]string{}
+			}
+			reg.targetText[sub] = reg.columnText(c, qualify)
+			return
+		}
+		c, ok := sub.(*optimizer.ColumnRef)
+		if !ok {
+			return
+		}
+		e, ok := optimizer.EntryOf(over, c.Index)
+		if !ok {
+			return
+		}
+		reg.boundaryKeyName[c] = reg.entryText(e, at, qualify)
+	})
+	out := formatKeyExprQual(x, reg, qualify)
+	optimizer.WalkExprTree(x, func(sub optimizer.Expr) {
+		switch c := sub.(type) {
+		case *optimizer.ColumnRef:
+			delete(reg.boundaryKeyName, c)
+		case *optimizer.RowExpr:
+			delete(reg.rowNames, c)
+		}
+	})
+	return out
+}
+
+// aggregateText is get_agg_expr.
+func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func(optimizer.Expr, optimizer.Node) string) string {
+	var args []string
+	for _, a := range append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...) {
+		if a != nil {
+			args = append(args, expr(a, over))
+		}
+	}
+	order := func(keys []optimizer.SortKey) string {
+		list := make([]string, len(keys))
+		for i, k := range keys {
+			list[i] = expr(k.Expr, over) + sortOrderSuffix(k)
+		}
+		return "ORDER BY " + strings.Join(list, ", ")
+	}
+	text := call.Name + "("
+	if call.Distinct {
+		text += "DISTINCT "
+	}
+	if call.Star {
+		text += "*"
+	}
+	text += strings.Join(args, ", ")
+	if len(call.OrderBy) > 0 {
+		text += " " + order(call.OrderBy)
+	}
+	text += ")"
+	if call.WithinGroup {
+		text += " WITHIN GROUP (" + order(call.WithinGroupOrderBy) + ")"
+	}
+	if call.Filter != nil {
+		text += " FILTER (WHERE " + expr(call.Filter, over) + ")"
+	}
+	return text
+}

@@ -658,25 +658,6 @@ func (o *ddlOp) execDropExtension(s *parser.DropCompatStmt) error {
 	return o.performDeletions(roots, s.Behavior)
 }
 
-// dropSchemaExtensions is the part of DROP SCHEMA for the extensions in it.
-func (o *ddlOp) dropSchemaExtensions(schema string, behavior parser.DropBehavior) error {
-	d, err := o.foreignDDL()
-	if err != nil {
-		return nil
-	}
-	oid := d.im.SchemaOID(schema, d.dbOid)
-	root := &dropObject{class: describeClassNamespace, oid: oid, desc: "schema " + schema,
-		deps: func() (out []*dropObject) {
-			for _, e := range d.im.ListExtensions(d.ctx.CurrentDatabase) {
-				if e.NamespaceOID == oid {
-					out = append(out, d.dropExtensionObject(o, e, behavior))
-				}
-			}
-			return out
-		}}
-	return o.performDeletions([]*dropObject{root}, behavior)
-}
-
 // owningExtension is the extension obj belongs to, unless its own script is
 // running (findDependentObjects, DEPENDENCY_EXTENSION).
 func (d *foreignDDL) owningExtension(o *ddlOp, obj *dropObject, behavior parser.DropBehavior) *dropObject {

@@ -54,15 +54,6 @@ type ddlOp struct {
 	foundRoutines map[routineName]foundRoutine
 	// addedSchema has the names that qualifyNames gave a schema.
 	addedSchema map[string]bool
-	// pendingDropShadow carries the table a CREATE displaced by overwriting a
-	// same-transaction deferred-DROP's still-present catalog slot
-	// (M0134-0023). Set by execCreateTable right after
-	// CancelPendingTableDropMatching confirms the collision is a same-session
-	// recreate, and read by both the direct CREATE TABLE path (below) and
-	// execCreateTableAs (CTAS / SELECT INTO share this ddlOp instance) so each
-	// can (a) use CreateTableReplacingPendingDrop instead of the guarded
-	// CreateTable, and (b) stash it on the DDLUndoEntry for ROLLBACK restore.
-	pendingDropShadow *catalog.Table
 	// processed counts the rows a populating CREATE TABLE AS / SELECT INTO /
 	// CREATE MATERIALIZED VIEW wrote; reportProcessed says the statement's
 	// CommandComplete tag is PostgreSQL's `SELECT <n>` (createas.c:349,
@@ -355,17 +346,22 @@ func (o *ddlOp) Open(ctx *Context) error {
 }
 func (o *ddlOp) Close() error { return nil }
 
-func (o *ddlOp) Next() (TupleSlot, error) {
+func (o *ddlOp) Next() (slot TupleSlot, err error) {
 	if o.done {
 		return nil, EOF
 	}
 	o.done = true
 	if !commitsMidway(o.plan.Stmt) {
-		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
+		done := recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))
+		defer func() {
+			if conflict := done(); err == nil {
+				err = conflict
+			}
+		}()
 	}
 	defer forgetDomains(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	slot, err := o.execute()
+	slot, err = o.execute()
 	if err == nil {
 		err = o.deleteCommentsOfDropped()
 	}
@@ -431,7 +427,7 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	case *parser.DropIndexStmt:
 		return nil, o.execDropIndex(s)
 	case *parser.DropViewStmt:
-		return nil, o.execDropView(s)
+		return nil, o.dropRelations("view", s.Names, s.IfExists, s.Behavior, s.Pos())
 	case *parser.TruncateStmt:
 		return nil, o.execTruncate(s, false)
 	case *parser.AlterTableStmt:
@@ -502,6 +498,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execDropRule(s)
 	case *parser.AlterRuleRenameStmt:
 		return nil, o.execAlterRuleRename(s)
+	case *parser.AlterTriggerRenameStmt:
+		return nil, o.execRenameTrigger(s)
 	case *parser.DropTriggerStmt:
 		return nil, o.execDropTrigger(s)
 	case *parser.DropCompatStmt:
@@ -3552,43 +3550,13 @@ func columnTypeStorageCode(cat catalog.Catalog, col catalog.Column) byte {
 	return userTypeAttrsForOID(typOID).TypStorage
 }
 
-// createTableHonoringPendingDrop installs a new table, routing through
-// InMemory.CreateTableReplacingPendingDrop instead of the ordinary
-// Catalog.CreateTable when this call is recreating a name whose collision
-// check was waived because it matched a same-transaction deferred DROP
-// (o.pendingDropShadow != nil — set by execCreateTable's existence check).
-// Shared by the direct CREATE TABLE path and execCreateTableAs (CTAS /
-// SELECT INTO), which is why the shadow is threaded through the ddlOp
-// receiver rather than a parameter. M0134-0023.
-func (o *ddlOp) createTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
-	tbl, err := o.registerTableHonoringPendingDrop(name, cols, dbOid)
+// createStoredTable registers a table and makes its file.
+func (o *ddlOp) createStoredTable(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
+	tbl, err := o.ctx.Catalog.CreateTable(name, cols, dbOid)
 	if err != nil {
 		return nil, err
 	}
-	if terr := o.touchHeapMainForkFile(tbl); terr != nil {
-		return nil, terr
-	}
-	return tbl, nil
-}
-
-// registerTableHonoringPendingDrop is createTableHonoringPendingDrop without
-// the heap file, for a relation kind that has no storage.
-func (o *ddlOp) registerTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
-	var tbl *catalog.Table
-	var err error
-	if o.pendingDropShadow != nil {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			tbl, err = im.CreateTableReplacingPendingDrop(name, cols, dbOid)
-		} else {
-			tbl, err = o.ctx.Catalog.CreateTable(name, cols, dbOid)
-		}
-	} else {
-		tbl, err = o.ctx.Catalog.CreateTable(name, cols, dbOid)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return tbl, nil
+	return tbl, o.touchHeapMainForkFile(tbl)
 }
 
 // touchHeapMainForkFile eagerly creates tbl's on-disk main-fork file,
@@ -3816,36 +3784,13 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if checkName.Schema == "" && !s.Temporary {
 		checkName.Schema = "public"
 	}
-	if s.Temporary {
-		if err := o.applyPendingTempDrop(checkName); err != nil {
-			return err
-		}
-	}
 	if _, exists := o.ctx.Catalog.LookupTable(checkName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
-		// M0134-0023: a name this same session DROPped inside the current
-		// explicit transaction stays physically present in the shared catalog
-		// until COMMIT (deferred removal, see PendingTableDrop) so a concurrent
-		// session and ROLLBACK still see it — but it must be INVISIBLE to this
-		// session's own collision check here, mirroring PG's MVCC-snapshot
-		// collision check in heap_create_with_catalog (a same-txn-deleted tuple
-		// is invisible to the creator too). For CREATE TEMP TABLE see
-		// applyPendingTempDrop.
-		if !s.Temporary {
-			if bsess, ok := o.ctx.Session.(*BasicSession); ok {
-				if pending := bsess.CancelPendingTableDropMatching(checkName); pending != nil {
-					o.pendingDropShadow = pending.Table
-					goto afterExistsCheck
-				}
-			}
-		}
 		if s.IfNotExists {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
 		}
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
-afterExistsCheck:
-
 	if s.IfNotExists {
 		if err := checkTableDefinition(s); err != nil {
 			return err
@@ -3929,7 +3874,7 @@ afterExistsCheck:
 		for _, ov := range s.OfTypeColumnOptions {
 			idx := -1
 			for i := range derived {
-				if strings.EqualFold(derived[i].Name, ov.Name) {
+				if derived[i].Name == ov.Name {
 					idx = i
 					break
 				}
@@ -3976,6 +3921,9 @@ afterExistsCheck:
 					Message: fmt.Sprintf("cannot inherit from partitioned table %q", parentName.Name),
 					Detail:  "This operation is not supported for partitioned tables."}
 			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && im.IsPartitionChild(parent.OID) {
+				return &ExecError{Code: "42809", Pos: s.Pos(), Message: fmt.Sprintf("cannot inherit from partition \"%s\"", parent.Name)}
+			}
 			inheritParents = append(inheritParents, parent)
 			// Append parent columns (deep copy to avoid aliasing).
 			// Deduplicate: skip columns whose name already exists — multiple
@@ -3985,7 +3933,7 @@ afterExistsCheck:
 			for _, pc := range parent.Columns {
 				found := false
 				for i, ec := range cols {
-					if strings.EqualFold(ec.Name, pc.Name) {
+					if ec.Name == pc.Name {
 						found = true
 						// Detect storage parameter conflicts between multiple INHERITS parents.
 						pcStor := strings.ToLower(pc.Storage)
@@ -4033,7 +3981,7 @@ afterExistsCheck:
 					// M0134-0005k.
 					if c.NotNull {
 						for _, pnc := range parent.NotNullConstraints {
-							if pnc.NoInherit && strings.EqualFold(pnc.ColName, pc.Name) {
+							if pnc.NoInherit && pnc.ColName == pc.Name {
 								c.NotNull = false
 								break
 							}
@@ -4047,7 +3995,7 @@ afterExistsCheck:
 	// Track which column names came from INHERITS (used below for LIKE merge vs error).
 	inheritedColNames := make(map[string]bool, len(cols))
 	for _, c := range cols {
-		inheritedColNames[strings.ToLower(c.Name)] = true
+		inheritedColNames[c.Name] = true
 	}
 	// Build a set of INHERITS parent OIDs so LIKE can detect overlap. M0097-0023.
 	inheritParentOIDSet := make(map[uint32]bool, len(inheritParents))
@@ -4084,7 +4032,7 @@ afterExistsCheck:
 		// Build a lookup map for explicit columns by name.
 		colByName := make(map[string]parser.ColumnDef, len(s.Columns))
 		for _, c := range s.Columns {
-			key := strings.ToLower(c.Name)
+			key := c.Name
 			// A "constraint-only" entry (Type.Name == "", synthesized for a
 			// bare table-level `NOT NULL col [NO INHERIT]` constraint,
 			// M0119-0004) must never shadow the column's own REAL typed
@@ -4138,9 +4086,9 @@ afterExistsCheck:
 		newColAttno := 0 // position of c among the columns that the command defines
 		mergeExplicitColumnIntoInherited := func(c catalog.Column) (merged bool, err error) {
 			newColAttno++
-			lname := strings.ToLower(c.Name)
+			lname := c.Name
 			for i := range cols {
-				if !strings.EqualFold(cols[i].Name, c.Name) {
+				if cols[i].Name != c.Name {
 					continue
 				}
 				if !inheritedColNames[lname] {
@@ -4268,8 +4216,8 @@ afterExistsCheck:
 					// this column (if one exists), so comments can be copied by name.
 					if sc.NotNull {
 						for _, nnc := range src.NotNullConstraints {
-							if strings.EqualFold(nnc.ColName, sc.Name) {
-								colKey := strings.ToLower(sc.Name)
+							if nnc.ColName == sc.Name {
+								colKey := sc.Name
 								if _, alreadyMapped := likeNotNullByCol[colKey]; !alreadyMapped {
 									likeNotNullByCol[colKey] = likeNotNullEntry{
 										name:      nnc.Name,
@@ -4339,7 +4287,7 @@ afterExistsCheck:
 					}
 				}
 			} else {
-				c, ok := colByName[strings.ToLower(item)]
+				c, ok := colByName[item]
 				if ok {
 					if c.Type.Name == "" {
 						// Constraint-only column (e.g. NOT NULL colname from
@@ -4347,7 +4295,7 @@ afterExistsCheck:
 						// constraint into the already-inherited column instead
 						// of adding a duplicate. DU-002 (M0119-0004).
 						for i := range cols {
-							if strings.EqualFold(cols[i].Name, c.Name) {
+							if cols[i].Name == c.Name {
 								if c.NotNull {
 									cols[i].NotNull = true
 								}
@@ -4371,7 +4319,7 @@ afterExistsCheck:
 				// already-inherited column instead of adding a duplicate.
 				// DU-002 (M0119-0004).
 				for i := range cols {
-					if strings.EqualFold(cols[i].Name, c.Name) {
+					if cols[i].Name == c.Name {
 						if c.NotNull {
 							cols[i].NotNull = true
 						}
@@ -5456,10 +5404,10 @@ afterExistsCheck:
 	if len(inheritParents) > 0 {
 		localCols := make(map[string]bool, len(s.Columns))
 		for _, c := range s.Columns {
-			localCols[strings.ToLower(c.Name)] = true
+			localCols[c.Name] = true
 		}
 		for i := range cols {
-			lname := strings.ToLower(cols[i].Name)
+			lname := cols[i].Name
 			if inheritedColNames[lname] && !localCols[lname] {
 				cols[i].Inherited = true
 			}
@@ -5496,9 +5444,11 @@ afterExistsCheck:
 	if err := o.bindTableOperators(s, cols); err != nil {
 		return err
 	}
-	createTable := o.createTableHonoringPendingDrop
+	createTable := o.createStoredTable
 	if s.ForeignServer != "" {
-		createTable = o.registerTableHonoringPendingDrop
+		createTable = func(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
+			return o.ctx.Catalog.CreateTable(name, cols, dbOid)
+		}
 	}
 	tbl, err := createTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
@@ -5515,7 +5465,7 @@ afterExistsCheck:
 	defer func() {
 		if retErr != nil && !createUndoRecorded {
 			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow})
+				sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false})
 			}
 		}
 	}()
@@ -5666,7 +5616,7 @@ afterExistsCheck:
 	// Record for rollback before heap sync — if heap sync fails the catalog
 	// entry is already live and must be cleaned up on ROLLBACK.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
+		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
 	}
 	createUndoRecorded = true
@@ -5787,14 +5737,14 @@ afterExistsCheck:
 			if oc.Type.Name == "" {
 				continue
 			}
-			key := strings.ToLower(oc.Name)
+			key := oc.Name
 			if _, exists := origColByName[key]; !exists {
 				origColByName[key] = oc
 			}
 		}
 		pkColSet := make(map[string]bool, len(pkCols))
 		for _, c := range pkCols {
-			pkColSet[strings.ToLower(c)] = true
+			pkColSet[c] = true
 		}
 		// A table-level `[CONSTRAINT name] NOT NULL col [NO INHERIT]` marks
 		// its column NOT NULL even when the column carries no inline NOT
@@ -5819,7 +5769,7 @@ afterExistsCheck:
 			if !col.NotNull {
 				continue
 			}
-			colKey := strings.ToLower(col.Name)
+			colKey := col.Name
 			// §18.3 (B): build this column's ordered NOT NULL entry list —
 			// the column's own resolved algorithm-A result (or an implicit
 			// unnamed entry when NOT NULL is only implied by PRIMARY KEY/
@@ -5841,7 +5791,7 @@ afterExistsCheck:
 				entries = append(entries, nnEntry{entry.name, entry.noInherit})
 			}
 			for i, c := range s.TableNotNullCols {
-				if strings.EqualFold(c, col.Name) {
+				if c == col.Name {
 					entries = append(entries, nnEntry{s.TableNotNullNames[i], s.TableNotNullNoInherit[i]})
 				}
 			}
@@ -5892,7 +5842,7 @@ afterExistsCheck:
 						if pnc.NoInherit {
 							continue
 						}
-						if strings.EqualFold(pnc.ColName, col.Name) {
+						if pnc.ColName == col.Name {
 							if inhCount == 0 && pnc.Name != "" {
 								name = pnc.Name
 							}
@@ -5926,7 +5876,7 @@ afterExistsCheck:
 						if pnc.NoInherit {
 							continue
 						}
-						if strings.EqualFold(pnc.ColName, col.Name) {
+						if pnc.ColName == col.Name {
 							inhCount = 1
 							break
 						}
@@ -6025,7 +5975,7 @@ afterExistsCheck:
 						continue
 					}
 					for _, dstNC := range tbl.NamedChecks {
-						if strings.EqualFold(srcNC.Name, dstNC.Name) && dstNC.OID != 0 {
+						if srcNC.Name == dstNC.Name && dstNC.OID != 0 {
 							if err := setComment(o.ctx, oidPgConstraint, dstNC.OID, 0, desc); err != nil {
 								return err
 							}
@@ -6044,7 +5994,7 @@ afterExistsCheck:
 						continue
 					}
 					for _, dstNN := range tbl.NotNullConstraints {
-						if strings.EqualFold(srcNN.ColName, dstNN.ColName) && dstNN.OID != 0 {
+						if srcNN.ColName == dstNN.ColName && dstNN.OID != 0 {
 							if err := setComment(o.ctx, oidPgConstraint, dstNN.OID, 0, desc); err != nil {
 								return err
 							}
@@ -6059,7 +6009,7 @@ afterExistsCheck:
 						continue
 					}
 					for j, dstCol := range tbl.Columns {
-						if strings.EqualFold(srcCol.Name, dstCol.Name) {
+						if srcCol.Name == dstCol.Name {
 							if err := setComment(o.ctx, oidPgClass, tbl.OID, int32(j+1), desc); err != nil {
 								return err
 							}
@@ -6153,7 +6103,7 @@ func likeIndexColsMatch(a, b []string) bool {
 		return false
 	}
 	for i := range a {
-		if !strings.EqualFold(a[i], b[i]) {
+		if a[i] != b[i] {
 			return false
 		}
 	}
@@ -6192,7 +6142,7 @@ func (o *ddlOp) autoCheckName(tbl *catalog.Table, expr string) string {
 		if len(distinct) == 1 {
 			name := distinct[0]
 			for _, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, name) {
+				if col.Name == name {
 					name = col.Name
 				}
 			}
@@ -6255,7 +6205,7 @@ func collectCheckExprColumns(e parser.Expr, out *[]string) {
 	switch n := e.(type) {
 	case *parser.ColumnRef:
 		if n.Column != "" {
-			*out = append(*out, strings.ToLower(n.Column))
+			*out = append(*out, n.Column)
 		}
 	case *parser.BinaryOp:
 		collectCheckExprColumns(n.Left, out)
@@ -6343,7 +6293,7 @@ func validateCheckExprColumns(exprSQL, table string, cols []catalog.Column) erro
 			}
 		}
 		if !strings.EqualFold(c, table) && !strings.EqualFold(c, "tableoid") &&
-			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c) }) {
+			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return col.Name == c }) {
 			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
 		}
 	}
@@ -6447,6 +6397,15 @@ func ctasColumnTypmod(t catalog.Type) []int64 {
 	return append([]int64(nil), t.Args...)
 }
 
+// resultColumnType is the type of a column that is made from a result: an array
+// can be named "text[]" there, a name that the codec keeps for catalogs.
+func resultColumnType(t catalog.Type) catalog.Type {
+	if elem, ok := strings.CutSuffix(t.Name, "[]"); ok {
+		t.Name, t.IsArray = elem, true
+	}
+	return t
+}
+
 // checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
 // a query has given.
 func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
@@ -6494,7 +6453,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	if o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		// No storage: create an empty table with no columns.
-		_, err := o.createTableHonoringPendingDrop(s.Name, nil, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		_, err := o.createStoredTable(s.Name, nil, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if err != nil {
 			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 		}
@@ -6528,6 +6487,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	cols := make([]catalog.Column, len(outSchema))
 	for i, sc := range outSchema {
+		sc.Type = resultColumnType(sc.Type)
 		typeName := sc.Type.Name
 		if typeName == "" || typeName == "unknown" {
 			typeName = "text"
@@ -6547,7 +6507,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		// its length — must not lose the length that tells it from the
 		// one-byte "char". M0149-0001h1a46.
 		cols[i] = catalog.Column{
-			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray},
+			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
@@ -6562,7 +6522,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return err
 	}
-	tbl, err := o.createTableHonoringPendingDrop(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, err := o.createStoredTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -6602,7 +6562,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		}
 	}
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
+		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
 		// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass.
 		// Mirrors DefineRelation → register_on_commit_action (tablecmds.c:19261).
@@ -6870,6 +6830,9 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		if err := o.clonePartitionIndex(s.Pos(), tbl, parentIdx); err != nil {
 			return err
 		}
+	}
+	if err := cloneRowTriggers(o.ctx, parent, tbl); err != nil {
+		return err
 	}
 	// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass. The
 	// partition-child parser arm captures the clause, and the child carries its
@@ -7211,12 +7174,7 @@ func renderCheckPredicate(rawExpr string, pretty bool) string {
 // reproducing that needs recursive pretty support, out of scope for this slice
 // (DU-002-ah slice A boundary).
 func stripTopLevelSelfWrapParen(e parser.Expr, deparsed string) (string, bool) {
-	bo, ok := e.(*parser.BinaryOp)
-	if !ok {
-		return "", false
-	}
-	switch bo.Op {
-	case parser.OpAnd, parser.OpOr:
+	if name, args := operatorOf(e); len(args) != 2 || name.Name == "" { // AND and OR have none
 		return "", false
 	}
 	if strings.HasPrefix(deparsed, "(") && strings.HasSuffix(deparsed, ")") {
@@ -7284,7 +7242,7 @@ const domainValueSchema = "\x00value"
 func upcaseDomainValuePlaceholder(e parser.Expr) {
 	switch v := e.(type) {
 	case *parser.ColumnRef:
-		if v.Schema == "" && v.Table == "" && strings.EqualFold(v.Column, "value") {
+		if v.Schema == "" && v.Table == "" && v.Column == "value" {
 			v.Schema, v.Column = domainValueSchema, "VALUE"
 		}
 	case *parser.BinaryOp:
@@ -7662,135 +7620,11 @@ func deriveTargetName(e parser.Expr) string {
 	return ""
 }
 
-// transitiveDep describes a single view or materialized view that will be
-// transitively dropped when its parent is dropped with CASCADE.
-type transitiveDep struct {
-	kind       string // "view" or "materialized view"
-	name       parser.ObjectName
-	parentKind string // "table", "view", or "materialized view"
-	parentName parser.ObjectName
-}
-
-// collectAllViewTransitiveDeps returns all views and materialized views that
-// transitively depend on startName, which is not included, in the order of
-// findDependentObjects: each followed by its own dependents, the older first.
-// parentKind and parentName are those of the relation that pulled the view in.
-func collectAllViewTransitiveDeps(im *catalog.InMemory, startName parser.ObjectName, dbOid uint32) []transitiveDep {
-	start, ok := im.LookupTable(startName, dbOid)
-	if !ok {
-		return nil
-	}
-	views := append(im.AllUserViews(dbOid), im.AllUserMatViews(dbOid)...)
-	slices.SortFunc(views, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
-	kind := func(t *catalog.Table) string {
-		switch {
-		case t.IsMatView:
-			return "materialized view"
-		case t.View != nil:
-			return "view"
-		}
-		return "table"
-	}
-	seen := map[uint32]bool{start.OID: true}
-	var result []transitiveDep
-	var visit func(t *catalog.Table)
-	visit = func(t *catalog.Table) {
-		for _, v := range views {
-			if v.View != nil && !seen[v.OID] && viewReads(v, t) {
-				seen[v.OID] = true
-				result = append(result, transitiveDep{kind: kind(v), name: parser.ObjectName{Schema: v.Schema, Name: v.Name},
-					parentKind: kind(t), parentName: parser.ObjectName{Schema: t.Schema, Name: t.Name}})
-				visit(v)
-			}
-		}
-	}
-	visit(start)
-	return result
-}
-
-// execDropView removes a view from the catalog. No relation
-// file is involved — views are virtual.
-func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
-	d, err := o.foreignDDL()
-	if err != nil {
-		return err
-	}
-	var roots []*dropObject
-	for _, name := range s.Names {
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
-			continue
-		}
-		tbl, ok := o.lookupTableWithSearch(name)
-		if !ok {
-			if !s.IfExists {
-				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("view %q does not exist", name.String())}
-			}
-			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
-			continue
-		}
-		if err := dropWrongRelkind(tbl, "view"); err != nil {
-			return err
-		}
-		roots = append(roots, d.dropTableObject(o, tbl))
-	}
-	if len(roots) == 0 {
-		return nil
-	}
-	return o.performDeletions(roots, s.Behavior)
-}
-
-// execDropOneView drops a single view, cascading to dependent views when
-// behavior == DropCascade. The dropped map prevents infinite recursion on
-// circular view definitions. M0097-0021.
-func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool) error {
-	key := strings.TrimPrefix(name.String(), "public.")
-	if dropped[key] {
-		return nil // already being dropped in this cascade
-	}
-	if ifExists && o.dropSchemaQualifiedNotice(name) {
-		return nil
-	}
-	tbl, ok := o.lookupTableWithSearch(name)
-	if !ok {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("view %q does not exist", name.String())}
-	}
-
-	// Mark as being dropped before recursing to break circular dependency cycles.
-	dropped[key] = true
-
-	// CASCADE: drop any dependent views and matviews before dropping this one.
-	// Notices are emitted by the top-level caller (execDropView), not here.
-	if behavior == parser.DropCascade {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			deps := viewsDependingOnView(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			for _, depName := range deps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneView(catalog.ExplicitName(depName.Schema, depName.Name), true, behavior, pos, dropped); err != nil {
-						return err
-					}
-				}
-			}
-			matDeps := matViewsDependingOnRelation(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			for _, depName := range matDeps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	if err := o.ctx.Catalog.DropView(name, ifExists, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
+// dropView removes one view or materialized view; performDeletions has seen to
+// what depends on it.
+func (o *ddlOp) dropView(tbl *catalog.Table) error {
+	if err := o.ctx.Catalog.DropView(tbl.ExplicitName(), false, ctxSeqDBOid(o.ctx)); err != nil {
+		return &ExecError{Code: "42P01", Message: err.Error()}
 	}
 	// Restart persistence (M0119-0004 follow-up): stamp xmax on the on-disk
 	// pg_class/pg_attribute rows this view's own CREATE VIEW wrote via
@@ -7809,128 +7643,70 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 			}
 		}
 	}
-	return nil
-}
-
-// execDropOneMatView drops a single materialized view, cascading to dependent matviews when
-// behavior == DropCascade. The dropped map prevents infinite recursion.
-// emitNotice controls whether this call emits its own NOTICE (false when called from execDropTable/View
-// which already emits the grouped notice at the top level).
-func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool, emitNotice bool) error {
-	key := strings.TrimPrefix(name.String(), "public.")
-	if dropped[key] {
-		return nil // already being dropped in this cascade
-	}
-	if ifExists && o.dropSchemaQualifiedNotice(name) {
+	if !tbl.IsMatView {
 		return nil
 	}
-	tbl, ok := o.lookupTableWithSearch(name)
-	if !ok {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("materialized view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("materialized view %q does not exist", name.String())}
-	}
-
-	// Mark as being dropped before recursing to break circular dependency cycles.
-	dropped[key] = true
-
-	// CASCADE: drop any dependent matviews before dropping this one.
-	// Only emit notices when emitNotice=true (top-level DROP MATERIALIZED VIEW only).
-	if behavior == parser.DropCascade {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			matDeps := matViewsDependingOnRelation(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if emitNotice {
-				// Emit cascade notice before dropping.
-				newDeps := make([]parser.ObjectName, 0, len(matDeps))
-				for _, dep := range matDeps {
-					if !dropped[strings.TrimPrefix(dep.String(), "public.")] {
-						newDeps = append(newDeps, dep)
-					}
-				}
-				if len(newDeps) == 1 {
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(newDeps[0], o.ctx)))
-				} else if len(newDeps) > 1 {
-					details := make([]string, len(newDeps))
-					for i, d := range newDeps {
-						details[i] = fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(d, o.ctx))
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(newDeps)),
-						strings.Join(details, "\n"),
-					)
-				}
-			}
-			for _, depName := range matDeps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	if err := o.ctx.Catalog.DropView(name, ifExists, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("materialized view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
-	}
-	// Restart persistence: stamp xmax on the on-disk pg_class/pg_attribute
-	// rows this matview's own CREATE MATERIALIZED VIEW wrote via
-	// syncTableToCatalogHeap (M0119-0004's matview-persistence loop added the
-	// write side but never the drop-side cleanup — replayMatViewRecords's own
-	// "matview dropped since the snapshot" comment already anticipated this;
-	// it was simply never wired up). Without this, DROP MATERIALIZED VIEW
-	// followed by a restart resurrects the matview. Mirrors
-	// dropTableByRefImmediate / execDropOneView's identical cleanup.
-	if catalogHeapSyncAvailable(o.ctx) {
-		if xidErr := o.ctx.MaterializeWriterXID(); xidErr == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-			if err := dropRelationDepend(o.ctx, tbl.OID); err != nil {
-				return err
-			}
-		}
-	}
-	// Physical-storage cleanup: unlike DROP TABLE (dropTableByRefImmediate),
-	// DROP MATERIALIZED VIEW never released the matview's own heap file —
-	// it has real on-disk storage (populated by CREATE/REFRESH MATERIALIZED
-	// VIEW) despite living in the catalog's view-shaped Table entry. Without
-	// this the file leaks on every drop. DropRelation's os.IsNotExist guard
-	// makes this safe to call even for a never-materialized (WITH NO DATA)
-	// or restart-downgraded-to-virtual matview that has no backing file yet.
-	// The removal waits for commit (dropRelationStorage).
+	// The file goes at commit. A matview without data may have none.
 	return dropRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
 }
 
-// viewsDependingOnView returns all views whose body directly references the given view name.
-// Used by DROP VIEW CASCADE to find dependent views. M0097-0021.
-func viewsDependingOnView(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	return viewsReading(im, im.AllUserViews(dbOid), target, dbOid)
+func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
+	if o.ctx.Pool == nil {
+		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP TABLE requires Pool in Context"}
+	}
+	return o.dropRelations("table", s.Names, s.IfExists, s.Behavior, s.Pos())
 }
 
-// matViewsDependingOnRelation returns the names of materialized views that directly reference
-// the given table/view/matview name in their SELECT body. Used by CASCADE drops.
-func matViewsDependingOnRelation(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	return viewsReading(im, im.AllUserMatViews(dbOid), target, dbOid)
-}
-
-// viewsReading are those of views that read the relation target.
-func viewsReading(im *catalog.InMemory, views []*catalog.Table, target parser.ObjectName, dbOid uint32) (deps []parser.ObjectName) {
-	if t, ok := im.LookupTable(target, dbOid); ok {
-		for _, v := range views {
-			if v.View != nil && v.OID != t.OID && viewReads(v, t) {
-				deps = append(deps, parser.ObjectName{Schema: v.Schema, Name: v.Name})
+// dropRelations is RemoveRelations for tables, views and materialized views.
+func (o *ddlOp) dropRelations(kind string, names []parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	var roots []*dropObject
+	for _, name := range names {
+		if ifExists && o.dropSchemaQualifiedNotice(name) {
+			continue
+		}
+		tbl, ok := o.lookupTableWithSearch(name)
+		if !ok {
+			if ifExists {
+				o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", kind, name.String()))
+				continue
+			}
+			return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("%s %q does not exist", kind, name.String())}
+		}
+		if err := dropWrongRelkind(tbl, kind); err != nil {
+			return err
+		}
+		if slices.ContainsFunc(roots, func(r *dropObject) bool { return r.oid == tbl.OID }) {
+			continue
+		}
+		root := d.dropTableObject(o, tbl)
+		if kind == "table" {
+			root.drop = func() error {
+				// In a transaction block the table goes at COMMIT. CASCADE has
+				// changed what depends on it, so the table goes at once then.
+				return o.dropTableByRef(name, tbl)
 			}
 		}
+		roots = append(roots, root)
 	}
-	return deps
+	if len(roots) == 0 {
+		return nil
+	}
+	return o.performDeletions(roots, behavior)
+}
+
+// viewsReading are the views and materialized views that name the relation in
+// their query.
+func viewsReading(im *catalog.InMemory, tbl *catalog.Table, dbOid uint32) (out []*catalog.Table) {
+	for _, v := range im.UserRelations(dbOid) {
+		if v.View != nil && v != tbl && viewReads(v, tbl) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // viewReads reports whether the query of v names the relation t. The queries of
@@ -7963,250 +7739,16 @@ func viewReads(v, t *catalog.Table) bool {
 	})
 }
 
-func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
-	return o.dropTables(s, false)
-}
-
-// dropTables is execDropTable; DROP OWNED BY takes foreign tables too.
-func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
-	if o.ctx.Pool == nil {
-		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP TABLE requires Pool in Context"}
-	}
-	// Track tables already dropped by cascade during this statement so we can skip
-	// them if they also appear explicitly in s.Names (avoids "does not exist" errors).
-	cascadeDropped := make(map[string]bool)
-	// Pre-build the explicit drop set so we can suppress cascade notices for tables
-	// that are also being dropped explicitly (PostgreSQL doesn't emit those notices).
-	explicitDropSet := make(map[string]bool, len(s.Names))
-	for _, n := range s.Names {
-		explicitDropSet[n.String()] = true
-	}
-	for _, name := range s.Names {
-		if cascadeDropped[name.String()] {
-			continue // already removed by cascade from a prior table in this statement
-		}
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
-			continue
-		}
-		tbl, ok := o.lookupTableWithSearch(name)
-		if !ok {
-			if s.IfExists {
-				o.ctx.AddNotice(fmt.Sprintf("table %q does not exist, skipping", name.String()))
-				continue
-			}
-			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("table %q does not exist", name.String())}
-		}
-		if !foreignToo {
-			if err := dropWrongRelkind(tbl, "table"); err != nil {
-				return err
-			}
-		}
-		// Drop dependent tables before dropping the parent:
-		// - Partition children: ALWAYS (they can't exist without the parent).
-		// - Inheritance children: only with CASCADE (M0100-0004).
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			// dropPartitionDescendants recurses depth-first so grandchild
-			// partitions are dropped before their parents. Without recursion,
-			// DROP TABLE on a 2-level partitioned hierarchy left grandchildren
-			// in the catalog, causing "relation already exists" on the next
-			// CREATE TABLE with the same name. M0097-0028.
-			var dropPartitionDescendants func(parent *catalog.Table) error
-			dropPartitionDescendants = func(parent *catalog.Table) error {
-				for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-					if err := dropPartitionDescendants(child); err != nil {
-						return err
-					}
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if err := o.dropTableByRef(childName, child, false); err != nil {
-						return err
-					}
-					// Record the cascade-dropped partition so a later EXPLICIT mention of
-					// the same partition in this multi-table DROP (e.g. teardown
-					// `DROP TABLE ppk, pfk, pfk1` where pfk1 is a partition of pfk) is
-					// skipped instead of raising "table ... does not exist". PostgreSQL
-					// resolves all DROP targets as one set, so a partition listed
-					// alongside its parent is dropped once, not twice. fk-partitioned-1.
-					cascadeDropped[childName.String()] = true
-					cascadeDropped[child.Name] = true
-				}
-				return nil
-			}
-			if err := dropPartitionDescendants(tbl); err != nil {
-				return err
-			}
-			if s.Behavior == parser.DropCascade {
-				// Recursively collect all inheritance descendants (depth-first) so that
-				// grandchildren of a child-that-is-also-explicit are also dropped.
-				// When ctla→ctlb→inhe and ctla+ctlb are explicit, dropping ctla cascades
-				// ctlb (explicit, no notice) but we must still cascade ctlb→inhe.
-				// M0097-0023.
-				visitedOIDs := map[uint32]bool{tbl.OID: true}
-				var collectInheritanceTree func(parent *catalog.Table) []*catalog.Table
-				collectInheritanceTree = func(parent *catalog.Table) []*catalog.Table {
-					var result []*catalog.Table
-					for _, child := range im.InheritanceChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-						childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-						if cascadeDropped[childName.String()] || visitedOIDs[child.OID] {
-							continue
-						}
-						visitedOIDs[child.OID] = true
-						result = append(result, child)
-						result = append(result, collectInheritanceTree(child)...)
-					}
-					return result
-				}
-				allDescendants := collectInheritanceTree(tbl)
-				// Emit cascade notices for descendants not in the explicit drop list.
-				var noticeChildren []*catalog.Table
-				for _, child := range allDescendants {
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if !explicitDropSet[childName.String()] && !cascadeDropped[childName.String()] {
-						noticeChildren = append(noticeChildren, child)
-					}
-				}
-				if len(noticeChildren) == 1 {
-					o.ctx.AddNotice("drop cascades to " + inheritedChildDesc(o.ctx, noticeChildren[0]))
-				} else if len(noticeChildren) > 1 {
-					// PostgreSQL emits summary NOTICE + DETAIL listing each child.
-					// Normalizer strips DETAIL prefix and moves all lines to error section.
-					detail := make([]string, len(noticeChildren))
-					for i, child := range noticeChildren {
-						detail[i] = "drop cascades to " + inheritedChildDesc(o.ctx, child)
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(noticeChildren)),
-						strings.Join(detail, "\n"),
-					)
-				}
-				for _, child := range allDescendants {
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if cascadeDropped[childName.String()] {
-						continue
-					}
-					cascadeDropped[childName.String()] = true
-					if err := o.dropTableByRef(childName, child, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		// RESTRICT (default): if any views or matviews depend on this table, error with details.
-		// Include transitive deps (e.g. matviews that depend on a view that depends on this table).
-		if s.Behavior != parser.DropCascade {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				var depDescs []string
-				resolvedName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				for _, td := range collectAllViewTransitiveDeps(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, dropCascadeObjectName(td.name, o.ctx), td.parentKind, dropCascadeObjectName(td.parentName, o.ctx)))
-				}
-				if d, err := o.foreignDDL(); err == nil {
-					for _, use := range d.storedUses(o, tbl.OID) {
-						depDescs = append(depDescs, fmt.Sprintf("%s depends on table %s", use.desc, dropCascadeObjectName(resolvedName, o.ctx)))
-					}
-				}
-				if len(depDescs) > 0 {
-					return &ExecError{
-						Code:    "2BP01",
-						Pos:     s.Pos(),
-						Message: fmt.Sprintf("cannot drop table %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
-						Detail:  strings.Join(depDescs, "\n"),
-						Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
-					}
-				}
-			}
-		}
-		// CASCADE: drop views, matviews, and functions that directly or transitively reference this table.
-		if s.Behavior == parser.DropCascade {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				// Collect all dependents in display order: views, matviews (including transitively
-				// reached via view chains), then functions.
-				type cascadeDep struct {
-					kind     string            // "view", "materialized view", or "function"
-					display  string            // full display text, e.g. "view functestv3"
-					viewName parser.ObjectName // for view/matview drops
-					routine  *catalog.Routine  // for function drops
-					use      *dropObject       // a stored expression that names the table
-				}
-				var deps []cascadeDep
-				resolvedCascade := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				for _, td := range collectAllViewTransitiveDeps(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
-				}
-				// Direct function dependents (via TableDeps).
-				for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, name) {
-					dn := routineCascadeDisplayName(r)
-					deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
-				}
-				// Transitive function dependents via views being dropped.
-				for _, view := range slices.Clone(deps) {
-					if view.routine != nil || view.use != nil {
-						continue
-					}
-					for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, view.viewName) {
-						dn := routineCascadeDisplayName(r)
-						deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
-					}
-				}
-
-				if d, err := o.foreignDDL(); err == nil {
-					for _, use := range d.storedUses(o, tbl.OID) {
-						deps = append(deps, cascadeDep{display: use.desc, use: use})
-					}
-				}
-				// Emit NOTICE: 1 object → individual; N > 1 → "N other objects" + DETAIL.
-				if len(deps) == 1 {
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s", deps[0].display))
-				} else if len(deps) > 1 {
-					detail := make([]string, len(deps))
-					for i, d := range deps {
-						detail[i] = fmt.Sprintf("drop cascades to %s", d.display)
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(deps)),
-						strings.Join(detail, "\n"),
-					)
-				}
-
-				// Drop all dependents using a single shared dropped map to prevent double-drops.
-				droppedViews := map[string]bool{}
-				for _, d := range deps {
-					if d.kind == "view" {
-						if err := o.execDropOneView(catalog.ExplicitName(d.viewName.Schema, d.viewName.Name), true, parser.DropCascade, s.Pos(), droppedViews); err != nil {
-							return err
-						}
-					} else if d.kind == "materialized view" {
-						if err := o.execDropOneMatView(d.viewName, true, parser.DropCascade, s.Pos(), droppedViews, false); err != nil {
-							return err
-						}
-					} else if d.kind == "function" && d.routine != nil {
-						if rs := routineRegistry(o.ctx); rs != nil && rs.DropRoutine(d.routine) == nil {
-							if err := o.walLogDropRoutine(d.routine.OID); err != nil {
-								return err
-							}
-						}
-					} else if d.use != nil {
-						if err := d.use.drop(); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-		// Defer the leaf removal to COMMIT inside an explicit transaction
-		// (transactional-DDL visibility, alter-table-4 perm 3). CASCADE already
-		// removed dependents immediately above, so a deferred table would be
-		// inconsistent with its (gone) dependents — keep CASCADE immediate.
-		if err := o.dropTableByRef(name, tbl, s.Behavior != parser.DropCascade); err != nil {
-			return err
+// fromItems are the relations, functions and sub-selects in the FROM of q.
+func fromItems(q *parser.SelectStmt) []parser.RangeVar {
+	items := slices.Clone(q.From)
+	for _, f := range q.FromExprs {
+		items = append(items, f.Base)
+		for _, j := range f.Joins {
+			items = append(items, j.Right)
 		}
 	}
-	return nil
-}
-
-// viewsDependingOnTable returns the names of views that directly reference tableName.
-// Used by DROP TABLE CASCADE to cascade drops.
-func viewsDependingOnTable(im *catalog.InMemory, tableName parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	return viewsReading(im, im.AllUserViews(dbOid), tableName, dbOid)
+	return items
 }
 
 // normViewDepSchema maps the catalog's empty public schema to "public".
@@ -8292,11 +7834,10 @@ func functionsDependingOnSequence(cat catalog.Catalog, dbOid uint32, seqName str
 	if rs == nil {
 		return nil
 	}
-	seqLower := strings.ToLower(seqName)
 	var result []*catalog.Routine
 	for _, r := range rs.ListInDB(dbOid) {
 		for _, sd := range r.SequenceDeps {
-			if strings.ToLower(sd.Name) == seqLower {
+			if sd.Name == seqName {
 				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
 					result = append(result, r)
 					break
@@ -8305,30 +7846,6 @@ func functionsDependingOnSequence(cat catalog.Catalog, dbOid uint32, seqName str
 		}
 	}
 	return result
-}
-
-// columnDefaultsDependingOnSequence returns the columns whose default takes
-// its values from the sequence.
-func columnDefaultsDependingOnSequence(ctx *Context, seq *catalog.Table) []struct{ Table, Column string } {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok || seq == nil {
-		return nil
-	}
-	var deps []struct{ Table, Column string }
-	dbOid := ctxSeqDBOid(ctx)
-	name := sequenceName(seq)
-	for _, tbl := range im.AllTables(dbOid) {
-		for i := range tbl.Columns {
-			col := &tbl.Columns[i]
-			if !col.Dropped && (col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name)) && columnSequence(im, tbl, col.Name, dbOid) == name {
-				deps = append(deps, struct{ Table, Column string }{tbl.Name, col.Name})
-			}
-		}
-	}
-	for _, d := range sequenceDefaults(ctx, seq) {
-		deps = append(deps, struct{ Table, Column string }{d.table.Name, d.column})
-	}
-	return deps
 }
 
 // functionsDependingOnRoutineOID returns all routines whose RoutineCallOIDs include the given OID.
@@ -8376,16 +7893,8 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 // It first takes an AccessExclusiveLock on the relation (PG
 // RangeVarCallbackForDropRelation; transaction-scoped, a no-op in autocommit so
 // ordinary DROP TABLE keeps its historical non-blocking behaviour, held to
-// COMMIT/ROLLBACK inside an explicit transaction). When allowDefer is set and the
-// drop is a simple leaf (no partition/inheritance children, no pending-detach
-// state, no temp shadow) inside an explicit transaction, the catalog/relfile/WAL
-// removal is deferred to COMMIT via PendingTableDrop, so a concurrent reader that
-// identified this table (e.g. as an inheritance child of a parent it is scanning)
-// blocks on the lock and only sees the table vanish at commit — PG
-// transactional-DDL visibility (alter-table-4 perm 3). Cascade/partition recursion
-// passes allowDefer=false so dependent removal stays immediate and ordered.
-// M0118-0008.
-func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allowDefer bool) error {
+// COMMIT/ROLLBACK inside an explicit transaction).
+func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error {
 	// AccessExclusiveLock on the table being dropped (transaction-scoped).
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
@@ -8409,39 +7918,14 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allow
 			}
 		}
 	}
-	if allowDefer {
-		if bsess, ok := o.ctx.Session.(*BasicSession); ok && bsess.InExplicitTransaction() {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 &&
-				tbl.PartitionParentOID == 0 &&
-				tbl.DetachPendingEpoch == 0 &&
-				len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
-				len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 {
-				bsess.AddPendingTableDrop(PendingTableDrop{
-					Name:           name,
-					Table:          tbl,
-					SavepointDepth: bsess.SavepointDepth(),
-				})
-				// Record this deferred DROP as the pg_class tuple's delete xmax so a
-				// concurrent explicit rowmark (SELECT … FROM pg_class … FOR UPDATE)
-				// or in-place updater waits on it, exactly as PG's tuple lock waits
-				// on the delete xmax stamped by heap_delete. The XID must be
-				// materialised so the waiter can WaitForXID on it. Design 0118-0117
-				// (intra-grant-inplace perm 10).
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-				}
-				return nil
-			}
+	// Whoever locks or updates the pg_class row waits for this transaction.
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
 		}
+		im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
+		o.ctx.TxnMgr.AtEnd(o.ctx.Tx.Handle, func(transam.XactMarker) { im.ClearTablePendingDropXID(tbl.OID) })
 	}
-	return o.dropTableByRefImmediate(name, tbl)
-}
-
-// dropTableByRefImmediate performs the actual catalog/relfile/WAL removal for one
-// table. It is called directly by dropTableByRef (autocommit, cascade/partition
-// recursion, or a non-deferrable explicit-txn drop) and by ApplyPendingTableDrops
-// at COMMIT for drops that were deferred. M0118-0008.
-func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Table) error {
 	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	idxRels := make([]storage.RelFileNode, 0, len(idxs))
 	idxOIDs := make([]uint32, 0, len(idxs))
@@ -8457,13 +7941,6 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RemoveOnCommitAction(relOID)
 	}
-	// Cumulative relation stats are removed with the relation (pgstat_drop_relation):
-	// after the drop the getters read 0 and any concurrent backend's stale pending
-	// counts for this OID are discarded rather than revived. This hook fires when
-	// the catalog entry is actually removed (immediately for autocommit DROP, and
-	// at commit for the deferred-drop path that funnels through here).
-	// M0118-0009 (`stats`, rung 6; design 0118-0128).
-	relStats.dropTable(relKey(o.ctx, relOID))
 	// The commit record names the stats entries of the table and its indexes
 	// (heap_drop_with_catalog / index_drop → pgstat_drop_relation), so a
 	// standby drops them when it replays the commit. M0149-0032b.
@@ -8587,60 +8064,6 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	return nil
 }
 
-// ApplyPendingTableDrops performs the deferred catalog/relfile/WAL removal for
-// every DROP TABLE that dropTableByRef deferred to COMMIT (see PendingTableDrop).
-// It mirrors ApplyPendingIndexDrops: callers MUST invoke it from the commit paths
-// BEFORE TxnMgr.Commit so the drop's WAL precedes the commit record and the
-// pg_class xmax stamp uses the still-live transaction XID. A ROLLBACK never calls
-// this; EndExplicitTransaction discards the pending list. The AccessExclusiveLock
-// taken when the drop was deferred is still held and released at commit, so a
-// concurrent reader parked behind it now proceeds and finds the table gone.
-// M0118-0008 (alter-table-4 perm 3).
-func ApplyPendingTableDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakePendingTableDrops()
-	if len(drops) == 0 {
-		return
-	}
-	op := &ddlOp{ctx: ctx}
-	im, _ := ctx.Catalog.(*catalog.InMemory)
-	for _, d := range drops {
-		// Best-effort: the table may already be gone (e.g. dropped by a
-		// cascade earlier in the same transaction). dropTableByRefImmediate is
-		// idempotent on a missing relation (DropTable / DropRelation guard); skip
-		// rather than abort an in-progress commit (mirrors ApplyPendingIndexDrops).
-		_ = op.dropTableByRefImmediate(d.Name, d.Table)
-		// The deferred DROP is now applied; clear its pg_class delete-xmax marker
-		// (a waiting rowmark already unblocks once the XID is no longer active, so
-		// this only keeps the map tidy). Design 0118-0117.
-		if im != nil && d.Table != nil {
-			im.ClearTablePendingDropXID(d.Table.OID)
-		}
-	}
-}
-
-// ApplyDeferredRoutineDrops performs the registry removal and cumulative
-// function-stats drop for every DROP FUNCTION that was deferred to COMMIT inside
-// the committing transaction (see DeferredRoutineDrop). Called from the commit
-// path before TxnMgr.Commit. ROLLBACK instead calls TakeDeferredRoutineDrops to
-// discard the entries (the routines were never removed). M0118-0009 (`stats`).
-func ApplyDeferredRoutineDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakeDeferredRoutineDrops()
-	if len(drops) == 0 {
-		return
-	}
-	for _, d := range drops {
-		if d.Routine != nil {
-			removeRoutine(ctx, d.Routine)
-		}
-	}
-}
-
 // removeRoutine takes a routine out of the registry and deletes its pg_proc
 // row. It may be gone already, for example after CREATE OR REPLACE in the same
 // transaction.
@@ -8650,7 +8073,6 @@ func removeRoutine(ctx *Context, r *catalog.Routine) {
 			_ = deleteRoutineCatalogHeapRow(ctx, r.OID)
 		}
 	}
-	funcStats.dropFunction(r.OID)
 	noteFunctionStatsDrop(ctx, r.OID)
 }
 
@@ -8705,8 +8127,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// `if (stmt->whereClause) CheckPredicate(...)` (indexcmds.c:905-906), which
 	// sits exactly here: after the access-method capability block and before
 	// transformRelOptions/index_reloptions. M0134-0170.
+	var err error
 	if s.HasPredicate {
-		if err := rejectUserOperators(o.ctx, s.Predicate, tbl.Columns, "index predicates"); err != nil {
+		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
@@ -8730,8 +8153,8 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// negative cases keeps reporting the mutability error rather than
 	// "relation already exists" — the same ordering constraint M0134-0160
 	// established for the reloption check above. M0134-0170.
-	for _, e := range s.ColExprs {
-		if err := rejectUserOperators(o.ctx, e, tbl.Columns, "index expressions"); err != nil {
+	for i, e := range s.ColExprs {
+		if s.ColExprs[i], err = bindKeyOperators(o.ctx, e, tbl.Columns, "an index expression", "functions in index expression must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 	}
@@ -8748,6 +8171,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	}
 	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
 		return merr
+	}
+	if err := rejectSystemColumnsInIndex(s); err != nil {
+		return err
 	}
 	name := s.Name
 	if name == "" {
@@ -9234,23 +8660,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 
-	// Transactional-DDL visibility (M0118-0008, partition-drop-index-locking):
-	// a non-CONCURRENTLY DROP INDEX inside an explicit transaction defers the
-	// actual catalog/relfile/WAL removal until COMMIT. The AccessExclusiveLock
-	// taken by lockDropIndexTree below is already held to commit, so until the
-	// dropping transaction commits the index stays in the shared catalog and
-	// another session's `pg_locks JOIN pg_class` still observes its row and the
-	// dropper's lock — matching PG, which keeps the old catalog tuple visible to
-	// other snapshots until commit. In autocommit (no lock held, historical
-	// behaviour) the removal stays immediate. ApplyPendingIndexDrops performs
-	// the deferred removal; a ROLLBACK discards it via EndExplicitTransaction.
-	var deferSess *BasicSession
-	if !s.Concurrent && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		if bs, ok := o.ctx.Session.(*BasicSession); ok {
-			deferSess = bs
-		}
-	}
-
 	flagInval := false
 	droppedOIDs := make([]uint32, 0, len(s.Names))
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
@@ -9263,7 +8672,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		idx, ok := o.ctx.Catalog.LookupIndex(name, dbOid)
+		idx, ok := o.lookupIndexWithSearch(name)
 		if !ok {
 			if queued[name.String()] {
 				continue // in the list, too
@@ -9284,7 +8693,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		if idx.PartitionParentOID != 0 && !withParent[idx.OID] && isIM {
 			parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, dbOid)
 			if ok && !slices.ContainsFunc(s.Names, func(n parser.ObjectName) bool {
-				other, ok := o.ctx.Catalog.LookupIndex(n, dbOid)
+				other, ok := o.lookupIndexWithSearch(n)
 				return ok && other.OID == parent.OID
 			}) {
 				return &ExecError{Code: "2BP01", Pos: s.Pos(),
@@ -9310,10 +8719,14 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 			}
 			return err
 		}
+		if !withParent[idx.OID] {
+			if err := o.dropIndexDependents(idx, s.Behavior); err != nil {
+				return err
+			}
+		}
+		name = idx.ExplicitName()
 		rel := o.ctx.Catalog.IndexRelFileNode(idx)
 		dropOID := idx.OID
-		dropSchema := idx.Schema
-		dropName := idx.Name
 		if isIM {
 			for _, child := range im.IndexPartitionChildren(idx.OID, dbOid) {
 				if !withParent[child.OID] {
@@ -9322,19 +8735,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 					queue = append(queue, n)
 				}
 			}
-		}
-		// Explicit transaction: defer the real removal to COMMIT (see the
-		// transactional-DDL note above). M0118-0008.
-		if deferSess != nil {
-			deferSess.AddPendingIndexDrop(PendingIndexDrop{
-				Name:           name,
-				OID:            dropOID,
-				Schema:         dropSchema,
-				IdxName:        dropName,
-				Rel:            rel,
-				SavepointDepth: deferSess.SavepointDepth(),
-			})
-			continue
 		}
 		if err := o.ctx.Catalog.DropIndex(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
@@ -9370,8 +8770,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err == nil {
 			xmax := o.ctx.Tx.XID
-			// tableCatalogDBOids, not catalogDBOids — the immediate-drop twin
-			// of ApplyPendingIndexDrops' own stamp set. Since M0127-P5.6-f-pre
+			// tableCatalogDBOids, not catalogDBOids. Since M0127-P5.6-f-pre
 			// an index's rows are written to the connection database's own
 			// heap, so a distinct-dbOid index has nothing to stamp in
 			// DefaultDBOid and its real row would survive the drop.
@@ -9387,130 +8786,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 	return nil
-}
-
-// ApplyPendingIndexDrops performs the deferred catalog/relfile/WAL removal for
-// every DROP INDEX that execDropIndex deferred to COMMIT (see PendingIndexDrop).
-// It mirrors execDropIndex's immediate-removal path. Callers MUST invoke it from
-// the commit paths BEFORE TxnMgr.Commit so the drop's WAL precedes the commit
-// record and the pg_class xmax stamp uses the still-live transaction XID. A
-// ROLLBACK never calls this; EndExplicitTransaction discards the pending list.
-// M0118-0008.
-func ApplyPendingIndexDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakePendingIndexDrops()
-	if len(drops) == 0 {
-		return
-	}
-	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	flagInval := false
-	droppedOIDs := make([]uint32, 0, len(drops))
-	for _, d := range drops {
-		if err := ctx.Catalog.DropIndex(d.Name, dbOid); err != nil {
-			// Best-effort: the index may already be gone (e.g. a concurrent
-			// drop). Skip rather than abort an in-progress commit.
-			continue
-		}
-		flagInval = true
-		droppedOIDs = append(droppedOIDs, d.OID)
-		if ctx.Pool != nil {
-			_ = dropRelationStorage(ctx, d.Rel, false)
-			// B5 Slice A: RecordKindDropIndex(21) retired — the pg_class row is
-			// xmax-stamped on disk below (deleteCatalogRowsForOID, WAL-logged).
-		}
-	}
-	if flagInval && ctx.TxnMgr != nil {
-		ctx.TxnMgr.SetRelcacheInvalPending()
-	}
-	if catalogHeapSyncAvailable(ctx) {
-		if err := ctx.MaterializeWriterXID(); err == nil {
-			xmax := ctx.Tx.XID
-			// tableCatalogDBOids, not catalogDBOids: since M0127-P5.6-f-pre an
-			// index's pg_class/pg_index rows are written to the connection
-			// database's own heap, so a distinct-dbOid index's rows exist only
-			// there — stamping DefaultDBOid+mirror would leave a dropped index
-			// live and it would come back on the next restart.
-			for _, dbOid := range tableCatalogDBOids(ctx) {
-				for _, oid := range droppedOIDs {
-					deleteCatalogRowsForOID(ctx, dbOid, oid, xmax)
-					stampIndexRowsForIndexOID(ctx, dbOid, oid, xmax)
-				}
-			}
-			if err := dropRelationDepend(ctx, droppedOIDs...); err != nil {
-				slog.Warn("the pg_depend rows of a dropped index stay", "err", err)
-			}
-		}
-	}
-}
-
-// ApplyPendingPartitionAttaches performs the deferred catalog registration for
-// every ATTACH PARTITION that the AlterTableAttachPartition case deferred to
-// COMMIT (see PendingPartitionAttach). It sets the child's partition bounds and
-// registers the parent-child link, making the new partition routable/visible to
-// other sessions for the first time. Callers MUST invoke it from the commit paths
-// BEFORE TxnMgr.Commit, mirroring ApplyPendingIndexDrops. A ROLLBACK never calls
-// this; EndExplicitTransaction discards the pending list. M0118-0008.
-func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	attaches := sess.TakePendingPartitionAttaches()
-	if len(attaches) == 0 {
-		return
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	for _, a := range attaches {
-		childTbl, ok := im.LookupTableByOID(a.ChildOID, ctxSeqDBOid(ctx))
-		if !ok {
-			// The child was dropped within the same transaction before commit;
-			// nothing to register.
-			continue
-		}
-		if a.Bounds != nil {
-			childTbl.PartitionBounds = a.Bounds
-		}
-		im.RegisterPartitionChild(a.ParentOID, a.ChildOID)
-		// M0134-0002 C9 residual (S2): same column-merge as the immediate ATTACH
-		// arm (MergeAttributesIntoExisting, tablecmds.c:17500) — an ATTACH that
-		// was deferred to COMMIT must also mark the child's same-named columns
-		// Inherited, else the inherited-DDL guards stay off on the ATTACHed child.
-		if parentTbl, ok := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx)); ok {
-			markAttachedColumnsInherited(parentTbl, childTbl)
-		}
-		// fk-partitioned-1 (design 0118-0120): the partition is now registered
-		// (IsPartitionChild true), so a concurrent DELETE that was waiting on
-		// this attach can resolve via the normal committed-clone path; drop the
-		// in-flight marker.
-		im.ClearPendingAttachXID(a.ChildOID)
-		// The commit-time half of ATTACH PARTITION re-journals the child's
-		// partition link too (M0149-0061k).
-		childTbl.PartitionParentOID = a.ParentOID
-		_ = resyncPartitionLinkCtx(ctx, childTbl)
-	}
-}
-
-// DiscardPendingInheritanceChanges drops every deferred inheritance change without
-// applying it, clearing the matching catalog pending-counter marks. Called from
-// the rollback path (ProcessRollbackUndos) so a ROLLBACK leaves the inheritance
-// state untouched. Design 0118-0080 (M0118-0008).
-func DiscardPendingInheritanceChanges(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	changes := sess.TakePendingInheritanceChanges()
-	if len(changes) == 0 {
-		return
-	}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for range changes {
-			im.UnmarkInheritanceChangePending()
-		}
-	}
 }
 
 // lockDropIndexTree acquires the full set of AccessExclusiveLocks that
@@ -9619,41 +8894,6 @@ func (o *ddlOp) lockPartitionSubtreeAccessExcl(im *catalog.InMemory, tbl *catalo
 	return nil
 }
 
-// lockDefaultPartitionForAttach takes a transaction-scoped AccessExclusiveLock
-// on the parent's existing DEFAULT partition (if any) before a new non-default
-// partition is attached, mirroring PostgreSQL ATExecAttachPartition:
-//
-//	defaultPartOid = get_default_oid_from_partdesc(RelationGetPartitionDesc(rel, true));
-//	if (OidIsValid(defaultPartOid))
-//	    LockRelationOid(defaultPartOid, AccessExclusiveLock);
-//
-// Attaching a new partition narrows the default partition's implicit
-// constraint, so PG locks it exclusively for the duration of the attaching
-// transaction. A concurrent INSERT that routes to the default
-// (RowExclusiveLock) then waits until the attach commits, after which the
-// default's tightened constraint can reject the routed rows. Transaction-scoped
-// via acquireDDLLockTxn (a no-op in autocommit / for system relations), so the
-// hot path and plain CREATE TABLE … PARTITION OF are unaffected.
-// inheritDeferSession returns the BasicSession to record a deferred-to-COMMIT
-// ALTER TABLE … {NO} INHERIT change against, or nil when the change must be
-// applied immediately. It returns non-nil only inside an explicit transaction
-// over an InMemory catalog (mirrors the ATTACH PARTITION deferral gate): in
-// autocommit the inheritance mutation is applied at statement time as before.
-// Design 0118-0080 (M0118-0008 alter-table-4).
-func (o *ddlOp) inheritDeferSession() *BasicSession {
-	if o.ctx == nil || o.ctx.Session == nil || !o.ctx.Session.InExplicitTransaction() {
-		return nil
-	}
-	bs, ok := o.ctx.Session.(*BasicSession)
-	if !ok {
-		return nil
-	}
-	if _, ok := o.ctx.Catalog.(*catalog.InMemory); !ok {
-		return nil
-	}
-	return bs
-}
-
 func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
@@ -9691,22 +8931,22 @@ func fkColumnExists(tbl *catalog.Table, col string) bool {
 // the name on the same relation. M0134-0002 C4 (42710 duplicate-name guard).
 func (o *ddlOp) fkConstraintNameInUse(tbl *catalog.Table, name string) bool {
 	for i := range tbl.ForeignKeys {
-		if strings.EqualFold(tbl.ForeignKeys[i].Name, name) {
+		if tbl.ForeignKeys[i].Name == name {
 			return true
 		}
 	}
 	for i := range tbl.NamedChecks {
-		if strings.EqualFold(tbl.NamedChecks[i].Name, name) {
+		if tbl.NamedChecks[i].Name == name {
 			return true
 		}
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if (idx.IsConstraint || idx.IsExclusion) && strings.EqualFold(idx.Name, name) {
+		if (idx.IsConstraint || idx.IsExclusion) && idx.Name == name {
 			return true
 		}
 	}
 	for i := range tbl.NotNullConstraints {
-		if strings.EqualFold(tbl.NotNullConstraints[i].Name, name) {
+		if tbl.NotNullConstraints[i].Name == name {
 			return true
 		}
 	}
@@ -9746,6 +8986,31 @@ func viewAllowedAlterAction(kind parser.AlterTableActionKind) bool {
 	default:
 		return false
 	}
+}
+
+// matviewAllowedAlterAction lists the actions with ATT_MATVIEW in ATPrepCmd,
+// and the renames, which are statements of their own in PostgreSQL.
+func matviewAllowedAlterAction(kind parser.AlterTableActionKind) bool {
+	switch kind {
+	case parser.AlterTableNoOp,
+		parser.AlterTableRenameTable,
+		parser.AlterTableRenameColumn,
+		parser.AlterTableRenameConstraint,
+		parser.AlterTableSetStatistics,
+		parser.AlterTableAlterColumnSet,
+		parser.AlterTableAlterColumnReset,
+		parser.AlterTableSetStorage,
+		parser.AlterTableSetCompression,
+		parser.AlterTableClusterOn,
+		parser.AlterTableSetWithoutCluster,
+		parser.AlterTableSetAccessMethod,
+		parser.AlterTableSetTablespace,
+		parser.AlterTableSetReloptions,
+		parser.AlterTableResetReloptions,
+		parser.AlterTableReplicaIdentity:
+		return true
+	}
+	return false
 }
 
 // alterActionName renders the PG `alter_table_type_to_string` text for an
@@ -9835,6 +9100,8 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 		return "SET"
 	case parser.AlterTableResetReloptions:
 		return "RESET"
+	case parser.AlterTableSetDefault, parser.AlterTableDropDefault:
+		return "ALTER COLUMN ... SET DEFAULT"
 	default:
 		return "ALTER COLUMN"
 	}
@@ -9851,6 +9118,17 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	if s.Foreign {
 		if tbl, ok := o.lookupTableWithSearch(s.Name); ok && tbl.ForeignServerName == "" {
 			return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a foreign table", tbl.Name)}
+		}
+	}
+	// RENAME COLUMN has its own callback, which takes any relation.
+	if len(s.Actions) == 0 || s.Actions[0].Kind != parser.AlterTableRenameColumn {
+		if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
+			switch kind := catalog.TableRelkind(tbl); {
+			case s.TagOverride == "ALTER VIEW" && kind != "v":
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a view", tbl.Name)}
+			case s.TagOverride == "ALTER MATERIALIZED VIEW" && kind != "m":
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a materialized view", tbl.Name)}
+			}
 		}
 	}
 	// Handle SET LOGGED / SET UNLOGGED.
@@ -10155,17 +9433,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// Dropped or replaced while the statement waited.
 		return o.execAlterTable(s)
 	}
-	// View-relkind guard (ATT_VIEW). PG checks every subcommand's permission
-	// (ATSimplePermissions, called from ATPrepCmd) BEFORE Phase 2 executes any
-	// of them, so a multi-action ALTER TABLE fails atomically on the first
-	// disallowed subcommand without partially applying the earlier ones. A
-	// materialized view (tbl.IsMatView) is a distinct relkind (ATT_MATVIEW,
-	// a different allow-set) and tbl.View is never populated for one
-	// (execCreateMatView never sets it) — this guard only ever fires for a
-	// plain view. postgres/src/backend/commands/tablecmds.c:6739
-	// ATSimplePermissions + the ATT_VIEW bit in the AT_* switch,
-	// tablecmds.c:4943-5282. M0134-0002 C11a.
-	if tbl.View != nil {
+	// ATSimplePermissions checks every action before the first is executed.
+	if tbl.View != nil && !tbl.IsMatView {
 		for _, act := range s.Actions {
 			if !viewAllowedAlterAction(act.Kind) {
 				// ATSimplePermissions/errdetail_relkind_not_supported never call
@@ -10174,6 +9443,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42809", Pos: 0,
 					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation %q", alterActionName(act.Kind), tbl.Name),
 					Detail:  "This operation is not supported for views."}
+			}
+		}
+	}
+	if tbl.IsMatView {
+		for _, act := range s.Actions {
+			if !matviewAllowedAlterAction(act.Kind) {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
 			}
 		}
 	}
@@ -10386,7 +9664,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// enforceability follow-up.
 			found := false
 			for i := range tbl.ForeignKeys {
-				if strings.EqualFold(tbl.ForeignKeys[i].Name, act.ConstraintName) {
+				if tbl.ForeignKeys[i].Name == act.ConstraintName {
 					if tbl.ForeignKeys[i].NotEnforced {
 						return &ExecError{Code: "55000", Pos: act.Pos(), Message: "cannot validate NOT ENFORCED constraint"}
 					}
@@ -10427,7 +9705,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if !found {
 				for i := range tbl.NamedChecks {
-					if strings.EqualFold(tbl.NamedChecks[i].Name, act.ConstraintName) {
+					if tbl.NamedChecks[i].Name == act.ConstraintName {
 						// PG's ATExecValidateConstraint refuses NOT ENFORCED for
 						// every constraint type before the convalidated check
 						// (tablecmds.c:12955-12958, 55000). No errposition (Pos 0).
@@ -10483,12 +9761,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// virtual). M0134-0005ac.
 			if !found {
 				for i := range tbl.NotNullConstraints {
-					if strings.EqualFold(tbl.NotNullConstraints[i].Name, act.ConstraintName) {
+					if tbl.NotNullConstraints[i].Name == act.ConstraintName {
 						if tbl.NotNullConstraints[i].NotValid {
 							colName := tbl.NotNullConstraints[i].ColName
 							colIdx := -1
 							for ci := range tbl.Columns {
-								if strings.EqualFold(tbl.Columns[ci].Name, colName) {
+								if tbl.Columns[ci].Name == colName {
 									colIdx = ci
 									break
 								}
@@ -10699,6 +9977,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.lockDefaultPartitionForAttach(tbl); err != nil {
 				return err
 			}
+			if err := checkBecomesPartition(childTbl); err != nil {
+				return err
+			}
 			pb, err := o.addPartition(tbl, childTbl, childTbl.Name, poc)
 			if err != nil {
 				return err
@@ -10740,6 +10021,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 				if err := updateDefaultPartition(o.ctx, tbl); err != nil {
+					return err
+				}
+				if err := cloneAndValidateAttachPartitionFKs(o.ctx, tbl, childTbl); err != nil {
+					return err
+				}
+				if err := o.syncConstraintCatalogRow(childTbl); err != nil {
+					return err
+				}
+				if err := o.completePartition(act.Pos(), tbl, childTbl); err != nil {
 					return err
 				}
 				break
@@ -10787,82 +10077,36 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// ATTACH PARTITION only establishes the parent-child relationship and
 			// partition bounds. The child's PartitionKey/Method are properties of its
 			// OWN PARTITION BY clause and must NOT be overwritten by the parent's values.
-			boundsToSet := []catalog.PartitionBound{pb}
-			// M0118-0008: ATTACH PARTITION inside an explicit transaction defers the
-			// catalog registration (partition bounds + parent-child link) to COMMIT,
-			// so a concurrent session does not see the new partition and an INSERT
-			// routing through the parent falls to the DEFAULT partition — where it
-			// blocks on the default-partition AccessExclusiveLock taken above. This
-			// mirrors PG transactional-DDL visibility: an uncommitted ATTACH is
-			// invisible to other snapshots (partition-concurrent-attach spec). In
-			// autocommit the registration stays immediate. The default-partition lock
-			// and the data-conflict check above always run at statement time, as in
-			// PG. The child's own indexes are still propagated immediately below
-			// (harmless: the child is not yet routable until commit).
-			var deferAttach *BasicSession
-			if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-				if bs, oks := o.ctx.Session.(*BasicSession); oks {
-					if _, okc := o.ctx.Catalog.(*catalog.InMemory); okc {
-						deferAttach = bs
-					}
-				}
-			}
-			if deferAttach != nil {
-				deferAttach.AddPendingPartitionAttach(PendingPartitionAttach{
-					ParentOID:      tbl.OID,
-					ChildOID:       childTbl.OID,
-					Bounds:         boundsToSet,
-					SavepointDepth: deferAttach.SavepointDepth(),
-				})
-				// fk-partitioned-1 concurrent Class B (design 0118-0120): when the
-				// parent carries a foreign key, the clone just placed on childTbl
-				// (cloneAndValidateAttachPartitionFKs above) referenced the parent
-				// table's rows under the equivalent of FOR KEY SHARE. Record this
-				// in-flight attach's XID so a concurrent DELETE of one of those
-				// referenced rows waits for the attach to commit before firing the
-				// referenced-side partition check — mirroring PG, where the attach
-				// holds the KEY SHARE locks to commit. Materialize the XID so the
-				// waiter has a real transaction id to block on.
-				if len(tbl.ForeignKeys) > 0 {
-					if err := o.ctx.MaterializeWriterXID(); err == nil {
-						if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-							im.SetPendingAttachXID(childTbl.OID, uint32(o.ctx.Tx.XID))
-						}
-					}
-				}
-			} else {
-				childTbl.PartitionBounds = boundsToSet
-				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
-					// M0134-0002 C9 residual (S2): mark the child's same-named
-					// columns Inherited so the inherited-DDL guards (DROP / RENAME /
-					// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
-					// MergeAttributesIntoExisting (tablecmds.c:17500).
-					markAttachedColumnsInherited(tbl, childTbl)
-				}
-				// The child's own parent link, as CREATE TABLE … PARTITION OF
-				// sets it (it was left 0, so pg_class.relispartition and
-				// relpartbound were never written for an ATTACHed partition).
-				// M0149-0061k.
-				childTbl.PartitionParentOID = tbl.OID
-				if err := o.resyncPartitionLink(childTbl); err != nil {
+			// A transaction in progress that removes a row which the child refers
+			// to waits for this one. PostgreSQL's holds FOR KEY SHARE locks on
+			// those rows (fk-partitioned-1).
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && len(tbl.ForeignKeys) > 0 && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
+				if err := o.ctx.MaterializeWriterXID(); err != nil {
 					return err
 				}
+				child, xid := childTbl.OID, uint32(o.ctx.Tx.XID)
+				im.NoteAttach(tbl.OID, child, xid)
+				o.ctx.TxnMgr.AtEnd(o.ctx.Tx.Handle, func(transam.XactMarker) { im.EndAttach(child, xid) })
 			}
-			// Propagate parent unique/PK indexes to the newly attached child
-			// partition. In PostgreSQL, ATTACH PARTITION requires the child to
-			// have matching indexes (created automatically when using CREATE TABLE
-			// … PARTITION OF, or by ATTACH PARTITION propagation). Without this,
-			// upsertOp's arbiter probe and insertOp's unique-constraint check both
-			// miss live duplicates. Only create when the child doesn't already
-			// have a matching index. M0097-0028.
-			for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-				if parentIdx.Method != "btree" || childTbl.ForeignServerName != "" {
-					continue
-				}
-				if err := o.ensurePartitionIndex(act.Pos(), childTbl, parentIdx); err != nil {
-					return err
-				}
+			childTbl.PartitionBounds = []catalog.PartitionBound{pb}
+			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+				im.RegisterPartitionChild(tbl.OID, childTbl.OID)
+				// M0134-0002 C9 residual (S2): mark the child's same-named
+				// columns Inherited so the inherited-DDL guards (DROP / RENAME /
+				// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
+				// MergeAttributesIntoExisting (tablecmds.c:17500).
+				markAttachedColumnsInherited(tbl, childTbl)
+			}
+			// The child's own parent link, as CREATE TABLE … PARTITION OF
+			// sets it (it was left 0, so pg_class.relispartition and
+			// relpartbound were never written for an ATTACHed partition).
+			// M0149-0061k.
+			childTbl.PartitionParentOID = tbl.OID
+			if err := o.resyncPartitionLink(childTbl); err != nil {
+				return err
+			}
+			if err := o.completePartition(act.Pos(), tbl, childTbl); err != nil {
+				return err
 			}
 		case parser.AlterTableDetachPartition:
 			// ALTER TABLE parent DETACH PARTITION child — remove child from parent's
@@ -10871,9 +10115,17 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				break
 			}
-			childTbl, ok := o.ctx.Catalog.LookupTable(act.DetachPartitionChild, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if tbl.PartitionMethod == "" {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+			childTbl, ok := o.lookupTableWithSearch(act.DetachPartitionChild)
 			if !ok {
-				break
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", act.DetachPartitionChild.String())}
+			}
+			if childTbl.PartitionParentOID != tbl.OID {
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
 			}
 			if act.DetachConcurrently {
 				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY is two-phase
@@ -11042,6 +10294,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := o.detachPartitionIndexes(childTbl); err != nil {
 					return err
 				}
+				if err := dropTriggerClones(o.ctx, childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11106,6 +10361,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := o.detachPartitionIndexes(childTbl); err != nil {
 					return err
 				}
+				if err := dropTriggerClones(o.ctx, childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11137,8 +10395,19 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
-			if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
+			rename := func() error {
+				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
+					return &ExecError{Code: "42P07", Message: err.Error()}
+				}
+				return nil
+			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !tbl.IsSequence {
+				r := typeRenamer{old: tbl.Name, new: newName, row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
+				if err := o.renameType(im, r, rename); err != nil {
+					return err
+				}
+			} else if err := rename(); err != nil {
+				return err
 			}
 			if tbl.IsSequence {
 				if err := o.sequenceMoved(tbl, oldRegistered, defaults); err != nil {
@@ -11189,7 +10458,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// Check old column exists.
 			colIdx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, oldColName) {
+				if col.Name == oldColName {
 					colIdx = i
 					break
 				}
@@ -11243,23 +10512,23 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// self-rename (old == new) is caught exactly as PG catches it.
 			constraintNameInUse := func(name string) bool {
 				for _, nc := range tbl.NamedChecks {
-					if strings.EqualFold(nc.Name, name) {
+					if nc.Name == name {
 						return true
 					}
 				}
 				for _, fk := range tbl.ForeignKeys {
-					if strings.EqualFold(fk.Name, name) {
+					if fk.Name == name {
 						return true
 					}
 				}
 				for _, nn := range tbl.NotNullConstraints {
-					if strings.EqualFold(nn.Name, name) {
+					if nn.Name == name {
 						return true
 					}
 				}
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
 					if (idx.Unique && idx.IsConstraint) || idx.Primary || idx.IsExclusion {
-						if strings.EqualFold(idx.Name, name) {
+						if idx.Name == name {
 							return true
 						}
 					}
@@ -11270,7 +10539,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 1. CHECK constraints — checked before PK so an inherited check
 			// takes priority, mirroring the drop path.
 			for i, nc := range tbl.NamedChecks {
-				if !strings.EqualFold(nc.Name, oldName) {
+				if nc.Name != oldName {
 					continue
 				}
 				// M0134-0002 C9: inherited-constraint guards, mirroring
@@ -11296,7 +10565,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if imRC, okRC := o.ctx.Catalog.(*catalog.InMemory); okRC {
 					for _, childTbl := range imRC.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NamedChecks {
-							if strings.EqualFold(childTbl.NamedChecks[j].Name, oldName) {
+							if childTbl.NamedChecks[j].Name == oldName {
 								childTbl.NamedChecks[j].Name = newName
 								break
 							}
@@ -11308,7 +10577,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 
 			// 2. FOREIGN KEY constraints.
 			for i, fk := range tbl.ForeignKeys {
-				if !strings.EqualFold(fk.Name, oldName) {
+				if fk.Name != oldName {
 					continue
 				}
 				if constraintNameInUse(newName) {
@@ -11334,7 +10603,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// both refusals on `(contype == CHECK || contype == NOTNULL) &&
 			// !connoinherit` (tablecmds.c:4085-4123).
 			for i, nc := range tbl.NotNullConstraints {
-				if !strings.EqualFold(nc.Name, oldName) {
+				if nc.Name != oldName {
 					continue
 				}
 				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
@@ -11352,7 +10621,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if imNN, okNN := o.ctx.Catalog.(*catalog.InMemory); okNN {
 					for _, childTbl := range imNN.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NotNullConstraints {
-							if strings.EqualFold(childTbl.NotNullConstraints[j].Name, oldName) {
+							if childTbl.NotNullConstraints[j].Name == oldName {
 								childTbl.NotNullConstraints[j].Name = newName
 								break
 							}
@@ -11366,7 +10635,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// name), so the rename re-keys the index.
 			var renameIdx *catalog.Index
 			for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-				if !idx.Primary && idx.Unique && idx.IsConstraint && strings.EqualFold(idx.Name, oldName) {
+				if !idx.Primary && idx.Unique && idx.IsConstraint && idx.Name == oldName {
 					renameIdx = idx
 					break
 				}
@@ -11374,7 +10643,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 3.5. EXCLUDE constraints.
 			if renameIdx == nil {
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if idx.IsExclusion && strings.EqualFold(idx.Name, oldName) {
+					if idx.IsExclusion && idx.Name == oldName {
 						renameIdx = idx
 						break
 					}
@@ -11383,7 +10652,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 4. PRIMARY KEY constraints.
 			if renameIdx == nil {
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if idx.Primary && strings.EqualFold(idx.Name, oldName) {
+					if idx.Primary && idx.Name == oldName {
 						renameIdx = idx
 						break
 					}
@@ -11438,7 +10707,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && act.StorageType != "" {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						tbl.Columns[i].Storage = act.StorageType
 						changed = true
 						break
@@ -11471,7 +10740,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						// Same COMPRESSION-method/type-toastability check as
 						// CREATE TABLE's addCol path (GetAttributeCompression,
 						// tablecmds.c:22043-22076/18781). M0134-0105.
@@ -11520,7 +10789,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						if target < 0 {
 							tbl.Columns[i].StatTarget = nil
 						} else {
@@ -11761,7 +11030,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && len(act.SetOptions) > 0 {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						tbl.Columns[i].Options = append([]string(nil), act.SetOptions...)
 						changed = true
 						break
@@ -11790,7 +11059,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && len(act.SetOptions) > 0 {
 				changed := false
 				for i := range tbl.Columns {
-					if !strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name != act.ColumnName {
 						continue
 					}
 					var kept []string
@@ -11801,7 +11070,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						}
 						reset := false
 						for _, r := range act.SetOptions {
-							if strings.EqualFold(name, r) {
+							if name == r {
 								reset = true
 								break
 							}
@@ -11840,7 +11109,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// same delete-old-rows + re-sync path. DU-002 slice 419.
 			found := false
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					merged, err := o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, tbl.Columns[i].FDWOptions, act.FDWOptionChanges)
 					if err != nil {
 						return err
@@ -11908,55 +11177,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 				act.DefaultExpr = def
 			}
-			found := false
-			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = act.DefaultExpr, ""
-					found = true
-					break
-				}
-			}
-			if !found {
-				return &ExecError{Code: "42703", Pos: act.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
-			}
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+			if err := o.setColumnDefault(tbl, act.ColumnName, act.DefaultExpr, !s.Only); err != nil {
+				return err
 			}
 		case parser.AlterTableDropDefault:
-			// DROP DEFAULT — clear the column's DEFAULT (same heap re-sync as
-			// SET DEFAULT). DROP DEFAULT on a column with no default is a no-op
-			// in PG; we mirror that (no error). DU-002 slice 269.
-			found := false
-			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = nil, ""
-					found = true
-					break
-				}
-			}
-			if !found {
-				return &ExecError{Code: "42703", Pos: act.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
-			}
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+			if err := o.setColumnDefault(tbl, act.ColumnName, nil, !s.Only); err != nil {
+				return err
 			}
 		case parser.AlterTableSetNotNull:
 			// SET NOT NULL — mark the column NOT NULL (pg_attribute.attnotnull)
@@ -11974,7 +11200,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			colIdx := -1
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					colIdx = i
 					found = true
 					break
@@ -12010,7 +11236,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			shouldCascadeValidate := false
 			for i := range tbl.NotNullConstraints {
 				nc := &tbl.NotNullConstraints[i]
-				if strings.EqualFold(nc.ColName, act.ColumnName) {
+				if nc.ColName == act.ColumnName {
 					hasNN = true
 					nnName = nc.Name
 					// Existing constraint: merge in place, mirroring
@@ -12040,7 +11266,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if !hasNN {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					name := strings.ToLower(tbl.Name) + "_" + strings.ToLower(act.ColumnName) + "_not_null"
+					name := tbl.Name + "_" + act.ColumnName + "_not_null"
 					tbl.AddNotNull(name, act.ColumnName, im.AllocOID(), false, false, true, 0)
 					nnName = name
 					shouldCascade = true
@@ -12091,7 +11317,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// it — M0134-0005 S04.
 			found := false
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					found = true
 					break
 				}
@@ -12112,7 +11338,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						continue
 					}
 					for _, pkCol := range idx.Columns {
-						if strings.EqualFold(pkCol, act.ColumnName) {
+						if pkCol == act.ColumnName {
 							return &ExecError{Code: "42P16", Pos: act.Pos(),
 								Message: fmt.Sprintf("column %q is in a primary key", act.ColumnName)}
 						}
@@ -12146,7 +11372,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						continue
 					}
 					for _, riCol := range idx.Columns {
-						if strings.EqualFold(riCol, act.ColumnName) {
+						if riCol == act.ColumnName {
 							return &ExecError{Code: "42P16", Pos: act.Pos(),
 								Message: fmt.Sprintf("column %q is in index used as replica identity", act.ColumnName)}
 						}
@@ -12162,7 +11388,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// messages). Both 'a' (ALWAYS) and 'd' (BY DEFAULT) identity
 			// kinds refuse. M0134-0005am.
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) && tbl.Columns[i].IdentityColumn {
+				if tbl.Columns[i].Name == act.ColumnName && tbl.Columns[i].IdentityColumn {
 					return &ExecError{Code: "55000", Pos: act.Pos(),
 						Message: fmt.Sprintf("column %q of relation %q is an identity column", act.ColumnName, tbl.Name)}
 				}
@@ -12193,7 +11419,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			colIdx := -1
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					colIdx = i
 					found = true
 					break
@@ -12218,7 +11444,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			nnName := ""
 			var existingNN *catalog.NamedNotNullConstraint
 			for i := range tbl.NotNullConstraints {
-				if strings.EqualFold(tbl.NotNullConstraints[i].ColName, act.ColumnName) {
+				if tbl.NotNullConstraints[i].ColName == act.ColumnName {
 					hasNN = true
 					nnName = tbl.NotNullConstraints[i].Name
 					existingNN = &tbl.NotNullConstraints[i]
@@ -12281,7 +11507,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					name := act.ConstraintName
 					if name == "" {
-						name = strings.ToLower(tbl.Name) + "_" + strings.ToLower(act.ColumnName) + "_not_null"
+						name = tbl.Name + "_" + act.ColumnName + "_not_null"
 					}
 					tbl.AddNotNull(name, act.ColumnName, im.AllocOID(), act.NoInherit, act.NotValid, true, 0)
 					nnName = name
@@ -12416,7 +11642,7 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 			}
 		}
 		// Compare name.
-		if !strings.EqualFold(col.Name, f.Name) {
+		if col.Name != f.Name {
 			return &ExecError{Code: "42804", Pos: act.Pos(),
 				Message: fmt.Sprintf("table has column %q where type requires %q", col.Name, f.Name)}
 		}
@@ -12728,7 +11954,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 		ownFound := false
 		for i := range tbl.NotNullConstraints {
 			nc := &tbl.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName != col.Name {
 				continue
 			}
 			ownFound = true
@@ -12829,7 +12055,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKeyUsingIndex(tbl *catalog.Table, act pa
 		ownFound := false
 		for i := range tbl.NotNullConstraints {
 			nc := &tbl.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName != col.Name {
 				continue
 			}
 			ownFound = true
@@ -12900,13 +12126,13 @@ func (o *ddlOp) finishPrimaryKeyConstraint(tbl *catalog.Table, act parser.AlterT
 		}
 		hasConstraint := false
 		for _, nc := range tbl.NotNullConstraints {
-			if strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName == col.Name {
 				hasConstraint = true
 				break
 			}
 		}
 		if !hasConstraint {
-			nnName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_not_null"
+			nnName := tbl.Name + "_" + col.Name + "_not_null"
 			tbl.AddNotNull(nnName, col.Name, im.AllocOID(), false, false, true, 0)
 			// Cascade the freshly synthesized NOT NULL to already-existing
 			// inheritance children and partitions, recursively, mirroring
@@ -13010,7 +12236,7 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 	pos := act.Pos()
 	var idx *catalog.Index
 	for _, candidate := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(candidate.Name, act.UsingIndexName) {
+		if candidate.Name == act.UsingIndexName {
 			idx = candidate
 			break
 		}
@@ -13066,7 +12292,7 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 	// that differs renames the index (and emits PG's NOTICE).
 	// tablecmds.c:9739-9755.
 	constraintName := act.ConstraintName
-	if constraintName != "" && !strings.EqualFold(constraintName, idx.Name) {
+	if constraintName != "" && constraintName != idx.Name {
 		o.ctx.Notices = append(o.ctx.Notices,
 			fmt.Sprintf("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index %q to %q", idx.Name, constraintName))
 		im, isIM := o.ctx.Catalog.(*catalog.InMemory)
@@ -13155,7 +12381,7 @@ func (o *ddlOp) verifyNotNullPKCompatibleChildren(tbl *catalog.Table, colName st
 	for _, child := range children {
 		for i := range child.NotNullConstraints {
 			nc := &child.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, colName) {
+			if nc.ColName != colName {
 				continue
 			}
 			if ee := verifyNotNullPKCompatible(nc, colName, child.Name); ee != nil {
@@ -13206,8 +12432,7 @@ func waitTableACLChange(ctx *Context, tableOID uint32) *ExecError {
 }
 
 // waitTablePendingDrop blocks (deadlock-aware) until an in-flight `DROP TABLE …`
-// on the relation with OID tableOID, deferred to COMMIT, has committed or
-// aborted. The deferred DROP records its writer XID as the pg_class tuple's
+// on the relation with OID tableOID has committed or aborted. The DROP records its writer XID as the pg_class tuple's
 // delete xmax (Catalog.SetTablePendingDropXID); an explicit rowmark
 // (SELECT … FROM pg_class … FOR UPDATE) must wait on it exactly as PG's tuple
 // lock waits on the delete xmax stamped by heap_delete — intra-grant-inplace
@@ -13560,7 +12785,7 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 
 		colIdx := -1
 		for i := range child.Columns {
-			if strings.EqualFold(child.Columns[i].Name, colName) {
+			if child.Columns[i].Name == colName {
 				colIdx = i
 				break
 			}
@@ -13572,7 +12797,7 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 
 		merged := false
 		for i := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[i].ColName, colName) {
+			if child.NotNullConstraints[i].ColName == colName {
 				// PG re-runs AdjustNotNullInheritance's NO INHERIT mismatch
 				// check on every recursion level (pg_constraint.c:741-767),
 				// via ATAddCheckNNConstraint recursing into children
@@ -13625,14 +12850,14 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 // (postgres/src/backend/commands/tablecmds.c:14184-14188). M0134-0005 S04.
 func (o *ddlOp) clearNotNullConstraint(tbl *catalog.Table, colName string) error {
 	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, colName) {
+		if tbl.Columns[i].Name == colName {
 			tbl.Columns[i].NotNull = false
 			break
 		}
 	}
 	kept := tbl.NotNullConstraints[:0]
 	for _, nc := range tbl.NotNullConstraints {
-		if !strings.EqualFold(nc.ColName, colName) {
+		if nc.ColName != colName {
 			kept = append(kept, nc)
 		}
 	}
@@ -13751,7 +12976,7 @@ func (o *ddlOp) cascadeCheckToChildrenAt(im *catalog.InMemory, tbl *catalog.Tabl
 
 		merged := false
 		for j := range child.NamedChecks {
-			if strings.EqualFold(child.NamedChecks[j].Name, name) {
+			if child.NamedChecks[j].Name == name {
 				// Child already has it locally — merge: mark inherited.
 				child.NamedChecks[j].IsLocal = false
 				child.NamedChecks[j].InhCount = 1
@@ -13807,7 +13032,7 @@ func (o *ddlOp) cascadeCheckDropToChildren(im *catalog.InMemory, tbl *catalog.Ta
 
 		idx := -1
 		for j, cnc := range child.NamedChecks {
-			if strings.EqualFold(cnc.Name, constraintName) {
+			if cnc.Name == constraintName {
 				idx = j
 				break
 			}
@@ -13857,7 +13082,7 @@ func (o *ddlOp) cascadeNotNullDropToChildren(im *catalog.InMemory, tbl *catalog.
 
 		idx := -1
 		for j, cnc := range child.NotNullConstraints {
-			if strings.EqualFold(cnc.ColName, colName) {
+			if cnc.ColName == colName {
 				idx = j
 				break
 			}
@@ -13921,7 +13146,7 @@ func (o *ddlOp) cascadeNotNullValidateToDescendants(im *catalog.InMemory, tbl *c
 		visited[edge] = true
 
 		for i := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[i].ColName, colName) {
+			if child.NotNullConstraints[i].ColName == colName {
 				if child.NotNullConstraints[i].NotValid {
 					child.NotNullConstraints[i].NotValid = false
 					if err := o.syncConstraintCatalogRow(child); err != nil {
@@ -13979,7 +13204,7 @@ func (o *ddlOp) cascadeCheckValidateToDescendants(im *catalog.InMemory, tbl *cat
 		visited[edge] = true
 
 		for i := range child.NamedChecks {
-			if strings.EqualFold(child.NamedChecks[i].Name, constraintName) {
+			if child.NamedChecks[i].Name == constraintName {
 				if child.NamedChecks[i].NotValid {
 					child.NamedChecks[i].NotValid = false
 					if err := o.syncConstraintCatalogRow(child); err != nil {
@@ -14017,7 +13242,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 
 	// 1. Check constraints: handle before PK so inherited check takes priority.
 	for i, nc := range tbl.NamedChecks {
-		if !strings.EqualFold(nc.Name, act.ConstraintName) {
+		if nc.Name != act.ConstraintName {
 			continue
 		}
 		// Cannot drop an inherited constraint (coninhcount > 0, not recursing).
@@ -14074,7 +13299,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// unhandled here, so a real FK fell straight through to the PK branch's
 	// 42704 even though the constraint existed.
 	for _, fk := range tbl.ForeignKeys {
-		if strings.EqualFold(fk.Name, act.ConstraintName) {
+		if fk.Name == act.ConstraintName {
 			if isIM {
 				// M0143-0008b: FKs aren't inherited, so no cascade closure
 				// to snapshot — just tbl.ForeignKeys itself.
@@ -14106,13 +13331,13 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// above.
 	var uqIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if !idx.Primary && idx.Unique && idx.IsConstraint && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if !idx.Primary && idx.Unique && idx.IsConstraint && idx.Name == act.ConstraintName {
 			uqIdx = idx
 			break
 		}
 	}
 	if uqIdx != nil {
-		return o.dropIndexConstraint(tbl, uqIdx)
+		return o.dropIndexConstraint(tbl, uqIdx, act.Restrict)
 	}
 
 	// 3.5. EXCLUDE constraints — also index-backed like UNIQUE/PRIMARY KEY, but
@@ -14122,13 +13347,13 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// branches above). DU-002 slice 433 follow-up (2nd pass).
 	var exclIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx.IsExclusion && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if idx.IsExclusion && idx.Name == act.ConstraintName {
 			exclIdx = idx
 			break
 		}
 	}
 	if exclIdx != nil {
-		return o.dropIndexConstraint(tbl, exclIdx)
+		return o.dropIndexConstraint(tbl, exclIdx, act.Restrict)
 	}
 
 	// 3.7. NOT NULL constraints (contype='n', PG 18+) — matched by constraint
@@ -14147,7 +13372,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// name, and others by constraint name") — unlike the CHECK cascade above,
 	// which matches by constraint name.
 	for _, nc := range tbl.NotNullConstraints {
-		if !strings.EqualFold(nc.Name, act.ConstraintName) {
+		if nc.Name != act.ConstraintName {
 			continue
 		}
 		if nc.InhCount > 0 {
@@ -14162,7 +13387,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				continue
 			}
 			for _, pkCol := range idx.Columns {
-				if strings.EqualFold(pkCol, nc.ColName) {
+				if pkCol == nc.ColName {
 					return &ExecError{
 						Code:    "42P16",
 						Pos:     act.Pos(),
@@ -14181,7 +13406,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				continue
 			}
 			for _, riCol := range idx.Columns {
-				if strings.EqualFold(riCol, nc.ColName) {
+				if riCol == nc.ColName {
 					return &ExecError{
 						Code:    "42P16",
 						Pos:     act.Pos(),
@@ -14194,7 +13419,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		// Both 'a' (ALWAYS) and 'd' (BY DEFAULT) identity kinds refuse.
 		// M0134-0005am.
 		for i := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[i].Name, nc.ColName) && tbl.Columns[i].IdentityColumn {
+			if tbl.Columns[i].Name == nc.ColName && tbl.Columns[i].IdentityColumn {
 				return &ExecError{
 					Code:    "55000",
 					Pos:     act.Pos(),
@@ -14231,7 +13456,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// 4. PRIMARY KEY constraints.
 	var pkIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx.Primary && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if idx.Primary && idx.Name == act.ConstraintName {
 			pkIdx = idx
 			break
 		}
@@ -14253,30 +13478,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 			Message: fmt.Sprintf("constraint %q of relation %q does not exist", act.ConstraintName, tbl.Name),
 		}
 	}
-	if isIM && act.Restrict {
-		if view := o.primaryKeyView(im, tbl, pkIdx); view != nil {
-			d, err := o.foreignDDL()
-			if err != nil {
-				return err
-			}
-			kind := "view"
-			if view.IsMatView {
-				kind = "materialized view"
-			}
-			return &ExecError{
-				Code: "2BP01",
-				Pos:  act.Pos(),
-				Message: fmt.Sprintf(
-					"cannot drop constraint %s on table %s because other objects depend on it",
-					act.ConstraintName, tbl.Name),
-				Detail: fmt.Sprintf(
-					"%s %s depends on constraint %s on table %s",
-					kind, d.visibleName(cmp.Or(view.Schema, "public"), view.Name), pkIdx.Name, tbl.Name),
-				Hint: "Use DROP ... CASCADE to drop the dependent objects too.",
-			}
-		}
-	}
-	return o.dropIndexConstraint(tbl, pkIdx)
+	return o.dropIndexConstraint(tbl, pkIdx, act.Restrict)
 }
 
 // execAlterTableAlterConstraint handles `ALTER TABLE t ALTER CONSTRAINT name
@@ -14301,7 +13503,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 // DU-002 slice 433.
 func (o *ddlOp) execAlterTableAlterConstraint(tbl *catalog.Table, act parser.AlterTableAction) error {
 	for i := range tbl.ForeignKeys {
-		if !strings.EqualFold(tbl.ForeignKeys[i].Name, act.ConstraintName) {
+		if tbl.ForeignKeys[i].Name != act.ConstraintName {
 			continue
 		}
 		// Inheritability only applies to NOT NULL constraints — a FOREIGN KEY
@@ -14357,7 +13559,7 @@ func (o *ddlOp) execAlterTableAlterConstraint(tbl *catalog.Table, act parser.Alt
 	// ATExecAlterConstrInheritability, PG18+). DEFERRABLE/ENFORCED remain
 	// FK-only, mirroring the FK branch above. M0134-0005 S05.
 	for i := range tbl.NotNullConstraints {
-		if !strings.EqualFold(tbl.NotNullConstraints[i].Name, act.ConstraintName) {
+		if tbl.NotNullConstraints[i].Name != act.ConstraintName {
 			continue
 		}
 		if act.AlterConstraintHasDeferrability {
@@ -14459,7 +13661,7 @@ func (o *ddlOp) execAlterConstraintInheritability(tbl *catalog.Table, i int, act
 	for _, childTbl := range im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		found := false
 		for j := range childTbl.NotNullConstraints {
-			if !strings.EqualFold(childTbl.NotNullConstraints[j].ColName, colName) {
+			if childTbl.NotNullConstraints[j].ColName != colName {
 				continue
 			}
 			found = true
@@ -14485,7 +13687,7 @@ func (o *ddlOp) execAlterConstraintInheritability(tbl *catalog.Table, i int, act
 			// (ATExecSetNotNull's recursing=true "not found" branch,
 			// tablecmds.c:8030-8046 — conislocal=false, coninhcount=1).
 			for ci := range childTbl.Columns {
-				if strings.EqualFold(childTbl.Columns[ci].Name, colName) {
+				if childTbl.Columns[ci].Name == colName {
 					childTbl.Columns[ci].NotNull = true
 					break
 				}
@@ -14526,12 +13728,12 @@ func (o *ddlOp) resyncNotNullCatalogHeap(tbl *catalog.Table) error {
 // type" (42809) from "no such constraint" (42704).
 func (o *ddlOp) nonFKConstraintExists(tbl *catalog.Table, name string) bool {
 	for _, nc := range tbl.NamedChecks {
-		if strings.EqualFold(nc.Name, name) {
+		if nc.Name == name {
 			return true
 		}
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if (idx.Primary || idx.Unique) && strings.EqualFold(idx.Name, name) {
+		if (idx.Primary || idx.Unique) && idx.Name == name {
 			return true
 		}
 	}
@@ -14641,7 +13843,7 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 				for ti, tc := range targetTbl.Columns {
 					outRow[ti] = Datum{}
 					for li, lc := range leafTbl.Columns {
-						if strings.EqualFold(tc.Name, lc.Name) {
+						if tc.Name == lc.Name {
 							outRow[ti] = leafRow[li]
 							break
 						}
@@ -16538,7 +15740,7 @@ func mergeNotNullOnAttach(parent, child *catalog.Table, isPartition bool) error 
 		}
 		var cnc *catalog.NamedNotNullConstraint
 		for ci := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[ci].ColName, pnc.ColName) {
+			if child.NotNullConstraints[ci].ColName == pnc.ColName {
 				cnc = &child.NotNullConstraints[ci]
 				break
 			}
@@ -16597,7 +15799,7 @@ func unmergeNotNullOnDetach(parent, child *catalog.Table) {
 			if parent.NotNullConstraints[pi].NoInherit {
 				continue
 			}
-			if strings.EqualFold(parent.NotNullConstraints[pi].ColName, cnc.ColName) {
+			if parent.NotNullConstraints[pi].ColName == cnc.ColName {
 				matched = true
 				break
 			}
@@ -16630,7 +15832,7 @@ func (o *ddlOp) colStillInherited(tbl *catalog.Table, colName string) bool {
 	if !ok {
 		return false
 	}
-	for _, parentOID := range o.inheritanceParents(tbl) {
+	for _, parentOID := range tbl.InheritsParentOIDs {
 		if o.parentStillHasColumn(im, parentOID, tbl.OID, colName) {
 			return true
 		}
@@ -16684,7 +15886,7 @@ func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID u
 		return false
 	}
 	for _, pc := range parent.Columns {
-		if strings.EqualFold(pc.Name, colName) {
+		if pc.Name == colName {
 			return true
 		}
 	}
@@ -17023,41 +16225,6 @@ func logHeapTruncate(ctx *Context, relids []uint32, cascade, restartSeqs bool) e
 	return err
 }
 
-// truncateTableEntry is the per-table state in execTruncate's BFS loop.
-type truncateTableEntry struct {
-	tbl  *catalog.Table
-	only bool
-}
-
-// sortedTruncateTableSet returns the entries of tableSet in deterministic order:
-// tables named in the original TRUNCATE statement first (in statement order),
-// then CASCADE-added tables sorted by lowercased name. This matches PG's
-// deterministic FK-violation error: PG processes relations in range-table order.
-func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder map[string]int) []*truncateTableEntry {
-	entries := make([]*truncateTableEntry, 0, len(tableSet))
-	for _, e := range tableSet {
-		entries = append(entries, e)
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		ni := strings.ToLower(entries[i].tbl.Name)
-		nj := strings.ToLower(entries[j].tbl.Name)
-		oi, oki := nameOrder[ni]
-		oj, okj := nameOrder[nj]
-		if oki && okj {
-			return oi < oj
-		}
-		if oki {
-			return true // named in statement → comes first
-		}
-		if okj {
-			return false
-		}
-		// Neither was in the original statement (CASCADE-added) — sort by name.
-		return ni < nj
-	})
-	return entries
-}
-
 // checkSetNamespace is CheckSetNamespace for a relation.
 func checkSetNamespace(tbl *catalog.Table, schema string) error {
 	if tbl.Temp || isTempSchemaName(schema) {
@@ -17086,8 +16253,33 @@ func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
 	return nil
 }
 
-// execTruncate truncates the named relations. tempTables marks an ON COMMIT
-// DELETE ROWS truncate: the FK-check failure then raises PG's temp-specific
+// truncateReferencers is heap_truncate_find_FKs: the tables outside of rels with
+// a foreign key to one of from, by OID. The keys of a partitioned table are those
+// of its partitions, too, on both sides.
+func truncateReferencers(im *catalog.InMemory, all, from []*catalog.Table, in map[uint32]bool) (out []*catalog.Table) {
+	refers := func(ref, to *catalog.Table) bool {
+		for ; ref != nil; ref = partitionParentTable(im, ref) {
+			for _, fk := range ref.ForeignKeys {
+				for t := to; t != nil; t = partitionParentTable(im, t) {
+					if fk.References(t) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, ref := range all {
+		if !in[ref.OID] && slices.ContainsFunc(from, func(to *catalog.Table) bool { return refers(ref, to) }) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+// execTruncate is ExecuteTruncate and ExecuteTruncateGuts. tempTables marks an
+// ON COMMIT DELETE ROWS truncate (heap_truncate): it takes the named relations
+// only, fires no triggers, and the FK-check failure raises PG's temp-specific
 // message (heap_truncate_check_FKs tempTables branch, catalog/heap.c:3738)
 // instead of the generic truncate error. M0134-0072.
 func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
@@ -17095,236 +16287,164 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "TRUNCATE requires Pool in Context"}
 	}
 	im, hasIM := o.ctx.Catalog.(*catalog.InMemory)
+	cascade := s.Behavior == parser.DropCascade
 
-	// Build the initial set of tables (OID → table pointer).
-	tableSet := make(map[uint32]*truncateTableEntry) // deduplicated by OID
+	// check is truncate_check_rel. An unprivileged TRUNCATE fails before it
+	// waits for a lock (RangeVarCallbackForTruncate); children are checked with
+	// their parent only.
+	check := func(tbl *catalog.Table, privilege bool) error {
+		if err := o.checkTruncateRel(tbl); err != nil {
+			return err
+		}
+		if privilege && o.ctx.NonSuperuserRole != "" && !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
+			kind := "table"
+			if tbl.ForeignServerName != "" {
+				kind = "foreign table"
+			}
+			return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
+		}
+		return checkForeignTruncate(o.ctx, tbl)
+	}
+
+	var rels []*catalog.Table
+	in := map[uint32]bool{}
+	add := func(tbl *catalog.Table) {
+		rels, in[tbl.OID] = append(rels, tbl), true
+	}
 	for i, name := range s.Names {
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 		}
-		if err := o.checkTruncateRel(tbl); err != nil {
+		if err := check(tbl, true); err != nil {
 			return err
 		}
-		only := len(s.Only) > i && s.Only[i]
-		if _, exists := tableSet[tbl.OID]; !exists {
-			tableSet[tbl.OID] = &truncateTableEntry{tbl: tbl, only: only}
+		if in[tbl.OID] {
+			continue
+		}
+		// The lock is held to the end of the transaction: until then the new
+		// files may still go away again. M0118-0008.
+		if err := o.ctx.lockForRewrite(tbl); err != nil {
+			return err
+		}
+		add(tbl)
+		switch only := i < len(s.Only) && s.Only[i]; {
+		case tempTables:
+		case !only:
+			for _, child := range o.truncateChildren(tbl) {
+				if in[child.OID] {
+					continue
+				}
+				if err := check(child, false); err != nil {
+					return err
+				}
+				if err := o.ctx.lockForRewrite(child); err != nil {
+					return err
+				}
+				add(child)
+			}
+		case len(tbl.PartitionKey) > 0:
+			return &ExecError{
+				Code:    "42809",
+				Pos:     s.Pos(),
+				Message: "cannot truncate only a partitioned table",
+				Hint:    "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+			}
 		}
 	}
 
-	// Privilege check (M0118-0008, truncate-conflict). When the session is
-	// running as a non-superuser role (SET ROLE), TRUNCATE on each explicitly
-	// named relation requires the TRUNCATE privilege (the owner's implicit one
-	// counts, truncate_check_perms). This runs BEFORE any lock is acquired so
-	// an unprivileged TRUNCATE fails immediately instead of waiting for a
-	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
-	if o.ctx.NonSuperuserRole != "" {
-		for _, name := range s.Names {
-			tbl, ok := o.lookupTableWithSearch(name)
-			if !ok {
+	if hasIM {
+		all := im.UserRelations(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		slices.SortFunc(all, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+		for from := rels; cascade && len(from) > 0; {
+			refs := truncateReferencers(im, all, from, in)
+			for _, ref := range refs {
+				if err := o.ctx.lockForRewrite(ref); err != nil {
+					return err
+				}
+				o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", ref.Name))
+				if err := check(ref, true); err != nil {
+					return err
+				}
+				add(ref)
+			}
+			from = refs
+		}
+		// heap_truncate_check_FKs complains about the first table in the list
+		// that has one.
+		for _, to := range rels {
+			refs := truncateReferencers(im, all, []*catalog.Table{to}, in)
+			if len(refs) == 0 {
 				continue
 			}
-			if !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
-				kind := "table"
-				if tbl.ForeignServerName != "" {
-					kind = "foreign table"
-				}
-				return &ExecError{
-					Code:    "42501",
-					Pos:     s.Pos(),
-					Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name),
-				}
-			}
-		}
-	}
-
-	for _, entry := range tableSet {
-		if err := checkForeignTruncate(o.ctx, entry.tbl, entry.only); err != nil {
-			return err
-		}
-	}
-
-	// Build a lookup from lowercased name → position in s.Names so the
-	// deterministic sort preserves statement order (PG behaviour).
-	nameOrder := make(map[string]int, len(s.Names))
-	for i, n := range s.Names {
-		nameOrder[strings.ToLower(n.Name)] = i
-	}
-
-	// FK constraint check / CASCADE expansion.
-	// For each table in the set, find all tables (not in the set) that have an FK
-	// pointing to it. If behavior is CASCADE, expand the set and emit NOTICEs.
-	// Otherwise fail with "cannot truncate a table referenced in a foreign key constraint".
-	if hasIM {
-		allTables := im.AllTables(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		// Process in a BFS loop because CASCADE expansion may introduce new referencing tables.
-		for {
-			expanded := false
-			// sortedTruncateTableSet returns entries in deterministic order:
-			// statement order for originally-named tables, then by name.
-			entries := sortedTruncateTableSet(tableSet, nameOrder)
-			for _, entry := range entries {
-				tbl := entry.tbl
-				for _, other := range allTables {
-					if _, inSet := tableSet[other.OID]; inSet {
-						continue // already in set
-					}
-					for _, fk := range other.ForeignKeys {
-						// It may also refer to a table that tbl is a partition of.
-						matched := false
-						for t := tbl; t != nil && !matched; t = partitionParentTable(im, t) {
-							matched = fk.References(t)
-						}
-						if !matched {
-							continue
-						}
-						// other references tbl (or its partition parent) and is not in the truncation set.
-						if s.Behavior == parser.DropCascade {
-							tableSet[other.OID] = &truncateTableEntry{tbl: other, only: false}
-							o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", other.Name))
-							expanded = true
-						} else if tempTables {
-							// ON COMMIT DELETE ROWS truncate hitting an FK from a
-							// differently-ON-COMMIT table: PG's temp-specific
-							// message (heap_truncate_check_FKs tempTables branch,
-							// catalog/heap.c:3738) — no HINT, unlike the generic
-							// case. M0134-0072.
-							return &ExecError{
-								Code:    "0A000",
-								Pos:     s.Pos(),
-								Message: "unsupported ON COMMIT and foreign key combination",
-								Detail:  fmt.Sprintf("Table %q references %q, but they do not have the same ON COMMIT setting.", other.Name, tbl.Name),
-							}
-						} else {
-							return &ExecError{
-								Code:    "0A000",
-								Pos:     s.Pos(),
-								Message: "cannot truncate a table referenced in a foreign key constraint",
-								Detail:  fmt.Sprintf("Table %q references %q.", other.Name, tbl.Name),
-								Hint:    fmt.Sprintf("Truncate table %q at the same time, or use TRUNCATE ... CASCADE.", other.Name),
-							}
-						}
-					}
-				}
-			}
-			if !expanded {
-				break
-			}
-		}
-
-		// When CASCADE is used, also emit NOTICEs for partition/inheritance
-		// children of CASCADE-added tables (children not explicitly listed).
-		// BFS until stable so grandchildren are covered too.
-		if s.Behavior == parser.DropCascade {
-			for {
-				expanded := false
-				for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-					// Exclude other-session temp inheritance children from CASCADE
-					// expansion (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-					children := append(im.PartitionChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)),
-						catalog.AccessibleInheritanceChildren(im.InheritanceChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)), sessionTempOwner(o.ctx))...)
-					for _, child := range children {
-						if _, inSet := tableSet[child.OID]; inSet {
-							continue
-						}
-						tableSet[child.OID] = &truncateTableEntry{tbl: child, only: false}
-						o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", child.Name))
-						expanded = true
-					}
-				}
-				if !expanded {
-					break
-				}
-			}
-		}
-
-		// Also validate: TRUNCATE ONLY on a partitioned table is not allowed.
-		for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-			if entry.only && len(entry.tbl.PartitionKey) > 0 {
+			ref := refs[0]
+			if tempTables {
 				return &ExecError{
 					Code:    "0A000",
 					Pos:     s.Pos(),
-					Message: "cannot truncate only a partitioned table",
-					Hint:    "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+					Message: "unsupported ON COMMIT and foreign key combination",
+					Detail:  fmt.Sprintf("Table %q references %q, but they do not have the same ON COMMIT setting.", ref.Name, to.Name),
 				}
+			}
+			return &ExecError{
+				Code:    "0A000",
+				Pos:     s.Pos(),
+				Message: "cannot truncate a table referenced in a foreign key constraint",
+				Detail:  fmt.Sprintf("Table %q references %q.", ref.Name, to.Name),
+				Hint:    fmt.Sprintf("Truncate table %q at the same time, or use TRUNCATE ... CASCADE.", ref.Name),
 			}
 		}
 	}
 
-	// TRUNCATE takes an AccessExclusiveLock on every target relation (PG
-	// AlterTableGetLockLevel / ExecuteTruncate). Held to commit inside an
-	// explicit transaction so a concurrent scan of the parent (AccessShareLock)
-	// blocks until the TRUNCATE transaction commits (inherit-temp's last two
-	// permutations: s2_select_p on inh_parent blocks while s2_select_c on its
-	// own temp child proceeds — design 0118-0037). In autocommit it is held to
-	// the commit, too: until then the new files may still go away again. The
-	// partitions and children are locked with their parent. M0118-0008.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		targets := []*catalog.Table{entry.tbl}
-		if !entry.only {
-			targets = append(targets, o.truncateChildren(entry.tbl, true)...)
-		}
-		for _, tbl := range targets {
-			if err := o.ctx.lockForRewrite(tbl); err != nil {
+	if !tempTables {
+		for _, tbl := range rels {
+			if err := fireStatementTriggers(o.ctx, tbl, "before", "truncate"); err != nil {
 				return err
 			}
 		}
 	}
 
-	// Fire BEFORE TRUNCATE FOR EACH STATEMENT triggers on all tables.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := fireStatementTriggers(o.ctx, entry.tbl, "before", "truncate"); err != nil {
+	var logged []uint32
+	for _, tbl := range rels {
+		if relationIsLogicallyLogged(tbl) {
+			logged = append(logged, tbl.OID)
+		}
+		if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
+			continue // without storage
+		}
+		truncate := o.truncateToNewFile
+		if tempTables {
+			truncate = o.truncateTempInPlace
+		}
+		if err := truncate(tbl); err != nil {
 			return err
 		}
+		recordRelTruncate(o.ctx, tbl.OID)
 	}
-
-	if err := truncateForeign(o.ctx, sortedTruncateTableSet(tableSet, nameOrder), s.Behavior == parser.DropCascade, s.RestartIdentity); err != nil {
+	if err := truncateForeign(o.ctx, rels, cascade, s.RestartIdentity); err != nil {
 		return err
 	}
 
-	// Truncate all tables (and their partition children unless ONLY).
-	var loggedRelids []uint32
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := o.truncateTableAndPartitions(entry.tbl, s.Pos(), entry.only, tempTables, &loggedRelids); err != nil {
-			return err
-		}
-	}
-	if err := logHeapTruncate(o.ctx, loggedRelids, s.Behavior == parser.DropCascade, s.RestartIdentity); err != nil {
-		return err
-	}
-
-	// Cumulative relation stats: a TRUNCATE forgets the relation's live/dead
-	// counts and resets the in-transaction insert/update/delete counters
-	// (pgstat_count_truncate). Recorded after the physical truncate succeeds.
-	// M0118-0009 (`stats`, rung 7; design 0118-0131).
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if entry.tbl.ForeignServerName != "" {
-			continue
-		}
-		recordRelTruncate(o.ctx, entry.tbl.OID)
-	}
-
-	// RESTART IDENTITY: reset sequences for all truncated tables.
 	if s.RestartIdentity {
-		sess, isBas := o.ctx.Session.(*BasicSession)
-		inExplicitTx := isBas && sess.InExplicitTransaction()
-		seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-			var restore *BasicSession
-			if inExplicitTx {
-				restore = sess
+		var restore *BasicSession
+		if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.InExplicitTransaction() {
+			restore = sess
+		}
+		for _, tbl := range rels {
+			restartTruncatedSequences(o.ctx, tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), restore)
+		}
+	}
+	if err := logHeapTruncate(o.ctx, logged, cascade, s.RestartIdentity); err != nil {
+		return err
+	}
+
+	if !tempTables {
+		for _, tbl := range rels {
+			if err := fireStatementTriggers(o.ctx, tbl, "after", "truncate"); err != nil {
+				return err
 			}
-			restartTruncatedSequences(o.ctx, entry.tbl, seqDBOid, restore)
 		}
 	}
-
-	// Fire AFTER TRUNCATE FOR EACH STATEMENT triggers on all tables.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := fireStatementTriggers(o.ctx, entry.tbl, "after", "truncate"); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -17433,13 +16553,11 @@ func RunOnCommitActions(ctx *Context, sess *BasicSession) error {
 // PERFORM_DELETION_INTERNAL | PERFORM_DELETION_QUIETLY) (tablecmds.c:19394), so
 // partition children are always dropped and inheritance children cascade too;
 // the AccessibleInheritanceChildren filter excludes other-session temp children
-// (RELATION_IS_OTHER_TEMP). The drop is immediate (allowDefer=false): this pass
-// already runs at COMMIT, so deferring to the same commit's
-// ApplyPendingTableDrops would be pointless. M0134-0072.
+// (RELATION_IS_OTHER_TEMP). M0134-0072.
 func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return o.dropTableByRef(name, tbl, false)
+		return o.dropTableByRef(name, tbl)
 	}
 	visited := map[uint32]bool{tbl.OID: true}
 	var dropDescendants func(parent *catalog.Table) error
@@ -17457,7 +16575,7 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 			if err := dropDescendants(child); err != nil {
 				return err
 			}
-			if err := o.dropTableByRef(parser.ObjectName{Schema: child.Schema, Name: child.Name}, child, false); err != nil {
+			if err := o.dropTableByRef(parser.ObjectName{Schema: child.Schema, Name: child.Name}, child); err != nil {
 				return err
 			}
 		}
@@ -17466,66 +16584,32 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 	if err := dropDescendants(tbl); err != nil {
 		return err
 	}
-	return o.dropTableByRef(name, tbl, false)
+	return o.dropTableByRef(name, tbl)
 }
 
-// truncateTableAndPartitions truncates a single table's heap + indexes and
-// recursively cascades to all partition descendants. This matches PostgreSQL's
-// TRUNCATE behaviour where a partitioned table implicitly truncates every leaf.
-// M0097-0028 fix: without recursion, TRUNCATE on a multi-level partitioned
-// table left data in grandchild partitions, causing subsequent tests to see
-// stale rows.
-func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only, tempTables bool, logged *[]uint32) error {
-	if relationIsLogicallyLogged(tbl) {
-		*logged = append(*logged, tbl.OID)
-	}
-	if !only {
-		for _, child := range o.truncateChildren(tbl, false) {
-			if err := o.truncateTableAndPartitions(child, pos, false, tempTables, logged); err != nil {
-				return err
-			}
-		}
-	}
-	// PG's ExecuteTruncateGuts skips partitioned parents: "Skip partitioned
-	// tables as there is nothing to do" (tablecmds.c:2148-2150). They have no
-	// storage of their own.
-	if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
-		return nil
-	}
-	if tempTables {
-		return o.truncateTempInPlace(tbl)
-	}
-	return o.truncateToNewFile(tbl)
-}
-
-// truncateChildren lists the partitions and inheritance children a TRUNCATE of
-// tbl reaches; all of them with deep, else the next level.
-func (o *ddlOp) truncateChildren(tbl *catalog.Table, deep bool) []*catalog.Table {
+// truncateChildren is find_all_inheritors for TRUNCATE of tbl: its partitions
+// and inheritance children of all levels, level by level.
+func (o *ddlOp) truncateChildren(tbl *catalog.Table) []*catalog.Table {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
 	}
-	var out []*catalog.Table
-	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-		// A partition pending detach (incomplete DETACH … CONCURRENTLY) is
-		// no longer logically part of the parent: TRUNCATE on the parent
-		// must not touch it. Mirrors PG's find_all_inheritors omitting
-		// inhdetachpending children. M0118-0008
+	tree, seen := []*catalog.Table{tbl}, map[uint32]bool{tbl.OID: true}
+	for i := 0; i < len(tree); i++ {
+		dbOid := catalog.NamespaceDBOid(tree[i].DBOid)
+		// A partition pending detach is no longer part of the parent
 		// (detach-partition-concurrently-3).
-		if child.DetachPendingEpoch == 0 {
-			out = append(out, child)
+		children := slices.DeleteFunc(slices.Clone(im.PartitionChildren(tree[i].OID, dbOid)), func(c *catalog.Table) bool { return c.DetachPendingEpoch != 0 })
+		// Temporary children of other sessions are left out (RELATION_IS_OTHER_TEMP).
+		children = append(children, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tree[i].OID, dbOid), sessionTempOwner(o.ctx))...)
+		slices.SortFunc(children, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+		for _, c := range children {
+			if !seen[c.OID] {
+				tree, seen[c.OID] = append(tree, c), true
+			}
 		}
 	}
-	// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP):
-	// TRUNCATE inh_parent must not touch another backend's temp child.
-	// Design 0118-0036 (M0118-0008 inherit-temp).
-	out = append(out, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))...)
-	if deep {
-		for _, child := range out[:len(out):len(out)] {
-			out = append(out, o.truncateChildren(child, true)...)
-		}
-	}
-	return out
+	return tree[1:]
 }
 
 // truncateTempInPlace is heap_truncate, the ON COMMIT DELETE ROWS truncation:
@@ -17590,9 +16674,8 @@ func (o *ddlOp) walLogCreateRoutine(r *catalog.Routine) error {
 
 // walLogDropRoutine WAL-logs a routine removal by OID (DU-002
 // restart-persistence follow-up to M0119-0004, loop #71 ledger resume
-// point). Used for DROP FUNCTION's and DROP PROCEDURE's immediate-autocommit
-// removal, CASCADE-dependent drops, and (via ApplyDeferredRoutineDrops)
-// either statement's deferred-at-commit removal.
+// point). Used for DROP FUNCTION's and DROP PROCEDURE's
+// removal and CASCADE-dependent drops.
 func (o *ddlOp) walLogDropRoutine(oid uint32) error {
 	// RemoveFunctionById → pgstat_drop_function: the commit record names the
 	// function's stats entry. M0149-0032b.
@@ -17646,12 +16729,6 @@ func charTypeOID(a parser.ColumnType) uint32 {
 		return catalog.OIDBpChar // bare char (Args=[1])
 	}
 	return 0
-}
-
-// argTypeOID resolves an argument type's OID for the ArgTypeOIDs capture.
-// charTypeOID is the shared implementation (the RETURN-type path reuses it).
-func argTypeOID(a parser.ColumnType) uint32 {
-	return charTypeOID(a)
 }
 
 // execCreateFunction registers a routine in the catalog's
@@ -17799,6 +16876,10 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
 		return err
 	}
+	o.noticeShellArguments(s.Args)
+	if err := o.shellResultType(s.ReturnType, strings.ToLower(s.Language)); err != nil {
+		return err
+	}
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE FUNCTION requires routine registry"}
@@ -17851,10 +16932,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	argTypeSchemas := make([]string, len(s.Args))
 	argTypeOIDs := make([]uint32, len(s.Args))
 	for i, a := range s.Args {
-		argTypes[i] = catalog.Type{
-			Name: routineArgTypeName(a.Type),
-			Args: append([]int64(nil), a.Type.Args...),
-		}
+		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
 		// RegisterDomain/RegisterCompositeTypeWithFields/RegisterRangeType
@@ -17862,7 +16940,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		// normalizes via NamespaceDBOid — so a bare-name probe must use the same
 		// raw key the type was registered under (M0119-0006, deferral row 1343).
 		argTypeSchemas[i] = argTypeSchema(a.Type, o.ctx.Catalog, o.ctx.CurrentDatabaseOid)
-		argTypeOIDs[i] = argTypeOID(a.Type)
 		argNames[i] = a.Name
 		switch a.Mode {
 		case parser.FuncArgIn:
@@ -17918,10 +16995,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if s.ReturnType.IsArray {
 		retTypeName += "[]"
 	}
-	// Resolve the ambiguous `char` RETURN spelling to its pg_type OID (quoted
-	// `"char"` → 18, bare `char` → 1042, else 0) via the shared charTypeOID,
-	// sibling of the ArgTypeOIDs capture above (deferral row 1361).
-	retTypeOID := charTypeOID(s.ReturnType)
+	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:         schema,
@@ -17932,17 +17006,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		ArgTypeOIDs:    argTypeOIDs,
 		ArgModes:       argModes,
 		ArgDefaults:    argDefaults,
-		ReturnType: catalog.Type{
-			// Mirror the argument-type path above: the parser stores an array
-			// return type as the base name (e.g. "integer") with IsArray set,
-			// NOT as "integer[]". Without re-appending the "[]" suffix the
-			// pg_proc view's typeNameToOIDStr resolves prorettype to the SCALAR
-			// element OID (23) instead of the array OID (1007), so pg_dump emits
-			// `RETURNS integer` and silently drops the array — a sibling-path
-			// divergence from how ArgTypes are built (operators_ddl.go:5510).
-			Name: retTypeName,
-			Args: append([]int64(nil), s.ReturnType.Args...),
-		},
+		ReturnType:      catalog.Type{Name: retTypeName, Args: retType.Args, RowTypeOID: retType.RowTypeOID},
 		ReturnTypeOID:   retTypeOID,
 		ReturnsSet:      s.ReturnsSet,
 		ReturnsTable:    s.ReturnsTable,
@@ -17965,18 +17029,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// Extract dependency information for information_schema views (SQL functions only).
 	if lang == "sql" {
 		ExtractRoutineDeps(r.Body, r.ArgDefaults, schema, r, o.ctx.Catalog)
-	}
-	// DROP-then-CREATE of the same signature inside one transaction: a deferred
-	// DROP FUNCTION (M0118-0009 `stats`) leaves the old routine in the registry
-	// until COMMIT, which would make this CREATE collide and would later drop the
-	// freshly created routine at COMMIT. Apply that deferred drop now (remove the
-	// old routine + its stats) so the recreate replaces it cleanly.
-	if bsess, ok := o.ctx.Session.(*BasicSession); ok {
-		if old := bsess.TakeDeferredRoutineDropMatching(r.Schema, r.Name, r.Signature()); old != nil {
-			_ = rs.DropRoutine(old)
-			funcStats.dropFunction(old.OID)
-			noteFunctionStatsDrop(o.ctx, old.OID)
-		}
 	}
 	if lang == "c" { // interpret_AS_clause
 		r.Probin, r.Body = s.Body, s.LinkSymbol
@@ -18313,11 +17365,11 @@ func validateParamRefs(stmt parser.Stmt, nArgs int, funcName string) error {
 // numeric types (e.g. "date > integer" has no such operator in PG).
 // Parameter names are resolved from args; positional $N references use arg index.
 func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, funcName string, pos int) error {
-	// Build a map: lowercase param name → canonical type name.
+	// Build a map: param name → canonical type name.
 	paramType := make(map[string]string, len(args))
 	for _, a := range args {
 		if a.Name != "" {
-			paramType[strings.ToLower(a.Name)] = strings.ToLower(a.Type.Name)
+			paramType[a.Name] = strings.ToLower(a.Type.Name)
 		}
 	}
 
@@ -18331,7 +17383,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 		switch n := e.(type) {
 		case *parser.ColumnRef:
 			// Named parameter reference (from RETURN form body "SELECT x > 1").
-			if t, ok := paramType[strings.ToLower(n.Column)]; ok {
+			if t, ok := paramType[n.Column]; ok {
 				return t
 			}
 		case *parser.ParamRef:
@@ -18709,10 +17761,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		if a.Default != nil && (a.Mode == parser.FuncArgIn || a.Mode == 0) {
 			defaultSeen = true
 		}
-		argTypes[i] = catalog.Type{
-			Name: routineArgTypeName(a.Type),
-			Args: append([]int64(nil), a.Type.Args...),
-		}
+		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
 		// RegisterDomain/RegisterCompositeTypeWithFields/RegisterRangeType
@@ -18720,7 +17769,6 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		// normalizes via NamespaceDBOid — so a bare-name probe must use the same
 		// raw key the type was registered under (M0119-0006, deferral row 1343).
 		argTypeSchemas[i] = argTypeSchema(a.Type, o.ctx.Catalog, o.ctx.CurrentDatabaseOid)
-		argTypeOIDs[i] = argTypeOID(a.Type)
 		argNames[i] = a.Name
 		switch a.Mode {
 		case parser.FuncArgIn:
@@ -18929,7 +17977,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				if !match(ht) {
 					continue
 				}
-				if err := storage.PageSetHeapTupleXmax(page, lineNo, xmax); err != nil {
+				if err := setTupleDeleted(ctx, page, lineNo, ht.Header, xmax); err != nil {
 					continue
 				}
 				countCatalogChange(ctx, rel, recordRelDelete)
@@ -19252,6 +18300,10 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 	if ct == nil || ct.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
+	if ct.Base != nil {
+		_ = writeBaseTypeRows(ctx, ct, prevBase, prevArray)
+		return
+	}
 	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForComposite(ct), buildUserPGTypeRowForCompositeArray(ct), false, prevBase, prevArray); err != nil {
 		return
 	}
@@ -19273,7 +18325,7 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 	if err := insertPgClassOidIndexEntry(ctx, ct.RelOID, classTID); err != nil {
 		return
 	}
-	if err := insertPgClassRelnameNspIndexEntry(ctx, ct.Name, catalog.PublicNamespaceOID, classTID); err != nil {
+	if err := insertPgClassRelnameNspIndexEntry(ctx, ct.Name, typeNamespace(ct.NamespaceOID), classTID); err != nil {
 		return
 	}
 
@@ -19875,7 +18927,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 func resolveReplicaIdentityIndex(ctx *Context, tbl *catalog.Table, indexName string, pos int) (*catalog.Index, *ExecError) {
 	var idx *catalog.Index
 	for _, candidate := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(candidate.Name, indexName) {
+		if candidate.Name == indexName {
 			idx = candidate
 			break
 		}
@@ -20401,6 +19453,12 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkTriggerAllowed(tbl, s); err != nil {
 		return err
 	}
+	if err := checkTriggerWhenSystemColumns(s); err != nil {
+		return err
+	}
+	if err := checkTriggerWhen(o.ctx, tbl, s); err != nil {
+		return err
+	}
 	rows := exprScope{construct: "WHEN", tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}
 	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, rows, "this trigger")
 	if err != nil {
@@ -20413,8 +19471,6 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	whenExpr, whenSQL = bindTreeNames(o.ctx, whenExpr, whenSQL, rows)
 	trig := catalog.Trigger{
 		Name:               s.Name,
-		OID:                o.ctx.Catalog.AllocOID(),
-		TableOID:           tbl.OID,
 		Timing:             catalog.TriggerTiming(s.Timing),
 		Events:             append([]string(nil), s.Events...),
 		UpdateColumns:      append([]string(nil), s.UpdateColumns...),
@@ -20451,9 +19507,6 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		}
 		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
 	}
-	if slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
-		return &ExecError{Code: "42710", Message: fmt.Sprintf("trigger \"%s\" for relation \"%s\" already exists", s.Name, tbl.Name)}
-	}
 	for i, c := range trig.UpdateColumns {
 		if columnNumber(tbl, c) < 0 {
 			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", c, tbl.Name)}
@@ -20462,32 +19515,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 			return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", c)}
 		}
 	}
-	// A CONSTRAINT TRIGGER carries an implicit pg_constraint row (contype 't');
-	// allocate its OID so pg_trigger.tgconstraint is non-zero and
-	// pg_get_triggerdef recognises the trigger as a constraint trigger. DU-002
-	// slice 327.
-	if s.IsConstraint {
-		trig.ConstraintOID = o.ctx.Catalog.AllocOID()
-	}
-	first := len(tbl.Triggers)+len(tbl.InternalTriggers) == 0
-	was := tbl.Triggers
-	recordCatalogUndo(o.ctx, func() { tbl.Triggers = was })
-	tbl.Triggers = append(slices.Clone(was), trig)
-	if !catalogHeapSyncAvailable(o.ctx) {
-		return nil
-	}
-	if first { // relhastriggers
-		if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
-			return err
-		}
-	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	if err := writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)]); err != nil {
-		return err
-	}
-	return syncTableDepend(o.ctx, tbl, nil)
+	return addTrigger(o.ctx, tbl, trig, s.Replace)
 }
 
 // enableDisableTrigger applies ALTER TABLE … ENABLE [ALWAYS | REPLICA] /
@@ -20503,32 +19531,24 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		return nil
 	}
 	mode := s.TriggerFireMode[0]
-	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
-	recordCatalogUndo(o.ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
-	tbl.Triggers, tbl.InternalTriggers = slices.Clone(was), slices.Clone(wasInternal)
-	switch s.TriggerTargetKind {
-	case "name":
-		for i := range tbl.Triggers {
-			if tbl.Triggers[i].Name == s.TriggerName {
-				tbl.Triggers[i].Enabled = mode
-				return replaceTriggerRows(o.ctx, tbl)
-			}
+	found, err := setTriggerMode(o.ctx, tbl, mode, s.Only, func(t *catalog.Trigger) bool {
+		switch s.TriggerTargetKind {
+		case "name":
+			return !t.Internal && t.Name == s.TriggerName
+		case "user":
+			return !t.Internal
 		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if !found && s.TriggerTargetKind == "name" {
 		return &ExecError{Code: "42704",
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.TriggerName, tbl.Name)}
-	case "user", "all":
-		for i := range tbl.Triggers {
-			tbl.Triggers[i].Enabled = mode
-		}
 	}
 	if s.TriggerTargetKind != "all" {
-		return replaceTriggerRows(o.ctx, tbl)
-	}
-	for i := range tbl.InternalTriggers {
-		tbl.InternalTriggers[i].Enabled = mode
-	}
-	if err := replaceTriggerRows(o.ctx, tbl); err != nil {
-		return err
+		return nil
 	}
 	for i := range tbl.ForeignKeys {
 		if !tbl.ForeignKeys[i].NotEnforced {
@@ -20766,13 +19786,17 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	if !slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
+	at := slices.IndexFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name })
+	if at < 0 {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("trigger %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 			return nil
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.Name, s.Table.Name)}
+	}
+	if err := checkTriggerDroppable(o.ctx, tbl, &tbl.Triggers[at]); err != nil {
+		return err
 	}
 	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
@@ -21098,7 +20122,7 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) (seqOwner, 
 	}
 	// Check column exists.
 	for _, col := range tbl.Columns {
-		if !col.Dropped && strings.EqualFold(col.Name, colPart) {
+		if !col.Dropped && col.Name == colPart {
 			return seqOwner{tbl.OID, col.Name}, nil
 		}
 	}
@@ -21236,7 +20260,7 @@ func truncateRelation(ctx *Context, rel storage.RelFileNode) error {
 			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
 				continue
 			}
-			if serr := storage.PageSetHeapTupleXmax(page, slot, effectiveWriterXID(ctx)); serr != nil {
+			if serr := setTupleDeleted(ctx, page, slot, tuple.Header, effectiveWriterXID(ctx)); serr != nil {
 				continue
 			}
 			// Dirty the page and WAL-log the delete, as heap_delete does.
@@ -21328,7 +20352,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		if err := o.checkTypeFor(temp, sc.Type.Name); err != nil {
 			return err
 		}
-		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
@@ -21549,213 +20573,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.execDropExtension(s)
 	case "language":
 		return o.dropLanguages(s)
-	}
-
-	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
-	// Find all user tables in the schema and cascade-drop them.
-	if objType == "schema" {
-		for _, name := range s.Names {
-			schemaName := name.Name
-			if name.Schema != "" {
-				schemaName = name.Schema + "." + name.Name
-			}
-			// Use schema registry when available. If registered → exists (even if empty).
-			schemaRegistered := o.ctx.Catalog.SchemaExists(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			tables := o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if s.IfExists && !schemaRegistered {
-				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", schemaName))
-				continue
-			}
-			if !s.IfExists && !schemaRegistered {
-				return &ExecError{Code: "3F000", Pos: s.Pos(),
-					Message: fmt.Sprintf("schema %q does not exist", schemaName)}
-			}
-			if err := o.dropSchemaExtensions(schemaName, s.Behavior); err != nil {
-				return err
-			}
-			if s.Behavior == parser.DropCascade {
-				// Collect routines to drop for NOTICE detail.
-				var droppedRoutines []string
-				rs := routineRegistry(o.ctx)
-				if rs != nil {
-					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-					// Triggers of the schema's own tables go with the tables.
-					for _, name := range tables {
-						t, ok := o.ctx.Catalog.LookupTable(name, dropDBOid)
-						if !ok {
-							continue
-						}
-						if err := removeTriggers(o.ctx, t, func(*catalog.Trigger) bool { return true }); err != nil {
-							return err
-						}
-					}
-					for _, r := range rs.List() {
-						if r.DBOid == dropDBOid && r.Schema == schemaName && rs.LookupByOID(r.OID) != nil {
-							if err := o.dropRoutineDependents(r, s.Behavior); err != nil {
-								return err
-							}
-							// Build canonical arg list for NOTICE.
-							argStr := r.Name + "(" + buildFunctionArgsList(r) + ")"
-							droppedRoutines = append(droppedRoutines, argStr)
-							// DropRoutine matches by r's own OID-keyed signature (r.ArgModes
-							// already populated), avoiding the OUT-param signature mismatch a
-							// rebuilt Drop(name, r.ArgTypes, ...) stub would hit (no ArgModes
-							// carried through that call) — see funcArgModes/LookupWithArgModes.
-							if rs.DropRoutine(r) == nil {
-								if err := o.walLogDropRoutine(r.OID); err != nil {
-									return err
-								}
-								funcStats.dropFunction(r.OID)
-								noteFunctionStatsDrop(o.ctx, r.OID)
-							}
-						}
-					}
-					sort.Strings(droppedRoutines)
-					// Dropping a wrapper's function may have dropped some.
-					tables = o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				}
-				// Collect views in the schema.
-				var droppedViews []string
-				var droppedOpClasses []string
-				if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-					for _, v := range im2.AllUserViews(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if v.Schema == schemaName {
-							droppedViews = append(droppedViews, v.Name)
-						}
-					}
-					sort.Strings(droppedViews)
-					// One dropped set for the whole schema: a member view an
-					// earlier member's cascade already removed is skipped, not
-					// reported as missing.
-					dropped := map[string]bool{}
-					for _, vn := range droppedViews {
-						_ = o.execDropOneView(parser.ObjectName{Schema: schemaName, Name: vn}, true, parser.DropCascade, s.Pos(), dropped)
-					}
-					// Collect operator classes in the schema. M0097-0022.
-					droppedOpClasses = im2.OpClassesInSchema(schemaName)
-				}
-				// Sort table names for deterministic DETAIL output.
-				sort.Slice(tables, func(i, j int) bool {
-					return tables[i].String() < tables[j].String()
-				})
-				// Build detail lines BEFORE dropping (IsMatView check needs table still in catalog).
-				total := len(tables) + len(droppedViews) + len(droppedRoutines) + len(droppedOpClasses)
-				var detailLines []string
-				if total > 0 {
-					for _, funcName := range droppedRoutines {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to function %s", funcName))
-					}
-					for _, opClass := range droppedOpClasses {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to operator family %s for access method hash", opClass))
-					}
-					for _, tbl := range tables {
-						kind := "table"
-						if t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && t.IsMatView {
-							kind = "materialized view"
-						} else if ok && t.ForeignServerName != "" {
-							kind = "foreign table"
-						}
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to %s %s", kind, dropCascadeObjectName(tbl, o.ctx)))
-					}
-					for _, vn := range droppedViews {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to view %s", vn))
-					}
-				}
-				// Drop each table in the schema. A listed name that no longer
-				// resolves is skipped: TablesInSchema can report a stale name
-				// for a table renamed after ALTER … SET SCHEMA (deferral
-				// ledger 2026-11-03), and the namespace is unregistered only
-				// after this loop, so failing here would strand the schema.
-				// A partition of a dropped table goes with it even when it
-				// lives in another schema: it is an AUTO dependency of its
-				// parent (findDependentObjects), so it is dropped without a
-				// "drop cascades to" line. Deepest partitions first.
-				// M0149-0060.
-				var partitions []parser.ObjectName
-				if imp, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					inSchema := map[string]bool{}
-					for _, tbl := range tables {
-						inSchema[tbl.String()] = true
-					}
-					var walk func(oid uint32)
-					walk = func(oid uint32) {
-						for _, c := range imp.PartitionChildren(oid, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-							if c == nil {
-								continue
-							}
-							walk(c.OID)
-							n := c.ExplicitName()
-							if !inSchema[n.String()] {
-								partitions = append(partitions, n)
-							}
-						}
-					}
-					for _, tbl := range tables {
-						if t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-							walk(t.OID)
-						}
-					}
-				}
-				for _, tbl := range append(partitions, tables...) {
-					t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if !ok {
-						continue
-					}
-					idxs := o.ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if err := o.ctx.Catalog.DropTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-						return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
-					}
-					// pgstat_drop_relation for the table and its indexes, as
-					// dropTableByRefImmediate does. M0149-0032b.
-					for _, idx := range idxs {
-						relStats.dropTable(relKey(o.ctx, idx.OID))
-						noteRelationStatsDrop(o.ctx, idx.OID)
-					}
-					relStats.dropTable(relKey(o.ctx, t.OID))
-					noteRelationStatsDrop(o.ctx, t.OID)
-				}
-				// Emit NOTICE with total cascade count. reportDependentObjects
-				// (dependency.c) reports a single object in the message itself
-				// with no DETAIL (numReportedClient == 1): `drop cascades to
-				// table sa.t`, not `drop cascades to 1 other objects`.
-				if total == 1 && len(detailLines) == 1 {
-					o.ctx.AddNotice(detailLines[0])
-				} else if total > 0 {
-					detail := strings.Join(detailLines, "\n")
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", total),
-						detail,
-					)
-				}
-			}
-			// The namespace goes last, after its members (dependency.c
-			// deletes the dependents before the referenced object): the
-			// member views are dropped by schema-qualified name, and
-			// execDropOneView's IF EXISTS guard reports and skips a name
-			// whose schema is already gone — which left every view placed in
-			// the schema behind once CREATE VIEW honoured search_path.
-			// B1.1: journal the drop as a pg_namespace heap DELETE
-			// (xl_heap_delete) BEFORE unregistering — the TID cache entry
-			// is needed to locate the row. Replaces the bespoke
-			// RecordKindDropSchema record (M0110-0003, retired).
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && o.ctx.Pool != nil {
-				if err := deleteSchemaCatalogHeapRow(o.ctx, im, schemaName); err != nil {
-					return fmt.Errorf("drop-schema catalog heap: %w", err)
-				}
-			}
-			if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-				schemaOID := im.SchemaOID(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, d := range im.DefaultACLs(o.ctx.CurrentDatabaseOid) {
-					if d.SchemaOID == schemaOID {
-						if err := storeDefaultACL(o.ctx, im, d, true); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			o.ctx.Catalog.UnregisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
-		return nil
+	case "schema":
+		return o.execDropSchema(s)
 	}
 
 	// DROP USER / DROP ROLE / DROP GROUP — check catalog role registry.
@@ -22140,63 +20959,16 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.dropSchemaQualifiedNotice(name) {
 				continue
 			}
-			if tbl, ok := o.lookupTableWithSearch(name); ok && tbl.IsSequence {
+			if tbl, ok := o.lookupTableWithSearch(name); ok {
+				if err := dropWrongRelkind(tbl, "sequence"); err != nil {
+					return err
+				}
 				name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
 			}
-			// Wrong-relkind guard: a name that resolves to an existing
-			// catalog relation which isn't a sequence gets 42809, not the
-			// registry-miss 42704 below. Different message template than
-			// the nextval-family (no DETAIL). Mirrors PG's
-			// get_object_address_relobject, OBJECT_SEQUENCE case.
-			// postgres/src/backend/catalog/objectaddress.c:1362-1368.
-			if tbl := resolveSeqCatalogTable(o.ctx, name.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); tbl != nil && !tbl.IsSequence {
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%q is not a sequence", name.String())}
-			}
-			// CASCADE: drop functions that depend on this sequence before dropping it.
-			if s.Behavior == parser.DropCascade {
-				funcDeps := functionsDependingOnSequence(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, name.Name, name.Schema)
-				if len(funcDeps) == 1 {
-					dn := routineCascadeDisplayName(funcDeps[0])
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to function %s", dn))
-					if rs := routineRegistry(o.ctx); rs != nil {
-						_ = rs.DropRoutine(funcDeps[0])
-					}
-				} else if len(funcDeps) > 1 {
-					detail := make([]string, len(funcDeps))
-					for i, r := range funcDeps {
-						dn := routineCascadeDisplayName(r)
-						detail[i] = fmt.Sprintf("drop cascades to function %s", dn)
-						if rs := routineRegistry(o.ctx); rs != nil {
-							_ = rs.DropRoutine(r)
-						}
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(funcDeps)),
-						strings.Join(detail, "\n"),
-					)
-				}
-			}
 			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			// RESTRICT (default): block the drop if any column DEFAULT
-			// (implicit SERIAL/IDENTITY-owned or explicit nextval(...))
-			// depends on this sequence. M0134-0069 bucket 3.
-			if s.Behavior != parser.DropCascade {
-				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					colDeps := columnDefaultsDependingOnSequence(o.ctx, sequenceRelation(im, name.String(), seqDBOid))
-					if len(colDeps) > 0 {
-						details := make([]string, len(colDeps))
-						for i, dep := range colDeps {
-							details[i] = fmt.Sprintf("default value for column %s of table %s depends on sequence %s", dep.Column, dep.Table, dropCascadeObjectName(name, o.ctx))
-						}
-						return &ExecError{
-							Code:    "2BP01",
-							Pos:     s.Pos(),
-							Message: fmt.Sprintf("cannot drop sequence %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
-							Detail:  strings.Join(details, "\n"),
-							Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
-						}
-					}
+			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
+				if err := o.dropSequenceDependents(seq, s.Behavior); err != nil {
+					return err
 				}
 			}
 			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
@@ -22219,7 +20991,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// Restart persistence: record the removal so startup replay does
 			// not resurrect the sequence. See RecordKindDropSequence.
 			if o.ctx.WAL != nil {
-				dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(name.String())), seqDBOid) // B1.3: pg_sequence heap row
+				dropSequenceCatalogHeapRow(o.ctx, localSeqName(name.String()), seqDBOid) // B1.3: pg_sequence heap row
 			}
 			dropSequenceRelation(o.ctx, name, seqDBOid)
 		}
@@ -22227,14 +20999,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	}
 	// Handle DROP MATERIALIZED VIEW via the catalog's DropView. M0097-0038.
 	if objType == "materialized view" {
-		dropped := map[string]bool{}
-		for _, name := range s.Names {
-			name = o.resolveRelationBySearchPath(name)
-			if err := o.execDropOneMatView(name, s.IfExists, s.Behavior, s.Pos(), dropped, true); err != nil {
-				return err
-			}
-		}
-		return nil
+		return o.dropRelations(objType, s.Names, s.IfExists, s.Behavior, s.Pos())
 	}
 	// DROP AGGREGATE: validate the arg type and emit PG-style error messages.
 	// PG format: "aggregate name(canonicaltype) does not exist". M0097-regress.
@@ -22454,11 +21219,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			if op := o.findUserOperator(im, opNameObj.Schema, opName, leftType, rightType); op != nil {
 				im.DropCompatObject("operator", opName+"("+leftCanon+","+rightCanon+")")
-				im.DropUserOperator(userOperatorSchema(im, op), opName, op.LeftType, op.RightType, o.ctx.CurrentDatabaseOid)
-				// B2.2 slice 3: stamp xmax on the operator's pg_operator
-				// heap row (kind 84 retired).
-				deleteOperatorCatalogRow(o.ctx, op.OID)
-				return nil
+				d, err := o.foreignDDL()
+				if err != nil {
+					return err
+				}
+				return o.performDeletions([]*dropObject{d.dropOperatorObject(o, op)}, s.Behavior)
 			}
 		}
 		if s.IfExists {
@@ -22470,142 +21235,147 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	}
 	// Generic IF EXISTS / non-IF-EXISTS fallthrough for all remaining object types
 	// (text search, collation, conversion, language, server, FDW, trigger, etc.).
-	if s.IfExists {
-		for _, name := range s.Names {
-			if o.dropSchemaQualifiedNotice(name) {
-				continue
+	// The other kinds: a name that is not found is an error or, with IF
+	// EXISTS, a notice.
+	for _, name := range s.Names {
+		if o.dropRegisteredObject(objType, name) {
+			continue
+		}
+		if !s.IfExists {
+			return &ExecError{
+				Code:    "42704",
+				Pos:     s.Pos(),
+				Message: fmt.Sprintf("%s %q does not exist", s.ObjType, name.String()),
 			}
+		}
+		if !o.dropSchemaQualifiedNotice(name) {
 			o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", s.ObjType, name.String()))
-		}
-		return nil
-	}
-	// Without IF EXISTS, pretend the first name doesn't exist (generates error).
-	// Check compat registry for noop-created objects that can be silently dropped.
-	if len(s.Names) > 0 {
-		switch objType {
-		case "conversion", "text search configuration", "text search dictionary",
-			"text search parser", "text search template":
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				// Drop the dump-visible pg_conversion registry entry too so a
-				// dropped conversion stops round-tripping through pg_dump
-				// (DU-002 slice 399); harmless for the other object types.
-				if objType == "conversion" {
-					// B2.2 slice 4: capture the OID before the registry
-					// drop, then stamp xmax on the pg_conversion heap row
-					// (kind 41 retired).
-					var convOID uint32
-					if uc := im.FindConversion(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); uc != nil {
-						convOID = uc.OID
-					}
-					if im.DropConversion(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if convOID != 0 {
-							deleteConversionCatalogRow(o.ctx, convOID)
-						}
-						// M0134-0106: must return here, mirroring the
-						// text-search-dictionary/-configuration cases below.
-						// Without it, a successful drop fell through to the
-						// DropCompatObject gate, which is keyed by the
-						// CREATE-time name string (schema-qualified, e.g.
-						// "public.mydef") while DROP CONVERSION supplies the
-						// bare name — the mismatch made a real, successful
-						// drop raise a spurious "conversion ... does not
-						// exist" (real PG: DropConversionById always
-						// succeeds once name resolution finds the object).
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if objType == "text search dictionary" {
-					// B3.5: capture the OID before the registry drop, then
-					// stamp xmax on the pg_ts_dict heap row (kind 105 retired).
-					var dictOID uint32
-					if ud := im.FindTSDict(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ud != nil {
-						dictOID = ud.OID
-					}
-					if im.DropTSDict(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						// Return on a successful registry drop rather than
-						// falling through to the DropCompatObject gate below,
-						// which is keyed by the CURRENT name — a renamed
-						// dictionary's compat entry is stale, so rename-then-
-						// drop otherwise failed 42704 (pre-existing gap,
-						// surfaced by the B3.5 waldump workload).
-						if dictOID != 0 {
-							deleteTSDictCatalogRow(o.ctx, dictOID)
-						}
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if objType == "text search configuration" {
-					// B3.6: capture the OID before the registry drop, then
-					// stamp xmax on the pg_ts_config base row + all its
-					// pg_ts_config_map rows (kind 108 retired). Return on a
-					// successful drop rather than falling through to the
-					// current-name-keyed DropCompatObject gate (the B3.5
-					// rename-then-drop fix, applied here too).
-					var cfgOID uint32
-					if cfg := im.FindTSConfig(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); cfg != nil {
-						cfgOID = cfg.OID
-					}
-					if im.DropTSConfig(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if cfgOID != 0 {
-							deleteTSConfigCatalogRows(o.ctx, cfgOID)
-						}
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if im.DropCompatObject(objType, s.Names[0].String()) {
-					return nil
-				}
-			}
-		case "event trigger":
-			// Drop the dump-visible pg_event_trigger registry entry (DU-002,
-			// M0119-0004) so a dropped event trigger stops round-tripping
-			// through pg_dump.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				// B3.2: capture the OID before the registry drop, then
-				// stamp xmax on the pg_event_trigger heap row (kind 57
-				// retired).
-				var evtOID uint32
-				if et, found := im.LookupEventTrigger(name); found {
-					evtOID = et.OID
-				}
-				if im.DropEventTrigger(name) {
-					if evtOID != 0 {
-						deleteEventTriggerCatalogRow(o.ctx, evtOID)
-					}
-					return nil
-				}
-			}
-		case "access method":
-			// Drop the dump-visible pg_am registry entry (DU-002,
-			// M0119-0004) so a dropped access method stops round-tripping
-			// through pg_dump.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				// B3.7: capture the OID before the registry drop, then stamp
-				// xmax on the pg_am heap row (kind 71 retired).
-				var amOID uint32
-				if am := im.FindAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); am != nil {
-					amOID = am.OID
-				}
-				if im.DropAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					if amOID != 0 {
-						deleteAccessMethodCatalogRow(o.ctx, amOID)
-					}
-					return nil
-				}
-			}
-		}
-		return &ExecError{
-			Code:    "42704",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("%s %q does not exist", s.ObjType, s.Names[0].String()),
 		}
 	}
 	return nil
+}
+
+// dropRegisteredObject drops an object of a kind that only its registry and
+// its catalog row know. It reports whether there was one.
+func (o *ddlOp) dropRegisteredObject(objType string, name parser.ObjectName) bool {
+	switch objType {
+	case "conversion", "text search configuration", "text search dictionary",
+		"text search parser", "text search template":
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			// Drop the dump-visible pg_conversion registry entry too so a
+			// dropped conversion stops round-tripping through pg_dump
+			// (DU-002 slice 399); harmless for the other object types.
+			if objType == "conversion" {
+				// B2.2 slice 4: capture the OID before the registry
+				// drop, then stamp xmax on the pg_conversion heap row
+				// (kind 41 retired).
+				var convOID uint32
+				if uc := im.FindConversion(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); uc != nil {
+					convOID = uc.OID
+				}
+				if im.DropConversion(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					if convOID != 0 {
+						deleteConversionCatalogRow(o.ctx, convOID)
+					}
+					// M0134-0106: must return here, mirroring the
+					// text-search-dictionary/-configuration cases below.
+					// Without it, a successful drop fell through to the
+					// DropCompatObject gate, which is keyed by the
+					// CREATE-time name string (schema-qualified, e.g.
+					// "public.mydef") while DROP CONVERSION supplies the
+					// bare name — the mismatch made a real, successful
+					// drop raise a spurious "conversion ... does not
+					// exist" (real PG: DropConversionById always
+					// succeeds once name resolution finds the object).
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if objType == "text search dictionary" {
+				// B3.5: capture the OID before the registry drop, then
+				// stamp xmax on the pg_ts_dict heap row (kind 105 retired).
+				var dictOID uint32
+				if ud := im.FindTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ud != nil {
+					dictOID = ud.OID
+				}
+				if im.DropTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					// Return on a successful registry drop rather than
+					// falling through to the DropCompatObject gate below,
+					// which is keyed by the CURRENT name — a renamed
+					// dictionary's compat entry is stale, so rename-then-
+					// drop otherwise failed 42704 (pre-existing gap,
+					// surfaced by the B3.5 waldump workload).
+					if dictOID != 0 {
+						deleteTSDictCatalogRow(o.ctx, dictOID)
+					}
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if objType == "text search configuration" {
+				// B3.6: capture the OID before the registry drop, then
+				// stamp xmax on the pg_ts_config base row + all its
+				// pg_ts_config_map rows (kind 108 retired). Return on a
+				// successful drop rather than falling through to the
+				// current-name-keyed DropCompatObject gate (the B3.5
+				// rename-then-drop fix, applied here too).
+				var cfgOID uint32
+				if cfg := im.FindTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); cfg != nil {
+					cfgOID = cfg.OID
+				}
+				if im.DropTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					if cfgOID != 0 {
+						deleteTSConfigCatalogRows(o.ctx, cfgOID)
+					}
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if im.DropCompatObject(objType, name.String()) {
+				return true
+			}
+		}
+	case "event trigger":
+		// Drop the dump-visible pg_event_trigger registry entry (DU-002,
+		// M0119-0004) so a dropped event trigger stops round-tripping
+		// through pg_dump.
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			name := name.String()
+			// B3.2: capture the OID before the registry drop, then
+			// stamp xmax on the pg_event_trigger heap row (kind 57
+			// retired).
+			var evtOID uint32
+			if et, found := im.LookupEventTrigger(name); found {
+				evtOID = et.OID
+			}
+			if im.DropEventTrigger(name) {
+				if evtOID != 0 {
+					deleteEventTriggerCatalogRow(o.ctx, evtOID)
+				}
+				return true
+			}
+		}
+	case "access method":
+		// Drop the dump-visible pg_am registry entry (DU-002,
+		// M0119-0004) so a dropped access method stops round-tripping
+		// through pg_dump.
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			name := name.String()
+			// B3.7: capture the OID before the registry drop, then stamp
+			// xmax on the pg_am heap row (kind 71 retired).
+			var amOID uint32
+			if am := im.FindAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); am != nil {
+				amOID = am.OID
+			}
+			if im.DropAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if amOID != 0 {
+					deleteAccessMethodCatalogRow(o.ctx, amOID)
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // castTypeOIDMatch reports whether b is binary-coercible FROM a for CREATE
@@ -22939,6 +21709,11 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if resolved := im.ResolveColumnType(name); resolved != name {
 		t.Name = resolved
 		return t, name, nil
+	}
+	if name != "text" && catalog.TypeNameToOID(name) == catalog.OIDText && im.UserTypeOID(name, ctx.CurrentDatabaseOid) == 0 {
+		if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Schema: schema, Name: name}, ctxSeqDBOid(ctx)); ok {
+			t.RowTypeOID = tbl.RowTypeOID
+		}
 	}
 	return t, "", nil
 }
@@ -24043,7 +22818,7 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 		if dup {
 			tokID := -1
 			for _, t := range catalog.DefaultParserTokenTypes {
-				if strings.EqualFold(t.Alias, tt) {
+				if t.Alias == tt {
 					tokID = t.TokID
 					break
 				}
@@ -24373,7 +23148,7 @@ func columnAttNum(tbl *catalog.Table, colName string) int16 {
 		if c.Name == colName {
 			return int16(c.Ordinal + 1)
 		}
-		if strings.EqualFold(c.Name, colName) {
+		if c.Name == colName {
 			folded = int16(c.Ordinal + 1)
 		}
 	}
@@ -24693,7 +23468,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 				Detail: "This operation is not supported for sequences."}
 		}
 		for i, col := range tbl.Columns {
-			if strings.EqualFold(col.Name, s.SubName) {
+			if col.Name == s.SubName {
 				return setComment(o.ctx, oidPgClass, tbl.OID, int32(i+1), s.Description)
 			}
 		}
@@ -24706,7 +23481,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		var constrOID uint32
 		for _, nc := range tbl.NamedChecks {
-			if strings.EqualFold(nc.Name, s.SubName) {
+			if nc.Name == s.SubName {
 				constrOID = nc.OID
 				break
 			}
@@ -24714,7 +23489,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// PG18 NOT NULL constraints are also named constraints. M0097-0023.
 		if constrOID == 0 {
 			for _, nn := range tbl.NotNullConstraints {
-				if strings.EqualFold(nn.Name, s.SubName) && nn.OID != 0 {
+				if nn.Name == s.SubName && nn.OID != 0 {
 					constrOID = nn.OID
 					break
 				}
@@ -24725,7 +23500,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// emitted by pg_constraint's VirtualRows. DU-002 slice 144.
 		if constrOID == 0 {
 			for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if (idx.IsConstraint || idx.IsExclusion) && idx.OID != 0 && strings.EqualFold(idx.Name, s.SubName) {
+				if (idx.IsConstraint || idx.IsExclusion) && idx.OID != 0 && idx.Name == s.SubName {
 					constrOID = idx.OID
 					break
 				}
@@ -24734,7 +23509,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// FOREIGN KEY constraints (contype='f') are stored on the child table.
 		if constrOID == 0 {
 			for _, fk := range tbl.ForeignKeys {
-				if strings.EqualFold(fk.Name, s.SubName) && fk.OID != 0 {
+				if fk.Name == s.SubName && fk.OID != 0 {
 					constrOID = fk.OID
 					break
 				}
@@ -24768,12 +23543,12 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		var constrOID uint32
 		for _, ck := range dom.Checks {
-			if strings.EqualFold(ck.Name, s.SubName) && ck.OID != 0 {
+			if ck.Name == s.SubName && ck.OID != 0 {
 				constrOID = ck.OID
 				break
 			}
 		}
-		if constrOID == 0 && dom.NotNullOID != 0 && strings.EqualFold(dom.NotNullName, s.SubName) {
+		if constrOID == 0 && dom.NotNullOID != 0 && dom.NotNullName == s.SubName {
 			constrOID = dom.NotNullOID // the not-null constraint, M0110-0001e
 		}
 		if constrOID == 0 {
@@ -24798,7 +23573,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, trig := range tbl.Triggers {
-			if strings.EqualFold(trig.Name, s.SubName) && trig.OID != 0 {
+			if trig.Name == s.SubName && trig.OID != 0 {
 				return setComment(o.ctx, oidPgTrigger, trig.OID, 0, s.Description)
 			}
 		}
@@ -24815,7 +23590,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, pol := range tbl.Policies {
-			if strings.EqualFold(pol.Name, s.SubName) && pol.OID != 0 {
+			if pol.Name == s.SubName && pol.OID != 0 {
 				return setComment(o.ctx, oidPgPolicy, pol.OID, 0, s.Description)
 			}
 		}
@@ -24833,7 +23608,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, r := range tbl.Rules {
-			if strings.EqualFold(r.Name, s.SubName) && r.OID != 0 {
+			if r.Name == s.SubName && r.OID != 0 {
 				return setComment(o.ctx, oidPgRewrite, r.OID, 0, s.Description)
 			}
 		}
@@ -24863,6 +23638,9 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 		if ok {
 			tableOID = tbl.OID
 		}
+		if slices.ContainsFunc(s.Columns, isSystemColumn) {
+			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
+		}
 	}
 	schema := s.Name.Schema
 	if schema == "" {
@@ -24879,7 +23657,8 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	var exprs []string
 	for _, e := range s.Exprs {
 		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
-			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
+			var err error
+			if e, err = bindKeyOperators(o.ctx, e, tbl.Columns, "a statistics expression", ""); err != nil {
 				return err
 			}
 			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
@@ -25035,9 +23814,14 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 				defaults[seq.OID] = sequenceDefaults(o.ctx, seq)
 			}
 		}
-		moved, err := im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if err != nil {
-			return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+		var moved []*catalog.Table
+		if err := o.renameType(im, typeRenamer{refs: o.typesOfSchema(im, s.Name)}, func() (err error) {
+			if moved, err = im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
+				return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		// The registry finds routines by the name of their schema; pg_proc has
 		// its OID, so no row changes.
@@ -25929,7 +24713,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// succeed without error. If the type has a parsed field list, also
 		// store the fields to enable PL/pgSQL field access/assignment.
 		// M0097-0064, M0097-composite.
-		if s.IsComposite && len(s.CompositeFields) > 0 {
+		if s.IsComposite {
 			for _, f := range s.CompositeFields {
 				if strings.EqualFold(f.ColType, "unknown") {
 					return &ExecError{Code: "42P16", Pos: s.Pos(),
@@ -25959,7 +24743,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			// DefineCompositeType: 42710 for a name already taken. goopg keeps
 			// one type per name, whatever its schema, and replaced the old one.
-			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && len(old.Fields) > 0 && old.NamespaceOID == nsOID {
+			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
@@ -25973,42 +24757,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			syncCompositeTypeToCatalogHeap(o.ctx, ct)
 		} else {
-			// Bare shell form (`CREATE TYPE name;`, HasOptions==false): PG's
-			// DefineType (typecmds.c ~236-266) always errors 42710 "already
-			// exists" if any type of that name (shell or fully defined) is
-			// already registered — CREATE TYPE never silently re-creates an
-			// existing shell. The option-list form (`CREATE TYPE name (input
-			// = ..., ...)`, HasOptions==true) is intentionally NOT given the
-			// mirror-image "errors if no shell exists yet" check here: goopg
-			// has no CREATE FUNCTION-triggered auto-shell side effect (PG's
-			// TypeShellMake call from parse_type.c's typenameType lookup
-			// failure), so several of this file's own base types (`widget`,
-			// `city_budget`, `base_type`) reach this form with no real
-			// pre-existing shell in goopg's registry despite being valid,
-			// shell-first-created types in the oracle; enforcing the
-			// pre-existing-shell requirement here would turn "does not
-			// exist" false negatives into false positives that break these
-			// types outright for the rest of the file. M0134-0116.
-			if !s.HasOptions {
-				if existing := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); existing != nil {
-					return &ExecError{Code: "42710", Pos: s.Pos(),
-						Message: fmt.Sprintf("type %q already exists", s.Name)}
-				}
-			}
-			// Resolve the type's schema to a namespace OID so pg_type
-			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
-			// schema-with-public-fallback resolution). M0119-0006 (deferral
-			// ledger row 1355).
-			schema := s.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if nsOID == 0 {
-				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			}
-			ct := cat.RegisterBaseTypeIn(s.Name, nsOID, o.ctx.CurrentDatabaseOid)
-			ct.Owner, ct.NamespaceOID = o.currentDDLOwnerOID(), nsOID
+			return o.execCreateBaseType(cat, s)
 		}
 		return nil
 	}
@@ -26080,30 +24829,7 @@ func (o *ddlOp) execAlterTypeSetOptions(cat *catalog.InMemory, s *parser.AlterTy
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("type \"%s\" does not exist", s.Name)}
 	}
-	catalog.Track(cat, ct)
-	for name, value := range s.SetOptions {
-		switch strings.ToLower(name) {
-		case "receive":
-			ct.ReceiveFunc = alterTypeFuncValue(value)
-		case "send":
-			ct.SendFunc = alterTypeFuncValue(value)
-		case "typmod_in", "typmod_out", "analyze", "subscript", "storage":
-			// Accepted; goopg does not act on them.
-		default:
-			return &ExecError{Code: "42601", Pos: s.Pos(),
-				Message: fmt.Sprintf("type attribute \"%s\" not recognized", name)}
-		}
-	}
-	return nil
-}
-
-// alterTypeFuncValue is an ALTER TYPE SET function value: NONE (any case)
-// clears it.
-func alterTypeFuncValue(v string) string {
-	if strings.EqualFold(v, "none") {
-		return ""
-	}
-	return v
+	return o.alterBaseType(cat, ct, s)
 }
 
 func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
@@ -26136,7 +24862,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		for _, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.AddAttrName) {
+			if f.Name == s.AddAttrName {
 				return &ExecError{Code: "42701", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q already exists", s.AddAttrName, s.Name)}
 			}
@@ -26173,10 +24899,10 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.RenameAttrOld) {
+			if f.Name == s.RenameAttrOld {
 				idx = i
 			}
-			if strings.EqualFold(f.Name, s.RenameAttrNew) {
+			if f.Name == s.RenameAttrNew {
 				return &ExecError{Code: "42701", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q already exists", s.RenameAttrNew, s.Name)}
 			}
@@ -26206,7 +24932,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.DropAttrName) {
+			if f.Name == s.DropAttrName {
 				idx = i
 				break
 			}
@@ -26244,7 +24970,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.AlterAttrName) {
+			if f.Name == s.AlterAttrName {
 				idx = i
 				break
 			}
@@ -26304,6 +25030,11 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 		}
 	}
+	if s.NewSchema != "" {
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			return o.setTypeSchema(cat, parser.ObjectName{Schema: s.Schema, Name: s.Name}, s.NewSchema)
+		})
+	}
 	// RENAME TO new_name — rename the type. Track enum renames for ROLLBACK.
 	// M0097-0022. Dispatched by type kind: a composite type's Name is only
 	// registered in cat.compositeTypes, not cat.enumTypes, so unconditionally
@@ -26311,7 +25042,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	// (42710) for `ALTER TYPE <composite> RENAME TO ...`. M0122-0005
 	// (m0097-0017 follow-up).
 	if s.RenameTo != "" {
-		if err := checkRenamedTypeName(o.ctx, "", s.RenameTo); err != nil {
+		if err := checkRenamedTypeName(o.ctx, userTypeNamespace(cat, s.Name, o.ctx.CurrentDatabaseOid), s.RenameTo); err != nil {
 			return err
 		}
 		if o.isTempType(cat, s.Name) {
@@ -26319,38 +25050,40 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				return err
 			}
 		}
-		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
-			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
+				if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+					return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+				}
+				o.resyncCompositeCatalogRows(cat, s.RenameTo)
+				return nil
+			}
+			if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
+				if err := cat.RenameRangeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+					return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+				}
+				// B2.1c: the rename journals as non-HOT pg_type heap updates of
+				// all four rows (kind 117 retired).
+				o.resyncRangeHeapAfterAlter(cat, s.RenameTo)
+				return nil
+			}
+			err := cat.RenameEnum(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid)
+			if err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 			}
-			o.resyncCompositeCatalogRows(cat, s.RenameTo)
-			return nil
-		}
-		if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
-			if err := cat.RenameRangeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
-				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
+			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
+				oldK := strings.ToLower(s.Name)
+				newK := strings.ToLower(s.RenameTo)
+				// Update PendingCreatedEnums to track the current name so that
+				// isUnsafeEnumValue uses the right key.
+				if o.ctx.PendingCreatedEnums[oldK] {
+					delete(o.ctx.PendingCreatedEnums, oldK)
+					o.ctx.PendingCreatedEnums[newK] = true
+				}
 			}
-			// B2.1c: the rename journals as non-HOT pg_type heap updates of
-			// all four rows (kind 117 retired).
-			o.resyncRangeHeapAfterAlter(cat, s.RenameTo)
 			return nil
-		}
-		err := cat.RenameEnum(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid)
-		if err != nil {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-		}
-		o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
-		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			oldK := strings.ToLower(s.Name)
-			newK := strings.ToLower(s.RenameTo)
-			// Update PendingCreatedEnums to track the current name so that
-			// isUnsafeEnumValue uses the right key.
-			if o.ctx.PendingCreatedEnums[oldK] {
-				delete(o.ctx.PendingCreatedEnums, oldK)
-				o.ctx.PendingCreatedEnums[newK] = true
-			}
-		}
-		return nil
+		})
 	}
 	// OWNER TO role — update typowner on the enum or composite type. Was
 	// previously a complete no-op regardless of whether the target type
@@ -26389,7 +25122,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if err == nil {
 		// B2.1d: journal the new label as a pg_enum heap INSERT.
 		if !skipped && catalogHeapSyncAvailable(o.ctx) {
-			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok {
+			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok && et.TempOwner == "" {
 				for _, ev := range et.Values {
 					if ev.Label == s.AddValue {
 						if writeEnumLabelRow(o.ctx, et, ev) == nil {
@@ -26467,7 +25200,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		switch cmd.Kind {
 		case "add":
 			for _, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					return &ExecError{Code: "42701", Pos: s.Pos(),
 						Message: fmt.Sprintf("column %q of relation %q already exists", cmd.Name, s.Name)}
 				}
@@ -26480,7 +25213,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		case "drop":
 			idx := -1
 			for i, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					idx = i
 					break
 				}
@@ -26498,7 +25231,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		case "alter":
 			idx := -1
 			for i, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					idx = i
 					break
 				}
@@ -26569,74 +25302,19 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		} else if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok {
 			depOID, depArrayOID = rt.OID, rt.ArrayOID
 		}
+		if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil && depOID == ct.OID {
+			if err := o.dropBaseType(ct, s.Cascade); err != nil {
+				return err
+			}
+			continue
+		}
 		if depOID != 0 {
 			if err := o.dropTypeDependents(strings.ToLower(n), depOID, depArrayOID, s.Cascade, s.Pos()); err != nil {
 				return err
 			}
 		}
-		// Try to drop as enum first, then as composite type. M0097-0064.
-		// Stamp pg_type row before in-memory delete (need OID while et still exists).
-		// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
-		// does not call writeHeapRowReturningPG so the XID would otherwise
-		// remain InvalidTransactionID (0), which is a no-op stamp. M0097-0022.
-		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK && et.TempOwner == "" && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.OID, o.ctx.Tx.XID)
-				// Also stamp the auto-generated array type row (`_name`). DU-002 slice 89.
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.ArrayOID, o.ctx.Tx.XID)
-				// B2.1d: the enum's pg_enum label rows die with it.
-				deleteEnumLabelRowsByTypid(o.ctx, et.OID, o.ctx.Tx.XID)
-				// Mirror pg_type + pg_enum to postgres db so the xmax stamps
-				// are visible via SeqScan / the reload.
-				mirrorTypeCatalogFiles(o.ctx)
-				mirrorEnumCatalogFiles(o.ctx)
-			}
-		}
-		if enumOK {
-			if enumErr := cat.DropEnum(n, s.Cascade, o.ctx.CurrentDatabaseOid); enumErr == nil {
-				continue // successfully dropped as enum
-			}
-		}
-		// Stamp the composite type's pg_type rows (the type + its `_name` array)
-		// before the in-memory delete, so the OID is still resolvable. DU-002
-		// slice 242 — mirrors the enum branch above.
-		if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-				// Stamp xmax on the implicit pg_class relation + its pg_attribute
-				// field rows so the dropped composite type leaves no orphan rows
-				// for pg_dump's getTypes/dumpCompositeType. DU-002 slice 243.
-				deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-			}
-		}
-		compErr := cat.DropCompositeType(n, o.ctx.CurrentDatabaseOid)
-		if compErr == nil {
-			continue // successfully dropped as composite type
-		}
-		// Stamp the range type's pg_type rows (the range + its auto-generated
-		// multirange) before the in-memory delete, mirroring the enum/composite
-		// branches above. DU-002 (M0110-0001).
-		if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.OID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.ArrayOID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeOID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeArrayOID, o.ctx.Tx.XID)
-				// B2.1c: the pg_range row dies with the type.
-				deleteRangeCatalogRow(o.ctx, rt.OID, o.ctx.Tx.XID)
-				mirrorTypeCatalogFiles(o.ctx)
-				mirrorRangeCatalogFiles(o.ctx)
-			}
-		}
-		// B2.1c: no bespoke WAL record — the heap deletes above ARE the
-		// journal (kind 82 retired).
-		rangeErr := cat.DropRangeType(n, o.ctx.CurrentDatabaseOid)
-		if rangeErr == nil {
-			continue // successfully dropped as range type
+		if o.dropTypeByName(cat, n, enumOK) {
+			continue
 		}
 		// Neither enum, composite, nor range — report error or IF EXISTS notice.
 		if s.IfExists {
@@ -26646,6 +25324,78 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", n)}
 	}
 	return nil
+}
+
+// dropTypeByName drops the enum, composite, base or range type, whose
+// dependents are gone.
+func (o *ddlOp) dropTypeByName(cat *catalog.InMemory, n string, enumOK bool) bool {
+	// Try to drop as enum first, then as composite type. M0097-0064.
+	// Stamp pg_type row before in-memory delete (need OID while et still exists).
+	// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
+	// does not call writeHeapRowReturningPG so the XID would otherwise
+	// remain InvalidTransactionID (0), which is a no-op stamp. M0097-0022.
+	if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK && et.TempOwner == "" && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.OID, o.ctx.Tx.XID)
+			// Also stamp the auto-generated array type row (`_name`). DU-002 slice 89.
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.ArrayOID, o.ctx.Tx.XID)
+			// B2.1d: the enum's pg_enum label rows die with it.
+			deleteEnumLabelRowsByTypid(o.ctx, et.OID, o.ctx.Tx.XID)
+			// Mirror pg_type + pg_enum to postgres db so the xmax stamps
+			// are visible via SeqScan / the reload.
+			mirrorTypeCatalogFiles(o.ctx)
+			mirrorEnumCatalogFiles(o.ctx)
+		}
+	}
+	if enumOK {
+		if enumErr := cat.DropEnum(n, true, o.ctx.CurrentDatabaseOid); enumErr == nil {
+			return true // successfully dropped as enum
+		}
+	}
+	// Stamp the composite type's pg_type rows (the type + its `_name` array)
+	// before the in-memory delete, so the OID is still resolvable. DU-002
+	// slice 242 — mirrors the enum branch above.
+	if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
+			// Stamp xmax on the implicit pg_class relation + its pg_attribute
+			// field rows so the dropped composite type leaves no orphan rows
+			// for pg_dump's getTypes/dumpCompositeType. DU-002 slice 243.
+			if ct.RelOID != 0 {
+				deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
+			}
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
+		}
+	}
+	compErr := cat.DropCompositeType(n, o.ctx.CurrentDatabaseOid)
+	if compErr == nil {
+		return true // successfully dropped as composite type
+	}
+	// Stamp the range type's pg_type rows (the range + its auto-generated
+	// multirange) before the in-memory delete, mirroring the enum/composite
+	// branches above. DU-002 (M0110-0001).
+	if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.OID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.ArrayOID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeOID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeArrayOID, o.ctx.Tx.XID)
+			// B2.1c: the pg_range row dies with the type.
+			deleteRangeCatalogRow(o.ctx, rt.OID, o.ctx.Tx.XID)
+			mirrorTypeCatalogFiles(o.ctx)
+			mirrorRangeCatalogFiles(o.ctx)
+		}
+	}
+	// B2.1c: no bespoke WAL record — the heap deletes above ARE the
+	// journal (kind 82 retired).
+	rangeErr := cat.DropRangeType(n, o.ctx.CurrentDatabaseOid)
+	if rangeErr == nil {
+		return true // successfully dropped as range type
+	}
+	return false
 }
 
 func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
@@ -26723,9 +25473,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
 	// would render `AS text` instead of `AS public.<enum>`. DU-002 slice 109.
 	// So does one over another domain, a composite or a range. P0-E25.
-	baseName, baseIsArray := depTypeRef(s.BaseType)
-	if oid := userTypeOID(cat, baseName, baseIsArray, o.ctx.CurrentDatabaseOid); oid != 0 {
+	_, _, baseName, baseIsArray := parseCompositeFieldType(s.BaseType)
+	named := catalog.Type{Name: baseName, IsArray: baseIsArray}
+	if oid := parsefunc.NewCatalog(ctxPlanCatalog(o.ctx)).TypeOID(named); oid >= catalog.FirstUserOID {
 		SetDomainBaseOID(cat, d, oid)
+	} else if d.Base.Name == "char" && len(d.Base.Args) == 0 {
+		d.BaseOID = catalog.OIDChar // char(n) has the same name
 	}
 	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
 	// collation on an uncollatable base type. M0110-0001e1.
@@ -26746,6 +25499,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.
 	d.Default = def
+	if base, ok := cat.LookupDomainByOID(d.BaseOID); ok && def == nil {
+		d.Default = base.Default
+	}
 	// Record every CHECK predicate (e.g. `VALUE > 0`) so pg_dump's
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
@@ -26796,9 +25552,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 
 // execAlterDomain drives every ALTER DOMAIN form goopg models — RENAME TO,
 // OWNER TO, RENAME CONSTRAINT, ADD/DROP CONSTRAINT, SET/DROP DEFAULT, and
-// SET/DROP NOT NULL — mirroring execAlterSchema's Action-switch shape. Only
-// SET SCHEMA is still parsed as a no-op (see parseAlter's "domain" branch)
-// and never reaches here. M0122-0005 (domain follow-up, closing the ledger's
+// SET/DROP NOT NULL — mirroring execAlterSchema's Action-switch shape.
+// M0122-0005 (domain follow-up, closing the ledger's
 // "ALTER DOMAIN wholly unparsed" gap for RENAME TO/OWNER TO); every other
 // case added in later follow-ups.
 func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
@@ -26815,20 +25570,28 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		qualify = func(n string) string { return s.Schema + "." + n }
 	}
 	switch s.Action {
+	case "schema":
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			return o.setTypeSchema(cat, parser.ObjectName{Schema: s.Schema, Name: s.Name}, s.NewName)
+		})
 	case "rename":
 		if o.isTempType(cat, name) {
 			if err := o.refuseTempTypeName("pg_temp", s.NewName); err != nil {
 				return err
 			}
 		}
-		if err := checkRenamedTypeName(o.ctx, s.Schema, s.NewName); err != nil {
-			return err
+		if d, ok := cat.LookupDomain(name, dbOid); ok {
+			if err := checkRenamedTypeName(o.ctx, d.NamespaceOID, s.NewName); err != nil {
+				return err
+			}
 		}
-		if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-		}
-		o.resyncDomainHeapAfterAlter(cat, qualify(s.NewName), dbOid)
-		return nil
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
+				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+			}
+			o.resyncDomainHeapAfterAlter(cat, qualify(s.NewName), dbOid)
+			return nil
+		})
 	case "owner":
 		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
@@ -26980,7 +25743,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 		return
 	}
 	d, ok := cat.LookupDomain(name, dbOid)
-	if !ok {
+	if !ok || d.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
@@ -26998,7 +25761,9 @@ func (o *ddlOp) deleteCompositeCatalogRows(ct *catalog.CompositeType) {
 	dbOid, xid := tableCatalogHeapDBOid(o.ctx), o.ctx.Tx.XID
 	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.OID, xid)
 	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.ArrayOID, xid)
-	deleteCatalogRowsForOID(o.ctx, dbOid, ct.RelOID, xid)
+	if ct.RelOID != 0 {
+		deleteCatalogRowsForOID(o.ctx, dbOid, ct.RelOID, xid)
+	}
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
@@ -27010,8 +25775,8 @@ func (o *ddlOp) deleteCompositeCatalogRows(ct *catalog.CompositeType) {
 // AlterTypeOwner_oid in typecmds.c). P0-E26.
 func (o *ddlOp) resyncCompositeCatalogRows(cat *catalog.InMemory, name string) {
 	ct := cat.LookupCompositeType(name, o.ctx.CurrentDatabaseOid)
-	if ct == nil || len(ct.Fields) == 0 {
-		return // a base or shell type has no catalog rows (M0150-0021)
+	if ct == nil {
+		return
 	}
 	prevBase, prevArray := pgTypeStoredName(o.ctx, ct.OID), pgTypeStoredName(o.ctx, ct.ArrayOID)
 	o.deleteCompositeCatalogRows(ct)
@@ -27028,7 +25793,7 @@ func (o *ddlOp) resyncRangeHeapAfterAlter(cat *catalog.InMemory, name string) {
 		return
 	}
 	rt, ok := cat.LookupRangeType(name, o.ctx.CurrentDatabaseOid)
-	if !ok {
+	if !ok || rt.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), true, "", ""); err != nil {
@@ -27049,7 +25814,7 @@ func (o *ddlOp) resyncEnumHeapAfterAlter(cat *catalog.InMemory, name string) {
 		return
 	}
 	et, ok := cat.LookupEnum(name, o.ctx.CurrentDatabaseOid)
-	if !ok {
+	if !ok || et.TempOwner != "" {
 		return
 	}
 	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), true, "", ""); err != nil {
@@ -27066,7 +25831,7 @@ func (o *ddlOp) resyncDomainConstraintRow(cat *catalog.InMemory, domainName, con
 		return
 	}
 	d, ok := cat.LookupDomain(domainName, dbOid)
-	if !ok {
+	if !ok || d.TempOwner != "" {
 		return
 	}
 	if d.NotNullOID != 0 && d.NotNullName == constraintName { // M0110-0001e
@@ -27461,7 +26226,7 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 	// visited (DROP COLUMN IF EXISTS on a missing column recurses nowhere).
 	had := false
 	for _, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, act.ColumnName) {
+		if c.Name == act.ColumnName {
 			had = true
 			break
 		}
@@ -27498,7 +26263,7 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 		inherits := false
 		has := false
 		for _, c := range child.Columns {
-			if strings.EqualFold(c.Name, act.ColumnName) {
+			if c.Name == act.ColumnName {
 				has = true
 				inherits = child.PartitionParentOID != 0 || c.Inherited
 				break
@@ -27580,7 +26345,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// Find the column to drop.
 	dropIdx := -1
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, act.ColumnName) {
+		if col.Name == act.ColumnName {
 			dropIdx = i
 			break
 		}
@@ -27614,7 +26379,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// (postgres/src/backend/commands/tablecmds.c:9358;
 	// postgres/src/backend/catalog/partition.c:255) which reports 42P16, same as
 	// the inherited-column guard immediately above.
-	colLower := strings.ToLower(act.ColumnName)
+	colLower := act.ColumnName
 	if o.partitionKeyUsesColumn(tbl, colLower) {
 		return &ExecError{Code: "42P16", Pos: 0,
 			Message: fmt.Sprintf("cannot drop column %q because it is part of the partition key of relation %q", act.ColumnName, tbl.Name)}
@@ -27648,7 +26413,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
-	if err := o.dropColumnUsers(tbl, dropIdx, act.Behavior); err != nil {
+	if err := o.dropColumnUsers(tbl, dropIdx, !only && !fromDependency, act.Behavior); err != nil {
 		return err
 	}
 	return o.removeColumn(tbl, dropIdx)
@@ -27763,7 +26528,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 	colIdx := -1
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, act.ColumnName) {
+		if col.Name == act.ColumnName {
 			colIdx = i
 			break
 		}
@@ -27797,7 +26562,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// column name in the statement (tablecmds.c:14450) — so Pos is act.Pos().
 	// act.Pos() is nonzero now that parseAlterColumnAction threads the
 	// column-name token location into the ALTER TYPE action.
-	colLower := strings.ToLower(act.ColumnName)
+	colLower := act.ColumnName
 	if o.partitionKeyUsesColumn(tbl, colLower) {
 		return &ExecError{Code: "42P16", Pos: act.Pos(),
 			Message: fmt.Sprintf("cannot alter column %q because it is part of the partition key of relation %q", act.ColumnName, tbl.Name)}
@@ -27912,7 +26677,7 @@ func (o *ddlOp) checkChildColumnType(im *catalog.InMemory, targets []*catalog.Ta
 // computed from (RememberAllDependentForRebuilding).
 func checkGeneratedFrom(tbl *catalog.Table, column string) error {
 	for _, c := range tbl.Columns {
-		if c.GeneratedExpr != "" && !c.Dropped && !strings.EqualFold(c.Name, column) && sqlExprUsesColumn(c.GeneratedExpr, column) {
+		if c.GeneratedExpr != "" && !c.Dropped && c.Name != column && sqlExprUsesColumn(c.GeneratedExpr, column) {
 			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a generated column",
 				Detail: fmt.Sprintf("Column \"%s\" is used by generated column \"%s\".", column, c.Name)}
 		}
@@ -28221,6 +26986,9 @@ func (o *ddlOp) lookupIndexWithSearch(name parser.ObjectName) (*catalog.Index, b
 	if name.Schema != "" {
 		return o.ctx.Catalog.LookupIndex(name, dbOid)
 	}
+	if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: "pg_temp", Name: name.Name}, dbOid); ok {
+		return idx, true
+	}
 	for _, sc := range lockTableSearchSchemas(o.ctx) {
 		if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid); ok {
 			return idx, true
@@ -28379,7 +27147,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		case *parser.ColumnRef:
 			// Attribute bare column refs to the single FROM table if applicable.
 			if len(fromTables) == 1 {
-				colName := strings.ToLower(n.Column)
+				colName := n.Column
 				if colName == "" {
 					break
 				}

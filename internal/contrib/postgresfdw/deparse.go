@@ -147,7 +147,12 @@ func (d *deparser) targetList(tbl *catalog.Table, rtindex int, isReturning bool,
 			d.WriteString(" RETURNING ")
 		}
 	}
-	for _, c := range tbl.Columns {
+	columns := tbl.Columns
+	if byNumber := func(a, b catalog.Column) int { return a.Ordinal - b.Ordinal }; !slices.IsSortedFunc(columns, byNumber) {
+		// A partition that is read in the order of its parent's columns.
+		columns = slices.SortedFunc(slices.Values(columns), byNumber)
+	}
+	for _, c := range columns {
 		attno := c.Ordinal + 1
 		if c.Dropped || !used[0] && !used[attno] {
 			continue

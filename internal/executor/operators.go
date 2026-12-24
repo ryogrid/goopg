@@ -60,9 +60,9 @@ func rematerialiseVirtualRowsFromStrings(tbl *catalog.Table, raw [][]string) [][
 	return out
 }
 
-func rematerialiseVirtualRows(plan *optimizer.Values) [][]optimizer.Expr {
+func rematerialiseVirtualRows(ctx *Context, plan *optimizer.Values) [][]optimizer.Expr {
 	tbl := plan.VirtualSource
-	raw := tbl.VirtualRows()
+	raw := virtualRowsOf(ctx, tbl)
 	out := make([][]optimizer.Expr, len(raw))
 	for i, r := range raw {
 		cells := make([]optimizer.Expr, len(tbl.Columns))
@@ -79,6 +79,16 @@ func rematerialiseVirtualRows(plan *optimizer.Values) [][]optimizer.Expr {
 		out[i] = cells
 	}
 	return out
+}
+
+// virtualRowsOf returns the rows of a virtual table as the session sees them.
+func virtualRowsOf(ctx *Context, tbl *catalog.Table) [][]string {
+	if ctx != nil {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			return im.VirtualRowsOf(tbl, ctx.CurrentDatabaseOid)
+		}
+	}
+	return tbl.VirtualRows()
 }
 
 func (o *valuesOp) Open(ctx *Context) error {
@@ -102,6 +112,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if tbl.Name == "pg_cursors" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.CursorRows != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.CursorRows())
 		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
 			// pg_settings shows the session's values (SET, startup options),
 			// as show_all_settings does. M0095-0004b3.
@@ -109,14 +121,14 @@ func (o *valuesOp) Open(ctx *Context) error {
 		} else if tbl.VirtualRowsForDB != nil && ctx != nil {
 			// A per-database virtual catalog (pg_proc): the connection's
 			// database's rows. M0122-0015d.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, tbl.VirtualRowsForDB(ctx.CurrentDatabaseOid))
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, virtualRowsOf(ctx, tbl))
 		} else if tbl.Name == "pg_namespace" && tbl.Schema == "pg_catalog" && ctx != nil {
 			// pg_namespace is per-database: the connecting database's user
 			// schemas, not the default database's. M0119-0006.
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 				o.rows = rematerialiseVirtualRowsFromStrings(tbl, im.PGNamespaceRowsForDBOid(ctx.CurrentDatabaseOid))
 			} else {
-				o.rows = rematerialiseVirtualRows(o.plan)
+				o.rows = rematerialiseVirtualRows(ctx, o.plan)
 			}
 		} else if tbl.Name == "pg_extension" && ctx != nil && ctx.ExtensionRows != nil {
 			// pg_extension is per-database: use the per-connection,
@@ -268,11 +280,11 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// directly rather than through a Context-field wire-up — mirrors
 			// the pg_stat_slru/pg_stat_io direct-call branches above.
 			// M0122-0007 4e follow-up 35.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, PGSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, PGSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
 		} else if tbl.Name == "sequences" && ctx != nil && tbl.Schema == "information_schema" {
 			// information_schema.sequences mirrors the pg_sequences branch
 			// above. M0122-0007 4e follow-up 35.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
 		} else if tbl.Name == "pg_foreign_server" && ctx != nil && ctx.PgForeignServerRows != nil {
 			// pg_foreign_server must list the connecting database's own
 			// CREATE SERVER'd servers, not always DefaultDBOid's — mirrors
@@ -321,7 +333,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// per-DB subscription scoping).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgSubscriptionRows())
 		} else if tbl.VirtualRows != nil {
-			o.rows = rematerialiseVirtualRows(o.plan)
+			o.rows = rematerialiseVirtualRows(ctx, o.plan)
 		}
 		for _, cells := range o.rows { // a view shows expressions, as pg_indexes
 			for i, c := range cells {

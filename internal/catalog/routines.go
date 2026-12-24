@@ -23,7 +23,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -47,7 +46,8 @@ type Routine struct {
 	// resolution / ALTER/DROP lookups are unaffected.
 	ArgTypeSchemas   []string
 	// ArgTypeOIDs is parallel to ArgTypes: the resolved pg_type OID for each
-	// argument type, NON-ZERO only for the one ambiguous spelling `char` AND its
+	// argument type, NON-ZERO for user-defined types, which can be renamed and
+	// move to another schema, and else for the one ambiguous spelling `char` AND its
 	// array forms (a bare `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar
 	// 18 — deferral row 1351; bare `char[]` → OIDArrayBpChar 1014, quoted
 	// `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every other spelling
@@ -62,7 +62,7 @@ type Routine struct {
 	ArgDefaults     []string // parallel to ArgTypes; raw SQL expression for DEFAULT, "" = no default
 	ReturnType      Type
 	// ReturnTypeOID is the resolved pg_type OID for the RETURN type, NON-ZERO
-	// only for the one ambiguous spelling `char` AND its array forms (a bare
+	// for a user-defined type and else for the one ambiguous spelling `char` AND its array forms (a bare
 	// `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar 18 — deferral row
 	// 1361, sibling of ArgTypeOIDs/row 1351; bare `char[]` → OIDArrayBpChar
 	// 1014, quoted `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every
@@ -246,8 +246,10 @@ func signatureTypeName(name string) string {
 // single RWMutex — routine cardinality is tiny relative to table
 // rowcounts.
 type Routines struct {
-	*routineStore
-	mu catalogLock // see InMemory.mu
+	*routineStore // the live state, or what viewer sees of it
+	*sharedState[routineStore]
+	mu     catalogLock // see InMemory.mu
+	viewer string      // see InMemory.viewer
 
 	// db is the database this handle resolves calls that pass no dbOid
 	// against (0 = DefaultDBOid). pg_proc is per-database in PostgreSQL, so
@@ -264,7 +266,6 @@ type Routines struct {
 
 // routineStore is the registry state every database's handle shares.
 type routineStore struct {
-	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
 	byOID   map[uint32]*Routine
@@ -300,8 +301,27 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid), temp: rs.temp}
-	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	h := rs.handle()
+	h.db = NamespaceDBOid(dbOid)
+	return h
+}
+
+func (rs *Routines) handle() *Routines {
+	h := &Routines{routineStore: rs.live, sharedState: rs.sharedState, db: rs.db, temp: rs.temp, viewer: rs.viewer}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record, version: &rs.version, writer: rs.mu.writer}
+	h.mu.reader = rs.reads(&h.routineStore, rs.viewer)
+	return h
+}
+
+// seenBy returns a handle that does not see the changes of transactions in
+// progress other than viewer's (uncommitted.go).
+func (rs *Routines) seenBy(viewer string) *Routines {
+	if rs == nil || viewer == "" || rs.viewer != "" {
+		return rs
+	}
+	h := rs.handle()
+	h.viewer = viewer
+	h.mu.reader = rs.reads(&h.routineStore, viewer)
 	return h
 }
 
@@ -310,8 +330,8 @@ func (rs *Routines) forSession(owner string) *Routines {
 	if rs == nil || owner == "" || rs.temp != "" {
 		return rs
 	}
-	h := &Routines{routineStore: rs.routineStore, db: rs.db, temp: TempNamespaceName(owner)}
-	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	h := rs.handle()
+	h.temp = TempNamespaceName(owner)
 	return h
 }
 
@@ -396,7 +416,12 @@ func NewRoutines() *Routines {
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
 	}
-	return &Routines{routineStore: st, mu: catalogLock{rw: &st.rw}}
+	sh := &sharedState[routineStore]{live: st}
+	sh.finish = func(_ *viewBuilder, view *routineStore, _ map[any]any, _ uint64) {
+		view.byOID, view.names = map[uint32]*Routine{}, map[string]int{}
+		view.reindex()
+	}
+	return &Routines{routineStore: st, sharedState: sh, mu: catalogLock{rw: &sh.rw, version: &sh.version}}
 }
 
 // shareOIDCounter makes the registry draw routine OIDs from alloc and report
@@ -1060,6 +1085,25 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	return nil
 }
 
+// Retype changes the types in a routine's signature, after ALTER TYPE RENAME,
+// the schemas of the parameters' types and the parameters' defaults.
+func (rs *Routines) Retype(r *Routine, args []Type, schemas, defaults []string, result Type) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	oldKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	r.ArgTypes, r.ArgTypeSchemas, r.ArgDefaults, r.ReturnType = args, schemas, defaults, result
+	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	if newKey == oldKey || rs.byKey[oldKey] != r {
+		return
+	}
+	delete(rs.byKey, oldKey)
+	rs.byKey[newKey] = r
+	keys := rs.byName[nameKey(r.DBOid, r.Schema, r.Name)]
+	if i := slices.Index(keys, oldKey); i >= 0 {
+		keys[i] = newKey
+	}
+}
+
 // SetSchema changes the Schema of a routine (ALTER FUNCTION/PROCEDURE/
 // ROUTINE ... SET SCHEMA). Schema is part of both indices' keys, so this
 // re-keys byKey/byName exactly like RenameRoutine, just on Schema instead of
@@ -1318,6 +1362,13 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	if cat == nil || typ.IsArray || typ.Name == "" {
 		return nil, false
+	}
+	if typ.RowTypeOID != 0 {
+		if im := BaseInMemory(cat); im != nil {
+			if tbl, _, ok := im.LookupTableByRowTypeOID(typ.RowTypeOID); ok {
+				return tbl.Columns, true
+			}
+		}
 	}
 	name := strings.ToLower(typ.Name)
 	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {

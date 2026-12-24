@@ -141,6 +141,9 @@ type Manager struct {
 	// cleaning up cross-session registries (e.g. spec insert registry for
 	// pg_locks). The callback must be non-blocking and short.
 	onTxnEndMu sync.RWMutex
+	// atEnd are the functions of AtEnd, by transaction. Guarded by onTxnEndMu.
+	atEnd      map[TxnHandle][]func(XactMarker)
+	atEndCount atomic.Int64
 	onTxnEnd   func(xid storage.TransactionID)
 
 	// relcacheInvalPending is set by DDL that writes to nailed catalog
@@ -784,7 +787,14 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	old.xmin.Store(^uint64(0))
 	old.snapshotXmin = ^uint32(0)
 	old.release()
-	return Transaction{Handle: TxnHandle(newProc + 1), XID: storage.TransactionID(xid), Isolation: tx.Isolation}, nil
+	h := TxnHandle(newProc + 1)
+	m.onTxnEndMu.Lock()
+	if fns := m.atEnd[tx.Handle]; fns != nil {
+		delete(m.atEnd, tx.Handle)
+		m.atEnd[h] = fns
+	}
+	m.onTxnEndMu.Unlock()
+	return Transaction{Handle: h, XID: storage.TransactionID(xid), Isolation: tx.Isolation}, nil
 }
 
 // AllocateSubXid allocates a fresh XID for a subtransaction and registers
@@ -891,6 +901,32 @@ func (m *Manager) OldestXminForProc(procNum int32) storage.TransactionID {
 	return result
 }
 
+// AtEnd has fn run when the transaction has ended, before those that wait for
+// it wake up. Unlike the hook of all transactions, it runs without an XID too.
+func (m *Manager) AtEnd(h TxnHandle, fn func(kind XactMarker)) {
+	m.onTxnEndMu.Lock()
+	defer m.onTxnEndMu.Unlock()
+	if m.atEnd == nil {
+		m.atEnd = map[TxnHandle][]func(XactMarker){}
+	}
+	m.atEnd[h] = append(m.atEnd[h], fn)
+	m.atEndCount.Add(1)
+}
+
+func (m *Manager) runAtEnd(h TxnHandle, kind XactMarker) {
+	if m.atEndCount.Load() == 0 {
+		return
+	}
+	m.onTxnEndMu.Lock()
+	fns := m.atEnd[h]
+	delete(m.atEnd, h)
+	m.atEndCount.Add(-int64(len(fns)))
+	m.onTxnEndMu.Unlock()
+	for _, fn := range fns {
+		fn(kind)
+	}
+}
+
 func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) error {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
@@ -961,6 +997,8 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	if xid != storage.InvalidTransactionID {
 		m.xactEndFinished.Add(1)
 	}
+
+	m.runAtEnd(tx.Handle, kind)
 
 	// M0100-0002: track rolled-back XIDs so their rows stay invisible
 	// even after the XID falls below future snapshots' Xmin — the

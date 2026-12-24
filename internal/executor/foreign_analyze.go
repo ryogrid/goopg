@@ -80,10 +80,20 @@ func (s *SampleReservoir) Offer(read func() (Row, error)) error {
 	return nil
 }
 
-// analyzeRel is analyze_rel for a table that is locked.
-func analyzeRel(ctx *Context, tbl *catalog.Table, verbose bool) error {
+// analyzeRel is analyze_rel for a table that is locked. cols are the columns to
+// analyze, nil for all.
+func analyzeRel(ctx *Context, tbl *catalog.Table, cols []string, verbose bool) error {
 	if tbl.ForeignDroppedColumn {
 		ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- it has a column that a PostgreSQL server dropped", tbl.Name), "", "", "")
+		return nil
+	}
+	undoColumnStats(ctx, tbl)
+	// do_analyze_rel, which nobody calls for a partitioned table without
+	// partitions, looks the columns up.
+	checkColumns := func() error {
+		if err := resolveAnalyzeColumns(tbl, cols, 0); err != nil {
+			return err
+		}
 		return nil
 	}
 	if tbl.ForeignServerName != "" {
@@ -95,18 +105,44 @@ func analyzeRel(ctx *Context, tbl *catalog.Table, verbose bool) error {
 			ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot analyze this foreign table", tbl.Name), "", "", "")
 			return nil
 		}
-		if err := analyzeForeign(ctx, tbl, acquire, pages, verbose); err != nil {
+		if err := checkColumns(); err != nil {
+			return err
+		}
+		if err := analyzeForeign(ctx, tbl, cols, acquire, pages, verbose); err != nil {
 			return err
 		}
 	} else if tbl.PartitionMethod == "" {
-		if err := analyzeTableStats(ctx, tbl); err != nil {
+		if err := checkColumns(); err != nil {
+			return err
+		}
+		if err := analyzeTableStats(ctx, tbl, cols); err != nil {
 			return err
 		}
 	}
 	if tree := relationTree(ctx, tbl); len(tree) > 1 {
-		return analyzeTree(ctx, tree, verbose)
+		if err := checkColumns(); err != nil {
+			return err
+		}
+		return analyzeTree(ctx, tree, cols, verbose)
 	}
 	return nil
+}
+
+// undoColumnStats gives the table its statistics back if the transaction rolls
+// back. The sizes stay: vac_update_relstats writes them in place.
+func undoColumnStats(ctx *Context, tbl *catalog.Table) {
+	old := tbl.Stats
+	recordCatalogUndo(ctx, func() {
+		if tbl.Stats == nil {
+			return
+		}
+		cp := *tbl.Stats
+		cp.Columns, cp.InhColumns = nil, nil
+		if old != nil {
+			cp.Columns, cp.InhColumns = old.Columns, old.InhColumns
+		}
+		ctx.Catalog.SetTableStats(tbl, &cp)
+	})
 }
 
 // analyzeError is the error of a statement for one from analyzeRel.
@@ -181,11 +217,12 @@ func analyzeInfo(ctx *Context, verbose bool, format string, args ...any) {
 }
 
 // analyzeForeign is do_analyze_rel for a foreign table.
-func analyzeForeign(ctx *Context, tbl *catalog.Table, acquire AcquireSampleRowsFunc, pages uint32, verbose bool) error {
+func analyzeForeign(ctx *Context, tbl *catalog.Table, cols []string, acquire AcquireSampleRowsFunc, pages uint32, verbose bool) error {
 	start := time.Now()
 	analyzeInfo(ctx, verbose, "analyzing \"%s\"", schemaQualify(tbl.QualifiedName()))
 	target, rng := foreignSampleSettings(ctx, tbl)
-	sample := newSampleReservoir(sampleRowsWanted(tbl, target), rng)
+	selected := columnsToAnalyze(tbl, cols)
+	sample := newSampleReservoir(sampleRowsWanted(selected, target), rng)
 	totalRows, err := acquire(ctx, tbl, sample)
 	if err != nil {
 		return err
@@ -201,16 +238,16 @@ func analyzeForeign(ctx *Context, tbl *catalog.Table, acquire AcquireSampleRowsF
 	stats.AllVisible, stats.AllVisibleSet = 0, true
 	// The statistics of the columns stay as they are if there are no rows.
 	if sample.Len() > 0 {
-		stats.Columns = computeSampleStats(tbl, sample.rows, target, stats.RowCount, false, ctx)
+		stats.Columns = computeSampleStats(selected, sample.rows, target, stats.RowCount, false, ctx)
 	}
 	ctx.Catalog.SetTableStats(tbl, stats)
 	if sample.Len() > 0 {
 		_ = buildAndStoreExtStatistics(ctx, tbl, target, sample.rows, stats.RowCount)
-		_ = persistStatsToPGStatistic(ctx, tbl, stats)
+		_ = persistStatsToPGStatistic(ctx, selected, stats)
 	} else {
 		_ = persistRelSize(ctx, tbl, stats.RowCount, stats.Pages)
 	}
-	reportAnalyze(ctx, tbl, stats.RowCount, 0, start)
+	reportAnalyze(ctx, tbl, stats.RowCount, 0, cols == nil, start)
 	return nil
 }
 
@@ -223,32 +260,32 @@ type treeMember struct {
 
 // analyzeTree is do_analyze_rel with inh: the statistics of the first table of
 // tree with its children.
-func analyzeTree(ctx *Context, tree []*catalog.Table, verbose bool) error {
+func analyzeTree(ctx *Context, tree []*catalog.Table, cols []string, verbose bool) error {
 	root, start := tree[0], time.Now()
-	stats, sampled, err := sampleTree(ctx, tree, verbose)
+	stats, sampled, err := sampleTree(ctx, tree, cols, verbose)
 	if err != nil || stats == nil {
 		return err
 	}
 	ctx.Catalog.SetTableStats(root, stats)
 	if sampled {
-		_ = persistInhStats(ctx, root, stats)
+		_ = persistInhStats(ctx, columnsToAnalyze(root, cols), stats)
 	}
 	if root.PartitionMethod != "" {
 		_ = persistRelSize(ctx, root, stats.RowCount, stats.Pages)
-		reportAnalyze(ctx, root, 0, 0, start)
+		reportAnalyze(ctx, root, 0, 0, cols == nil, start)
 	}
 	return nil
 }
 
-func reportAnalyze(ctx *Context, tbl *catalog.Table, live, dead int64, start time.Time) {
+func reportAnalyze(ctx *Context, tbl *catalog.Table, live, dead int64, all bool, start time.Time) {
 	if shouldTrackCounts(ctx) {
-		relStats.reportAnalyze(sessionStatsID(ctx), relKey(ctx, tbl.OID), live, dead, ctx.Autovacuum, start)
+		relStats.reportAnalyze(sessionStatsID(ctx), relKey(ctx, tbl.OID), live, dead, all, ctx.Autovacuum, start)
 	}
 }
 
 // sampleTree gives the statistics of the first table of tree new values for the
 // tree. Those of the columns stay as they are without a row (sampled).
-func sampleTree(ctx *Context, tree []*catalog.Table, verbose bool) (stats *catalog.TableStats, sampled bool, err error) {
+func sampleTree(ctx *Context, tree []*catalog.Table, cols []string, verbose bool) (stats *catalog.TableStats, sampled bool, err error) {
 	root := tree[0]
 	analyzeInfo(ctx, verbose, "analyzing \"%s\" inheritance tree", schemaQualify(root.QualifiedName()))
 	var members []treeMember
@@ -291,7 +328,8 @@ func sampleTree(ctx *Context, tree []*catalog.Table, verbose bool) (stats *catal
 	}
 
 	target, rng := foreignSampleSettings(ctx, root)
-	wanted := sampleRowsWanted(root, target)
+	selected := columnsToAnalyze(root, cols)
+	wanted := sampleRowsWanted(selected, target)
 	var rows []Row
 	var totalRows float64
 	for _, m := range members {
@@ -322,7 +360,7 @@ func sampleTree(ctx *Context, tree []*catalog.Table, verbose bool) (stats *catal
 		stats.RowCount, stats.Pages, stats.Analyzed = int64(totalRows), int(totalPages), true
 	}
 	if len(rows) > 0 {
-		stats.InhColumns = computeSampleStats(root, rows, target, int64(totalRows), true, ctx)
+		stats.InhColumns = computeSampleStats(selected, rows, target, int64(totalRows), true, ctx)
 	}
 	return stats, len(rows) > 0, nil
 }

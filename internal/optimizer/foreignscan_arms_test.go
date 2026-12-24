@@ -18,10 +18,12 @@ var seqScanOnly = map[string]struct {
 	n   int
 	why string
 }{
+	"backwardscan.go:SupportsBackwardScan":            {1, "a foreign scan cannot step back"},
 	"cardinality.go:IsSmallDimensionSide":              {1, "reads a size hint that only heap scans get"},
 	"scan_input_rewrite.go:findSeqScanOfColumn":        {1, "looks for a scan to make an index scan of"},
 	"considerparallel.go:addBaseRelPartialPaths":       {1, "no parallel foreign scans"},
 	"considerparallel.go:subPlanParallelSafe":          {1, "unknown nodes are unsafe, as a foreign scan is"},
+	"targetlist_dml.go:nameTarget":                     {1, "a foreign target gets its alias where its change is planned"},
 	"groupingpaths.go:indexOrderedAggInput":            {1, "looks for an index"},
 	"joinsearch.go:appendRelSeqScanCost":               {1, "declines appendrels with other members"},
 	"joinsearch.go:baseSeqScanCostInputs":              {1, "a wrapper costs its paths itself"},
@@ -39,6 +41,7 @@ var seqScanOnly = map[string]struct {
 	"planner.go:findCtidLeafSchema":                    {1, "a foreign leaf has its ctid column from the start"},
 	"planner.go:planIsBareSeqScanTree":                 {1, "asks whether an index scan could replace it"},
 	"planner.go:tryPromoteOrderedIndexOnlyScan":        {1, "looks for an index"},
+	"planner.go:isPlainPlan":                          {1, "a foreign table takes all passes"},
 	"tidscan.go:currentRowScans":                      {1, "CURRENT OF is refused for foreign tables"},
 	"epqplan.go:heapScanOf":                            {1, "scans of heaps only"},
 	"reduce_unique_semijoins.go:pulledSemiRhsIsUnique": {1, "looks for a unique index"},
@@ -50,6 +53,7 @@ var seqScanOnly = map[string]struct {
 	"operators_storage.go:extractScan":                 {2, "the target of UPDATE and DELETE"},
 	"parallel_hash_build.go:coopDrivingScan":           {1, "no parallel foreign scans"},
 	"parallel_hash_build.go:extractSeqScanFromPlan":    {1, "no parallel foreign scans"},
+	"scan_deform.go:rowMarksFrom":                      {1, "heap tuple deforming"},
 	"scan_deform.go:deformSideWidth":                   {1, "for scans with an empty schema"},
 }
 

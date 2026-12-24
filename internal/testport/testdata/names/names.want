@@ -1,0 +1,147 @@
+1|10|a
+2|20|b
+3|30|
+3|30
+2|20
+1|10
+1
+1|11
+4|30|
+30
+1|11
+2|20
+c_check|CHECK (("N" > n))
+c_n_not_null|NOT NULL n
+c_pkey|PRIMARY KEY (n)
+CREATE UNIQUE INDEX ci ON sy.c USING btree ("N", n)
+2|20|b|1
+11|2
+2|20|b
+1|11|a
+a|7
+b|7
+2|20|b
+1|11|a
+2|b
+1|a
+1|2|3
+10|3
+1|6
+1|9
+1|9
+2|9
+9
+9|1
+9|2
+ SELECT k,
+    "K"
+   FROM i;
+9
+9
+7
+1|2
+2
+2|1
+1|2
+1|2
+1|9
+2|9
+8|7
+1|11
+3|11
+11|11
+9
+9
+7
+1	9
+2	9
+8	7
+9
+9
+7
+{"k":1,"K":9}
+{"k":2,"K":9}
+{"k":8,"K":7}
+(1,9)
+(2,9)
+(8,7)
+9
+9
+7
+1|2
+(1,2)
+2
+2
+8
+3412
+20|120
+20|120
+k|
+K|{pg_monitor=r/postgres}
+big|
+K
+2|1
+2|1|3
+2
+9
+1
+2
+9
+9
+Foreign Scan on sy.fi
+  Output: "K"
+  Remote SQL: SELECT "K" FROM sy.i WHERE ((k = 1))
+101|1
+1|101
+2|9
+8|7
+20|120
+1|50
+1|1
+sy."se_ID_seq"|sy.se_id_seq
+30|130
+k|integer|t
+K|integer|t
+7|8
+9|2
+101|1
+9|2
+7|8
+9|2
+101|1
+120|20
+130|30
+1|1
+20|1
+30|1
+--
+ERROR:  new row for relation "c" violates check constraint "c_check"
+DETAIL:  Failing row contains (50, 5, null).
+ERROR:  insert or update on table "d" violates foreign key constraint "d_N_fkey"
+DETAIL:  Key (N)=(7) is not present in table "c".
+ERROR:  column "n" of relation "c" already exists
+ERROR:  column "mixed" does not exist
+LINE 1: select mixed from c;
+               ^
+HINT:  Perhaps you meant to reference the column "c.Mixed".
+ERROR:  column "MIXED" does not exist
+LINE 1: select "MIXED" from c;
+               ^
+ERROR:  cannot insert a non-DEFAULT value into column "A"
+DETAIL:  Column "A" is a generated column.
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ERROR:  column "a" does not exist
+LINE 1: select a from (select 1 as "A") s;
+               ^
+ERROR:  relation "w" does not exist
+LINE 1: with "W" as (select 1 as a) select * from w;
+                                                  ^
+ERROR:  missing FROM-clause entry for table "t"
+LINE 1: select T.x from (select 1 x) "T";
+               ^
+ERROR:  no partition of relation "pt" found for row
+DETAIL:  Partition key of the failing row contains ("A") = (100).
+ERROR:  cannot inherit from partition "pt1"
+ERROR:  cursor "cu" does not exist
+ERROR:  cannot alter type of a column used by a view or rule
+DETAIL:  rule _RETURN on view v depends on column "K"

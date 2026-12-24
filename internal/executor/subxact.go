@@ -112,23 +112,4 @@ func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
 			}
 		}
 	}
-	// M0118-0008: discard DROP INDEX removals and ATTACH PARTITION registrations
-	// deferred inside the rolled-back savepoint so they are not applied at the
-	// outer COMMIT.
-	sess.CancelPendingIndexDropsToDepth(depth)
-	sess.CancelPendingPartitionAttachesToDepth(depth)
-	// Discard DROP TABLE removals deferred inside the rolled-back savepoint so
-	// they are not applied at the outer COMMIT. M0118-0008 (alter-table-4).
-	sess.CancelPendingTableDropsToDepth(depth)
-	// Discard DROP FUNCTION removals deferred inside the rolled-back savepoint so
-	// the function survives the outer COMMIT. M0118-0009 (`stats`).
-	sess.CancelDeferredRoutineDropsToDepth(depth)
-	// Discard deferred ALTER TABLE {NO} INHERIT changes recorded inside the
-	// rolled-back savepoint, clearing the matching catalog pending-change marks.
-	// M0118-0008 (alter-table-4).
-	if cancelled := sess.CancelPendingInheritanceChangesToDepth(depth); cancelled > 0 && inMemory {
-		for i := 0; i < cancelled; i++ {
-			im.UnmarkInheritanceChangePending()
-		}
-	}
 }

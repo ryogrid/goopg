@@ -108,7 +108,12 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// A bad column list aborts the whole VACUUM ANALYZE (not suppressed).
 		return nil, terr
 	}
-	for _, vt := range targets {
+	for i, vt := range targets {
+		if i > 0 {
+			if err := o.ctx.commitBetweenRelations(); err != nil {
+				return nil, err
+			}
+		}
 		tbl := vt.tbl
 		// Maintenance-privilege check (vacuum_is_permitted_to_vacuum), performed
 		// here — in the main per-target execution loop over the FLATTENED target
@@ -151,9 +156,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmMode); err != nil {
 			// Without SKIP_LOCKED the per-relation lock is acquired blocking
 			// (vacuum.c vacuum_open_relation → LockRelationOid), so VACUUM waits
-			// behind a conflicting holder such as LOCK ... IN SHARE MODE. A
-			// failed acquire (deadlock / cancel) skips just this relation.
-			continue
+			// behind a conflicting holder such as LOCK ... IN SHARE MODE.
+			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
 		// transaction that committed while we waited (PG re-checks via
@@ -173,7 +177,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		if tbl.PartitionMethod != "" {
 			// It has no storage. ANALYZE takes the statistics of the tree.
 			if vs.Analyze {
-				if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
 					return nil, analyzeError(err, vs.Pos())
 				}
 			}
@@ -190,7 +194,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			var ok bool
 			var err error
 			if rel, releaseVacuum, ok, err = o.ctx.gateRelation(tbl, lmMode, vs.SkipLocked); err != nil {
-				continue
+				return nil, err
 			} else if !ok {
 				if vt.explicit {
 					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
@@ -216,7 +220,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// to stop at reltuples/relpages, leaving pg_stats empty after
 		// regress test_setup.sql's VACUUM ANALYZE. M0146-0009j.
 		if vs.Analyze && !vt.idsOnly {
-			if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+			if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
 				return nil, analyzeError(err, vs.Pos())
 			}
 		}
@@ -261,6 +265,7 @@ func (o *vacuumOp) waitForDatabaseACLChange() error {
 // was reached by expanding a partitioned table (explicit=false ⇒ silent skip).
 type vacuumTarget struct {
 	tbl      *catalog.Table
+	cols     []string // to analyze, nil for all
 	explicit bool
 	// heapRel, when set, is the on-disk heap of a virtual catalog
 	// (virtualCatalogHeap): Catalog.RelFileNode cannot name a shared
@@ -272,14 +277,21 @@ type vacuumTarget struct {
 	ids     FrozenIDs
 }
 
+func (c *Context) commitBetweenRelations() error {
+	if c.CommitBetweenRelations == nil {
+		return nil
+	}
+	return c.CommitBetweenRelations(c)
+}
+
 // childTargets are the partitions or inheritance children of tbl, as
 // expand_vacuum_rel lists them, whoever owns tbl or them: each is checked when
 // it is its turn (vacuum.c:1003-1005; regress vacuum.out, "Only one partition
 // owned by other user").
-func childTargets(ctx *Context, tbl *catalog.Table) []vacuumTarget {
+func childTargets(ctx *Context, tbl *catalog.Table, cols []string) []vacuumTarget {
 	var out []vacuumTarget
 	for _, child := range relationTree(ctx, tbl)[1:] {
-		out = append(out, vacuumTarget{tbl: child})
+		out = append(out, vacuumTarget{tbl: child, cols: cols})
 	}
 	return out
 }
@@ -297,7 +309,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
 	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	var out []vacuumTarget
-	add := func(tbl *catalog.Table, explicit bool) {
+	add := func(tbl *catalog.Table, cols []string) {
 		if tbl == nil {
 			return
 		}
@@ -315,24 +327,24 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 			}
 			tbl, heapRel = &cp, &rel
 		}
-		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit, heapRel: heapRel})
+		out = append(out, vacuumTarget{tbl: tbl, cols: cols, explicit: true, heapRel: heapRel})
 		if heapRel == nil {
-			out = append(out, childTargets(o.ctx, tbl)...)
+			out = append(out, childTargets(o.ctx, tbl, cols)...)
 		}
 	}
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
 			tbl, ok := cat.LookupTable(name)
 			if !ok {
-				continue
+				return nil, &ExecError{Code: "42P01", Pos: vs.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 			}
-			// VACUUM ANALYZE with a per-relation column list (VACUUM ANALYZE
-			// tab (col, ...)): validate the names — PG aborts the whole
-			// statement on a bad column (42703/42701, analyze.c:372-400).
-			// Plain VACUUM ignores va_cols (analyze_rel is never reached), so
-			// only the ANALYZE verb validates.
-			if vs.Analyze && i < len(vs.TargetCols) && vs.TargetCols[i] != nil {
-				if cerr := resolveAnalyzeColumns(tbl, vs.TargetCols[i], vs.Pos()); cerr != nil {
+			var cols []string
+			if i < len(vs.TargetCols) {
+				cols = vs.TargetCols[i]
+			}
+			if vs.Analyze && tbl.Virtual {
+				// It is not analyzed, but the names are checked, as analyzeRel does.
+				if cerr := resolveAnalyzeColumns(tbl, cols, vs.Pos()); cerr != nil {
 					return nil, cerr
 				}
 			}
@@ -349,10 +361,10 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 			// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 			if !vacuumPermitted(o.ctx, tbl) {
 				o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
-				out = append(out, childTargets(o.ctx, tbl)...)
+				out = append(out, childTargets(o.ctx, tbl, cols)...)
 				continue
 			}
-			add(tbl, true)
+			add(tbl, cols)
 		}
 		return out, nil
 	}

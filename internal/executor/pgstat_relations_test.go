@@ -264,7 +264,7 @@ func TestRelStatsReportVacuumAnalyze(t *testing.T) {
 	if got.deltaLive != 6 || got.changedTuples != 8 || got.insSinceVacuum != 1 {
 		t.Fatalf("post-vacuum flush: got %+v want live=6 mod=8 insvac=1", got)
 	}
-	m.reportAnalyze(1, oid, 6, 0, false, time.Now())
+	m.reportAnalyze(1, oid, 6, 0, true, false, time.Now())
 	got, _ = m.get(oid)
 	if got.changedTuples != 0 || got.deltaLive != 6 || got.vacuumCount != 1 {
 		t.Fatalf("after reportAnalyze: got %+v want mod=0 live=6 vac=1", got)
@@ -331,7 +331,7 @@ func TestTableActivityOfVacuums(t *testing.T) {
 	relStats.reportVacuum(key, 10, 3, false, now)
 	relStats.reportVacuum(key, 10, 3, false, now)
 	relStats.reportVacuum(key, 20, 4, true, now)
-	relStats.reportAnalyze(0, key, 30, 5, true, now)
+	relStats.reportAnalyze(0, key, 30, 5, true, true, now)
 	defer relStats.dropTable(key)
 	a := catalog.TableStatsFunc(key.db, key.oid)
 	if a.VacuumCount != 2 || a.AutovacuumCount != 1 || a.AnalyzeCount != 0 || a.AutoanalyzeCount != 1 || a.Live != 30 || a.Dead != 5 {

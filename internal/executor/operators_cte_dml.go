@@ -478,7 +478,7 @@ func (o *materializedCTEScanOp) Open(ctx *Context) error {
 	o.idx = 0
 	if o.from = ctx.pendingDMLCTEs; o.from != nil {
 		for i, n := range o.from.plan.Names {
-			if strings.EqualFold(n, o.plan.Name) {
+			if n == o.plan.Name {
 				o.cte = &o.from.ctes[i]
 				return nil
 			}

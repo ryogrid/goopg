@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"math"
 	"slices"
 
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -249,23 +250,48 @@ func (s *DeallocateStmt) stmtNode() {}
 
 // ── CURSOR (M0097-0003) ─────────────────────────────────────────────────────
 
-// DeclareCursorStmt — `DECLARE name [SCROLL|NO SCROLL] CURSOR [WITH|WITHOUT HOLD] FOR query`.
+// DeclareCursorStmt — `DECLARE name [options] CURSOR [WITH|WITHOUT HOLD] FOR query`.
 type DeclareCursorStmt struct {
-	pos   int
-	Name  string
-	Query Stmt // the SELECT
+	pos     int
+	Name    string
+	Options CursorOptions
+	Query   Stmt // the SELECT statement
 }
 
 func (s *DeclareCursorStmt) Pos() int  { return s.pos }
 func (s *DeclareCursorStmt) stmtNode() {}
 
-// FetchStmt — `FETCH [FORWARD|BACKWARD] [ALL|n] [FROM|IN] cursor_name`.
-// Count < 0 means ALL (fetch all remaining rows).
+// CursorOptions are the CURSOR_OPT_ flags of a DECLARE CURSOR statement.
+type CursorOptions int64
+
+const (
+	CursorBinary CursorOptions = 1 << iota
+	CursorScroll
+	CursorNoScroll
+	CursorInsensitive
+	CursorAsensitive
+	CursorHold
+)
+
+type FetchDirection uint8
+
+const (
+	FetchForward FetchDirection = iota
+	FetchBackward
+	FetchAbsolute // Count is a row, from the end if it is negative
+	FetchRelative
+)
+
+// FetchAll is the Count of ALL.
+const FetchAll = math.MaxInt64
+
+// FetchStmt — `FETCH|MOVE [direction] [FROM|IN] cursor_name`.
 type FetchStmt struct {
 	pos        int
 	CursorName string
-	Count      int64 // < 0 means ALL
-	Forward    bool  // true = FORWARD (default), false = BACKWARD
+	Direction  FetchDirection
+	Count      int64
+	Move       bool
 }
 
 func (s *FetchStmt) Pos() int  { return s.pos }
@@ -365,6 +391,7 @@ const (
 // M0096-0012.
 type CreateTriggerStmt struct {
 	pos        int
+	Replace    bool // OR REPLACE
 	Name       string
 	Table      ObjectName
 	Timing     TriggerTiming
@@ -436,6 +463,17 @@ type DropRuleStmt struct {
 
 func (s *DropRuleStmt) Pos() int  { return s.pos }
 func (s *DropRuleStmt) stmtNode() {}
+
+// AlterTriggerRenameStmt is ALTER TRIGGER Name ON Table RENAME TO NewName.
+type AlterTriggerRenameStmt struct {
+	pos     int
+	Name    string
+	Table   ObjectName
+	NewName string
+}
+
+func (s *AlterTriggerRenameStmt) Pos() int  { return s.pos }
+func (s *AlterTriggerRenameStmt) stmtNode() {}
 
 // AlterRuleRenameStmt — `ALTER RULE name ON table RENAME TO newname`. This is
 // the only ALTER RULE form in PG's grammar (gram.y AlterRuleStmt). Mirrors
@@ -751,6 +789,10 @@ type RangeVar struct {
 	// the sample descriptor hangs off the RangeVar instead. Nil when the
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
+
+	// ViewBody is the query of the view that Name is, with conditions of this
+	// query in it. The planner sets it.
+	ViewBody *SelectStmt `dump:"omitempty"`
 
 	groupedJoin bool `dump:"omitempty"`
 }
@@ -1220,7 +1262,10 @@ type InsertStmt struct {
 	// rung 17.
 	DefaultValues bool
 	Overriding    OverridingKind `dump:"omitempty"`
-	OnConflict    *OnConflictClause
+	// Written is how many columns the rows had before the planner added those
+	// that take their default; 0 if it added none.
+	Written    int `dump:"omitempty"`
+	OnConflict *OnConflictClause
 	Returning     []ResTarget
 	// ReturningOptions are the entries of RETURNING WITH (…).
 	ReturningOptions []ReturningOption `dump:"omitempty"`
@@ -3233,7 +3278,7 @@ type AlterDomainStmt struct {
 	// Action selects the form: "rename" | "owner" | "renameconstraint" |
 	// "addconstraint" | "dropconstraint" | "setdefault" | "dropdefault".
 	Action            string
-	NewName           string // for Action == "rename"
+	NewName           string // for Action == "rename"; the schema for "schema"
 	NewOwner          string // for Action == "owner"; "current_user" sentinel like ALTER SCHEMA
 	ConstraintName    string // for Action == "renameconstraint": the existing constraint name; also the (optional) explicit name for "addconstraint", and the target name for "dropconstraint"
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
@@ -4473,6 +4518,17 @@ type CreateTypeStmt struct {
 	// not exist" (with a shell-first hint) if no shell is present yet, or
 	// silently fills in an existing shell. M0134-0116.
 	HasOptions bool
+	Options    []TypeOption
+}
+
+// TypeOption is one element of CREATE TYPE name (...), a DefElem.
+type TypeOption struct {
+	Pos  int
+	Name string
+	// Kind is what the value was written as: 'n' a name, 's' a string, 'i' an
+	// integer, 'f' another number, 0 no value.
+	Kind          byte
+	Schema, Value string
 }
 
 func (s *CreateTypeStmt) Pos() int  { return s.pos }
@@ -4528,6 +4584,8 @@ type AlterTypeStmt struct {
 	// AlterType changes — receive, send, typmod_in, typmod_out, analyze,
 	// subscript, storage. nil when not a SET statement.
 	SetOptions map[string]string
+
+	NewSchema string `dump:"omitempty"` // SET SCHEMA
 }
 
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.

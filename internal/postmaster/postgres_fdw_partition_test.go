@@ -25,7 +25,7 @@ var fdwPartitionDiffers = differs(map[string][]string{
 	"the columns added to identify rows do not count in the width of a table without statistics, so the join has its sides exchanged": {
 		`UPDATE parent SET b = parent.b || remt2.b FROM remt2 WHERE parent.a = remt2.a RETURNING *`,
 	},
-	"this trigger does not fire, for local children too": {`UPDATE bar SET f2 = f2 + 1`},
+	"a trigger with transition tables is refused when it should fire (P14-17)": {`UPDATE bar SET f2 = f2 + 1`, `UPDATE tt SET b = b + 1 WHERE b = 0`},
 	"EXPLAIN has other properties, for local tables too": {
 		`EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1`,
 	},

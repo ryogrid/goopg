@@ -385,6 +385,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return v, nil
 		case *bitmapHeapScanOp:
 			return v, nil
+		case *tidScanOp:
+			return v, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
 			op = v.child
@@ -588,6 +590,11 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			return nil, nil
 		case *bitmapHeapScanOp:
 			if v.rel == targetRel || (v.tbl != nil && ctx != nil && ctx.Catalog.RelFileNode(v.tbl) == targetRel) {
+				return v, nil
+			}
+			return nil, nil
+		case *tidScanOp:
+			if v.rel == targetRel || ctx != nil && ctx.Catalog.RelFileNode(v.plan.Table) == targetRel {
 				return v, nil
 			}
 			return nil, nil
@@ -1140,7 +1147,7 @@ func (o *lockRowsOp) maybeRecordPgClassRowMark() *ExecError {
 	if ee := waitTableACLChange(o.ctx, relOID); ee != nil {
 		return ee
 	}
-	// Also block behind an uncommitted DROP TABLE deferred to COMMIT: PG's tuple
+	// Also block behind an uncommitted DROP TABLE: PG's tuple
 	// lock waits on the pg_class delete xmax, then finds the tuple gone once the
 	// DROP commits. intra-grant-inplace perm 10 (sfu3 waits behind drop1). Design
 	// 0118-0117.
@@ -1732,11 +1739,10 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 	if gerr != nil {
 		return true, nil
 	}
-	row, decErr := DecodeHeapTupleRow(o.filterCols, tup, nil)
+	row, decErr := wholeHeapRow(o.ctx, rel, o.filterCols, tup)
 	if decErr != nil {
 		return false, unreadableTuple(rel, ptr, decErr)
 	}
-	applyEnumColumns(row, o.ctx.enumColumns(o.filterCols))
 	pv, perr := evalExpr(o.filterPred, row, o.ctx)
 	if perr != nil {
 		return false, perr

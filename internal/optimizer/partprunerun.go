@@ -1,8 +1,8 @@
 package optimizer
 
 import (
+	"maps"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -162,6 +162,10 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 	if im == nil || st == nil || !st.settings.EnablePartitionPruning || EvalPruneArg == nil {
 		return nil
 	}
+	// That of a partition which is partitioned itself is only a description.
+	if t, ok := im.LookupTableByOID(tbl.OID); ok {
+		tbl = t
+	}
 	var clauses []Expr
 	add := func(e Expr, below Node) {
 		for _, c := range splitAnd(e) {
@@ -208,9 +212,9 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 						add(c, x.ctx.Scan)
 					}
 				}
-				// And the join clauses of a parameterized scan.
+				// Those are in recheck, with the join clauses of a parameterized scan.
 				for _, c := range x.recheck {
-					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return exprEqual(r, c) }) {
+					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return ownLevelOnly(r) && exprEqual(r, c) }) {
 						add(c, x.ctx.Scan)
 					}
 				}
@@ -311,7 +315,7 @@ func scannedColumn(n Node, i int) string {
 
 func columnNamed(tbl *catalog.Table, name string) int {
 	for i, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			return i
 		}
 	}
@@ -363,7 +367,22 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 	}
 	r := newPlanRewriter(func(e Expr, _ int) (Expr, bool) { return e, false })
 	r.flat = true
+	gone := map[Node]bool{}
 	r.node1 = func(n Node) Node {
+		switch x := n.(type) {
+		case *Update:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
+		case *Delete:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
+		}
 		so, ok := n.(*SetOp)
 		if !ok || so.Prune == nil {
 			return n
@@ -372,7 +391,7 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 		if left == nil {
 			return n
 		}
-		out, _ := removeMembers(so, left)
+		out, _ := removeMembers(so, left, gone)
 		return out
 	}
 	out = r.node(root, 0)
@@ -384,14 +403,39 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 	}
 }
 
+// withoutMembers leaves out the targets whose scans are gone, but not all of them
+// (ExecInitModifyTable).
+func (r *planRewriter) withoutMembers(t *ModifyTree, gone map[Node]bool) *ModifyTree {
+	if t == nil || len(gone) == 0 {
+		return t
+	}
+	left := slices.DeleteFunc(slices.Clone(t.List), func(m ModifyMember) bool {
+		at := m.Scan
+		if x, ok := r.seen[levelKey{at, 0}]; ok {
+			at = x.(Node)
+		}
+		return gone[at]
+	})
+	if len(left) == 0 {
+		left = t.List[:1]
+	}
+	if len(left) == len(t.List) {
+		return t
+	}
+	cp := *t
+	cp.List, cp.Pruned = left, true
+	return &cp
+}
+
 // removeMembers takes the scans of other partitions than those of left out of the
-// Append so, and returns whether something of it is left.
-func removeMembers(so *SetOp, left partitionSet) (*SetOp, bool) {
+// Append so, and returns whether something of it is left. gone gets the nodes
+// below those it takes out.
+func removeMembers(so *SetOp, left partitionSet, gone map[Node]bool) (*SetOp, bool) {
 	cp := *so
 	some := false
 	for i, side := range []*Node{&cp.Left, &cp.Right} {
 		if l, ok := (*side).(*SetOp); ok {
-			sub, any := removeMembers(l, left)
+			sub, any := removeMembers(l, left, gone)
 			*side = sub
 			if (len(l.MergeKeys) > 0) == (len(so.MergeKeys) > 0) {
 				cp.SubplansRemoved += sub.SubplansRemoved // a link of the same Append
@@ -405,11 +449,49 @@ func removeMembers(so *SetOp, left partitionSet) (*SetOp, bool) {
 		if tbl := memberTable(*side); tbl != nil && !left.has(tbl) {
 			cp.SubplansRemoved++
 			cp.removed[i] = true
+			forEachPlanNodeDeep(*side, func(n Node) { gone[n] = true })
 			continue
 		}
 		some = true
 	}
 	return &cp, some
+}
+
+// PrunedPartitions are the partitions that no node of the plan reads, as initial
+// pruning leaves them out (ExecDoInitialPruning).
+func PrunedPartitions(root Node, env partition.Env) map[uint32]bool {
+	var out map[uint32]bool
+	left := map[Node]bool{} // members that are not read
+	read := map[uint32]bool{}
+	forEachPlanNodeDeep(root, func(n Node) {
+		so, ok := n.(*SetOp)
+		if !ok || so.Prune == nil {
+			return
+		}
+		keep := so.Prune.Initial.Matching(env)
+		if keep == nil {
+			return
+		}
+		for _, m := range AppendMembers(so) {
+			if oid := MemberTable(m); oid != 0 && !keep[oid] {
+				if out == nil {
+					out = map[uint32]bool{}
+				}
+				out[oid] = true
+				forEachPlanNodeDeep(m, func(n Node) { left[n] = true })
+			}
+		}
+	})
+	if out == nil {
+		return nil
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		if t := ScanTable(n); t != nil && !left[n] {
+			read[t.OID] = true
+		}
+	})
+	maps.DeleteFunc(out, func(oid uint32, _ bool) bool { return read[oid] })
+	return out
 }
 
 // memberTable is the partition that a member of an Append scans.

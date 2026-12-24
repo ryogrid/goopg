@@ -1,6 +1,9 @@
 package parsefunc
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // Arg is what the resolution knows of an argument.
 type Arg struct {
@@ -67,7 +70,7 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 			}
 		}
 	}
-	if op.Schema != "" && !c.cat.SchemaExists(op.Schema, c.db) {
+	if op.Schema != "" && !catalog.IsStoredName(op.Schema) && !c.cat.SchemaExists(op.Schema, c.db) {
 		return &Operator{}, &Error{Code: "3F000", Message: `schema "` + op.Schema + `" does not exist`}
 	}
 	oid, ambiguous := c.selectOperator(op, input)
@@ -147,6 +150,12 @@ func (c *Catalog) OperatorOf(name string, left, right uint32) *OperInfo {
 // selectOperator returns the operator's OID, or 0 and whether several fit
 // equally well.
 func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid uint32, ambiguous bool) {
+	if stored, ok := catalog.StoredOID(op.Schema); ok {
+		if c.mem == nil || c.mem.LookupUserOperatorByOID(stored) == nil {
+			return 0, false
+		}
+		return stored, false
+	}
 	kind := byte('b')
 	if len(input) == 1 {
 		kind = 'l'

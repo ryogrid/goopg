@@ -1,6 +1,5 @@
 package optimizer
 
-import "strings"
 
 // M0148-0001k — restrictions on an inheritance / partition appendrel are
 // pushed into every member scan, as set_append_rel_size does.
@@ -285,7 +284,7 @@ func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 	known := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		switch x := n.(type) {
 		case *ColumnRef:
-			movable = movable && x.Index >= 0 && x.Index < len(out) && (x.Name == "" || strings.EqualFold(out[x.Index].Name, x.Name))
+			movable = movable && x.Index >= 0 && x.Index < len(out) && (x.Name == "" || out[x.Index].Name == x.Name)
 		case *SubqueryExpr:
 			movable = movable && x.IsNonCorrelated && !planHasEscapingOuterRef(x.Plan, 1)
 			return false
@@ -330,6 +329,19 @@ func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, boo
 		cp := *x
 		cp.Operand = o
 		return &cp, ok
+	case *InExpr:
+		if x.Plan != nil {
+			break
+		}
+		cp := *x
+		o, fits := replaceMemberColumns(x.Operand, with)
+		cp.Operand, cp.List = o, make([]Expr, len(x.List))
+		for i, item := range x.List {
+			var ok bool
+			cp.List[i], ok = replaceMemberColumns(item, with)
+			fits = fits && ok
+		}
+		return &cp, fits
 	}
 	fits := true
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
@@ -363,7 +375,7 @@ func appendRelConjunctPushable(c Expr, out Schema) bool {
 		}
 		if r, isRef := x.(*ColumnRef); isRef {
 			if r.Index < 0 || r.Index >= len(out) ||
-				(r.Name != "" && !strings.EqualFold(out[r.Index].Name, r.Name)) {
+				(r.Name != "" && out[r.Index].Name != r.Name) {
 				bad = true
 			}
 		}

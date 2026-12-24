@@ -60,10 +60,21 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 	t.Setenv("PGUSER", "postgres")
 
 	t.Run("loopback", func(t *testing.T) {
-		s := openFdwPsql(t, bin, startUpstreamGoopg(t, repo))
+		port, log := startUpstreamGoopgLog(t, repo)
+		s := openFdwPsql(t, bin, port)
 		got := make([]string, len(steps))
 		for i, st := range steps {
 			got[i] = s.run(st.sql)
+			if strings.Contains(st.sql, "closed IS NOT false") && !strings.Contains(got[i], "| t      |") {
+				// Seen now and then under load, never explained.
+				text, _ := os.ReadFile(log)
+				for _, line := range strings.Split(string(text), "\n") {
+					if strings.Contains(line, "fdw_conn_check") {
+						t.Log(line)
+					}
+				}
+				t.Log("the terminated connection is not closed at", time.Now())
+			}
 		}
 		compareFdwUpstream(t, "testdata/fdwupstream/loopback.diff", steps, want, got)
 	})
@@ -91,6 +102,11 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 }
 
 func startUpstreamGoopg(t *testing.T, repo string) string {
+	port, _ := startUpstreamGoopgLog(t, repo)
+	return port
+}
+
+func startUpstreamGoopgLog(t *testing.T, repo string) (port, log string) {
 	t.Helper()
 	c, err := cluster.New("fdwupstream", cluster.Options{RepoRoot: repo, DataDir: filepath.Join(t.TempDir(), "goopg"),
 		InitArgs: []string{"-c", "max_prepared_transactions=2", "-c", "autovacuum=off"}})
@@ -104,11 +120,11 @@ func startUpstreamGoopg(t *testing.T, repo string) string {
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	_, port, err := net.SplitHostPort(c.ListenAddr())
+	_, port, err = net.SplitHostPort(c.ListenAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return port
+	return port, c.LogPath()
 }
 
 func startUpstreamPG(t *testing.T, bin, name string) string {
@@ -567,7 +583,7 @@ var fdwUpstreamReasons = map[string]string{
 	"opclass":    "goopg cannot sort by an operator of a user-defined operator class (0A000)",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
 	"typeschema": "goopg's parse analysis knows a type by its name only and cannot print its schema",
-	"ddl":        "goopg's DDL is seen by other sessions before it commits: the remote session already misses the type that the transaction has dropped",
+	"typecase":   "goopg folds the name of a type to lower case",
 	"cteorder":   "goopg runs a data-modifying WITH to its end before the main statement",
 	"activity":   "goopg has no pg_stat_get_activity() in FROM",
 
@@ -604,7 +620,6 @@ var fdwUpstreamReasons = map[string]string{
 	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
 	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
-	"analyze":   "goopg's ANALYZE of all tables is one transaction, PostgreSQL's one for each table",
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
 	"traffic":   "the same statements arrive at the shard in another order",
 }
