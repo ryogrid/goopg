@@ -1093,6 +1093,9 @@ func nameComparison(e Expr) (*ColumnRef, parser.OpCode, string, bool) {
 			}
 			x = c.Operand
 		}
+		if tl, ok := x.(*TypedStringLit); ok {
+			return tl.Value, tl.Type == "name"
+		}
 		sc, isStr := x.(*StringConst)
 		if !isStr {
 			return "", false

@@ -91,7 +91,12 @@ func (s *simplifier) mutate(n Node) Node {
 		}
 		return s.andOr(x)
 	case *RelabelType:
-		return applyRelabelType(s.mutate(x.Arg), x.TypeOID, x.TypeMod, x.Collation, x.Format)
+		arg := s.mutate(x.Arg)
+		if k, ok := arg.(*Const); ok && !k.IsNull && k.TypeOID != x.TypeOID && s.isReg(x.TypeOID) {
+			value, object := s.value(x.TypeOID, -1, relabelText(k, parsefunc.OIDOID))
+			return &Const{Base: x.Base, Value: value, Object: object}
+		}
+		return applyRelabelType(arg, x.TypeOID, x.TypeMod, x.Collation, x.Format)
 	case *CollateExpr:
 		arg := s.mutate(x.Arg)
 		return applyRelabelType(arg, arg.Type(), arg.Typmod(), x.Collation, ImplicitCast)
@@ -102,7 +107,7 @@ func (s *simplifier) mutate(n Node) Node {
 			if k.IsNull {
 				return nullConst(c.TypeOID, -1, c.Collation)
 			}
-			if immutableIO[k.TypeOID] && immutableIO[c.TypeOID] {
+			if parsefunc.ImmutableIO(k.TypeOID) && parsefunc.ImmutableIO(c.TypeOID) {
 				return &Const{Base: c.Base, Value: s.input(c.TypeOID, -1, k.Value)}
 			}
 		}
@@ -193,14 +198,6 @@ func (s *simplifier) coerceConstArray(k *Const, result Base) *Const {
 		items[i] = v
 	}
 	return &Const{Base: result, Value: arrayOut(items)}
-}
-
-// immutableIO lists the types whose input and output functions are both
-// immutable and that input accepts.
-var immutableIO = map[uint32]bool{
-	parsefunc.BoolOID: true, parsefunc.ByteaOID: true, parsefunc.CharOID: true, parsefunc.NameOID: true, parsefunc.Int8OID: true, parsefunc.Int2OID: true, parsefunc.Int4OID: true, parsefunc.TextOID: true,
-	parsefunc.OIDOID: true, parsefunc.JSONOID: true, parsefunc.Float4OID: true, parsefunc.Float8OID: true, parsefunc.BpcharOID: true, parsefunc.VarcharOID: true, parsefunc.BitOID: true,
-	parsefunc.VarbitOID: true, parsefunc.NumericOID: true, 829: true, 2950: true, parsefunc.JSONBOID: true,
 }
 
 // foldable holds the immutable functions, casts and operators whose results in

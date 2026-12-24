@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // Range type input, output and the range constructor functions.
@@ -106,6 +107,18 @@ func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
 		return builtinRangeType{subtype: rt.SubtypeName, canonical: rangeCanonicalNone}, true
 	}
 	return builtinRangeType{}, false
+}
+
+func isMultirangeTypeName(ctx *Context, name string) bool {
+	switch strings.ToLower(name) {
+	case "int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
+		return true
+	}
+	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(strings.ToLower(name)) {
+		return false
+	}
+	_, ok := ctx.Catalog.LookupRangeTypeByMultirangeName(name)
+	return ok
 }
 
 // rangeBound mirrors upstream's RangeBound (rangetypes.h:60-66).

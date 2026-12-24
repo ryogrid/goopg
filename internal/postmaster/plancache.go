@@ -228,5 +228,5 @@ func planCacheIsCacheable(node optimizer.Node) bool {
 	case *optimizer.DDL, *optimizer.Transaction, *optimizer.Copy:
 		return false
 	}
-	return !optimizer.HasForeignScan(node)
+	return !optimizer.HasForeignScan(node) && !optimizer.PlanIsPrivate(node)
 }

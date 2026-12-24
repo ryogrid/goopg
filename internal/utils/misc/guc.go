@@ -448,6 +448,7 @@ func (v *Variable) Set(value string, source Source) error {
 		return err
 	}
 	v.Value = canon
+	noteChange()
 	v.Source = source
 	return nil
 }
@@ -455,6 +456,7 @@ func (v *Variable) Set(value string, source Source) error {
 // Reset returns the variable to its boot value and SourceDefault.
 func (v *Variable) Reset() {
 	v.Value = v.BootVal
+	noteChange()
 	v.Source = SourceDefault
 }
 
@@ -561,12 +563,14 @@ func NewVariable(spec Variable) *Variable {
 	v := &spec
 	if v.Value == "" {
 		v.Value = v.BootVal
+		noteChange()
 	}
 	canon, err := v.canonicalize(v.Value)
 	if err != nil {
 		panic(fmt.Sprintf("guc %q: invalid boot value %q: %v", v.Name, v.Value, err))
 	}
 	v.Value = canon
+	noteChange()
 	if v.Source == 0 {
 		v.Source = SourceDefault
 	}
@@ -636,6 +640,7 @@ func (r *Registry) Register(v *Variable) error {
 		return fmt.Errorf("re-registering %q with different type", v.Name)
 	}
 	r.vars[key] = v
+	noteChange()
 	return nil
 }
 
@@ -772,6 +777,7 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 		}
 		changed := v.Value != v.BootVal
 		v.Value = v.BootVal
+		noteChange()
 		v.Source = SourceDefault
 		if changed {
 			r.invokeOnChange(v.Name, v.Value)
@@ -809,6 +815,7 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 		}
 		if canon != v.Value {
 			v.Value = canon
+			noteChange()
 			v.Source = SourceConfigFile
 			r.invokeOnChange(v.Name, canon)
 			res.Changed = append(res.Changed, v.Name)
@@ -826,6 +833,7 @@ func setFromFile(v *Variable, value string) error {
 		return err
 	}
 	v.Value = canon
+	noteChange()
 	v.Source = SourceConfigFile
 	return nil
 }

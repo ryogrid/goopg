@@ -52,6 +52,14 @@ func parseRecordText(s string) ([]string, []bool, error) {
 	for i < len(s) && isRecordSpace(s[i]) {
 		i++
 	}
+	junk := func(i int) error {
+		for ; i < len(s); i++ {
+			if !isRecordSpace(s[i]) {
+				return fmt.Errorf("junk after right parenthesis")
+			}
+		}
+		return nil
+	}
 	if i >= len(s) || s[i] != '(' {
 		return nil, nil, fmt.Errorf("missing left parenthesis")
 	}
@@ -60,7 +68,7 @@ func parseRecordText(s string) ([]string, []bool, error) {
 	var nulls []bool
 	// "()" is a record with no columns.
 	if i < len(s) && s[i] == ')' {
-		return fields, nulls, nil
+		return fields, nulls, junk(i + 1)
 	}
 	for {
 		if i < len(s) && (s[i] == ',' || s[i] == ')') {
@@ -102,7 +110,7 @@ func parseRecordText(s string) ([]string, []bool, error) {
 			nulls = append(nulls, false)
 		}
 		if s[i] == ')' {
-			return fields, nulls, nil
+			return fields, nulls, junk(i + 1)
 		}
 		i++ // the comma
 	}

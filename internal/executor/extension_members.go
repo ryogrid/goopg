@@ -59,10 +59,16 @@ func (d *foreignDDL) visibleName(schema, name string) string {
 // visibleRoutine is visibleName for a routine, which is never found in the
 // temporary schema.
 func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
+	desc := routineDescription(r, func(i int) string {
+		if i < len(r.ArgTypeOIDs) && r.ArgTypeOIDs[i] >= catalog.FirstUserOID {
+			return formatTypeWithTypmod(d.ctx, r.ArgTypeOIDs[i], -1)
+		}
+		return dependencyTypeName(r.ArgTypes[i].Name, r.ArgTypes[i].IsArray)
+	})
 	if RegObjectSchemaVisible(d.ctx, r.Schema) {
-		return routineDependencyDesc(r)
+		return desc
 	}
-	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + routineDependencyDesc(r)
+	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + desc
 }
 
 func quotedName(schema, name string) string {

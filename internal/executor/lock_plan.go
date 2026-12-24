@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -108,8 +110,10 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 			return nil, err
 		}
 		rels = optimizer.PlanRelations(node)
-		if before != nil && before.keepPlan(ctx, rels) {
-			return first, nil
+		if before != nil {
+			if keep, err := before.keepPlan(ctx, rels); err != nil || keep {
+				return first, err
+			}
 		}
 		before = nil
 	}
@@ -185,41 +189,90 @@ func childDefinitions(ctx *Context, rels []optimizer.PlanRelation) relDefinition
 // used although a new one, over rels, was made. PostgreSQL finds the children
 // of a table before it locks them (find_all_inheritors), so a child that was
 // taken out of the tree while the statement waited for it is still read.
-func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation) bool {
+// Like PostgreSQL, which opens it then, it fails when the columns of such a
+// child have changed. After another change of it (ADD COLUMN, TRUNCATE) goopg
+// uses the new plan, without the child.
+func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation) (bool, error) {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return false
+		return false, nil
 	}
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	lost := false
+	same := true
+	var lost []*catalog.Table
 	for t, d := range defs {
-		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table.OID == t.OID })
-		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || !reflect.DeepEqual(d, ctx.relDefinition(now)) {
-			return false
+		now, ok := im.LookupTableByOID(t.OID, dbOid)
+		if ok && !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table.OID == t.OID }) {
+			lost = append(lost, t)
+		}
+		same = same && ok && reflect.DeepEqual(d, ctx.relDefinition(now))
+	}
+	slices.SortFunc(lost, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+	for _, t := range lost {
+		now, _ := im.LookupTableByOID(t.OID, dbOid)
+		for _, oid := range t.InheritsParentOIDs {
+			if parent, ok := im.LookupTableByOID(oid, dbOid); ok && now != nil {
+				if err := checkInheritedColumns(ctx.Catalog, parent, now); err != nil {
+					return false, err
+				}
+			}
 		}
 	}
-	return lost
+	return same && len(lost) > 0, nil
+}
+
+// checkInheritedColumns is the checks of make_inh_translation_list
+// (appendinfo.c).
+func checkInheritedColumns(cat catalog.Catalog, parent, child *catalog.Table) error {
+	for _, p := range parent.Columns {
+		if p.Dropped {
+			continue
+		}
+		i := slices.IndexFunc(child.Columns, func(c catalog.Column) bool { return !c.Dropped && c.Name == p.Name })
+		if i < 0 {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find inherited attribute \"%s\" of relation \"%s\"", p.Name, child.Name)}
+		}
+		differs := attributeDiffers(cat, parent, p, child, child.Columns[i])
+		if differs("atttypid") || differs("atttypmod") {
+			return &ExecError{Code: "42611", Message: fmt.Sprintf("attribute \"%s\" of relation \"%s\" does not match parent's type", p.Name, child.Name)}
+		}
+		if differs("attcollation") {
+			return &ExecError{Code: "42611", Message: fmt.Sprintf("attribute \"%s\" of relation \"%s\" does not match parent's collation", p.Name, child.Name)}
+		}
+	}
+	return nil
 }
 
 // planNested plans a statement a function or the system runs inside another
 // one, and locks its relations. ctx must be the function call's own: a table
 // rewritten since the outer statement began needs a newer snapshot.
 func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
-	cat := ctxPlanCatalog(ctx)
-	mode := ""
-	if ctx.GetSetting != nil {
-		mode, _ = ctx.GetSetting("plan_cache_mode")
+	return planNestedIn(ctx, stmt, func() catalog.Catalog { return ctxPlanCatalog(ctx) })
+}
+
+// planNestedIn is planNested with the names looked up in the catalog that names returns.
+func planNestedIn(ctx *Context, stmt parser.Stmt, names func() catalog.Catalog) (optimizer.Node, error) {
+	return planLocked(ctx, func() (optimizer.Node, error) {
+		cat := names()
+		// Each call makes its plan, so it makes a custom one.
+		if len(ctx.Params) > 0 && !generic(ctx) {
+			cat = WithParamValues(ctx, cat)
+		}
+		return planInStatement(ctx, stmt, cat)
+	})
+}
+
+func generic(ctx *Context) bool {
+	if ctx.GetSetting == nil {
+		return false
 	}
-	// The plan is for this execution only.
-	if len(ctx.Params) > 0 && mode != "force_generic_plan" {
-		cat = WithParamValues(ctx, cat)
-	}
-	return planLocked(ctx, func() (optimizer.Node, error) { return planInStatement(ctx, stmt, cat) })
+	mode, _ := ctx.GetSetting("plan_cache_mode")
+	return strings.EqualFold(mode, "force_generic_plan")
 }
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx)
+	ps := optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx)
 	// The other settings of the session do not get here yet.
 	if ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {

@@ -8,8 +8,7 @@ import (
 
 // fdwTreeChangeDiffers is like fdwScanDiffers.
 var fdwTreeChangeDiffers = differs(map[string][]string{
-	"a literal gets its type for the first row, for local tables too": {`UPDATE p SET id = 'abc'`},
-	"refused before the scans start":                                   {`UPDATE p SET n = 1 WHERE CURRENT OF c`},
+	"refused before the scans start": {`UPDATE p SET n = 1 WHERE CURRENT OF c`},
 })
 
 // TestPostgresFdwTreeChange runs UPDATE and DELETE of partitioned and inherited

@@ -600,7 +600,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 func withoutPosition(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
-		return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Detail: pe.Detail}
+		return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Detail: pe.Detail, Context: pe.Context}
 	}
 	if ee, ok := err.(*ExecError); ok && ee.Pos != 0 {
 		out := *ee

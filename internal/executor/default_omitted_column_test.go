@@ -25,7 +25,7 @@ func runSQLCtxErr(t *testing.T, ctx *Context, sql string) ([]Row, error) {
 	}
 	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
 	if err != nil {
-		return nil, err
+		return nil, evalErrorOf(err)
 	}
 	op, err := Build(plan)
 	if err != nil {

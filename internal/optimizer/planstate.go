@@ -65,6 +65,12 @@ type planState struct {
 	// viewOwner is the role whose privileges apply to the tables of the view
 	// body being planned (checkAsUser); viewOwnerSet is false outside a view
 	// and in a security_invoker view.
+	// noCasts says that userCasts has found the catalog without casts of users.
+	noCasts bool
+	// overCatalog says that a system catalog was in scope (noteCatalogs).
+	overCatalog bool
+	// uses records what the statement itself, not the views in it, calls (UsesOf).
+	uses         *Uses
 	viewOwner    uint32
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.
@@ -91,6 +97,24 @@ type planState struct {
 	passGroup []*parser.LockingClause
 
 	prune pruneState
+
+	// unshared says that the plan has the result or the body of a function of a user.
+	unshared bool
+
+	// schemas are the names with a schema in constants that parse analysis has made
+	// values of a reg* type, in addition to parser.SchemaRefs.
+	schemas []parser.ObjectName
+	// perms are the relations of inlined functions.
+	perms []RelPermission
+	// inView is set inside the body of a view.
+	inView bool
+
+	// statement says that a whole statement is planned, not an expression that the
+	// executor may keep for every user.
+	statement bool
+	inline    inlining
+	// parallelUnsafe says that the statement calls a function that is PARALLEL UNSAFE.
+	parallelUnsafe bool
 	// subqueryChecks are the conditions that a subquery in FROM has got from the
 	// query above it, which still has them (pushWhereQualsIntoSubqueries).
 	subqueryChecks map[*parser.SelectStmt][]pushedQual

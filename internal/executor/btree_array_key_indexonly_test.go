@@ -167,8 +167,9 @@ func TestArrayIndexOnlyScanAnswersFromKey(t *testing.T) {
 		{"timestamptz", "timestamptz[]", "{2020-01-02 03:04:05+00}", "{2021-03-04 05:06:07+00}",
 			`{"2021-03-04 05:06:07+00"}`},
 		// array_out escapes the backslash inside the quoted element, so PG prints
-		// the two-character run `\\` before the hex: {"\\x0304"}.
-		{"bytea", "bytea[]", `{\x0102}`, `{\x0304}`, `{"\\x0304"}`},
+		// the two-character run `\\` before the hex: {"\\x0304"}. array_in needs
+		// it too: a single one only quotes the x.
+		{"bytea", "bytea[]", `{"\\x0102"}`, `{"\\x0304"}`, `{"\\x0304"}`},
 		// reg* family: the element's key is the 8-byte unsigned OID, and the
 		// NAME literal is resolved to that OID on encode through the SAME
 		// regIdentifierInput the heap element path uses. The `want` is the name

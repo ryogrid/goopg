@@ -13,6 +13,17 @@ CREATE FUNCTION f_over_ext(text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGI
 CREATE SCHEMA s2;
 CREATE FUNCTION s2.f_ext(bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
 CREATE FUNCTION same_ext(int, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 = $2; END';
+CREATE FUNCTION f_regclass_ext(regclass, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regtype_ext(regtype, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regprocedure_ext(regprocedure, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regproc_ext(regproc, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regoperator_ext(regoperator, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regoper_ext(regoper, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regnamespace_ext(regnamespace, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regconfig_ext(regconfig, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regdictionary_ext(regdictionary, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regrole_ext(regrole, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
+CREATE FUNCTION f_regcollation_ext(regcollation, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
 CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = same_ext);
 CREATE OPERATOR ==== (LEFTARG = int, RIGHTARG = int, FUNCTION = same_ext);
 CREATE FUNCTION least_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)';
@@ -28,6 +39,7 @@ CREATE TABLE ft (
 	ia int[], ta text[], va varchar(10)[], na numeric[],
 	tc text COLLATE "C", vc varchar(5) COLLATE "POSIX",
 	e user_enum, m money, pt point, r int4range, ip inet, o oid,
-	"Mixed Name" int, opt int, dm dom_int
+	"Mixed Name" int, opt int, dm dom_int,
+	rc regclass
 );
 CREATE TABLE fs (x int, y text, z bpchar, w int);

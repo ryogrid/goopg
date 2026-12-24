@@ -35,6 +35,8 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// it in FROM. M0095-0004d1.
 	"pg_timezone_names": {minArgs: 0, maxArgs: 0},
 
+	"pg_stat_get_activity": {minArgs: 1, maxArgs: 1},
+
 	"pg_get_loaded_modules":           {minArgs: 0, maxArgs: 0},
 	"pg_available_extensions":         {minArgs: 0, maxArgs: 0},
 	"pg_available_extension_versions": {minArgs: 0, maxArgs: 0},

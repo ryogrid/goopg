@@ -23,6 +23,9 @@ func TestArrayAggOverArraysMatchesPG(t *testing.T) {
 		{sql: "SELECT array_agg(ar) FROM (VALUES ('{{1,2},{3,4}}'::int[]), ('{{5,6},{7,8}}'::int[])) v(ar)", want: "{{{1,2},{3,4}},{{5,6},{7,8}}}"},
 		{sql: "SELECT array_agg(x) FILTER (WHERE x IS NOT NULL) FROM (VALUES (array[1]),(NULL)) v(x)", want: "{{1}}"},
 		{sql: "SELECT array_agg(x) FROM (VALUES (1),(2)) v(x)", want: "{1,2}"},
+		{sql: "SELECT array_agg(x) FROM (VALUES ('[0:1]={1,2}'::int[]),('[0:1]={3,4}')) v(x)", want: "[1:2][0:1]={{1,2},{3,4}}"},
+		{sql: "SELECT array(SELECT x FROM (VALUES ('[2:2]={1}'::int[])) v(x))", want: "[1:1][2:2]={{1}}"},
+		{sql: "SELECT array_agg(x) FROM (VALUES ('{1,2}'::int[]),('[0:1]={3,4}')) v(x)", err: "cannot accumulate arrays of different dimensionality"},
 		{sql: "SELECT array_agg(x) FROM (VALUES (array[1]),(NULL::int[])) v(x)", err: "cannot accumulate null arrays"},
 		{sql: "SELECT array_agg(x) FROM (VALUES ('{}'::int[]),('{1}'::int[])) v(x)", err: "cannot accumulate empty arrays"},
 		{sql: "SELECT array_agg(x) FROM (VALUES (array[1]),('{}'::int[])) v(x)", err: "cannot accumulate arrays of different dimensionality"},
@@ -47,25 +50,5 @@ func TestArrayAggOverArraysMatchesPG(t *testing.T) {
 		if got := rows[0][0].Format(); got != c.want {
 			t.Errorf("%s: got %s, want %s", c.sql, got, c.want)
 		}
-	}
-}
-
-// TestArrayTextShape pins the dimension reader behind the mismatch check.
-func TestArrayTextShape(t *testing.T) {
-	for in, want := range map[string][]int{
-		"{}":                    nil,
-		"{1}":                   {1},
-		`{"a,b",c}`:             {2},
-		`{"{x}",y,"z\"}"}`:      {3},
-		"{{1,2},{3,4},{5,6}}":   {3, 2},
-		"{{{1},{2}},{{3},{4}}}": {2, 2, 1},
-	} {
-		got, ok := arrayTextShape(in)
-		if !ok || !sameArrayShape(got, want) {
-			t.Errorf("arrayTextShape(%s) = %v %v, want %v", in, got, ok, want)
-		}
-	}
-	if _, ok := arrayTextShape("[2:3]={1,2}"); ok {
-		t.Errorf("explicit lower bounds must report !ok")
 	}
 }

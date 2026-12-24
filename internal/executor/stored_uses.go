@@ -61,7 +61,7 @@ func (d *foreignDDL) expressionUses(o *ddlOp, except uint32, uses func(any) bool
 			continue
 		}
 		if uses(&dom.Default) {
-			out = append(out, d.dropDomain(o, dom))
+			out = append(out, d.dropTypeObject(o, domainType(dom)))
 		}
 		for _, c := range dom.Checks {
 			if uses(c.Expr) {
@@ -143,10 +143,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 		switch {
 		case c.Dropped:
 		case c.GeneratedExpr != "" && uses(c.GeneratedExpr):
-			out = append(out, &dropObject{class: depClassClass, oid: tbl.OID, sub: i + 1, table: tbl, desc: of("column " + c.Name + " of "),
-				drop: func() error {
-					return o.dropColumn(tbl, parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: c.Name, Behavior: parser.DropCascade}, false, true)
-				}})
+			out = append(out, d.dropColumnObject(o, tbl, i))
 		case uses(&c.DefaultExpr) || uses(c.StoredExpr):
 			out = append(out, &dropObject{class: pgAttrdefRelOID, oid: tbl.OID, sub: -i - 1, table: tbl, desc: of("default value for column " + c.Name + " of "),
 				drop: func() error { return dropColumnDefault(d.ctx, tbl, c.Name) }})
@@ -291,37 +288,6 @@ func (d *foreignDDL) dropDomainCheck(dom *catalog.Domain, name string, oid uint3
 	deleteConstraintRowByOID(d.ctx, oid, d.ctx.Tx.XID)
 	mirrorConstraintCatalogFiles(d.ctx)
 	return nil
-}
-
-// dropDomain is a domain with what DROP DOMAIN finds that depends on it.
-func (d *foreignDDL) dropDomain(o *ddlOp, dom *catalog.Domain) *dropObject {
-	named := func(name string) string {
-		return dropCascadeObjectName(parser.ObjectName{Schema: d.im.SchemaNameForOID(dom.NamespaceOID), Name: name}, d.ctx)
-	}
-	root := &dropObject{class: depClassType, oid: dom.OID, desc: "type " + named(dom.Name),
-		drop: func() error { o.dropDomainObject(d.im, dom); return nil }}
-	objects := map[*typeDepNode]*dropObject{}
-	below := map[*dropObject][]*dropObject{}
-	for _, c := range dom.Checks {
-		below[root] = append(below[root], &dropObject{class: pgConstraintRelOID, oid: c.OID, desc: "constraint " + c.Name, auto: true})
-	}
-	targets := typeDependentObjects(d.ctx, dom.Name, dom.OID, dom.ArrayOID)
-	for _, t := range targets {
-		n := t.node
-		obj := &dropObject{class: n.classID, oid: n.oid, sub: n.subID, desc: n.desc, auto: n.internal,
-			drop: func() error { return o.dropTypeDependent(d.im, n) }}
-		obj.deps = func() []*dropObject { return below[obj] }
-		objects[n] = obj
-	}
-	for _, t := range targets {
-		on := objects[t.dependee]
-		if on == nil {
-			on = root
-		}
-		below[on] = append(below[on], objects[t.node])
-	}
-	root.deps = func() []*dropObject { return below[root] }
-	return root
 }
 
 // dropStoredUses is performDeletions for the expressions that name rel, which

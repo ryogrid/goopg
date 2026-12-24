@@ -1902,9 +1902,8 @@ fn_arg_mode:
 
 opt_arg_default:
 		/* empty */        { $$ = nil }
-	/* gram.y also allows `= expr` here, but legacy REJECTS it
-	   ("expected ',' or ')' in function arg list"), so this grammar must too. */
 	| DEFAULT a_expr       { $$ = $2 }
+	| '=' a_expr           { $$ = $2 }
 
 fn_attrs:
 		/* empty */             { $$ = newFnAttrs() }
@@ -2463,8 +2462,8 @@ merge_action:
 			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2} }
 
 merge_ins_cols:
-		/* empty */             { $$ = []string(nil) }
-	| '(' colid_list ')'        { $$ = $2 }
+		/* empty */             { $$ = nil }
+	| insert_columns            { $$ = $1 }
 
 /* ============================================================================
    P5.5 — CREATE / DROP TYPE, CREATE / DROP DOMAIN, CREATE SEQUENCE, DO.

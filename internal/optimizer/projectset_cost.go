@@ -166,13 +166,16 @@ func routineProRows(r *catalog.Routine) float64 {
 	return 1000
 }
 
-// routineProCost is a routine's procost: its COST clause, else 100 for the
-// SQL and PL/pgSQL routines a ProjectSet calls.
+// routineProCost is a routine's procost: its COST clause, else 1 for C and
+// 100 for any other language.
 func routineProCost(r *catalog.Routine) float64 {
 	if r != nil && r.Cost != "" {
 		if v, err := strconv.ParseFloat(r.Cost, 64); err == nil && v >= 0 {
 			return v
 		}
+	}
+	if r != nil && (r.Language == "c" || r.Language == "internal") {
+		return 1
 	}
 	return 100
 }

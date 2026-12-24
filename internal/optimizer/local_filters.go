@@ -206,7 +206,7 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 		if !ok {
 			return "", false
 		}
-		if col, isCol := other.(*ColumnRef); isCol && isPlainConstantBound(e) {
+		if col, isCol := other.(*ColumnRef); isCol && isEquivalenceConst(e) {
 			k += "@" + col.Type.Name
 		}
 		return k, true
@@ -327,6 +327,12 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	return orderQualClauses(append(rest, ec...))
 }
 
+// isEquivalenceConst also knows the constants that are kept as the cast of a literal.
+func isEquivalenceConst(e Expr) bool {
+	isNull, ok := isConstForm(e)
+	return ok && !isNull || isPlainConstantBound(e)
+}
+
 // isEquivalenceClause reports whether c is an `=` whose two sides are a
 // column and a constant, or two columns — the shape process_equivalence
 // turns into an EquivalenceClass member pair. Written as type assertions
@@ -342,10 +348,8 @@ func isEquivalenceClause(c Expr) bool {
 	return (lcol && (rc || rcol)) || (rcol && lc)
 }
 
-// isECConstant is em_is_const: a constant, a parameter or the Param of an InitPlan.
-func isECConstant(e Expr) bool {
-	return isPlainConstantBound(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e)
-}
+// isECConstant is em_is_const: a constant, or the Param of an InitPlan.
+func isECConstant(e Expr) bool { return isEquivalenceConst(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e) }
 
 // isInitPlanValue reports a scalar subquery that reads no outer row.
 func isInitPlanValue(e Expr) bool {

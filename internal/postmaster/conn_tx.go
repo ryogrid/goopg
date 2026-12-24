@@ -746,8 +746,7 @@ type preparedStatementDef struct {
 	stmt       parser.Stmt
 	sql        string   // original PREPARE … AS … text for pg_prepared_statements
 	paramTypes []string // declared parameter types from PREPARE (…); nil = no declaration
-	// declared is PREPARE's own type list for the planner. paramTypes cannot
-	// serve: SetParamTypes replaces it with inferred names, without array marks.
+	// declared is the same list for the planner.
 	declared    []catalog.Type
 	resultTypes []string // inferred output column types; nil = unknown
 	// resultNames holds the output column names captured at PREPARE time,
@@ -799,27 +798,11 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	return true
 }
 
-// SetParamTypes updates the inferred parameter types for an existing prepared statement.
-func (ps *preparedStatements) SetParamTypes(name string, types []string) {
+// SetDeclaredTypes records the types that the use of the parameters gave them.
+func (ps *preparedStatements) SetDeclaredTypes(name string, types []catalog.Type, names []string) {
 	ps.mu.Lock()
 	if def, ok := ps.stmts[name]; ok {
-		def.paramTypes = types
-		ps.stmts[name] = def
-	}
-	ps.mu.Unlock()
-}
-
-// SetDeducedTypes stores the parameter types that the statement gives.
-func (ps *preparedStatements) SetDeducedTypes(name string, types []catalog.Type) {
-	spelled := make([]string, len(types))
-	for i, t := range types {
-		if spelled[i] = t.Name; t.IsArray {
-			spelled[i] += "[]"
-		}
-	}
-	ps.mu.Lock()
-	if def, ok := ps.stmts[name]; ok {
-		def.declared, def.paramTypes = types, spelled
+		def.declared, def.paramTypes = types, names
 		ps.stmts[name] = def
 	}
 	ps.mu.Unlock()
@@ -869,6 +852,17 @@ func normPrepParamType(t string) string {
 	}
 }
 
+// typeArray is the text of a regtype[].
+func typeArray(names []string) string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		if out[i] = n; strings.ContainsAny(n, ` ,"\\{}`) {
+			out[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(n) + `"`
+		}
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
 // ListRows returns rows for the pg_prepared_statements virtual table.
 // Columns: name, statement, parameter_types, result_types.
 func (ps *preparedStatements) ListRows() [][]string {
@@ -880,16 +874,16 @@ func (ps *preparedStatements) ListRows() [][]string {
 		if len(def.paramTypes) > 0 {
 			normalized := make([]string, len(def.paramTypes))
 			for i, pt := range def.paramTypes {
-				normalized[i] = normPrepParamType(pt)
+				normalized[i] = formatTypeName(catalog.Type{Name: pt})
 			}
-			paramTypesArr = "{" + strings.Join(normalized, ",") + "}"
+			paramTypesArr = typeArray(normalized)
 		}
 		// pg_prepared_statements column order (ordinals 0–7):
 		//   0:name, 1:statement, 2:prepare_time, 3:parameter_types,
 		//   4:result_types, 5:from_sql, 6:generic_plans, 7:custom_plans
 		resultTypesArr := ""
 		if len(def.resultTypes) > 0 {
-			resultTypesArr = "{" + strings.Join(def.resultTypes, ",") + "}"
+			resultTypesArr = typeArray(def.resultTypes)
 		}
 		rows = append(rows, []string{
 			name,           // 0: name
