@@ -393,6 +393,9 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 			args = append(args, expr(a, over))
 		}
 	}
+	if n := len(args); call.Variadic && n > 0 {
+		args[n-1] = "VARIADIC " + args[n-1]
+	}
 	order := func(keys []optimizer.SortKey) string {
 		list := make([]string, len(keys))
 		for i, k := range keys {

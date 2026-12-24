@@ -1892,7 +1892,10 @@ type AggregateCall struct {
 	// ExtraArgs holds the 3rd and subsequent arguments for user-defined
 	// multi-arg aggregates (e.g. aggfns(a, b, c) where Arg=a, Arg2=b, ExtraArgs=[c]).
 	ExtraArgs []Expr
-	Star      bool
+	// Variadic says that the last argument is the array of a VARIADIC parameter
+	// (Aggref.aggvariadic): given as one, or made of the arguments.
+	Variadic bool
+	Star     bool
 	Distinct  bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for

@@ -12954,9 +12954,6 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 						// resolve to the actual input-derived type. M0097-0035.
 						outType = resolvePolyAggOutputType(ua.SType, argExpr)
 					}
-					if t, ok := userAggregateType(cat, fc.Name, argExpr, argExpr2); ok && len(fc.Args) <= 2 {
-						outType = t
-					}
 				}
 				// Resolve ORDER BY inside the aggregate call.
 				var orderByKeys []SortKey
@@ -12979,6 +12976,27 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					}
 					extraArgs = append(extraArgs, ea)
 				}
+				collected := false
+				if len(withinGroupKeys) == 0 {
+					args := make([]Expr, 0, len(fc.Args))
+					for _, a := range append([]Expr{argExpr, argExpr2}, extraArgs...) {
+						if a != nil {
+							args = append(args, a)
+						}
+					}
+					if t, ok := userAggregateType(cat, fc.Name, fc.ExplicitArray(), args...); ok {
+						outType = t
+					}
+					if args, collected, err = collectVariadic(ua, args, fc.ExplicitArray(), fc.Pos()); err != nil {
+						return AggregateCall{}, err
+					}
+					if collected {
+						argExpr, argExpr2, extraArgs = args[0], nil, nil
+						if len(args) > 1 {
+							argExpr2, extraArgs = args[1], args[2:]
+						}
+					}
+				}
 				transOps, finalOps := userAggOps(ua, cat)
 				return AggregateCall{
 					userTransOps:       transOps,
@@ -12988,6 +13006,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					Arg:                argExpr,
 					Arg2:               argExpr2,
 					ExtraArgs:          extraArgs,
+					Variadic:           collected,
 					Distinct:           fc.Distinct,
 					Type:               outType,
 					Filter:             filterExpr,

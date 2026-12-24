@@ -23531,7 +23531,7 @@ yydefault:
 		yyDollar = yyS[yypt-8 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8646
 		{
-			yyVAL.stmt = dropWithArgs(yyDollar[1].p, "aggregate", yyDollar[3].b, yyDollar[4].qn, firstArg(yyDollar[6].strs), dropBehavior(yyDollar[8].str))
+			yyVAL.stmt = dropWithArgs(yyDollar[1].p, "aggregate", yyDollar[3].b, yyDollar[4].qn, yyDollar[6].strs, dropBehavior(yyDollar[8].str))
 		}
 	case 2696:
 		yyDollar = yyS[yypt-6 : yypt+1]

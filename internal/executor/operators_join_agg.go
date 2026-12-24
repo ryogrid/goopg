@@ -4927,7 +4927,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			}
 			// Build args: [state, arg1, arg2, ...extraArgs].
 			sfuncArgs := []Datum{st.userState}
-			if ua.Variadic {
+			if ua.Variadic && !call.Variadic {
 				// For variadic aggregates, bundle all input args into a single array
 				// (the sfunc expects state + VARIADIC anyarray). M0097-0117.
 				var elems []string

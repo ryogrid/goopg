@@ -22253,9 +22253,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// (3F000) branch further down keeps winning for `someschema.sometype`,
 		// which is PG's order too (the namespace is resolved before the type).
 		if len(s.ArgTypes) > 0 {
-			if argType := s.ArgTypes[0]; argType != "" && argType != "*" &&
-				!strings.Contains(argType, ".") && dropCompatCanonicalType(argType) == "" &&
-				!o.isUserTypeName(argType) {
+			for _, argType := range s.ArgTypes {
+				elem := strings.TrimSuffix(argType, "[]")
+				if elem == "" || elem == "*" || strings.Contains(elem, ".") || dropCompatCanonicalType(elem) != "" || o.isUserTypeName(elem) {
+					continue
+				}
 				if s.IfExists {
 					o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", argType))
 					return nil
@@ -22345,6 +22347,26 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				pgCanon := dropCompatPGCatalogType(canonical)
 				argList = pgCanon // notice form
 			}
+		}
+		if len(s.ArgTypes) > 1 {
+			names, shown := make([]string, len(s.ArgTypes)), make([]string, len(s.ArgTypes))
+			for i, t := range s.ArgTypes {
+				elem, isArray := strings.CutSuffix(t, "[]")
+				canonical := dropCompatCanonicalType(strings.TrimPrefix(elem, "pg_catalog."))
+				if canonical == "" {
+					canonical = elem
+				}
+				names[i], shown[i] = dropCompatPGCatalogType(canonical), canonical
+				if isArray {
+					names[i], shown[i] = names[i]+"[]", shown[i]+"[]"
+				}
+			}
+			if s.IfExists {
+				o.ctx.AddNotice(fmt.Sprintf("aggregate %s(%s) does not exist, skipping", aggName.Name, strings.Join(names, ",")))
+				return nil
+			}
+			return &ExecError{Code: "42883", Pos: s.Pos(),
+				Message: fmt.Sprintf("aggregate %s(%s) does not exist", aggName.Name, strings.Join(shown, ", "))}
 		}
 		// Compute canonical form for ERROR (unqualified: real, integer, etc.)
 		// dropCompatCanonicalType handles bare names; strip pg_catalog. prefix first.
@@ -25237,8 +25259,12 @@ func dropCompatCanonicalType(typeName string) string {
 // so subsequent queries can invoke it. M0097-regress.
 func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// DefineAggregate: USAGE on the argument type (M0148-0001j3).
-	if s.HasBaseType {
-		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.BaseType); err != nil {
+	args := s.ArgTypes
+	if args == nil && s.HasBaseType {
+		args = []string{s.BaseType}
+	}
+	for _, t := range args {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), t); err != nil {
 			return err
 		}
 	}
@@ -25289,7 +25315,9 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 		FinalFuncModify: s.FinalFuncModify,
 		Variadic:        s.Variadic,
 	}
-	if s.HasBaseType && s.BaseType != "" && s.BaseType != "*" && s.BaseType != "any" {
+	if len(s.ArgTypes) > 1 {
+		agg.ArgTypes = s.ArgTypes
+	} else if s.HasBaseType && s.BaseType != "" && s.BaseType != "*" && s.BaseType != "any" {
 		agg.ArgTypes = []string{s.BaseType}
 	}
 	agg.Parallel = s.Parallel

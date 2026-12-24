@@ -1115,9 +1115,18 @@ func synthAggCall(call *optimizer.AggregateCall) (optimizer.Expr, bool) {
 	}
 	args = append(args, call.ExtraArgs...)
 	if call.Distinct {
-		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true}, true
+		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true, Variadic: call.Variadic}, true
 	}
-	return &optimizer.FuncCall{Name: call.Name, Args: args}, true
+	return &optimizer.FuncCall{Name: call.Name, Args: args, Variadic: call.Variadic}, true
+}
+
+// isArrayExpr reports a VARIADIC array that was not split into its elements.
+func isArrayExpr(e optimizer.Expr) bool {
+	if f, ok := e.(*optimizer.FuncCall); ok && f.Name == "array_construct" {
+		return true
+	}
+	t := optimizer.ExprType(e)
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 // groupingMaskCall rebuilds the GROUPING(...) call an Aggregate's grouping-
@@ -6087,6 +6096,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if i == 0 && textOnlyFuncs[strings.ToLower(x.Name)] && isCharOrVarchar(a) {
 				args[i] = "(" + args[i] + ")::text"
 			}
+		}
+		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
+			args[n-1] = "VARIADIC " + args[n-1]
 		}
 		if x.Distinct {
 			return x.Name + "(DISTINCT " + strings.Join(args, ", ") + ")"

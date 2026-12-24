@@ -3624,15 +3624,6 @@ func dropWithArgs(pos int, kind string, ifExists bool, q qname, args []string, b
 	return st
 }
 
-// firstArg keeps only the head of a signature list, which is what a
-// DropCompatStmt records for an aggregate.
-func firstArg(args []string) []string {
-	if len(args) == 0 {
-		return nil
-	}
-	return args[:1]
-}
-
 // buildView assembles CREATE [OR REPLACE] [TEMP] VIEW. The two grammar
 // alternatives exist only to keep the optional modifier in one position, so
 // the body lives here rather than being written twice.

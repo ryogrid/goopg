@@ -2958,7 +2958,7 @@ drop_misc_stmt:
 	/* An aggregate keeps only its FIRST argument type (the AST comment on
 	   DropCompatStmt.ArgTypes says so, and parseDropAggregate reads one). */
 	| DROP AGGREGATE opt_if_exists_drop qualified_name '(' aggr_arg_types ')' opt_drop_behavior
-			{ $$ = dropWithArgs($<p>1, "aggregate", $3, $4, firstArg($6), dropBehavior($8)) }
+			{ $$ = dropWithArgs($<p>1, "aggregate", $3, $4, $6, dropBehavior($8)) }
 	| DROP OPERATOR opt_if_exists_drop any_operator_name oper_argtypes opt_drop_behavior
 			{ $$ = dropWithArgs($<p>1, "operator", $3, $4, $5, dropBehavior($6)) }
 	| DROP OPERATOR opclass_or_family opt_if_exists_drop qualified_name USING ColId opt_drop_behavior

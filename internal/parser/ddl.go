@@ -1105,11 +1105,16 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 	isNewStyle := p.aggregateIsNewStyle()
 
 	if isNewStyle {
+		start := p.idx
+		plain := p.aggregateArgs(stmt)
+		if !plain {
+			p.idx = start
+			p.advance() // consume "("
+		}
 		// New style: parse "(type1, type2, ...)" as arg types.
-		p.advance() // consume "("
 		var argTypes []string
 		isVariadic := false
-		for p.cur().Kind != TokenSymbol || p.cur().Value != ")" {
+		for !plain && (p.cur().Kind != TokenSymbol || p.cur().Value != ")") {
 			if p.cur().Kind == TokenEOF {
 				break
 			}
@@ -1136,7 +1141,7 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 				p.advance()
 			}
 		}
-		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
+		if !plain && p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
 			p.advance() // consume ")"
 		}
 		if len(argTypes) > 0 {
@@ -1163,6 +1168,37 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// aggregateArgs reads aggr_args if they are a plain list of parameters: not (*) and
+// without ORDER BY.
+func (p *parser) aggregateArgs(stmt *CreateAggregateStmt) bool {
+	args, err := p.parseFunctionArgList()
+	if err != nil || len(args) == 0 {
+		return false
+	}
+	types := make([]string, len(args))
+	for i, a := range args {
+		if a.Mode != FuncArgIn && a.Mode != FuncArgVariadic || a.Default != nil {
+			return false
+		}
+		types[i] = a.Type.spelling()
+	}
+	stmt.HasBaseType, stmt.BaseType, stmt.ArgTypes = true, types[0], types
+	stmt.Variadic = args[len(args)-1].Mode == FuncArgVariadic
+	return true
+}
+
+// spelling is the name of the type with its schema and [].
+func (c ColumnType) spelling() string {
+	name := c.Name
+	if c.Schema != "" && c.Schema != "pg_catalog" {
+		name = c.Schema + "." + name
+	}
+	if c.IsArray {
+		name += "[]"
+	}
+	return name
 }
 
 // aggregateIsNewStyle peeks ahead to determine if the current '(' block is
@@ -1205,6 +1241,15 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 		// "=" is TokenOperator in goopg's lexer (not TokenSymbol).
 		if p.cur().Kind == TokenOperator && p.cur().Value == "=" {
 			p.advance() // consume "="
+			if key := strings.ToLower(keyTok.Value); key == "stype" || key == "stype1" {
+				t, err := p.parseColumnType()
+				if err != nil {
+					return err
+				}
+				stmt.SType = t.spelling()
+				p.acceptSymbol(",")
+				continue
+			}
 			valTok := p.cur()
 			if valTok.Kind != TokenEOF {
 				p.advance()
@@ -1222,8 +1267,6 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 			case "basetype":
 				stmt.HasBaseType = true
 				stmt.BaseType = strings.ToLower(valStr)
-			case "stype", "stype1":
-				stmt.SType = strings.ToLower(valStr)
 			case "sfunc", "sfunc1":
 				stmt.SFunc = strings.ToLower(valStr)
 			case "finalfunc":

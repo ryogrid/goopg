@@ -1033,7 +1033,7 @@ func (r *resolver) funcCall(schema, name string, args []Node, form CoercionForm)
 			return r.coerceType(args[0], t.OID, -1, parsefunc.CoerceExplicit, ExplicitCall)
 		}
 	}
-	cd, p := r.c.FuncCandidate(schema, name, types)
+	cd, p := r.c.FuncCandidate(schema, name, types, false)
 	if cd == nil || p.Kind != 'f' {
 		parsefunc.Fail("function " + name)
 	}
@@ -1093,7 +1093,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	if i := strings.IndexByte(name, '.'); i >= 0 {
 		schema, name = name[:i], name[i+1:]
 	}
-	cd, p := r.c.FuncCandidate(schema, name, types)
+	cd, p := r.c.FuncCandidate(schema, name, types, x.Variadic)
 	if cd == nil || p.Kind != 'a' {
 		parsefunc.Fail("aggregate " + name)
 	}
@@ -1124,7 +1124,9 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	}
 	a := &Aggref{Func: p.OID, Kind: info.Kind, Star: x.Star}
 	a.TypeOID, a.TypeMod = r.functionArguments(args, cd.Args[:len(args)], p.RetType), -1
-	args, a.Variadic = r.collectVariadic(args, cd, p)
+	if a.Variadic = x.Variadic; !a.Variadic {
+		args, a.Variadic = r.collectVariadic(args, cd, p)
+	}
 
 	if x.WithinGroup {
 		a.DirectArgs, args = args[:direct], args[direct:]

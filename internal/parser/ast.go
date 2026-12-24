@@ -2461,6 +2461,7 @@ type CreateAggregateStmt struct {
 	Name            ObjectName
 	HasBaseType     bool
 	BaseType        string // e.g. "int4"
+	ArgTypes        []string // all of them; nil for (*), ORDER BY and the old syntax
 	Variadic        bool   // true when declared with VARIADIC arg (variadic agg)
 	SType           string // state type (e.g. "int4")
 	SFunc           string // state transition function name
