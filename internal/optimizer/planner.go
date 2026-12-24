@@ -128,7 +128,7 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	ctx.cat = withPlanState(cat)
 	r, err := resolveExpr(e, ctx)
 	if err == nil && construct != "" {
-		err = coerceToBoolean(&r, construct)
+		err = coerceToBoolean(cat, &r, construct)
 	}
 	return r, err
 }
@@ -1844,6 +1844,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 			}
 			typesDiffer := setOpBranchTypesDiffer(acc, right)
+			var castErr error
+			if acc, right, castErr = setOpUserCasts(cat, setOpKeyword(seg.opType), acc, right); castErr != nil {
+				return nil, castErr
+			}
 			acc, right = setOpUnifyBranches(seg.opPos, acc, right)
 			right = wrapSetOpBranchWithCasts(seg.opPos, acc.Output(), right)
 			// A deduplicating set operation compares its columns for
@@ -2228,7 +2232,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if err != nil {
 				return nil, err
 			}
-			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			// R44/K83 step A: see the sibling call in the single-relation
@@ -6494,6 +6498,9 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	schema := make(Schema, nCols)
 	for i := 0; i < nCols; i++ {
 		name := fmt.Sprintf("column%d", i+1)
+		if err := castValuesColumn(cat, planRows, i); err != nil {
+			return nil, err
+		}
 		typ := resolveValuesColumnType(planRows, i)
 		typ, err := coerceValuesColumn(planRows, i, typ)
 		if err != nil {
@@ -6706,6 +6713,9 @@ func planValuesSubquery(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 		// Type: select_common_type over every row, not just the first —
 		// `(VALUES ('2015-01-02'), ('2015-04-01'::date))` must resolve to date
 		// whichever row carries the cast. M0134-0156.
+		if err := castValuesColumn(cat, planRows, i); err != nil {
+			return nil, rangeBinding{}, err
+		}
 		typ := resolveValuesColumnType(planRows, i)
 		typ, err := coerceValuesColumn(planRows, i, typ)
 		if err != nil {
@@ -7956,6 +7966,19 @@ func userRoutineColumnSchema(cat catalog.Catalog, r *catalog.Routine, alias stri
 // are supported.
 func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
+	if userCasts(cat) != nil && len(tf.RowsFuncs) == 0 {
+		ctx := &resolveContext{cat: cat}
+		if lateralCtx != nil {
+			ctx = lateralCtx
+		}
+		args, err := castCallArgs(cat, tf.Pos(), parser.ObjectName{Schema: rv.Schema, Name: tf.Name}, tf.Args, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) })
+		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		cp := *tf
+		cp.Args = args
+		tf, rv.TableFunc = &cp, &cp
+	}
 	deduceFuncArgs(cat, tf, lateralCtx)
 	// ROWS FROM(func1, func2, ...) [WITH ORDINALITY]
 	if len(tf.RowsFuncs) > 0 {
@@ -9186,7 +9209,7 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, paren
 		if onErr != nil {
 			return nil, onErr
 		}
-		if onErr = coerceToBoolean(&onPred, "JOIN/ON"); onErr != nil {
+		if onErr = coerceToBoolean(cat, &onPred, "JOIN/ON"); onErr != nil {
 			return nil, onErr
 		}
 		// M0145-0017 step 1: census sublinks sitting in an explicit join's ON
@@ -9892,6 +9915,15 @@ func resolveWindowFrame(fr *parser.WindowFrame, inputCtx *resolveContext, agg *a
 }
 
 func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggregateSurface) (WindowFunc, error) {
+	if userCasts(inputCtx.cat) != nil {
+		args, err := castCallArgs(inputCtx.cat, fc.Pos(), fc.Name, fc.Args, func(e parser.Expr) (Expr, error) { return resolveExprForWindowInput(e, inputCtx, agg) })
+		if err != nil {
+			return WindowFunc{}, err
+		}
+		cp := *fc
+		cp.Args = args
+		fc = &cp
+	}
 	name := strings.ToLower(fc.Name.Name)
 	switch name {
 	case "row_number", "rank", "dense_rank":
@@ -9927,6 +9959,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if fc.Filter != nil {
 			var ferr error
 			filterExpr, ferr = resolveExprForWindowInput(fc.Filter, inputCtx, agg)
+			if ferr == nil {
+				ferr = coerceToBoolean(inputCtx.cat, &filterExpr, "FILTER")
+			}
 			if ferr != nil {
 				return WindowFunc{}, ferr
 			}
@@ -10022,6 +10057,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if fc.Filter != nil {
 			var ferr error
 			filterExpr, ferr = resolveExprForWindowInput(fc.Filter, inputCtx, agg)
+			if ferr == nil {
+				ferr = coerceToBoolean(inputCtx.cat, &filterExpr, "FILTER")
+			}
 			if ferr != nil {
 				return WindowFunc{}, ferr
 			}
@@ -10918,7 +10956,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if err = coerceToBoolean(&having, "HAVING"); err != nil {
+		if err = coerceToBoolean(cat, &having, "HAVING"); err != nil {
 			return nil, nil, nil, nil, err
 		}
 	}
@@ -11184,6 +11222,9 @@ func (agg *aggregateSurface) columnName(col *ColumnRef) string {
 
 func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, error) {
 	n, err := resolveExprAfterAggregateNode(e, agg)
+	if err == nil {
+		n, err = castNode(agg.cat, n)
+	}
 	if err == nil && agg.input != nil {
 		deduceParams(agg.input.cat, e, n)
 	}
@@ -11476,7 +11517,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		typeName := strings.ToLower(x.Type.Name)
 		typmod := encodeTypmod(typeName, x.Typmods)
-		return &CastExpr{pos: x.Pos(), Operand: operand, TargetType: typeName, SourceType: exprType(operand).Name, Typmod: typmod, Explicit: true}, nil
+		return resolveCast(agg.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.FuncCall:
 		if x.Over != nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "window functions must be planned via WindowAgg"}
@@ -11683,6 +11724,14 @@ func resolveExprForWindowInput(e parser.Expr, inputCtx *resolveContext, agg *agg
 }
 
 func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
+	n, err := resolveExprAfterWindowNode(e, win)
+	if err != nil {
+		return nil, err
+	}
+	return castNode(win.input.cat, n)
+}
+
+func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error) {
 	if !parserExprHasWindowFunc(e) {
 		return resolveExprForWindowInput(e, win.input, win.agg)
 	}
@@ -11759,7 +11808,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		}
 		typeName := strings.ToLower(x.Type.Name)
 		typmod := encodeTypmod(typeName, x.Typmods)
-		return &CastExpr{pos: x.Pos(), Operand: operand, TargetType: typeName, SourceType: exprType(operand).Name, Typmod: typmod, Explicit: true}, nil
+		return resolveCast(win.input.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.ExtractExpr:
 		src, err := resolveExprAfterWindow(x.Source, win)
 		if err != nil {
@@ -11781,7 +11830,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 				return nil, err
 			}
 			if x.Operand == nil {
-				if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
+				if err := coerceToBoolean(win.input.cat, &when, "CASE/WHEN"); err != nil {
 					return nil, err
 				}
 			}
@@ -12329,6 +12378,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		}
 		var ferr error
 		filterExpr, ferr = resolveExpr(fc.Filter, inputCtx)
+		if ferr == nil {
+			ferr = coerceToBoolean(cat, &filterExpr, "FILTER")
+		}
 		if ferr != nil {
 			return AggregateCall{}, ferr
 		}
@@ -12429,6 +12481,11 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	if len(fc.Args) >= 2 {
 		argExpr2, err = resolveExpr(fc.Args[1], inputCtx)
 		if err != nil {
+			return AggregateCall{}, err
+		}
+	}
+	if len(fc.Args) < 3 && len(fc.WithinGroup) == 0 {
+		if err := castAggregateArgs(cat, fc.Pos(), fc.Name, &argExpr, &argExpr2); err != nil {
 			return AggregateCall{}, err
 		}
 	}
@@ -13700,7 +13757,7 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 		if err != nil {
 			return nil, SchemaColumn{}, false, err
 		}
-		if err = coerceToBoolean(&wherePred, "WHERE"); err != nil {
+		if err = coerceToBoolean(cat, &wherePred, "WHERE"); err != nil {
 			return nil, SchemaColumn{}, false, err
 		}
 		walkExprTree(wherePred, func(e Expr) {
@@ -16531,7 +16588,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			if pred, err = foldQualConstants(pred, cat); err != nil {
@@ -16614,7 +16671,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			if pred, err = foldQualConstants(pred, cat); err != nil {
@@ -16721,7 +16778,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			if pred, err = foldQualConstants(pred, cat); err != nil {
@@ -16796,7 +16853,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			if pred, err = foldQualConstants(pred, cat); err != nil {
@@ -16921,7 +16978,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if err != nil {
 		return nil, err
 	}
-	if err = coerceToBoolean(&onExpr, "JOIN/ON"); err != nil {
+	if err = coerceToBoolean(cat, &onExpr, "JOIN/ON"); err != nil {
 		return nil, err
 	}
 
@@ -17445,7 +17502,14 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// expression, not what it folds to: `case when true then vc end` is
 	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
 	// operand's name. M0149-0001h1a41.
-	if callsRoutine(t.Expr) { // e may be its body
+	_, called := t.Expr.(*parser.CastExpr) // by a user's cast
+	if called {
+		_, cast := e.(*CastExpr)
+		_, typed := e.(*TypedStringLit)
+		_, interval := e.(*IntervalLit)
+		called = !cast && !typed && !interval
+	}
+	if called || callsRoutine(t.Expr) { // e may be its body
 		return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
 	}
 	switch t.Expr.(type) {
@@ -18159,6 +18223,8 @@ func ExprType(e Expr) catalog.Type { return exprType(e) }
 
 func exprType(e Expr) catalog.Type {
 	switch x := e.(type) {
+	case *CaseTestExpr:
+		return x.Type
 	case *ColumnRef:
 		return x.Type
 	case *ParamRef:
@@ -20144,7 +20210,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		if x.Operand == nil {
-			if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
+			if err := coerceToBoolean(ctx.cat, &when, "CASE/WHEN"); err != nil {
 				return nil, err
 			}
 		}
@@ -20188,7 +20254,7 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 			return nil, err
 		}
 		if x.Operand == nil {
-			if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
+			if err := coerceToBoolean(agg.cat, &when, "CASE/WHEN"); err != nil {
 				return nil, err
 			}
 		}
@@ -20237,6 +20303,9 @@ func castTargetTakesStringLiteral(typeName string) bool {
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	n, err := resolveExprNode(e, ctx)
+	if err == nil {
+		n, err = castNode(ctx.cat, n)
+	}
 	if err == nil {
 		deduceParams(ctx.cat, e, n)
 	}
@@ -20559,7 +20628,6 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		typeName := strings.ToLower(x.Type.Name)
-		srcType := exprType(operand).Name
 		typmod := encodeTypmod(typeName, x.Typmods)
 		// R34 / K45: a cast whose operand is an UNTYPED string literal is
 		// resolved to a typed literal here, not left as a runtime cast.
@@ -20600,7 +20668,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				return &TypedStringLit{pos: lit.Pos(), Type: typeName, Value: lit.Value}, nil
 			}
 		}
-		return &CastExpr{pos: x.Pos(), Operand: operand, TargetType: typeName, SourceType: srcType, Typmod: typmod, Explicit: true}, nil
+		return resolveCast(ctx.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.IsNullExpr:
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {

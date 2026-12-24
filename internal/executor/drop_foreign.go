@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
@@ -262,6 +263,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
+			views := viewsUsing(d.ctx, d.im, d.dbOid, func(v *catalog.Table, u optimizer.Uses) bool { return slices.Contains(u.Routines, r.OID) },
+				func(def string) bool { return mayCall(d.im, d.dbOid, def, r) })
+			for _, v := range views {
+				out = append(out, d.dropTableObject(o, v))
+			}
 			for _, c := range d.im.ListCasts(d.dbOid) {
 				if c.FuncOID == r.OID {
 					out = append(out, &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
@@ -280,7 +286,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 // dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger or a cast calls. The function itself is left to the caller.
+// wrapper's handler or validator, or that a trigger, a cast or a view calls. The function itself is left to the caller.
 func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
@@ -288,7 +294,7 @@ func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBeha
 	}
 	fn := d.dropFunctionObject(o, r)
 	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { 
-		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != pgCastClassOID
+		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != pgCastClassOID && dep.class != depClassClass
 	})
 	if len(wrappers) == 0 {
 		return nil

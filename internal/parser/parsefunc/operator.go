@@ -85,7 +85,7 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		Fail("its operand types or function")
 	}
 	if oid < FirstGenbkiObjectID {
-		return &Operator{Builtin: true}, nil
+		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
 	p := c.Proc(o.Code)

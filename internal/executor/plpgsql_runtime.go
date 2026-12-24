@@ -204,7 +204,7 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
 	if d.Default != nil {
 		var err error
-		if value, err = evalPLpgSQLAssigned(d.Default, typ, f, ctx); err != nil {
+		if value, err = evalPLpgSQLAssigned(d.Default, typ, f, ctx, true); err != nil {
 			return typ, value, err
 		}
 	}
@@ -1055,6 +1055,11 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if !gotRow {
 			return NullDatum, nil // the query's coercions had no row to act on
 		}
+		if cols := op.Schema(); len(cols) > 0 {
+			if out, _, err = userCast(child, out, cols[0].Type, r.ReturnType, parsefunc.CoerceAssignment); err != nil {
+				return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			}
+		}
 		coerced, err := coerceDatumToType(ctx, out, normalizeCatalogType(r.ReturnType), pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
@@ -1088,6 +1093,11 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 	}
 	if n == 0 || len(sch) != n {
 		return false
+	}
+	if n == 1 {
+		if _, user, _ := optimizer.CastOfValue(ctxPlanCatalog(ctx), sch[0].Type, r.ReturnType.Name, nil, parsefunc.CoerceAssignment); user {
+			return false
+		}
 	}
 	return n > 1 || !strings.EqualFold(sch[0].Type.Name, r.ReturnType.Name)
 }
@@ -1337,7 +1347,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NewStringDatum(text))
 				continue
 			}
-			coerced, err := coerceDatumToType(ctx, row[0].MaterializeArena(), retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+			value, _, err := userCast(child, row[0].MaterializeArena(), op.Schema()[0].Type, r.ReturnType, parsefunc.CoerceAssignment)
+			if err != nil {
+				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			}
+			coerced, err := coerceDatumToType(ctx, value, retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 			if err != nil {
 				return nil, err
 			}
@@ -1746,7 +1760,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", varName, fieldSpec)}
 			}
 			typ := declaredFieldType(fields[fieldIdx])
-			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx)
+			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx, false)
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -1773,7 +1787,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
-		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -1836,7 +1850,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		// Evaluate new value.
 		elem := elemType(frame.types[idx])
-		newVal, err := evalPLpgSQLAssigned(s.Value, elem, frame, ctx)
+		newVal, err := evalPLpgSQLAssigned(s.Value, elem, frame, ctx, false)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -1874,7 +1888,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.IfStmt:
-		cond, err := evalPLpgSQLExpr(s.Cond, frame, ctx)
+		cond, err := evalPLpgSQLCond(s.Cond, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -1882,7 +1896,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return executePLpgSQLStmtList(s.Then, r, frame, ctx)
 		}
 		for _, elsif := range s.Elsifs {
-			cond, err := evalPLpgSQLExpr(elsif.Cond, frame, ctx)
+			cond, err := evalPLpgSQLCond(elsif.Cond, frame, ctx)
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -1914,7 +1928,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.WhileStmt:
 		for {
-			cond, err := evalPLpgSQLExpr(s.Cond, frame, ctx)
+			cond, err := evalPLpgSQLCond(s.Cond, frame, ctx)
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -2079,7 +2093,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ExitStmt:
 		if s.Cond != nil {
-			cond, err := evalPLpgSQLExpr(s.Cond, frame, ctx)
+			cond, err := evalPLpgSQLCond(s.Cond, frame, ctx)
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -2091,7 +2105,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ContinueStmt:
 		if s.Cond != nil {
-			cond, err := evalPLpgSQLExpr(s.Cond, frame, ctx)
+			cond, err := evalPLpgSQLCond(s.Cond, frame, ctx)
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -2145,7 +2159,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "42804", Pos: s.Pos(),
 				Message: "RETURN cannot have a parameter in function with OUT parameters"}
 		}
-		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2173,7 +2187,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, nil
 		}
-		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2946,34 +2960,34 @@ func wrapNeedsSQL(ee *ExecError) error {
 // §Design step 3. The caller binds the frame's variables into e first
 // (bindPlpgsqlFrameVarsInExpr, M0146-0072); evalScalarSubquery's caller
 // does the same for sq.
-func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
+func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, catalog.Type, error) {
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
 	plan, err := planNested(ctx, stmt)
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	op, err := buildStatementScoped(plan)
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	if err := op.Open(ctx); err != nil {
 		op.Close()
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	defer op.Close()
 	slot, nerr := op.Next()
 	if nerr != nil && nerr != EOF {
-		return Datum{}, nerr
+		return Datum{}, catalog.Type{}, nerr
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, nil
+		return Datum{}, catalog.Type{}, nil
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, nil
+		return Datum{}, catalog.Type{}, nil
 	}
 	d := row[0].MaterializeArena()
 	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
@@ -2982,21 +2996,33 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 		if t := canonicalNumberType(out[0].Type.Name); t == "float8" || t == "float4" {
 			if text := d.StringValue(); strings.Trim(text, "-.0123456789") == "" {
 				if m, scale, err := parseNumeric(text); err == nil && m.Sign() != 0 {
-					return newNumeric(m, int(scale)), nil
+					return newNumeric(m, int(scale)), out[0].Type, nil
 				}
 			}
 		}
 	}
-	return d, nil
+	var t catalog.Type
+	if out := plan.Output(); len(out) > 0 {
+		t = out[0].Type
+	}
+	return d, t, nil
 }
 
 // evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A cast that
 // depends on the type of the value, which plpgsqlAssignCoerce does not know, is
-// done here: to text, and between date and time types.
-func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
-	v, err := evalPLpgSQLExpr(e, frame, ctx)
+// done here: one of a user, to text, and between date and time types. whole is false
+// for a field or an element.
+func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context, whole bool) (Datum, error) {
+	frame.bindCatalog(ctx)
+	casts := frame != nil && optimizer.HasUserCasts(frame.cat)
+	v, from, err := evalPLpgSQLTyped(e, frame, ctx, casts)
 	if err != nil {
 		return v, err
+	}
+	if casts && !(whole && takesRowByFields(ctx, typ)) {
+		if out, done, err := userCast(ctx, v, from, typ, parsefunc.CoerceAssignment); done || err != nil {
+			return out, err
+		}
 	}
 	if v.Kind == KindString {
 		return assignNested(e, v, typ, frame, ctx)
@@ -3058,6 +3084,21 @@ func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
 }
 
 func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	v, _, err := evalPLpgSQLTyped(e, frame, ctx, false)
+	return v, err
+}
+
+// evalPLpgSQLCond is exec_eval_boolean.
+func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	frame.bindCatalog(ctx)
+	if frame == nil || !optimizer.HasUserCasts(frame.cat) {
+		return evalPLpgSQLExpr(e, frame, ctx)
+	}
+	return evalPLpgSQLAssigned(e, catalog.Type{Name: "bool"}, frame, ctx, true)
+}
+
+// evalPLpgSQLTyped also returns the type of the value, if typed is set.
+func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bool) (d Datum, t catalog.Type, err error) {
 	// A top-level scalar subquery (`x := (SELECT ...)`) cannot be lowered to a
 	// planner.Expr — it must be planned and executed against the live catalog to
 	// produce its single value. PL/pgSQL treats `(SELECT ...)` in a scalar
@@ -3084,59 +3125,66 @@ func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 		if errors.Is(err, errPLpgSQLExprNeedsSQL) {
 			return evalExprViaSQL(bindPlpgsqlFrameVarsInExpr(e, frame), ctx)
 		}
-		return Datum{}, err
+		return Datum{}, t, err
 	}
-	d, err := evalExpr(pe, frame.values, ctx)
+	d, err = evalExpr(pe, frame.values, ctx)
 	if err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 			ee.Pos = e.Pos()
 		}
-		return Datum{}, err
+		return Datum{}, t, err
 	}
-	return d, nil
+	if typed {
+		t = optimizer.ExprType(pe)
+	}
+	return d, t, nil
 }
 
 // evalScalarSubquery plans and executes a scalar subquery from a PL/pgSQL
 // expression, returning the first column of the first row (NULL Datum when the
 // query produces no rows, matching PostgreSQL's scalar-subquery semantics). An
 // error is raised if the subquery returns more than one row. M0118-0008.
-func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
+func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.Type, error) {
 	if sq.Inner == nil {
-		return Datum{}, &ExecError{Code: "42601", Pos: sq.Pos(), Message: "empty subquery in PL/pgSQL expression"}
+		return Datum{}, catalog.Type{}, &ExecError{Code: "42601", Pos: sq.Pos(), Message: "empty subquery in PL/pgSQL expression"}
 	}
 	plan, err := planNested(ctx, sq.Inner)
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	op, err := buildStatementScoped(plan)
 	if err != nil {
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	if err := op.Open(ctx); err != nil {
 		op.Close()
-		return Datum{}, err
+		return Datum{}, catalog.Type{}, err
 	}
 	defer op.Close()
 	slot, nerr := op.Next()
 	if nerr != nil && nerr != EOF {
-		return Datum{}, nerr
+		return Datum{}, catalog.Type{}, nerr
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, nil
+		return Datum{}, catalog.Type{}, nil
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, nil
+		return Datum{}, catalog.Type{}, nil
 	}
 	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
 	if s2, e2 := op.Next(); e2 == nil && s2 != nil {
-		return Datum{}, &ExecError{Code: "21000", Pos: sq.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+		return Datum{}, catalog.Type{}, &ExecError{Code: "21000", Pos: sq.Pos(), Message: "more than one row returned by a subquery used as an expression"}
 	} else if e2 != nil && e2 != EOF {
-		return Datum{}, e2
+		return Datum{}, catalog.Type{}, e2
 	}
-	return result, nil
+	var t catalog.Type
+	if out := plan.Output(); len(out) > 0 {
+		t = out[0].Type
+	}
+	return result, t, nil
 }
 
 // expandRecordStar expands `rec.*` inside a ROW constructor into the
@@ -3200,6 +3248,17 @@ func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
 }
 
 func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error) {
+	n, err := lowerPLpgSQLNode(e, frame)
+	if err != nil || frame == nil || !optimizer.HasUserCasts(frame.cat) {
+		return n, err
+	}
+	if n, err = optimizer.ApplyUserCasts(frame.cat, n); err != nil {
+		return nil, planErrorAsExec(err)
+	}
+	return n, nil
+}
+
+func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error) {
 	switch x := e.(type) {
 	case *parser.IntegerConst:
 		return &optimizer.IntegerConst{Value: x.Value}, nil
@@ -3289,6 +3348,17 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			if _, isComposite := frame.compositeVarFields[strings.ToLower(cr.Column)]; isComposite {
 				return lowerPLpgSQLExpr(&parser.ColumnRef{Table: cr.Column, Column: x.Field}, frame)
 			}
+		}
+		if frame != nil && frame.cat != nil {
+			arg, err := lowerPLpgSQLExpr(x.Arg, frame)
+			if err != nil {
+				return nil, err
+			}
+			field, err := optimizer.SelectField(frame.cat, x, arg)
+			if err != nil {
+				return nil, planErrorAsExec(err)
+			}
+			return field, nil
 		}
 		return nil, &ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)}
 	case *parser.ColumnRef:

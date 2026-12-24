@@ -627,6 +627,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			err = fastIntOverflow(&ExprNode{payload: [40]byte{1: negationOverflow(x)}}, &result)
 		}
 		return result, err
+	case *optimizer.CaseTestExpr:
+		return ctx.caseTest, nil
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
@@ -20408,6 +20410,9 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 }
 
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	if x.Elem != nil {
+		return evalArrayCoerce(ctx, x, v)
+	}
 	if x.Assigned != nil {
 		return evalAssignment(ctx, x, v)
 	}

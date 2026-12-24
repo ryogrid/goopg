@@ -66,6 +66,10 @@ type planState struct {
 	// viewOwner is the role whose privileges apply to the tables of the view
 	// body being planned (checkAsUser); viewOwnerSet is false outside a view
 	// and in a security_invoker view.
+	// noCasts says that userCasts has found the catalog without casts of users.
+	noCasts bool
+	// uses records what the statement itself, not the views in it, calls (UsesOf).
+	uses         *Uses
 	viewOwner    uint32
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.

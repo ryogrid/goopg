@@ -19640,6 +19640,13 @@ func (c *InMemory) DropCast(source, target string, dbOid ...uint32) bool {
 	return false
 }
 
+// HasCasts reports whether there is a user cast in any database.
+func (c *InMemory) HasCasts() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.casts) > 0
+}
+
 // ListCasts returns the user casts of a database sorted by OID.
 func (c *InMemory) ListCasts(dbOid ...uint32) []*Cast {
 	c.mu.RLock()

@@ -522,6 +522,9 @@ func castTypmod(typ uint32, m int64) int32 {
 }
 
 func (r *resolver) cast(x *optimizer.CastExpr) Node {
+	if x.Elem != nil {
+		parsefunc.Fail("array cast that calls a user's function")
+	}
 	name := x.TargetType
 	isArray := strings.HasSuffix(name, "[]")
 	elemName := strings.TrimSuffix(name, "[]")

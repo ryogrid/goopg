@@ -1143,7 +1143,7 @@ func exprFoldable(e optimizer.Expr) bool {
 	case *optimizer.UnaryOp:
 		return exprFoldable(x.Operand)
 	case *optimizer.CastExpr:
-		return exprFoldable(x.Operand)
+		return x.Elem == nil && exprFoldable(x.Operand)
 	case *optimizer.IsNullExpr:
 		return exprFoldable(x.Operand)
 	case *optimizer.IsBoolExpr:

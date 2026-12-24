@@ -428,7 +428,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if err != nil {
 			return err
 		}
-		if !isBooleanLike(typ) {
+		if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
 			return analyzeError(s.Having.Pos(), "42804", "HAVING condition must be type boolean")
 		}
 	}
@@ -895,7 +895,7 @@ func analyzeCondition(e parser.Expr, ctx *scope, clause, what string) error {
 	if err != nil {
 		return err
 	}
-	if !isBooleanLike(typ) {
+	if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
 		if c, ok := e.(*parser.IntegerConst); ok && c.Value == int64(int32(c.Value)) {
 			typ.Name = "int4"
 		}
@@ -1434,7 +1434,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
-		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) || userCastFrom(scopeCatalog(ctx), opTyp) {
 			return catalog.Type{Name: "unknown"}, nil
 		}
 		switch x.Op {
@@ -1468,7 +1468,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
-		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) || userCastFrom(scopeCatalog(ctx), leftTyp, rightTyp) {
 			return catalog.Type{Name: "unknown"}, nil // the planner selects one
 		}
 		switch x.Op {
@@ -1739,7 +1739,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
 			}
 			if argTyp.Name == "unknown" {
@@ -1964,7 +1964,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		case "count":
 			retType = catalog.Type{Name: "int8"}
 		case "sum":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
 			}
 			if argTyp.Name == "unknown" {
@@ -1973,7 +1973,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 				retType = argTyp
 			}
 		case "avg":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "avg() argument must be numeric")
 			}
 			switch strings.ToLower(argTyp.Name) {
@@ -3664,6 +3664,20 @@ func userOperatorNamed(cat catalog.Catalog, op parser.OpCode) bool {
 	return catalog.UserOperatorNamed(cat, op.String())
 }
 
+// userCastFrom reports whether CREATE CAST made a cast from one of the types.
+func userCastFrom(cat catalog.Catalog, types ...catalog.Type) bool {
+	if im := catalog.BaseInMemory(cat); im == nil || !im.HasCasts() {
+		return false
+	}
+	c := parsefunc.NewCatalog(cat)
+	for _, t := range types {
+		if !isUnknownType(t) && c.HasUserCastFrom(c.TypeOID(t)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBooleanLike(t catalog.Type) bool {
 	if isUnknownType(t) {
 		return true
@@ -3890,7 +3904,7 @@ func analyzeCaseExpr(x *parser.CaseExpr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isBooleanLike(whenType) {
+			if !isBooleanLike(whenType) && !userCastFrom(scopeCatalog(ctx), whenType) {
 				return catalog.Type{}, analyzeError(w.When.Pos(), "42804", "CASE WHEN clause must be boolean")
 			}
 		} else {

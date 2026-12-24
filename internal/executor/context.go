@@ -30,6 +30,8 @@ import (
 type Context struct {
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
+	// caseTest is the value of a CaseTestExpr.
+	caseTest Datum
 	// permsChecked says that checkPlanPermissions accepted the running
 	// statement; a plan that did not pass there is checked by its scans.
 	permsChecked bool

@@ -388,6 +388,9 @@ var exprSwitchInventory = map[string]walkerRole{
 	// The operand types of one node; the walk is resolveExpr's, and any other
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
+	"usercast.go:ApplyUserCasts": nonRecursiveClassifier,
+	"usercast.go:castFields":     nonRecursiveClassifier,
+	"usercast.go:castNode":       nonRecursiveClassifier,
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,

@@ -809,7 +809,16 @@ type CastExpr struct {
 	// Assigned is the column that the value is assigned to, else nil. The cast
 	// takes the length and the precision from it, and refuses a longer string.
 	Assigned *catalog.Column
+	// Elem converts one element of an array, which is a CaseTestExpr in it, where a
+	// user's cast does that (ArrayCoerceExpr).
+	Elem Expr
 }
+
+// CaseTestExpr stands for the element that CastExpr.Elem converts.
+type CaseTestExpr struct{ Type catalog.Type }
+
+func (*CaseTestExpr) Pos() int  { return 0 }
+func (*CaseTestExpr) exprNode() {}
 
 func (e *CastExpr) withOperand(operand Expr) *CastExpr {
 	out := *e
@@ -931,6 +940,14 @@ type FuncCall struct {
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
 	Recursive bool
+	// Cast is set for the call of a cast's function (funcformat).
+	Cast *CastForm
+}
+
+// CastForm is how a cast that calls a function is written.
+type CastForm struct {
+	TargetType string
+	Explicit   bool // else it is not shown
 }
 
 // withArgs returns the same call of other arguments.

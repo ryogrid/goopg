@@ -404,8 +404,12 @@ WHERE c.oid >= 16384 AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
 - **Casts** from or to composite types and enums were stored as casts from or to
   `text`. `SELECT oid, castsource::regtype, casttarget::regtype, castfunc::regprocedure
   FROM pg_cast WHERE oid >= 16384;` shows them; drop each as it is listed, for example
-  `DROP CAST (text AS text);`, and create it again. A cast with a function is stored
-  and dumped, but the function is not called.
+  `DROP CAST (text AS text);`, and create it again.
+  The function of a cast is called now; before, the value was converted by its text,
+  which gave an error or the unchanged value. Check rows written through such casts
+  (`INSERT`, `UPDATE`, `x::t`). An implicit cast also takes part in the choice of
+  operators and functions, as in PostgreSQL. A value of one composite type is no longer
+  accepted for another one without a cast between them (42804, 42846).
 - `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
   `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
 - Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read

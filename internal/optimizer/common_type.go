@@ -179,6 +179,9 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 // exprStartPos is exprLocation for a cast, which reports its operand's start.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
+		if _, row := anonymousRowElems(c.Operand); row {
+			return c.pos
+		}
 		return exprStartPos(c.Operand)
 	}
 	return e.Pos()

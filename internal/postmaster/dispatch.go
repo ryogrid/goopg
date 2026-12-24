@@ -2873,6 +2873,15 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 			Detail:  fmt.Sprintf("Expected %d parameters but got %d.", len(def.paramTypes), len(es.Params))}
 	}
 	params, err := evalExecuteParams(es.Params)
+	for i := range min(len(es.Params), len(def.paramTypes)) {
+		v, done, err := executor.EvalWithUserCast(ectx, es.Params[i], def.paramTypes[i])
+		if err != nil {
+			return nil, err
+		}
+		if done && i < len(params) {
+			params[i] = v
+		}
+	}
 	for i := 0; err == nil && i < min(len(params), len(def.paramTypes)); i++ {
 		if target := strings.ToLower(def.paramTypes[i]); execParamTypeIncompatible(params[i], target) {
 			return nil, &executor.ExecError{Code: "42804",

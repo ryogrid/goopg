@@ -22371,6 +22371,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+				if err := viewsKeepCast(o.ctx, im, c); err != nil {
+					return err
+				}
 				return dropCast(o.ctx, im, c)
 			}
 		}
