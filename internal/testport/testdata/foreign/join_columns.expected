@@ -247,3 +247,10 @@ BEGIN
 
 DELETE 2
 ROLLBACK
+-- A subquery in a condition that is sent as a parameter has scans to plan, too.
+select t1.id from fjc_p1 t1 where (select count(*) from fjc_p1 t5, lateral (select count(*) as k from fjc_p1 t7 where t5.id is null) t6) = t1.id;
+ id 
+----
+  3
+(1 row)
+

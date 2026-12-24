@@ -36,3 +36,5 @@ begin; update fjc_p1 t1 set s = u from (select t3.id as k, count(*) as m, max(t3
 begin; delete from fjc_p t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;
 begin; update fjc_p t1 set w = 9 from fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.*, t2.id; rollback;
 begin; delete from fjc_p1 t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;
+-- A subquery in a condition that is sent as a parameter has scans to plan, too.
+select t1.id from fjc_p1 t1 where (select count(*) from fjc_p1 t5, lateral (select count(*) as k from fjc_p1 t7 where t5.id is null) t6) = t1.id;
