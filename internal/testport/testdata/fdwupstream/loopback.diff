@@ -2187,30 +2187,6 @@
                 Output: t1_2.a, t1_2.*, t1_2.b
                 Remote SQL: SELECT a, b, c FROM public.pagg_tab_p3 ORDER BY a ASC NULLS LAST
  (23 rows)
-#### 3838 cteorder
-# WITH t AS (
-# 	INSERT INTO ltable VALUES ('AAA', 42), ('BBB', 42) RETURNING *
-# )
-# INSERT INTO ftable SELECT * FROM t;
- NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
--NOTICE:  ftable_rowcount_trigger: there are 1 rows in ftable
-+NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
-#### 3847 cteorder
-# WITH t AS (
-# 	UPDATE ltable SET b = b + 100 RETURNING *
-# )
-# INSERT INTO ftable SELECT * FROM t;
- NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
--NOTICE:  ftable_rowcount_trigger: there are 1 rows in ftable
-+NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
-#### 3856 cteorder
-# WITH t AS (
-# 	DELETE FROM ltable RETURNING *
-# )
-# INSERT INTO ftable SELECT * FROM t;
- NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
--NOTICE:  ftable_rowcount_trigger: there are 1 rows in ftable
-+NOTICE:  ftable_rowcount_trigger: there are 0 rows in ftable
 #### 3980 rtindex,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;

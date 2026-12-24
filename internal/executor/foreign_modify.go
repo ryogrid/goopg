@@ -350,6 +350,7 @@ type foreignInsertOp struct {
 	foreignModify
 	plan    *optimizer.Insert
 	pending []Row
+	queued  bool // execPendingInserts knows it
 }
 
 func (o *foreignInsertOp) Open(ctx *Context) error { return o.open(ctx, "INSERT") }
@@ -402,11 +403,19 @@ func (o *foreignInsertOp) insertRows() error {
 			return err
 		}
 		// The row waits in the queue, or for the triggers, longer than the slot.
-		o.pending = append(o.pending, cloneRowOwned(row))
-		if len(o.pending) >= batch {
+		row = cloneRowOwned(row)
+		if batch > 1 && len(o.pending) == batch {
 			if err := o.flush(); err != nil {
 				return err
 			}
+		}
+		o.pending = append(o.pending, row)
+		if batch <= 1 {
+			if err := o.flush(); err != nil {
+				return err
+			}
+		} else if !o.queued {
+			o.queued = queueInserts(o.ctx, func() error { o.queued = false; return o.flush() })
 		}
 	}
 	return o.flush()
