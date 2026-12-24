@@ -413,7 +413,7 @@ func (o *ddlOp) shellResultType(t parser.ColumnType, lang string) error {
 		return nil
 	}
 	o.ctx.AddNoticeFields("42704", fmt.Sprintf("type \"%s\" is not yet defined", t.Name), "Creating a shell type definition.", "")
-	return o.makeShellType(name)
+	return o.createMemberType(name.Name, o.makeShellType(name))
 }
 
 func (o *ddlOp) noticeShellArguments(args []parser.FunctionArg) {

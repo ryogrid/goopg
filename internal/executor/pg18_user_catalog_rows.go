@@ -909,6 +909,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// DU-002 slice 373.
 	compositeOID := uint32(0)
 	compositeArrayOID := uint32(0)
+	var baseType *catalog.BaseType
 	if cat != nil && typOID == catalog.OIDText && enumOID == 0 && enumArrayOID == 0 {
 		var ct *catalog.CompositeType
 		if oid := col.Type.RowTypeOID; oid != 0 {
@@ -921,6 +922,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 				typOID = ct.OID
 				compositeOID = ct.OID
 			}
+			baseType = ct.Base
 		}
 	}
 	// A column whose declared type is a user-defined DOMAIN is stored with its
@@ -1049,6 +1051,15 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// COLLATE clause may set (DefineDomain domaincoll; heap.c copies
 		// typcollation into attcollation). M0110-0001e1.
 		attrs.TypCollation = domainCollation(colDomain, attrs)
+	case baseType != nil:
+		// The heap has the text of the value, whatever length the type declares.
+		attrs = userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x', TypCollation: baseType.Collation}
+		if baseType.Align == 'd' {
+			attrs.TypAlign = 'd'
+		}
+		if baseType.Len == -1 && compositeArrayOID == 0 {
+			attrs.TypStorage = baseType.Storage
+		}
 	case compositeOID != 0:
 		// A composite type is a varlena, double-aligned, extended-storage,
 		// non-collatable value (mirrors buildUserPGTypeRowForComposite). The
