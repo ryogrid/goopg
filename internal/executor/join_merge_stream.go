@@ -496,6 +496,8 @@ type mergeJoinStream struct {
 	nullRight Row
 	fillLeft  bool
 	fillRight bool
+	// leftOnly: a semi or anti join emits outer rows as they are.
+	leftOnly bool
 
 	phase int
 
@@ -527,13 +529,15 @@ type mergeJoinStream struct {
 
 func newMergeJoinStream(o *joinOp, leftWidth, rightWidth int,
 	left, right *mergeSortedSource) *mergeJoinStream {
+	semi, anti := o.plan.Type == optimizer.JoinTypeSemi, o.plan.Type == optimizer.JoinTypeAnti
 	return &mergeJoinStream{
+		leftOnly:  semi || anti,
 		o:         o,
 		left:      left,
 		right:     right,
 		nullLeft:  nullRow(leftWidth),
 		nullRight: nullRow(rightWidth),
-		fillLeft:  o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull,
+		fillLeft:  o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull || anti,
 		fillRight: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
 	}
 }
@@ -577,6 +581,14 @@ func (m *mergeJoinStream) next() (Row, error) {
 			return row, nil
 		}
 	}
+}
+
+// unmatchedLeft is MJFillOuter.
+func (m *mergeJoinStream) unmatchedLeft() Row {
+	if m.leftOnly {
+		return m.lr.row
+	}
+	return concatRows(m.lr.row, m.nullRight)
 }
 
 // loadLeft / loadRight keep the one-tuple-per-side lookahead filled.
@@ -636,7 +648,7 @@ func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 	case cmp < 0:
 		m.haveL = false
 		if m.fillLeft {
-			return concatRows(m.lr.row, m.nullRight), true, nil
+			return m.unmatchedLeft(), true, nil
 		}
 		return nil, false, nil
 	case cmp > 0:
@@ -681,8 +693,12 @@ func (m *mergeJoinStream) bufferGroup() error {
 		if cmp != 0 {
 			break
 		}
-		if err := m.appendGroupRow(m.rr.row, limit); err != nil {
-			return err
+		// The first match decides, so a semi or anti join without another
+		// condition needs one row of the group.
+		if !m.leftOnly || m.o.mergeResidual != nil || m.groupCount == 0 {
+			if err := m.appendGroupRow(m.rr.row, limit); err != nil {
+				return err
+			}
 		}
 		m.haveR = false
 	}
@@ -773,7 +789,10 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		}
 		i := m.groupIdx
 		m.groupIdx++
-		joined := concatRows(m.lr.row, g)
+		var joined Row
+		if !m.leftOnly || m.o.mergeResidual != nil {
+			joined = concatRows(m.lr.row, g)
+		}
 		ok, err := m.o.mergeResidualMatch(joined)
 		if err != nil {
 			return nil, false, err
@@ -782,6 +801,10 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 			return nil, false, nil
 		}
 		m.leftMatched = true
+		if m.leftOnly {
+			m.groupIdx = m.groupCount // one match decides
+			return m.lr.row, !m.fillLeft, nil
+		}
 		if m.fillRight {
 			m.groupMatched[i] = true
 		}
@@ -796,7 +819,7 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 	if !m.leftMatched && m.fillLeft {
 		// The key matched but the residual did not, which is still an
 		// UNMATCHED row for outer-join purposes.
-		out = concatRows(m.lr.row, m.nullRight)
+		out = m.unmatchedLeft()
 		emitted = true
 	}
 	if err := m.advanceOuterInGroup(); err != nil {
@@ -899,7 +922,7 @@ func (m *mergeJoinStream) stepTailLeft() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.haveL = false
-	return concatRows(m.lr.row, m.nullRight), true, nil
+	return m.unmatchedLeft(), true, nil
 }
 
 func (m *mergeJoinStream) stepTailRight() (Row, bool, error) {

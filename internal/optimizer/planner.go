@@ -817,7 +817,8 @@ type resolveContext struct {
 	// and for the same reason: the ORDER BY / GROUP BY clauses are not
 	// resolved into SortKeys until far below the search. Empty in every
 	// context that is not a top-level FROM clause.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,

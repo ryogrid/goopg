@@ -294,7 +294,7 @@ func TestForeignScanLifecycle(t *testing.T) {
 	events("SELECT id FROM a WHERE 1/(id-3) > 5", "pq: division by zero (22012)", "begin(a) end(a)")
 	f.failAt["a"] = 2
 	events("SELECT * FROM a", "pq: connection lost (HV000)", "begin(a) end(a)")
-	events("SELECT a.id FROM b JOIN a ON a.id = b.id ORDER BY 1", "pq: connection lost (HV000)", "begin(a) begin(b) rescan(b) end(a) end(b)")
+	events("SELECT a.id FROM a JOIN b ON a.id = b.id ORDER BY 1", "pq: connection lost (HV000)", "begin(a) begin(b) rescan(b) end(a) end(b)")
 	delete(f.failAt, "a")
 	f.failBegin = "b"
 	events("SELECT * FROM b", "pq: could not connect (08001)", "begin(b)")

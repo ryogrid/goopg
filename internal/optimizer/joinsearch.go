@@ -226,6 +226,9 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// queryPathkeysCut says that the statement wants more than this. What a wrapper
+	// sorts has to be all of it.
+	queryPathkeysCut bool
 	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
 	// members (joinForeignMembers), and memberClauses are the originals of the
 	// clauses that forMembers has copied.

@@ -382,6 +382,15 @@ func searchedCheapestTotalInput(n Node) (Node, *Path) {
 			cc.Child = c
 			return &cc, p
 		}
+	case *Result:
+		if x.OneTimeFilter == nil || !passesColumnsThrough(x) {
+			return nil, nil
+		}
+		if c, p := searchedCheapestTotalInput(x.Child); c != nil {
+			cc := *x
+			cc.Child = c
+			return &cc, p
+		}
 	}
 	return nil, nil
 }
@@ -475,6 +484,15 @@ func searchedCandidateInput(n Node, p *Path) Node {
 			return &cc
 		}
 	case *Sort:
+		if c := searchedCandidateInput(x.Child, p); c != nil {
+			cc := *x
+			cc.Child = c
+			return &cc
+		}
+	case *Result: // create_gating_plan comes after the choice of the path
+		if x.OneTimeFilter == nil || !passesColumnsThrough(x) {
+			return nil
+		}
 		if c := searchedCandidateInput(x.Child, p); c != nil {
 			cc := *x
 			cc.Child = c
