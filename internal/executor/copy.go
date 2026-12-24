@@ -3,10 +3,12 @@ package executor
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -257,8 +259,9 @@ type CopyFromExecutor struct {
 	// column-name header that HEADER asked us to discard.
 	headerPending bool
 	// csvPartial holds a CSV record whose quoted field was cut in half by
-	// the wire layer's split on '\n'.
-	csvPartial []byte
+	// the wire layer's split on '\n'. textPartial is the same for a line of
+	// the text format that ends with a backslash.
+	csvPartial, textPartial []byte
 
 	// binary path state
 	binaryBuf        []byte
@@ -469,6 +472,21 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		return nil, err
 	}
 
+	forceFlags := func(option string) []bool {
+		flags := make([]bool, len(plan.ColumnIndex))
+		for _, o := range plan.Options {
+			for i, col := range plan.ColumnIndex {
+				if strings.EqualFold(o.Name, option) && (o.Star || slices.Contains(o.Cols, cols[col].Name)) {
+					flags[i] = true
+				}
+			}
+		}
+		return flags
+	}
+	if format.csv {
+		format.forceNotNull, format.forceNull = forceFlags("force_not_null"), forceFlags("force_null")
+	}
+
 	c := &CopyFromExecutor{
 		foreign:          foreign,
 		ctx:              ctx,
@@ -496,13 +514,6 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 // Finish at end-of-stream to catch a record left unterminated.
 func (c *CopyFromExecutor) PushLine(line []byte) error {
 	c.lineNo++
-	if c.headerPending {
-		// HEADER on input discards the first line (copyfromparse.c
-		// NextCopyFrom, cstate->cur_lineno == 1 arm). Applies to TEXT
-		// as well as CSV upstream, so it is handled before the split.
-		c.headerPending = false
-		return nil
-	}
 	if c.srcEnc >= 0 {
 		converted, err := mb.DoEncodingConversion(line, c.srcEnc, mb.PG_UTF8, mb.BuiltinLookup)
 		if err != nil {
@@ -510,9 +521,81 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 		}
 		line = converted
 	}
+	if c.headerPending {
+		return c.pushHeader(line)
+	}
 	if c.format.csv {
 		return c.pushCsvLine(line)
 	}
+	if len(c.textPartial) > 0 || endsWithBackslash(line) {
+		c.textPartial = append(c.textPartial, line...)
+		if endsWithBackslash(c.textPartial) {
+			c.textPartial = append(c.textPartial, '\n')
+			c.lineNo-- // cur_lineno counts records
+			return nil
+		}
+		line, c.textPartial = c.textPartial, nil
+	}
+	return c.pushTextRecord(line)
+}
+
+// pushHeader reads the line that HEADER announces. HEADER match compares it with the
+// names of the columns.
+func (c *CopyFromExecutor) pushHeader(line []byte) error {
+	if len(c.csvPartial) > 0 {
+		line = append(append(c.csvPartial, '\n'), line...)
+	}
+	c.line = trimCopyLineCR(line)
+	var fields []copyField
+	var err error
+	if c.format.csv {
+		format := c.format
+		format.forceNotNull, format.forceNull = nil, nil
+		fields, err = parseCopyCsvFields(c.line, format)
+		if errors.Is(err, errCsvIncompleteRecord) {
+			c.csvPartial = slices.Clone(line)
+			c.lineNo--
+			return nil
+		}
+		c.csvPartial = nil
+	} else if c.format.headerMatch {
+		fields, err = splitCopyTextFields(c.line, cmp.Or(c.format.delim, '\t'), c.format.nullStr)
+	}
+	c.headerPending = false
+	if !c.format.headerMatch {
+		return nil
+	}
+	if err != nil {
+		return c.decodeError(err)
+	}
+	bad := func(format string, args ...any) error {
+		return c.atRow(&ExecError{Code: "22P04", Message: fmt.Sprintf(format, args...)})
+	}
+	columns := c.listedColumns()
+	if len(fields) != len(columns) {
+		return bad("wrong number of fields in header line: got %d, expected %d", len(fields), len(columns))
+	}
+	for i, f := range fields {
+		if f.isNull {
+			return bad("column name mismatch in header line field %d: got null value (\"%s\"), expected \"%s\"", i+1, c.format.nullStr, columns[i].Name)
+		}
+		if string(f.bytes) != columns[i].Name {
+			return bad("column name mismatch in header line field %d: got \"%s\", expected \"%s\"", i+1, f.bytes, columns[i].Name)
+		}
+	}
+	return nil
+}
+
+// endsWithBackslash reports whether the end of the line is escaped.
+func endsWithBackslash(line []byte) bool {
+	n := len(line)
+	for n > 0 && line[n-1] == '\\' {
+		n--
+	}
+	return (len(line)-n)%2 == 1
+}
+
+func (c *CopyFromExecutor) pushTextRecord(line []byte) error {
 	c.line = trimCopyLineCR(line)
 	c.lineLen = len(c.line)
 	delim := c.format.delim
@@ -622,6 +705,13 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 func (c *CopyFromExecutor) Finish() error {
 	if err := checkInterrupts(c.ctx); err != nil {
 		return err
+	}
+	if line := c.textPartial; len(line) > 0 {
+		c.textPartial = nil
+		c.lineNo++
+		if err := c.pushTextRecord(line); err != nil {
+			return err
+		}
 	}
 	if c.IsBinary() {
 		if err := c.binaryAtEnd(); err != nil {
@@ -1295,20 +1385,23 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 		return fe.rowsIn, nil
 	}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if bytes.Equal(line, []byte(`\.`)) && !fe.InCsvQuotedField() {
+	reader := bufio.NewReaderSize(f, 1<<16)
+	for {
+		line, rerr := reader.ReadBytes('\n')
+		if rerr != nil && rerr != io.EOF {
+			return fe.rowsIn, &ExecError{Code: "58030", Pos: plan.Pos(),
+				Message: fmt.Sprintf("error reading COPY file: %v", rerr)}
+		}
+		if len(line) == 0 {
+			break
+		}
+		line = bytes.TrimSuffix(line, []byte("\n"))
+		if string(trimCopyLineCR(line)) == `\.` && !fe.InCsvQuotedField() {
 			break
 		}
 		if err := fe.PushLine(line); err != nil {
 			return fe.rowsIn, err
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fe.rowsIn, &ExecError{Code: "58030", Pos: plan.Pos(),
-			Message: fmt.Sprintf("error reading COPY file: %v", err)}
 	}
 	if err := fe.Finish(); err != nil {
 		return fe.rowsIn, err

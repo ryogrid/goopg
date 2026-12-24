@@ -266,7 +266,7 @@ func TestDecodeCopyTextRowEscapes(t *testing.T) {
 		{`\v`, "\x0b"},
 		{`\\`, "\\"},
 		{`\x41`, "A"},
-		{`\X41`, "A"},
+		{`\X41`, "X41"},
 		{`\101`, "A"},
 		{`\1`, "\x01"},
 		{`\q`, "q"},
