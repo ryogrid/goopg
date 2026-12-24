@@ -572,6 +572,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 			return EntryOf(x.Child, i)
 		}
 		if i < len(x.Targets) {
+			if _, ok := x.Targets[i].(*ColumnRef); ok && x.Child == nil {
+				break // a column of the relation that it stands for
+			}
 			return exprEntry(x.Targets[i], x.Child, x)
 		}
 	case *Filter:
