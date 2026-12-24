@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -15,6 +17,10 @@ func WithParamValues(ctx *Context, cat catalog.Catalog) catalog.Catalog {
 	cp, types, params := *sp, sp.ParamTypes, ctx.Params
 	cp.ParamValueOf = func(n int) *catalog.ParamValue {
 		if n < 1 || n > min(len(params), len(types)) || types[n-1].Name == "" || types[n-1].Name == optimizer.UnknownTypeName {
+			return nil
+		}
+		// The value of a polymorphic parameter knows its type, the declaration does not.
+		if name := strings.ToLower(types[n-1].Name); strings.HasPrefix(name, "any") || name == "record" {
 			return nil
 		}
 		if params[n-1].IsNull() {
