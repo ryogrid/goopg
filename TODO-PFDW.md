@@ -342,6 +342,10 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [ ] P14-91 Logical replication with REPLICA IDENTITY FULL: rows with numeric, float, date, time or bytea columns are not found (UPDATE and DELETE skipped with a log line), and a NULL in the old row matches any value, so another row is changed
+- [ ] P14-92 A publisher sends `timestamptz` without a zone; a subscriber in another time zone stores another instant
+- [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
+- [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
