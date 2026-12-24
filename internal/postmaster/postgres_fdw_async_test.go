@@ -16,9 +16,6 @@ const fdwAsyncFile = "testdata/postgres_fdw_async.txt"
 
 // fdwAsyncDiffers is like fdwScanDiffers.
 var fdwAsyncDiffers = differs(map[string][]string{
-	"which of two servers with two cursors each answers first": {
-		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
-	},
 	"cursors are numbered when a scan is opened, which one that is pruned at run time never is": {
 		`SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
 	},

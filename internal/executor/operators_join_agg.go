@@ -937,7 +937,7 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		o.presizeLazyHash(ctx, o.plan.Left, leftWidth, true)
 		o.buildRowsCounted = true
 		err := o.buildLoopLeft(ctx, rightWidth)
-		_ = o.left.Close()
+		closeBuildInput(ctx, o.left, o.plan.Left)
 		if err != nil {
 			o.releaseBatches()
 			return false, err
@@ -974,7 +974,7 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 	o.presizeLazyHash(ctx, o.plan.Right, rightWidth, false)
 	o.buildRowsCounted = true
 	err := o.buildLoopRight(ctx, leftWidth)
-	_ = o.right.Close()
+	closeBuildInput(ctx, o.right, o.plan.Right)
 	if err != nil {
 		o.releaseBatches()
 		return false, err
@@ -2298,6 +2298,15 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 	}
 }
 
+// closeBuildInput frees the read input of a hash table early. One with a foreign
+// scan stays open until the join is closed: the remote cursors are closed in the
+// order of ExecEndHashJoin.
+func closeBuildInput(ctx *Context, input Operator, plan optimizer.Node) {
+	if !optimizer.HasForeignServers(ctx.Catalog) || !optimizer.HasForeignScan(plan) {
+		_ = input.Close()
+	}
+}
+
 func (o *joinOp) Close() error {
 	o.releaseBatches()
 	o.closeMergeStream()
@@ -2332,12 +2341,11 @@ func (o *joinOp) Close() error {
 	o.parallelSweeps = false
 	o.fillSweepReset()
 	o.ctx = nil
-	errL := o.left.Close()
-	errR := o.right.Close()
-	if errL != nil {
-		return errL
+	outer, inner := o.left, o.right
+	if o.plan.BuildLeft {
+		outer, inner = inner, outer // the hashed input is PostgreSQL's inner one
 	}
-	return errR
+	return cmp.Or(outer.Close(), inner.Close())
 }
 
 func (o *joinOp) Schema() optimizer.Schema { return o.schema }
