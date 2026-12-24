@@ -107,6 +107,14 @@ func foreignModifyLabel(t *optimizer.ForeignTarget, label string) string {
 	return label + " " + sqlkeywords.QuoteIdentifier(t.Alias)
 }
 
+// modifyTargetLabel adds the alias of the target to label.
+func modifyTargetLabel(label string, t *catalog.Table, alias string) string {
+	if alias == "" || alias == t.Name {
+		return label
+	}
+	return label + " " + sqlkeywords.QuoteIdentifier(alias)
+}
+
 // foreignTargetOf is the target of a data-modifying node, if it is foreign.
 func foreignTargetOf(n optimizer.Node) *optimizer.ForeignTarget {
 	switch p := n.(type) {

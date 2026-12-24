@@ -329,11 +329,11 @@ type Context struct {
 	// MultiAssignSubqCache caches the result row of a MultiAssignSubqRow
 	// evaluation (tuple SET subquery). Keyed by *planner.MultiAssignSubqRow
 	// pointer (as uintptr). Cleared by the update executor at the start of
-	// each row's SET evaluation so correlated subqueries are re-evaluated
-	// per row while non-correlated ones are evaluated once per row.
+	// each row's SET evaluation. Only for correlated subqueries.
+	MultiAssignSubqCache map[uintptr][]Datum
+
 	// directTargets are the scans below the statement that change a foreign table.
 	directTargets map[*optimizer.ForeignScan]*foreignChangeOp
-	MultiAssignSubqCache map[uintptr][]Datum
 
 	// StatsTarget is the effective `default_statistics_target`
 	// GUC value for the current statement. ANALYZE uses

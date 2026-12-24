@@ -1220,7 +1220,10 @@ type InsertStmt struct {
 	// rung 17.
 	DefaultValues bool
 	Overriding    OverridingKind `dump:"omitempty"`
-	OnConflict    *OnConflictClause
+	// Written is how many columns the rows had before the planner added those
+	// that take their default; 0 if it added none.
+	Written    int `dump:"omitempty"`
+	OnConflict *OnConflictClause
 	Returning     []ResTarget
 	// ReturningOptions are the entries of RETURNING WITH (…).
 	ReturningOptions []ReturningOption `dump:"omitempty"`

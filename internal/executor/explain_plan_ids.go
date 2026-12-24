@@ -202,12 +202,12 @@ func (r *subPlanReg) nestedLevelsInPlanningOrder(nested []optimizer.Node) []opti
 // preprocessRank is the part of the query a node's expressions come from, in
 // the order subquery_planner runs preprocess_expression over them
 // (planner.c): the targetlist first — projections, and the ORDER BY, GROUP
-// BY and window items it carries as resjunk entries — then the jointree's
+// BY and window items it carries as resjunk entries — and RETURNING, then the jointree's
 // quals, then HAVING (a Filter over the aggregate), then LIMIT / OFFSET.
 func preprocessRank(n optimizer.Node) int {
 	switch x := n.(type) {
 	case *optimizer.Project, *optimizer.Result, *optimizer.Sort, *optimizer.IncrementalSort,
-		*optimizer.Aggregate, *optimizer.WindowAgg:
+		*optimizer.Aggregate, *optimizer.WindowAgg, *optimizer.Update, *optimizer.Delete:
 		return 0
 	case *optimizer.Filter:
 		c := x.Child

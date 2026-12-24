@@ -22,6 +22,7 @@ var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\
 // allowedSwallows lists the calls that may drop an error, by "file:function", with the reason.
 var allowedSwallows = map[string]string{
 	"exprnode.go:foldConstant":                    "an expression that fails is not folded and fails when it runs",
+	"explain_targets.go:regclassText":             "text of a constant in EXPLAIN; the call reports it",
 	"operators.go:evalSortKeyValueSlot":           "the whole key is evaluated next and reports it",
 	"operators_lockrows.go:pgClassFilterOID":      "recognizes a shape; the filter itself reports it",
 	"operators_storage.go:pgClassDeleteTargetOID": "recognizes a shape; the filter itself reports it",

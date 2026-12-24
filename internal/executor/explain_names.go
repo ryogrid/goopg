@@ -582,6 +582,9 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	// resolves to the same name it did before the migration. Only suffix
 	// assignment (below) moves to allocation order.
 	for _, e := range found {
+		if _, target := e.node.(*optimizer.Insert); target {
+			continue // RETURNING names it by what it is (TargetColumn)
+		}
 		if e.src != 0 {
 			if _, claimed := nm.bySrc[e.src]; !claimed {
 				nm.bySrc[e.src] = e.rtid
@@ -699,6 +702,11 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 	}
 	nm.seen[rtid] = true
 	cols := map[string]bool{}
+	if in, ok := node.(*optimizer.Insert); ok {
+		for _, c := range in.Table.Columns {
+			cols[c.Name] = true
+		}
+	}
 	ios, _ := node.(*optimizer.IndexOnlyScan)
 	for i, c := range node.Output() {
 		cols[c.Name] = true
@@ -727,8 +735,24 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 // contributes to the range table — its FROM-clause alias when one was
 // written, else the relation's own name, matching what describePlan already
 // prints after `Seq Scan on` / `CTE Scan on`.
+func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) string {
+	if alias == "" && f != nil {
+		alias = f.Alias
+	}
+	if alias == "" {
+		alias = t.Name
+	}
+	return alias
+}
+
 func explainRelBaseName(n optimizer.Node) (string, bool) {
 	switch p := n.(type) {
+	case *optimizer.Insert:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Update:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Delete:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -740,7 +764,7 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Routine.Name), true
+		return p.Routine.Name, true
 	case *optimizer.ForeignScan:
 		if p.Rels != nil {
 			return "", false // its relations have the names
@@ -748,27 +772,27 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Table.Name), true
+		return p.Table.Name, true
 	case *optimizer.SeqScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexOnlyScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.CTEScan:
 		if p.Alias != "" {
@@ -790,7 +814,7 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.SetOp:
 		// An appendrel's parent RTE (Append/MergeAppend apprelids, which
@@ -848,6 +872,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	var rtid int32
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
+		rtid = p.RTID
+	case *optimizer.Insert:
 		rtid = p.RTID
 	case *optimizer.ForeignScan:
 		rtid = p.RTID

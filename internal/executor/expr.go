@@ -11178,14 +11178,44 @@ func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
 // assignment and caches the full result row in ctx.MultiAssignSubqCache keyed
 // by the *MultiAssignSubqRow pointer. The cache is cleared per-row by the
-// update executor before evaluating SET expressions.
+// update executor before evaluating SET expressions; an uncorrelated subquery
+// is evaluated once.
 func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
+	if x.IsNonCorrelated {
+		// An initplan, as an uncorrelated ARRAY sublink.
+		stat := ctx.subPlanStat(x)
+		stat.Calls++
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == x.NCols {
+			stat.CacheHits++
+			return cached, nil
+		}
+		stat.CacheMisses++
+		row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctx.subqCachePut(cacheKey, true, row)
+		return row, nil
+	}
 	key := uintptr(unsafe.Pointer(x))
 	if ctx.MultiAssignSubqCache != nil {
 		if cached, ok := ctx.MultiAssignSubqCache[key]; ok {
 			return cached, nil
 		}
 	}
+	row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.MultiAssignSubqCache == nil {
+		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
+	}
+	ctx.MultiAssignSubqCache[key] = row
+	return row, nil
+}
+
+func evalMultiAssignSubqRowOnce(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
 	defer ctx.pushOuterRow(slot, 0)()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -11204,10 +11234,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		for i := range nulls {
 			nulls[i] = NullDatum
 		}
-		if ctx.MultiAssignSubqCache == nil {
-			ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-		}
-		ctx.MultiAssignSubqCache[key] = nulls
 		return nulls, nil
 	}
 	if err != nil {
@@ -11226,10 +11252,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		}
 		return nil, err2
 	}
-	if ctx.MultiAssignSubqCache == nil {
-		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-	}
-	ctx.MultiAssignSubqCache[key] = result
 	return result, nil
 }
 

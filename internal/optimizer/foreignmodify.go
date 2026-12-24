@@ -220,7 +220,7 @@ func viewCheckRole(chain []*catalog.Table) (uint32, bool) {
 func (t *ForeignTarget) setReturned(returning []Expr, check Expr) {
 	t.HasReturning = len(returning) > 0
 	t.CheckOptions = check != nil
-	t.Returned = ReturnedColumns(returning, len(t.Table.Columns), len(t.Table.Columns)+1, t.OldNewAt, t.Op == ForeignDelete)
+	t.Returned = ReturnedColumns(returning, len(t.Table.Columns), len(t.Table.Columns)+1, t.OldNewAt)
 	if check != nil {
 		AddColumns([]Expr{check}, t.Returned)
 	}

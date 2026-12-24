@@ -217,7 +217,7 @@ func (t *ForeignTarget) setTreeReturned(ch *foreignChange) {
 		exprs = append(exprs, ch.checkQual)
 	}
 	if t.OldNewAt > 0 {
-		t.Returned[n] = ReturnedColumns(ch.outExprs, n, n, t.OldNewAt, t.Op == ForeignDelete)[n]
+		t.Returned[n] = ReturnedColumns(ch.outExprs, n, n, t.OldNewAt)[n]
 	}
 	for _, e := range exprs {
 		WalkExprHostScope(e, func(x Expr) {

@@ -34,6 +34,14 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 
+	before := []int{drop}
+	for _, at := range tbl.DroppedBefore {
+		if at > drop {
+			at--
+		}
+		before = append(before, at)
+	}
+	tbl.DroppedBefore = before
 	oldCols := tbl.Columns
 	newCols := make([]catalog.Column, 0, len(oldCols)-1)
 	newCols = append(append(newCols, oldCols[:drop]...), oldCols[drop+1:]...)

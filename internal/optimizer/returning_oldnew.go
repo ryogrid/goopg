@@ -126,21 +126,19 @@ func oldNewColumns(exprs []Expr, n, at int) (oldRead, newRead []bool) {
 }
 
 // ReturnedColumns marks the columns, n and then ctid, that RETURNING exprs read
-// of the row that the change left, or for a DELETE of the deleted one. at is
-// Insert.OldNewAt, and width how many columns of exprs' coordinates are those: n
-// if other relations' columns follow and no ctid.
-func ReturnedColumns(exprs []Expr, n, width, at int, deleted bool) []bool {
+// of the row that the server returns. The columns of old and new count for every
+// command, as in pull_varattnos (deparseReturningList). at is Insert.OldNewAt,
+// and width how many columns of exprs' coordinates are those: n if other
+// relations' columns follow and no ctid.
+func ReturnedColumns(exprs []Expr, n, width, at int) []bool {
 	out := make([]bool, n+1)
 	AddColumns(exprs, out[:width])
 	if at == 0 {
 		return out
 	}
 	oldRead, newRead := oldNewColumns(exprs, n, at)
-	if deleted {
-		newRead = oldRead
-	}
 	for i := range out {
-		out[i] = out[i] || newRead[i]
+		out[i] = out[i] || oldRead[i] || newRead[i]
 	}
 	return out
 }

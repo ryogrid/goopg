@@ -678,6 +678,9 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 		if len(sortAt) > 0 {
 			x := &Sort{pos: q.proj.pos, Child: n, Keys: slices.Clone(keys)}
 			for i, at := range sortAt {
+				if x.Keys[i].TargetRef = -1; at < len(q.proj.Targets) {
+					x.Keys[i].TargetRef = at + 1 // evaluated once, below the Sort
+				}
 				if x.Keys[i].Expr, err = u.target(at); err != nil {
 					return nil, noteFdwError(cat, err)
 				}
