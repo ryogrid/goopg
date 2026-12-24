@@ -560,13 +560,13 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	case *parser.DoStmt:
 		return nil, o.execDoBlock(s)
 	case *parser.CreateTypeStmt:
-		return nil, o.execCreateType(s)
+		return nil, o.createMemberType(s.Name, o.execCreateType(s))
 	case *parser.AlterTypeStmt:
 		return nil, o.execAlterType(s)
 	case *parser.DropTypeStmt:
 		return nil, o.execDropType(s)
 	case *parser.CreateDomainStmt:
-		return nil, o.execCreateDomain(s)
+		return nil, o.createMemberType(s.Name, o.execCreateDomain(s))
 	case *parser.DropDomainStmt:
 		return nil, o.execDropDomain(s)
 	case *parser.AlterDomainStmt:
