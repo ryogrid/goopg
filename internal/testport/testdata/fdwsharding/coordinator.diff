@@ -1669,75 +1669,6 @@
  s3 < CLOSE c5
 +s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
-#### 214 output,sort
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(DISTINCT cust) FROM orders;
- Aggregate
-   Output: count(DISTINCT orders.cust)
--  ->  Merge Append
-+  ->  Sort
-+        Output: orders.cust
-         Sort Key: orders.cust
--        ->  Foreign Scan on public.orders_1
--              Output: orders_1.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
--        ->  Foreign Scan on public.orders_2
--              Output: orders_2.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
--        ->  Foreign Scan on public.orders_3
--              Output: orders_3.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+        ->  Append
-+              ->  Foreign Scan on public.orders_1
-+                    Output: orders_1.cust
-+                    Remote SQL: SELECT cust FROM public.orders
-+              ->  Foreign Scan on public.orders_2
-+                    Output: orders_2.cust
-+                    Remote SQL: SELECT cust FROM public.orders
-+              ->  Foreign Scan on public.orders_3
-+                    Output: orders_3.cust
-+                    Remote SQL: SELECT cust FROM public.orders
-#### 215 sort
-# SELECT count(DISTINCT cust) FROM orders;
- 200
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT cust FROM public.orders
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < CLOSE c1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders
- s2 < bind: 
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < CLOSE c2
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c3 CURSOR FOR SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT cust FROM public.orders
- s3 < bind: 
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < CLOSE c3
- s3 < COMMIT TRANSACTION
 #### 222 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT tenant, sum(v) FROM ev GROUP BY tenant ORDER BY 1;
  Sort
@@ -3396,33 +3327,6 @@
  s3 < CLOSE c5
 -s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
-#### 322 output,sort
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(DISTINCT cust) FROM orders;
- Aggregate
-   Output: count(DISTINCT orders.cust)
--  ->  Merge Append
-+  ->  Sort
-+        Output: orders.cust
-         Sort Key: orders.cust
--        ->  Foreign Scan on public.orders_1
--              Output: orders_1.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
--        ->  Foreign Scan on public.orders_2
--              Output: orders_2.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
--        ->  Foreign Scan on public.orders_3
--              Output: orders_3.cust
--              Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+        ->  Append
-+              ->  Foreign Scan on public.orders_1
-+                    Output: orders_1.cust
-+                    Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+              ->  Foreign Scan on public.orders_2
-+                    Output: orders_2.cust
-+                    Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
-+              ->  Foreign Scan on public.orders_3
-+                    Output: orders_3.cust
-+                    Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
 #### 330 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT tenant, sum(v) FROM ev GROUP BY tenant ORDER BY 1;
  Merge Append
@@ -4136,14 +4040,14 @@
 -                  ->  Foreign Scan on public.ref1
 -                        Output: ref1.id
 -                        Remote SQL: SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
++  InitPlan 1
++    ->  Foreign Scan
++          Output: (max(ref1.id))
++          Relations: Aggregate on (public.ref1)
++          Remote SQL: SELECT max(id) FROM public.ref
    ->  Async Foreign Scan on public.orders_1
          Output: orders_1.cust
          Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+        InitPlan 1
-+          ->  Foreign Scan
-+                Output: (max(ref1.id))
-+                Relations: Aggregate on (public.ref1)
-+                Remote SQL: SELECT max(id) FROM public.ref
    ->  Async Foreign Scan on public.orders_2
          Output: orders_2.cust
          Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
@@ -4704,34 +4608,6 @@
                      ->  Foreign Scan on public.orders_3 o_3
                            Output: o_3.oid, o_3.ctid, o_3.*, o_3.tableoid
                            Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-#### 511 output,sort
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid, row_number() OVER (PARTITION BY oid) FROM orders;
- WindowAgg
-   Output: orders.oid, row_number() OVER w1
-   Window: w1 AS (PARTITION BY orders.oid ROWS UNBOUNDED PRECEDING)
--  ->  Merge Append
-+  ->  Sort
-+        Output: orders.oid
-         Sort Key: orders.oid
--        ->  Foreign Scan on public.orders_1
--              Output: orders_1.oid
--              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
--        ->  Foreign Scan on public.orders_2
--              Output: orders_2.oid
--              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
--        ->  Foreign Scan on public.orders_3
--              Output: orders_3.oid
--              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
-+        ->  Append
-+              ->  Foreign Scan on public.orders_1
-+                    Output: orders_1.oid
-+                    Remote SQL: SELECT oid FROM public.orders
-+              ->  Foreign Scan on public.orders_2
-+                    Output: orders_2.oid
-+                    Remote SQL: SELECT oid FROM public.orders
-+              ->  Foreign Scan on public.orders_3
-+                    Output: orders_3.oid
-+                    Remote SQL: SELECT oid FROM public.orders
 #### 515 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line FROM orders o LEFT JOIN items i USING (oid) WHERE o.oid IN (1, 2);
  Append
