@@ -151,14 +151,17 @@ func memberIsFixed(e Expr, outerRefs bool) (Expr, Expr, columnIdent) {
 	return nil, nil, columnIdent{}
 }
 
-// isParamOf reports a parameter of the statement whose comparison with a value of
+// isParamOf reports a parameter of the statement, or a cast of one, whose comparison with a value of
 // type t is one of t's btree operator family.
 func isParamOf(e Expr, t catalog.Type) bool {
-	p, ok := e.(*ParamRef)
-	if !ok || p.Type.IsArray || t.IsArray {
+	of := exprType(e)
+	for cast, ok := e.(*CastExpr); ok; cast, ok = e.(*CastExpr) {
+		e = cast.Operand
+	}
+	if _, ok := e.(*ParamRef); !ok || of.IsArray || t.IsArray {
 		return false
 	}
-	return sameTypeName(p.Type, t) || isIntegerTypeName(p.Type.Name) && isIntegerTypeName(t.Name)
+	return sameTypeName(of, t) || isIntegerTypeName(of.Name) && isIntegerTypeName(t.Name)
 }
 
 func sameTypeName(a, b catalog.Type) bool {
