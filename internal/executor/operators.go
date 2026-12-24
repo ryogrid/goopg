@@ -102,6 +102,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if rows, ok := activityViewRowsFor(ctx, tbl); ok {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
 			// pg_settings shows the session's values (SET, startup options),
 			// as show_all_settings does. M0095-0004b3.
@@ -1032,6 +1034,12 @@ func (o *limitOp) tiesRowMatches(row Row) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if _, using := expr.(*optimizer.SortUsing); using && !v.IsNull() && !o.tieKeyVals[i].IsNull() {
+			if c, err := compareSortValues(o.ctx, expr, v, o.tieKeyVals[i], 0); err != nil || c != 0 {
+				return false, err
+			}
+			continue
+		}
 		if datumKey(v) != datumKey(o.tieKeyVals[i]) {
 			return false, nil
 		}
@@ -1065,6 +1073,7 @@ type sortOp struct {
 	// built without it compares through compareDatumTyped as before.
 	keyText []bool
 	records recordKeys
+	using   bool // a key has USING (anySortUsing)
 	// live, when set, marks the only columns of the input rows any reader
 	// of this sort's output reads (buildCompleteChild: its consumers and its
 	// keys). Only those cells are read and detached into the stored row; the
@@ -1193,7 +1202,7 @@ func materializeLiveRow(slot TupleSlot, live []bool) Row {
 }
 
 func newSortOp(plan *optimizer.Sort, child Operator) *sortOp {
-	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys)}
+	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys), using: anySortUsing(plan.Keys)}
 }
 
 // SortStat is the per-plan-node sort instrumentation EXPLAIN (ANALYZE)
@@ -1502,7 +1511,9 @@ func (o *sortOp) sortKeyValsInto(kv []Datum, view SlotView) ([]Datum, error) {
 func sortKeyTextFlags(keys []optimizer.SortKey) []bool {
 	flags := make([]bool, len(keys))
 	for i, k := range keys {
-		flags[i] = exprIsCharacterString(k.Expr)
+		if _, using := k.Expr.(*optimizer.SortUsing); !using {
+			flags[i] = exprIsCharacterString(k.Expr)
+		}
 	}
 	return flags
 }
@@ -1544,7 +1555,10 @@ func (o *sortOp) lessKeyVals(a, b []Datum) bool {
 			cmp = strings.Compare(datumStringInPlace(pa), datumStringInPlace(pb))
 		} else {
 			var ok bool
-			if cmp, ok = fastCompareDatum(pa, pb); !ok {
+			if !o.using {
+				cmp, ok = fastCompareDatum(pa, pb)
+			}
+			if !ok {
 				var err error
 				if cmp, err = o.records.compare(o.ctx, o.keys, i, *pa, *pb); err != nil {
 					if o.sortErr == nil {

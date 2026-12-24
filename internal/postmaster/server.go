@@ -1542,8 +1542,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 	reg := s.cfg.Activity
 	if reg != nil {
-		clientAddr := raw.RemoteAddr().String()
-		clientPort := ""
+		clientAddr, clientPort := "", "-1" // of a Unix socket
 		if taddr, ok := raw.RemoteAddr().(*net.TCPAddr); ok {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)

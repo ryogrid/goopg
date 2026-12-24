@@ -37,6 +37,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 	"pg_timezone_names": pgTimezoneNames,
 
+	"pg_stat_get_activity": pgStatGetActivity,
+
 	"pg_get_loaded_modules":           pgGetLoadedModules,
 	"pg_available_extensions":         pgAvailableExtensions,
 	"pg_available_extension_versions": pgAvailableExtensionVersions,
@@ -89,12 +91,14 @@ func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
 
 // builtinSRFNotStrict names the functions whose NULL arguments are
 // meaningful (proisstrict = false): the slot-changes functions take NULL
-// upto_lsn / upto_nchanges for "no limit".
+// upto_lsn / upto_nchanges for "no limit", pg_stat_get_activity a NULL pid for
+// all backends.
 var builtinSRFNotStrict = map[string]bool{
 	"pg_logical_slot_get_binary_changes":  true,
 	"pg_logical_slot_peek_binary_changes": true,
 	"pg_logical_slot_get_changes":         true,
 	"pg_logical_slot_peek_changes":        true,
+	"pg_stat_get_activity":                true,
 }
 
 type builtinSRFScanOp struct {
