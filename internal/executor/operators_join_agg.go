@@ -2881,7 +2881,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				if err != nil {
 					return nil, err
 				}
-				ptVals[i] = v
+				ptVals[i] = o.retain(v)
 			}
 		}
 		var gv Row
@@ -3602,13 +3602,15 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 					if err != nil {
 						return err
 					}
-					ptVals[i] = v
+					ptVals[i] = o.retain(v)
 				}
 			}
 			var gv Row
 			if nGroupCols > 0 {
 				gv = make(Row, nGroupCols)
-				copy(gv, allVals)
+				for i, v := range allVals {
+					gv[i] = o.retain(v)
+				}
 			}
 			cur = &groupRuntime{setIdx: 0, groupValues: gv, passthroughVals: ptVals, aggs: make([]aggRuntime, len(o.plan.Aggs))}
 			curParts = parts
@@ -4115,7 +4117,7 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 					if err != nil {
 						return nil, err
 					}
-					ptVals[i] = v
+					ptVals[i] = o.retain(v)
 				}
 			}
 			// The group's values leave the scratch vector here, detached
@@ -4333,7 +4335,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				return serr
 			}
 			if serr == nil {
-				st.userState = newState
+				st.userState = o.retain(newState)
 			}
 			st.hasValue = true
 			return nil
@@ -4361,6 +4363,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if verr != nil {
 				return verr
 			}
+			v = o.retain(v)
 			st.withinGroupDirectArg = v
 			st.withinGroupDirectArgSet = true
 			// Evaluate additional direct args for multi-arg hypothetical-set aggregates.
@@ -4372,7 +4375,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 					if eerr != nil {
 						return eerr
 					}
-					st.withinGroupDirectArgs[ei+1] = ev
+					st.withinGroupDirectArgs[ei+1] = o.retain(ev)
 				}
 			}
 		}
@@ -4383,7 +4386,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if verr != nil {
 				return verr
 			}
-			row[i] = v
+			row[i] = o.retain(v)
 			if !v.IsNull() {
 				allNull = false
 			}

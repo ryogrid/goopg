@@ -23534,12 +23534,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if routine != nil {
 					funcOID = routine.OID
 				}
-				if funcOID == 0 {
-					if len(s.CastFuncArgs) == 0 {
-						return &ExecError{Code: "42883", Message: fmt.Sprintf("could not find a function named %q", s.CastFuncName.String())}
-					}
-					return &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(%s) does not exist", s.CastFuncName.String(), strings.Join(s.CastFuncArgs, ", "))}
-				}
 			}
 			// CreateCast: USAGE on the source, then the target type, before
 			// the cast function's checks (M0148-0001j3).
