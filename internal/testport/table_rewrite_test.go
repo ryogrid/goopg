@@ -168,7 +168,7 @@ func TestPort_TableRewriteLeavesNoFiles(t *testing.T) {
 	c := newRewriteCluster(t, "table-rewrite-files")
 	mustSQL(t, c, `CREATE TABLE f (a int PRIMARY KEY, b int, c text)`)
 	mustSQL(t, c, `INSERT INTO f SELECT g, g, 'x' FROM generate_series(1, 300) g`)
-	mustSQL(t, c, `CREATE MATERIALIZED VIEW fm AS SELECT * FROM f`)
+	mustSQL(t, c, `CREATE MATERIALIZED VIEW fm AS SELECT a, c FROM f`)
 	db := openDB(t, c)
 	for _, s := range []string{`TRUNCATE f`, `ALTER TABLE f ALTER b TYPE bigint`, `REFRESH MATERIALIZED VIEW fm`, `REINDEX TABLE f`} {
 		for _, end := range []string{"ROLLBACK", "COMMIT"} {
