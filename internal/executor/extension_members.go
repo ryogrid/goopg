@@ -56,6 +56,15 @@ func (d *foreignDDL) visibleName(schema, name string) string {
 	return sqlkeywords.QuoteIdentifier(schema) + "." + name
 }
 
+// visibleRoutine is visibleName for a routine, which is never found in the
+// temporary schema.
+func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
+	if RegObjectSchemaVisible(d.ctx, r.Schema) {
+		return routineDependencyDesc(r)
+	}
+	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + routineDependencyDesc(r)
+}
+
 func quotedName(schema, name string) string {
 	return sqlkeywords.QuoteIdentifier(schema) + "." + sqlkeywords.QuoteIdentifier(name)
 }
@@ -66,7 +75,7 @@ func (d *foreignDDL) routineMember(r *catalog.Routine) *memberObject {
 		kind = "procedure"
 	}
 	return &memberObject{addr: catalog.ObjectAddress{Class: pgProcRelOID, OID: r.OID}, name: r.Name, schema: r.Schema, owner: r.OwnerOrDefault(),
-		kind: kind, desc: "function " + d.visibleName(r.Schema, routineDependencyDesc(r)), routine: r}
+		kind: kind, desc: "function " + d.visibleRoutine(r), routine: r}
 }
 
 func (d *foreignDDL) aggregateMember(a *catalog.UserAggregate) *memberObject {
@@ -340,31 +349,24 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 		}
 		return nil
 	}
+	addRoutines := func(items []parser.DropFunctionItem) error {
+		for _, t := range items {
+			m, err := o.namedRoutine(d, kind, t.Name, t.Args, must)
+			if err != nil {
+				return err
+			}
+			_ = add(m, nil)
+		}
+		return nil
+	}
 	var names []parser.ObjectName
 	switch s := stmt.(type) {
 	case *parser.DropFunctionStmt:
-		targets := append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...)
-		for _, t := range targets {
-			m, err := o.namedRoutine(d, kind, t.Name, t.Args, must)
-			if err != nil {
-				return nil, true, err
-			}
-			_ = add(m, nil)
-		}
-		return out, true, nil
+		err := addRoutines(append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...))
+		return out, true, err
 	case *parser.DropProcedureStmt:
-		for i, n := range append([]parser.ObjectName{s.Name}, s.Names...) {
-			args := s.Args
-			if i > 0 {
-				args = nil
-			}
-			m, err := o.namedRoutine(d, kind, n, args, must)
-			if err != nil {
-				return nil, true, err
-			}
-			_ = add(m, nil)
-		}
-		return out, true, nil
+		err := addRoutines(append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...))
+		return out, true, err
 	case *parser.DropTableStmt:
 		names = s.Names
 	case *parser.DropViewStmt:
@@ -417,7 +419,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			m = d.languageMember(n.Name)
 		case "aggregate":
 			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(n)); ok {
+			if a, ok := o.aggregateNamed(n); ok {
 				m = d.aggregateMember(a)
 			}
 		case "operator":
@@ -488,46 +490,21 @@ func dropArgList(stmt parser.Stmt) string {
 	return strings.Join(args, ", ")
 }
 
-// namedRoutine is LookupFuncWithArgs.
+// namedRoutine is LookupFuncWithArgs. It returns nil for a built-in function, and
+// for a missing one or another kind of object unless must is set.
 func (o *ddlOp) namedRoutine(d *foreignDDL, kind string, name parser.ObjectName, args []parser.FunctionArg, must bool) (*memberObject, error) {
-	rs := routineRegistry(o.ctx)
-	if rs == nil {
+	f, err := o.lookupFuncWithArgs(kind, name, args, !must)
+	switch {
+	case err != nil && must:
+		return nil, err
+	case err != nil || f == nil:
 		return nil, nil
+	case f.r != nil:
+		return d.routineMember(f.r), nil
+	case f.agg != nil:
+		return d.aggregateMember(f.agg), nil
 	}
-	var r *catalog.Routine
-	var err error
-	sig := ""
-	if args == nil {
-		r, err = rs.ResolveByName(name, d.dbOid)
-	} else {
-		argTypes := make([]catalog.Type, len(args))
-		var shown []string
-		for i, a := range args {
-			argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type), Args: slices.Clone(a.Type.Args)}
-			if a.Mode != parser.FuncArgOut {
-				shown = append(shown, dependencyTypeName(a.Type.Name, a.Type.IsArray))
-			}
-		}
-		sig = "(" + strings.Join(shown, ", ") + ")"
-		r, err = rs.ResolveBySigWithArgModes(name, argTypes, funcArgModes(args), d.dbOid)
-	}
-	if err == nil && r != nil {
-		if must && kind != "routine" && r.IsProcedure != (kind == "procedure") {
-			return nil, &ExecError{Code: "42809", Message: fmt.Sprintf("%s is not a %s", name.String()+sig, kind)}
-		}
-		return d.routineMember(r), nil
-	}
-	if !must {
-		return nil, nil
-	}
-	if errors.Is(err, catalog.ErrRoutineAmbiguous) {
-		return nil, &ExecError{Code: "42725", Message: fmt.Sprintf("%s name \"%s\" is not unique", kind, name.String()),
-			Hint: fmt.Sprintf("Specify the argument list to select the %s unambiguously.", kind)}
-	}
-	if args == nil {
-		return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("could not find a %s named \"%s\"", kind, name.String())}
-	}
-	return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("%s %s does not exist", kind, name.String()+sig)}
+	return nil, nil
 }
 
 // checkDropsNoMember refuses a DROP statement that names a member of an

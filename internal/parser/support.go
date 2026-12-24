@@ -2731,19 +2731,6 @@ func fnDropBehavior(s string) DropBehavior {
 	return DropDefault
 }
 
-// dropProcNames reduces DROP PROCEDURE's extra targets to bare names:
-// DropProcedureStmt keeps additional names only, without their arg lists.
-func dropProcNames(extras []DropFunctionItem) []ObjectName {
-	if len(extras) == 0 {
-		return nil
-	}
-	out := make([]ObjectName, 0, len(extras))
-	for _, e := range extras {
-		out = append(out, e.Name)
-	}
-	return out
-}
-
 // joinBodyTokens renders every token from byte position `from` to the end of
 // the fragment (stopping at a top-level ';') the way legacy's RETURN-form body
 // does: tokenBodySQL per token, single spaces between.

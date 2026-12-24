@@ -14,11 +14,12 @@ import (
 func TestResolveTransformFunc(t *testing.T) {
 	// register creates a routine named "f" in a fresh registry with the given
 	// volatility/kind/returnset and (arg, return) types, then returns the
-	// registry for resolveTransformFunc to look up "f" against.
-	register := func(mutate func(*catalog.Routine)) *catalog.Routines {
-		rs := catalog.NewRoutines()
+	// executor for resolveTransformFunc to look up "f" with.
+	register := func(mutate func(*catalog.Routine)) *ddlOp {
+		rs := &ddlOp{ctx: routineTestContext(t)}
 		r := &catalog.Routine{
 			Name:       "f",
+			Schema:     "public",
 			ArgTypes:   []catalog.Type{{Name: "internal"}},
 			ReturnType: catalog.Type{Name: "internal"},
 			Volatile:   "i",
@@ -26,7 +27,7 @@ func TestResolveTransformFunc(t *testing.T) {
 		if mutate != nil {
 			mutate(r)
 		}
-		if _, err := rs.Create(r, false); err != nil {
+		if _, err := rs.ctx.Catalog.Routines().Create(r, false); err != nil {
 			t.Fatalf("Routines.Create: %v", err)
 		}
 		return rs
@@ -35,7 +36,7 @@ func TestResolveTransformFunc(t *testing.T) {
 
 	t.Run("from sql ok", func(t *testing.T) {
 		rs := register(nil)
-		oid, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		oid, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -46,13 +47,13 @@ func TestResolveTransformFunc(t *testing.T) {
 
 	t.Run("from sql wrong return type rejected", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.ReturnType = catalog.Type{Name: "integer"} })
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "return data type of FROM SQL function must be internal")
 	})
 
 	t.Run("to sql ok", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.ReturnType = catalog.Type{Name: "int4"} })
-		oid, err := resolveTransformFunc(rs, fn, nil, false, "integer")
+		oid, err := rs.resolveTransformFunc(fn, nil, false, "integer")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -63,25 +64,25 @@ func TestResolveTransformFunc(t *testing.T) {
 
 	t.Run("to sql wrong return type rejected", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.ReturnType = catalog.Type{Name: "text"} })
-		_, err := resolveTransformFunc(rs, fn, nil, false, "integer")
+		_, err := rs.resolveTransformFunc(fn, nil, false, "integer")
 		assertTransformErr(t, err, "return data type of TO SQL function must be the transform data type")
 	})
 
 	t.Run("volatile rejected", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.Volatile = "v" })
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "transform function must not be volatile")
 	})
 
-	t.Run("procedure rejected", func(t *testing.T) {
-		rs := register(func(r *catalog.Routine) { r.IsProcedure = true })
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+	t.Run("window function rejected", func(t *testing.T) {
+		rs := register(func(r *catalog.Routine) { r.IsWindow = true })
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "transform function must be a normal function")
 	})
 
 	t.Run("returns set rejected", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.ReturnsSet = true })
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "transform function must not return a set")
 	})
 
@@ -89,30 +90,25 @@ func TestResolveTransformFunc(t *testing.T) {
 		rs := register(func(r *catalog.Routine) {
 			r.ArgTypes = []catalog.Type{{Name: "internal"}, {Name: "internal"}}
 		})
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "transform function must take one argument")
 	})
 
 	t.Run("wrong arg type rejected", func(t *testing.T) {
 		rs := register(func(r *catalog.Routine) { r.ArgTypes = []catalog.Type{{Name: "text"}} })
-		_, err := resolveTransformFunc(rs, fn, nil, true, "int")
+		_, err := rs.resolveTransformFunc(fn, nil, true, "int")
 		assertTransformErr(t, err, "first argument of transform function must be type internal")
 	})
 
-	t.Run("unresolved builtin is lenient", func(t *testing.T) {
-		rs := catalog.NewRoutines() // empty — "not_a_real_builtin" isn't user-created or curated
-		oid, err := resolveTransformFunc(rs, parser.ObjectName{Name: "not_a_real_builtin"}, []string{"internal"}, false, "int")
-		if err != nil {
-			t.Fatalf("unresolved builtin should not error, got: %v", err)
-		}
-		if oid != 0 {
-			t.Errorf("unresolved builtin OID = %d, want 0", oid)
-		}
+	t.Run("missing function", func(t *testing.T) {
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		_, err := rs.resolveTransformFunc(parser.ObjectName{Name: "nosuch"}, []string{"internal"}, false, "int")
+		assertTransformErr(t, err, "function nosuch(internal) does not exist")
 	})
 
 	t.Run("curated builtin int4recv resolves TO SQL", func(t *testing.T) {
-		rs := catalog.NewRoutines() // empty — int4recv comes from catalog.LookupBuiltinProc
-		oid, err := resolveTransformFunc(rs, parser.ObjectName{Name: "int4recv"}, []string{"internal"}, false, "int")
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		oid, err := rs.resolveTransformFunc(parser.ObjectName{Name: "int4recv"}, []string{"internal"}, false, "int")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -122,8 +118,8 @@ func TestResolveTransformFunc(t *testing.T) {
 	})
 
 	t.Run("curated builtin prsd_lextype resolves FROM SQL", func(t *testing.T) {
-		rs := catalog.NewRoutines() // empty — prsd_lextype comes from catalog.LookupBuiltinProc
-		oid, err := resolveTransformFunc(rs, parser.ObjectName{Name: "prsd_lextype"}, []string{"internal"}, true, "int")
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		oid, err := rs.resolveTransformFunc(parser.ObjectName{Name: "prsd_lextype"}, []string{"internal"}, true, "int")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -133,8 +129,8 @@ func TestResolveTransformFunc(t *testing.T) {
 	})
 
 	t.Run("curated builtin schema-qualified pg_catalog resolves", func(t *testing.T) {
-		rs := catalog.NewRoutines()
-		oid, err := resolveTransformFunc(rs, parser.ObjectName{Schema: "pg_catalog", Name: "int4recv"}, []string{"internal"}, false, "int")
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		oid, err := rs.resolveTransformFunc(parser.ObjectName{Schema: "pg_catalog", Name: "int4recv"}, []string{"internal"}, false, "int")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -143,22 +139,23 @@ func TestResolveTransformFunc(t *testing.T) {
 		}
 	})
 
-	t.Run("curated builtin other schema-qualified stays unresolved", func(t *testing.T) {
-		rs := catalog.NewRoutines()
-		oid, err := resolveTransformFunc(rs, parser.ObjectName{Schema: "public", Name: "int4recv"}, []string{"internal"}, false, "int")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if oid != 0 {
-			t.Errorf("resolved OID = %d, want 0 (public.int4recv is not the builtin)", oid)
-		}
+	t.Run("built-in function of another schema", func(t *testing.T) {
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		_, err := rs.resolveTransformFunc(parser.ObjectName{Schema: "public", Name: "int4recv"}, []string{"internal"}, false, "int")
+		assertTransformErr(t, err, "function public.int4recv(internal) does not exist")
 	})
 
 	t.Run("curated builtin wrong TO SQL return type rejected", func(t *testing.T) {
-		rs := catalog.NewRoutines()
-		_, err := resolveTransformFunc(rs, parser.ObjectName{Name: "int4recv"}, []string{"internal"}, false, "text")
+		rs := &ddlOp{ctx: routineTestContext(t)}
+		_, err := rs.resolveTransformFunc(parser.ObjectName{Name: "int4recv"}, []string{"internal"}, false, "text")
 		assertTransformErr(t, err, "return data type of TO SQL function must be the transform data type")
 	})
+}
+
+func routineTestContext(t *testing.T) *Context {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	return ctx
 }
 
 func assertTransformErr(t *testing.T, err error, wantSubstr string) {

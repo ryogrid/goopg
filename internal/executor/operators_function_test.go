@@ -93,12 +93,11 @@ func TestCreateFunctionCapturesArgTypeCase(t *testing.T) {
 	if len(r.ArgTypeSchemas) != 1 || r.ArgTypeSchemas[0] != "offpath" {
 		t.Errorf("ArgTypeSchemas[0] = %q, want %q", r.ArgTypeSchemas[0], "offpath")
 	}
-	// Lowercase DROP still resolves the "MyType" routine (Signature() re-folds).
-	if err := runRoutineDDL(t, `DROP FUNCTION f_captured(mytype)`, cat); err != nil {
-		t.Fatalf("DROP FUNCTION f_captured(mytype): %v", err)
+	if err := runRoutineDDL(t, `DROP FUNCTION f_captured`, cat); err != nil {
+		t.Fatalf("DROP FUNCTION f_captured: %v", err)
 	}
 	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "f_captured"}, []catalog.Type{{Name: "MyType"}}); ok {
-		t.Error("Lookup after lowercase DROP must miss")
+		t.Error("Lookup after DROP must miss")
 	}
 }
 

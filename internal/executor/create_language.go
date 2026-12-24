@@ -66,49 +66,27 @@ func (o *ddlOp) execCreateLanguage(s *parser.CreateLanguageStmt) error {
 // CreateProceduralLanguage does: LookupFuncName(name, nargs, argtypes) —
 // none for the call handler, internal for the inline handler, oid for the
 // validator — and, for the call handler, a return type of language_handler
-// (42809 otherwise). User functions are tried first, then pg_catalog's
-// built-ins. M0110-0001c.
+// (42809 otherwise).
 func (o *ddlOp) languageSupportFunc(name parser.ObjectName, argType, wantRet string, pos int) (uint32, error) {
-	sig := name.String() + "(" + argType + ")"
-	if rs := routineRegistry(o.ctx); rs != nil {
-		for _, r := range rs.LookupByName(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			var in []catalog.Type
-			for i, t := range r.ArgTypes {
-				if i < len(r.ArgModes) && r.ArgModes[i] == "o" {
-					continue
-				}
-				in = append(in, t)
-			}
-			if argType == "" && len(in) != 0 || argType != "" && (len(in) != 1 || !strings.EqualFold(in[0].Name, argType)) {
-				continue
-			}
-			if wantRet != "" && !strings.EqualFold(r.ReturnType.Name, wantRet) {
-				return 0, &ExecError{Code: "42809", Pos: pos,
-					Message: fmt.Sprintf("function %s must return type %s", name.String()+"()", wantRet)}
-			}
-			return r.OID, nil
-		}
-	}
 	if name.Schema == "" || name.Schema == "pg_catalog" {
-		var want []uint32
-		switch argType {
-		case "internal":
-			want = []uint32{2281}
-		case "oid":
-			want = []uint32{26}
-		}
-		if oid, ok := builtinProcByArgs(strings.ToLower(name.Name), want); ok {
-			return oid, nil
-		}
-		// plpgsql's support functions are installed by initdb's plpgsql
-		// extension (OIDs 13624-13626, the handlers the pg_language plpgsql
-		// row names), not by pg_proc.dat, so the built-in name table lacks
-		// them.
-		if p, ok := plpgsqlSupportFuncs[strings.ToLower(name.Name)]; ok && p.arg == argType {
+		// initdb's plpgsql extension installs these, not pg_proc.dat, so the
+		// built-in functions lack them.
+		if p, ok := plpgsqlSupportFuncs[name.Name]; ok && p.arg == argType {
 			return p.oid, nil
 		}
 	}
-	return 0, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("function %s does not exist", sig)}
+	var args []string
+	if argType != "" {
+		args = []string{argType}
+	}
+	r, err := functionNamed(o.ctx, name, args...)
+	if err != nil {
+		return 0, err
+	}
+	if wantRet != "" && !strings.EqualFold(r.ReturnType.Name, wantRet) {
+		return 0, &ExecError{Code: "42809", Pos: pos, Message: fmt.Sprintf("function %s must return type %s", name.String(), wantRet)}
+	}
+	return r.OID, nil
 }
 
 // plpgsqlSupportFuncs are the plpgsql extension's language support
