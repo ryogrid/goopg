@@ -5949,6 +5949,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return strings.ToUpper(x.Name)
 			}
 		}
+		if x.Name == "array_slice" && len(x.Args) >= 3 {
+			base := formatExprQual(x.Args[0], reg, qualify)
+			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
+				base = "(" + base + ")"
+			}
+			bound := func(e optimizer.Expr) string {
+				if c, ok := e.(*optimizer.NullConst); ok && c.Type.Name == "" {
+					return ""
+				}
+				return formatExprQual(e, reg, qualify)
+			}
+			for i := 1; i+1 < len(x.Args); i += 2 {
+				base += "[" + bound(x.Args[i]) + ":" + bound(x.Args[i+1]) + "]"
+			}
+			return base
+		}
 		if x.Name == "array_subscript" && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).

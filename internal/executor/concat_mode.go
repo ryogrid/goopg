@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // `||` by static operand type (M0146-0074).
@@ -271,19 +272,6 @@ func isBareNullExpr(e optimizer.Expr) bool {
 	return ok
 }
 
-// arrayTextDims is an array literal's dimension count: its leading braces.
-// "{}" has none.
-func arrayTextDims(s string) int {
-	if s == "{}" {
-		return 0
-	}
-	n := 0
-	for n < len(s) && s[n] == '{' {
-		n++
-	}
-	return n
-}
-
 // isArrayText reports a value in array-literal form.
 func isArrayText(s string) bool {
 	return len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}'
@@ -334,6 +322,9 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 		inner := ""
 		if !arr.IsNull() {
 			s := formatDatumDateStyle(arr, ctx)
+			if arrayTextIsMultiDim(s) {
+				return arrayWithElement(s, elem, mode == concatArrayPrepend, ctx)
+			}
 			if isArrayText(s) {
 				inner = s[1 : len(s)-1]
 			}
@@ -358,6 +349,9 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 		return left, nil
 	}
 	ls, rs := formatDatumDateStyle(left, ctx), formatDatumDateStyle(right, ctx)
+	if arrayTextIsMultiDim(ls) || arrayTextIsMultiDim(rs) {
+		return concatArrayTexts(ls, rs)
+	}
 	for _, v := range []string{ls, rs} {
 		if !isArrayText(v) {
 			// array_in on an untyped literal that is not an array.
@@ -365,19 +359,45 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 				Detail: `Array value must start with "{" or dimension information.`}
 		}
 	}
-	ld, rd := arrayTextDims(ls), arrayTextDims(rs)
 	switch {
-	case ld == 0:
+	case ls == "{}":
 		return right, nil
-	case rd == 0:
+	case rs == "{}":
 		return left, nil
-	case ld == rd:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld+1 == rd:
-		return NewStringDatum("{" + ls + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld == rd+1:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs + "}"), nil
 	}
-	return Datum{}, &ExecError{Code: "2202E", Message: "cannot concatenate incompatible arrays",
-		Detail: fmt.Sprintf("Arrays of %d and %d dimensions are not compatible for concatenation.", ld, rd)}
+	return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs[1:len(rs)-1] + "}"), nil
+}
+
+// concatArrayTexts is array_cat for arrays that can have several dimensions or other
+// lower bounds.
+func concatArrayTexts(ls, rs string) (Datum, error) {
+	l, perr := array.Parse(ls, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	r, perr := array.Parse(rs, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	out, perr := array.Concat(l, r)
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	return NewStringDatum(out.Text(',')), nil
+}
+
+// arrayWithElement is array_append, or array_prepend, for such an array.
+func arrayWithElement(text string, elem Datum, before bool, ctx *Context) (Datum, error) {
+	v, perr := array.Parse(text, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	e := array.Elem{Null: elem.IsNull()}
+	if !e.Null {
+		e.Text = formatDatumDateStyle(elem, ctx)
+	}
+	if v, perr = v.Add(e, before); perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	return NewStringDatum(v.Text(',')), nil
 }

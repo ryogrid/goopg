@@ -15554,25 +15554,25 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2930
 		{
-			yyVAL.expr = NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, yyDollar[3].expr, yyDollar[5].expr)
+			yyVAL.expr = subscriptAfter(yylex, NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, yyDollar[3].expr, yyDollar[5].expr), yyDollar[2].p)
 		}
 	case 521:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2934
 		{
-			yyVAL.expr = NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, nil, yyDollar[4].expr)
+			yyVAL.expr = subscriptAfter(yylex, NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, nil, yyDollar[4].expr), yyDollar[2].p)
 		}
 	case 522:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2938
 		{
-			yyVAL.expr = NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, yyDollar[3].expr, nil)
+			yyVAL.expr = subscriptAfter(yylex, NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, yyDollar[3].expr, nil), yyDollar[2].p)
 		}
 	case 523:
 		yyDollar = yyS[yypt-4 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2942
 		{
-			yyVAL.expr = NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, nil, nil)
+			yyVAL.expr = subscriptAfter(yylex, NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, true, nil, nil), yyDollar[2].p)
 		}
 	case 524:
 		yyDollar = yyS[yypt-4 : yypt+1]

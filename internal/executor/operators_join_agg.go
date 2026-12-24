@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2565,8 +2566,8 @@ type aggRuntime struct {
 	// arrayOfArrays marks array_agg over an ARRAY input
 	// (array_agg_array_transfn): each arrayElems entry is a whole input
 	// array's text and the result stacks them one dimension deeper;
-	// arrayShape is the first input's dimension lengths, which every later
-	// input must match. M0146-0033.
+	// arrayShape is what subArrayElement returned for the first input; every later
+	// one must match. M0146-0033.
 	arrayOfArrays bool
 	arrayShape    []int
 	// arrayElemKeys stores ORDER BY key values for array_agg(x ORDER BY y).
@@ -4843,7 +4844,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			// accumArrayResultArr's order: the first input may not be
 			// empty; every later one (empty included) must match its dims.
 			if st.arrayOfArrays {
-				if !sameArrayShape(shape, st.arrayShape) {
+				if !slices.Equal(shape, st.arrayShape) {
 					return &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
 				}
 			} else if len(shape) == 0 {
@@ -6046,7 +6047,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 				}
 				elems = sorted
 			}
-			return NewStringDatum("{" + strings.Join(elems, ",") + "}")
+			return NewStringDatum(joinSubArrays(elems, st.arrayShape))
 		}
 		// Sort elements by ORDER BY keys if present.
 		if len(st.arrayElemKeys) == len(st.arrayElems) && len(st.arrayElemKeys) > 0 {
@@ -7289,84 +7290,6 @@ func ctxHashMemMultiplier(ctx *Context) float64 {
 		return hashsize.DefaultHashMemMultiplier
 	}
 	return f
-}
-
-// arrayTextShape returns the dimension lengths of an array in its text form
-// (`{{1,2},{3,4}}` → [2 2]; `{}` → []), following the first element down
-// each level the way array_in's dims are rectangular. ok is false for a
-// form with explicit lower bounds (`[2:3]={...}`), which carries dimension
-// metadata this text-only representation does not decode here.
-func arrayTextShape(s string) ([]int, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" || s[0] != '{' {
-		return nil, false
-	}
-	var shape []int
-	// counts[d] is the element count of the first array seen at depth d.
-	depth := 0
-	done := map[int]bool{}
-	count := map[int]int{}
-	inQuote, escaped := false, false
-	sawElem := map[int]bool{}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inQuote {
-			switch {
-			case escaped:
-				escaped = false
-			case c == '\\':
-				escaped = true
-			case c == '"':
-				inQuote = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inQuote = true
-			sawElem[depth] = true
-		case '{':
-			if depth > 0 {
-				sawElem[depth] = true
-			}
-			depth++
-		case '}':
-			if sawElem[depth] && !done[depth] {
-				count[depth]++
-				done[depth] = true
-			}
-			depth--
-		case ',':
-			if !done[depth] {
-				count[depth]++
-			}
-		default:
-			if c != ' ' {
-				sawElem[depth] = true
-			}
-		}
-	}
-	for d := 1; ; d++ {
-		n, ok := count[d]
-		if !ok || n == 0 {
-			break
-		}
-		shape = append(shape, n)
-	}
-	return shape, true
-}
-
-// sameArrayShape reports whether two dimension lists are identical.
-func sameArrayShape(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // reuseRowLen is r resliced to n cells when it has the capacity, otherwise a

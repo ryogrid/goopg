@@ -3547,41 +3547,43 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		return &optimizer.IsDistinctFromExpr{Left: left, Right: right, Negated: x.Negated}, nil
 	case *parser.ArraySubscriptExpr:
 		// array[subscript] read in PL/pgSQL (e.g. x[1] on the RHS).
-		arr, err := lowerPLpgSQLExpr(x.Base, frame)
-		if err != nil {
-			return nil, err
-		}
-		if x.IsSlice {
-			// array[lower:upper] slice read (M0134-0079). Either bound may
-			// be omitted; mirror the planner's resolveExpr convention of
-			// stamping a NullConst so the shared array_slice evaluator
-			// defaults it to that dimension's actual bound.
-			lower := optimizer.Expr(&optimizer.NullConst{})
-			if x.Index != nil {
-				lower, err = lowerPLpgSQLExpr(x.Index, frame)
-				if err != nil {
-					return nil, err
+		if baseExpr, steps, ok := optimizer.SliceSteps(x); ok {
+			base, err := lowerPLpgSQLExpr(baseExpr, frame)
+			if err != nil {
+				return nil, err
+			}
+			args := []optimizer.Expr{base}
+			for _, st := range steps {
+				for _, b := range []parser.Expr{st.Index, st.Upper} {
+					var bound optimizer.Expr = &optimizer.NullConst{} // left out
+					if b != nil {
+						if bound, err = lowerPLpgSQLExpr(b, frame); err != nil {
+							return nil, err
+						}
+						if n, ok := bound.(*optimizer.NullConst); ok {
+							n.Type.Name = "int4"
+						}
+					}
+					args = append(args, bound)
 				}
 			}
-			upper := optimizer.Expr(&optimizer.NullConst{})
-			if x.Upper != nil {
-				upper, err = lowerPLpgSQLExpr(x.Upper, frame)
-				if err != nil {
-					return nil, err
-				}
-			}
-			return &optimizer.FuncCall{Name: "array_slice", Args: []optimizer.Expr{arr, lower, upper}}, nil
+			return &optimizer.FuncCall{Name: "array_slice", Args: args}, nil
 		}
-		sub, err := lowerPLpgSQLExpr(x.Index, frame)
-		if err != nil {
-			return nil, err
+		baseExpr, indexes := optimizer.SubscriptChain(x)
+		args := make([]optimizer.Expr, 0, len(indexes)+1)
+		for _, e := range append([]parser.Expr{baseExpr}, indexes...) {
+			arg, err := lowerPLpgSQLExpr(e, frame)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, arg)
 		}
 		// tg_argv uses 0-based indexing (PostgreSQL convention for trigger arguments).
 		// Adjust by adding 1 to convert to our 1-based array_subscript function.
-		if cr, ok := x.Base.(*parser.ColumnRef); ok && strings.ToLower(cr.Column) == "tg_argv" {
-			sub = &optimizer.BinaryOp{Op: parser.OpAdd, Left: sub, Right: &optimizer.IntegerConst{Value: 1}}
+		if cr, ok := baseExpr.(*parser.ColumnRef); ok && strings.ToLower(cr.Column) == "tg_argv" {
+			args[1] = &optimizer.BinaryOp{Op: parser.OpAdd, Left: args[1], Right: &optimizer.IntegerConst{Value: 1}}
 		}
-		fc := &optimizer.FuncCall{Name: "array_subscript", Args: []optimizer.Expr{arr, sub}}
+		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name
 		return fc, nil
 	case *parser.RowExpr:

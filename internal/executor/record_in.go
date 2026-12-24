@@ -166,54 +166,32 @@ func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (float64,
 		Message: fmt.Sprintf("invalid input value for enum %s: %q", typeDisplay(ctx, &recordColumn{typ: catalog.Type{Name: et.Name}, oid: et.OID}), label)}
 }
 
-// arrayInElems is array_in + array_out for a one-dimensional array literal
-// whose elements are elemType: each non-NULL element through the element's
-// input, re-rendered with array_out's quoting; the unquoted NULL token stays
-// NULL. A multidimensional literal is returned unchanged (goopg's array
-// codec stores one dimension only).
+// arrayInElems is array_in + array_out for an array of elemType: each element that is
+// not NULL goes through the input function of its type.
 func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) {
-	s := strings.TrimSpace(text)
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return text, nil
-	}
-	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
-		if uses, err := usesDomain(ctx, catalog.Type{Name: elemType}); !uses || err != nil {
-			return text, err
-		}
-		for _, sub := range splitArrayElements(s) {
-			if _, err := arrayInElems(ctx, elemType, sub, pos); err != nil {
-				return "", err
-			}
-		}
-		return text, nil
-	}
 	delim := array.ElemDelim(elemType)
-	elems := parseTextArrayElemsDelim(s, delim)
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, e := range elems {
-		if i > 0 {
-			b.WriteByte(delim)
-		}
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-			if err := checkNullOf(ctx, catalog.Type{Name: elemType}); err != nil {
+	v, perr := array.Parse(text, delim)
+	if perr != nil {
+		return "", arrayInputError(perr, pos)
+	}
+	typ := catalog.Type{Name: elemType}
+	for i := range v.Elems {
+		e := &v.Elems[i]
+		if e.Null {
+			if err := checkNullOf(ctx, typ); err != nil {
 				return "", err
 			}
-			b.WriteString("NULL")
 			continue
 		}
-		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, e.Text, pos)
+		d, err := typedFieldInput(ctx, typ, e.Text, pos)
 		if err != nil {
 			return "", err
 		}
-		if d.IsNull() {
-			b.WriteString("NULL")
-			continue
+		if e.Null = d.IsNull(); !e.Null {
+			e.Text = fieldText(ctx, typ, d)
 		}
-		b.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d)))
 	}
-	b.WriteByte('}')
-	return b.String(), nil
+	return v.Text(delim), nil
 }
 
 // capitalizeDetail turns the record tokenizer's lower-case reason into PG's

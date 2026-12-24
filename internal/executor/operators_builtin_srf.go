@@ -47,19 +47,9 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 // generateSubscripts is generate_subscripts (arrayfuncs.c) in a target list.
 func generateSubscripts(_ *Context, args []Datum) ([]Row, error) {
-	dim := args[1].Int
-	lower, n := int64(1), int64(0)
-	text := args[0].StringValue()
-	if bounds, elems, ok := strings.Cut(text, "="); ok && strings.HasPrefix(bounds, "[") {
-		text = elems
-		if d := strings.Split(strings.Trim(bounds, "[]"), "]["); dim >= 1 && dim <= int64(len(d)) {
-			if _, err := fmt.Sscanf(d[dim-1], "%d:", &lower); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if shape, ok := arrayTextShape(text); ok && dim >= 1 && dim <= int64(len(shape)) {
-		n = int64(shape[dim-1])
+	lower, n, err := arrayDimension(args[0].StringValue(), args[1].Int)
+	if err != nil {
+		return nil, err
 	}
 	rows := make([]Row, n)
 	for i := range rows {

@@ -1021,8 +1021,10 @@ func (r *resolver) subscript(x *optimizer.FuncCall) Node {
 		return index(e)
 	}
 	ref.TypeOID = container
-	ref.Lower = []Node{bound(x.Args[1])}
-	ref.Upper = []Node{bound(x.Args[2])}
+	for i := 1; i+1 < len(x.Args); i += 2 {
+		ref.Lower = append(ref.Lower, bound(x.Args[i]))
+		ref.Upper = append(ref.Upper, bound(x.Args[i+1]))
+	}
 	return ref
 }
 

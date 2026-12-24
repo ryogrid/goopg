@@ -17,62 +17,35 @@ func evalArrayCoerce(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error
 		return NullDatum, nil
 	}
 	text := strings.TrimSpace(v.StringValue())
-	bounds := ""
-	if strings.HasPrefix(text, "[") {
-		if eq := strings.IndexByte(text, '='); eq >= 0 {
-			bounds, text = text[:eq+1], text[eq+1:]
-		}
-	}
 	from := optimizer.ExprType(x.Operand)
 	from = catalog.Type{Name: strings.TrimSuffix(from.Name, "[]"), Args: from.Args}
 	to := catalog.Type{Name: strings.TrimSuffix(x.TargetType, "[]")}
-	var b strings.Builder
-	b.WriteString(bounds)
-	if err := coerceArrayElems(ctx, x, from, to, text, &b); err != nil {
-		return NullDatum, err
-	}
-	return NewStringDatum(b.String()), nil
+	return coerceArrayElems(ctx, x, from, to, text)
 }
 
-func coerceArrayElems(ctx *Context, x *optimizer.CastExpr, from, to catalog.Type, text string, b *strings.Builder) error {
-	delim := array.ElemDelim(to.Name)
-	if len(text) >= 2 && arrayLiteralHasNestedBrace(text[1:len(text)-1]) {
-		b.WriteByte('{')
-		for i, sub := range splitArrayElements(text) {
-			if i > 0 {
-				b.WriteByte(delim)
-			}
-			if err := coerceArrayElems(ctx, x, from, to, sub, b); err != nil {
-				return err
-			}
-		}
-		b.WriteByte('}')
-		return nil
+func coerceArrayElems(ctx *Context, x *optimizer.CastExpr, from, to catalog.Type, text string) (Datum, error) {
+	v, perr := array.Parse(text, array.ElemDelim(from.Name))
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, x.Pos())
 	}
-	b.WriteByte('{')
-	for i, e := range parseTextArrayElemsDelim(text, array.ElemDelim(from.Name)) {
-		if i > 0 {
-			b.WriteByte(delim)
-		}
+	for i := range v.Elems {
+		e := &v.Elems[i]
 		d := NullDatum
-		if e.Quoted || !strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+		if !e.Null {
 			var err error
 			if d, err = typedFieldInput(ctx, from, e.Text, x.Pos()); err != nil {
-				return err
+				return NullDatum, err
 			}
 		}
 		d, err := evalWithCaseTest(ctx, x.Elem, d)
 		if err != nil {
-			return err
+			return NullDatum, err
 		}
-		if d.IsNull() {
-			b.WriteString("NULL")
-			continue
+		if e.Null = d.IsNull(); !e.Null {
+			e.Text = fieldText(ctx, to, d)
 		}
-		b.WriteString(quoteArrayTextElem(fieldText(ctx, to, d)))
 	}
-	b.WriteByte('}')
-	return nil
+	return NewStringDatum(v.Text(array.ElemDelim(to.Name))), nil
 }
 
 // evalWithCaseTest evaluates e, in which a CaseTestExpr is the value v.

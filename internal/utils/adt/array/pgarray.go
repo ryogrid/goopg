@@ -261,11 +261,23 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 		// Empty / 0-dim array (ndim==0) → "{}".
 		return "{}", nil
 	}
-	if ndim := int32(binary.LittleEndian.Uint32(payload[0:4])); ndim == 0 {
+	ndim := int(int32(binary.LittleEndian.Uint32(payload[0:4])))
+	if ndim == 0 {
 		return "{}", nil
 	}
-	n := int(binary.LittleEndian.Uint32(payload[12:16]))
-	if n <= 0 {
+	if ndim < 0 || ndim > MaxDim || len(payload) < 12+8*ndim {
+		return "", fmt.Errorf("pgarray: invalid number of dimensions: %d", ndim)
+	}
+	var shape Value
+	for i := 0; i < ndim; i++ {
+		shape.Dims = append(shape.Dims, int(int32(binary.LittleEndian.Uint32(payload[12+4*i:]))))
+		shape.Lower = append(shape.Lower, int(int32(binary.LittleEndian.Uint32(payload[12+4*(ndim+i):]))))
+	}
+	n, tooLarge := itemCount(shape.Dims)
+	if tooLarge != nil {
+		return "", tooLarge
+	}
+	if n == 0 {
 		return "{}", nil
 	}
 	wantOID, size, align, varlena, ok := ElemTypeInfo(elemName)
@@ -290,40 +302,37 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	// nonzero when the array carries a null bitmap right after lbound[0]:
 	// bit i clear = element i is NULL and has no data (ARR_NULLBITMAP).
 	// M0149-0046a.
-	elemData := payload[20:]
+	header := 12 + 8*ndim
+	elemData := payload[header:]
 	var nullBitmap []byte
 	if dataOffset := int(binary.LittleEndian.Uint32(payload[4:8])); dataOffset > 0 {
 		nb := (n + 7) / 8
-		if dataOffset-4 > len(payload) || 20+nb > len(payload) {
+		if dataOffset-4 > len(payload) || header+nb > len(payload) {
 			return "", fmt.Errorf("pgarray: dataoffset %d out of range for a %d-byte array", dataOffset, len(payload)+4)
 		}
-		nullBitmap = payload[20 : 20+nb]
+		nullBitmap = payload[header : header+nb]
 		elemData = payload[dataOffset-4:]
 	}
-	var sb strings.Builder
-	sb.WriteByte('{')
 	off := 0
-	for i := 0; i < n; i++ {
+	var failed error
+	text := shape.render(ElemDelim(elemName), func(sb *strings.Builder, i int) {
+		if failed != nil {
+			return
+		}
 		if nullBitmap != nil && nullBitmap[i/8]&(1<<(i%8)) == 0 {
-			if i > 0 {
-				sb.WriteByte(ElemDelim(elemName))
-			}
 			sb.WriteString("NULL")
-			continue
+			return
 		}
 		off += alignPad(off, align)
 		s, adv, err := DecodeElemStyled(elemName, elemData[min(off, len(elemData)):], varlena, size, st)
 		if err != nil {
-			return "", err
-		}
-		if i > 0 {
-			sb.WriteByte(ElemDelim(elemName))
+			failed = err
+			return
 		}
 		sb.WriteString(s)
 		off += adv
-	}
-	sb.WriteByte('}')
-	return sb.String(), nil
+	})
+	return text, failed
 }
 
 // DecodeElem renders one in-array element and reports how many bytes it spans.

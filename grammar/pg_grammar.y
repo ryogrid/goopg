@@ -2741,19 +2741,19 @@ a_expr:
 			}
 	| a_expr '[' a_expr ':' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, $3, $5)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, $5), $<p>2)
 			}
 	| a_expr '[' ':' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, nil, $4)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, $4), $<p>2)
 			}
 	| a_expr '[' a_expr ':' ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, $3, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, nil), $<p>2)
 			}
 	| a_expr '[' ':' ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, nil, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, nil), $<p>2)
 			}
 
 	/* [NOT] SIMILAR TO [+ ESCAPE] — gram.y :15080-15115; constant folding

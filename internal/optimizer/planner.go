@@ -11672,6 +11672,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return nil, err
 		}
 		return fc, nil
+	case *parser.ArraySubscriptExpr:
+		return subscriptExpr(x, agg.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) })
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, ...] after GROUP BY — resolve each element
 		// through the post-aggregate surface (so group-by columns
@@ -19019,7 +19021,7 @@ func exprType(e Expr) catalog.Type {
 			}
 		case "char_length", "character_length", "length", "octet_length",
 			"bit_length", "array_length", "array_upper", "array_lower",
-			"cardinality", "strpos", "position":
+			"array_ndims", "cardinality", "strpos", "position":
 			// String/array length functions return int4. M0097-0003.
 			return catalog.Type{Name: "int4"}
 		case "regexp_instr", "regexp_count":
@@ -20933,81 +20935,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.ArraySubscriptExpr:
-		if x.IsSlice {
-			// expr[lower:upper] — array slice access. Convert to
-			// array_slice(base, lower, upper) with either bound possibly
-			// a NullConst literal marking "omitted" (defaults to that
-			// dimension's actual bound at eval time). M0134-0079.
-			base, err := resolveExpr(x.Base, ctx)
-			if err != nil {
-				return nil, err
-			}
-			var lower, upper Expr = Expr(&NullConst{pos: x.Pos()}), Expr(&NullConst{pos: x.Pos()})
-			if x.Index != nil {
-				lower, err = resolveExpr(x.Index, ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if x.Upper != nil {
-				upper, err = resolveExpr(x.Upper, ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
-			sl := &FuncCall{pos: x.Pos(), Name: "array_slice", Args: []Expr{base, lower, upper}}
-			sl.ReturnType = exprType(base).Name
-			return sl, nil
-		}
-		// expr[index] — array element access. Convert to array_subscript(base, index)
-		// so the executor can handle it without a new plan node type. M0097-0003.
-		base, err := resolveExpr(x.Base, ctx)
-		if err != nil {
-			return nil, err
-		}
-		// a[i][j]...: one SubscriptingRef carries every subscript of the
-		// chain (transformIndirection), and array_get_element answers NULL
-		// when their count differs from the array's dimensionality. Fold
-		// a chain of plain subscripts into one call; a slice anywhere in
-		// it keeps the nested form. M0149-0001h1a78e.
-		idxExprs := []parser.Expr{x.Index}
-		baseExpr := x.Base
-		for cur := x; !cur.BaseParenthesized; {
-			inner, ok := baseExpr.(*parser.ArraySubscriptExpr)
-			if !ok || inner.IsSlice {
-				break
-			}
-			cur = inner
-			idxExprs = append([]parser.Expr{inner.Index}, idxExprs...)
-			baseExpr = inner.Base
-		}
-		if baseExpr != x.Base {
-			base, err = resolveExpr(baseExpr, ctx)
-			if err != nil {
-				return nil, err
-			}
-		}
-		args := []Expr{base}
-		for _, ie := range idxExprs {
-			idx, err := resolveExpr(ie, ctx)
-			if err != nil {
-				return nil, err
-			}
-			args = append(args, idx)
-		}
-		sub := &FuncCall{pos: x.Pos(), Name: "array_subscript", Args: args}
-		// Stamp the element type the exprType arm already computes. The executor
-		// cannot call exprType (planner-internal) and was inferring the element's
-		// Datum kind from the element TEXT alone, so every element whose kind is
-		// neither int nor text came back KindString and compared lexicographically
-		// — `c[1] = c[2]` over ARRAY['1 mon','30 days']::interval[] answered f
-		// where PG answers t. ReturnType is exprType's own override arm, so
-		// stamping the value it would have returned leaves inference unchanged.
-		// M0119-0006.
-		if et := exprType(sub); et.Name != "" {
-			sub.ReturnType = et.Name
-		}
-		return sub, nil
+		return subscriptExpr(x, ctx.cat, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) })
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, ...] constructor — resolve each element and convert to
 		// array_construct so the executor formats the result as {v1,v2,...}. M0097-0042.
