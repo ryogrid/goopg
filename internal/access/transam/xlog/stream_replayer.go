@@ -65,6 +65,7 @@ type StreamReplayer struct {
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
 	onRelDropReplay func(rel storage.RelFileNode)
 	onSeqReplay     func(rel storage.RelFileNode) // M0149-0077a
+	history         *DecodingHistory
 	catalogDBs      map[uint32]struct{}
 	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
 	standbyLocks StandbyLockHooks
@@ -159,12 +160,6 @@ func (sr *StreamReplayer) SetTwoPhaseReplayHooks(prepare func(endLSN uint64, sta
 	sr.onPreparedFinish = finish
 }
 
-// SetCatalogReplayHook installs a callback invoked, after a replayed commit,
-// for every database whose system catalogs the replayed WAL changed since the
-// previous commit. It is the standby's counterpart of the relcache
-// invalidation PG's commit records carry (XACT_XINFO_HAS_INVALS): the hook
-// refreshes the running standby's catalog so relations the primary created
-// become visible without a restart. Must be called before Run. M0149-0010a.
 // SetInplaceReplayHook installs fn, called after an XLOG_HEAP_INPLACE record of
 // pg_class changed the tuple at line: no commit follows, whose
 // refresh would find it. Must be called before Run.
@@ -183,6 +178,9 @@ func (sr *StreamReplayer) noteInplace(rec Record) {
 		sr.onInplaceReplay(storage.BufferTag{Rel: b.Rel, Block: b.Block}, binary.LittleEndian.Uint16(x.MainData))
 	}
 }
+
+// SetDecodingHistory gives h the former definitions that the primary stored.
+func (sr *StreamReplayer) SetDecodingHistory(h *DecodingHistory) { sr.history = h }
 
 // SetSequenceReplayHook installs fn, called after an XLOG_SEQ_LOG record
 // rebuilt the page of sequence relation rel (seq_redo), so the server's
@@ -279,6 +277,12 @@ func (sr *StreamReplayer) acquireStandbyLocks(ctx context.Context, rec Record) {
 // pinned meanwhile up to date. Call it before Run. M0146-0161.
 func (sr *StreamReplayer) SetAppliedHook(fn func()) { sr.onApplied = fn }
 
+// SetCatalogReplayHook installs a callback invoked, after a replayed commit,
+// for every database whose system catalogs the replayed WAL changed since the
+// previous commit. It is the standby's counterpart of the relcache
+// invalidation PG's commit records carry (XACT_XINFO_HAS_INVALS): the hook
+// refreshes the running standby's catalog so relations the primary created
+// become visible without a restart. Must be called before Run. M0149-0010a.
 func (sr *StreamReplayer) SetCatalogReplayHook(fn func(dbOid uint32)) {
 	sr.onCatalogReplay = fn
 }
@@ -459,6 +463,9 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		// risk a deadlock with concurrent snapshot takers.
 		sr.noteCatalogBlocks(rec)
 		sr.noteInplace(rec)
+		if err := sr.history.Replayed(rec); err != nil {
+			return err
+		}
 		if sr.onSeqReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrSeq &&
 			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogSeqLog {
 			if b, ok := xlogBlockRefByID(rec.XLog, 0); ok {

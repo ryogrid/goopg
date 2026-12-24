@@ -66,7 +66,9 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 			if i+1 < len(comments) {
 				next = comments[i+1]
 			}
-			im.SetComment(catalog.RelationRelationId, tbl.OID, int32(gone)+int32(i), next, dbOid)
+			if err := setComment(ctx, catalog.RelationRelationId, tbl.OID, int32(gone)+int32(i), next); err != nil {
+				return err
+			}
 		}
 	}
 	// pg_class, pg_attribute, pg_attrdef, pg_partitioned_table and the table's

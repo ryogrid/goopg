@@ -30,6 +30,8 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+
+	"github.com/goopg/goopg/internal/testutil/freeport"
 )
 
 // Options controls cluster bring-up.
@@ -159,7 +161,7 @@ func newClusterHandle(name string, opts Options) (*Cluster, error) {
 	}
 	port := opts.Port
 	if port == 0 {
-		p, err := freePort()
+		p, err := freeport.Reserve()
 		if err != nil {
 			return nil, err
 		}
@@ -620,13 +622,4 @@ func appendLDPreload(env []string, soPath string) []string {
 		}
 	}
 	return append(env, "LD_PRELOAD="+soPath)
-}
-
-func freePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
 }

@@ -26,6 +26,7 @@ var catalogRebuildColumns = map[uint32]func() []catalog.Column{
 	2602: PGAmopColumnsPG18,           // pg_amop
 	2603: PGAmprocColumnsPG18,         // pg_amproc
 	2608: PGDependColumnsPG18,         // pg_depend
+	2609: PGDescriptionColumnsPG18,    // pg_description
 }
 
 // reindexSystemCatalogs is REINDEX SYSTEM: ReindexMultipleTables

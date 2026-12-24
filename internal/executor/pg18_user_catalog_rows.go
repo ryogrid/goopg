@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -624,7 +625,9 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewStringDatum(relkind),                         // relkind
 		NewIntDatum(int64(len(tbl.Columns))),            // relnatts
 		NewIntDatum(pgClassRelchecks(cat, tbl)),         // relchecks
-		NewBoolDatum(tbl.RuleIsCanonical),               // relhasrules (M0123-S3: true iff a canonical pg_node_tree ev_action was written)
+		// relhasrules only if PostgreSQL can read a rule: it takes the text that
+		// goopg stores of the others for broken catalog.
+		NewBoolDatum(tbl.RuleIsCanonical || slices.ContainsFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Tree })),
 		NewBoolDatum(len(tbl.Triggers)+len(tbl.InternalTriggers) > 0), // relhastriggers
 		NewBoolDatum(hasSubclass),                        // relhassubclass (PG does not look for children without it)
 		NewBoolDatum(tbl.RowSecurity),                   // relrowsecurity (DU-002 slice 322)
