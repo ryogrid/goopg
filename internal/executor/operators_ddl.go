@@ -14976,13 +14976,14 @@ func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog
 	if leafTbl.ForeignServerName != "" {
 		return nil // it has no storage
 	}
-	return scanHeap(o.ctx, o.ctx.Catalog.RelFileNode(leafTbl), leafTbl.Columns,
+	rel := o.ctx.Catalog.RelFileNode(leafTbl)
+	return scanHeap(o.ctx, rel, leafTbl.Columns,
 		// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
 		func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(o.ctx, *h) },
 		func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
-			vals, allNull := fkColValues(leafTbl.Columns, fk.Columns, row)
-			if allNull {
-				return false, nil
+			vals, allNull, err := fkColValues(o.ctx, rel, leafTbl.Columns, fk.Columns, row)
+			if err != nil || allNull {
+				return false, err
 			}
 			return false, assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals)
 		})
@@ -15594,7 +15595,12 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			}
 			// For partial indexes, skip rows not matching the predicate.
 			if predExpr != nil {
-				pv, pErr := evalExpr(predExpr, row, o.ctx)
+				full, pErr := DetoastRow(o.ctx, rel, tbl.Columns, row)
+				if pErr != nil {
+					o.ctx.Pool.Unpin(slot)
+					return nil, pErr
+				}
+				pv, pErr := evalExpr(predExpr, full, o.ctx)
 				if pErr != nil {
 					o.ctx.Pool.Unpin(slot)
 					return nil, pErr
