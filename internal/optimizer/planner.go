@@ -9906,7 +9906,7 @@ func collectWindowCalls(s *parser.SelectStmt) ([]*parser.FuncCall, error) {
 	seen := map[string]struct{}{}
 	out := make([]*parser.FuncCall, 0)
 	visit := func(e parser.Expr) error {
-		return walkExprForWindows(e, func(fc *parser.FuncCall) error {
+		return walkExpr(e, func(fc *parser.FuncCall) error {
 			if fc.Over == nil {
 				return nil
 			}
@@ -10234,81 +10234,6 @@ func windowFrameKey(fr *parser.WindowFrame) string {
 		b.WriteString(parserExprKey(fr.EndOffset))
 	}
 	return b.String()
-}
-
-func walkExprForWindows(e parser.Expr, fn func(*parser.FuncCall) error) error {
-	switch x := e.(type) {
-	case *parser.BinaryOp:
-		if err := walkExprForWindows(x.Left, fn); err != nil {
-			return err
-		}
-		return walkExprForWindows(x.Right, fn)
-	case *parser.UnaryOp:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.CastExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.ExtractExpr:
-		return walkExprForWindows(x.Source, fn)
-	case *parser.CaseExpr:
-		if x.Operand != nil {
-			if err := walkExprForWindows(x.Operand, fn); err != nil {
-				return err
-			}
-		}
-		for _, w := range x.Whens {
-			if err := walkExprForWindows(w.When, fn); err != nil {
-				return err
-			}
-			if err := walkExprForWindows(w.Then, fn); err != nil {
-				return err
-			}
-		}
-		if x.Else != nil {
-			return walkExprForWindows(x.Else, fn)
-		}
-		return nil
-	case *parser.IsNullExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.IsBoolExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.IsDistinctFromExpr:
-		if err := walkExprForWindows(x.Left, fn); err != nil {
-			return err
-		}
-		return walkExprForWindows(x.Right, fn)
-	case *parser.InExpr:
-		if err := walkExprForWindows(x.Operand, fn); err != nil {
-			return err
-		}
-		for _, v := range x.List {
-			if err := walkExprForWindows(v, fn); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *parser.FuncCall:
-		if err := fn(x); err != nil {
-			return err
-		}
-		for _, a := range x.Args {
-			if err := walkExprForWindows(a, fn); err != nil {
-				return err
-			}
-		}
-		if x.Over != nil {
-			for _, p := range x.Over.PartitionBy {
-				if err := walkExprForWindows(p, fn); err != nil {
-					return err
-				}
-			}
-			for _, o := range x.Over.OrderBy {
-				if err := walkExprForWindows(o.Expr, fn); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }
 
 // pruneUselessGroupByColumns is PostgreSQL's remove_useless_groupby_columns
@@ -11686,10 +11611,16 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
+	case *parser.ArraySubscriptExpr:
+		c, err := resolvedOperands(x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) })
+		if err != nil {
+			return nil, err
+		}
+		return resolveExpr(c, agg.input)
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, ...] after GROUP BY — resolve each element
 		// through the post-aggregate surface (so group-by columns
@@ -11947,7 +11878,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -11995,7 +11926,69 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	}
+	if c, err := resolvedOperands(e, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); c != nil || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return resolveExpr(c, win.input)
+	}
 	return resolveExprForWindowInput(e, win.input, win.agg)
+}
+
+// resolvedOperands copies e with its operands resolved, for the expressions that
+// need nothing else from the surface they are read from. It is nil for others.
+func resolvedOperands(e parser.Expr, resolve func(parser.Expr) (Expr, error)) (parser.Expr, error) {
+	var err error
+	operand := func(a parser.Expr) parser.Expr {
+		if a == nil || err != nil {
+			return a
+		}
+		v, verr := resolve(a)
+		if verr != nil {
+			err = verr
+			return a
+		}
+		return &starItem{Expr: a, value: v}
+	}
+	all := func(in []parser.Expr) []parser.Expr {
+		out := make([]parser.Expr, len(in))
+		for i, a := range in {
+			out[i] = operand(a)
+		}
+		return out
+	}
+	switch x := e.(type) {
+	case *parser.ArrayConstructorExpr:
+		c := *x
+		c.Elements = all(x.Elements)
+		return &c, err
+	case *parser.RowExpr:
+		c := *x
+		c.Elems = all(x.Elems)
+		return &c, err
+	case *parser.CollateExpr:
+		c := *x
+		c.Operand = operand(x.Operand)
+		return &c, err
+	case *parser.LikeEscapePattern:
+		c := *x
+		c.Pattern, c.Escape = operand(x.Pattern), operand(x.Escape)
+		return &c, err
+	case *parser.FieldSelect:
+		c := *x
+		c.Arg = operand(x.Arg)
+		return &c, err
+	case *parser.ArraySubscriptExpr:
+		c := *x
+		c.Index, c.Upper = operand(x.Index), operand(x.Upper)
+		if inner, ok := x.Base.(*parser.ArraySubscriptExpr); ok && err == nil { // all subscripts are one call
+			c.Base, err = resolvedOperands(inner, resolve)
+		} else {
+			c.Base = operand(x.Base)
+		}
+		return &c, err
+	}
+	return nil, nil
 }
 
 func resolveTargetsAfterWindow(targets []parser.ResTarget, win *windowSurface) ([]Expr, Schema, error) {
@@ -12355,7 +12348,7 @@ func exprHasUserAggregate(e parser.Expr, cat catalog.Catalog) bool {
 
 func parserExprHasWindowFunc(e parser.Expr) bool {
 	found := false
-	_ = walkExprForWindows(e, func(fc *parser.FuncCall) error {
+	_ = walkExpr(e, func(fc *parser.FuncCall) error {
 		if fc.Over != nil {
 			found = true
 		}
@@ -20741,7 +20734,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
