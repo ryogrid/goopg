@@ -1155,23 +1155,6 @@
 +   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)) SEMI JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
 +   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3, r7.c1, r7.c2, r7.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r7 ON (((r1.c2 <= r7.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r7.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r8 WHERE ((r1.c2 = r8.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
-#### 1419 join,rtindex
-# EXPLAIN (verbose, costs off)
-# SELECT ft2.* FROM ft2 WHERE
-#   c1 = ANY (
-# 	SELECT c1 FROM ft2 WHERE
-# 	  EXISTS (SELECT 1 FROM ft4 WHERE ft4.c2 = ft2.c2))
-#   AND ft2.c1 > 900
-#   ORDER BY ft2.c1 LIMIT 10;
-                                                                                                                                                           QUERY PLAN                                                                                                                                                           
- -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan
-    Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8
--   Relations: (public.ft2) SEMI JOIN ((public.ft2 ft2_1) SEMI JOIN (public.ft4))
--   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r3 WHERE ((r1."C 1" = r3."C 1")) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r4 WHERE ((r3.c2 = r4.c2)))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
-+   Relations: ((public.ft2) SEMI JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r4 WHERE ((r1."C 1" = r4."C 1"))) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r2 WHERE ((r1.c2 = r2.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
- (4 rows)
 #### 1449 join,rtindex,columns
 # EXPLAIN (verbose, costs off)
 # 	SELECT ft2.*, ft4.* FROM ft2 INNER JOIN
@@ -1321,40 +1304,6 @@
     ->  CTE Scan on cte
           Output: cte.c1, cte.c2, cte.c3, cte.c4, cte.c5, cte.c6, cte.c7, cte.c8
  (13 rows)
-#### 1621 epq,output
-# EXPLAIN (verbose, costs off)
-# UPDATE ft2 SET c3 = 'baz'
-#   FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)
-#   WHERE ft2.c1 > 2000 AND ft2.c2 === ft4.c1
-#   RETURNING ft2.*, ft4.*, ft5.*;                                                    -- can't be pushed down
-                                                                                                                                           QUERY PLAN                                                                                                                                          
- ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Update on public.ft2
-    Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3
-    Remote SQL: UPDATE "S 1"."T 1" SET c3 = $2 WHERE ctid = $1 RETURNING "C 1", c2, c3, c4, c5, c6, c7, c8
-    ->  Nested Loop
-          Output: 'baz'::text, ft2.ctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3
-          Join Filter: (ft2.c2 === ft4.c1)
-          ->  Foreign Scan on public.ft2
-                Output: ft2.ctid, ft2.*, ft2.c2
-                Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ctid FROM "S 1"."T 1" WHERE (("C 1" > 2000)) FOR UPDATE
-          ->  Foreign Scan
-                Output: ft4.*, ft4.c1, ft4.c2, ft4.c3, ft5.*, ft5.c1, ft5.c2, ft5.c3
-                Relations: (public.ft4) INNER JOIN (public.ft5)
--               Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, r2.c1, r2.c2, r2.c3, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r3.c1, r3.c2, r3.c3 FROM ("S 1"."T 3" r2 INNER JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1))))
-+               Remote SQL: SELECT CASE WHEN (r6.*)::text IS NOT NULL THEN ROW(r6.c1, r6.c2, r6.c3) END, r6.c1, r6.c2, r6.c3, CASE WHEN (r7.*)::text IS NOT NULL THEN ROW(r7.c1, r7.c2, r7.c3) END, r7.c1, r7.c2, r7.c3 FROM ("S 1"."T 3" r6 INNER JOIN "S 1"."T 4" r7 ON (((r6.c1 = r7.c1))))
-                ->  Hash Join
-                      Output: ft4.*, ft4.c1, ft4.c2, ft4.c3, ft5.*, ft5.c1, ft5.c2, ft5.c3
-                      Hash Cond: (ft4.c1 = ft5.c1)
-                      ->  Foreign Scan on public.ft4
-                            Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
-                            Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
-                      ->  Hash
-                            Output: ft5.*, ft5.c1, ft5.c2, ft5.c3
-                            ->  Foreign Scan on public.ft5
-                                  Output: ft5.*, ft5.c1, ft5.c2, ft5.c3
-                                  Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
- (24 rows)
 #### 1630 epq,output
 # EXPLAIN (verbose, costs off)
 # DELETE FROM ft2
