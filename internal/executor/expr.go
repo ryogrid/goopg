@@ -14970,18 +14970,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					Hint:    "No function matches the given name and argument types. You might need to add explicit type casts.",
 					Pos:     x.Pos()}
 			}
-			// bpchar: PG's bpcharoctetlen returns the raw datum size, and PG
-			// stores bpchar blank-padded — octet_length('ab'::char(10)) is 10,
-			// not 2. Since M0143-0007b the datum is padded already, so this is
-			// a no-op on newly written rows — but a row written before that
-			// change is trimmed on disk and still needs the pad. Contrast
-			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
-			// deliberately different. M0119-0006 (65th slice).
-			_, isParam := x.Args[0].(*optimizer.ParamRef) // of any length
-			if tm := declaredBpcharTypmod(x.Args[0]); tm > 0 && !isParam {
-				t := catalog.Type{Name: "char", Args: []int64{tm}}
-				return Datum{Kind: KindInt, Int: int64(len(catalog.PadBpchar(t, s.StringValue())))}, nil
-			}
+			// A char(n) value has its blanks already (bpcharoctetlen), and bpchar
+			// has no length to pad to.
 			return Datum{Kind: KindInt, Int: int64(len(s.StringValue()))}, nil
 		}
 	case "bit_length":
