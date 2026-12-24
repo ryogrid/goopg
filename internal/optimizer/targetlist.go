@@ -1066,7 +1066,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	up, _ := x.Grouping()
 	if up == nil {
 		out := w.leaf(x, need, flags, target)
-		if _, all := w.physical(x, out, flags); !all && !target && x.Rels == nil {
+		if _, all := w.physical(x, out, flags); !all && !target {
 			// attr_needed: also the columns of join clauses that the plan does
 			// not have here.
 			for i, c := range x.Output() {

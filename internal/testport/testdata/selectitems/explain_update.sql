@@ -3,6 +3,7 @@ create table u1 (a int primary key, b text default 'dd', c varchar(10), d numeri
 create table u2 (x int, y text, z int);
 create view uv as select a, c from u1 where a > 0;
 set max_parallel_workers_per_gather = 0;
+set enable_bitmapscan = off;
 explain (verbose, costs off) update u1 set b = 'x';
 explain (verbose, costs off) update u1 set d = 3, a = a + 1 where b = 'q';
 explain (verbose, costs off) update u1 set b = default, c = null;
