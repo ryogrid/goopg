@@ -16,6 +16,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"math/big"
 	"strconv"
 	"strings"
@@ -443,6 +444,9 @@ func statLiteralEqual(stamped, literal, typeName string) bool {
 	if stamped == literal {
 		return true
 	}
+	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
+		return a == b
+	}
 	if eq, ok := statNumericEqual(stamped, literal, typeName); ok {
 		return eq
 	}
@@ -463,7 +467,6 @@ func statNumericEqual(a, b, typeName string) (eq, ok bool) {
 		}
 		return ca == cb, true
 	case "numeric", "decimal", "int2", "int4", "int8", "smallint", "integer", "int", "bigint":
-		// Every MCV is compared for every clause and index, and a Rat is slow.
 		if ia, err := strconv.ParseInt(a, 10, 64); err == nil {
 			if ib, err := strconv.ParseInt(b, 10, 64); err == nil {
 				return ia == ib, true
@@ -598,17 +601,8 @@ func scalarIneqSelStats(op parser.OpCode, stats *catalog.ColumnStats, literal, t
 	mcvHits := 0.0
 	for _, mcv := range stats.MCV {
 		mcvMass += mcv.Frequency
-		if histCmp(mcv.Value, literal, typeName) >= 0 {
-			// Need to know if this MCV value satisfies op.
-			c := histCmp(mcv.Value, literal, typeName)
-			if rangeOpMatches(op, c) {
-				mcvHits += mcv.Frequency
-			}
-		} else {
-			c := -1
-			if rangeOpMatches(op, c) {
-				mcvHits += mcv.Frequency
-			}
+		if rangeOpMatches(op, histCmp(mcv.Value, literal, typeName)) {
+			mcvHits += mcv.Frequency
 		}
 	}
 	nonMCVMass := 1.0 - mcvMass - stats.NullFrac
@@ -884,6 +878,9 @@ func rangeOpMatches(op parser.OpCode, cmp int) bool {
 // path (same function); anything else falls back to byte-wise
 // compare.
 func histCmp(a, b, typeName string) int {
+	if ia, ib, ok := smallIntegers(a, b, typeName); ok {
+		return cmp.Compare(ia, ib)
+	}
 	// bpchar ordering is truelen ordering (bpcharcmp, varchar.c:909):
 	// the stats-stamped bound is blank-padded and the literal is not,
 	// so trailing blanks must be stripped on both sides before any
@@ -906,6 +903,45 @@ func histCmp(a, b, typeName string) int {
 		}
 	}
 	return strings.Compare(a, b)
+}
+
+// smallIntegers returns a and b if they are integers of a number type that a
+// float64 holds exactly. A plan compares every common value and many bounds for
+// every clause and index, and the general way to read a number is slow.
+func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
+	if x, ok = smallInteger(a); !ok {
+		return 0, 0, false
+	}
+	if y, ok = smallInteger(b); !ok {
+		return 0, 0, false
+	}
+	switch strings.ToLower(typeName) {
+	case "int", "int2", "int4", "int8", "smallint", "integer", "bigint", "numeric", "decimal", "float4", "float8", "real", "double precision":
+		return x, y, true
+	}
+	return 0, 0, false
+}
+
+func smallInteger(s string) (int64, bool) {
+	digits := s
+	if len(s) > 0 && s[0] == '-' {
+		digits = s[1:]
+	}
+	if len(digits) == 0 || len(digits) > 15 {
+		return 0, false
+	}
+	var v int64
+	for i := range len(digits) {
+		c := digits[i] - '0'
+		if c > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(c)
+	}
+	if len(digits) < len(s) {
+		v = -v
+	}
+	return v, true
 }
 
 // numericValue parses a histogram-bound or literal string back to

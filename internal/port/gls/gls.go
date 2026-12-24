@@ -33,6 +33,18 @@ import (
 // labelKey is the pprof label key under which the backend id is stored.
 const labelKey = "goopg_backend_id"
 
+// workerKey is the key of a background worker's process number. It is not a
+// backend id: a worker inserts WAL through stripe 0.
+const workerKey = "goopg_worker_id"
+
+// SetWorkerID is SetBackendID for a background worker, to be read by WorkerID.
+func SetWorkerID(id int32) {
+	pprof.SetGoroutineLabels(pprof.WithLabels(
+		context.Background(),
+		pprof.Labels(workerKey, strconv.Itoa(int(id))),
+	))
+}
+
 // SetBackendID stamps the calling goroutine — and every goroutine it
 // later spawns (pprof labels are inherited at `go` time) — with the given
 // backend id. Call once per connection at backend startup; it is a

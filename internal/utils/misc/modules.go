@@ -98,6 +98,7 @@ func (r *Registry) setCustomGlobal(name, value string, source Source) (bool, err
 			return false, err
 		}
 		mv.v.Value, mv.v.Source = canon, source
+		noteChange()
 	}
 	v := newPlaceholder(name)
 	v.Value, v.Source = value, source
@@ -126,6 +127,7 @@ func (r *Registry) reloadPlaceholders(present map[string]bool) []string {
 		}
 		if mv, ok := r.moduleVars[key]; ok {
 			mv.v.Value, mv.v.Source = mv.v.BootVal, SourceDefault
+			noteChange()
 		}
 		if v.Value != "" {
 			changed = append(changed, v.Name)
@@ -215,10 +217,12 @@ func (s *SessionRegistry) replacePlaceholder(key string, v *Variable) []*Validat
 		canon, err := v.canonicalize(value)
 		if err != nil {
 			delete(layer, key)
+			noteChange()
 			warnings = append(warnings, &ValidationError{Code: "22023", Msg: err.Error()})
 			continue
 		}
 		layer[key] = canon
+		noteChange()
 	}
 	return warnings
 }
@@ -247,6 +251,7 @@ func (s *SessionRegistry) reservePrefix(prefix string) []*ValidationError {
 		delete(s.txPrior, key)
 		for _, layer := range s.layers() {
 			delete(layer, key)
+			noteChange()
 		}
 		warnings = append(warnings, &ValidationError{Code: "42602",
 			Msg:    fmt.Sprintf("invalid configuration parameter name \"%s\", removing it", name),

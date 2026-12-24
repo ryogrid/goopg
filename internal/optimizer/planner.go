@@ -185,6 +185,12 @@ func PlanWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerS
 // (`useprefix = es->rtable_size > 1`) for it. M0148-0001e.
 func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (_ Node, _ int, err error) {
 	defer planPanicAsError(&err)
+	switch stmt.(type) {
+	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt, *parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt:
+		// Nothing below concerns them, and they are planned for each execution.
+		node, err := planStmtWithSettings(stmt, cat, plannerSet, nil)
+		return node, 0, err
+	}
 	// P0-E8: one planState per top-level statement (planstate.go); a
 	// re-entrant call (a view body, EXPLAIN's inner statement, COPY
 	// (query)) already carries its statement's and shares it.

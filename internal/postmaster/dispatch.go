@@ -1610,10 +1610,30 @@ func sessionPlannerSettings(sess *misc.SessionRegistry) optimizer.PlannerSetting
 	if sess == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	return plannerSettingsFrom(func(name string) (string, bool) {
-		_, eff, ok := sess.Get(name)
-		return eff, ok
-	})
+	return plannerInputsOf(sess).settings
+}
+
+// plannerInputs are the session's planner settings and their part of the
+// plan-cache key.
+type plannerInputs struct {
+	settings    optimizer.PlannerSettings
+	fingerprint string
+}
+
+// plannerInputsOf reads some fifty settings, so it keeps the result until one
+// changes.
+func plannerInputsOf(sess *misc.SessionRegistry) *plannerInputs {
+	return sess.Planner.Get(func() any {
+		ps := plannerSettingsFrom(func(name string) (string, bool) {
+			_, eff, ok := sess.Get(name)
+			return eff, ok
+		})
+		return &plannerInputs{ps, plannerCacheFingerprint(ps,
+			sessionScanToggleOff(sess, "enable_seqscan"),
+			sessionScanToggleOff(sess, "enable_indexscan"),
+			sessionScanToggleOff(sess, "enable_bitmapscan"),
+			sessionScanToggleOff(sess, "enable_indexonlyscan"))}
+	}).(*plannerInputs)
 }
 
 // ctxPlannerSettings is sessionPlannerSettings for the paths that hold an
@@ -1816,13 +1836,13 @@ const blockSizeBytesForPlanner = 8192
 // PostgreSQL's plancache replans for the same reason when
 // SearchPathMatchesCurrentEnvironment fails. M0146-0155.
 func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
-	ps := sessionPlannerSettings(sess)
-	return plannerCacheFingerprint(ps,
-		sessionScanToggleOff(sess, "enable_seqscan"),
-		sessionScanToggleOff(sess, "enable_indexscan"),
-		sessionScanToggleOff(sess, "enable_bitmapscan"),
-		sessionScanToggleOff(sess, "enable_indexonlyscan")) +
-		"\x1f" + strings.Join(usableSchemas(sess), ",")
+	fp := ""
+	if sess == nil {
+		fp = plannerCacheFingerprint(optimizer.DefaultPlannerSettings(), false, false, false, false)
+	} else {
+		fp = plannerInputsOf(sess).fingerprint
+	}
+	return fp + "\x1f" + strings.Join(usableSchemas(sess), ",")
 }
 
 // plannerCacheFingerprint formats every planner input the cache key must
