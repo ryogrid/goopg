@@ -63,3 +63,16 @@ SELECT count(*) FROM (SELECT DISTINCT v FROM o) x FULL JOIN (SELECT k, max(v) v 
 SELECT count(*) FROM (SELECT DISTINCT v FROM o) x LEFT JOIN (SELECT k, max(v) v FROM n GROUP BY k) y ON x.v = y.v WHERE x.v < 3 AND y.k IS NULL;
 SELECT * FROM (SELECT k, v FROM o UNION ALL SELECT k, count(*) FROM n GROUP BY k) x WHERE k = 1 AND v > 4 ORDER BY v;
 SELECT * FROM (SELECT k FROM o INTERSECT SELECT k FROM n) x WHERE k = 1;
+-- a simple subquery of JOIN USING or of an outer join
+CREATE TABLE cs (id int PRIMARY KEY, c int, t text) PARTITION BY RANGE (id);
+CREATE TABLE cs1 PARTITION OF cs FOR VALUES FROM (0) TO (100);
+CREATE TABLE cs2 PARTITION OF cs FOR VALUES FROM (100) TO (200);
+INSERT INTO cs SELECT i, i % 7, 't' || i FROM generate_series(0, 199) i;
+CREATE VIEW csv AS SELECT * FROM cs;
+SELECT * FROM csv x JOIN cs y USING (id) WHERE id = 105;
+SELECT x.t, y.t FROM (SELECT * FROM cs) x LEFT JOIN csv y ON x.id = y.id AND y.c = 3 WHERE x.id IN (3, 104) ORDER BY 1;
+SELECT count(*), min(y.t) FROM cs x LEFT JOIN (SELECT * FROM cs WHERE c = 2) y USING (id) WHERE y.id IS NULL AND x.c = 2;
+SELECT count(*) FROM cs x LEFT JOIN (SELECT id, c FROM cs) y USING (id) WHERE y.c = 4 AND id > 150;
+SELECT x.c, y.c FROM (SELECT * FROM cs) x FULL JOIN (SELECT * FROM cs WHERE id < 5) y USING (id) WHERE x.c = 3 AND id < 20 ORDER BY id;
+DROP VIEW csv;
+DROP TABLE cs;

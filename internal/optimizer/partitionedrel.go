@@ -593,7 +593,9 @@ func (s *searchCtx) joinedOnPartitions(p1, p2 *relPartition, clauses []*restrict
 	}
 	for k := range matched {
 		// exprs_known_equal: an equivalence class can have both without a clause.
-		if !matched[k] && !s.sameClassKeys(p1.keys[k], p2.keys[k]) && !s.sameConstantKeys(p1.keys[k], p2.keys[k]) {
+		// That a constant is on both sides of an outer join does not put them into
+		// one class, as the classes have different join domains.
+		if !matched[k] && !s.sameClassKeys(p1.keys[k], p2.keys[k]) && (outer || !s.sameConstantKeys(p1.keys[k], p2.keys[k])) {
 			return false
 		}
 	}

@@ -164,7 +164,8 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 
 // queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
 // is replaced by a member of its equivalence class (find_em_for_rel). It is nil if
-// the search knows only the first of the keys.
+// the search knows only the first of the keys, or if an outer join above rel sets a
+// key to NULL: what is sorted there is not the column of rel.
 func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
 	if s.queryPathkeysCut || len(s.queryPathkeys) == 0 {
 		return nil
@@ -173,6 +174,9 @@ func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
 	out := slices.Clone(s.queryPathkeys)
 	for i := range out {
 		rs, ok := relidsOfExpr(out[i].Expr, s.itemSpans)
+		if ok && s.nulledAbove(rs, rel.Relids) {
+			return nil
+		}
 		if !ok || rs == 0 || relsSubset(rs, rel.Relids) {
 			continue
 		}
@@ -189,6 +193,18 @@ func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
 		}
 	}
 	return out
+}
+
+// nulledAbove says whether an outer join that is not part of the join of rels has
+// columns of keys, which are among rels, on a nullable side.
+func (s *searchCtx) nulledAbove(keys, rels RelSet) bool {
+	return slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool {
+		if sj == nil || sj.Jointype != parser.JoinLeft && sj.Jointype != parser.JoinFull ||
+			relsOverlap(sj.SynLefthand, sj.SynRighthand) || relsSubset(sj.MinLefthand|sj.MinRighthand, rels) {
+			return false
+		}
+		return relsOverlap(keys&rels, sj.SynRighthand) || sj.Jointype == parser.JoinFull && relsOverlap(keys&rels, sj.SynLefthand)
+	})
 }
 
 // addForeignPaths runs GetForeignPaths; the paths replace the one that

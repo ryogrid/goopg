@@ -162,6 +162,10 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 	if im == nil || st == nil || !st.settings.EnablePartitionPruning || EvalPruneArg == nil {
 		return nil
 	}
+	// That of a partition which is partitioned itself is only a description.
+	if t, ok := im.LookupTableByOID(tbl.OID); ok {
+		tbl = t
+	}
 	var clauses []Expr
 	add := func(e Expr, below Node) {
 		for _, c := range splitAnd(e) {

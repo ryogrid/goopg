@@ -205,6 +205,21 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		}
 	case "concat", "concat_ws", "format":
 		return catalog.Type{Name: "text"}, true
+	// SQLValueFunction, which is not in pg_proc.
+	case "current_date":
+		return catalog.Type{Name: "date"}, true
+	case "current_time":
+		return catalog.Type{Name: "timetz"}, true
+	case "current_timestamp":
+		return catalog.Type{Name: "timestamptz"}, true
+	case "localtime":
+		return catalog.Type{Name: "time"}, true
+	case "localtimestamp":
+		return catalog.Type{Name: "timestamp"}, true
+	case "current_user", "current_role", "user", "session_user", "current_catalog":
+		if len(x.Args) == 0 {
+			return catalog.Type{Name: "name"}, true
+		}
 	case "array_construct":
 		// ARRAY[e1, ...]: an array of its first element's type (a nested
 		// constructor is already an array). `||` picks array_cat /

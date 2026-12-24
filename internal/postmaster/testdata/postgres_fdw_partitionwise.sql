@@ -75,6 +75,21 @@ SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id
 # * leaves the tableoid out
 SELECT * FROM o LEFT JOIN i ON o.id = i.id WHERE cust = 3 AND o.id < 30 ORDER BY o.id, line
 SELECT * FROM o FULL JOIN i ON o.id = i.id WHERE coalesce(cust, 3) = 3 AND coalesce(line, 1) = 1 ORDER BY o.id, i.id LIMIT 12
+# an outer join with a constant is not one of partitions, but both sides ask one
+SET plan_cache_mode = force_generic_plan
+PREPARE lj(int) AS SELECT o.note, i.qty FROM o LEFT JOIN i USING (id) WHERE id = $1 ORDER BY 2
+PREPARE aj(int) AS SELECT o.note FROM o WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id)
+EXPLAIN (COSTS OFF) EXECUTE lj(12)
+EXPLAIN (COSTS OFF) EXECUTE aj(12)
+EXECUTE lj(17)
+EXECUTE lj(12)
+EXECUTE aj(12)
+RESET plan_cache_mode
 # off
 SET enable_partitionwise_join = off
+# a simple subquery of JOIN USING takes the condition
+SET plan_cache_mode = force_generic_plan
+PREPARE sj(int) AS SELECT x.note, i.qty FROM (SELECT * FROM o) x JOIN i USING (id) WHERE id = $1
+EXPLAIN (COSTS OFF) EXECUTE sj(17)
+RESET plan_cache_mode
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200

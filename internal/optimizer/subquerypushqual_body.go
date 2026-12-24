@@ -10,10 +10,12 @@ import (
 )
 
 // The rest of what set_subquery_pathlist does with baserestrictinfo. After
-// pushWhereQualsIntoGroupedItems and pushWhereQualsIntoUnionAllItems this pass
-// takes the conditions on columns of subqueries that have DISTINCT, window
-// functions or set operations, on views, and constants that come from an
-// equality with a column of a table: `x.k = t.k AND t.k = 1` restricts x too.
+// pushWhereQualsIntoUnionAllItems this pass takes the conditions on columns of
+// subqueries that have GROUP BY, DISTINCT, window functions or set operations, on
+// views, and constants that come from an equality with a column of a table:
+// `x.k = t.k AND t.k = 1` restricts x too. It also takes those on a simple subquery
+// that PostgreSQL pulls up and goopg does not, such as one of JOIN USING or of an
+// outer join.
 //
 // A condition on one subquery moves into it. A constant is copied, as other
 // relations and the grouping of this query need it as well: the condition stays,
@@ -287,11 +289,16 @@ func columnIsValue(c parser.Expr) (*parser.ColumnRef, parser.Expr, bool) {
 // qualItemsOf lists the relations of the FROM clause of s.
 func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catalog) ([]*qualItem, bool) {
 	var items []*qualItem
+	pullsUp := parentFromAdmitsDerivedPullup(s)
 	for ci, f := range from {
 		first := len(items)
-		items = append(items, newQualItem(f.Base, ci, 0, cat))
+		pulled := pullsUp
+		if pulled && len(f.Joins) > 0 {
+			_, _, pulled = splitInnerJoinChainForPullup(s.FromExprs[ci], cat)
+		}
+		items = append(items, newQualItem(f.Base, ci, 0, pulled, cat))
 		for k, j := range f.Joins {
-			x := newQualItem(j.Right, ci, k+1, cat)
+			x := newQualItem(j.Right, ci, k+1, pulled, cat)
 			switch j.Type {
 			case parser.JoinInner, parser.JoinCross:
 			case parser.JoinLeft, parser.JoinAnti:
@@ -319,7 +326,8 @@ func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catal
 	return items, len(items) == len(s.From)
 }
 
-func newQualItem(rv parser.RangeVar, chain, pos int, cat catalog.Catalog) *qualItem {
+// newQualItem describes rv. pulled says that it is pulled up if it is simple.
+func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Catalog) *qualItem {
 	x := &qualItem{rv: rv, alias: rv.Alias, chain: chain, pos: pos}
 	if x.alias == "" {
 		x.alias = rv.Name
@@ -366,8 +374,8 @@ func newQualItem(rv parser.RangeVar, chain, pos int, cat catalog.Catalog) *qualI
 	if x.body == nil {
 		return x
 	}
-	if !x.collectArms(x.body, bodyCat) || len(x.arms) == 1 && x.arms[0].simple() {
-		x.body, x.arms = nil, nil // a simple subquery is pulled up
+	if !x.collectArms(x.body, bodyCat) || pulled && len(x.arms) == 1 && x.arms[0].simple() {
+		x.body, x.arms = nil, nil
 	}
 	if rv.Subquery == nil {
 		if x.body != nil && len(x.names) != len(x.arms[0].targets) {
