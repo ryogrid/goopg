@@ -508,6 +508,8 @@ func walkColumnRefsImpl(e Expr, onIdx func(int), onRef func(*ColumnRef), onOuter
 		walkColumnRefsImpl(x.Right, onIdx, onRef, onOuter)
 	case *CollateExpr:
 		walkColumnRefsImpl(x.Operand, onIdx, onRef, onOuter)
+	case *SortUsing:
+		walkColumnRefsImpl(x.Operand, onIdx, onRef, onOuter)
 	case *RowExpr:
 		for _, el := range x.Elems {
 			walkColumnRefsImpl(el, onIdx, onRef, onOuter)

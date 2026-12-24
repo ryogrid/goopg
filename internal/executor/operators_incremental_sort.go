@@ -210,7 +210,7 @@ func (o *incrementalSortOp) lessKeyVals(a, b []Datum) (bool, error) {
 		if k.Expr != nil {
 			pos = k.Expr.Pos()
 		}
-		cmp, err := compareDatumTyped(av, bv, pos, k.Expr)
+		cmp, err := compareSortValues(o.ctx, k.Expr, av, bv, pos)
 		if err != nil {
 			return false, err
 		}

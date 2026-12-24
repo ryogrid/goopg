@@ -293,38 +293,6 @@ func limitNumberType(name string) bool {
 	return false
 }
 
-// limitParseConst is limitConstant for a clause that is not resolved yet: nil
-// for an absent one, and a *ParamRef, which limitConstant declines, for one
-// that is not constant. Only numbers and their operators and casts, and the
-// parameters of a custom plan, are resolved, which needs no subplan.
-func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
-	if p == nil {
-		return nil
-	}
-	var simple func(e parser.Expr) bool
-	simple = func(e parser.Expr) bool {
-		switch x := e.(type) {
-		case *parser.IntegerConst, *parser.NullConst, *parser.NumericConst, *parser.StringConst:
-			return true
-		case *parser.ParamRef:
-			return paramValue(cat, x.Number) != nil
-		case *parser.CastExpr:
-			return simple(x.Operand) && limitNumberType(x.Type.Name)
-		case *parser.UnaryOp:
-			return simple(x.Operand)
-		case *parser.BinaryOp:
-			return simple(x.Left) && simple(x.Right)
-		}
-		return false
-	}
-	if simple(p) {
-		if e, err := resolveLimit(p, &resolveContext{}, cat, "LIMIT"); err == nil {
-			return e
-		}
-	}
-	return &ParamRef{}
-}
-
 // limitTuplesFromEstimates is the absolute half of `preprocess_limit`'s
 // arithmetic (planner.c:2636-2650) as `cost_tuplesort` consumes it: the
 // `limit_tuples` bound, i.e. count+offset when the LIMIT is a usable bound,

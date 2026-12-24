@@ -48,7 +48,7 @@ type pruneGen struct {
 	mutableOp, mutableArg, hasExecArgs bool
 }
 
-func newPruneGen(im *catalog.InMemory, env partition.Env, desc *partition.Desc, target pruneTarget) *pruneGen {
+func newPruneGen(im *catalog.InMemory, cat catalog.Catalog, env partition.Env, desc *partition.Desc, target pruneTarget) *pruneGen {
 	g := &pruneGen{im: im, env: env, tbl: desc.Parent, key: desc.Key, target: target}
 	g.list.Key = desc.Key
 	g.keys = make([]Expr, len(desc.Key.Cols))
@@ -56,6 +56,9 @@ func newPruneGen(im *catalog.InMemory, env partition.Env, desc *partition.Desc, 
 		if c.Expr != nil {
 			if e, err := ResolveExprOver(c.Expr, im, "", []*catalog.Table{desc.Parent}, []string{""}); err == nil {
 				g.keys[i] = FoldConstants(e)
+				if e, err := foldValue(e, cat); err == nil { // as the clauses are
+					g.keys[i] = e
+				}
 			}
 		}
 	}

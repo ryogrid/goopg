@@ -3,6 +3,7 @@ package optimizer
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -190,27 +191,58 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 		return nil, err
 	}
 	if r.Builtin {
+		// The operators for a byte by byte comparison of records (rowtypes.c).
+		if name := map[string]string{"*=": "record_image_eq", "*<>": "record_image_ne"}[op.Name]; name != "" {
+			return &FuncCall{pos: pos, Name: name, Args: args, ReturnType: "bool"}, nil
+		}
 		return nil, unsupported
 	}
 	if !catalog.IsStoredName(op.Schema) {
 		noteUserOperator(cat, pos, r.Call.OID)
 	}
-	return operatorFuncCall(pos, r, args), nil
+	call, err := operatorFuncCall(cat, pos, r, args)
+	if err != nil {
+		return nil, err
+	}
+	return inlineOperator(cat, call)
+}
+
+// inlineOperator is inlineResolved for the function of a user's operator.
+func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
+	fc, ok := e.(*FuncCall)
+	if !ok || fc.Op == nil || fc.Op.ProcSchema == "" {
+		return e, nil
+	}
+	if rs := cat.Routines(); rs != nil {
+		noteRoutine(cat, rs.LookupByOID(fc.Op.Proc))
+	}
+	return inlineResolved(cat, fc)
 }
 
 // resolveOverloadedOperator looks for a user-defined operator with the symbol
 // of a built-in one. ok is false when the built-in operators decide.
 func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
 	if code == parser.OpAnd || code == parser.OpOr || code == parser.OpNot {
-		for _, a := range args {
-			if err := requireBoolean(a, code.String()); err != nil {
+		cast := false
+		for i, a := range args {
+			if err := coerceOperandToBoolean(cat, &args[i], code.String()); err != nil {
 				return nil, false, err
 			}
+			cast = cast || args[i] != a
 		}
-		return nil, false, nil
+		if !cast {
+			return nil, false, nil
+		}
+		if len(args) == 1 {
+			return &UnaryOp{pos: pos, Op: code, Operand: args[0]}, true, nil
+		}
+		return &BinaryOp{pos: pos, Op: code, Left: args[0], Right: args[1]}, true, nil
 	}
 	if cat == nil {
 		return nil, false, nil
+	}
+	if e, err := castBuiltinOperator(cat, pos, code, args); e != nil || err != nil {
+		return e, err == nil, err
 	}
 	name := code.String()
 	if !catalog.UserOperatorNamed(cat, name) {
@@ -226,7 +258,11 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		return nil, false, err
 	}
 	noteUserOperator(cat, pos, r.Call.OID)
-	return operatorFuncCall(pos, r, args), true, nil
+	if e, err = operatorFuncCall(cat, pos, r, args); err != nil {
+		return nil, false, err
+	}
+	e, err = inlineOperator(cat, e)
+	return e, err == nil, err
 }
 
 // overBaseType is an operand of a built-in operator: a domain's operators are
@@ -243,14 +279,25 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
-// type the analyzer does not know.
-func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+// checkArrayOperator refuses a literal compared with a record, and looks up the comparison
+// of an array, and any operator of
+// ARRAY(SELECT ...): the analyzer leaves them to the planner.
+func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+	if err := checkRecordOperand(cat, x.Op, l, r); err != nil {
+		return err
+	}
 	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	if cat == nil || !isSublink(l) && !isSublink(r) {
+	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	check := isSublink(l) || isSublink(r)
+	switch x.Op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		check = check || isArray(l) || isArray(r)
+	}
+	if cat == nil || !check {
 		return nil
 	}
-	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
+	res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r})
+	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res != nil && res.Builtin {
 		return err
 	}
 	return nil
@@ -280,12 +327,32 @@ func isConditionLeaf(e Expr) bool {
 
 // coerceToBoolean is coerce_to_boolean (parse_coerce.c) for the condition of a
 // clause: a string literal becomes a boolean.
-func coerceToBoolean(e *Expr, construct string) error {
+func coerceToBoolean(cat catalog.Catalog, e *Expr, construct string) error {
+	if c := userCasts(cat); c != nil {
+		if _, _, user := c.UserCastPathway(parsefunc.BoolOID, typeOrZero(c, *e), parsefunc.CoerceAssignment); user {
+			out, err := castTo(cat, c, *e, parsefunc.BoolOID, parsefunc.CoerceAssignment)
+			if err == nil {
+				*e = out
+			}
+			return err
+		}
+	}
 	if s, ok := (*e).(*StringConst); ok && !s.BitString && (s.Type.Name == "" || s.Type.Name == UnknownTypeName) {
 		*e = &CastExpr{pos: s.Pos(), Operand: s, TargetType: "bool", SourceType: "unknown"}
 		return nil
 	}
 	return requireBoolean(*e, construct)
+}
+
+// coerceOperandToBoolean is coerceToBoolean for AND, OR and NOT.
+func coerceOperandToBoolean(cat catalog.Catalog, e *Expr, construct string) error {
+	if userCasts(cat) == nil {
+		return requireBoolean(*e, construct)
+	}
+	if isUntypedLiteral(*e) {
+		return nil
+	}
+	return coerceToBoolean(cat, e, construct)
 }
 
 // requireBoolean is coerce_to_boolean for operators the analyzer cannot type:
@@ -331,20 +398,23 @@ func leftmostPos(e Expr) int {
 	return e.Pos()
 }
 
-func operatorFuncCall(pos int, r *OperatorResolution, args []Expr) Expr {
+func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args []Expr) (Expr, error) {
 	call := *r.Call
 	in := make([]Expr, len(args))
 	for i, a := range args {
 		in[i] = a
 		if r.Coerce[i] != "" {
-			in[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: r.Coerce[i], SourceType: exprType(a).Name}
+			var err error
+			if in[i], err = coerceCast(cat, &CastExpr{pos: a.Pos(), Operand: a, TargetType: r.Coerce[i], SourceType: exprType(a).Name}, parsefunc.CoerceImplicit); err != nil {
+				return nil, err
+			}
 			call.Coerced[i] = true
 		}
 	}
 	fc := &FuncCall{pos: pos, Name: call.ProcName, Args: in, ReturnType: r.Result, Operator: r.Display, Op: &call}
 	if call.ProcSchema != "" {
 		fc.Name = call.ProcSchema + "." + call.ProcName
-		return fc
+		return fc, nil
 	}
 	// A built-in function runs as the operator it belongs to.
 	if len(in) == 1 {
@@ -359,11 +429,11 @@ func operatorFuncCall(pos int, r *OperatorResolution, args []Expr) Expr {
 				call.Code, fc.Name = parser.OpUnknown, "bitnot"
 			}
 		}
-		return fc
+		return fc, nil
 	}
 	code := parser.ParseBinaryOp(r.BuiltinOperator)
 	if code == parser.OpUnknown {
-		return fc
+		return fc, nil
 	}
 	right := in[1]
 	if call.Quantifier != "" {
@@ -375,7 +445,7 @@ func operatorFuncCall(pos int, r *OperatorResolution, args []Expr) Expr {
 	} else if f, ok := impl.(*FuncCall); ok {
 		fc.Name = f.Name
 	}
-	return fc
+	return fc, nil
 }
 
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that

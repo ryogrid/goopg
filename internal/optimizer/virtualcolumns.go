@@ -37,7 +37,7 @@ func expandVirtual(e Expr, bindings []rangeBinding, always func(b *rangeBinding)
 			b, _ := virtualBinding(bindings, cr, cat)
 			reads = reads || b != nil
 		}
-		if row, ok := x.(*RowExpr); ok && row.Whole {
+		if row, ok := x.(*RowExpr); ok && !row.Constructor {
 			wholeRow = true
 		}
 		return true

@@ -43,21 +43,21 @@ func (o *scalarFuncScanOp) Next() (TupleSlot, error) {
 		return nil, err
 	}
 	sch := o.Schema()
-	// When the schema has multiple columns (a composite/table-returning
+	// When the function returns a row (a composite/table-returning
 	// non-SETOF routine, e.g. `FROM mki8(1,2)`), the datum is a composite
 	// text "(v1,v2,...)" — decompose it into individual column values, same
 	// as the SETOF sibling userSrfScanOp.Next(). M0134-0015c.
-	if len(sch) > 1 && val.Kind == KindNull {
+	if o.plan.Row && val.Kind == KindNull {
 		return SlotFromRow(nil, make(Row, len(sch))), nil
 	}
-	if len(sch) > 1 && val.Kind == KindString {
+	if o.plan.Row && val.Kind == KindString {
 		row, err := functionResultRow(o.ctx, val.StringValue(), sch)
 		if err != nil {
 			return nil, err
 		}
 		return SlotFromRow(nil, row), nil
 	}
-	if len(sch) > 1 && val.IsNull() {
+	if o.plan.Row && val.IsNull() {
 		row := make(Row, len(sch))
 		for i := range row {
 			row[i] = NullDatum

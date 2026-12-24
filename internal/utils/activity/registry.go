@@ -5,7 +5,9 @@
 package activity
 
 import (
+	"context"
 	"fmt"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -961,6 +963,9 @@ func SetCurrentGoroutine(reg *ActivityRegistry, procNum int32) {
 	goroutineActivityMu.Lock()
 	goroutineActivityMap[id] = goroutineActivityEntry{reg: reg, procNum: procNum}
 	goroutineActivityMu.Unlock()
+	if _, backend := gls.BackendID(); !backend && reg == globalRegistry.Load() {
+		gls.SetWorkerID(procNum) // so that the map is not needed
+	}
 }
 
 // SwapCurrentGoroutine is SetCurrentGoroutine for a while: restore puts back
@@ -984,6 +989,9 @@ func SwapCurrentGoroutine(reg *ActivityRegistry, procNum int32) (restore func())
 
 // ClearCurrentGoroutine removes the calling goroutine's entry.
 func ClearCurrentGoroutine() {
+	if _, worker := gls.WorkerID(); worker {
+		pprof.SetGoroutineLabels(context.Background())
+	}
 	id := goroutineID()
 	goroutineActivityMu.Lock()
 	delete(goroutineActivityMap, id)
@@ -1016,6 +1024,9 @@ func LookupByBackendID() (*ActivityRegistry, int32, bool) {
 		return nil, 0, false
 	}
 	procNum, ok := gls.BackendID()
+	if !ok {
+		procNum, ok = gls.WorkerID()
+	}
 	if !ok {
 		return nil, 0, false
 	}

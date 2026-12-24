@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
@@ -296,6 +297,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range deps {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
+			views := viewsUsing(d.ctx, d.im, d.dbOid, func(v *catalog.Table, u optimizer.Uses) bool { return slices.Contains(u.Routines, r.OID) },
+				func(def string) bool { return mayCall(d.im, d.dbOid, def, r) })
+			for _, v := range views {
+				out = append(out, d.dropTableObject(o, v))
+			}
 			for _, op := range d.im.ListUserOperators(d.dbOid) {
 				if op.FuncOID == r.OID {
 					out = append(out, d.dropOperatorObject(o, op))
@@ -345,7 +351,7 @@ func viewCalls(v *catalog.Table, oid uint32) bool {
 }
 
 // dropRoutineDependents is the part of DROP FUNCTION for what needs the
-// function: wrappers, triggers, views, stored expressions and other functions.
+// function: wrappers, triggers, casts, views, stored expressions and other functions.
 // The function itself is left to the caller.
 func (o *ddlOp) dropRoutineDependents(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()

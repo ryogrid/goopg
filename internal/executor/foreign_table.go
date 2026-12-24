@@ -28,7 +28,7 @@ func requireForeignRoutine(ctx *Context, tbl *catalog.Table) error {
 func planErrorAsExec(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
-		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return err
 }

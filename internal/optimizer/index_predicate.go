@@ -46,5 +46,11 @@ func IndexPredicateExpr(idx *catalog.Index) parser.Expr {
 
 // ResolveIndexPredicateOf is ResolveIndexPredicate over IndexPredicateExpr.
 func ResolveIndexPredicateOf(cat catalog.Catalog, idx *catalog.Index, tbl *catalog.Table) (Expr, error) {
+	if st := planStateOf(cat); st != nil {
+		// The functions in it are not the query's (noteRoutine).
+		uses, unsafe := st.uses, st.parallelUnsafe
+		st.uses = nil
+		defer func() { st.uses, st.parallelUnsafe = uses, unsafe }()
+	}
 	return ResolveIndexPredicate(cat, IndexPredicateExpr(idx), tbl)
 }

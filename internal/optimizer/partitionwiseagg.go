@@ -38,19 +38,21 @@ func partitionedInput(n Node) *RelOptInfo {
 }
 
 // addPartitionwiseGroupingPaths adds to grouped the paths that group the
-// partitions of the input of agg. It reports whether there are any.
-func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (bool, error) {
+// partitions of the input of agg, and gives the best path then. It is nil if there are
+// no such paths.
+func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (*Path, error) {
 	if !ps.EnablePartitionwiseAggregate || agg.GroupingSets != nil || len(agg.GroupingMasks) > 0 {
-		return false, nil
+		return nil, nil
 	}
 	having, copied := copyColumns(having)
 	if !copied {
-		return false, nil
+		return nil, nil
 	}
 	parent, full, err := groupPartitions(agg, having, grouped, cat, cp, ps, tupleFraction)
 	if parent == nil || err != nil {
-		return false, err
+		return nil, err
 	}
+	var without [][2]*Path
 	if full {
 		// These come first in PostgreSQL, and so win a tie.
 		others := grouped.Pathlist
@@ -59,14 +61,26 @@ func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having E
 			p.mergeKeys, p.Pathkeys = p.Pathkeys, inputGroupKeys(agg, p.Pathkeys)
 			addPath(grouped, p, "partitionwise-grouping")
 		}
+		// The groups of the partitions have been through HAVING.
+		var quals []Expr
+		if having != nil {
+			quals = splitAnd(having)
+		}
 		for _, p := range others {
-			addPath(grouped, p, "grouping")
+			priced := *p
+			applyHavingQualsToOffer(&priced, quals, agg, cp)
+			addPath(grouped, &priced, "grouping")
+			without = append(without, [2]*Path{&priced, p})
 		}
 	} else {
 		addFinalGroupingPaths(grouped, parent, agg, cp, ps)
 	}
 	setCheapest(grouped)
-	return true, nil
+	best := getCheapestFractionalPath(grouped, tupleFraction)
+	for _, p := range without {
+		*p[0] = *p[1] // the caller has HAVING above it
+	}
+	return best, nil
 }
 
 // groupPartitions is create_partitionwise_grouping_paths: the appends of the

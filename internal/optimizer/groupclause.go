@@ -26,7 +26,11 @@ package optimizer
 // column name. PG matches through the target entry (tleSortGroupRef), which
 // also pairs equal non-column expressions; that wider match is ledgered.
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // processedGroupItem is one entry of the processed group clause: an index
 // into the group item list handed to processedGroupOrder, and its direction.
@@ -45,7 +49,8 @@ func processedGroupOrder(groupItems []parser.Expr, s *parser.SelectStmt) []proce
 	if s == nil || s.GroupingSets != nil || len(s.OrderBy) == 0 || len(groupItems) == 0 {
 		return nil
 	}
-	sorts := sortClauseItems(s)
+	// GroupClauseKey has no operator of a user: GROUP BY sorts by "<" then.
+	sorts := slices.DeleteFunc(sortClauseItems(s), func(it presearchSortItem) bool { return it.using != nil })
 	if len(sorts) == 0 {
 		return nil
 	}

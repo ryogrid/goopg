@@ -110,9 +110,12 @@ func (f *fixture) plan(t *testing.T, sql string) (optimizer.Node, error) {
 	ps := optimizer.DefaultPlannerSettings()
 	ps.TimeZone, _ = f.scope.Settings("timezone")
 	ps.DateStyle, _ = f.scope.Settings("datestyle")
+	if v, ok := f.scope.Settings("intervalstyle"); ok {
+		ps.IntervalStyle = v
+	}
 	ps.EnablePresortedAggregate = false // its sort renumbers the aggregate's columns
 	cat := catalog.WithSearchPath(f.mem, nil)
-	cat.ParamTypes = f.params
+	cat.ParamTypes, cat.Settings = f.params, f.scope.Settings
 	return optimizer.PlanWithSettings(stmts[0], cat, ps)
 }
 

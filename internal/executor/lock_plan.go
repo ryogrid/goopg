@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -246,21 +247,32 @@ func checkInheritedColumns(cat catalog.Catalog, parent, child *catalog.Table) er
 // one, and locks its relations. ctx must be the function call's own: a table
 // rewritten since the outer statement began needs a newer snapshot.
 func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
-	cat := ctxPlanCatalog(ctx)
-	mode := ""
-	if ctx.GetSetting != nil {
-		mode, _ = ctx.GetSetting("plan_cache_mode")
+	return planNestedIn(ctx, stmt, func() catalog.Catalog { return ctxPlanCatalog(ctx) })
+}
+
+// planNestedIn is planNested with the names looked up in the catalog that names returns.
+func planNestedIn(ctx *Context, stmt parser.Stmt, names func() catalog.Catalog) (optimizer.Node, error) {
+	return planLocked(ctx, func() (optimizer.Node, error) {
+		cat := names()
+		// Each call makes its plan, so it makes a custom one.
+		if len(ctx.Params) > 0 && !generic(ctx) {
+			cat = WithParamValues(ctx, cat)
+		}
+		return planInStatement(ctx, stmt, cat)
+	})
+}
+
+func generic(ctx *Context) bool {
+	if ctx.GetSetting == nil {
+		return false
 	}
-	// The plan is for this execution only.
-	if len(ctx.Params) > 0 && mode != "force_generic_plan" {
-		cat = WithParamValues(ctx, cat)
-	}
-	return planLocked(ctx, func() (optimizer.Node, error) { return planInStatement(ctx, stmt, cat) })
+	mode, _ := ctx.GetSetting("plan_cache_mode")
+	return strings.EqualFold(mode, "force_generic_plan")
 }
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx)
+	ps := optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx)
 	// The other settings of the session do not get here yet.
 	if ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
