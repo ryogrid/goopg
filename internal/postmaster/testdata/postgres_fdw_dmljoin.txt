@@ -59,17 +59,10 @@ UPDATE t1 x SET a = x.a + y.a, b = upper(y.c) || x.b FROM t2 y WHERE x.id = y.id
   =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.w, r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 WHERE ((a < 3)) FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
 UPDATE t1 SET v = t2.w, a = t2.w, b = t2.id FROM t2 WHERE t1.id = t2.id AND t1.a < 3
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.w, r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,2)', $2 = '1', $3 = '2', $4 = '1.00']
   s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,6)', $2 = '3', $3 = '6', $4 = '3.00']
@@ -137,20 +130,10 @@ UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t1.id = t3.id AND t2.
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t1 o)
-  =         Remote SQL: SELECT r2.b, r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.b, r2.v) END FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
-  =         ->  Merge Join
-  =               Merge Cond: (t1.id = ((o.id + 1)))
-  =               ->  Sort
-  =                     Sort Key: t1.id
-  =                     ->  Foreign Scan on public.t1
-  =                           Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Sort
-  =                     Sort Key: ((o.id + 1))
-  =                     ->  Foreign Scan on public.t1 o
-  =                           Remote SQL: SELECT id, a, b, v FROM public.t1
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
 UPDATE t1 SET b = o.b || o.id FROM t1 o WHERE t1.id = o.id + 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.b, r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.b, r2.v) END FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = 'b11']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = 'b22']
@@ -608,16 +591,10 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = 1000 RETURNING t2.id, t1.
   =   Remote SQL: UPDATE public.nulls SET y = $2 WHERE ctid = $1
   =   ->  Foreign Scan
   =         Relations: (public.nulls) INNER JOIN (public.t3)
-  =         Remote SQL: SELECT r1.x, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.d) END FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
-  =         ->  Nested Loop
-  =               ->  Foreign Scan on public.nulls
-  =                     Remote SQL: SELECT x, y, ctid FROM public.nulls FOR UPDATE
-  =               ->  Materialize
-  =                     ->  Foreign Scan on public.t3
-  =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((id = 1))
+  =         Remote SQL: SELECT ... FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
 UPDATE nulls SET y = 'was ' || coalesce(nulls.x::text, 'null') FROM t3 WHERE t3.id = 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.x, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.d) END FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = 'was null']
   s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = 'was 1']
@@ -631,20 +608,13 @@ UPDATE nulls SET y = 'was ' || coalesce(nulls.x::text, 'null') FROM t3 WHERE t3.
   =   Remote SQL: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y
   =   ->  Foreign Scan
   =         Relations: (public.nulls) INNER JOIN (public.nulls o)
-  =         Remote SQL: SELECT r2.x, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
-  =         ->  Nested Loop
-  =               Join Filter: (NOT (nulls.x IS DISTINCT FROM o.x))
-  =               ->  Foreign Scan on public.nulls
-  =                     Remote SQL: SELECT x, y, ctid FROM public.nulls FOR UPDATE
-  =               ->  Materialize
-  =                     ->  Foreign Scan on public.nulls o
-  =                           Remote SQL: SELECT x, y FROM public.nulls
+  =         Remote SQL: SELECT ... FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
 UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
   = (,-1)|(,)|t|NULL
   = (1,1)|(1,)|f|1
   = (3,3)|(3,three)|f|3
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.x, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y [$1 = '(0,1)', $2 = '-1']
   s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y [$1 = '(0,2)', $2 = '1']
@@ -712,20 +682,13 @@ DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND local
   =   ->  Foreign Scan
   =         Filter: (t1.id = COALESCE(nulls.x, 2))
   =         Relations: (public.t1) INNER JOIN (public.nulls)
-  =         Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, r1.id, r2.x FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = COALESCE(nulls.x, 2))
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.nulls
-  =                           Remote SQL: SELECT x, y FROM public.nulls
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
 UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls
   = 2|(,)|(,)
   = 1|(1,)|(1,)
   = 3|(3,three)|(3,three)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, r1.id, r2.x FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = '(,)']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,1)', $2 = '(1,)']
@@ -832,17 +795,10 @@ EXECUTE up(NULL, 'q')
   =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.a, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
 UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.a, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = '2']
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,4)', $2 = '3']
@@ -869,20 +825,13 @@ UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id
   =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.a, r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
 UPDATE t1 SET a = localf(t2.a), b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.*, t1.*
   = 2|1|c1|1|2|2|c1|1.00
   = 4|2|c0|2|4|3|c0|2.00
   = 6|NULL|c1|3|6|NULL|c1|3.00
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.a, r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2', $3 = 'c1']
   s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '3', $3 = 'c0']
@@ -902,20 +851,13 @@ UPDATE t1 SET a = localf(t2.a), b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 
   =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.a, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
 UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1
   = (2,1,c1,1)|(2,2,b2,1.00)
   = (4,2,c0,2)|(4,3,b1,2.00)
   = (6,,c1,3)|(6,,b0,3.00)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.a, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2']
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '3']
@@ -934,20 +876,13 @@ UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNIN
   =   ->  Foreign Scan
   =         Filter: (localf((t1.a + t2.a)) > 2)
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
 UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t1.id, t2.id
   = 2|2
   = 8|8
   = 12|12
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,2)', $2 = 'c1']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,8)', $2 = 'c0']
@@ -968,20 +903,13 @@ UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 R
   =   ->  Foreign Scan
   =         Filter: (localf((t1.a + t2.a)) > 2)
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
 DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
   = c1|2
   = c0|8
   = c0|12
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,2)']
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,8)']
@@ -999,28 +927,10 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNIN
   =   ->  Foreign Scan
   =         Filter: ((t1.a + 1) = localf(t3.a))
   =         Relations: ((public.t1) INNER JOIN (public.t2)) INNER JOIN (public.t3)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r1.a, r3.a FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
-  =         ->  Merge Join
-  =               Merge Cond: ((t2.w = t3.id) AND (((t1.a + 1)) = (localf(t3.a))))
-  =               ->  Sort
-  =                     Sort Key: t2.w, ((t1.a + 1))
-  =                     ->  Merge Join
-  =                           Merge Cond: (t1.id = t2.id)
-  =                           ->  Sort
-  =                                 Sort Key: t1.id
-  =                                 ->  Foreign Scan on public.t1
-  =                                       Remote SQL: SELECT id, a, ctid FROM public.t1 FOR UPDATE
-  =                           ->  Sort
-  =                                 Sort Key: t2.id
-  =                                 ->  Foreign Scan on public.t2
-  =                                       Remote SQL: SELECT id, a, c, w FROM public.t2
-  =               ->  Sort
-  =                     Sort Key: t3.id, (localf(t3.a))
-  =                     ->  Foreign Scan on public.t3
-  =                           Remote SQL: SELECT id, a, d FROM public.t3
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
 DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r1.a, r3.a FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: CLOSE cN
   s1: COMMIT TRANSACTION
@@ -1045,23 +955,14 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.cti
   =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.w, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
   =         SubPlan 1
-  =           ->  Seq Scan on public.loc l
-  =                 Filter: (l.a = t2.w)
 UPDATE t1 SET (a, b) = (SELECT l.a, l.b FROM loc l WHERE l.a = t2.w) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*
   = 2|1|one|1.00
   = 4|2|two|2.00
   = 6|NULL|NULL|3.00
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.w, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '1', $3 = 'one']
   s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '2', $3 = 'two']
@@ -1081,23 +982,13 @@ UPDATE t1 SET (a, b) = (SELECT l.a, l.b FROM loc l WHERE l.a = t2.w) FROM t2 WHE
   =   Remote SQL: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b
   =   ->  Foreign Scan
   =         Relations: (public.gen) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.a, r1.b) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
-  =         ->  Merge Join
-  =               Merge Cond: (gen.a = t2.w)
-  =               ->  Sort
-  =                     Sort Key: gen.a
-  =                     ->  Foreign Scan on public.gen
-  =                           Remote SQL: SELECT a, b, ctid FROM public.gen FOR UPDATE
-  =               ->  Sort
-  =                     Sort Key: t2.w
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
 UPDATE gen SET a = t2.id FROM t2 WHERE gen.a = t2.w RETURNING gen.*, t2.w
   = 2|4|1
   = 4|8|2
   = 6|12|3
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.id, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.a, r1.b) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = '2']
   s1: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '4']
@@ -1115,17 +1006,11 @@ UPDATE gen SET a = t2.id FROM t2 WHERE gen.a = t2.w RETURNING gen.*, t2.w
   =   Remote SQL: DELETE FROM public.gen WHERE ctid = $1 RETURNING a, b
   =   ->  Foreign Scan
   =         Relations: (public.gen) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
-  =         ->  Nested Loop
-  =               ->  Foreign Scan on public.gen
-  =                     Remote SQL: SELECT a, ctid FROM public.gen WHERE ((a = 1)) FOR UPDATE
-  =               ->  Materialize
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w = 1))
+  =         Remote SQL: SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
 DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w
   = 1|2|1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.gen WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)']
   s1: DEALLOCATE prep
@@ -1146,19 +1031,12 @@ DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w
   =               Sort Key: t2.w
   =               ->  Foreign Scan
   =                     Relations: (public.t1) INNER JOIN (public.t2)
-  =                     Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =                     ->  Hash Join
-  =                           Hash Cond: (t1.id = t2.id)
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =                           ->  Hash
-  =                                 ->  Foreign Scan on public.t2
-  =                                       Remote SQL: SELECT id, a, c, w FROM public.t2
+  =                     Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
 UPDATE t1 SET b = loc.b FROM t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING t1.id, t1.b, t2.c, loc.a
   = 2|one|c1|1
   = 4|two|c0|2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = 'one']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,4)', $2 = 'two']
@@ -1182,19 +1060,12 @@ UPDATE t1 SET b = loc.b FROM t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURN
   =               Sort Key: t2.w
   =               ->  Foreign Scan
   =                     Relations: (public.t1) INNER JOIN (public.t2)
-  =                     Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =                     ->  Hash Join
-  =                           Hash Cond: (t1.id = t2.id)
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
-  =                           ->  Hash
-  =                                 ->  Foreign Scan on public.t2
-  =                                       Remote SQL: SELECT id, a, c, w FROM public.t2
+  =                     Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
 DELETE FROM t1 USING t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
   = 1|one|c1|b2
   = 2|two|c0|b1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING b [$1 = '(0,2)']
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING b [$1 = '(0,4)']
@@ -1216,13 +1087,6 @@ DELETE FROM t1 USING t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.
   =               ->  Foreign Scan
   =                     Relations: (public.t1) INNER JOIN (public.t2)
   =                     Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.b, r2.v) END, r2.b, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r3.c, r3.w FROM (public.t1 r2 INNER JOIN public.t2 r3 ON (((r2.id = r3.id))))
-  =                     ->  Hash Join
-  =                           Hash Cond: (t1.id = t2.id)
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, a, b, v FROM public.t1
-  =                           ->  Hash
-  =                                 ->  Foreign Scan on public.t2
-  =                                       Remote SQL: SELECT id, a, c, w FROM public.t2
 DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
   = 1|one|c1|b2
   = 2|two|c0|b1
@@ -1238,7 +1102,6 @@ INSERT INTO loc VALUES (1, 'one'), (2, 'two')
   = Delete on public.t1
   =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
   =   ->  Hash Join
-  =         Inner Unique: true
   =         Hash Cond: (t1.id = t2.id)
   =         ->  Foreign Scan on public.t1
   =               Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
@@ -1274,7 +1137,6 @@ DELETE FROM t1 WHERE id IN (SELECT id FROM t2)
   = Delete on public.t1
   =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
   =   ->  Hash Join
-  =         Inner Unique: true
   =         Hash Cond: (t1.id = t2.id)
   =         ->  Foreign Scan on public.t1
   =               Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
@@ -1387,21 +1249,10 @@ UPDATE t1 SET a = 9 WHERE id NOT IN (SELECT id FROM t2)
   = Delete on public.t1
   =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
   =   ->  Hash Join
-  =         Inner Unique: true
   =         Hash Cond: (t2.w = t3.id)
   =         ->  Foreign Scan
   =               Relations: (public.t1) INNER JOIN (public.t2)
-  =               Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =               ->  Merge Join
-  =                     Merge Cond: (t1.id = t2.id)
-  =                     ->  Sort
-  =                           Sort Key: t1.id
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
-  =                     ->  Sort
-  =                           Sort Key: t2.id
-  =                           ->  Foreign Scan on public.t2
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   =         ->  Hash
   =               ->  HashAggregate
   =                     Group Key: t3.id
@@ -1409,7 +1260,7 @@ UPDATE t1 SET a = 9 WHERE id NOT IN (SELECT id FROM t2)
   =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((a > 0))
 DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3 WHERE ((a > 0))
   s1: FETCH 100 FROM cN
@@ -1430,18 +1281,10 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t
   = Update on public.t1
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id
   =   ->  Hash Join
-  =         Inner Unique: true
   =         Hash Cond: (t1.a = t3.a)
   =         ->  Foreign Scan
   =               Relations: (public.t1) INNER JOIN (public.t2)
-  =               Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, r1.a, r2.c, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =               ->  Hash Join
-  =                     Hash Cond: (t1.id = t2.id)
-  =                     ->  Foreign Scan on public.t1
-  =                           Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =                     ->  Hash
-  =                           ->  Foreign Scan on public.t2
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   =         ->  Hash
   =               ->  HashAggregate
   =                     Group Key: t3.a
@@ -1452,7 +1295,7 @@ UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3
   = 6|6
   = 12|12
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, r1.a, r2.c, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3 WHERE ((d < 'd3'))
   s1: FETCH 100 FROM cN
@@ -1542,23 +1385,13 @@ DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id A
   =         Hash Cond: (x.id = y.id)
   =         ->  Foreign Scan
   =               Relations: (public.t1) INNER JOIN (public.t2 x)
-  =               Remote SQL: SELECT r1.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r3.id FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
-  =               ->  Merge Join
-  =                     Merge Cond: (t1.id = x.id)
-  =                     ->  Sort
-  =                           Sort Key: t1.id
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
-  =                     ->  Sort
-  =                           Sort Key: x.id
-  =                           ->  Foreign Scan on public.t2 x
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
   =         ->  Hash
   =               ->  Foreign Scan on public.t3 y
   =                     Remote SQL: SELECT id, a, d FROM public.t3
 DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r3.id FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3
   s1: FETCH 100 FROM cN
@@ -1654,20 +1487,13 @@ DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.c, r3.a, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 WHERE ((id < 9)) FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w > 1))
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
 UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w
   = 4|NULL|NULL|2
   = 6|1|c11|3
   = 8|3|c03|4
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.c, r3.a, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b [$1 = '(0,4)', $2 = NULL]
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b [$1 = '(0,6)', $2 = 'c11']
@@ -1700,17 +1526,10 @@ DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.c, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 WHERE ((a < 3)) FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
 UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.c, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,2)', $2 = 'c1']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,6)', $2 = 'c1']
@@ -1727,19 +1546,12 @@ UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4
   =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.w, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 WHERE ((a < 3)) FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
 UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id
   ERROR 44000 new row violates check option for view "vchk"
       DETAIL Failing row contains (6, 3, null, null).
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.w, r3.ctid, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.b, r3.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a [$1 = '(0,2)', $2 = '1']
   s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a [$1 = '(0,6)', $2 = '3']
@@ -1794,19 +1606,12 @@ CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW EXECUTE FUNCTION trf()
   =   Remote SQL: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 3))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
 UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
   = 2|2|c1|1.00|1
   = 4|NULL|c0|2.00|2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2', $3 = '2', $4 = 'c1', $5 = '1.00']
   s1: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '4', $3 = NULL, $4 = 'c0', $5 = '2.00']
@@ -1838,19 +1643,12 @@ CREATE TRIGGER tr AFTER UPDATE OR DELETE ON t1 FOR EACH ROW EXECUTE FUNCTION trf
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 3))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
 UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
   = 1
   = 2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r2.c, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = 'c1']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = 'c0']
@@ -1867,19 +1665,12 @@ UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
   =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v
   =   ->  Foreign Scan
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
-  =         ->  Hash Join
-  =               Hash Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 3))
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
 DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
   = 1
   = 2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)']
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)']
@@ -1943,20 +1734,13 @@ WITH u AS (UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETUR
   =         Hash Cond: (t2.w = s.k)
   =         ->  Foreign Scan
   =               Relations: (public.t1) INNER JOIN (public.t2)
-  =               Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r2.a, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =               ->  Hash Join
-  =                     Hash Cond: (t1.id = t2.id)
-  =                     ->  Foreign Scan on public.t1
-  =                           Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
-  =                     ->  Hash
-  =                           ->  Foreign Scan on public.t2
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   =         ->  Hash
   =               ->  CTE Scan on s
 WITH s AS MATERIALIZED (SELECT 2 AS k) DELETE FROM t1 USING t2, s WHERE t1.id = t2.id AND t2.w = s.k RETURNING t2.*, k
   = 4|2|c0|2|2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.id, r2.a, r2.c, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,4)']
   s1: DEALLOCATE prep
@@ -1988,7 +1772,7 @@ UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w = 1
 UPDATE t1 SET b = t1.b || t2.w FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.id, t1.b
   = 2|c11
   = 4|b12
-  s1: DECLARE cN CURSOR FOR SELECT r1.b, r2.w, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,13)', $2 = 'c11']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,4)', $2 = 'b12']
@@ -2175,11 +1959,11 @@ ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: COMMIT TRANSACTION
 UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
   = d1|1|2
@@ -2199,11 +1983,11 @@ UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNIN
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
   s1: COMMIT TRANSACTION
 \changes UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
@@ -2223,14 +2007,7 @@ UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNIN
   =   ->  Foreign Scan
   =         Filter: (localf((t1.a + t2.a)) > 2)
   =         Relations: (public.t1) INNER JOIN (public.t2)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  =         ->  Merge Join
-  =               Merge Cond: (t1.id = t2.id)
-  =               ->  Foreign Scan on public.t1
-  =                     Remote SQL: SELECT id, a, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
-  =               ->  Materialize
-  =                     ->  Foreign Scan on public.t2
-  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: EXPLAIN SELECT id, a, ctid FROM public.t1 FOR UPDATE
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2
@@ -2238,7 +2015,7 @@ UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNIN
   s1: EXPLAIN SELECT id, a, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: COMMIT TRANSACTION
 DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
   = c1|2
@@ -2251,8 +2028,8 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNIN
   s1: EXPLAIN SELECT id, a, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.c, r1.a, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,2)']
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,8)']
@@ -2281,11 +2058,11 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNIN
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: COMMIT TRANSACTION
 UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
   = d1|1|2
@@ -2305,11 +2082,11 @@ UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNIN
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
   s1: COMMIT TRANSACTION
 \changes UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
@@ -2338,11 +2115,11 @@ UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNIN
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: COMMIT TRANSACTION
 DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
   = d1|1|2
@@ -2362,11 +2139,11 @@ DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNI
   s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
   s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
   s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id))))
   s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
-  s1: EXPLAIN SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
   s1: DELETE FROM public.t1 r1 USING (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) WHERE ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
   s1: COMMIT TRANSACTION
 \changes DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
@@ -2404,29 +2181,14 @@ DELETE FROM t1 USING t2 LEFT JOIN (t3 JOIN t2 o ON t3.id = o.w) ON t2.w = o.id W
   =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b
   =   ->  Foreign Scan
   =         Relations: ((public.t1) INNER JOIN (public.t2)) LEFT JOIN (public.t3)
-  =         Remote SQL: SELECT r3.d, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
-  =         ->  Hash Left Join
-  =               Hash Cond: (t2.id = t3.id)
-  =               ->  Merge Join
-  =                     Merge Cond: (t1.id = t2.id)
-  =                     ->  Sort
-  =                           Sort Key: t1.id
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 WHERE ((a > 0)) FOR UPDATE
-  =                     ->  Sort
-  =                           Sort Key: t2.id
-  =                           ->  Foreign Scan on public.t2
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t3
-  =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((a > 0))
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
 UPDATE t1 SET b = coalesce(t3.d, 'none') FROM t2 LEFT JOIN t3 ON t2.id = t3.id AND t3.a > 0 WHERE t1.id = t2.id AND t1.a > 0 RETURNING t1.id, t1.b
   = 2|d2
   = 6|none
   = 8|none
   = 12|none
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r3.d, r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = 'd2']
   s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,6)', $2 = 'none']
@@ -2455,29 +2217,14 @@ UPDATE t1 SET b = 'f' FROM t2 FULL JOIN t3 USING (id) WHERE t1.id = id
   =   ->  Foreign Scan
   =         Filter: (COALESCE(t3.a, 0) = 0)
   =         Relations: ((public.t1) INNER JOIN (public.t2)) LEFT JOIN (public.t3)
-  =         Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.d) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r2.d, r2.a FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
-  =         ->  Hash Left Join
-  =               Hash Cond: (t2.w = t3.id)
-  =               ->  Merge Join
-  =                     Merge Cond: (t1.id = t2.id)
-  =                     ->  Sort
-  =                           Sort Key: t1.id
-  =                           ->  Foreign Scan on public.t1
-  =                                 Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
-  =                     ->  Sort
-  =                           Sort Key: t2.id
-  =                           ->  Foreign Scan on public.t2
-  =                                 Remote SQL: SELECT id, a, c, w FROM public.t2
-  =               ->  Hash
-  =                     ->  Foreign Scan on public.t3
-  =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((a = 1))
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
 DELETE FROM t1 USING t3 RIGHT JOIN t2 ON t2.w = t3.id AND t3.a = 1 WHERE t1.id = t2.id AND coalesce(t3.a, 0) = 0 RETURNING t1.id, t3.d
   = 4|NULL
   = 6|NULL
   = 10|NULL
   = 12|NULL
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE cN CURSOR FOR SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.d) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r2.d, r2.a FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
   s1: FETCH 100 FROM cN
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,4)']
   s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']

@@ -370,7 +370,7 @@ As built, RETURNING of MERGE also sees the columns of the source relation, which
 - MERGE: P16-12.
 
 **Risk.** The highest here: views with checks, WHERE CURRENT OF, generated columns, triggers, RI, order of RETURNING rows. Keep the old loops behind a build-internal switch for one commit and compare both on the regress suite; then delete them.
-**Entries.** 1557, 1600, 1621, 1630 lose the reason `epq`. 1621 and 1630 are gone since P18-9; 1557 and 1600 show the local join with other inputs. 713, 718, 728, 733 are SELECT ... FOR UPDATE whose local plan exists but uses another join method or sort; their reason `epq` is stale, change it to `join`. The text of the reason and 06 §7 are to be corrected.
+**Entries.** 1557, 1600, 1621, 1630 lose the reason `epq` (their reason `output` stays until document 14 is done). 713, 718, 728, 733 are SELECT ... FOR UPDATE whose local plan exists but uses another join method or sort; their reason `epq` is stale, change it to `join`. The text of the reason and 06 §7 are to be corrected.
 
 ## 14. pg_get_viewdef
 

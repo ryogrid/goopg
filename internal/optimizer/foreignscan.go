@@ -100,9 +100,8 @@ type ForeignScan struct {
 	recheck   []Expr
 	// localJoin computes the join here (fdw_outerplan). Column i of the scan is
 	// its column localCols[i].
-	localJoin  Node
-	localCols  []int
-	localQuals []Expr // checked above the scan
+	localJoin Node
+	localCols []int
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
@@ -114,8 +113,6 @@ type ForeignScan struct {
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
-	// changed says that the scan is below an UPDATE or DELETE of a foreign table.
-	changed bool
 	// tree is set if it is a member of the target, and ownNeed is what the
 	// statement reads of the members before it changes them.
 	tree    *ModifyTree

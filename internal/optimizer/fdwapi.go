@@ -265,36 +265,10 @@ func sublinkReadsParams(e Expr) (found bool) {
 	return found
 }
 
-// NeededWidth is the width of the needed columns, and of the rows that are
-// needed as a value (set_rel_width).
+// NeededWidth is the width of the needed columns (set_rel_width).
 func (c *FdwRelContext) NeededWidth() int {
-	if c.Upper != nil {
-		return c.widthOf(c.Needed)
-	}
-	needed, rows := c.Needed, 0
-	for _, b := range c.BaseContexts() {
-		_, whole := b.Scan.need.rowValue(b.Scan)
-		if !whole && !b.Scan.copiesRow() {
-			continue
-		}
-		all := make([]bool, len(b.Scan.Table.Columns))
-		for i := range all {
-			all[i] = !b.Scan.Table.Columns[i].Dropped
-		}
-		rows += int(pgHeapTupleHeaderBytes) + b.widthOf(all)
-		if c.Join != nil {
-			continue
-		}
-		if needed = b.Scan.need.columnsBut(b.Scan, b.Restrict, nil); whole {
-			needed = b.Scan.need.withoutRow(b.Scan).columnsBut(b.Scan, b.Restrict, nil)
-		}
-	}
-	return rows + c.widthOf(needed)
-}
-
-func (c *FdwRelContext) widthOf(columns []bool) int {
 	width := 0
-	for i, n := range columns {
+	for i, n := range c.Needed {
 		if !n {
 			continue
 		}

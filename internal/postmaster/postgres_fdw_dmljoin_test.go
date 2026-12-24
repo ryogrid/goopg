@@ -58,11 +58,14 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 	"tableoid and ctid of the target are those of the row; the original returns 0 and an invalid ctid from a join": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
+		`\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'`,
 		`DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'`,
 	},
 	"the columns of a row are fetched, not the row": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
+		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
+		`DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
 		`\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id`,
 		`UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id`,
 	},
@@ -78,12 +81,18 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id`,
 	},
+	"a function is not evaluated while planning": {
+		`\plan UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
+		`UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
+	},
 	"another plan or way to write it, of local tables too": {
+		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL`,
 		`\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1`,
 		`\plan DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,
 		`DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,
 		`\plan DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b`,
 		`DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b`,
+		`\plan WITH u AS (UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.w) SELECT u.id, u.w, loc.b FROM u LEFT JOIN loc ON loc.a = u.w ORDER BY 1`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id RETURNING t2.w`,
 	},
 	"the scans end in another order": {
@@ -103,14 +112,35 @@ func TestPostgresFdwDMLJoin(t *testing.T) {
 }
 
 var (
+	fdwLockedJoinRE   = regexp.MustCompile(`SELECT .*? FROM (.* FOR UPDATE OF r\d+)`)
 	fdwCursorRE       = regexp.MustCompile(`(DECLARE|FETCH \d+ FROM|CLOSE) c\d+\b`)
 	fdwPreparedRE     = regexp.MustCompile(`pgsql_fdw_prep_\d+`)
+	fdwJoinRelationRE = regexp.MustCompile(`^= *Relations: `)
 )
 
-// tidyFdwDMLJoin leaves out what always differs: PostgreSQL gives cursor numbers to
-// the scans of the local plan of a foreign join too, and prepared statements are
-// numbered through the session.
+// tidyFdwDMLJoin leaves out what always differs. goopg fetches the columns of a
+// row where PostgreSQL fetches the row, and has no local plan of a foreign join,
+// which PostgreSQL keeps for EvalPlanQual and whose scans take cursor numbers.
+// Prepared statements are numbered through the session.
 func tidyFdwDMLJoin(reply string) string {
+	reply = fdwLockedJoinRE.ReplaceAllString(reply, "SELECT ... FROM $1")
 	reply = fdwCursorRE.ReplaceAllString(reply, "$1 cN")
-	return fdwPreparedRE.ReplaceAllString(reply, "prep")
+	reply = fdwPreparedRE.ReplaceAllString(reply, "prep")
+	var out []string
+	skip := 0 // the indentation of what belongs to the foreign join
+	for _, line := range strings.Split(reply, "\n") {
+		body := strings.TrimLeft(strings.TrimPrefix(line, "="), " ")
+		indent := len(line) - len(body)
+		if skip > 0 && indent == skip && strings.HasPrefix(body, "->") || skip > 0 && indent > skip {
+			continue
+		}
+		if indent < skip {
+			skip = 0
+		}
+		if fdwJoinRelationRE.MatchString(line) {
+			skip = indent
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }

@@ -1139,16 +1139,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 			}
 		}
 		if x.localJoin != nil {
-			// The join also returns what the conditions above the scan read.
-			all := slices.Clone(out)
-			for _, q := range x.localQuals {
-				walkForeignExpr(q, func(e Expr) {
-					if cr, ok := e.(*ColumnRef); ok {
-						all = addEntries(all, w.source(x, cr.Index))
-					}
-				})
-			}
-			w.walk(x.localJoin, all, nil, listExact, true)
+			w.walk(x.localJoin, out, nil, listExact, true)
 		}
 		return out
 	}

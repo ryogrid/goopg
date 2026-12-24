@@ -40,7 +40,6 @@ type ForeignReturned struct {
 func (d *ForeignDirect) scan(t *ForeignTarget) *ForeignScan {
 	n := *d.Scan
 	n.Operation = t.Op
-	n.localJoin, n.localCols, n.localQuals = nil, nil, nil
 	if d.Table != nil {
 		n.Table, n.relCols, n.schema, n.Needed, n.Above = d.Table, d.relCols, nil, nil, nil
 		for _, c := range d.Table.Columns {

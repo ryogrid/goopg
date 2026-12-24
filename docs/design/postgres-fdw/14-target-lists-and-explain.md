@@ -271,8 +271,7 @@ A relation that a query with a pushed-down join uses as a value is one entry of 
 columns of a missing row if it is NULL. There is no extra cell: everything above the scan builds the row from its columns as before, so that no expression had to
 change. The same goes for RETURNING of an UPDATE or DELETE that the server runs over a join (`ForeignReturned.RowOf`, `Fields`). `(rel).f` counts as `rel.f`
 (`needCollector`), as after `eval_const_expressions`. If one scan answers a query with FOR UPDATE, its local join is dropped (`foreignScanIsAll`,
-`add_foreign_final_paths`). An UPDATE or DELETE of a foreign table reads the old row and the rows of the other relations in the same way
-(`foreignChange.rowNeed`), and each join below it needs a local path and shows it. Not done: `rel.*` inside an expression fetches the columns.
+`add_foreign_final_paths`). Not done: `rel.*` inside an expression fetches the columns.
 
 ### Plan
 

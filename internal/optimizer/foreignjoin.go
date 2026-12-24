@@ -174,7 +174,7 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	if !ok || !usable || !c.joinable() {
 		return nil
 	}
-	if c.needsLocalJoin() {
+	if len(c.rowCopies()) > 0 {
 		if c.localPath = localJoinPath(joinrel); c.localPath == nil {
 			return nil // GetExistingLocalJoinPath found none
 		}
@@ -622,9 +622,7 @@ func (n *foreignNeed) rowValue(scan *ForeignScan) (at int, ok bool) {
 	if schemaHasColumn(scan.schema, alias) {
 		return 0, false
 	}
-	at = slices.IndexFunc(n.refs.seq, func(r foreignRef) bool {
-		return r.qual == "" && (r.col == alias || r.col != "" && r.col == scan.needKey)
-	})
+	at = slices.Index(n.refs.seq, foreignRef{"", alias})
 	return at, at >= 0
 }
 
@@ -633,11 +631,9 @@ func (n *foreignNeed) withoutRow(scan *ForeignScan) *foreignNeed {
 	out := *n
 	out.refs.cols = maps.Clone(n.refs.cols)
 	alias := scan.nameInQuery()
-	for _, name := range []string{alias, scan.needKey} {
-		by := maps.Clone(out.refs.cols[name])
-		delete(by, "")
-		out.refs.cols[name] = by
-	}
+	by := maps.Clone(out.refs.cols[alias])
+	delete(by, "")
+	out.refs.cols[alias] = by
 	return &out
 }
 

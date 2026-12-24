@@ -402,19 +402,10 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
 		t.OldRow = len(ch.assigned()) + 1
 	}
-	leaves := foreignLeavesOf(from)
-	var rows *foreignNeed
-	if ch.viewQual == nil && len(ch.viewCols) == 0 && ch.proxy == nil {
-		rows = ch.rowNeed(leaves, ctx)
-		ctx.foreignNeed = rows
-	}
-	for _, scan := range leaves {
-		scan.changed = true
+	for _, scan := range foreignLeavesOf(from) {
 		if scan.RTIndex != t.RTIndex {
 			// A row mark carries the whole row (ROW_MARK_COPY).
-			if scan.need == nil && rows != nil {
-				scan.setNeed(rows)
-			} else if scan.need == nil {
+			if scan.need == nil {
 				scan.need = &foreignNeed{all: true, wholeRow: true}
 			}
 			continue
@@ -423,10 +414,6 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = !reads && ch.viewQual == nil
-		if rows != nil {
-			scan.setNeed(rows)
-			continue
-		}
 		// What a sublink of the view's condition reads is not in the statement.
 		if t.OldRow >= 0 || len(ch.viewCols) > 0 || sublinks {
 			scan.need = &foreignNeed{all: true, wholeRow: true}
@@ -442,73 +429,6 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	}
 	ch.bound = true
 	return nil
-}
-
-// rowNeed is what the subplan reads of the relations: behind the new values and
-// the ctid the old row, if it is wanted, and the rows for the row marks, each as
-// one value. RETURNING reads the target from the row that the server returns.
-func (ch *foreignChange) rowNeed(leaves []*ForeignScan, ctx *resolveContext) *foreignNeed {
-	s := *ch.stmt
-	s.Targets = nil
-	for _, a := range ch.set {
-		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
-	}
-	s.Targets = append(s.Targets, ch.stmt.Targets[0])
-	var list foreignRefs
-	by := &needCollector{ctx: ctx}
-	for _, t := range s.Targets {
-		by.collect(&list, reflect.ValueOf(t.Expr))
-	}
-	before := len(list.seq)
-	var rows []foreignRef
-	var target []string // its names in the need
-	for _, scan := range leaves {
-		if len(scan.schema) == 0 || scan.schema[0].SourceTableIdx == 0 {
-			return nil
-		}
-		key, isTarget := relationKey(scan.schema[0].SourceTableIdx), scan.RTIndex == ch.target.RTIndex
-		if isTarget {
-			target = []string{key, scan.nameInQuery()}
-		}
-		if !isTarget && scan.need == nil || isTarget && ch.target.OldRow >= 0 {
-			rows = append(rows, foreignRef{"", key})
-		}
-	}
-	read := statementNeed(&s, ctx)
-	s.Targets = append(s.Targets, ch.returning...)
-	need := statementNeed(&s, ctx)
-	need.withoutList = nil
-	need.refs.withoutRel(target, &read.refs)
-	written := need.refs.n
-	for _, r := range rows {
-		need.refs.add(r.qual, r.col)
-	}
-	need.refs.n = written
-	need.refs.seq = slices.Insert(need.refs.seq[:len(need.refs.seq)-len(rows)], before, rows...)
-	return need
-}
-
-// withoutRel leaves out the references to a relation that are not in keep. names
-// are its key and its name in the query.
-func (r *foreignRefs) withoutRel(names []string, keep *foreignRefs) {
-	for col, by := range r.cols {
-		for _, name := range names {
-			if by[name] && !keep.cols[col][name] {
-				delete(by, name)
-			}
-			if col == name && by[""] && !keep.cols[col][""] {
-				delete(by, "")
-			}
-		}
-	}
-	for _, name := range names {
-		if r.whole[name] && !keep.whole[name] {
-			delete(r.whole, name)
-		}
-	}
-	r.seq = slices.DeleteFunc(r.seq, func(x foreignRef) bool {
-		return (slices.Contains(names, x.qual) || x.qual == "" && slices.Contains(names, x.col)) && !slices.Contains(keep.seq, x)
-	})
 }
 
 // assigned are the columns of the SET list, unresolved.

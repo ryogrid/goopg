@@ -199,10 +199,6 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 		place, b.bodies = &b.bodies[0], b.bodies[1:]
 	}
 	if t := b.subquery(n); t != nil && len(t.coords) == len(n.Output()) {
-		t.node, t.inner, b.subqueries = n, true, true
-		if slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need == b.need }) {
-			return t // a join of this level, whose scans have their numbers
-		}
 		// The scans are copies: node keeps its own.
 		top := 0
 		for _, scan := range b.scans[scans:] {
@@ -222,6 +218,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 		for _, scan := range b.scans[scans:] {
 			scan.RTIndex += first - 1
 		}
+		t.node, t.inner, b.subqueries = n, true, true
 		return t
 	}
 	b.next, b.all, b.scans, b.other = next, b.all[:all], b.scans[:scans], true
@@ -684,8 +681,8 @@ func (t *foreignTree) pushed() (Node, error) {
 		return nil, err
 	}
 	stampPlanCost(scan, best)
-	if t.ctx.needsLocalJoin() {
-		scan.setLocalJoin(t.node, t.coords, t.ctx.columns, local)
+	if len(scan.rowCopies) > 0 {
+		scan.setLocalJoin(t.node, t.coords, t.ctx.columns)
 	}
 	var n Node = scan
 	if len(local) > 0 {
