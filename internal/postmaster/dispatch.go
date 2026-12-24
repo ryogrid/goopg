@@ -2665,7 +2665,11 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 	colType := map[string]string{}
 	if tbl, ok := cat.LookupTable(tblName); ok {
 		for _, col := range tbl.Columns {
-			colType[strings.ToLower(col.Name)] = col.Type.Name
+			t := col.Type.Name
+			if col.Type.IsArray && !strings.HasSuffix(t, "[]") {
+				t += "[]"
+			}
+			colType[strings.ToLower(col.Name)] = t
 		}
 	}
 	if len(colType) == 0 {
@@ -2930,7 +2934,7 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 		if !ok {
 			return nil, &executor.ExecError{Code: "42804", Pos: optimizer.ExprLocation(p),
 				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
-					from.Name, strings.Trim(normPrepParamType(target), `"`)),
+					from.Name, strings.Trim(normPrepParamType(strings.TrimSuffix(target, "[]")), `"`)+target[len(strings.TrimSuffix(target, "[]")):]),
 				Hint: "You will need to rewrite or cast the expression."}
 		}
 		params[i] = d
