@@ -46,3 +46,22 @@ func TestStampMinMaxSeqScanCost(t *testing.T) {
 		t.Fatalf("stamped %+v, want 0.00..1.0625 rows=1 width=4 (PG 18.3's 0.00..1.06)", pc)
 	}
 }
+
+// TestSeqScanFallbackCost: a scan that no path was made for costs what cost_seqscan
+// says, the pages and the qual on every tuple included, also below a projection.
+func TestSeqScanFallbackCost(t *testing.T) {
+	tbl := &catalog.Table{Name: "t", Columns: []catalog.Column{{Name: "a", Type: catalog.Type{Name: "int4"}}},
+		Stats: &catalog.TableStats{RowCount: 10000, Pages: 45, Analyzed: true}}
+	scan := &SeqScan{Table: tbl, schema: tableSchema(tbl)}
+	col := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
+	below := &Project{Child: scan, Targets: []Expr{col}, schema: scan.schema}
+	pred := &BinaryOp{Op: parser.OpEq, Left: col, Right: &IntegerConst{Value: 1}}
+	for _, c := range []struct {
+		n    Node
+		want float64
+	}{{scan, 145}, {below, 145}, {&Filter{Child: scan, Predicate: pred}, 170}, {&Filter{Child: below, Predicate: pred}, 170}} {
+		if pc := DeriveLegacyDisplayCost(c.n, 1); math.Abs(pc.TotalCost-c.want) > 0.01 {
+			t.Errorf("%T: total %.2f, want %.2f", c.n, pc.TotalCost, c.want)
+		}
+	}
+}
