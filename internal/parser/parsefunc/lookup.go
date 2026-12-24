@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // Candidate is a function or operator that might be meant (FuncCandidateList).
@@ -211,6 +212,7 @@ type FuncName struct {
 // functions is FuncnameGetCandidates.
 func (c *Catalog) functions(f FuncName) []Candidate {
 	var out []Candidate
+	f.Schema = c.realSchema(f.Schema)
 	add := func(p *ProcInfo) {
 		pos := 0
 		if f.Schema == "" {
@@ -264,7 +266,7 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 		add(p)
 	}
 	if c.mem != nil {
-		if a, ok := c.mem.LookupUserAggregateByName(f.Name); ok && a != nil {
+		if a, ok := c.mem.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: f.Schema, Name: f.Name})); ok && a != nil {
 			s := c.schemaName(a.NamespaceOID)
 			if f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
 				p := c.userAggregate(a)

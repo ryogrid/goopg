@@ -149,7 +149,7 @@ func upsertOperatorCatalogRow(ctx *Context, op *catalog.UserOperator) error {
 		return nil
 	}
 	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
+	if !ok || im.IsTempNamespace(op.NamespaceOID) {
 		return nil
 	}
 	row := buildPGOperatorRow(ctx.Catalog, op)

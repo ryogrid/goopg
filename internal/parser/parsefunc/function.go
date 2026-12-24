@@ -3,6 +3,8 @@ package parsefunc
 import (
 	"slices"
 	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // FuncCandidate is func_get_detail for a function that is not a cast in
@@ -113,8 +115,7 @@ type Function struct {
 // makes of its results. The error is an *Error.
 func (c *Catalog) ResolveFunction(f FuncName, args []Arg) (fn *Function, err error) {
 	defer recoverUnresolved("function "+f.String(), &err)
-	if f.Schema != "" && f.Schema != "pg_catalog" && c.cat != nil && !c.cat.SchemaExists(f.Schema, c.db) &&
-		c.userRoutines(f.Schema, f.Name) == nil { // pg_temp is only the schema of a routine
+	if f.Schema != "" && f.Schema != "pg_catalog" && !catalog.IsStoredName(f.Schema) && c.cat != nil && !c.cat.SchemaExists(f.Schema, c.db) {
 		return nil, &Error{Code: "3F000", Message: `schema "` + f.Schema + `" does not exist`}
 	}
 	f.NArgs = len(args)
