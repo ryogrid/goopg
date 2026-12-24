@@ -88,10 +88,10 @@ func (s *scope) withoutSiblings(inSubquery bool) *scope {
 }
 
 // fromItemRels are the relations of an item in FROM of the query level ctx.
-// left are the relations left of it, which it reads if it is LATERAL and bar
-// allows it.
-func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBar) ([]scopeRel, error) {
-	beside := &scope{parent: ctx, cat: ctx.cat, rels: barred(left, bar)}
+// left are the relations left of it, which it reads if it is LATERAL, except that
+// bar keeps it from those from first on: they are of the same join.
+func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, bar lateralBar) ([]scopeRel, error) {
+	beside := &scope{parent: ctx, cat: ctx.cat, rels: append(left[:first:first], barred(left[first:], bar)...)}
 	_, grouped := rv.GroupedJoin()
 	var tbl *catalog.Table
 	var err error
@@ -182,7 +182,7 @@ func (s *scope) addFromList(items []parser.RangeVar) error {
 	from := &scope{parent: &scope{parent: s.parent, cat: s.cat, ctes: s.ctes}, cat: s.cat, checkOn: true}
 	target := barred(s.rels, lateralTarget)
 	for _, rv := range items {
-		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), lateralOK)
+		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), 0, lateralOK)
 		if err != nil {
 			return err
 		}
