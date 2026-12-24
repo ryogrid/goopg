@@ -42,7 +42,10 @@ func (o *ddlOp) makeShellType(name parser.ObjectName) error {
 	ct := im.RegisterBaseTypeIn(name.Name, ns, o.ctx.CurrentDatabaseOid)
 	ct.Owner, ct.Base = o.currentDDLOwnerOID(), &catalog.BaseType{}
 	ct.RelOID, ct.ArrayOID = 0, 0
-	return writeBaseTypeRows(o.ctx, ct, "", "")
+	if err := writeBaseTypeRows(o.ctx, ct, "", ""); err != nil {
+		return err
+	}
+	return recordCurrentExtension(o.ctx, pgTypeRelOID, ct.OID)
 }
 
 func (o *ddlOp) typeCreationNamespace(name parser.ObjectName) (uint32, error) {

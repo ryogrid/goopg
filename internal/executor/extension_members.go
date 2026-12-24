@@ -621,6 +621,12 @@ func (o *ddlOp) moveMember(m *memberObject, schema string) error {
 // memberDropObject is a member as DROP EXTENSION drops it.
 func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser.DropBehavior) *dropObject {
 	var obj *dropObject
+	var types []userType
+	userTypeAt := -1
+	if m.addr.Class == pgTypeRelOID {
+		types = d.userTypes()
+		userTypeAt = slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })
+	}
 	switch {
 	case m.routine != nil:
 		obj = d.dropFunctionObject(o, m.routine)
@@ -630,6 +636,8 @@ func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser
 		obj = d.dropServerObject(o, m.server)
 	case m.table != nil && !m.table.IsSequence:
 		obj = d.dropTableObject(o, m.table)
+	case userTypeAt >= 0:
+		obj = d.dropTypeObject(o, types[userTypeAt])
 	default:
 		sql := "DROP " + m.sql
 		if behavior == parser.DropCascade {

@@ -17,6 +17,14 @@ import (
 	"unicode/utf8"
 )
 
+func init() {
+	RegisterCFunction("hstore", "hstore_in", CFunction{Scalar: func(_ *Context, args []Datum) (Datum, error) {
+		out, err := hstoreIn(args[0].StringValue(), 0)
+		return NewStringDatum(out), err
+	}})
+	RegisterCFunction("hstore", "hstore_out", CFunction{Scalar: func(_ *Context, args []Datum) (Datum, error) { return args[0], nil }})
+}
+
 type hstorePair struct {
 	key, val string
 	isNull   bool

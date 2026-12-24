@@ -47,7 +47,7 @@ func (p *bodyParser) parseForeach() (*ForeachStmt, error) {
 		return nil, err
 	}
 	p.advance() // LOOP
-	if s.Body, err = p.parseStmtList(parser.KwEnd); err != nil {
+	if s.Body, err = p.parseLoopBody(); err != nil {
 		return nil, err
 	}
 	if _, err := p.expectKeyword(parser.KwEnd); err != nil {

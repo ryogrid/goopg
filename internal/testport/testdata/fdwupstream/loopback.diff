@@ -60,25 +60,6 @@
 +                     Relations: (public.ft1 t2) FULL JOIN (public.ft2 t3)
 +                     Remote SQL: SELECT r2."C 1", r3."C 1" FROM ("S 1"."T 1" r2 FULL JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1"))))
 +(14 rows)
-#### 468 textsearch
-# SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
-# WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;
-- c1  | to_tsvector 
-------+-------------
-- 642 | '00642':1
--(1 row)
-+ERROR:  function to_tsvector does not exist
-+LINE 2: WHERE c1 = 642 AND length(to_tsvector('custom_search'::regco...
-+                                  ^
-#### 477 textsearch
-# SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
-# WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;
-- c1  | to_tsvector 
-------+-------------
-- 642 | '00642':1
--(1 row)
-+ERROR:  function to_tsvector does not exist
-+CONTEXT:  remote SQL command: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642)) AND ((length(to_tsvector('public.custom_search'::regconfig, c3)) > 0))
 #### 548 join
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10;
@@ -607,30 +588,6 @@
                             Output: t2.c2, t2.c1
                             Remote SQL: SELECT c1, c2 FROM "S 1"."T 4"
  (16 rows)
-#### 827 output
-# explain (verbose, costs off)
-# select count(x.a), sum(x.a) from (select c2 a, sum(c1) b from ft1 group by c2, sqrt(c1) order by 1, 2) x;
-                                                                  QUERY PLAN                                                                  
- ---------------------------------------------------------------------------------------------------------------------------------------------
-  Aggregate
-    Output: count(ft1.c2), sum(ft1.c2)
-    ->  Foreign Scan
--         Output: ft1.c2, (sum(ft1.c1)), (sqrt((ft1.c1)::double precision))
-+         Output: ft1.c2, (sum(ft1.c1)), (sqrt(ft1.c1))
-          Relations: Aggregate on (public.ft1)
-          Remote SQL: SELECT c2, sum("C 1"), sqrt("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 ORDER BY c2 ASC NULLS LAST, sum("C 1") ASC NULLS LAST
- (6 rows)
-#### 842 sort,output
-# explain (verbose, costs off)
-# select count(c2) w, c2 x, 5 y, 7.0 z from ft1 group by 2, y, 9.0::int order by 2;
-                                                  QUERY PLAN                                                 
- ------------------------------------------------------------------------------------------------------------
-  Foreign Scan
--   Output: (count(c2)), c2, 5, 7.0, 9
-+   Output: (count(c2)), c2, 5, 7.0, (9.0)
-    Relations: Aggregate on (public.ft1)
-    Remote SQL: SELECT count(c2), c2, 5, 7.0, 9 FROM "S 1"."T 1" GROUP BY 2, 3, 5 ORDER BY c2 ASC NULLS LAST
- (4 rows)
 #### 848 aggregate,output
 # explain (verbose, costs off)
 # select c2, c2 from ft1 where c2 > 6 group by 1, 2 order by sum(c1);
@@ -654,7 +611,7 @@
     Output: count(*)
     ->  Foreign Scan
 -         Output: ft1.c5, NULL::bigint, (sqrt((ft1.c2)::double precision))
-+         Output: ft1.c5, (count(ft1.c1)), (sqrt(ft1.c2))
++         Output: ft1.c5, (count(ft1.c1)), (sqrt((ft1.c2)::double precision))
           Filter: (((((avg(ft1.c1)) / (avg(ft1.c1))))::double precision * random()) <= '1'::double precision)
           Relations: Aggregate on (public.ft1)
 -         Remote SQL: SELECT c5, NULL::bigint, sqrt(c2), avg("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 HAVING ((avg("C 1") < 500::numeric))
@@ -757,29 +714,13 @@
                 Output: c1, c2
                 Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1"
  (9 rows)
-#### 929 aggregate,output
-# explain (verbose, costs off)
-# select c2, rank('10'::varchar) within group (order by c6), percentile_cont(c2/10::numeric) within group (order by c1) from ft1 where c2 < 10 group by c2 having percentile_cont(c2/10::numeric) within group (order by c1) < 500 order by c2;
-                                                                                                                                                                            QUERY PLAN                                                                                                                                                                           
- ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Sort
--   Output: c2, (rank('10'::character varying) WITHIN GROUP (ORDER BY c6)), (percentile_cont((((c2)::numeric / '10'::numeric))::double precision) WITHIN GROUP (ORDER BY ((c1)::double precision)))
-+   Output: c2, (rank('10'::character varying) WITHIN GROUP (ORDER BY c6)), (percentile_cont((c2 / 10)) WITHIN GROUP (ORDER BY c1))
-    Sort Key: ft1.c2
-    ->  Foreign Scan
--         Output: c2, (rank('10'::character varying) WITHIN GROUP (ORDER BY c6)), (percentile_cont((((c2)::numeric / '10'::numeric))::double precision) WITHIN GROUP (ORDER BY ((c1)::double precision)))
-+         Output: c2, (rank('10'::character varying) WITHIN GROUP (ORDER BY c6)), (percentile_cont((c2 / 10)) WITHIN GROUP (ORDER BY c1))
-          Relations: Aggregate on (public.ft1)
-          Remote SQL: SELECT c2, rank('10'::character varying) WITHIN GROUP (ORDER BY c6 ASC NULLS LAST), percentile_cont((c2 / 10::numeric)) WITHIN GROUP (ORDER BY ("C 1") ASC NULLS LAST) FROM "S 1"."T 1" WHERE ((c2 < 10)) GROUP BY 1 HAVING ((percentile_cont((c2 / 10::numeric)) WITHIN GROUP (ORDER BY ("C 1") ASC NULLS LAST) < 500::double precision))
- (7 rows)
 #### 934 aggregate,output
 # explain (verbose, costs off)
 # select c1, rank(c1, c2) within group (order by c1, c2) from ft1 group by c1, c2 having c1 = 6 order by 1;
                                                                               QUERY PLAN                                                                             
  --------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
--   Output: c1, (rank(c1, c2) WITHIN GROUP (ORDER BY c1, c2)), c2
-+   Output: c1, (rank(c1, c2, c2) WITHIN GROUP (ORDER BY c1, c2)), c2
+    Output: c1, (rank(c1, c2) WITHIN GROUP (ORDER BY c1, c2)), c2
     Relations: Aggregate on (public.ft1)
 -   Remote SQL: SELECT "C 1", rank("C 1", c2) WITHIN GROUP (ORDER BY "C 1" ASC NULLS LAST, c2 ASC NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" = 6)) GROUP BY 1, 3
 +   Remote SQL: SELECT "C 1", rank("C 1", c2) WITHIN GROUP (ORDER BY "C 1" ASC NULLS LAST, c2 ASC NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" = 6)) GROUP BY 3, 1
@@ -835,27 +776,13 @@
 +   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
-+         Output: c1, (c1)
++         Output: c1
           Sort Key: ft2.c1 USING <^
           ->  Foreign Scan on public.ft2
 -               Output: c1, c2
-+               Output: c1, c1
++               Output: c1
                 Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
  (8 rows)
-#### 1018 output
-# explain (verbose, costs off)
-# select * from ft2 order by c1 using operator(public.<^);
-                                   QUERY PLAN                                   
- -------------------------------------------------------------------------------
-  Sort
--   Output: c1, c2, c3, c4, c5, c6, c7, c8
-+   Output: c1, c2, c3, c4, c5, c6, c7, c8, (c1)
-    Sort Key: ft2.c1 USING <^
-    ->  Foreign Scan on public.ft2
--         Output: c1, c2, c3, c4, c5, c6, c7, c8
-+         Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
-          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
- (6 rows)
 #### 1035 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
@@ -867,16 +794,6 @@
     Relations: Aggregate on (public.ft2)
     Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
  (4 rows)
-#### 1041 output
-# explain (verbose, costs off)
-# select * from ft2 order by c1 using operator(public.<^);
-                                                          QUERY PLAN                                                          
- -----------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft2
--   Output: c1, c2, c3, c4, c5, c6, c7, c8
-+   Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST
- (3 rows)
 #### 1054 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
@@ -887,11 +804,11 @@
 +   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
-+         Output: c1, (c1)
++         Output: c1
           Sort Key: ft2.c1 USING <^
           ->  Foreign Scan on public.ft2
 -               Output: c1, c2
-+               Output: c1, c1
++               Output: c1
                 Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
  (8 rows)
 #### 1094 join,output

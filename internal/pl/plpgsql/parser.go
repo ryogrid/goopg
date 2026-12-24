@@ -1558,7 +1558,7 @@ func (p *bodyParser) parseRaise() (*RaiseStmt, error) {
 		} else {
 			st.ConditionName = t.Value
 			if len(errcodes.PLpgSQLConditionCodes(t.Value)) == 0 {
-				return nil, &SyntaxError{Pos: t.Pos, Code: "42704",
+				return nil, &SyntaxError{Pos: t.Pos, NoPos: true, Code: "42704",
 					Message: fmt.Sprintf("unrecognized exception condition \"%s\"", t.Value)}
 			}
 		}
