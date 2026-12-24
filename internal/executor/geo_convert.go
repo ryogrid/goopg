@@ -159,6 +159,9 @@ func evalGeoFunc(x *optimizer.FuncCall, slot SlotView, ctx *Context, name string
 	}
 	if len(args) == 1 {
 		from := optimizer.ExprType(x.Args[0]).Name
+		if _, literal := x.Args[0].(*optimizer.StringConst); literal {
+			return evalCast(args[0], name, x.Args[0].Pos(), ctx) // box('...') is a cast
+		}
 		if out, ok, err := geoConvert(args[0].StringValue(), from, name); ok {
 			return out, err
 		}

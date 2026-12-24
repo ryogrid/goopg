@@ -11,3 +11,5 @@ insert into g values (box '(1,2),(3,4)', point '(1,2)'), (path '((1,2),(3,4),(5,
 insert into g(b) values (circle '<(1,2),3>');
 select p, b, p::circle, p::point, p::path, b::circle, box(p), circle(b), b[0], b[1], b[2], (b[1])[0], b[0][0] from g;
 select b[0], b[1], (b[1])[1] from (select '[(1,2),(3,4)]'::lseg b) x;
+select box('4,4,4,4'), circle('<(1,2),3>'), point('1,2'), polygon('1,2,3,4');
+select box('x');
