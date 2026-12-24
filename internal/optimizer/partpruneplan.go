@@ -431,25 +431,33 @@ func prunePlan(root Node, cat catalog.Catalog) Node {
 	return walk(root)
 }
 
-// singlePartScheme is the scheme of a partitioned table of which pruning has
-// left only the partition leaf, nil if leaf is a table of the query itself.
-func singlePartScheme(cat catalog.Catalog, leaf *catalog.Table) *partScheme {
-	st, im := planStateOf(cat), inMemoryCat(cat)
-	if st == nil || im == nil || leaf == nil || leaf.PartitionParentOID == 0 {
+// onlyPartitionOf is the partitioned table of which pruning has left only the
+// partition leaf, nil if leaf is a table of the query itself.
+func onlyPartitionOf(cat catalog.Catalog, leaf *catalog.Table) *catalog.Table {
+	st := planStateOf(cat)
+	if st == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil
 	}
-	for _, left := range st.prune.keep {
+	for scan, left := range st.prune.keep {
 		if len(left) != 1 || !left[leaf.OID] {
 			continue
 		}
-		root := partitionParentOf(cat, leaf)
-		if root == nil {
-			return nil
+		for t := leaf; t != nil; {
+			if t = partitionParentOf(cat, t); t != nil && t.OID == scan.table {
+				return t
+			}
 		}
-		all := collectAllPartitionLeaves(im, root, currentPartitionDetachEpoch(cat))
-		return newPartScheme(describePartitions(cat, root), root, []*catalog.Table{leaf}, all)
 	}
 	return nil
+}
+
+// visiblePartitions are the direct partitions of parent, described by desc.
+func visiblePartitions(cat catalog.Catalog, desc *partition.Desc, parent *catalog.Table) []*catalog.Table {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return nil
+	}
+	return partitionDescOrder(desc, catalog.VisiblePartitionChildren(im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)), currentPartitionDetachEpoch(cat)))
 }
 
 // scannedTable is the table that the scan n reads.

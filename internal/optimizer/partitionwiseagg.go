@@ -43,54 +43,14 @@ func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having E
 	if !ps.EnablePartitionwiseAggregate || agg.GroupingSets != nil || len(agg.GroupingMasks) > 0 {
 		return false, nil
 	}
-	input := partitionedInput(agg.Child)
-	if input == nil {
-		return false, nil
-	}
-	live := 0
-	for _, m := range input.part.members {
-		if m != nil {
-			live++
-		}
-	}
-	if live < 2 {
-		return false, nil // the Append would not be there
-	}
 	having, copied := copyColumns(having)
 	if !copied {
 		return false, nil
 	}
-	full := groupedByPartition(agg, input.part)
-	split := !full && (aggregateSplitIsSafe(agg) || len(agg.Aggs) == 0)
-	if !full && !split {
-		return false, nil
+	parent, full, err := groupPartitions(agg, having, grouped, cat, cp, ps, tupleFraction)
+	if parent == nil || err != nil {
+		return false, err
 	}
-	parent := newRelOptInfo(0, 0, grouped.Width)
-	parent.NCols, parent.AvgVarBytes = grouped.NCols, grouped.AvgVarBytes
-	parent.ConsiderStartup = tupleFraction > 0
-	parent.baseLeaf = agg // the columns of the paths
-	var rels []*RelOptInfo
-	for _, m := range input.part.members {
-		if m == nil {
-			continue
-		}
-		g := newPartGrouping(agg, input, m, split)
-		if g == nil {
-			return false, nil
-		}
-		g.rel.ConsiderStartup = parent.ConsiderStartup
-		if err := g.addPaths(m, having, cat, cp, ps); err != nil {
-			return false, err
-		}
-		if len(g.rel.Pathlist) == 0 {
-			return false, nil
-		}
-		setCheapest(g.rel)
-		parent.Rows += g.rel.CheapestTotal.Rows
-		rels = append(rels, g.rel)
-	}
-	s := &searchCtx{nrels: 2, cp: cp, cat: cat, tupleFraction: tupleFraction}
-	s.addMemberAppends(parent, nil, rels, nil)
 	if full {
 		// These come first in PostgreSQL, and so win a tie.
 		others := grouped.Pathlist
@@ -103,11 +63,64 @@ func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having E
 			addPath(grouped, p, "grouping")
 		}
 	} else {
-		setCheapest(parent)
 		addFinalGroupingPaths(grouped, parent, agg, cp, ps)
 	}
 	setCheapest(grouped)
 	return true, nil
+}
+
+// groupPartitions is create_partitionwise_grouping_paths: the appends of the
+// grouped partitions of the input of agg, in the columns of agg. The groups are
+// partial ones if full is false. The relation is nil if there are none.
+func groupPartitions(agg *Aggregate, having Expr, grouped *RelOptInfo, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (parent *RelOptInfo, full bool, err error) {
+	input := partitionedInput(agg.Child)
+	if input == nil {
+		return nil, false, nil
+	}
+	live, below := 0, false
+	for _, m := range input.part.members {
+		if m != nil {
+			live++
+			below = m.rel.part != nil
+		}
+	}
+	if live < 2 && !below {
+		return nil, false, nil // the Append would not be there
+	}
+	partial := agg.Mode == AggModePartial
+	full = !partial && groupedByPartition(agg, input.part)
+	split := !full && (partial || aggregateSplitIsSafe(agg) || len(agg.Aggs) == 0)
+	if !full && !split {
+		return nil, false, nil
+	}
+	parent = newRelOptInfo(0, 0, grouped.Width)
+	parent.NCols, parent.AvgVarBytes = grouped.NCols, grouped.AvgVarBytes
+	parent.ConsiderStartup = tupleFraction > 0
+	parent.baseLeaf = agg // the columns of the paths
+	var rels []*RelOptInfo
+	for _, m := range input.part.members {
+		if m == nil {
+			continue
+		}
+		g := newPartGrouping(agg, input, m, split)
+		if g == nil {
+			return nil, false, nil
+		}
+		g.rel.ConsiderStartup = parent.ConsiderStartup
+		if err := g.addPaths(m, having, cat, cp, ps, tupleFraction); err != nil {
+			return nil, false, err
+		}
+		if len(g.rel.Pathlist) == 0 {
+			return nil, false, nil
+		}
+		setCheapest(g.rel)
+		parent.Rows += g.rel.CheapestTotal.Rows
+		rels = append(rels, g.rel)
+	}
+	s := &searchCtx{nrels: 2, cp: cp, cat: cat, tupleFraction: tupleFraction}
+	s.addMemberAppends(parent, nil, rels, nil)
+	setCheapest(parent)
+	return parent, full, nil
 }
 
 // groupedByPartition is group_by_has_partkey.
@@ -153,14 +166,18 @@ func (ps *partScheme) groupsByCollation(k int) bool {
 // the input of agg; nil if its rows cannot be shown in the columns of agg.Child.
 func newPartGrouping(agg *Aggregate, input *RelOptInfo, m *relMember, partial bool) *partGrouping {
 	rel := *input
-	rel.part, rel.foreign, rel.PartialPathlist = nil, nil, nil
+	rel.part, rel.foreign, rel.PartialPathlist = m.rel.part, nil, nil
 	rel.Rows, rel.Pathlist, rel.memberForeign = m.rel.Rows, nil, m.foreign
+	parents := input.part.parents
+	if m.rel.part != nil {
+		parents = m.rel.part.parents
+	}
 	for _, p := range m.rel.Pathlist {
 		if p == nil || p.RequiredOuter != 0 {
 			continue
 		}
 		w := newPartitionwiseAppendPath(&rel, []*Path{p}, costParams{})
-		w.pwParents, w.pwFills = input.part.parents, []map[int]Expr{m.fill}
+		w.pwParents, w.pwFills = parents, []map[int]Expr{m.fill}
 		w.Cost, w.Pathkeys, w.ParallelSafe = p.Cost, p.Pathkeys, p.ParallelSafe
 		rel.Pathlist = append(rel.Pathlist, w)
 	}
@@ -238,7 +255,7 @@ func (n *Aggregate) copyOver(child Node) (*Aggregate, bool) {
 }
 
 // addPaths is create_ordinary_grouping_paths for the partition.
-func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings) error {
+func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) error {
 	rel := newRelOptInfo(0, g.rel.Rows, g.rel.Width)
 	rel.NCols, rel.AvgVarBytes, rel.ConsiderStartup = g.rel.NCols, g.rel.AvgVarBytes, g.rel.ConsiderStartup
 	input := searchedJoinInputRelOf(g.spec.Child)
@@ -247,6 +264,19 @@ func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, 
 	seed.DisabledNodes, seed.disabledBelow = input.CheapestTotal.DisabledNodes, true
 	addGroupingPaths(rel, seed, g.spec, g.spec.Child, cat, cp, ps)
 	partial := g.spec.Mode == AggModePartial
+	if m.rel.part != nil {
+		below, full, err := groupPartitions(g.spec, having, rel, cat, cp, ps, tupleFraction)
+		if err != nil {
+			return err
+		}
+		if below != nil && !partial && !full {
+			addFinalGroupingPaths(rel, below, g.spec, cp, ps)
+		} else if below != nil {
+			for _, p := range below.Pathlist {
+				addPath(g.rel, p, "partition-grouping")
+			}
+		}
+	}
 	var quals []Expr
 	if having != nil && !partial {
 		quals = splitAnd(having)

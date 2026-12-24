@@ -71,49 +71,167 @@ func (s *searchCtx) partitionOf(rel *RelOptInfo) *relPartition {
 	if s.nrels > 1 && s.neededCols[neededWholeRowKey(alias)] {
 		return nil // consider_partitionwise_join
 	}
-	ps := relPartScheme(rel)
-	if ps == nil && so == nil {
-		ps = singlePartScheme(s.cat, s.relInfos[i].table)
+	b := partitionBuilder{s: s, rel: rel, i: i, so: so, f: f}
+	if so == nil { // the one partition that is left is the relation
+		root := onlyPartitionOf(s.cat, s.relInfos[i].table)
+		if root == nil {
+			return nil
+		}
+		b.root, b.parts, b.leaves = root, []Node{nil}, []*catalog.Table{s.relInfos[i].table}
+	} else {
+		if so.partitioned == nil {
+			return nil
+		}
+		b.root, b.parts = so.partitioned.root, unionAllMembers(so)
+		for _, m := range b.parts {
+			leaf, ok := appendRelMemberOf(m)
+			if !ok || scannedTable(leaf.scan) == nil {
+				return nil
+			}
+			b.leaves = append(b.leaves, scannedTable(leaf.scan))
+		}
 	}
+	rel.part = b.level(b.root, 0, len(b.leaves))
+	return rel.part
+}
+
+// partitionBuilder makes the relations of the partitions of rel, of which parts
+// are the leaves.
+type partitionBuilder struct {
+	s      *searchCtx
+	rel    *RelOptInfo
+	i      int
+	so     *SetOp
+	f      *Filter
+	root   *catalog.Table
+	parts  []Node
+	leaves []*catalog.Table
+}
+
+// level is the partitioning of parent, whose leaves are those from lo to hi.
+func (b *partitionBuilder) level(parent *catalog.Table, lo, hi int) *relPartition {
+	s := b.s
+	live, ends := []*catalog.Table{}, []int{}
+	for at := lo; at < hi; at++ {
+		child := b.leaves[at]
+		for child != nil && child.PartitionParentOID != parent.OID {
+			child = partitionParentOf(s.cat, child)
+		}
+		if child == nil {
+			return nil
+		}
+		if n := len(live); n > 0 && live[n-1].OID == child.OID {
+			ends[n-1] = at + 1
+			continue
+		}
+		live, ends = append(live, child), append(ends, at+1)
+	}
+	desc := describePartitions(s.cat, parent)
+	ps := newPartScheme(desc, parent, live, visiblePartitions(s.cat, desc, parent))
 	if ps == nil {
 		return nil
 	}
 	p := &relPartition{ps: ps, members: make([]*relMember, len(ps.all)), nullable: make([][]Expr, len(ps.keyPos))}
-	if p.keys = s.partitionKeyExprs(rel, i, ps); p.keys == nil {
+	if b.so != nil {
+		p.parents = []*SetOp{b.appendOf(parent)}
+	}
+	if p.keys = s.partitionKeyExprs(b.rel, b.i, b.root, ps); p.keys == nil {
 		return nil
 	}
-	set := func(j int, m *relMember) bool {
-		at := slices.IndexFunc(ps.all, func(t *catalog.Table) bool { return t.OID == ps.parts[j].OID })
-		if m == nil || at < 0 {
-			return false
+	for j, tbl := range live {
+		at := slices.IndexFunc(ps.all, func(t *catalog.Table) bool { return t.OID == tbl.OID })
+		if at < 0 {
+			return nil
 		}
-		m.tables = map[int]placeTable{i: {table: ps.parts[j], rows: childScanRows(m.rel.baseLeaf, ps.parts[j])}}
+		m := b.member(tbl, lo, ends[j])
+		if m == nil {
+			return nil
+		}
+		lo = ends[j]
+		p.members[at] = m
+	}
+	return p
+}
+
+// appendOf is the appendrel of the partition tbl, which is partitioned itself,
+// in the columns of the root.
+func (b *partitionBuilder) appendOf(tbl *catalog.Table) *SetOp {
+	if tbl == b.root {
+		return b.so
+	}
+	view := inheritedStats(tbl)
+	if cols := b.root.Columns; !sameColumns(tbl.Columns, cols) {
+		stats := view.Stats
+		view.Columns, view.Stats = cols, nil
+		if stats != nil {
+			view.Stats = &catalog.TableStats{Columns: make([]catalog.ColumnStats, len(cols)), Analyzed: true}
+			for i, c := range cols {
+				at := slices.IndexFunc(tbl.Columns, func(o catalog.Column) bool { return strings.EqualFold(o.Name, c.Name) })
+				if at >= 0 && at < len(stats.Columns) {
+					view.Stats.Columns[i] = stats.Columns[at]
+				}
+			}
+		}
+	}
+	if view.Stats != nil {
+		view.Stats.InhColumns = view.Stats.Columns
+	}
+	so, rel := *b.so, *b.so.partitioned
+	view.OID, rel.root = tbl.OID, view
+	so.partScheme, so.partitioned = nil, &rel
+	return &so
+}
+
+// member is the relation of the partition tbl with the leaves from lo to hi.
+func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
+	s := b.s
+	if len(tbl.PartitionKey) == 0 {
+		m := &relMember{rel: b.rel}
+		if b.so != nil {
+			m = s.partitionMember(b.rel, b.i, b.parts[lo], b.f, b.so, tbl)
+		}
+		if m == nil {
+			return nil
+		}
+		m.tables = map[int]placeTable{b.i: {table: tbl, rows: childScanRows(m.rel.baseLeaf, tbl)}}
 		m.foreign = foreignPartOf(m.rel)
 		if m.foreign != nil && len(m.foreign.rel.foreign.rowCopies()) > 0 {
-			return false // the row mark needs the whole row, see consider_partitionwise_join
+			return nil // the row mark needs the whole row, see consider_partitionwise_join
 		}
-		p.members[at] = m
-		return true
+		return m
 	}
-	if so == nil { // the one partition that is left is the relation
-		if !set(0, &relMember{rel: rel}) {
-			return nil
-		}
-		rel.part = p
-		return p
-	}
-	members := unionAllMembers(so)
-	if len(members) != len(ps.parts) {
+	part := b.level(tbl, lo, hi)
+	if part == nil {
 		return nil
 	}
-	p.parents = []*SetOp{so}
-	for j, m := range members {
-		if !set(j, s.partitionMember(rel, i, m, f, so, ps, j)) {
-			return nil
+	var rels []*RelOptInfo
+	var fills []map[int]Expr
+	tuples, rows := int64(0), 0.0
+	for _, m := range part.members {
+		if m != nil {
+			rels, fills = append(rels, m.rel), append(fills, m.fill)
+			tuples += m.tables[b.i].rows
+			rows += m.rel.Rows
 		}
 	}
-	rel.part = p
-	return p
+	rel := *b.rel
+	rel.Rows, rel.Pathlist, rel.PartialPathlist, rel.CheapestTotal, rel.CheapestStartup = rows, nil, nil, nil, nil
+	rel.foreign, rel.part, rel.partKnown = nil, part, true
+	if b.so != nil {
+		leaves := b.parts[lo:hi]
+		rel.baseLeaf = leaves[0]
+		if len(leaves) > 1 {
+			own := rebuildUnionAllChain(b.so, leaves)
+			own.partScheme, own.partitioned = nil, nil
+			rel.baseLeaf = own
+		}
+		if b.f != nil {
+			rel.baseLeaf = &Filter{pos: b.f.pos, Child: rel.baseLeaf, Predicate: b.f.Predicate, LeafLocal: b.f.LeafLocal}
+		}
+	}
+	s.addMemberAppends(&rel, part.parents, rels, fills)
+	setCheapest(&rel)
+	return &relMember{rel: &rel, tables: map[int]placeTable{b.i: {table: tbl, rows: tuples}}}
 }
 
 // asItem is the partitioning of whole, which a join search of its own has made, for
@@ -150,6 +268,9 @@ func (p *relPartition) asItem(sub *searchCtx, whole *RelOptInfo, build func(*Pat
 			if c == nil || !pathlist() {
 				return nil
 			}
+			if m.rel.part != nil {
+				c.partItem = m.rel.part.asItem(sub, whole, build)
+			}
 			out.members[at] = &relMember{rel: c, tables: map[int]placeTable{i: {below: below}}}
 		}
 		return &out
@@ -157,9 +278,9 @@ func (p *relPartition) asItem(sub *searchCtx, whole *RelOptInfo, build func(*Pat
 }
 
 // partitionMember is the relation of partition j of the base relation rel.
-func (s *searchCtx) partitionMember(rel *RelOptInfo, i int, member Node, f *Filter, so *SetOp, ps *partScheme, j int) *relMember {
+func (s *searchCtx) partitionMember(rel *RelOptInfo, i int, member Node, f *Filter, so *SetOp, tbl *catalog.Table) *relMember {
 	if top, ok := member.(*Project); ok && isTableoidWrapper(top) && !isForeignMember(member) && !s.tableoidBelowJoin(rel, i) {
-		if c, fill := s.appendChildRel(rel, member, f, so.Output(), s.relInfos[i], ps, j); c != nil {
+		if c, fill := s.appendChildRel(rel, member, f, so.Output(), s.relInfos[i], tbl); c != nil {
 			return &relMember{rel: c, fill: fill}
 		}
 		return nil
@@ -206,11 +327,15 @@ func (s *searchCtx) tableoidBelowJoin(rel *RelOptInfo, i int) bool {
 	return reads
 }
 
-// partitionKeyExprs is set_baserel_partition_key_exprs.
-func (s *searchCtx) partitionKeyExprs(rel *RelOptInfo, i int, ps *partScheme) [][]Expr {
+// partitionKeyExprs is set_baserel_partition_key_exprs, in the columns of root,
+// of which the table of ps is a partition or the same table.
+func (s *searchCtx) partitionKeyExprs(rel *RelOptInfo, i int, root *catalog.Table, ps *partScheme) [][]Expr {
 	src := s.relInfos[i].sourceIdx
 	column := func(at int) Expr {
 		c := ps.parent.Columns[at]
+		if ps.parent != root {
+			at = slices.IndexFunc(root.Columns, func(o catalog.Column) bool { return strings.EqualFold(o.Name, c.Name) })
+		}
 		return &ColumnRef{Index: rel.baseOffset + at, Name: c.Name, Type: c.Type, SourceTableIdx: src}
 	}
 	keys := make([][]Expr, len(ps.keyPos))
@@ -362,9 +487,15 @@ func (s *searchCtx) forMembers(tables map[int]placeTable, clauses []*restrictInf
 			continue
 		}
 		info.table, info.statsTable, info.appendrel = t.table, nil, false
+		if len(t.table.PartitionKey) > 0 {
+			info.statsTable, info.appendrel = inheritedStats(t.table), true
+		}
 		info.baseRows = t.rows
 	}
-	own.builder, own.memberClauses = newJoinRelBuilder(&own, s.cat), clauses
+	own.builder = newJoinRelBuilder(&own, s.cat)
+	if s.memberClauses == nil {
+		own.memberClauses = clauses
+	}
 	copies := make([]*restrictInfo, len(clauses))
 	for i, ri := range clauses {
 		if ri != nil {
@@ -447,11 +578,15 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 		}
 		child.partKnown = true
 		joinrel.part.members[at] = m
+		child.part = own.joinPartition(c1, c2, ownClauses, sj)
 	}
 	if err := own.builder.addPaths(m.rel, c1, c2, ownClauses, sj); err != nil {
 		return err
 	}
 	if err := own.builder.addPaths(m.rel, c2, c1, ownClauses, sj); err != nil {
+		return err
+	}
+	if err := own.tryPartitionwiseJoin(m.rel, c1, c2, ownClauses, sj); err != nil {
 		return err
 	}
 	return own.joinForeignMembers(m, m1, m2, ownClauses, sj)
@@ -470,6 +605,7 @@ func (s *searchCtx) addPartitionwiseJoinPaths(joinrel *RelOptInfo) {
 		if m == nil {
 			continue
 		}
+		s.addPartitionwiseJoinPaths(m.rel)
 		setCheapest(m.rel)
 		if cheapestUnparameterized(m.rel) == nil {
 			joinrel.part = nil
@@ -496,8 +632,9 @@ func (s *searchCtx) addMemberAppends(rel *RelOptInfo, parents []*SetOp, rels []*
 		for i, r := range rels {
 			children[i] = pick(r)
 		}
+		children, own := flattenAppends(children, fills)
 		pa := newPartitionwiseAppendPath(rel, children, s.cp)
-		pa.pwParents, pa.pwFills = parents, fills
+		pa.pwParents, pa.pwFills = parents, own
 		addPath(rel, pa, "partitionwise-append")
 	}
 	add(cheapestUnparameterized)
