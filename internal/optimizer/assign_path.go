@@ -73,7 +73,7 @@ func (a *assigner) path(ord, pos int, path []parser.Indirection) (t *pathTarget,
 					name, t.leaf.Name, a.c.FormatTypeBE(cur))}
 			}
 			st.fields = len(cols)
-			if st.field = slices.IndexFunc(cols, func(f compositeField) bool { return strings.EqualFold(f.name, name) }); st.field < 0 {
+			if st.field = slices.IndexFunc(cols, func(f compositeField) bool { return f.name == name }); st.field < 0 {
 				return nil, &PlanError{Pos: pos, Code: "42703", Message: fmt.Sprintf("cannot assign to field \"%s\" of column \"%s\" because there is no such column in data type %s",
 					name, t.leaf.Name, a.c.FormatTypeBE(cur))}
 			}

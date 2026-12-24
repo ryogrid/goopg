@@ -636,7 +636,7 @@ func TestPlanUpdateSetDefaultSerialSubstitutesNextval(t *testing.T) {
 	if len(upd.Set) != 2 {
 		t.Fatalf("Set len=%d want 2", len(upd.Set))
 	}
-	nextvalArg(t, upd.Set[1], 4711)
+	nextvalArg(t, upd.Child.(*Project).Targets[0], 4711)
 }
 
 // TestPlanInsertDefaultValuesExpandsToColumnDefaults: rung 17 — the
@@ -1045,9 +1045,7 @@ func TestPlanUpdate(t *testing.T) {
 	if upd.Set[2] == nil {
 		t.Fatal("Set[abalance] should be populated")
 	}
-	if _, ok := upd.Child.(*Filter); !ok {
-		t.Fatalf("upd.Child=%T", upd.Child)
-	}
+	checkChangePlan(t, upd.Tree, upd.Child, 1)
 }
 
 // TestPlanDelete: simple DELETE plans into Delete(Filter(SeqScan)).
@@ -1058,8 +1056,25 @@ func TestPlanDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if _, ok := del.Child.(*Filter); !ok {
-		t.Errorf("del.Child=%T", del.Child)
+	checkChangePlan(t, del.Tree, del.Child, 0)
+}
+
+// checkChangePlan checks the child of an UPDATE or DELETE of one plain table: values
+// new ones, and the ctid of the row that they are for, of a filtered scan.
+func checkChangePlan(t *testing.T, tree *ModifyTree, child Node, values int) {
+	t.Helper()
+	if tree == nil || len(tree.List) != 1 || tree.Expanded || len(tree.SetColumns) != values {
+		t.Fatalf("tree=%+v", tree)
+	}
+	p, ok := child.(*Project)
+	if !ok {
+		t.Fatalf("child=%T", child)
+	}
+	if _, ok := p.Child.(*Filter); !ok {
+		t.Errorf("below the projection: %T", p.Child)
+	}
+	if tree.CtidAt < values || !p.Output()[tree.CtidAt].Resjunk || p.Output()[tree.CtidAt].Name != tree.Ctid {
+		t.Errorf("the ctid is not in column %d of %+v", tree.CtidAt, p.Output())
 	}
 }
 
@@ -1076,11 +1091,16 @@ func TestPlanDeleteUsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if len(del.UsingScans) != 1 || del.UsingScans[0].(*SeqScan).Table.Name != "pgbench_accounts" {
-		t.Fatalf("UsingScans=%+v", del.UsingScans)
+	n := del.Child
+	for {
+		p, ok := n.(*Project)
+		if !ok {
+			break
+		}
+		n = p.Child
 	}
-	if del.UsingPred == nil {
-		t.Fatal("UsingPred should be populated when USING + WHERE are present")
+	if j, ok := n.(*Join); !ok || len(j.HashKeys) == 0 && j.Predicate == nil {
+		t.Fatalf("no join by the condition, but %T", n)
 	}
 	if len(del.Returning) != 2 {
 		t.Fatalf("Returning len=%d want 2", len(del.Returning))
@@ -1520,6 +1540,29 @@ func TestPromoteIntTypeSerialFamily(t *testing.T) {
 	for _, tc := range cases {
 		if got := promoteIntType(tc.a, tc.b); got.Name != tc.want {
 			t.Errorf("promoteIntType(%q, %q) = %q, want %q", tc.a, tc.b, got.Name, tc.want)
+		}
+	}
+}
+
+// TestLocalChangeIsNoForeignPlan: a plan with a foreign table is not kept for the
+// next execution. That of an UPDATE or DELETE of a local table is.
+func TestLocalChangeIsNoForeignPlan(t *testing.T) {
+	c := catalog.NewInMemory()
+	if _, err := c.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"UPDATE t SET id = 2 WHERE id = 1", "DELETE FROM t WHERE id = 1"} {
+		node, err := Plan(parseOne(t, sql), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := modifyTreeAt(node)
+		if tree == nil || HasForeignScan(node) {
+			t.Errorf("%s: tree %v, foreign %v", sql, tree != nil, HasForeignScan(node))
+			continue
+		}
+		if tree.foreign = true; !HasForeignScan(node) {
+			t.Errorf("%s: with a foreign member it is no foreign plan", sql)
 		}
 	}
 }

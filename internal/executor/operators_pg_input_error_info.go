@@ -292,7 +292,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 				if et, isEnum := im.LookupEnum(t); isEnum {
 					valid := false
 					for _, ev := range et.Values {
-						if strings.EqualFold(ev.Label, v) {
+						if ev.Label == v {
 							valid = true
 							break
 						}

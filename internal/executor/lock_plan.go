@@ -190,8 +190,8 @@ func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation)
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	lost := false
 	for t, d := range defs {
-		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table == t })
-		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || now != t || !reflect.DeepEqual(d, ctx.relDefinition(t)) {
+		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table.OID == t.OID })
+		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || !reflect.DeepEqual(d, ctx.relDefinition(now)) {
 			return false
 		}
 	}

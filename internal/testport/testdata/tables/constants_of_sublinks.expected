@@ -1,0 +1,119 @@
+-- An equality with a constant holds also for the relation of IN, EXISTS and NOT EXISTS.
+CREATE TABLE o (k int, v int);
+CREATE TABLE
+CREATE TABLE i (k int, v int);
+CREATE TABLE
+CREATE TABLE n (k int, v int);
+CREATE TABLE
+EXPLAIN (COSTS OFF) SELECT * FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k) AND o.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop Semi Join
+   ->  Seq Scan on o
+         Filter: (k = 1)
+   ->  Materialize
+         ->  Seq Scan on i
+               Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN n USING (k) WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k) AND o.k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   ->  Nested Loop Semi Join
+         ->  Seq Scan on o
+               Filter: (k = 1)
+         ->  Materialize
+               ->  Seq Scan on i
+                     Filter: (k = 1)
+   ->  Materialize
+         ->  Seq Scan on n
+               Filter: (k = 1)
+(10 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN n USING (k) WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k) AND o.k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   ->  Nested Loop Anti Join
+         ->  Seq Scan on o
+               Filter: (k = 1)
+         ->  Materialize
+               ->  Seq Scan on i
+                     Filter: (k = 1)
+   ->  Seq Scan on n
+         Filter: (k = 1)
+(9 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN n USING (k) WHERE o.k IN (SELECT i.k FROM i WHERE i.v > 1) AND n.k = 1;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Nested Loop
+   ->  Nested Loop Semi Join
+         ->  Seq Scan on o
+               Filter: (k = 1)
+         ->  Materialize
+               ->  Seq Scan on i
+                     Filter: ((v > 1) AND (k = 1))
+   ->  Materialize
+         ->  Seq Scan on n
+               Filter: (k = 1)
+(10 rows)
+
+CREATE TABLE p (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p_1 PARTITION OF p FOR VALUES IN (1,2);
+CREATE TABLE
+CREATE TABLE p_2 PARTITION OF p FOR VALUES IN (3,4);
+CREATE TABLE
+EXPLAIN (COSTS OFF) SELECT * FROM o WHERE EXISTS (SELECT 1 FROM p WHERE p.k = o.k) AND o.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop Semi Join
+   ->  Seq Scan on o
+         Filter: (k = 1)
+   ->  Materialize
+         ->  Seq Scan on p_1 p
+               Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE EXISTS (SELECT 1 FROM o WHERE p.k = o.k) AND p.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop Semi Join
+   ->  Seq Scan on p_1 p
+         Filter: (k = 1)
+   ->  Materialize
+         ->  Seq Scan on o
+               Filter: (k = 1)
+(6 rows)
+
+INSERT INTO o VALUES (1, 1), (3, 3);
+INSERT 0 2
+INSERT INTO n VALUES (1, 1), (3, 3);
+INSERT 0 2
+INSERT INTO i VALUES (3, 2), (NULL, 1);
+INSERT 0 2
+SELECT * FROM o JOIN n USING (k) WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k) AND o.k = 1;
+ k | v | v 
+---+---+---
+ 1 | 1 | 1
+(1 row)
+
+SELECT * FROM o JOIN n USING (k) WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k) AND o.k = 3;
+ k | v | v 
+---+---+---
+(0 rows)
+
+SELECT * FROM o LEFT JOIN n USING (k) WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = n.k) AND o.k = 1;
+ k | v | v 
+---+---+---
+ 1 | 1 | 1
+(1 row)
+
+SELECT * FROM o LEFT JOIN n ON n.k = o.k AND n.v = 0 WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = n.k) AND o.k = 3;
+ k | v | k | v 
+---+---+---+---
+ 3 | 3 |   |  
+(1 row)
+

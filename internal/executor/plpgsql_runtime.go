@@ -143,7 +143,7 @@ func newPLpgSQLFrame() *plpgsqlFrame {
 }
 
 func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
-	key := strings.ToLower(strings.TrimSpace(name))
+	key := strings.TrimSpace(name)
 	if key == "" {
 		return nil
 	}
@@ -158,7 +158,7 @@ func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
 }
 
 func (f *plpgsqlFrame) lookup(name string) (int, bool) {
-	idx, ok := f.indexByName[strings.ToLower(strings.TrimSpace(name))]
+	idx, ok := f.indexByName[strings.TrimSpace(name)]
 	return idx, ok
 }
 
@@ -180,7 +180,7 @@ func setPlpgsqlFrameVar(f *plpgsqlFrame, name string, value Datum) {
 // the way PostgreSQL's expanded-record representation does. M0118-0008
 // (plpgsql-toast assign5/6).
 func (f *plpgsqlFrame) isRecordVar(name string) bool {
-	key := strings.ToLower(strings.TrimSpace(name))
+	key := strings.TrimSpace(name)
 	if idx, ok := f.indexByName[key]; ok &&
 		(strings.EqualFold(f.types[idx].Name, "record") || f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[idx])) > 0) {
 		return true
@@ -215,7 +215,7 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 
 // setFields records the fields of a variable of a composite type.
 func (f *plpgsqlFrame) setFields(name string, typ catalog.Type, ctx *Context) {
-	key := strings.ToLower(strings.TrimSpace(name))
+	key := strings.TrimSpace(name)
 	delete(f.compositeVarFields, key)
 	if ctx != nil && ctx.Catalog != nil && !typ.IsArray {
 		if fields := ctx.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
@@ -260,7 +260,7 @@ func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(),
 			leave()
 			return nil, err
 		}
-		key := strings.ToLower(strings.TrimSpace(d.Name))
+		key := strings.TrimSpace(d.Name)
 		h := hidden{name: key, fields: f.compositeVarFields[key]}
 		h.slot, h.exists = f.indexByName[key]
 		outer = append(outer, h)
@@ -291,9 +291,9 @@ func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(),
 // (bindSelectIntoRow) and the record FOR-loop binding. M0118-0008
 // (plpgsql-toast assign3/4/5/6).
 func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, frame *plpgsqlFrame, ctx *Context) {
-	name := strings.ToLower(varName)
+	name := varName
 	for i, sc := range schema {
-		colKey := "_" + name + "_" + strings.ToLower(sc.Name)
+		colKey := "_" + name + "_" + sc.Name
 		val := NullDatum
 		if i < len(row) {
 			val = row[i]
@@ -397,7 +397,7 @@ func (f *plpgsqlFrame) triggerRowTargets(targets []string) []string {
 	}
 	out := slices.Clone(targets)
 	for i, t := range out {
-		if rec, col, ok := strings.Cut(strings.ToLower(t), "."); ok && (rec == "new" || rec == "old") {
+		if rec, col, ok := strings.Cut(t, "."); ok && (rec == "new" || rec == "old") {
 			out[i] = "_" + rec + "_" + col
 		}
 	}
@@ -418,8 +418,17 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	targets = frame.triggerRowTargets(targets)
+	// The cast of a char(n) value to text drops its padding.
+	intoVariable := func(i, idx int) Datum {
+		v := row[i]
+		if to := frame.types[idx]; v.Kind == KindString && i < len(schema) && bpcharCatalogType(schema[i].Type) &&
+			isTextTypeName(to.Name) && !bpcharCatalogType(to) {
+			return NewStringDatum(bcTrimRight(v.StringValue()))
+		}
+		return v
+	}
 	if len(targets) == 1 {
-		name := strings.ToLower(targets[0])
+		name := targets[0]
 		// A single-column result binds directly to a plain scalar variable. But a
 		// `record`/composite target must remain a first-class composite so its
 		// field stays addressable (r.field) even when the query has only one
@@ -431,7 +440,7 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		if len(schema) == 1 && !frame.isRecordVar(name) {
 			if idx, ok := frame.indexByName[name]; ok {
 				if len(row) > 0 {
-					frame.values[idx] = row[0]
+					frame.values[idx] = intoVariable(0, idx)
 				} else {
 					frame.values[idx] = NullDatum
 				}
@@ -442,12 +451,15 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	for i, tgt := range targets {
-		name := strings.ToLower(tgt)
+		name := tgt
 		val := NullDatum
 		if i < len(row) {
 			val = row[i]
 		}
 		if idx, ok := frame.indexByName[name]; ok {
+			if i < len(row) {
+				val = intoVariable(i, idx)
+			}
 			frame.values[idx] = val
 		} else {
 			var typ catalog.Type
@@ -883,7 +895,7 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	}
 	declared := make([]catalog.Type, len(types))
 	for i, t := range types {
-		declared[i] = normalizeCatalogType(t)
+		declared[i] = parameterType(t)
 	}
 	base := ctxPlanCatalog(child)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
@@ -926,7 +938,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1091,10 +1103,8 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 		return false
 	}
 	n := 0
-	if fields, ok := compositeCastTarget(ctx, r.ReturnType.Name); ok {
-		n = len(fields)
-	} else if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Name: strings.ToLower(r.ReturnType.Name)}); ok {
-		n = len(tbl.Columns)
+	if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok {
+		n = len(cols)
 	}
 	if n == 0 || len(sch) != n {
 		return false
@@ -1164,7 +1174,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(r.ArgTypes) {
-			declared = normalizeCatalogType(r.ArgTypes[i])
+			declared = parameterType(r.ArgTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1267,7 +1277,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1406,7 +1416,7 @@ func declarePLpgSQLOutParams(r *catalog.Routine, frame *plpgsqlFrame) {
 		if (mode == "o" || mode == "b") && i < len(r.ArgNames) && r.ArgNames[i] != "" {
 			typ := catalog.Type{Name: "unknown"}
 			if i < len(r.ArgTypes) {
-				typ = normalizeCatalogType(r.ArgTypes[i])
+				typ = parameterType(r.ArgTypes[i])
 			}
 			_ = frame.add(r.ArgNames[i], typ, NullDatum) // ignore dup (INOUT already added)
 			frame.outParamNames = append(frame.outParamNames, r.ArgNames[i])
@@ -1498,7 +1508,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1625,7 +1635,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1633,7 +1643,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		}
 		child.Params[i] = coerced
 		if i < len(inNames) {
-			argName := strings.ToLower(inNames[i])
+			argName := inNames[i]
 			if err := frame.add(inNames[i], declared, coerced); err != nil {
 				return Datum{}, &ExecError{Code: "42P13", Pos: pos, Message: err.Error()}
 			}
@@ -1747,7 +1757,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// M0097-composite.
 		if strings.ContainsRune(s.Target, '\x00') {
 			varName, fieldSpec, _ := strings.Cut(s.Target, "\x00")
-			idx, fieldIdx, typ, err := frame.fieldOf(varName, fieldSpec, s.Pos())
+			idx, fieldIdx, typ, err := frame.fieldOf(ctx, varName, fieldSpec, s.Pos())
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -1882,7 +1892,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		l, u := lower.Int, upper.Int
 
 		// FOR loop variable shadowing: save previous state if any.
-		key := strings.ToLower(s.Var)
+		key := s.Var
 		prevIdx, exists := frame.indexByName[key]
 		
 		// Always push a new slot for the loop variable.
@@ -2036,7 +2046,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// In trigger context, detect RETURN OLD / RETURN NEW / RETURN NULL.
 		if frame.trig != nil {
 			if cr, ok := s.Expr.(*parser.ColumnRef); ok && cr.Table == "" && cr.Schema == "" {
-				switch strings.ToLower(cr.Column) {
+				switch cr.Column {
 				case "old":
 					return Datum{}, flowReturnTriggerOld, nil
 				case "new":
@@ -2065,7 +2075,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.record != nil && !r.ReturnsSet {
 			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
 		}
-		v, err = assignCoerceBase(v, r.ReturnType, s.Pos(), "RETURN", ctx)
+		v, err = assignCoerceBase(v, parameterType(r.ReturnType), s.Pos(), "RETURN", ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2510,7 +2520,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			op.Close()
 			return Datum{}, flowNone, err
 		}
-		varName := strings.ToLower(s.Var)
+		varName := s.Var
 		// Materialize every row up front, then close the operator, before
 		// running any loop-body statement. This mirrors PostgreSQL, where a
 		// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
@@ -2571,7 +2581,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 						}
 					} else {
 						// Fall through to sub-field naming below.
-						colKey := "_" + varName + "_" + strings.ToLower(schema[0].Name)
+						colKey := "_" + varName + "_" + schema[0].Name
 						if idx2, ok2 := frame.indexByName[colKey]; ok2 {
 							if len(row) > 0 {
 								frame.values[idx2] = row[0]
@@ -2587,7 +2597,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 				} else {
 					for i, sc := range schema {
-						colKey := "_" + varName + "_" + strings.ToLower(sc.Name)
+						colKey := "_" + varName + "_" + sc.Name
 						if idx, ok := frame.indexByName[colKey]; ok {
 							if i < len(row) {
 								frame.values[idx] = row[i]
@@ -2956,6 +2966,12 @@ func assignNested(e parser.Expr, v Datum, typ catalog.Type, frame *plpgsqlFrame,
 	toRecord := strings.EqualFold(typ.Name, "record") && !typ.IsArray
 	toText := isTextTypeName(typ.Name) && !typ.IsArray
 	if toText && !looksNested(v.StringValue()) {
+		if strings.HasSuffix(v.StringValue(), " ") && !bpcharCatalogType(typ) {
+			// The cast of a char(n) value to text drops its padding.
+			if pe, err := lowerPLpgSQLExpr(e, frame); err == nil {
+				v = coerceBpcharArgDatum(pe, v)
+			}
+		}
 		return v, nil
 	}
 	if !toRecord && !toText {
@@ -3103,7 +3119,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	if !ok || st.Schema != "" || st.Table == "" {
 		return nil, false
 	}
-	rec := strings.ToLower(st.Table)
+	rec := st.Table
 	var names []string
 	if fields := frame.compositeVarFields[rec]; len(fields) > 0 {
 		for _, f := range fields {
@@ -3121,7 +3137,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	}
 	out := make([]optimizer.Expr, 0, len(names))
 	for _, n := range names {
-		key := "_" + rec + "_" + strings.ToLower(n)
+		key := "_" + rec + "_" + n
 		idx, ok := frame.lookup(key)
 		if !ok {
 			// A row the event lacks (OLD in an INSERT): its fields are NULL.
@@ -3240,7 +3256,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.ParamRef:
 		p := &optimizer.ParamRef{Number: x.Number}
 		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
-			p.Type = normalizeCatalogType(frame.paramTypes[x.Number-1])
+			p.Type = parameterType(frame.paramTypes[x.Number-1])
 		}
 		return p, nil
 	case *parser.FieldSelect:
@@ -3250,7 +3266,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		// variable's datum), so route it through the qualified-name arm
 		// below. M0148-0001j4 item (3).
 		if cr, ok := x.Arg.(*parser.ColumnRef); ok && cr.Table == "" && cr.Schema == "" {
-			if _, isComposite := frame.compositeVarFields[strings.ToLower(cr.Column)]; isComposite {
+			if _, isComposite := frame.compositeVarFields[cr.Column]; isComposite {
 				return lowerPLpgSQLExpr(&parser.ColumnRef{Table: cr.Column, Column: x.Field}, frame)
 			}
 		}
@@ -3270,10 +3286,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		// Handle OLD.col and NEW.col in trigger context by looking them up
 		// in the pre-injected trigger column variables. M0096-0012.
 		if x.Table != "" && x.Schema == "" && frame.trig != nil {
-			which := strings.ToLower(x.Table)
+			which := x.Table
 			if which == "old" || which == "new" {
 				// Trigger column variables are stored as "_old_<colname>" / "_new_<colname>".
-				varKey := "_" + which + "_" + strings.ToLower(x.Column)
+				varKey := "_" + which + "_" + x.Column
 				idx, ok := frame.lookup(varKey)
 				if !ok {
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
@@ -3286,11 +3302,11 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// Check for composite type field access: table=varName, column=fieldName.
 			// M0097-composite.
 			if x.Schema == "" {
-				varName := strings.ToLower(x.Table)
+				varName := x.Table
 				if fields, ok := frame.compositeVarFields[varName]; ok {
-					colName := strings.ToLower(x.Column)
+					colName := x.Column
 					for i, f := range fields {
-						if strings.ToLower(f.Name) == colName {
+						if f.Name == colName {
 							idx, ok2 := frame.lookup(varName)
 							if !ok2 {
 								break
@@ -3303,7 +3319,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if !ok {
 								return &optimizer.NullConst{}, nil
 							}
-							typ := declaredFieldType(f)
+							typ := declaredFieldType(nil, f)
 							if typ.IsArray {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
 							}
@@ -3325,7 +3341,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// binder's frameVarLiteral uses (M0146-0080: RAISE arguments
 			// now reach this path instead of printing empty).
 			if x.Schema == "" && frame.isRecordVar(x.Table) {
-				key := "_" + strings.ToLower(x.Table) + "_" + strings.ToLower(x.Column)
+				key := "_" + x.Table + "_" + x.Column
 				if idx, ok := frame.lookup(key); ok {
 					return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
 				}
@@ -3336,7 +3352,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if !ok {
 			// FOUND special variable: only when not shadowed by a declared
 			// variable of the same name. M0118-0009 (design 0118-0097).
-			if strings.EqualFold(x.Column, "found") {
+			if x.Column == "found" {
 				return &optimizer.BooleanConst{Value: frame.found}, nil
 			}
 			// PG hands the unknown name to the SQL parser, which reports it
@@ -3488,7 +3504,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		// tg_argv uses 0-based indexing (PostgreSQL convention for trigger arguments).
 		// Adjust by adding 1 to convert to our 1-based array_subscript function.
-		if cr, ok := baseExpr.(*parser.ColumnRef); ok && strings.ToLower(cr.Column) == "tg_argv" {
+		if cr, ok := baseExpr.(*parser.ColumnRef); ok && cr.Column == "tg_argv" {
 			args[1] = &optimizer.BinaryOp{Op: parser.OpAdd, Left: args[1], Right: &optimizer.IntegerConst{Value: 1}}
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
@@ -3537,8 +3553,8 @@ func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
 		}
 	case *parser.ColumnRef:
 		if _, isColumn := le.(*optimizer.ColumnRef); !isColumn && x.Table != "" {
-			for _, field := range f.compositeVarFields[strings.ToLower(x.Table)] {
-				if strings.EqualFold(field.Name, x.Column) {
+			for _, field := range f.compositeVarFields[x.Table] {
+				if field.Name == x.Column {
 					return &optimizer.CastExpr{Operand: le, TargetType: field.ColType}, nil
 				}
 			}
@@ -3557,7 +3573,23 @@ func catalogTypeFromColumnType(t parser.ColumnType) catalog.Type {
 func normalizeCatalogType(t catalog.Type) catalog.Type {
 	// IsArray survives (M0146-0080): dropping it typed every array variable
 	// as its element type.
-	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
+	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray, RowTypeOID: t.RowTypeOID}
+}
+
+// parameterType is the type of a routine's argument or result, which has no
+// typmod: char(6) is bpchar of any length there. Name "char" without Args is
+// the one-byte type "char".
+func parameterType(t catalog.Type) catalog.Type {
+	t = normalizeCatalogType(t)
+	if len(t.Args) > 0 {
+		if elem, isArray := strings.CutSuffix(t.Name, "[]"); elem == "char" || elem == "character" {
+			if t.Name = "bpchar"; isArray {
+				t.Name += "[]"
+			}
+		}
+		t.Args = nil
+	}
+	return t
 }
 
 // plpgsqlAssignCoerce is assignCoerceBase and the length coercion.
@@ -3588,6 +3620,10 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
 	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
 		return out, err
+	}
+	if len(typ.Args) > 0 && !v.IsNull() && !typ.IsArray && isTextTypeName(typ.Name) {
+		text, err := coerceTextLikeDatum(typ, v)
+		return NewStringDatum(text), err
 	}
 	// A string assigned to a modelled scalar type goes through that type's
 	// input function, as PG's unknown-literal and CoerceViaIO paths do.
@@ -3850,7 +3886,7 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 	applyEnumColumns(trig.OldRow, enums)
 	applyEnumColumns(trig.NewRow, enums)
 	for i, col := range trig.Cols {
-		colKey := strings.ToLower(col.Name)
+		colKey := col.Name
 		typ := normalizeCatalogType(col.Type)
 		if col.Dropped {
 			continue
@@ -4033,7 +4069,7 @@ func rebuildNewRowFromFrame(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrig
 	out := make(Row, len(trig.NewRow))
 	copy(out, trig.NewRow)
 	for i, col := range trig.Cols {
-		idx, ok := frame.lookup("_new_" + strings.ToLower(col.Name))
+		idx, ok := frame.lookup("_new_" + col.Name)
 		if !ok {
 			continue
 		}
@@ -4770,7 +4806,7 @@ func splitTopLevelCommas(s string) []string {
 func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...string) string {
 	excluded := func(name string) bool {
 		for _, e := range except {
-			if strings.EqualFold(e, name) {
+			if e == name {
 				return true
 			}
 		}
@@ -4785,7 +4821,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 			for j < len(sql) && isIdentContByte(sql[j]) {
 				j++
 			}
-			varName := sql[i:j]
+			varName := strings.ToLower(sql[i:j]) // as the scanner folds it
 			if j < len(sql) && sql[j] == '[' {
 				k := j + 1
 				numStart := k
@@ -4829,7 +4865,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 					}
 				}
 			}
-			p1.WriteString(varName)
+			p1.WriteString(sql[i:j])
 			i = j
 		} else {
 			p1.WriteByte(sql[i])
@@ -4895,7 +4931,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 				firstWord = false
 				followed = true
 			}
-			varName := s1[i:j]
+			varName := strings.ToLower(s1[i:j])
 			// Qualified record-field reference: `r.field` where `r` is a
 			// record/composite PL/pgSQL variable. Substitute the whole
 			// `r.field` with the field's SQL literal — the field is bound as
@@ -4912,7 +4948,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 						f++
 					}
 					if !(f < len(s1) && (s1[f] == '.' || s1[f] == '[')) {
-						fieldKey := "_" + strings.ToLower(varName) + "_" + strings.ToLower(s1[k:f])
+						fieldKey := "_" + varName + "_" + strings.ToLower(s1[k:f])
 						if fi, ok := frame.lookup(fieldKey); ok {
 							out.WriteString(typedSQLLiteral(frame.values[fi], frame.types[fi], frame.cat))
 							i = f

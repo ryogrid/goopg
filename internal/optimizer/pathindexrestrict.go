@@ -618,14 +618,23 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// with no Var of the indexed relation and no volatile function. The
 	// executor encodes the bound value against the column type at run time,
 	// as it always did for the rule-based producer's $n keys (M0146-0060).
-	if _, isParam := val.(*ParamRef); isParam {
-		return true
+	if p, isParam := val.(*ParamRef); isParam {
+		return indexKeyTypeFits(col.Type, p.Type) && !comparesBpcharAsText(col.Type, val)
+	}
+	if lit, isTyped := val.(*TypedStringLit); isTyped && !indexKeyTypeFits(col.Type, catalog.Type{Name: lit.Type}) {
+		return false
 	}
 	// A constant cast — `'reg_idx'` resolved as `'reg_idx'::regclass` — is a
 	// Const after PG's eval_const_expressions, so it is an index qual there.
 	// The executor evaluates the key expression once per scan; the cast must
 	// already produce the column's own type, since the probe encodes the
 	// key's Datum against the column with no further coercion (M0146-0060).
+	if t, isRuntime := runtimeKeyType(val); isRuntime {
+		// The probe encodes the key's runtime Datum against the column's
+		// btree byte key with no cast in between, so the key must carry
+		// the column's own type; a cross-type comparison stays a filter.
+		return sameKeyType(t, col.Type)
+	}
 	if c, isCast := val.(*CastExpr); isCast {
 		if isConstantPlanExpr(c) && castTargetIsColumnType(c, col) {
 			return true
@@ -649,12 +658,6 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 			}
 		}
 	}
-	if t, isOuter := outerParamKeyType(val); isOuter {
-		// The probe encodes the key's runtime Datum against the column's
-		// btree byte key with no cast in between, so an outer key must carry
-		// the column's own type; a cross-type comparison stays a filter.
-		return t.Name == col.Type.Name && t.IsArray == col.Type.IsArray
-	}
 	if !isConstExpr(val) {
 		return false
 	}
@@ -671,21 +674,29 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if _, isNum := val.(*NumericConst); isNum && isIntegerLikeType(col.Type.Name) {
 		return false
 	}
+	if !col.Type.IsArray && catalog.TypeNameToOID(col.Type.Name) == catalog.OIDFloat4 && !numberFitsFloat4Key(val) {
+		return false
+	}
 	if comparesBpcharAsText(col.Type, val) {
 		return false
 	}
-	if _, isStr := val.(*StringConst); isStr {
-		if im := inMemoryCat(cat); im != nil {
-			if _, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				return false
-			}
-		}
+	if _, isStr := val.(*StringConst); isStr && isEnumColumn(cat, col) {
+		return false
 	}
 	return true
 }
 
+func isEnumColumn(cat catalog.Catalog, col catalog.Column) bool {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return false
+	}
+	_, isEnum := im.LookupEnum(col.Type.Name)
+	return isEnum
+}
+
 // comparesBpcharAsText reports whether a comparison of a bpchar column with val
-// is text's: val is a text constant, so the operator reads `(col)::text`, which
+// is text's: val is a text constant or parameter, so the operator reads `(col)::text`, which
 // bpchar_ops cannot index. A bpchar probe would also lose rows, 'ab' < 'ab '
 // being true for text and false for bpchar.
 func comparesBpcharAsText(col catalog.Type, val Expr) bool {
@@ -694,6 +705,10 @@ func comparesBpcharAsText(col catalog.Type, val Expr) bool {
 	}
 	if sc, ok := val.(*StringConst); ok {
 		return !sc.IsUntyped()
+	}
+	if p, ok := val.(*ParamRef); ok {
+		oid := catalog.TypeNameToOID(p.Type.Name)
+		return !p.Type.IsArray && (oid == catalog.OIDText || oid == catalog.OIDVarChar)
 	}
 	lit, ok := val.(*TypedStringLit)
 	return ok && (strings.EqualFold(lit.Type, "text") || strings.EqualFold(lit.Type, "varchar"))
@@ -713,20 +728,28 @@ func partialIndexUsable(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 	return partialPredicateProvenBy(resolved, conjuncts)
 }
 
-// castTargetIsColumnType reports whether a cast produces the column's type —
-// compared by pg_type OID where both names resolve, else by name — with the
-// array flag matching.
+// castTargetIsColumnType reports whether a cast produces the column's type.
 func castTargetIsColumnType(c *CastExpr, col catalog.Column) bool {
-	target := strings.ToLower(strings.TrimSpace(c.TargetType))
-	if strings.HasSuffix(target, "[]") != col.Type.IsArray {
+	return sameKeyType(catalog.Type{Name: c.TargetType}, col.Type)
+}
+
+// sameKeyType compares types by pg_type OID where both names resolve, else by
+// name, with the array flag matching.
+func sameKeyType(a, b catalog.Type) bool {
+	plain := func(t catalog.Type) (string, bool) {
+		n := strings.ToLower(strings.TrimSpace(t.Name))
+		elem := strings.TrimSuffix(n, "[]")
+		return elem, t.IsArray || elem != n
+	}
+	an, aArray := plain(a)
+	bn, bArray := plain(b)
+	if aArray != bArray {
 		return false
 	}
-	target = strings.TrimSuffix(target, "[]")
-	colName := strings.ToLower(col.Type.Name)
-	if a, b := catalog.TypeNameToOID(target), catalog.TypeNameToOID(colName); a != 0 && b != 0 {
-		return a == b
+	if x, y := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn); x != 0 && y != 0 {
+		return x == y
 	}
-	return target == colName
+	return an == bn
 }
 
 // restrictionIndexSelectivity is the index quals' selectivity alone
@@ -1172,21 +1195,36 @@ func isIndexKeyOperand(e Expr) bool {
 	if _, isIntCast := integerCastLiteral(e); isIntCast {
 		return true
 	}
-	_, isOuter := outerParamKeyType(e)
+	_, isOuter := runtimeKeyType(e)
 	return isOuter
 }
 
-// outerParamKeyType reports whether e is a correlated outer-level reference —
-// constant for one execution of the scan, re-evaluated when the enclosing
-// SubPlan re-runs it — and returns its type.
-func outerParamKeyType(e Expr) (catalog.Type, bool) {
+// runtimeKeyType reports whether e is a value that is known when the scan
+// starts and not to the planner, and returns its type: a correlated outer-level
+// reference, evaluated again when the enclosing SubPlan runs again, or the
+// output of an InitPlan, which may have a cast on it. postgres_fdw asks for the
+// costs of a parameterised scan with `((SELECT null::integer)::integer)`.
+func runtimeKeyType(e Expr) (catalog.Type, bool) {
 	if o, ok := e.(*OuterColumnRef); ok {
 		return o.Type, true
 	}
 	if p, ok := e.(*ExecParamRef); ok {
 		return p.Type, true
 	}
-	return catalog.Type{}, false
+	return initPlanKeyType(e)
+}
+
+// initPlanKeyType is runtimeKeyType for the output of an InitPlan alone.
+func initPlanKeyType(e Expr) (catalog.Type, bool) {
+	sub := e
+	if c, ok := e.(*CastExpr); ok {
+		sub = c.Operand
+	}
+	if x, ok := sub.(*SubqueryExpr); !ok || !SublinkIsInitPlan(x) {
+		return catalog.Type{}, false
+	}
+	t := exprType(e)
+	return t, t.Name != "" && t.Name != "unknown"
 }
 
 // indexKeyEqSelectivity is the selectivity of `col = key` for an index
@@ -1194,7 +1232,7 @@ func outerParamKeyType(e Expr) (catalog.Type, bool) {
 // a key unknown at plan time takes PG's `var_eq_non_const` average, which is
 // what `eqsel` computes when the other operand is a Param.
 func indexKeyEqSelectivity(stats *catalog.ColumnStats, key Expr, rawRows float64, typeName string) float64 {
-	_, isOuter := outerParamKeyType(key)
+	_, isOuter := runtimeKeyType(key)
 	if _, isParam := key.(*ParamRef); isOuter || isParam {
 		return varEqNonConstSelectivity(stats, rawRows)
 	}

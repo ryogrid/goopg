@@ -3,7 +3,6 @@ package optimizer
 import (
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -137,7 +136,7 @@ func inlineTableFunc(st *planState, s *parser.SelectStmt, rv parser.RangeVar, ca
 	}
 	alias := rv.Alias
 	if alias == "" {
-		alias = strings.ToLower(tf.Name)
+		alias = tf.Name
 	}
 	cols, have := userRoutineColumnSchema(cat, r, alias, rv.Columns), plan.Output()
 	if len(rv.Columns) > len(cols) || len(have) != len(cols) || catalog.RoutineReturnsRow(cat, r) && usesWholeRow(s, alias) {
@@ -223,7 +222,7 @@ func namesCTE(st *planState, query *parser.SelectStmt) bool {
 		return false
 	}
 	for name := range parser.BareNames(query) {
-		if _, ok := st.ctes[strings.ToLower(name)]; ok {
+		if _, ok := st.ctes[name]; ok {
 			return true
 		}
 	}
@@ -235,6 +234,6 @@ func namesCTE(st *planState, query *parser.SelectStmt) bool {
 func usesWholeRow(s *parser.SelectStmt, alias string) bool {
 	return parserExprHasNode(reflect.ValueOf(s), 0, func(x any) bool {
 		c, ok := x.(*parser.ColumnRef)
-		return ok && c.Table == "" && strings.EqualFold(c.Column, alias)
+		return ok && c.Table == "" && c.Column == alias
 	})
 }

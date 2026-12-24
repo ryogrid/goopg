@@ -190,20 +190,9 @@ func TestUpdateViewCheckOptionViolation(t *testing.T) {
 	}
 }
 
-// TestUpdatableViewWhereQualEnforcedThroughIndexPath pins the root-0025
-// follow-up fix: updateOp.updateViaIndex (operators_storage.go) previously
-// only evaluated the B-tree index's own equality key on its initial scan
-// pass and never consulted the residual predicate (o.pred) — so a view's own
-// WHERE qual, ANDed onto an IndexScan-eligible `WHERE <pk> = ...` UPDATE, was
-// silently unenforced outside of an EPQ concurrent-update recheck. The
-// original fix worked around this by forcing planUpdate to always fall back
-// to SeqScan+Filter whenever a view qual was present, giving up the index
-// probe. That workaround is gone: planUpdate now takes the index path
-// unconditionally and folds the view qual into the same Filter layer
-// extractScan already merges with the index's synthesised equality
-// predicate, and updateViaIndex evaluates the combined o.pred itself. This
-// test confirms both that the planner actually chooses the index path for
-// this shape and that the view qual is still enforced through it.
+// TestUpdatableViewWhereQualEnforcedThroughIndexPath: the condition of a view
+// holds for the rows that an index finds, too. The change by index used to check
+// the key only.
 func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -218,10 +207,7 @@ func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	must("INSERT INTO t7 VALUES (1, 10), (2, 20)")
 	must("CREATE VIEW v7 AS SELECT id, val FROM t7 WHERE val > 15")
 
-	// Confirm the planner picked the index-driven path (Update.Child is a
-	// Filter wrapping an IndexScan, not a plain SeqScan) for this
-	// `WHERE <pk> = ...` shape — otherwise this test would not actually be
-	// exercising updateViaIndex.
+	// Without an index scan this would not test much.
 	stmts, err := parser.Parse("UPDATE v7 SET val = 999 WHERE id = 1")
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -234,7 +220,7 @@ func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	if !ok {
 		t.Fatalf("plan type = %T, want *planner.Update", plan)
 	}
-	filt, ok := upd.Child.(*optimizer.Filter)
+	filt, ok := changedRows(upd.Child).(*optimizer.Filter)
 	if !ok {
 		t.Fatalf("Update.Child type = %T, want *planner.Filter (view qual)", upd.Child)
 	}

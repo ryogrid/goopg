@@ -101,8 +101,8 @@ func reconsiderFullJoins(conds []delayedCondition, links []outerChainLink, spans
 			rels RelSet
 		}{{l, lk.preserved}, {r, lk.nullable}} {
 			d := &BinaryOp{pos: eq.pos, Op: parser.OpEq, Left: side.e, Right: eq.Right}
-			if constOperand(eq.Left) {
-				d.Right = eq.Left
+			if _, value, _ := coalesceIsFixed(eq); value != nil {
+				d.Right = value
 			}
 			rs, _ := relidsOfExpr(d, spans)
 			if completedJoins(rs, side.rels, links, nil) == rs && conjunctIsLocalEligible(d) && tableForCol(d, spans) >= 0 {
@@ -125,6 +125,20 @@ func constOperand(e Expr) bool {
 	}
 }
 
+// coalesceIsFixed splits COALESCE(l, r) = value with a constant or a parameter.
+func coalesceIsFixed(eq *BinaryOp) (*FuncCall, Expr, bool) {
+	for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+		call, ok := side[0].(*FuncCall)
+		if !ok || !strings.EqualFold(call.Name, "coalesce") || len(call.Args) != 2 {
+			continue
+		}
+		if constOperand(side[1]) || isParamOf(side[1], exprType(call.Args[0])) && isParamOf(side[1], exprType(call.Args[1])) {
+			return call, side[1], true
+		}
+	}
+	return nil, nil, false
+}
+
 // mergedByFullJoin finds the FULL JOIN whose condition l = r belongs to c, which
 // is COALESCE(l, r) = const.
 func mergedByFullJoin(c delayedCondition, links []outerChainLink, done map[Expr]bool) (lk outerChainLink, on, l, r Expr) {
@@ -132,14 +146,8 @@ func mergedByFullJoin(c delayedCondition, links []outerChainLink, done map[Expr]
 	if !ok || eq.Op != parser.OpEq {
 		return lk, nil, nil, nil
 	}
-	merged := eq.Left
-	if constOperand(merged) {
-		merged = eq.Right
-	} else if !constOperand(eq.Right) {
-		return lk, nil, nil, nil
-	}
-	call, ok := merged.(*FuncCall)
-	if !ok || !strings.EqualFold(call.Name, "coalesce") || len(call.Args) != 2 {
+	call, _, ok := coalesceIsFixed(eq)
+	if !ok {
 		return lk, nil, nil, nil
 	}
 	for _, lk := range links {

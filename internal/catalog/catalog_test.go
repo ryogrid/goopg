@@ -31,9 +31,11 @@ func TestCatalogCreateLookupDrop(t *testing.T) {
 	if !ok || got.OID != tbl.OID {
 		t.Fatalf("LookupTable round-trip failed: ok=%v", ok)
 	}
-	col, ok := c.LookupColumn(got, "ABALANCE")
-	if !ok || col.Ordinal != 1 {
-		t.Fatalf("LookupColumn case-insensitive failed: ok=%v col=%+v", ok, col)
+	if col, ok := c.LookupColumn(got, "abalance"); !ok || col.Ordinal != 1 {
+		t.Fatalf("LookupColumn failed: ok=%v col=%+v", ok, col)
+	}
+	if _, ok := c.LookupColumn(got, "ABALANCE"); ok { // only the scanner folds names
+		t.Fatal("LookupColumn found a column whose name differs in case")
 	}
 
 	rfn := c.RelFileNode(got)
@@ -128,8 +130,11 @@ func TestCatalogAddColumn(t *testing.T) {
 	if col.Ordinal != 1 {
 		t.Fatalf("new column ordinal=%d want=1", col.Ordinal)
 	}
-	if _, err := c.AddColumn(tbl, Column{Name: "LABEL", Type: Type{Name: "text"}}); err == nil {
+	if _, err := c.AddColumn(tbl, Column{Name: "label", Type: Type{Name: "text"}}); err == nil {
 		t.Fatal("duplicate AddColumn should fail")
+	}
+	if _, err := c.AddColumn(tbl, Column{Name: "LABEL", Type: Type{Name: "text"}}); err != nil {
+		t.Fatalf("a name that differs in case is another column: %v", err)
 	}
 }
 

@@ -255,7 +255,7 @@ func valuesDoNotMatter(stmt parser.Stmt, query string, cat catalog.Catalog) bool
 		}
 		c, ok := cat.LookupColumn(tbl, col.Column)
 		if ok && types.TypeOID(c.Type) != 0 && types.TypeOID(c.Type) == types.TypeOID(optimizer.DeclaredParamType(cat, p.Number)) {
-			given = append(given, strings.ToLower(c.Name))
+			given = append(given, c.Name)
 			known++
 		}
 	}
@@ -265,7 +265,7 @@ func valuesDoNotMatter(stmt parser.Stmt, query string, cat catalog.Catalog) bool
 	}
 	return len(given) == 0 || slices.ContainsFunc(cat.IndexesOnTable(tbl), func(i *catalog.Index) bool {
 		return i.Unique && i.IsImmediate() && !i.HasPredicate && len(i.Columns) > 0 &&
-			!slices.ContainsFunc(i.Columns, func(c string) bool { return c == "" || !slices.Contains(given, strings.ToLower(c)) })
+			!slices.ContainsFunc(i.Columns, func(c string) bool { return c == "" || !slices.Contains(given, c) })
 	})
 }
 

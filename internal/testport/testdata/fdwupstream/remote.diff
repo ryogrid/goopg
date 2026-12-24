@@ -1068,24 +1068,18 @@
 #### 1147 aggregate,output
 # explain (verbose, costs off)
 # select distinct sum(c1)/1000 s from ft2 where c2 < 6 group by c2 order by 1;
--                                              QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
-+                                          QUERY PLAN                                          
-+----------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+ -------------------------------------------------------------------------------------------------------
   Unique
--   Output: ((sum(c1) / 1000)), c2
-+   Output: c2, (sum(c1)), (((sum(c1)) / 1000))
+    Output: ((sum(c1) / 1000)), c2
     ->  Sort
--         Output: ((sum(c1) / 1000)), c2
+          Output: ((sum(c1) / 1000)), c2
 -         Sort Key: ((sum(ft2.c1) / 1000))
-+         Output: c2, (sum(c1)), (((sum(c1)) / 1000))
 +         Sort Key: s
           ->  Foreign Scan
--               Output: ((sum(c1) / 1000)), c2
-+               Output: c2, (sum(c1)), ((sum(c1)) / 1000)
+                Output: ((sum(c1) / 1000)), c2
                 Relations: Aggregate on (public.ft2)
--               Remote SQL: SELECT (sum("C 1") / 1000), c2 FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 2
-+               Remote SQL: SELECT c2, sum("C 1") FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 1
+                Remote SQL: SELECT (sum("C 1") / 1000), c2 FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 2
  (9 rows)
 #### 1152 output,columns,names
 # explain (verbose, costs off)

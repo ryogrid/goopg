@@ -84,7 +84,7 @@ func splitParserAnd(e parser.Expr) []parser.Expr {
 }
 
 func havingColumnKey(c *parser.ColumnRef) string {
-	return c.Schema + "." + strings.ToLower(c.Table) + "." + strings.ToLower(c.Column)
+	return c.Schema + "." + c.Table + "." + c.Column
 }
 
 // havingClauseMovable reports whether e may move from HAVING to WHERE:

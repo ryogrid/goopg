@@ -19,8 +19,10 @@ import (
 // dropObject is an object to delete, and how to find what depends on it.
 type dropObject struct {
 	class, oid uint32
-	sub        int    // objsubid
-	desc       string // getObjectDescription
+	sub        int            // the column, 0 for the whole object
+	table      *catalog.Table // the relation, or the one the object belongs to
+	cols       []int          // columns of table, each of which takes the object along
+	desc       string         // getObjectDescription
 	auto       bool   // goes with what it depends on, unreported (a partition)
 	deps       func() []*dropObject
 	drop       func() error
@@ -51,7 +53,10 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 			prior.auto = prior.auto || obj.auto
 			return
 		}
-		if ext := owner(obj); ext != nil && seen[address{class: ext.class, oid: ext.oid}] == nil {
+		if obj.sub != 0 && obj.class == depClassClass && seen[address{obj.class, obj.oid, 0}] != nil {
+			return // the column goes with its table
+		}
+		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid, 0}] == nil {
 			switch {
 			case dependee != nil:
 				visit(ext, dependee)
@@ -73,7 +78,11 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 	for _, r := range roots {
 		visit(r, nil)
 	}
-	return list, failure
+	return slices.DeleteFunc(list, func(t dropTarget) bool {
+		ofTable := t.obj.table != nil && (t.obj.sub != 0 || t.obj.oid != t.obj.table.OID)
+		return ofTable && seen[address{depClassClass, t.obj.table.OID, 0}] != nil ||
+			slices.ContainsFunc(t.obj.cols, func(c int) bool { return seen[address{depClassClass, t.obj.table.OID, c}] != nil })
+	}), failure
 }
 
 // dropReport is the list of reportDependentObjects: everything in list that is
@@ -141,7 +150,9 @@ func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavi
 		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", total), detail)
 	}
 	for _, t := range list {
-		d.dropMembership(t.obj.class, t.obj.oid)
+		if t.obj.sub == 0 {
+			d.dropMembership(t.obj.class, t.obj.oid)
+		}
 	}
 	return runDrop(list)
 }
@@ -219,9 +230,7 @@ func (d *foreignDDL) dropMappingObject(um *catalog.UserMapping) *dropObject {
 // and functions.
 func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 	name := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-	named := *tbl
-	named.Name = dropCascadeObjectName(name, d.ctx)
-	return &dropObject{class: depClassClass, oid: tbl.OID, desc: relationDependencyDesc(&named),
+	return &dropObject{class: depClassClass, oid: tbl.OID, table: tbl, desc: d.relationDesc(tbl),
 		deps: func() (out []*dropObject) {
 			for _, c := range d.im.PartitionChildren(tbl.OID, d.dbOid) {
 				part := d.dropTableObject(o, c)
@@ -231,29 +240,40 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 			for _, c := range d.im.InheritanceChildren(tbl.OID, d.dbOid) {
 				out = append(out, d.dropTableObject(o, c))
 			}
-			views := viewsDependingOnTable(d.im, name, d.dbOid)
-			if tbl.View != nil {
-				views = viewsDependingOnView(d.im, name, d.dbOid)
+			for _, v := range viewsReading(d.im, tbl, d.dbOid) {
+				out = append(out, d.dropTableObject(o, v))
 			}
-			for _, vn := range append(views, matViewsDependingOnRelation(d.im, name, d.dbOid)...) {
-				if v, ok := d.im.LookupTable(catalog.ExplicitName(vn.Schema, vn.Name), d.dbOid); ok {
-					out = append(out, d.dropTableObject(o, v))
+			if tbl.RowTypeOID != 0 {
+				typ := userType{oid: tbl.RowTypeOID, arrayOID: tbl.RowTypeOID - 1}
+				if ownsRowType(d.im, tbl, d.dbOid) {
+					typ.name = strings.ToLower(tbl.Name) // what has no OID
 				}
+				row := d.typeDependents(o, typ,
+					"type "+d.qualified(tbl.Schema, tbl.Name))
+				out = append(out, &dropObject{class: depClassType, oid: tbl.RowTypeOID, desc: "type " + d.qualified(tbl.Schema, tbl.Name), auto: true,
+					deps: func() []*dropObject { return row }})
 			}
 			out = append(out, d.storedUses(o, tbl.OID)...)
 			for _, r := range functionsDependingOnTable(d.im, d.dbOid, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
-			return out
+			for _, seq := range ownedSequences(d.im, tbl.OID, "", d.dbOid) {
+				owned := d.dropSequenceObject(o, sequenceRelation(d.im, seq, d.dbOid))
+				owned.auto, owned.drop = true, nil // dropTableByRef drops it
+				out = append(out, owned)
+			}
+			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+				own := d.dropStatisticsObject(st)
+				own.auto = true
+				out = append(out, own)
+			}
+			return append(out, d.referencingKeys(o, tbl)...)
 		},
 		drop: func() error {
-			switch {
-			case tbl.IsMatView:
-				return o.execDropOneMatView(name, false, parser.DropDefault, 0, map[string]bool{}, false)
-			case tbl.View != nil:
-				return o.execDropOneView(tbl.ExplicitName(), false, parser.DropDefault, 0, map[string]bool{})
+			if tbl.View != nil {
+				return o.dropView(tbl)
 			}
-			return o.dropTableByRef(name, tbl, false)
+			return o.dropTableByRef(name, tbl)
 		}}
 }
 
@@ -280,6 +300,19 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, v := range views {
 				out = append(out, d.dropTableObject(o, v))
 			}
+			for _, op := range d.im.ListUserOperators(d.dbOid) {
+				if op.FuncOID == r.OID {
+					out = append(out, d.dropOperatorObject(o, op))
+				}
+			}
+			for _, a := range d.aggregates() {
+				if slices.ContainsFunc([]string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc}, func(f string) bool {
+					return f != "" && strings.EqualFold(depTypeBaseName(f), r.Name)
+				}) {
+					out = append(out, d.dropAggregateObject(a))
+				}
+			}
+			out = append(out, d.baseTypesUsing(o, r.OID)...)
 			for _, c := range d.im.ListCasts(d.dbOid) {
 				if c.FuncOID == r.OID {
 					out = append(out, &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
@@ -303,11 +336,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 		}}
 }
 
-// viewCalls reports whether the query of v calls the function oid.
+// viewCalls reports whether the query of v calls the function or operator oid.
 func viewCalls(v *catalog.Table, oid uint32) bool {
 	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
 		got, ok := catalog.StoredOID(r.Schema)
-		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef)
+		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef || r.Kind == parser.OperatorRef)
 	})
 }
 

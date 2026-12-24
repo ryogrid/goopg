@@ -1,785 +1,3 @@
-#### 110 traffic
-# SELECT tableoid::regclass, count(*) FROM ev GROUP BY 1 ORDER BY 1;
- ev_a1|61
- ev_a2|61
- ev_b1|60
- ev_b2|62
- ev_c1|60
- ev_c2|61
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM public.ev_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM public.ev_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT NULL FROM public.ev_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT NULL FROM public.ev_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT NULL FROM public.ev_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
-#### 111 traffic
-# SELECT tableoid::regclass, count(*) FROM ev2 GROUP BY 1 ORDER BY 1;
- ev2_a1|61
- ev2_a2|61
- ev2_b1|60
- ev2_b2|62
- ev2_c1|60
- ev2_c2|61
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev2_1
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM public.ev2_2
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM public.ev2_1
- s2 < bind: 
- s2 < FETCH 100 FROM c3
-+s2 < CLOSE c3
- s2 < prepare: DECLARE c4 CURSOR FOR SELECT NULL FROM public.ev2_2
- s2 < bind: 
- s2 < FETCH 100 FROM c4
--s2 < CLOSE c3
- s2 < CLOSE c4
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c5 CURSOR FOR SELECT NULL FROM public.ev2_1
- s3 < bind: 
- s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
- s3 < prepare: DECLARE c6 CURSOR FOR SELECT NULL FROM public.ev2_2
- s3 < bind: 
- s3 < FETCH 100 FROM c6
--s3 < CLOSE c5
- s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
-#### 128 analyze
-# ANALYZE;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < SELECT pg_catalog.pg_relation_size('public.orders'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.orders'::pg_catalog.regclass
- s1 < DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < FETCH 100 FROM c1
- s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < SELECT pg_catalog.pg_relation_size('public.items'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.items'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c4 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
- s1 < SELECT pg_catalog.pg_relation_size('public.notes'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.notes'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT oid, note FROM public.notes
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c7 CURSOR FOR SELECT oid, note FROM public.notes
-+s1 < FETCH 100 FROM c7
-+s1 < CLOSE c7
- s1 < SELECT pg_catalog.pg_relation_size('public.customers'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.customers'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT cust, name FROM public.customers
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c10 CURSOR FOR SELECT cust, name FROM public.customers
-+s1 < FETCH 100 FROM c10
-+s1 < CLOSE c10
- s1 < SELECT pg_catalog.pg_relation_size('public.pair'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT a, b, v FROM public.pair
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c13 CURSOR FOR SELECT a, b, v FROM public.pair
-+s1 < FETCH 100 FROM c13
-+s1 < CLOSE c13
- s1 < SELECT pg_catalog.pg_relation_size('public.pair2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair2'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT a, b, w FROM public.pair2
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c16 CURSOR FOR SELECT a, b, w FROM public.pair2
-+s1 < FETCH 100 FROM c16
-+s1 < CLOSE c16
- s1 < SELECT pg_catalog.pg_relation_size('public.tkey'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT k, v FROM public.tkey
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c19 CURSOR FOR SELECT k, v FROM public.tkey
-+s1 < FETCH 100 FROM c19
-+s1 < CLOSE c19
- s1 < SELECT pg_catalog.pg_relation_size('public.tkey2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey2'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT k, w FROM public.tkey2
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c22 CURSOR FOR SELECT k, w FROM public.tkey2
-+s1 < FETCH 100 FROM c22
-+s1 < CLOSE c22
- s1 < SELECT pg_catalog.pg_relation_size('public.ukey'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ukey'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT k, v FROM public.ukey
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c25 CURSOR FOR SELECT k, v FROM public.ukey
-+s1 < FETCH 100 FROM c25
-+s1 < CLOSE c25
- s1 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s1 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
-+s1 < DECLARE c28 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s1 < FETCH 100 FROM c28
-+s1 < CLOSE c28
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s1 < DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s1 < FETCH 100 FROM c2
--s1 < CLOSE c2
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c29 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s1 < FETCH 100 FROM c29
-+s1 < CLOSE c29
- s1 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s1 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
-+s1 < DECLARE c34 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s1 < FETCH 100 FROM c34
-+s1 < CLOSE c34
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s1 < DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s1 < FETCH 100 FROM c2
--s1 < CLOSE c2
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c35 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s1 < FETCH 100 FROM c35
-+s1 < CLOSE c35
- s1 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s1 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
-+s1 < DECLARE c40 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s1 < FETCH 100 FROM c40
-+s1 < CLOSE c40
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s1 < DECLARE c2 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s1 < FETCH 100 FROM c2
--s1 < CLOSE c2
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c41 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s1 < FETCH 100 FROM c41
-+s1 < CLOSE c41
- s1 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s1 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
-+s1 < DECLARE c46 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s1 < FETCH 100 FROM c46
-+s1 < CLOSE c46
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s1 < DECLARE c2 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s1 < FETCH 100 FROM c2
--s1 < CLOSE c2
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c47 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s1 < FETCH 100 FROM c47
-+s1 < CLOSE c47
- s1 < SELECT pg_catalog.pg_relation_size('public.ra_1'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ra_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT a, v FROM public.ra_1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c52 CURSOR FOR SELECT a, v FROM public.ra_1
-+s1 < FETCH 100 FROM c52
-+s1 < FETCH 100 FROM c52
-+s1 < CLOSE c52
- s1 < SELECT pg_catalog.pg_relation_size('public.rb_1'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.rb_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT a, w FROM public.rb_1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
--s1 < COMMIT TRANSACTION
--s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s1 < DECLARE c55 CURSOR FOR SELECT a, w FROM public.rb_1
-+s1 < FETCH 100 FROM c55
-+s1 < FETCH 100 FROM c55
-+s1 < CLOSE c55
- s1 < SELECT pg_catalog.pg_relation_size('public.rc_1'::pg_catalog.regclass) / 8192
- s1 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.rc_1'::pg_catalog.regclass
--s1 < DECLARE c1 CURSOR FOR SELECT a, w FROM public.rc_1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < CLOSE c1
-+s1 < DECLARE c57 CURSOR FOR SELECT a, w FROM public.rc_1
-+s1 < FETCH 100 FROM c57
-+s1 < FETCH 100 FROM c57
-+s1 < CLOSE c57
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < SELECT pg_catalog.pg_relation_size('public.orders'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.orders'::pg_catalog.regclass
- s2 < DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < FETCH 100 FROM c2
- s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < SELECT pg_catalog.pg_relation_size('public.items'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.items'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c5 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
- s2 < SELECT pg_catalog.pg_relation_size('public.notes'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.notes'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT oid, note FROM public.notes
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c8 CURSOR FOR SELECT oid, note FROM public.notes
-+s2 < FETCH 100 FROM c8
-+s2 < CLOSE c8
- s2 < SELECT pg_catalog.pg_relation_size('public.customers'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.customers'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT cust, name FROM public.customers
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c11 CURSOR FOR SELECT cust, name FROM public.customers
-+s2 < FETCH 100 FROM c11
-+s2 < CLOSE c11
- s2 < SELECT pg_catalog.pg_relation_size('public.pair'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT a, b, v FROM public.pair
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c14 CURSOR FOR SELECT a, b, v FROM public.pair
-+s2 < FETCH 100 FROM c14
-+s2 < CLOSE c14
- s2 < SELECT pg_catalog.pg_relation_size('public.pair2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT a, b, w FROM public.pair2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c17 CURSOR FOR SELECT a, b, w FROM public.pair2
-+s2 < FETCH 100 FROM c17
-+s2 < CLOSE c17
- s2 < SELECT pg_catalog.pg_relation_size('public.tkey'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT k, v FROM public.tkey
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c20 CURSOR FOR SELECT k, v FROM public.tkey
-+s2 < FETCH 100 FROM c20
-+s2 < CLOSE c20
- s2 < SELECT pg_catalog.pg_relation_size('public.tkey2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT k, w FROM public.tkey2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c23 CURSOR FOR SELECT k, w FROM public.tkey2
-+s2 < FETCH 100 FROM c23
-+s2 < CLOSE c23
- s2 < SELECT pg_catalog.pg_relation_size('public.ukey'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ukey'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT k, v FROM public.ukey
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c26 CURSOR FOR SELECT k, v FROM public.ukey
-+s2 < FETCH 100 FROM c26
-+s2 < CLOSE c26
- s2 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s2 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s2 < DECLARE c3 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s2 < FETCH 100 FROM c3
--s2 < CLOSE c3
-+s2 < DECLARE c30 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s2 < FETCH 100 FROM c30
-+s2 < CLOSE c30
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s2 < DECLARE c4 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s2 < FETCH 100 FROM c4
--s2 < CLOSE c4
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c31 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s2 < FETCH 100 FROM c31
-+s2 < CLOSE c31
- s2 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s2 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s2 < DECLARE c1 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s2 < FETCH 100 FROM c1
--s2 < CLOSE c1
-+s2 < DECLARE c36 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s2 < FETCH 100 FROM c36
-+s2 < CLOSE c36
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c37 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s2 < FETCH 100 FROM c37
-+s2 < CLOSE c37
- s2 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s2 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s2 < DECLARE c3 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s2 < FETCH 100 FROM c3
--s2 < CLOSE c3
-+s2 < DECLARE c42 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s2 < FETCH 100 FROM c42
-+s2 < CLOSE c42
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s2 < DECLARE c4 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s2 < FETCH 100 FROM c4
--s2 < CLOSE c4
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c43 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s2 < FETCH 100 FROM c43
-+s2 < CLOSE c43
- s2 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s2 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s2 < DECLARE c1 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s2 < FETCH 100 FROM c1
--s2 < CLOSE c1
-+s2 < DECLARE c48 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s2 < FETCH 100 FROM c48
-+s2 < CLOSE c48
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c49 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s2 < FETCH 100 FROM c49
-+s2 < CLOSE c49
- s2 < SELECT pg_catalog.pg_relation_size('public.ra_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ra_2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT a, v FROM public.ra_2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c53 CURSOR FOR SELECT a, v FROM public.ra_2
-+s2 < FETCH 100 FROM c53
-+s2 < FETCH 100 FROM c53
-+s2 < CLOSE c53
- s2 < SELECT pg_catalog.pg_relation_size('public.rb_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.rb_2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT a, w FROM public.rb_2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
--s2 < COMMIT TRANSACTION
--s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < DECLARE c56 CURSOR FOR SELECT a, w FROM public.rb_2
-+s2 < FETCH 100 FROM c56
-+s2 < FETCH 100 FROM c56
-+s2 < CLOSE c56
- s2 < SELECT pg_catalog.pg_relation_size('public.rc_2'::pg_catalog.regclass) / 8192
- s2 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.rc_2'::pg_catalog.regclass
--s2 < DECLARE c2 CURSOR FOR SELECT a, w FROM public.rc_2
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
--s2 < CLOSE c2
-+s2 < DECLARE c58 CURSOR FOR SELECT a, w FROM public.rc_2
-+s2 < FETCH 100 FROM c58
-+s2 < FETCH 100 FROM c58
-+s2 < CLOSE c58
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < SELECT pg_catalog.pg_relation_size('public.orders'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.orders'::pg_catalog.regclass
- s3 < DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < FETCH 100 FROM c3
- s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < SELECT pg_catalog.pg_relation_size('public.items'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.items'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c6 CURSOR FOR SELECT oid, line, sku, qty, price FROM public.items
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < FETCH 100 FROM c6
-+s3 < CLOSE c6
- s3 < SELECT pg_catalog.pg_relation_size('public.notes'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.notes'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT oid, note FROM public.notes
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c9 CURSOR FOR SELECT oid, note FROM public.notes
-+s3 < FETCH 100 FROM c9
-+s3 < CLOSE c9
- s3 < SELECT pg_catalog.pg_relation_size('public.customers'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.customers'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT cust, name FROM public.customers
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c12 CURSOR FOR SELECT cust, name FROM public.customers
-+s3 < FETCH 100 FROM c12
-+s3 < CLOSE c12
- s3 < SELECT pg_catalog.pg_relation_size('public.pair'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT a, b, v FROM public.pair
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c15 CURSOR FOR SELECT a, b, v FROM public.pair
-+s3 < FETCH 100 FROM c15
-+s3 < CLOSE c15
- s3 < SELECT pg_catalog.pg_relation_size('public.pair2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.pair2'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT a, b, w FROM public.pair2
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c18 CURSOR FOR SELECT a, b, w FROM public.pair2
-+s3 < FETCH 100 FROM c18
-+s3 < CLOSE c18
- s3 < SELECT pg_catalog.pg_relation_size('public.tkey'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT k, v FROM public.tkey
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c21 CURSOR FOR SELECT k, v FROM public.tkey
-+s3 < FETCH 100 FROM c21
-+s3 < CLOSE c21
- s3 < SELECT pg_catalog.pg_relation_size('public.tkey2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.tkey2'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT k, w FROM public.tkey2
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c24 CURSOR FOR SELECT k, w FROM public.tkey2
-+s3 < FETCH 100 FROM c24
-+s3 < CLOSE c24
- s3 < SELECT pg_catalog.pg_relation_size('public.ukey'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ukey'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT k, v FROM public.ukey
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c27 CURSOR FOR SELECT k, v FROM public.ukey
-+s3 < FETCH 100 FROM c27
-+s3 < CLOSE c27
- s3 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s3 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s3 < DECLARE c5 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s3 < FETCH 100 FROM c5
--s3 < CLOSE c5
-+s3 < DECLARE c32 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s3 < FETCH 100 FROM c32
-+s3 < CLOSE c32
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s3 < DECLARE c6 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s3 < FETCH 100 FROM c6
--s3 < CLOSE c6
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c33 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s3 < FETCH 100 FROM c33
-+s3 < CLOSE c33
- s3 < SELECT pg_catalog.pg_relation_size('public.ev_1'::pg_catalog.regclass) / 8192
- s3 < SELECT pg_catalog.pg_relation_size('public.ev_2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_1'::pg_catalog.regclass
--s3 < DECLARE c1 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
--s3 < FETCH 100 FROM c1
--s3 < CLOSE c1
-+s3 < DECLARE c38 CURSOR FOR SELECT tenant, day, v FROM public.ev_1
-+s3 < FETCH 100 FROM c38
-+s3 < CLOSE c38
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev_2'::pg_catalog.regclass
--s3 < DECLARE c2 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
--s3 < FETCH 100 FROM c2
--s3 < CLOSE c2
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c39 CURSOR FOR SELECT tenant, day, v FROM public.ev_2
-+s3 < FETCH 100 FROM c39
-+s3 < CLOSE c39
- s3 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s3 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s3 < DECLARE c5 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s3 < FETCH 100 FROM c5
--s3 < CLOSE c5
-+s3 < DECLARE c44 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s3 < FETCH 100 FROM c44
-+s3 < CLOSE c44
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s3 < DECLARE c6 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s3 < FETCH 100 FROM c6
--s3 < CLOSE c6
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c45 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s3 < FETCH 100 FROM c45
-+s3 < CLOSE c45
- s3 < SELECT pg_catalog.pg_relation_size('public.ev2_1'::pg_catalog.regclass) / 8192
- s3 < SELECT pg_catalog.pg_relation_size('public.ev2_2'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_1'::pg_catalog.regclass
--s3 < DECLARE c1 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
--s3 < FETCH 100 FROM c1
--s3 < CLOSE c1
-+s3 < DECLARE c50 CURSOR FOR SELECT tenant, day, w FROM public.ev2_1
-+s3 < FETCH 100 FROM c50
-+s3 < CLOSE c50
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ev2_2'::pg_catalog.regclass
--s3 < DECLARE c2 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
--s3 < FETCH 100 FROM c2
--s3 < CLOSE c2
--s3 < COMMIT TRANSACTION
--s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < DECLARE c51 CURSOR FOR SELECT tenant, day, w FROM public.ev2_2
-+s3 < FETCH 100 FROM c51
-+s3 < CLOSE c51
- s3 < SELECT pg_catalog.pg_relation_size('public.ra_3'::pg_catalog.regclass) / 8192
- s3 < SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.ra_3'::pg_catalog.regclass
--s3 < DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < CLOSE c3
-+s3 < DECLARE c54 CURSOR FOR SELECT a, v FROM public.ra_3
-+s3 < FETCH 100 FROM c54
-+s3 < FETCH 100 FROM c54
-+s3 < CLOSE c54
- s3 < COMMIT TRANSACTION
 #### 141 output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, i.qty FROM orders o JOIN items i ON o.oid = i.oid WHERE o.oid = 42 ORDER BY i.line;
  Sort
@@ -2125,35 +1343,6 @@
                      ->  Foreign Scan on public.orders_3 o_3
                            Output: o_3.oid, o_3.cust
                            Remote SQL: SELECT oid, cust FROM public.orders WHERE ((oid < 5))
-#### 197 traffic
-# SELECT o.oid, r.name FROM orders o JOIN ref1 r ON r.id = o.cust WHERE o.oid < 5 ORDER BY 1;
- 1|ref 1
- 2|ref 2
- 3|ref 3
- 4|ref 4
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT id, name FROM public.ref
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s1 < bind: 
- s1 < FETCH 100 FROM c2
--s1 < CLOSE c1
- s1 < CLOSE c2
-+s1 < CLOSE c1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s2 < bind: 
- s2 < FETCH 100 FROM c3
- s2 < CLOSE c3
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust FROM public.orders WHERE ((oid < 5))
- s3 < bind: 
- s3 < FETCH 100 FROM c4
- s3 < CLOSE c4
- s3 < COMMIT TRANSACTION
 #### 198 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty, r.name FROM orders o JOIN items i USING (oid) JOIN regions r USING (region) WHERE o.cust = 5 AND i.line = 1 ORDER BY 1;
  Sort
@@ -4891,17 +4080,17 @@
                Output: o_1.oid, i_1.line
                Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -              Remote SQL: SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r4.oid = $1::integer))))
-+              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
++              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
          ->  Async Foreign Scan
                Output: o_2.oid, i_2.line
                Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -              Remote SQL: SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r8.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-+              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)) AND ((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
++              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
          ->  Async Foreign Scan
                Output: o_3.oid, i_3.line
                Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -              Remote SQL: SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r9.oid = $1::integer)) AND ((r6.oid = $1::integer))))
-+              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)) AND ((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
++              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
 #### 403 partitionwise
 # EXECUTE two(42);
  42|1
@@ -4913,31 +4102,21 @@
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: "42"
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r4.oid = $1::integer))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s2 < FETCH 100 FROM c2
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < bind: "42"
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r8.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)) AND ((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
  s3 < FETCH 100 FROM c3
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < bind: "42"
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r9.oid = $1::integer)) AND ((r6.oid = $1::integer))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)) AND ((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-#### 408 prune
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE upd(42, 7);
- Update on public.orders
-   Foreign Update on public.orders_1
-+  Foreign Update on public.orders_2
-+  Foreign Update on public.orders_3
-   ->  Append
-         Subplans Removed: 2
-         ->  Foreign Update on public.orders_1
-               Remote SQL: UPDATE public.orders SET amount = $1::numeric WHERE ((oid = $2::integer))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
 #### 411 initplan,output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  Append
@@ -4968,31 +4147,20 @@
 # SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  20
  s1 < CLOSE c1
--s1 < CLOSE c2
-+s1 < CLOSE c4
+ s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c4
+ s1 < FETCH 100 FROM c2
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: 
  s1 < bind: "20"
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT max(id) FROM public.ref
-+s2 < CLOSE c2
- s2 < COMMIT TRANSACTION
-+s2 < FETCH 100 FROM c2
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < bind: "20"
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s3 < CLOSE c3
- s3 < COMMIT TRANSACTION
-+s3 < FETCH 100 FROM c3
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < bind: "20"
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.ref
+ s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
+-s2 < COMMIT TRANSACTION
+-s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < COMMIT TRANSACTION
+-s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 #### 421 async,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
  Update on public.orders
@@ -5039,46 +4207,6 @@
                Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
 -              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
-#### 432 traffic
-# UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < prepare p1: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s1 < bind p1: "(0,3)", "b"
- s1 < bind p1: "(0,64)", "b"
- s1 < bind p1: "(0,138)", "b"
- s1 < bind p1: "(1,99)", "b"
- s1 < bind p1: "(2,80)", "b"
--s1 < DEALLOCATE p1
- s1 < CLOSE c1
-+s1 < DEALLOCATE p1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s2 < bind: 
- s2 < FETCH 100 FROM c2
- s2 < prepare p2: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s2 < bind p2: "(1,42)", "b"
- s2 < bind p2: "(2,24)", "b"
- s2 < bind p2: "(3,1)", "b"
- s2 < bind p2: "(3,135)", "b"
--s2 < DEALLOCATE p2
- s2 < CLOSE c2
-+s2 < DEALLOCATE p2
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
- s3 < bind: 
- s3 < FETCH 100 FROM c3
- s3 < prepare p3: UPDATE public.orders SET region = $2 WHERE ctid = $1
- s3 < bind p3: "(3,56)", "b"
--s3 < DEALLOCATE p3
- s3 < CLOSE c3
-+s3 < DEALLOCATE p3
- s3 < COMMIT TRANSACTION
 #### 435 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.cust = 5;
  Delete on public.items i
@@ -5148,10 +4276,9 @@
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
--s1 < DEALLOCATE p1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
 -s1 < CLOSE c4
-+s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
@@ -5203,10 +4330,9 @@
  s2 < bind p2: "(11,155)"
  s2 < FETCH 100 FROM c2
  s2 < FETCH 100 FROM c2
--s2 < DEALLOCATE p2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
@@ -5242,10 +4368,9 @@
  s3 < FETCH 100 FROM c3
  s3 < bind p3: "(12,15)"
  s3 < FETCH 100 FROM c3
--s3 < DEALLOCATE p3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 437 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE items i SET qty = 0 FROM orders o WHERE o.oid = i.oid AND o.cust = 6 AND i.line = 1;
@@ -5312,7 +4437,6 @@
 +s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
  s1 < bind: 
  s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
  s1 < prepare p1: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s1 < bind p1: "(0,3)", "0"
 -s1 < FETCH 100 FROM c4
@@ -5328,13 +4452,12 @@
  s1 < bind p1: "(1,99)", "0"
 +s1 < FETCH 100 FROM c1
  s1 < bind p1: "(2,80)", "0"
--s1 < DEALLOCATE p1
 +s1 < FETCH 100 FROM c1
 +s1 < FETCH 100 FROM c1
 +s1 < FETCH 100 FROM c1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
--s1 < CLOSE c4
-+s1 < DEALLOCATE p1
+ s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
@@ -5348,7 +4471,6 @@
 -s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s2 < CLOSE c5
 +s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s2 < bind: 
  s2 < FETCH 100 FROM c2
@@ -5362,11 +4484,10 @@
  s2 < bind p2: "(3,1)", "0"
 +s2 < FETCH 100 FROM c2
  s2 < bind p2: "(3,135)", "0"
--s2 < DEALLOCATE p2
 +s2 < FETCH 100 FROM c2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
--s2 < CLOSE c5
-+s2 < DEALLOCATE p2
+ s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
@@ -5380,7 +4501,6 @@
 -s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s3 < CLOSE c6
 +s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s3 < bind: 
  s3 < FETCH 100 FROM c3
@@ -5391,11 +4511,10 @@
 +s3 < FETCH 100 FROM c3
  s3 < prepare p3: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s3 < bind p3: "(3,56)", "0"
--s3 < DEALLOCATE p3
 +s3 < FETCH 100 FROM c3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
--s3 < CLOSE c6
-+s3 < DEALLOCATE p3
+ s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 439 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
@@ -5463,10 +4582,9 @@
  s1 < prepare p1: DELETE FROM public.notes WHERE ctid = $1
  s1 < bind p1: "(0,6)"
  s1 < bind p1: "(0,12)"
--s1 < DEALLOCATE p1
+ s1 < DEALLOCATE p1
  s1 < CLOSE c1
 -s1 < CLOSE c4
-+s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
@@ -5479,10 +4597,9 @@
  s2 < prepare p2: DELETE FROM public.notes WHERE ctid = $1
  s2 < bind p2: "(0,1)"
  s2 < bind p2: "(0,20)"
--s2 < DEALLOCATE p2
+ s2 < DEALLOCATE p2
  s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
@@ -5494,10 +4611,9 @@
  s3 < FETCH 100 FROM c3
  s3 < prepare p3: DELETE FROM public.notes WHERE ctid = $1
  s3 < bind p3: "(0,34)"
--s3 < DEALLOCATE p3
+ s3 < DEALLOCATE p3
  s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 457 single
 # SELECT count(*) FROM rb;
@@ -5715,37 +4831,4 @@
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
 -s3 < CLOSE c6
- s3 < COMMIT TRANSACTION
-#### 520 traffic
-# INSERT INTO notes SELECT oid, 'n' FROM orders WHERE cust = 8;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s1 < bind: 
- s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
- s1 < prepare p1: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4), ($5, $6), ($7, $8), ($9, $10), ($11, $12)
- s1 < bind p1: "8", "n", "408", "n", "1008", "n", "1208", "n", "1608", "n", "1808", "n"
- s1 < DEALLOCATE p1
--s1 < CLOSE c1
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s2 < bind: 
- s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
- s2 < prepare p2: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4)
- s2 < bind p2: "808", "n", "1408", "n"
- s2 < DEALLOCATE p2
--s2 < CLOSE c2
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 8))
- s3 < bind: 
- s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
- s3 < prepare p3: INSERT INTO public.notes(oid, note) VALUES ($1, $2), ($3, $4)
- s3 < bind p3: "208", "n", "608", "n"
- s3 < DEALLOCATE p3
--s3 < CLOSE c3
  s3 < COMMIT TRANSACTION

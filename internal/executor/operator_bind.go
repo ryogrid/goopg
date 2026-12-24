@@ -13,8 +13,9 @@ import (
 
 // PostgreSQL stores a view, CHECK constraint or default as a node tree that
 // holds the OIDs of its operators. goopg stores SQL, which is resolved again at
-// every use, so the user-defined operators in it are first qualified with the
-// schema they were found in: OPERATOR(schema.op).
+// every use, so the user-defined operators in it first get the stored name of
+// what they mean (catalog.StoredName) in the place of the schema of
+// OPERATOR(schema.op).
 
 // operatorOf returns the operator of an expression node and its operands; left
 // is nil for a prefix operator.
@@ -50,9 +51,9 @@ func mayUseUserOperator(cat catalog.Catalog, v any) bool {
 	return found
 }
 
-// watchOperators is the session's catalog with a record of the schemas of the
-// unqualified user-defined operators found through it, by position.
-func watchOperators(ctx *Context) (catalog.Catalog, map[int]string) {
+// watchOperators is the session's catalog with a record of the user-defined
+// operators found through it, by position.
+func watchOperators(ctx *Context) (catalog.Catalog, map[int]uint32) {
 	base := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx))
 	watch := catalog.WithSearchPath(base, nil)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
@@ -60,21 +61,21 @@ func watchOperators(ctx *Context) (catalog.Catalog, map[int]string) {
 	} else {
 		watch.DBOid = ctx.CurrentDatabaseOid
 	}
-	found := map[int]string{}
-	watch.OnUserOperator = func(pos int, schema string) { found[pos] = schema }
+	found := map[int]uint32{}
+	watch.OnUserOperator = func(pos int, oid uint32) { found[pos] = oid }
 	return optimizer.WithSchemaOnly(optimizer.WithFdwSession(watch, ctx)), found
 }
 
-// qualifyOperators names the schema of the operators at the given positions.
-func qualifyOperators(found map[int]string) func(parser.Expr) (parser.Expr, bool) {
+// qualifyOperators gives the operators at the given positions their stored names.
+func qualifyOperators(found map[int]uint32) func(parser.Expr) (parser.Expr, bool) {
 	var repl func(parser.Expr) (parser.Expr, bool)
 	repl = func(e parser.Expr) (parser.Expr, bool) {
 		name, args := operatorOf(e)
-		schema, ok := found[e.Pos()]
-		if name.Name == "" || name.Schema != "" || !ok {
+		oid, ok := found[e.Pos()]
+		if name.Name == "" || catalog.IsStoredName(name.Schema) || !ok {
 			return nil, false
 		}
-		name.Schema = schema
+		name.Schema = catalog.StoredName(oid)
 		var left parser.Expr
 		if len(args) == 2 {
 			left = rewriteParserExpr(args[0], repl)
@@ -87,15 +88,15 @@ func qualifyOperators(found map[int]string) func(parser.Expr) (parser.Expr, bool
 // qualifyOperatorText does the same in the statement's text. ok is false unless
 // the text then parses as want; an operator with a precedence of its own can
 // need parentheses in the OPERATOR() form.
-func qualifyOperatorText(sql string, found map[int]string, parse func(string) (any, error), want any) (string, bool) {
+func qualifyOperatorText(sql string, found map[int]uint32, parse func(string) (any, error), want any) (string, bool) {
 	spans, err := parser.OperatorSpans(sql)
 	if err != nil {
 		return "", false
 	}
 	for i := len(spans) - 1; i >= 0; i-- {
 		t := spans[i]
-		if schema, ok := found[t.Start]; ok && t.Schema == "" {
-			t.Schema = schema
+		if oid, ok := found[t.Start]; ok && !catalog.IsStoredName(t.Schema) {
+			t.Schema = catalog.StoredName(oid)
 			sql = replaceOperator(sql, t, t.OperatorName.String())
 		}
 	}
@@ -246,7 +247,7 @@ func tableScope(construct string, cols []catalog.Column) exprScope {
 
 // bindExprOperators qualifies the user-defined operators of an expression, and
 // returns them.
-func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Expr, map[int]string, error) {
+func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Expr, map[int]uint32, error) {
 	if e == nil || !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) {
 		return e, nil, nil
 	}
@@ -259,7 +260,7 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 
 // bindCheck binds the operators and the names of a condition kept as text.
 func bindCheck(ctx *Context, sql string, cols []catalog.Column) (string, error) {
-	text, err := bindCheckOperators(ctx, sql, cols)
+	text, err := bindTextOperators(ctx, sql, tableScope("CHECK", cols), "this constraint")
 	if err != nil || text == "" {
 		return text, err
 	}
@@ -276,8 +277,8 @@ func bindDefault(ctx *Context, e parser.Expr) (parser.Expr, error) {
 	return bound, nil
 }
 
-// bindCheckOperators is bindExprOperators for a condition kept as text.
-func bindCheckOperators(ctx *Context, sql string, cols []catalog.Column) (string, error) {
+// bindTextOperators is bindTreeOperators for an expression kept as text.
+func bindTextOperators(ctx *Context, sql string, scope exprScope, what string) (string, error) {
 	if sql == "" {
 		return "", nil
 	}
@@ -289,7 +290,7 @@ func bindCheckOperators(ctx *Context, sql string, cols []catalog.Column) (string
 	if err != nil {
 		return sql, nil
 	}
-	bound, found, err := bindExprOperators(ctx, e, tableScope("CHECK", cols))
+	bound, found, err := bindExprOperators(ctx, e, scope)
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
 		// The position is in this text, not in the statement.
@@ -303,7 +304,7 @@ func bindCheckOperators(ctx *Context, sql string, cols []catalog.Column) (string
 	}
 	text := defaultExprToSQL(bound)
 	if got, err := parse(text); err != nil || !sameParse(reflect.ValueOf(got), reflect.ValueOf(&bound)) {
-		return "", operatorNotStorable("this constraint")
+		return "", operatorNotStorable(what)
 	}
 	return text, nil
 }
@@ -334,26 +335,52 @@ func boundSource(before, after parser.Expr, src string) string {
 	return defaultExprToSQL(after)
 }
 
-// rejectUserOperators refuses user-defined operators where goopg evaluates the
-// expression without the planner's operator lookup.
-func rejectUserOperators(ctx *Context, e parser.Expr, cols []catalog.Column, what string) error {
-	if e == nil || !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) {
-		return nil
+// bindKeyOperators is bindTreeOperators for an expression that must be immutable,
+// whose value is stored or decides where a row goes.
+func bindKeyOperators(ctx *Context, e parser.Expr, cols []catalog.Column, what, mutable string) (parser.Expr, error) {
+	if err := checkOperatorsImmutable(ctx, e, cols, mutable); err != nil {
+		return nil, err
 	}
-	_, found, err := bindExprOperators(ctx, e, tableScope("", cols))
-	if err != nil {
+	return bindTreeOperators(ctx, e, tableScope("", cols), what)
+}
+
+// checkOperatorsImmutable raises mutable for a user-defined operator whose
+// function is not immutable (contain_mutable_functions_after_planning).
+func checkOperatorsImmutable(ctx *Context, e parser.Expr, cols []catalog.Column, mutable string) error {
+	calls, err := userOperatorCalls(ctx, e, cols)
+	if err != nil || mutable == "" {
 		return err
 	}
-	named := len(found) > 0
-	rewriteExprValue(reflect.ValueOf(&e), func(x parser.Expr) (parser.Expr, bool) {
-		c, ok := x.(*parser.FuncCall)
-		named = named || ok && c.Operator != nil
-		return nil, false
-	}, 0)
-	if named {
-		return &ExecError{Code: "0A000", Message: "user-defined operators are not supported in " + what}
+	for _, op := range calls {
+		volatile := op.Volatile != 'i'
+		if rs := ctx.Catalog.Routines(); rs != nil {
+			if r := rs.LookupByOID(op.Proc); r != nil && r.Language == "sql" {
+				volatile = sqlRoutineBodyIsVolatile(r.Body, rs) // it is inlined
+			}
+		}
+		if volatile {
+			return &ExecError{Code: "42P17", Message: mutable}
+		}
 	}
 	return nil
+}
+
+func userOperatorCalls(ctx *Context, e parser.Expr, cols []catalog.Column) (calls []*optimizer.OperatorCall, err error) {
+	cat := ctxPlanCatalogBase(ctx)
+	if e == nil || !mayUseUserOperator(cat, &e) {
+		return nil, nil
+	}
+	scope := tableScope("", cols)
+	resolved, err := optimizer.ResolveExprOver(e, withSchemaUsage(ctx, cat), "", scope.tables, scope.aliases)
+	if err != nil {
+		return nil, err
+	}
+	optimizer.WalkExprTree(resolved, func(x optimizer.Expr) {
+		if f, ok := x.(*optimizer.FuncCall); ok && f.Op != nil && f.Op.ProcSchema != "" {
+			calls = append(calls, f.Op)
+		}
+	})
+	return calls, nil
 }
 
 // bindTableOperators binds the expressions of a new table's definition.
@@ -373,22 +400,56 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 	}
 	for i := range cols {
 		if cols[i].DefaultExpr, err = bindDefault(o.ctx, cols[i].DefaultExpr); err != nil {
-			return err
+			return planErrorAsExec(err)
 		}
-		if err = checkGeneratedExpr(o.ctx, cols[i].GeneratedExpr, cols); err != nil {
+		if cols[i].GeneratedExpr, err = bindGenerated(o.ctx, cols[i], cols); err != nil {
 			return err
-		}
-		cols[i].GeneratedExpr = bindExprNames(o.ctx, cols[i].GeneratedExpr, tableScope("", cols))
-	}
-	if s.PartitionBy != nil {
-		for i, e := range s.PartitionBy.KeyExprs {
-			if err = rejectUserOperators(o.ctx, e, cols, "partition key expressions"); err != nil {
-				return err
-			}
-			s.PartitionBy.KeyExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", cols))
 		}
 	}
 	return nil
+}
+
+// bindPartitionKey binds the operators and names of the expressions in a key.
+func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, cols []catalog.Column) error {
+	for i, e := range pb.KeyExprs {
+		e, err := bindKeyOperators(ctx, e, cols, "a partition key", "functions in partition key expression must be marked IMMUTABLE")
+		if err != nil {
+			return withoutPosition(err)
+		}
+		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", cols))
+	}
+	return nil
+}
+
+// bindGenerated checks the generation expression of col, one of cols, and binds
+// its operators and names.
+func bindGenerated(ctx *Context, col catalog.Column, cols []catalog.Column) (string, error) {
+	if col.GeneratedExpr == "" {
+		return "", nil
+	}
+	if err := checkGeneratedExpr(ctx, col.GeneratedExpr, cols); err != nil {
+		return "", err
+	}
+	if e, err := generatedExprAST(col.GeneratedExpr); err == nil {
+		const mutable = "generation expression is not immutable"
+		calls, err := userOperatorCalls(ctx, e, cols)
+		if err == nil && col.GeneratedVirtual && len(calls) > 0 {
+			err = &ExecError{Code: "0A000", Message: "generation expression uses user-defined function",
+				Detail: "Virtual generated columns that make use of user-defined functions are not yet supported."}
+		}
+		if err == nil {
+			err = checkOperatorsImmutable(ctx, e, cols, mutable)
+		}
+		if err != nil {
+			return "", withoutPosition(err)
+		}
+	}
+	scope := tableScope("", cols)
+	text, err := bindTextOperators(ctx, col.GeneratedExpr, scope, "a generation expression")
+	if err != nil {
+		return "", err
+	}
+	return bindExprNames(ctx, text, scope), nil
 }
 
 // checkGeneratedExpr refuses what cookDefault does in a generation expression.
@@ -400,9 +461,6 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	e, err := generatedExprAST(sql)
 	if err != nil {
 		return nil // reported where the expression is used
-	}
-	if err := rejectUserOperators(ctx, e, cols, "generated columns"); err != nil {
-		return err
 	}
 	var refused *ExecError
 	refuse := func(code, message, detail string) (parser.Expr, bool) {
@@ -451,12 +509,11 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 // displayOperators prints the qualified operators of a stored expression as
 // generate_operator_name does: without the schema when search_path finds them.
 func displayOperators(ctx *Context, sql string) string {
-	const mark = "OPERATOR("
 	if ctx == nil {
 		return sql
 	}
 	sql = displayNames(ctx, sql)
-	if !strings.Contains(sql, mark) {
+	if !strings.Contains(sql, "OPERATOR(") {
 		return sql
 	}
 	var path []string
@@ -464,7 +521,7 @@ func displayOperators(ctx *Context, sql string) string {
 		path = sp.OperatorPath()
 	}
 	im := catalog.BaseInMemory(ctx.Catalog)
-	if im == nil || len(path) == 0 {
+	if im == nil {
 		return sql
 	}
 	visible := func(schema, name string) bool {
@@ -485,8 +542,18 @@ func displayOperators(ctx *Context, sql string) string {
 		return sql
 	}
 	for i := len(toks) - 1; i >= 0; i-- {
-		if t := toks[i]; visible(t.Schema, t.Name) {
+		t, stored := toks[i], false
+		if oid, ok := catalog.StoredOID(t.Schema); ok {
+			op := im.LookupUserOperatorByOID(oid)
+			if op == nil {
+				continue
+			}
+			t.Schema, stored = userOperatorSchema(im, op), true
+		}
+		if visible(t.Schema, t.Name) {
 			sql = replaceOperator(sql, t, t.Name)
+		} else if stored {
+			sql = replaceOperator(sql, t, t.OperatorName.String())
 		}
 	}
 	return sql

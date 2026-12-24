@@ -35,7 +35,6 @@ package optimizer
 // whole story — the DS05 fixed-binary A/B moved 86 of 99 plans (09 §3.15).
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -251,7 +250,7 @@ func pathkeyExprOverTableAlone(e Expr, tbl *catalog.Table, sourceIdx int16) bool
 	visitColumnRefNodes(e, func(cr *ColumnRef) {
 		any = true
 		if cr.SourceTableIdx != sourceIdx || cr.Index < 0 || cr.Index >= len(tbl.Columns) ||
-			!strings.EqualFold(tbl.Columns[cr.Index].Name, cr.Name) {
+			tbl.Columns[cr.Index].Name != cr.Name {
 			ok = false
 		}
 	}, func() { ok = false })

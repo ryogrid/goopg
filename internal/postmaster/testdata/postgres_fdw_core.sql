@@ -120,6 +120,7 @@ SELECT (SELECT sum(i) FROM (VALUES (1), (o)) t(i)) FROM (VALUES (2), (3)) u(o)
 SELECT (SELECT sum(u.o) FROM (SELECT 1 AS i) t) FROM (VALUES (2), (3)) u(o)
 WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (3)) u(i)
 SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
+SELECT nm.* FROM nm, nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b ORDER BY 1 FOR UPDATE OF nm
 UPDATE nm SET b = nm.b + 10 FROM nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b RETURNING nm.*
 DELETE FROM nm USING nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b AND false
 UPDATE nm SET b = b - 10

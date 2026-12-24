@@ -314,10 +314,10 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// MUST agree, which is why they share one helper.
 		binary.LittleEndian.PutUint32((*s)[idx].payload[8:], uint32(declaredBpcharTypmod(t.Left)))
 		binary.LittleEndian.PutUint32((*s)[idx].payload[12:], uint32(declaredBpcharTypmod(t.Right)))
-		if isBareStringLit(t.Left) {
+		if isUnknownOperand(t.Left) {
 			(*s)[idx].payload[16] |= 1
 		}
-		if isBareStringLit(t.Right) {
+		if isUnknownOperand(t.Right) {
 			(*s)[idx].payload[16] |= 2
 		}
 		// Bit 2: a comparison of two character-string operands, which
@@ -383,13 +383,13 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		if t.Operand != nil {
 			ci.operand = s.buildExprCtx(t.Operand, ctx)
 			ci.opBP = declaredBpcharTypmod(t.Operand)
-			ci.opLit = isBareStringLit(t.Operand)
+			ci.opLit = isUnknownOperand(t.Operand)
 		}
 		for _, w := range t.Whens {
 			ci.whens = append(ci.whens, s.buildExprCtx(w.When, ctx))
 			ci.thens = append(ci.thens, s.buildExprCtx(w.Then, ctx))
 			ci.whenBP = append(ci.whenBP, declaredBpcharTypmod(w.When))
-			ci.whenLit = append(ci.whenLit, isBareStringLit(w.When))
+			ci.whenLit = append(ci.whenLit, isUnknownOperand(w.When))
 		}
 		if t.Else != nil {
 			ci.els = s.buildExprCtx(t.Else, ctx)

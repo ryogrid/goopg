@@ -21,6 +21,7 @@ const (
 	TableFunctionRef NameRefKind = 't' // in FROM
 	FunctionRef      NameRefKind = 'f'
 	RegclassRef      NameRefKind = 'c' // the text of the constant is in Name
+	OperatorRef      NameRefKind = 'o'
 	ColumnRelRef     NameRefKind = 'q' // the relation of a column or star, written with a schema
 )
 
@@ -77,7 +78,9 @@ func (w *nameRefWalk) node(v reflect.Value) {
 			w.add(NameRef{RelationRef, x.pos, x.Schema, x.Name, x.Alias != ""})
 		}
 	case FuncCall:
-		if x.Operator == nil {
+		if x.Operator != nil {
+			w.add(NameRef{Kind: OperatorRef, Pos: x.pos, Schema: x.Operator.Schema, Name: x.Operator.Name})
+		} else {
 			w.add(NameRef{Kind: FunctionRef, Pos: x.pos, Schema: x.Name.Schema, Name: x.Name.Name})
 			switch strings.ToLower(x.Name.Name) {
 			case "nextval", "currval", "setval":

@@ -3,7 +3,6 @@ package optimizer
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -208,16 +207,16 @@ func (lvl *viewLevel) columns(b *catalog.Table) bool {
 			}
 		case *parser.ColumnRef:
 			next, why := -1, "View columns that are not columns of their base relation are not updatable."
-			if cr := e; cr.Table == "" || strings.EqualFold(cr.Table, lvl.from.Name) && lvl.from.Alias == "" || strings.EqualFold(cr.Table, lvl.from.Alias) {
+			if cr := e; cr.Table == "" || cr.Table == lvl.from.Name && lvl.from.Alias == "" || cr.Table == lvl.from.Alias {
 				for i, c := range b.Columns {
-					if !c.Dropped && strings.EqualFold(c.Name, cr.Column) {
+					if !c.Dropped && c.Name == cr.Column {
 						next, why = i, ""
 						break
 					}
 				}
 				if next < 0 && isSystemColumn(cr.Column) {
 					why = "View columns that refer to system columns are not updatable."
-				} else if next < 0 && cr.Table == "" && strings.EqualFold(cr.Column, fromAlias(lvl.from)) {
+				} else if next < 0 && cr.Table == "" && cr.Column == fromAlias(lvl.from) {
 					why = "View columns that return whole-row references are not updatable."
 				}
 			}
@@ -247,7 +246,7 @@ func (t *viewTarget) checkAssigned(lists ...[]string) error {
 			if k == 0 {
 				for _, name := range names {
 					for i, c := range lvl.view.Columns {
-						if strings.EqualFold(c.Name, name) {
+						if c.Name == name {
 							ords[l] = append(ords[l], i)
 						}
 					}
@@ -341,7 +340,7 @@ func (t *viewTarget) binding(k int, prefer []string) rangeBinding {
 	named := make([]bool, len(lvl.at))
 	for _, p := range prefer {
 		for i, c := range lvl.view.Columns {
-			if strings.EqualFold(c.Name, p) {
+			if c.Name == p {
 				named[i] = named[i] || name(i)
 			}
 		}
@@ -436,7 +435,7 @@ func (b *rangeBinding) columnName(i int) string { return b.relation().Columns[i]
 // viewColumnNamed is viewColumnAt for a name; nil if there is none.
 func (b *rangeBinding) viewColumnNamed(name string, ctx *resolveContext, level int) (Expr, error) {
 	for i, c := range b.viewCols {
-		if strings.EqualFold(c.name, name) {
+		if c.name == name {
 			return b.viewColumnAt(-1-i, ctx, level)
 		}
 	}

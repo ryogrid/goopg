@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -39,7 +38,7 @@ func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, righ
 			continue
 		}
 		for i, c := range b.table.Columns {
-			if strings.EqualFold(c.Name, col) {
+			if c.Name == col {
 				kept := slices.DeleteFunc(slices.Clone(b.merged), func(m mergedColumn) bool { return m.col == i })
 				b.merged = append(kept, mergedColumn{col: i, expr: shiftMergedColumn(e, -b.offset, 0)})
 				return nil
@@ -50,7 +49,7 @@ func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, righ
 }
 
 func (b *rangeBinding) hidesColumn(name string) bool {
-	return slices.ContainsFunc(b.usingHidden, func(h string) bool { return strings.EqualFold(h, name) })
+	return slices.ContainsFunc(b.usingHidden, func(h string) bool { return h == name })
 }
 
 // mergedAt is the merged column that column i of b stands for, read from a
@@ -90,7 +89,7 @@ func isMergedColumn(x *parser.ColumnRef, ctx *resolveContext) bool {
 		return false
 	}
 	if u, _ := usingAliasOf(ctx, x.Table, x.Schema); u != nil {
-		at := slices.IndexFunc(u.table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, x.Column) })
+		at := slices.IndexFunc(u.table.Columns, func(c catalog.Column) bool { return c.Name == x.Column })
 		if at < 0 {
 			return false
 		}
@@ -100,7 +99,7 @@ func isMergedColumn(x *parser.ColumnRef, ctx *resolveContext) bool {
 	for i := range ctx.bindings {
 		b := &ctx.bindings[i]
 		for _, m := range b.merged {
-			if !b.hidesColumn(x.Column) && strings.EqualFold(b.table.Columns[m.col].Name, x.Column) {
+			if !b.hidesColumn(x.Column) && b.table.Columns[m.col].Name == x.Column {
 				return true
 			}
 		}
@@ -140,7 +139,7 @@ func usingAliasOf(ctx *resolveContext, name, schema string) (*usingAlias, int) {
 	for i := range ctx.bindings {
 		b := &ctx.bindings[i]
 		for k := range b.usingAs {
-			if strings.EqualFold(b.usingAs[k].table.Name, name) {
+			if b.usingAs[k].table.Name == name {
 				return &b.usingAs[k], b.offset
 			}
 		}

@@ -528,6 +528,17 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if err := o.checkSecondTime(rel, conflictPtr); err != nil {
 					return nil, err
 				}
+				if needsDetoast(conflictRow) {
+					if conflictRow, err = DetoastRow(o.ctx, rel, cols, conflictRow); err != nil {
+						return nil, err
+					}
+					evalConflictRow = conflictRow
+					if partLeaf != nil {
+						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+							return nil, err
+						}
+					}
+				}
 				updated, skip, err := o.evalUpdate(evalConflictRow, inserted, conflictPtr)
 				if err != nil {
 					return nil, err
@@ -639,7 +650,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				// plain UPDATE's do (M0146-0087).
 				setNames := o.updateColumns()
 				if cerr := coerceRowForConstraintChecks(parentCols, updated, func(i int) bool {
-					return i < len(parentCols) && setNames[strings.ToLower(parentCols[i].Name)]
+					return i < len(parentCols) && setNames[parentCols[i].Name]
 				}, o.ctx, o.plan.Pos()); cerr != nil {
 					return nil, cerr
 				}
@@ -871,7 +882,7 @@ func (o *upsertOp) resolveLeafArbiter(leaf *catalog.Table, parentIdx *catalog.In
 		}
 		ok := true
 		for i := range idx.Columns {
-			if !strings.EqualFold(idx.Columns[i], parentIdx.Columns[i]) {
+			if idx.Columns[i] != parentIdx.Columns[i] {
 				ok = false
 				break
 			}
@@ -1364,6 +1375,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// keysUpdated tracks whether the ON CONFLICT DO UPDATE SET list assigns a key
 	// column (StatusUpdate vs StatusNoKeyUpdate).
 	var upErr error
+	var oldImage []byte
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), oldPtr.Offset); herr == nil {
 		// heap_lock_tuple's TM_Updated / TM_Deleted: stamping the old version a
 		// second time would leave two live versions of the row. M0149-0124.
@@ -1379,7 +1391,9 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			}
 			return errConflictRowChanged
 		}
-		upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
+		if oldImage, upErr = loggedOldTuple(o.ctx, rel, cols, oldHdrTup); upErr == nil {
+			upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
+		}
 	} else {
 		upErr = storage.PageSetHeapTupleXmax(pinned.Page(), oldPtr.Offset, effectiveWriterXID(o.ctx))
 	}
@@ -1398,7 +1412,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// (tuplelock-partition).
 		_ = storage.PageSetHeapTupleKeysUpdated(pinned.Page(), oldPtr.Offset)
 	}
-	derr := markHeapDeleteDirtyAndClearVM(o.ctx, pinned, rel, oldPtr.Block, oldPtr.Offset, effectiveWriterXID(o.ctx), nil)
+	derr := markHeapDeleteDirtyAndClearVM(o.ctx, pinned, rel, oldPtr.Block, oldPtr.Offset, effectiveWriterXID(o.ctx), oldImage)
 	pinned.Unlock()
 	o.ctx.Pool.Unpin(pinned)
 	if derr != nil {
@@ -1421,6 +1435,9 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		return err
 	}
 	o.retTID, o.hasRetTID = newPtr, true
+	if err := o.lockNewVersion(rel, newPtr); err != nil {
+		return err
+	}
 	// Link the old tuple to the new version via t_ctid so a concurrent locker
 	// (e.g. FOR KEY SHARE on a key-UPDATE conflict) that waits on the old
 	// tuple's xmax can follow the ctid chain to the live successor instead of
@@ -1457,6 +1474,28 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return err
 		}
 	}
+	return nil
+}
+
+// lockNewVersion gives the new version of a conflicting row the lock of this
+// transaction: heap_update carries on the one that ExecOnConflictLockRow took.
+// `RETURNING xmax = 0` tells an inserted row from an updated one by it.
+func (o *upsertOp) lockNewVersion(rel storage.RelFileNode, ptr storage.ItemPointer) error {
+	buf, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
+	}
+	defer o.ctx.Pool.Unpin(buf)
+	buf.Lock()
+	defer buf.Unlock()
+	t, err := storage.PageGetHeapTupleNoCopy(buf.Page(), ptr.Offset)
+	if err != nil || t.Header.Xmax != storage.InvalidTransactionID {
+		return err // other lockers are there, with this one
+	}
+	if err := storage.PageSetHeapTupleLockOnly(buf.Page(), ptr.Offset, effectiveWriterXID(o.ctx), storage.HeapXmaxKeyShrLock); err != nil {
+		return err
+	}
+	o.ctx.Pool.MarkDirtyHint(buf) // a lock has no meaning after a crash
 	return nil
 }
 
@@ -1628,7 +1667,7 @@ func indexColumnsEqual(idx *catalog.Index, cols []catalog.Column, a, b Row) bool
 	refs := make(map[string]struct{})
 	for i, colName := range idx.Columns {
 		if colName != "" {
-			refs[strings.ToLower(colName)] = struct{}{}
+			refs[colName] = struct{}{}
 			continue
 		}
 		if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
@@ -1641,7 +1680,7 @@ func indexColumnsEqual(idx *catalog.Index, cols []catalog.Column, a, b Row) bool
 	for name := range refs {
 		ord := -1
 		for j := range cols {
-			if strings.EqualFold(cols[j].Name, name) {
+			if cols[j].Name == name {
 				ord = j
 				break
 			}
@@ -1667,7 +1706,7 @@ func collectExprColumnNames(e parser.Expr, out map[string]struct{}) bool {
 	case nil:
 		return true
 	case *parser.ColumnRef:
-		out[strings.ToLower(n.Column)] = struct{}{}
+		out[n.Column] = struct{}{}
 		return true
 	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
 		*parser.NullConst, *parser.BooleanConst, *parser.TypedStringLit,

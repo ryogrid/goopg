@@ -7,7 +7,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 )
 
@@ -214,15 +213,15 @@ var (
 // runtime via NewPubSub. A handle from WithUndo records how to reverse its
 // changes, as InMemory.WithUndo.
 type PubSub struct {
-	*pubSubState
-	mu catalogLock
+	*pubSubState // the live state, or what viewer sees of it
+	*pubSubCommon
+	mu     catalogLock
+	viewer string // see InMemory.viewer
 }
 
-// pubSubState is the registry every handle shares.
-type pubSubState struct {
-	rw            sync.RWMutex // taken through PubSub.mu
-	publications  map[string]*Publication
-	subscriptions map[string]*Subscription
+// pubSubCommon is what every handle shares.
+type pubSubCommon struct {
+	sharedState[pubSubState]
 
 	// pubGen counts publication changes (create, drop, rename, table list,
 	// options, owner). A logical walsender re-resolves its
@@ -234,6 +233,18 @@ type pubSubState struct {
 	pubHistory []PublicationVersion
 	histSource func(pubs map[string]*Publication) (v PublicationVersion, oldest uint64, keep, ok bool)
 
+	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
+	// is called — outside the registry lock — after every row is added,
+	// advanced or removed (sr.RelOID == 0 with deleted: every row of the
+	// subscription). nil (tests, recovery) journals nothing.
+	subRelHook func(sub Subscription, sr SubscriptionRel, deleted bool)
+}
+
+// pubSubState is the content of the registry.
+type pubSubState struct {
+	publications  map[string]*Publication
+	subscriptions map[string]*Subscription
+
 	// subRels is the tablesync state-machine store, keyed like
 	// pg_subscription_rel: subscription OID (srsubid) → RelOID →
 	// SubscriptionRel. The OID survives ALTER SUBSCRIPTION ... RENAME TO,
@@ -242,11 +253,6 @@ type pubSubState struct {
 	// would lose data. M0149-0080e.
 	subRels map[uint32]map[uint32]*SubscriptionRel
 
-	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
-	// is called — outside the registry lock — after every row is added,
-	// advanced or removed (sr.RelOID == 0 with deleted: every row of the
-	// subscription). nil (tests, recovery) journals nothing.
-	subRelHook func(sub Subscription, sr SubscriptionRel, deleted bool)
 	// nextOID is local to the registry. PubSub OIDs share the
 	// same numeric space upstream uses (anything ≥ FirstUserOID),
 	// but they don't collide with user-table OIDs because the
@@ -264,17 +270,37 @@ func NewPubSub() *PubSub {
 		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
-	return &PubSub{pubSubState: st, mu: catalogLock{rw: &st.rw}}
+	cm := &pubSubCommon{}
+	cm.live = st
+	return &PubSub{pubSubState: st, pubSubCommon: cm, mu: catalogLock{rw: &cm.rw, version: &cm.version}}
+}
+
+// ForSession returns a handle that does not see the changes of transactions in
+// progress other than those of the session (uncommitted.go).
+func (p *PubSub) ForSession(viewer string) *PubSub {
+	if p == nil || viewer == "" {
+		return p
+	}
+	v := &PubSub{pubSubState: p.live, pubSubCommon: p.pubSubCommon, viewer: viewer}
+	v.mu = catalogLock{rw: &p.rw, version: &p.version, reader: p.reads(&v.pubSubState, viewer)}
+	return v
+}
+
+// Uncommitted is InMemory.Uncommitted; the conflicts are reported by im.
+func (p *PubSub) Uncommitted(im *InMemory) {
+	if p.mu.record != nil && im.atEnd != nil {
+		p.mu.writer = &changeHider[pubSubState]{&p.sharedState, im.viewer, im.atEnd, &im.touched.conflict}
+	}
 }
 
 // WithUndo returns a handle on the same registry whose changes are handed to
 // record as undo functions.
 func (p *PubSub) WithUndo(record func(undo func())) *PubSub {
-	v := &PubSub{pubSubState: p.pubSubState}
+	v := &PubSub{pubSubState: p.live, pubSubCommon: p.pubSubCommon, viewer: p.viewer}
 	v.mu = catalogLock{
-		rw: &p.rw,
+		rw: &p.rw, version: &p.version, reader: p.reads(&v.pubSubState, p.viewer),
 		captures: func() []undoCapture {
-			return []undoCapture{captureObjects(&v.publications), captureObjects(&v.subscriptions), captureValues(&v.subRels)}
+			return []undoCapture{captureObjects(&p.live.publications), captureObjects(&p.live.subscriptions), captureValues(&p.live.subRels)}
 		},
 		record: func(undo func()) {
 			record(func() {

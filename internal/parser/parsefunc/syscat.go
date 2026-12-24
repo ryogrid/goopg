@@ -215,9 +215,6 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
-	// Dropped reports the functions that the statements about functions do not
-	// find any more; nil for none.
-	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -542,8 +539,20 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	if e, ok := mem.LookupEnum(name, c.db); ok && e != nil {
 		add(e.OID, e.ArrayOID, c.schemaName(e.NamespaceOID))
 	}
-	if d, ok := mem.LookupDomain(name, c.db); ok && d != nil {
-		add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
+	// Several schemas may have a domain of the name.
+	spellings := []string{schema + "." + name}
+	if schema == "" {
+		spellings = spellings[:0]
+		for _, in := range c.path {
+			spellings = append(spellings, in+"."+name)
+		}
+		spellings = append(spellings, name)
+	}
+	for _, s := range spellings {
+		if d, ok := mem.LookupDomain(s, c.db); ok && d != nil {
+			add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
+			break
+		}
 	}
 	if r := mem.LookupCompositeType(name, c.db); r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))

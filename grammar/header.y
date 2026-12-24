@@ -69,6 +69,7 @@ import (
 	mwc    *MergeWhenClause
 	mwcs   []*MergeWhenClause
 	tflds  []TypeField
+	topts  []TypeOption
 	tfld   TypeField
 	nodes  []any
 	copts  []CopyOption

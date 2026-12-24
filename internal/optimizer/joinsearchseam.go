@@ -930,6 +930,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	conjuncts = append(conjuncts, reduced...)
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
+	if links := antiLinks(ctx.joinInfoList, semiQuals, spans); len(links) > 0 {
+		for _, lk := range outerLinks {
+			lk.pred = nil // done above
+			links = append(links, lk)
+		}
+		derived, redundant := deriveOuterLinkConstants(links, conjuncts, spans, outerRefs)
+		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
+	}
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// planFromItem has put the ON conditions that read only the nullable relation
 	// on its scan. They are in its baserestrictinfo: they count for its size and
@@ -957,6 +965,11 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	bindings := make([]rangeBinding, nleaves)
 	copy(bindings, ctx.bindings[:nReal])
 	for i := range scans {
+		if i < nReal && len(locals.byBinding[i]) > 0 {
+			if locals.byBinding[i] = withoutSubqueryChecks(locals.byBinding[i], bindings[i]); len(locals.byBinding[i]) == 0 {
+				delete(locals.byBinding, i)
+			}
+		}
 		preds := locals.byBinding[i]
 		at := rangeBinding{offset: spans[i].lo}
 		local := make([]Expr, len(preds))
@@ -1411,6 +1424,27 @@ func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInf
 		}
 	}
 	return nil
+}
+
+// antiLinks are the anti joins of NOT EXISTS with those of quals that join their
+// sides, for deriveOuterLinkConstants: reconsider_outer_join_clauses treats them
+// like left joins.
+func antiLinks(list []*SpecialJoinInfo, quals []Expr, spans []leafSpan) (out []outerChainLink) {
+	for _, sj := range list {
+		if sj == nil || sj.Jointype != parser.JoinAnti || sj.NullAware {
+			continue
+		}
+		var on []Expr
+		for _, c := range quals {
+			if rs, ok := relidsOfExpr(c, spans); ok && relsSubset(rs, sj.SynLefthand|sj.SynRighthand) && relsOverlap(rs, sj.SynRighthand) {
+				on = append(on, c)
+			}
+		}
+		if len(on) > 0 {
+			out = append(out, outerChainLink{jointype: sj.Jointype, preserved: sj.SynLefthand, nullable: sj.SynRighthand, pred: combineAnd(on)})
+		}
+	}
+	return out
 }
 
 // deriveOuterLinkConstants is `reconsider_outer_join_clauses` (equivclass.c)
@@ -2883,22 +2917,13 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 		if b.alias == "" {
 			b.alias = x.Alias
 		}
-	case *SetOp:
-		// A table with its partitions or children: the binding of the body
-		// has the table.
+	default:
+		// A table with its partitions or children, or what pruning has left of
+		// them: the binding of the body has the table. Derived leaves are done
+		// above.
 		if pullCtx == nil || b.table == nil {
 			return rangeBinding{}, false
 		}
-	default:
-		// M0145-0008aa: a pulled ANY body that is not simple is ONE leaf
-		// holding the body's whole plan — PG's un-flattened subquery RTE.
-		// The body binding carries the derived table's synthetic
-		// `*catalog.Table` (column names only, no statistics); drop it so
-		// the leaf prices from its plan like a CTE leaf does.
-		if pullCtx == nil || !pulledLeafIsDerived(pullCtx, k) {
-			return rangeBinding{}, false
-		}
-		b.table = nil
 	}
 	return b, true
 }

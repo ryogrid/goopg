@@ -121,9 +121,9 @@ func checkTriggerWhen(ctx *Context, tbl *catalog.Table, s *parser.CreateTriggerS
 	rewriteParserExpr(s.WhenExpr, func(x parser.Expr) (parser.Expr, bool) {
 		switch r := x.(type) {
 		case *parser.ColumnRef:
-			switch name := strings.ToLower(r.Column); {
+			switch name := r.Column; {
 			case r.Table != "":
-				check(r.Pos(), strings.ToLower(r.Table), r.Column)
+				check(r.Pos(), r.Table, r.Column)
 			case name == "old" || name == "new":
 				check(r.Pos(), name, "*")
 			case columnNumber(tbl, r.Column) >= 0 || isSystemColumn(r.Column):
@@ -132,7 +132,7 @@ func checkTriggerWhen(ctx *Context, tbl *catalog.Table, s *parser.CreateTriggerS
 				refuse(r.Pos(), "42703", fmt.Sprintf("column \"%s\" does not exist", r.Column), "")
 			}
 		case *parser.StarExpr:
-			check(r.Pos(), strings.ToLower(r.Table), "*")
+			check(r.Pos(), r.Table, "*")
 		case *parser.FuncCall:
 			switch name := strings.ToLower(r.Name.Name); {
 			case r.Over != nil:

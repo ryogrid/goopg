@@ -165,7 +165,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	if rs := cat.Routines(); rs != nil {
 		routines = rs.ListInDB(dbOid)
 	}
-	aggs := im.ListUserAggregates()
+	aggs := (&foreignDDL{ctx: ctx, im: im, dbOid: catalog.NamespaceDBOid(dbOid)}).aggregates()
 	tables := im.UserTableHandles(catalog.NamespaceDBOid(dbOid))
 	var comps []*catalog.CompositeType
 	for _, ct := range im.AllCompositeTypes() {
@@ -204,14 +204,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		name, isArray := depTypeBaseName(t.Name), t.IsArray
 		if strings.HasSuffix(name, "[]") {
 			name, isArray = strings.TrimSuffix(name, "[]"), true
-		} else if strings.HasPrefix(name, "_") && strings.EqualFold(name[1:], base.tname) {
+		} else if strings.HasPrefix(name, "_") && base.tname != "" && strings.EqualFold(name[1:], base.tname) {
 			name, isArray = name[1:], true
 		}
-		return isArray == wantArray && strings.EqualFold(name, base.tname)
+		return base.tname != "" && isArray == wantArray && strings.EqualFold(name, base.tname)
 	}
 	matchesName := func(base *typeDepNode, spelling string, wantArray bool) bool {
 		name, isArray := depTypeRef(spelling)
-		return isArray == wantArray && name == strings.ToLower(base.tname)
+		return base.tname != "" && isArray == wantArray && name == strings.ToLower(base.tname)
 	}
 	routineUses := func(base *typeDepNode, r *catalog.Routine, wantArray bool) bool {
 		for i, t := range r.ArgTypes {
@@ -341,7 +341,11 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 					// A column of a domain depends on that domain by OID
 					// (atttypid): with same-named domains in two schemas a
 					// name match would hit both. M0110-0001e2b.
-					if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
+					if row := col.Type.RowTypeOID; row != 0 && col.DeclaredTypeName == "" {
+						if row != base.tOID || isArr != wantArray {
+							continue
+						}
+					} else if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
 						if dom.OID != base.tOID || im.IsArrayOfDomain(col.Type, dom, dbOid) != wantArray {
 							continue
 						}
@@ -534,7 +538,7 @@ func (o *ddlOp) dropTypeDependent(im *catalog.InMemory, n *typeDepNode) error {
 		}
 	case "table":
 		name := parser.ObjectName{Schema: n.table.Schema, Name: n.table.Name}
-		if err := o.dropTableByRef(name, n.table, false); err != nil {
+		if err := o.dropTableByRef(name, n.table); err != nil {
 			return err
 		}
 	case "column":

@@ -268,6 +268,15 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   `enable_partition_pruning` is also read then. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
   if all are removed, the Append has no child in EXPLAIN (checked:
   `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. No request is sent to a removed member.
+  A foreign partition keeps the conditions with values of the execution as recheck conditions even if they are sent, so that its Append can prune by them.
+- **Constants of joins.** A constant on the key reaches the other relation by the equivalence class, also into the relation of IN, EXISTS and NOT EXISTS (`deriveOuterLinkConstants`).
+  Parameters and the values of InitPlans are such constants too (`memberIsFixed`).
+- **Subqueries, views, CTEs.** Conditions on their columns go into them before they are planned (`pushWhereQualsIntoSubqueries`), so that the partitions inside are pruned. This includes a simple
+  subquery that PostgreSQL pulls up and goopg does not (JOIN USING, outer joins).
+  Only conditions on plain columns, and none with a sublink; PostgreSQL also moves those with an InitPlan.
+- **Joins.** `a JOIN b USING (k) WHERE k = $1` prunes both sides: a parameter is a constant of an equivalence class. With a partitionwise join it asks all
+  shards, as in PostgreSQL, because an Append of joins is not pruned at run time; only an outer join with such a condition is never partitionwise.
+  PostgreSQL avoids this with a custom plan, which goopg does not make for prepared statements.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
   It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader
@@ -336,7 +345,7 @@ PostgreSQL (since 14) plans the source once: an Append over the target's members
 `ctid` or the wrapper's row identity as junk columns (`add_row_identity_var`, `distribute_row_identity_vars`, appendinfo.c); one ModifyTable
 picks the result relation by `tableoid` (`ExecModifyTable`, `ExecLookupResultRelByOid`).
 
-**Trees with foreign members are done** (06 §6): one plan, one loop, rows given to the members by `tableoid`. What follows is the state before, and the plan for local trees.
+**Done** (06 §6, 12 §6): one plan, one loop, rows given to the members by `tableoid`, for local trees and those with foreign members. What follows is the state before, and the plan.
 
 goopg has three designs: loops for local targets, `planForeignChange` for a foreign one, and `ModifyTree` (06 §6), which plans each foreign
 member on its own and runs the loop for the local ones. That is why "other tables are read once for each foreign member", why the join is not in EXPLAIN,
@@ -424,8 +433,10 @@ and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`);
 Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
 is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
 
-Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
-conditions are not sent; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order, unless it is the table to change). So joins with a whole row or a row mark
+and grouping by other columns are sent, too; PostgreSQL keeps an Append with one child and does these here. The rows are the same.
+
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
 `enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
 while `pg_settings` said off. Planning without a session has them off too.

@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -116,6 +115,9 @@ type planState struct {
 	inline    inlining
 	// parallelUnsafe says that the statement calls a function that is PARALLEL UNSAFE.
 	parallelUnsafe bool
+	// subqueryChecks are the conditions that a subquery in FROM has got from the
+	// query above it, which still has them (pushWhereQualsIntoSubqueries).
+	subqueryChecks map[*parser.SelectStmt][]pushedQual
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for
@@ -152,7 +154,7 @@ func (l lockScope) passTo(name string) inheritedLock {
 	for _, lc := range l.clauses {
 		covers := len(lc.Targets) == 0
 		for _, t := range lc.Targets {
-			covers = covers || strings.EqualFold(t, name)
+			covers = covers || t == name
 		}
 		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best.strength) {
 			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}

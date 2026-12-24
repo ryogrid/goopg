@@ -846,6 +846,123 @@ partition also lock the partitioned table, so other sessions see them after the 
 only. An index that an older version built while rows were being written can lack some:
 `REINDEX` it if in doubt.
 
+## Types and schemas
+
+**Schema of a type.** Older versions wrote enum, composite and range types to disk as
+types of `public`, whatever their schema was, so that a restart moved them there. They
+stay in `public` after the upgrade. `ALTER TYPE mood SET SCHEMA s1` moves one back.
+
+**Base types** (`CREATE TYPE name (INPUT = ..., OUTPUT = ...)`) were not stored: after a
+restart the type was gone and its columns were shown with the type `???`. The values are
+still there, as text. This lists the columns:
+
+```sql
+SELECT a.attrelid::regclass, a.attname FROM pg_attribute a
+WHERE a.attrelid >= 16384 AND a.attnum > 0 AND NOT a.attisdropped
+  AND NOT EXISTS (SELECT FROM pg_type t WHERE t.oid = a.atttypid);
+```
+
+Give each a type that exists, in two steps, as goopg already takes the column for `text`:
+
+```sql
+ALTER TABLE tb ALTER COLUMN x TYPE varchar;
+ALTER TABLE tb ALTER COLUMN x TYPE text;
+```
+
+goopg does not call the functions of a base type. It stores what was given as text,
+and does not check it.
+
+**Renamed types.** After `ALTER TYPE en RENAME TO en2` (or `ALTER DOMAIN`), older versions
+went on with the old name for the columns that existed. The next `ALTER TABLE` stored
+them as `text`, and `DROP TYPE en2` did not see that the table uses the type. If types
+were renamed, look for such columns with `\d`, and set the type again:
+
+```sql
+ALTER TABLE te ALTER COLUMN x TYPE en2 USING x::text::en2;
+```
+
+**Domains after a rename.** After `ALTER SCHEMA s RENAME TO s2` (or `ALTER DOMAIN ... RENAME`,
+`ALTER DOMAIN ... SET SCHEMA`), columns of a domain of that schema got NULL instead of the
+domain's default, and the domain's CHECK and NOT NULL constraints did not apply until the next
+restart. Rows written in that time may violate them. The elements of a domain over an array of
+another domain (`CREATE DOMAIN da AS d[]`) were never checked, renamed or not. This lists
+the columns of domains and of arrays of domains:
+
+```sql
+SELECT a.attrelid::regclass, a.attname, format_type(a.atttypid, a.atttypmod)
+FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.oid = t.typelem
+WHERE a.attrelid >= 16384 AND a.attnum > 0 AND (t.typtype = 'd' OR e.typtype = 'd');
+```
+
+The first of these statements reports a violation in any column of the domain or of a domain over
+it; the second finds the rows with a bad element in a column `a`, for `CHECK (VALUE > 0)`:
+
+```sql
+ALTER DOMAIN s2.d VALIDATE CONSTRAINT d_check;
+SELECT * FROM w WHERE EXISTS (SELECT FROM unnest(a) e WHERE NOT e > 0);
+```
+
+VALIDATE CONSTRAINT is an error (`cannot alter type`) as long as a column with an array of the
+domain exists; use a query like the second one then for every column. A row that violates
+a constraint can only be changed by an UPDATE that corrects all of its columns.
+
+**Domains over date, uuid, money, point and other types** became domains over `text` at a restart,
+and reading a column of such a domain failed (`could not decode tuple`). The data directory
+is not damaged: the columns can be read after the upgrade. A domain over `"char"` is the exception.
+The catalog has `character` as its type, and the values of its columns stay unreadable. If you
+have such a domain, copy these columns to `text` columns with the older version before
+it is restarted.
+
+**Domains over domains** now take over the default of the domain below, as in PostgreSQL. For
+existing ones, set it with `ALTER DOMAIN dd SET DEFAULT 7`.
+
+**Fields of composite types** whose type was written with a schema (`CREATE TYPE ct AS (m s.mood)`)
+were stored as `text` if it was an enum or range type. Since the first restart the field takes any
+text. Give the field its type again, and look for values that the type does not have:
+
+```sql
+ALTER TYPE ct ALTER ATTRIBUTE m TYPE mood;
+SELECT * FROM u WHERE (c).m::text NOT IN ('x', 'y');
+```
+
+**DROP SCHEMA** without `CASCADE` is now refused if the schema contains anything, as in
+PostgreSQL. Older versions dropped the schema and left its tables, views, functions and
+types behind; after a restart they are in `public`. `ALTER TABLE t SET SCHEMA sf` moves
+a table back once the schema exists again.
+
+**Columns with the row type of a table** (`CREATE TABLE x (c t)`, where `t` is a table) are
+`text` in the catalogs of the older version: `\d` shows `text`, and since the first restart
+`(c).a` is an error. The values are complete. Give the columns their type again; for an array
+use `t[]`:
+
+```sql
+ALTER TABLE x ALTER COLUMN c TYPE t USING c::t;
+```
+
+## DROP of what other objects use
+
+Older versions dropped a table, a key, an index, a sequence or a view without looking at what
+uses it. Now, as in PostgreSQL, DROP without CASCADE is an error (2BP01) that lists the
+objects, and CASCADE drops them too. Scripts that drop tables in the wrong order need CASCADE
+or another order.
+
+- **Foreign keys without a table.** `DROP TABLE p` left the foreign keys that refer to `p`. They
+  refused every new row until the next restart, which removes them; the log then has
+  `referenced table missing, constraint dropped` with the name of the key. To see them before
+  the upgrade, run this with the older version in each database:
+
+  ```sql
+  SELECT conrelid::regclass, conname FROM pg_constraint
+  WHERE contype = 'f' AND confrelid NOT IN (SELECT oid FROM pg_class);
+  ```
+
+- **Views without a table** are still there and give an error when they are used
+  (`relation "v1" does not exist`). Drop them or create the relation again.
+- `ALTER TABLE t ALTER COLUMN c DROP DEFAULT` did nothing for a `serial` column. It works now.
+  SET DEFAULT and DROP DEFAULT now change the partitions too, except with ONLY.
+- A foreign key without a name over several columns gets the names of all of them, as in
+  PostgreSQL: `t_a_b_fkey`, not `t_a_fkey`. Existing keys keep their names.
+
 ## Views, defaults and policies that depend on search_path
 
 A view, a column default, a constraint, an index expression, a policy or a trigger

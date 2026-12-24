@@ -84,5 +84,25 @@ func IsSystemView(t *Table) bool {
 // virtual tables without a View here, as are some real catalogs; the kind comes
 // from the seeded pg_class row, by name because not all have their pinned OID.
 func HasSystemColumns(t *Table) bool {
-	return t != nil && t.OID != 0 && t.View == nil && !(t.Virtual && seedViewNames()[t.Name])
+	return t != nil && t.OID != 0 && (t.View == nil || t.IsMatView) && !(t.Virtual && seedViewNames()[t.Name])
+}
+
+// SystemColumnType is the type of the system column with this name.
+func SystemColumnType(name string) (Type, bool) {
+	switch name {
+	case "tableoid":
+		return Type{Name: "oid"}, true
+	case "ctid":
+		return Type{Name: "tid"}, true
+	case "xmin", "xmax":
+		return Type{Name: "xid"}, true
+	case "cmin", "cmax":
+		return Type{Name: "cid"}, true
+	}
+	return Type{}, false
+}
+
+// IsHeaderColumn reports a system column that is a field of the tuple header.
+func IsHeaderColumn(name string) bool {
+	return name == "xmin" || name == "xmax" || name == "cmin" || name == "cmax"
 }

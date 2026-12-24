@@ -31,7 +31,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 	}
 	col := catalog.Column{
 		Name:              c.Name,
-		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: typ.IsArray},
+		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: typ.IsArray, RowTypeOID: typ.RowTypeOID},
 		DeclaredTypeName:  declared,
 		NotNull:           c.NotNull || c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name),
 		GeneratedExpr:     c.GeneratedExpr,
@@ -146,10 +146,9 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr); err != nil {
 		return nil, err
 	}
-	if err := checkGeneratedExpr(o.ctx, col.GeneratedExpr, append(slices.Clone(tbl.Columns), col)); err != nil {
+	if col.GeneratedExpr, err = bindGenerated(o.ctx, col, append(slices.Clone(tbl.Columns), col)); err != nil {
 		return nil, err
 	}
-	col.GeneratedExpr = bindExprNames(o.ctx, col.GeneratedExpr, tableScope("", append(slices.Clone(tbl.Columns), col)))
 	col.FDWOptions = nil
 	if len(def.FDWOptions) > 0 {
 		if col.FDWOptions, err = o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, nil, def.FDWOptions); err != nil {
@@ -158,7 +157,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	}
 	add := &addedColumn{col: col, notNullNoInherit: def.NotNullNoInherit, notNullName: def.NotNullConstraintName}
 	if add.notNullName == "" {
-		add.notNullName = strings.ToLower(tbl.Name) + "_" + strings.ToLower(def.Name) + "_not_null"
+		add.notNullName = tbl.Name + "_" + def.Name + "_not_null"
 	}
 	if col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name) {
 		add.sequence = o.columnSequenceName(tbl, col.Name, col.IdentityOptions)
@@ -512,7 +511,7 @@ func storableMissingValue(t catalog.Type, v Datum) (Datum, bool) {
 // identity column.
 func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	base := strings.ToLower(tbl.Name) + "_" + strings.ToLower(column) + "_seq"
+	base := tbl.Name + "_" + column + "_seq"
 	for i := 0; ; i++ {
 		name := base
 		if i > 0 {
@@ -572,7 +571,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	if stored.Schema == "public" {
 		stored.Schema = ""
 	}
-	seq := foldSeqName(stored.String())
+	seq := localSeqName(stored.String())
 	saveSequences(o.ctx, false, dbOid, seq)
 	registerSequence(seq, p, dbOid)
 	SetSequenceOwner(seq, tbl.OID, c.Name, dbOid)

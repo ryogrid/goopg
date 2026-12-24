@@ -72,8 +72,7 @@ func TestCheckAddCascadeThreeLevelPlainInherits(t *testing.T) {
 }
 
 // TestCheckAddCascadeMixedTree covers acceptance criterion 2: a mixed tree —
-// a partitioned parent whose partition is itself the target of a plain
-// INHERITS child, and (separately) a child linked by ALTER TABLE INHERIT that
+// a partitioned parent whose partition has a partition of its own, and (separately) a child linked by ALTER TABLE INHERIT that
 // has a child of its own. Every descendant, intermediate nodes included, must receive
 // the constraint.
 func TestCheckAddCascadeMixedTree(t *testing.T) {
@@ -81,10 +80,10 @@ func TestCheckAddCascadeMixedTree(t *testing.T) {
 	defer cleanup()
 
 	for _, stmt := range []string{
-		// partitioned parent -> partition -> INHERITS child of the partition.
+		// partitioned parent -> partition -> its partition.
 		`CREATE TABLE cacm_ptop (a int, b int) PARTITION BY LIST (a)`,
-		`CREATE TABLE cacm_part1 PARTITION OF cacm_ptop FOR VALUES IN (1,2)`,
-		`CREATE TABLE cacm_part1_child () INHERITS (cacm_part1)`,
+		`CREATE TABLE cacm_part1 PARTITION OF cacm_ptop FOR VALUES IN (1,2) PARTITION BY LIST (a)`,
+		`CREATE TABLE cacm_part1_child PARTITION OF cacm_part1 FOR VALUES IN (1)`,
 		// two levels of inheritance, the first link made afterwards.
 		`CREATE TABLE cacm_itop (a int, b int)`,
 		`CREATE TABLE cacm_isub (a int, b int)`,

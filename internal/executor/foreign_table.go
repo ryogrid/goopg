@@ -102,25 +102,16 @@ func relationTree(ctx *Context, tbl *catalog.Table) []*catalog.Table {
 	return tree
 }
 
-// checkForeignTruncate is truncate_check_rel's foreign-table arm for tbl and,
-// unless only, its descendants.
-func checkForeignTruncate(ctx *Context, tbl *catalog.Table, only bool) error {
-	tree := []*catalog.Table{tbl}
-	if !only {
-		tree = relationTree(ctx, tbl)
+// checkForeignTruncate is truncate_check_rel's foreign-table arm.
+func checkForeignTruncate(ctx *Context, tbl *catalog.Table) error {
+	if tbl.ForeignServerName == "" {
+		return nil
 	}
-	for _, t := range tree {
-		if t.ForeignServerName == "" {
-			continue
-		}
-		if err := requireForeignRoutine(ctx, t); err != nil {
-			return err
-		}
-		if _, _, err := foreignTruncateRoutine(ctx, t); err != nil {
-			return err
-		}
+	if err := requireForeignRoutine(ctx, tbl); err != nil {
+		return err
 	}
-	return nil
+	_, _, err := foreignTruncateRoutine(ctx, tbl)
+	return err
 }
 
 func foreignTruncateRoutine(ctx *Context, tbl *catalog.Table) (FdwModifyRoutine, *catalog.ForeignServer, error) {
@@ -136,36 +127,27 @@ func foreignTruncateRoutine(ctx *Context, tbl *catalog.Table) (FdwModifyRoutine,
 }
 
 // truncateForeign is the part of ExecuteTruncateGuts that has each server empty
-// its tables. Unlike there it comes before the local tables, which an error could
-// not always bring back.
-func truncateForeign(ctx *Context, entries []*truncateTableEntry, cascade, restartSeqs bool) error {
+// its tables, after the local ones.
+func truncateForeign(ctx *Context, rels []*catalog.Table, cascade, restartSeqs bool) error {
 	type group struct {
 		routine FdwModifyRoutine
 		srv     *catalog.ForeignServer
 		tables  []*catalog.Table
 	}
 	var groups []*group
-	seen := map[uint32]bool{}
-	for _, e := range entries {
-		tree := []*catalog.Table{e.tbl}
-		if !e.only {
-			tree = relationTree(ctx, e.tbl)
+	for _, t := range rels {
+		if t.ForeignServerName == "" {
+			continue
 		}
-		for _, t := range tree {
-			if t.ForeignServerName == "" || seen[t.OID] {
-				continue
-			}
-			seen[t.OID] = true
-			routine, srv, err := foreignTruncateRoutine(ctx, t)
-			if err != nil {
-				return err
-			}
-			i := slices.IndexFunc(groups, func(g *group) bool { return g.srv.OID == srv.OID })
-			if i < 0 {
-				i, groups = len(groups), append(groups, &group{routine: routine, srv: srv})
-			}
-			groups[i].tables = append(groups[i].tables, t)
+		routine, srv, err := foreignTruncateRoutine(ctx, t)
+		if err != nil {
+			return err
 		}
+		i := slices.IndexFunc(groups, func(g *group) bool { return g.srv.OID == srv.OID })
+		if i < 0 {
+			i, groups = len(groups), append(groups, &group{routine: routine, srv: srv})
+		}
+		groups[i].tables = append(groups[i].tables, t)
 	}
 	for _, g := range groups {
 		if err := g.routine.ExecForeignTruncate(ctx, g.srv, g.tables, cascade, restartSeqs); err != nil {
@@ -264,7 +246,7 @@ func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error
 		c := &child.Columns[i]
 		named := func(t *catalog.Table) bool {
 			return slices.ContainsFunc(t.NotNullConstraints, func(n catalog.NamedNotNullConstraint) bool {
-				return strings.EqualFold(n.ColName, p.Name) && !(t == parent && n.NoInherit)
+				return n.ColName == p.Name && !(t == parent && n.NoInherit)
 			})
 		}
 		if named(parent) && !c.NotNull && !named(child) {

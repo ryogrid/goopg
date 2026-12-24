@@ -98,6 +98,13 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		if e.Op == parser.OpNot {
 			return 1 - clauseSelectivity(e.Operand, child)
 		}
+	case *IsDistinctFromExpr:
+		// clause_selectivity: a DistinctExpr is the negation of its operator =.
+		sel := 1 - eqOpSelectivity(e.Left, e.Right, child)
+		if e.Negated {
+			sel = 1 - sel
+		}
+		return sel
 	case *ExistsExpr:
 		return subPlanClauseSelectivity
 	case *InExpr:
@@ -570,19 +577,20 @@ func eqSelectivityForColumn(stats *catalog.ColumnStats, val Expr, tuples float64
 	// form, and reading `.NDistinct` alone saw zero for it — so every equality
 	// against a key column fell to defaultEqSelectivity and an IN-list over one
 	// was out by three orders of magnitude.
-	remainingDistinct := stats.ResolvedNDistinct(tuples) - float64(len(stats.MCV))
-	if remainingDistinct <= 0 {
-		// MCV covers every distinct value — the constant isn't
-		// among them. Selectivity is the residual mass /
-		// nullFrac-adjusted; conservatively report the upstream
-		// default fallback.
+	nd := stats.ResolvedNDistinct(tuples)
+	if nd <= 0 && len(stats.MCV) == 0 {
 		return defaultEqSelectivity
 	}
-	mass := 1.0 - mcvMass - stats.NullFrac
-	if mass <= 0 {
-		return defaultEqSelectivity
+	// var_eq_const: if the MCVs are all the values there are, nothing is left
+	// for another constant; and it is not more frequent than the last of them.
+	sel := clampSelectivity(1.0 - mcvMass - stats.NullFrac)
+	if other := nd - float64(len(stats.MCV)); other > 1 {
+		sel /= other
 	}
-	return mass / remainingDistinct
+	if n := len(stats.MCV); n > 0 {
+		sel = min(sel, stats.MCV[n-1].Frequency)
+	}
+	return sel
 }
 
 // rangeOpSelectivity handles `col <op> const` for `< <= > >=`.

@@ -80,7 +80,7 @@ func appendRefQualifiers(b *strings.Builder, v reflect.Value, depth int) {
 			b.WriteByte('|')
 			b.WriteString(cr.Schema)
 			b.WriteByte('.')
-			b.WriteString(strings.ToLower(cr.Table))
+			b.WriteString(cr.Table)
 			return
 		}
 		appendRefQualifiers(b, v.Elem(), depth+1)

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -203,7 +202,7 @@ func (ctx *Context) detoastIndexRow(idx *catalog.Index, cols []catalog.Column, r
 	out := row
 	for _, name := range idx.Columns {
 		for i := range cols {
-			if i >= len(row) || row[i].Kind != KindToastPointer || !strings.EqualFold(cols[i].Name, name) {
+			if i >= len(row) || row[i].Kind != KindToastPointer || cols[i].Name != name {
 				continue
 			}
 			v, err := DetoastAttr(ctx, rel, cols[i], row[i])

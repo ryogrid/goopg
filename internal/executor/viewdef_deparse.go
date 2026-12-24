@@ -54,6 +54,7 @@ type vdRTE struct {
 	cols    []string
 	types   []string // catalog type names, relation RTEs only
 	dropped bool     // a column of the relation was dropped
+	system  bool     // it has system columns
 	// shown is the name to print, if it is not refname: a relation without an
 	// alias is called as it is now.
 	shown string
@@ -314,6 +315,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 			if schema == "" {
 				schema = "public"
 			}
+			r.system = catalog.HasSystemColumns(tbl)
 			r.relname = pgQuoteIdent(strings.ToLower(tbl.Name))
 			if !d.visible(schema, strings.ToLower(tbl.Name)) {
 				r.relname = pgQuoteIdent(schema) + "." + r.relname
@@ -744,6 +746,17 @@ func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
 					}
 					owner = r
 				}
+			}
+		}
+	}
+	if owner == nil && c.Table == "" && isSystemColumn(c.Column) {
+		for _, r := range d.rtes {
+			if r.system {
+				if owner != nil {
+					d.fail()
+					return
+				}
+				owner = r
 			}
 		}
 	}

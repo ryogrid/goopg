@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -253,7 +252,7 @@ func scopeNonNullable(bindings []rangeBinding) func(Expr) bool {
 				return false
 			}
 			col := b.relation().Columns[local]
-			return col.NotNull && strings.EqualFold(col.Name, cr.Name)
+			return col.NotNull && col.Name == cr.Name
 		}
 		return false
 	}

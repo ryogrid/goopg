@@ -419,7 +419,7 @@ func (w *AutovacuumWorker) analyze(ctx *Context, tbl *catalog.Table) (err error)
 		return errLockNotAvailable
 	}
 	ctx.StatsTarget = int(settingInt(ctx, "default_statistics_target", upstreamDefaultStatsTarget))
-	return inOwnTransaction(ctx, func() error { return analyzeRel(ctx, tbl, false) })
+	return inOwnTransaction(ctx, func() error { return analyzeRel(ctx, tbl, nil, false) })
 }
 
 // vacuumLog is the start of what heap_vacuum_rel logs.

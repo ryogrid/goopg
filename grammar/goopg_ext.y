@@ -2476,7 +2476,7 @@ create_type_stmt:
 	| CREATE TYPE_P qualified_name '(' type_opt_list ')'
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
-				st.HasOptions = true
+				st.HasOptions, st.Options = true, $5
 				$$ = st
 			}
 	| CREATE TYPE_P qualified_name AS ENUM_P '(' enum_val_list ')'
@@ -2489,6 +2489,12 @@ create_type_stmt:
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
 				st.IsComposite, st.CompositeFields = true, $6
+				$$ = st
+			}
+	| CREATE TYPE_P qualified_name AS '(' ')'
+			{
+				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
+				st.IsComposite = true
 				$$ = st
 			}
 	| CREATE TYPE_P qualified_name AS RANGE '(' range_opt_list ')'
@@ -2515,7 +2521,7 @@ type_field_list:
    parseCreateType's inner scan does. */
 type_field:
 		ColId col_type_name opt_field_collate
-			{ $$ = NewTypeField(lowerIdent($1), rawTypeSpan(yylex, $<p>2), $3) }
+			{ $$ = NewTypeField($1, rawTypeSpan(yylex, $<p>2), $3) }
 
 opt_field_collate:
 		/* empty */          { $$ = "" }
@@ -2524,8 +2530,8 @@ opt_field_collate:
 /* The base-type option list reaches the AST only as HasOptions, so the values
    are accepted in the shapes gram.y allows and then dropped. */
 type_opt_list:
-		type_opt                        { }
-	| type_opt_list ',' type_opt        { }
+		type_opt                        { $$ = $1 }
+	| type_opt_list ',' type_opt        { $$ = append($1, $3...) }
 
 /* gram.y's def_elem takes a ColLabel, which upstream widens to EVERY keyword.
    This grammar's ColLabel already reaches type_func_name_keyword (so LIKE and
@@ -2533,22 +2539,27 @@ type_opt_list:
    fragments); only the RESERVED words need their own alternative, and DEFAULT
    is the one that shows up as a base-type option name. */
 type_opt:
-		type_opt_name                       { }
-	| type_opt_name '=' type_opt_value      { }
+		type_opt_name                       { $$ = []TypeOption{{Pos: $<p>1, Name: $1}} }
+	| type_opt_name '=' type_opt_value
+			{
+				o := $3[0]
+				o.Pos, o.Name = $<p>1, $1
+				$$ = []TypeOption{o}
+			}
 
 type_opt_name:
-		ColLabel     { }
-	| DEFAULT        { }
+		ColLabel     { $$ = lowerIdent($1) }
+	| DEFAULT        { $$ = "default" }
 
 type_opt_value:
-		ColId                           { }
-	| ColId '(' opt_func_args ')'       { }
-	| ColId '.' ColId                   { }
-	| SCONST                            { }
-	| signed_iconst                     { }
-	| FCONST                            { }
-	| TRUE_P                            { }
-	| FALSE_P                           { }
+		ColId                           { $$ = []TypeOption{{Kind: 'n', Value: lowerIdent($1)}} }
+	| ColId '(' opt_func_args ')'       { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
+	| ColId '.' ColId                   { $$ = []TypeOption{{Kind: 'n', Schema: lowerIdent($1), Value: lowerIdent($3)}} }
+	| SCONST                            { $$ = []TypeOption{{Kind: 's', Value: $1}} }
+	| signed_iconst                     { $$ = []TypeOption{{Kind: 'i', Value: strconv.FormatInt($1, 10)}} }
+	| FCONST                            { $$ = []TypeOption{{Kind: 'f', Value: $1}} }
+	| TRUE_P                            { $$ = []TypeOption{{Kind: 's', Value: "true"}} }
+	| FALSE_P                           { $$ = []TypeOption{{Kind: 's', Value: "false"}} }
 
 range_opt_list:
 		range_opt                       { $$ = appendRangeOpt(nil, $1.(*kvPair)) }
@@ -3434,6 +3445,7 @@ alter_type_action:
 			{ $$ = altTypeRenameAttr($3, $5) }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
+	| SET SCHEMA ColId                     { $$ = altTypeSchema($3) }
 	/* The attribute subcommands are a COMMA-SEPARATED list, and AttrCmds[0] is
 	   mirrored into the legacy scalar fields (the executor reads those when
 	   there is at most one). The attribute type is stored as the RAW token
@@ -3454,6 +3466,7 @@ type_set_elem:
 
 type_set_arg:
 		ColId          { $$ = lowerIdent($1) }   /* NONE is a ColId */
+	| ColId '.' ColId  { $$ = lowerIdent($1) + "." + lowerIdent($3) }
 	| SCONST         { $$ = $1 }
 
 attr_cmd_list:
@@ -3462,11 +3475,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", lowerIdent($3), rawTypeSpan(yylex, $<p>4), $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", lowerIdent($4), "", "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", "", $3) }
 	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", lowerIdent($3), rawTypeSpan(yylex, $<p>6), $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $7, false) }
 
 /* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
    and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal
@@ -3507,6 +3520,7 @@ alter_domain_action:
 	| RENAME CONSTRAINT ColId TO ColId        { $$ = altDomRenameConstraint($3, $5) }
 	| RENAME TO ColId                         { $$ = altDomRenameTo($3) }
 	| OWNER TO alter_fn_owner                 { $$ = altDomOwner($3) }
+	| SET SCHEMA ColId                        { $$ = altDomSchema($3) }
 
 /* ============================================================================
    P5.11 — COPY (gram.y CopyStmt).
@@ -3751,13 +3765,37 @@ unlisten_stmt:
 		UNLISTEN ColId            { $$ = NewUnlistenStmt($<p>1, $2, false) }
 	| UNLISTEN '*'                { $$ = NewUnlistenStmt($<p>1, "", true) }
 
-/* Only SET SCHEMA has a real AST; legacy answers every other ALTER
-   MATERIALIZED VIEW form with a CompatNoopStmt, so the dispatcher gates on it. */
+/* gram.y has ALTER MATERIALIZED VIEW ... alter_table_cmds, too: the executor
+   refuses the actions that a materialized view does not take. */
 alter_matview_stmt:
-		ALTER MATERIALIZED VIEW qualified_name SET SCHEMA ColId
+		ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name alter_action_list
 			{
-				st := NewAlterIndexStmt($<p>1, objectNameFromQn($4), "ALTER MATERIALIZED VIEW")
-				st.SetSchema = $7
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.Actions = $6.([]AlterTableAction)
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name OWNER TO alter_fn_owner
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.OwnerTo = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET SCHEMA ColId
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.SetSchema = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET '(' str_pair_list ')'
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				a := NewATActionAt(AlterTableSetReloptions, $<p>6)
+				a.With = strPairMap($8)
+				st.Actions = []AlterTableAction{*a}
 				$$ = st
 			}
 

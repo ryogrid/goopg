@@ -44,6 +44,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{}, false
 		}
 		return x.Type, true
+	case *ParamRef:
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *CastExpr:
 		if x.TargetType == "" {
 			return catalog.Type{}, false
@@ -209,6 +211,21 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		}
 	case "concat", "concat_ws", "format":
 		return catalog.Type{Name: "text"}, true
+	// SQLValueFunction, which is not in pg_proc.
+	case "current_date":
+		return catalog.Type{Name: "date"}, true
+	case "current_time":
+		return catalog.Type{Name: "timetz"}, true
+	case "current_timestamp":
+		return catalog.Type{Name: "timestamptz"}, true
+	case "localtime":
+		return catalog.Type{Name: "time"}, true
+	case "localtimestamp":
+		return catalog.Type{Name: "timestamp"}, true
+	case "current_user", "current_role", "user", "session_user", "current_catalog":
+		if len(x.Args) == 0 {
+			return catalog.Type{Name: "name"}, true
+		}
 	case "array_construct":
 		// ARRAY[e1, ...]: its elements have one type already (a nested
 		// constructor is already an array). `||` picks array_cat /

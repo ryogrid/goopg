@@ -42,6 +42,11 @@ func Parse(src string) (*Block, error) {
 		}
 		return nil, &SyntaxError{Pos: 0, Message: err.Error()}
 	}
+	for i := range toks { // isPLVarNameToken knows them by their source
+		if toks[i].Kind == parser.TokenQuotedIdent {
+			toks[i].Kind = parser.TokenIdent
+		}
+	}
 	p := &bodyParser{src: src, tokens: toks}
 	return p.parseTopBlock()
 }
@@ -309,6 +314,8 @@ Loop:
 func (p *bodyParser) parseStmt() (Stmt, error) {
 	t := p.cur()
 	switch {
+	case p.isQuoted(t):
+		return p.parseAssign()
 	// A keyword-named variable being assigned (`exists := ...`, and the
 	// PL/pgSQL unreserved keywords: `return := return + 1`). pl_scanner.c
 	// turns a declared name into T_DATUM and, for an unreserved keyword,
@@ -921,6 +928,12 @@ var plReservedKeywords = map[string]bool{
 	"to": true, "using": true, "when": true, "while": true,
 }
 
+// isQuoted reports whether tok is a quoted name, which is never a keyword.
+func (p *bodyParser) isQuoted(tok parser.Token) bool {
+	return tok.Kind == parser.TokenIdent && tok.Pos >= 0 && tok.Pos < len(p.src) &&
+		(p.src[tok.Pos] == '"' || strings.HasPrefix(p.src[tok.Pos:], `U&"`) || strings.HasPrefix(p.src[tok.Pos:], `u&"`))
+}
+
 // isPLVarNameToken reports whether tok can name a PL/pgSQL variable
 // (decl_varname): a quoted identifier, or any unquoted word that is not
 // PL/pgSQL-reserved. goopg's SQL lexer leaves some reserved PL/pgSQL words
@@ -929,10 +942,7 @@ func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
 	if tok.Kind != parser.TokenIdent && tok.Kind != parser.TokenKeyword {
 		return false
 	}
-	if tok.Kind == parser.TokenIdent && tok.Pos >= 0 && tok.Pos < len(p.src) && p.src[tok.Pos] == '"' {
-		return true
-	}
-	return !plReservedKeywords[strings.ToLower(tok.Value)]
+	return p.isQuoted(tok) || !plReservedKeywords[strings.ToLower(tok.Value)]
 }
 
 // parseDeclaration parses a single `varname type [ DEFAULT expr |
@@ -1027,7 +1037,7 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 // supported in v0). M0096-0012; NEW-write path added M0100-0005p.
 func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 	pos, dot := nameTok.Pos, p.cur().Pos
-	prefix := strings.ToLower(nameTok.Value)
+	prefix := nameTok.Value
 	// Consume the '.' then the field identifier.
 	p.advance() // '.'
 	if p.cur().Kind != parser.TokenIdent {
@@ -1066,7 +1076,7 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 		if !p.acceptSymbol(";") {
 			return nil, p.errAtCur("expected ';' to terminate assignment")
 		}
-		return &AssignStmt{pos: pos, Target: "_" + prefix + "_" + strings.ToLower(field), Value: expr}, nil
+		return &AssignStmt{pos: pos, Target: "_" + prefix + "_" + field, Value: expr}, nil
 	}
 	// Composite type field assignment: varName.fieldName := expr
 	// Emit as AssignStmt with target "varname\x00fieldname" so the runtime
@@ -1080,7 +1090,7 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 		if !p.acceptSymbol(";") {
 			return nil, p.errAtCur("expected ';' to terminate assignment")
 		}
-		return &AssignStmt{pos: pos, Target: prefix + "\x00" + strings.ToLower(field), Value: expr}, nil
+		return &AssignStmt{pos: pos, Target: prefix + "\x00" + field, Value: expr}, nil
 	}
 	// Unrelated dotted refs / non-assign expressions: swallow to ';' and
 	// emit the noop sentinel — preserves the M0096-0012 behaviour.
@@ -1131,9 +1141,9 @@ func (p *bodyParser) parsePartAssign(nameTok parser.Token, from int) (Stmt, erro
 	if !p.acceptSymbol(";") {
 		return nil, p.errAtCur("expected ';' to terminate assignment")
 	}
-	target := strings.ToLower(nameTok.Value)
+	target := nameTok.Value
 	if (target == "new" || target == "old") && path[0].Field != "" {
-		target, path = "_"+target+"_"+strings.ToLower(path[0].Field), path[1:]
+		target, path = "_"+target+"_"+path[0].Field, path[1:]
 	}
 	return &PartAssignStmt{pos: nameTok.Pos, Target: target, Path: path, Value: value}, nil
 }
@@ -1468,7 +1478,9 @@ func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
 	endPos := startPos
 	consume := func() {
 		t := p.advance()
-		endPos = t.Pos + len(t.Value)
+		if endPos = t.Pos + len(t.Value); p.isQuoted(t) {
+			endPos = t.Pos + len(strings.TrimRight(p.src[t.Pos:min(p.cur().Pos, len(p.src))], " \t\r\n"))
+		}
 	}
 	consume() // first ident
 	// Handle `varname%TYPE` — consume and use text as stand-in type.

@@ -15,7 +15,7 @@ import (
 func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Datum) error {
 	if strings.HasPrefix(name, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
 		for i, c := range frame.trig.Cols {
-			if c.DeclaredTypeName != "" && strings.ToLower(c.Name) == name[len("_new_"):] {
+			if c.DeclaredTypeName != "" && c.Name == name[len("_new_"):] {
 				if err := frame.trig.checkDomain(ctx, i, v); err != nil {
 					return err
 				}
@@ -32,7 +32,7 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 		if strings.HasPrefix(name, "_old_") && frame.trig.OldRow != nil {
 			col := name[len("_old_"):]
 			for i, c := range frame.trig.Cols {
-				if strings.ToLower(c.Name) == col && i < len(frame.trig.OldRow) {
+				if c.Name == col && i < len(frame.trig.OldRow) {
 					frame.trig.OldRow = slices.Clone(frame.trig.OldRow)
 					frame.trig.OldRow[i] = v
 					break
@@ -41,7 +41,7 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 		} else if strings.HasPrefix(name, "_new_") && frame.trig.NewRow != nil {
 			col := name[len("_new_"):]
 			for i, c := range frame.trig.Cols {
-				if strings.ToLower(c.Name) == col && i < len(frame.trig.NewRow) {
+				if c.Name == col && i < len(frame.trig.NewRow) {
 					frame.trig.NewRow = slices.Clone(frame.trig.NewRow)
 					frame.trig.NewRow[i] = v
 					break
@@ -54,17 +54,17 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 
 // fieldOf finds a field of the composite variable name: the slot of the variable, the
 // number of the field and its type.
-func (f *plpgsqlFrame) fieldOf(name, field string, pos int) (idx, i int, typ catalog.Type, err error) {
+func (f *plpgsqlFrame) fieldOf(ctx *Context, name, field string, pos int) (idx, i int, typ catalog.Type, err error) {
 	idx, ok := f.lookup(name)
 	if !ok {
 		return 0, 0, typ, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("\"%s.%s\" is not a known variable", name, field)}
 	}
 	fields := f.compositeVarFields[name]
-	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return strings.EqualFold(c.Name, field) })
+	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return c.Name == field })
 	if i < 0 {
 		return 0, 0, typ, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}
 	}
-	return idx, i, declaredFieldType(fields[i]), nil
+	return idx, i, declaredFieldType(ctx, fields[i]), nil
 }
 
 // setField stores v in a field that fieldOf found.
@@ -84,9 +84,9 @@ func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, ty
 // assignPart runs an assignment to a part of a variable.
 func assignPart(s *plpgsql.PartAssignStmt, frame *plpgsqlFrame, ctx *Context) error {
 	frame.bindCatalog(ctx)
-	if field := strings.ToLower(s.Path[0].Field); field != "" && len(s.Path) > 1 && !frame.isTriggerField(s.Target) {
+	if field := s.Path[0].Field; field != "" && len(s.Path) > 1 && !frame.isTriggerField(s.Target) {
 		// A record variable has no type that tells its fields.
-		idx, i, typ, err := frame.fieldOf(s.Target, field, s.Pos())
+		idx, i, typ, err := frame.fieldOf(ctx, s.Target, field, s.Pos())
 		if err != nil {
 			return err
 		}

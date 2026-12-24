@@ -939,7 +939,7 @@ func analyzeTargets(targets []parser.ResTarget, ctx *scope) error {
 func resolveNamedWindowRefs(s *parser.SelectStmt) error {
 	defs := make(map[string]*parser.WindowDef, len(s.WindowClause))
 	for _, nw := range s.WindowClause {
-		lname := strings.ToLower(nw.Name)
+		lname := nw.Name
 		if _, dup := defs[lname]; dup {
 			return analyzeError(nw.Def.Pos(), "42P20", fmt.Sprintf("window %q is already defined", nw.Name))
 		}
@@ -949,7 +949,7 @@ func resolveNamedWindowRefs(s *parser.SelectStmt) error {
 			// which looks up refname in the windows already processed) — a
 			// forward or self reference reports the same "does not exist"
 			// a genuinely undefined name would.
-			refwc, ok := defs[strings.ToLower(nw.Def.RefName)]
+			refwc, ok := defs[nw.Def.RefName]
 			if !ok {
 				return analyzeError(nw.Def.Pos(), "42704", fmt.Sprintf("window %q does not exist", nw.Def.RefName))
 			}
@@ -1079,7 +1079,7 @@ func resolveWindowRefsInExpr(e parser.Expr, defs map[string]*parser.WindowDef) e
 		return nil
 	case *parser.FuncCall:
 		if x.Over != nil && x.Over.RefName != "" {
-			def, ok := defs[strings.ToLower(x.Over.RefName)]
+			def, ok := defs[x.Over.RefName]
 			if !ok {
 				return analyzeError(x.Over.Pos(), "42704", fmt.Sprintf("window %q does not exist", x.Over.RefName))
 			}
@@ -1388,7 +1388,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if x.Schema == "" {
 			for cur := ctx; cur != nil; cur = cur.parent {
 				for _, rel := range cur.named() {
-					if strings.EqualFold(x.Table, rel.refname()) {
+					if x.Table == rel.refname() {
 						if rel.scalar {
 							return rel.table.Columns[0].Type, nil
 						}
@@ -2292,14 +2292,14 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 				// named `t` plus an `excluded` rel
 				// pointing at the same `*catalog.Table`
 				// would make `t.col` ambiguous.
-				if rel.alias != "" && strings.EqualFold(x.Table, rel.alias) &&
+				if rel.alias != "" && x.Table == rel.alias &&
 					(x.Schema == "" || rel.table.InSchema(x.Schema)) {
 					matches = append(matches, rel)
 				}
 				continue
 			}
 			if rel.blockOriginalName && rel.alias != "" &&
-				strings.EqualFold(x.Table, rel.table.Name) {
+				x.Table == rel.table.Name {
 				// Defer the error: allow a qualifiedOnly binding
 				// (e.g. excluded pseudo-table) to match first.
 				// 42P01, not 42712: upstream raises this from
@@ -2332,7 +2332,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			// columns, not a subquery, function or CTE, nor the `excluded`
 			// pseudo-table (qualifiedOnly), which is not a stored tuple.
 			// M0100-0005y, M0097-0038.
-			if t, is := systemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
+			if t, is := catalog.SystemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
 				return t, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
@@ -2378,7 +2378,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		// Skip USING-hidden columns from right side of JOIN USING. M0097-0003.
 		hiddenByUsing := false
 		for _, uh := range rel.usingHidden {
-			if strings.EqualFold(uh, x.Column) {
+			if uh == x.Column {
 				hiddenByUsing = true
 				break
 			}
@@ -2398,7 +2398,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if found == nil {
 		// Unqualified system column: ambiguous if more than one relation of
 		// this level has it. M0100-0005y, M0097-0038.
-		if t, is := systemColumnType(x.Column); is {
+		if t, is := catalog.SystemColumnType(x.Column); is {
 			var match *scopeRel
 			for i := range ctx.rels {
 				if ctx.rels[i].qualifiedOnly || !scopeRelIsRelation(ctx.rels[i]) {
@@ -2418,15 +2418,13 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	return *found, true, nil
 }
 
-// systemColumnType is the type of the system columns that can be read.
-func systemColumnType(name string) (catalog.Type, bool) {
-	switch strings.ToLower(name) {
-	case "tableoid":
-		return catalog.Type{Name: "oid"}, true
-	case "ctid":
-		return catalog.Type{Name: "tid"}, true
+// unknownTargetColumn is the error for a column that UPDATE cannot assign to
+// (transformAssignedExpr).
+func unknownTargetColumn(pos int, name string, tbl *catalog.Table) *AnalyzeError {
+	if _, is := catalog.SystemColumnType(name); is && catalog.HasSystemColumns(tbl) {
+		return analyzeError(pos, "0A000", fmt.Sprintf("cannot assign to system column %q", name))
 	}
-	return catalog.Type{}, false
+	return analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 }
 
 // wholeRowTypeAt resolves an unqualified name as a whole-row reference to a
@@ -2436,7 +2434,7 @@ func systemColumnType(name string) (catalog.Type, bool) {
 func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool, error) {
 	// Whole-row variable: unqualified column name matches a binding alias → composite (text). M0097-0020.
 	for _, rel := range ctx.named() {
-		if strings.EqualFold(x.Column, rel.refname()) {
+		if x.Column == rel.refname() {
 			if err := rel.lateralRefError(x.Pos()); err != nil {
 				return catalog.Type{}, false, err
 			}
@@ -2457,7 +2455,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 	for cur := ctx; cur != nil; cur = cur.parent {
 		for _, rel := range cur.rels {
 			// The alias of `excluded`, `old` and `new` is none that the user chose.
-			if rel.qualifiedOnly || !rel.isEntryFor(schema, table) || strings.EqualFold(rel.refname(), table) {
+			if rel.qualifiedOnly || !rel.isEntryFor(schema, table) || rel.refname() == table {
 				continue
 			}
 			return analyzeErrorWithHint(pos, "42P01",
@@ -2490,9 +2488,9 @@ func scopeRelMatches(rel scopeRel, table, schema string) bool {
 	// by that alias — PostgreSQL hides the original table name once a
 	// FROM entry is aliased.  Mirror planner.bindingMatchesRelation.
 	if rel.alias != "" {
-		return strings.EqualFold(table, rel.alias)
+		return table == rel.alias
 	}
-	return strings.EqualFold(table, rel.table.Name)
+	return table == rel.table.Name
 }
 
 func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error) {
@@ -2951,7 +2949,7 @@ func resolveTable(ctx *scope, rv parser.RangeVar) (*catalog.Table, error) {
 // cte finds the WITH query called name, the innermost first.
 func (s *scope) cte(name string) *catalog.Table {
 	for ; s != nil; s = s.parent {
-		if tbl, ok := s.ctes[strings.ToLower(name)]; ok {
+		if tbl, ok := s.ctes[name]; ok {
 			return tbl
 		}
 	}
@@ -3074,7 +3072,7 @@ func analyzeRecursiveCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 	for i, c := range cols {
 		colAliases[i] = c.Name
 	}
-	ctx.ctes[strings.ToLower(cte.Name)] = &catalog.Table{
+	ctx.ctes[cte.Name] = &catalog.Table{
 		Name:              cte.Name,
 		Columns:           cols,
 		Virtual:           true,
@@ -3100,7 +3098,7 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 		ctx.ctes = make(map[string]*catalog.Table, len(with.CTEs))
 	}
 	for _, cte := range with.CTEs {
-		nameKey := strings.ToLower(cte.Name)
+		nameKey := cte.Name
 		if _, exists := ctx.ctes[nameKey]; exists {
 			return analyzeError(cte.Pos(), "42710", fmt.Sprintf("duplicate CTE name %q", cte.Name))
 		}
@@ -3137,7 +3135,7 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			if ctx.ctes == nil {
 				ctx.ctes = make(map[string]*catalog.Table)
 			}
-			ctx.ctes[strings.ToLower(cte.Name)] = &catalog.Table{Name: cte.Name, IsDMLCTE: true}
+			ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, IsDMLCTE: true}
 			continue
 		}
 
@@ -3234,7 +3232,7 @@ func registerAnalyzedCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 			innerCols[i].Name = alias
 		}
 	}
-	ctx.ctes[strings.ToLower(cte.Name)] = &catalog.Table{Name: cte.Name, Columns: innerCols}
+	ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, Columns: innerCols}
 	return nil
 }
 
@@ -3590,7 +3588,7 @@ func deriveAnalyzerTargetName(e parser.Expr) string {
 		if x.Operator != nil {
 			return ""
 		}
-		return strings.ToLower(x.Name.Name)
+		return x.Name.Name
 	}
 	return ""
 }
@@ -3627,7 +3625,7 @@ func buildSelectScope(s *parser.SelectStmt, cat catalog.Catalog) ([]scopeRel, er
 
 func lookupColumn(tbl *catalog.Table, name string) (*catalog.Column, bool) {
 	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, name) {
+		if tbl.Columns[i].Name == name {
 			return &tbl.Columns[i], true
 		}
 	}
@@ -3672,10 +3670,10 @@ func hasJoinClauses(items []parser.FromExpr) bool {
 }
 
 func matchesRangeVarRef(ref string, table *catalog.Table, alias string) bool {
-	if strings.EqualFold(ref, table.Name) {
+	if ref == table.Name {
 		return true
 	}
-	if alias != "" && strings.EqualFold(ref, alias) {
+	if alias != "" && ref == alias {
 		return true
 	}
 	return false
@@ -3840,7 +3838,7 @@ func isComparable(left, right catalog.Type) bool {
 	if isArray(left) || isArray(right) {
 		return true // the planner resolves the operator
 	}
-	if strings.EqualFold(left.Name, right.Name) {
+	if left.Name == right.Name {
 		return true
 	}
 	if isNumericTypeName(left.Name) && isNumericTypeName(right.Name) {
@@ -4070,10 +4068,10 @@ func PGDisplayTypeName(name string) string { return pgDisplayTypeName(name) }
 // producing e.g. `Perhaps you meant to reference the column "t.key" or the
 // column "excluded.key".`
 func suggestConflictColumnHint(cols []catalog.Column, tblName, want string) string {
-	wl := strings.ToLower(want)
+	wl := want
 	var tblMatch, exclMatch string
 	for _, c := range cols {
-		cl := strings.ToLower(c.Name)
+		cl := c.Name
 		if cl == wl {
 			return ""
 		}
@@ -4101,9 +4099,9 @@ func suggestAnalyzerColumnHint(cols []catalog.Column, qualifier, want string) st
 	if len(want) < 2 {
 		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
 	}
-	wl := strings.ToLower(want)
+	wl := want
 	for _, c := range cols {
-		cl := strings.ToLower(c.Name)
+		cl := c.Name
 		if cl == wl {
 			return ""
 		}
@@ -4362,7 +4360,7 @@ func pgTypeDisplayName(name string) string {
 	case "bpchar", "char":
 		return "character"
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 func scopeCatalog(ctx *scope) catalog.Catalog {
@@ -4464,7 +4462,7 @@ func lastSRFPos(exprs []parser.Expr, cat catalog.Catalog) (int, bool) {
 }
 
 func isSRFCallName(x *parser.FuncCall, cat catalog.Catalog) bool {
-	if builtinSRFNames[strings.ToLower(x.Name.Name)] {
+	if builtinSRFNames[x.Name.Name] {
 		return true
 	}
 	if cat != nil {
@@ -4573,7 +4571,7 @@ func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column
 	if f, ok := e.(*parser.FieldSelect); ok {
 		of, known := rowFields(f.Arg, ctx, cat)
 		for _, c := range of {
-			if known && strings.EqualFold(c.Name, f.Field) {
+			if known && c.Name == f.Field {
 				return catalog.CompositeColumns(cat, c.Type)
 			}
 		}

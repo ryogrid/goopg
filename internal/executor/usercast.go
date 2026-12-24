@@ -87,7 +87,7 @@ func EvalWithUserCast(ctx *Context, e parser.Expr, typ string) (v Datum, done bo
 	if err != nil {
 		return NullDatum, false, err
 	}
-	return userCast(ctx, v, from, catalog.Type{Name: strings.ToLower(typ)}, parsefunc.CoerceAssignment)
+	return userCast(ctx, v, from, catalog.Type{Name: typ}, parsefunc.CoerceAssignment)
 }
 
 // takesRowByFields reports whether PL/pgSQL assigns a row to typ field by field, which no

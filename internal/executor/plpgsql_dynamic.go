@@ -92,7 +92,7 @@ func (f *plpgsqlFrame) assignQueryRow(ctx *Context, targets []string, row Row, s
 		}
 		types, names = make([]catalog.Type, len(fields)), make([]string, len(fields))
 		for i, fd := range fields {
-			types[i], names[i] = declaredFieldType(fd), fd.Name
+			types[i], names[i] = declaredFieldType(ctx, fd), fd.Name
 		}
 	}
 	out, cols := make(Row, len(types)), make(optimizer.Schema, len(types))

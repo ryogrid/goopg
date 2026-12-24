@@ -36,9 +36,60 @@ SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id
 \plan SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200 FOR UPDATE OF o
 SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o
 SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1
+# partitions that a value of the execution leaves out are not asked
+SELECT id, note FROM o WHERE id = (SELECT max(line) + 149 FROM i3)
+SELECT id, note FROM o WHERE id IN ((SELECT max(line) + 149 FROM i3), 205) ORDER BY id
+SELECT x.* FROM (VALUES (5), (205)) v (n), LATERAL (SELECT * FROM o WHERE o.id = v.n OFFSET 0) x
+# the only partition that is left has its columns in another order
+SELECT * FROM o WHERE id = 101
+SELECT o, o.tableoid::regclass, i.line FROM o LEFT JOIN i USING (id) WHERE id = 102
+SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDATE OF o
+SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'
+SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1
+UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
+UPDATE o SET cust = o.cust + i.qty, note = i.line || o.note FROM i WHERE o.id = 106 AND i.id = o.id AND i.line = 1 RETURNING o.*, i.qty
+UPDATE o SET note = b.note || o.cust FROM o b WHERE o.id = 107 AND b.id = o.id RETURNING o, b
+DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
+SELECT * FROM o WHERE id IN (103, 104)
+SELECT * FROM o WHERE id BETWEEN 105 AND 108 ORDER BY id
+# a condition goes into a subquery that is joined
+SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
+# a parameter leaves one partition to change
+PREPARE u(int) AS UPDATE o SET cust = cust + 1 WHERE id = $1 RETURNING id, cust
+PREPARE d(int) AS DELETE FROM i WHERE id = $1 AND line = 2 RETURNING *
+PREPARE uj(int) AS UPDATE o SET cust = i.line FROM i WHERE o.id = $1 AND i.id = o.id AND i.line = 1 RETURNING o.id, o.cust
+EXECUTE u(8)
+EXECUTE u(208)
+EXECUTE u(1000)
+EXECUTE d(109)
+EXECUTE uj(13)
+# PostgreSQL 18.3 crashes in a generic plan if the first partition is left out
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (COSTS OFF) EXECUTE u(8)
+EXPLAIN (COSTS OFF) EXECUTE d(9)
+EXPLAIN (COSTS OFF) EXECUTE uj(12)
+RESET plan_cache_mode
+# a constant reaches the relation of EXISTS
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
+SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 8
 # * leaves the tableoid out
 SELECT * FROM o LEFT JOIN i ON o.id = i.id WHERE cust = 3 AND o.id < 30 ORDER BY o.id, line
 SELECT * FROM o FULL JOIN i ON o.id = i.id WHERE coalesce(cust, 3) = 3 AND coalesce(line, 1) = 1 ORDER BY o.id, i.id LIMIT 12
+# an outer join with a constant is not one of partitions, but both sides ask one
+SET plan_cache_mode = force_generic_plan
+PREPARE lj(int) AS SELECT o.note, i.qty FROM o LEFT JOIN i USING (id) WHERE id = $1 ORDER BY 2
+PREPARE aj(int) AS SELECT o.note FROM o WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id)
+EXPLAIN (COSTS OFF) EXECUTE lj(12)
+EXPLAIN (COSTS OFF) EXECUTE aj(12)
+EXECUTE lj(17)
+EXECUTE lj(12)
+EXECUTE aj(12)
+RESET plan_cache_mode
 # off
 SET enable_partitionwise_join = off
+# a simple subquery of JOIN USING takes the condition
+SET plan_cache_mode = force_generic_plan
+PREPARE sj(int) AS SELECT x.note, i.qty FROM (SELECT * FROM o) x JOIN i USING (id) WHERE id = $1
+EXPLAIN (COSTS OFF) EXECUTE sj(17)
+RESET plan_cache_mode
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200

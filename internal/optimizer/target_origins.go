@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -145,7 +144,7 @@ func withCTEOrigins(w *parser.WithClause, cat catalog.Catalog, ctes map[string][
 			cols = targetOrigins(c.Query, cat, next)
 		}
 		cols = renameOrigins(cols, c.Columns)
-		next[strings.ToLower(c.Name)] = cols
+		next[c.Name] = cols
 	}
 	return next
 }
@@ -167,7 +166,7 @@ func fromItemOrigins(rv parser.RangeVar, cat catalog.Catalog, ctes map[string][]
 		alias = rv.Name
 	}
 	if rv.Schema == "" {
-		if cols, ok := ctes[strings.ToLower(rv.Name)]; ok {
+		if cols, ok := ctes[rv.Name]; ok {
 			if cols == nil {
 				return fromItemScope{alias: alias}
 			}
@@ -203,7 +202,7 @@ func columnNameVisible(name string, scopes []fromItemScope) bool {
 			return true
 		}
 		for _, c := range sc.cols {
-			if strings.EqualFold(c.name, name) {
+			if c.name == name {
 				return true
 			}
 		}
@@ -228,7 +227,7 @@ func renameOrigins(cols []colOrigin, names []string) []colOrigin {
 
 func scopeByAlias(scopes []fromItemScope, alias string) (fromItemScope, bool) {
 	for _, sc := range scopes {
-		if strings.EqualFold(sc.alias, alias) {
+		if sc.alias == alias {
 			return sc, true
 		}
 	}
@@ -244,7 +243,7 @@ func columnRefOrigin(x *parser.ColumnRef, scopes []fromItemScope) colOrigin {
 	n := 0
 	for i := range scopes {
 		sc := &scopes[i]
-		if x.Table != "" && !strings.EqualFold(sc.alias, x.Table) {
+		if x.Table != "" && sc.alias != x.Table {
 			continue
 		}
 		if !sc.known {
@@ -254,7 +253,7 @@ func columnRefOrigin(x *parser.ColumnRef, scopes []fromItemScope) colOrigin {
 			continue
 		}
 		for j := range sc.cols {
-			if strings.EqualFold(sc.cols[j].name, x.Column) {
+			if sc.cols[j].name == x.Column {
 				found = &sc.cols[j]
 				n++
 			}
@@ -323,7 +322,7 @@ func joinOrigins(left, right fromItemScope, j parser.JoinExpr) fromItemScope {
 	case j.Natural:
 		for _, l := range left.cols {
 			for _, r := range right.cols {
-				if strings.EqualFold(l.name, r.name) {
+				if l.name == r.name {
 					merged = append(merged, l.name)
 					break
 				}
@@ -332,7 +331,7 @@ func joinOrigins(left, right fromItemScope, j parser.JoinExpr) fromItemScope {
 	}
 	isMerged := func(n string) bool {
 		for _, m := range merged {
-			if strings.EqualFold(m, n) {
+			if m == n {
 				return true
 			}
 		}
@@ -340,7 +339,7 @@ func joinOrigins(left, right fromItemScope, j parser.JoinExpr) fromItemScope {
 	}
 	find := func(cols []colOrigin, n string) (colOrigin, bool) {
 		for _, c := range cols {
-			if strings.EqualFold(c.name, n) {
+			if c.name == n {
 				return c, true
 			}
 		}

@@ -85,7 +85,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -684,8 +683,8 @@ func parserSortExprEqual(a, b parser.Expr, s *parser.SelectStmt) bool {
 	if !aok || !bok {
 		return false
 	}
-	return strings.EqualFold(ac.Column, bc.Column) &&
-		strings.EqualFold(ac.Table, bc.Table) &&
+	return ac.Column == bc.Column &&
+		ac.Table == bc.Table &&
 		ac.Schema == bc.Schema
 }
 

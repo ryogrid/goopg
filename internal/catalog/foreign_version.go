@@ -89,15 +89,16 @@ func (c *InMemory) LookupUserMappingByOID(oid uint32) *UserMapping {
 }
 
 // foreignRowUndo has the undo function of a capture change the epoch.
-func (s *inMemoryState) foreignRowUndo(capture undoCapture) undoCapture {
-	return func() func() {
-		undo := capture()
-		if undo == nil {
-			return nil
+func (cm *catalogCommon) foreignRowUndo(capture undoCapture) undoCapture {
+	return func() []catalogChange {
+		changes := capture()
+		for i := range changes {
+			undo := changes[i].undo
+			changes[i].undo = func() {
+				undo()
+				cm.foreignRows.epoch.Add(1)
+			}
 		}
-		return func() {
-			undo()
-			s.foreignRows.epoch.Add(1)
-		}
+		return changes
 	}
 }

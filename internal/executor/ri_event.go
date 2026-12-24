@@ -103,7 +103,7 @@ func partitionForeignKeys(ctx *Context, owner, stored *catalog.Table, fks []cata
 		var own []fkCheck
 		for _, fk := range t.ForeignKeys {
 			if !slices.ContainsFunc(fks, func(o catalog.ForeignKey) bool {
-				return o.RefOID == fk.RefOID && strings.EqualFold(o.RefTable, fk.RefTable) && slices.EqualFunc(o.Columns, fk.Columns, strings.EqualFold) &&
+				return o.RefOID == fk.RefOID && o.RefTable == fk.RefTable && slices.Equal(o.Columns, fk.Columns) &&
 					o.NotEnforced == fk.NotEnforced && o.Deferrable == fk.Deferrable && o.InitiallyDeferred == fk.InitiallyDeferred
 			}) {
 				own = append(own, fkCheck{table: t, fk: fk})
@@ -148,7 +148,7 @@ func parentForeignKeys(ctx *Context, tbl *catalog.Table) []catalog.ForeignKey {
 
 func hasForeignKeyLike(fks []catalog.ForeignKey, like catalog.ForeignKey) bool {
 	return slices.ContainsFunc(fks, func(fk catalog.ForeignKey) bool {
-		return fk.RefOID == like.RefOID && strings.EqualFold(fk.RefTable, like.RefTable) && slices.EqualFunc(fk.Columns, like.Columns, strings.EqualFold)
+		return fk.RefOID == like.RefOID && fk.RefTable == like.RefTable && slices.Equal(fk.Columns, like.Columns)
 	})
 }
 
@@ -425,6 +425,9 @@ func (r *fkReference) action() parser.FKAction {
 
 func (r *fkReference) act(ctx *Context) error {
 	defer ctx.beginRIQuery(true)()
+	if err := r.waitForAttach(ctx); err != nil {
+		return err
+	}
 	switch r.action() {
 	case parser.FKActionCascade:
 		if r.now != nil {
@@ -448,6 +451,51 @@ func (r *fkReference) act(ctx *Context) error {
 		}
 	}
 	return r.assertUnreferenced(ctx, true)
+}
+
+// waitForAttach waits for a transaction that is attaching a partition to the
+// referencing table if the partition refers to the row: PostgreSQL's holds the
+// row FOR KEY SHARE. The answer is errAttachEnded then. fk-partitioned-1.
+func (r *fkReference) waitForAttach(ctx *Context) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.TxnMgr == nil {
+		return nil
+	}
+	for _, a := range im.Attaches() {
+		xid := storage.TransactionID(a.XID)
+		if ctx.isOwnXID(xid) || !ctx.TxnMgr.IsXIDActive(xid) {
+			continue
+		}
+		to, _ := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx))
+		for to != nil && to.OID != r.child.OID {
+			to = partitionParentTable(im, to)
+		}
+		if to == nil {
+			continue
+		}
+		part, ok := im.LookupTableByOID(a.ChildOID, ctxSeqDBOid(ctx))
+		if !ok {
+			continue
+		}
+		for _, t := range append([]*catalog.Table{part}, foreignKeyPartitions(im, part, snapDetachEpoch(ctx))...) {
+			if t.PartitionMethod != "" {
+				continue
+			}
+			found, err := lockMatchingRowOf(ctx, t, r.fk.Columns, r.vals)
+			if err != nil {
+				return err
+			}
+			if !found {
+				continue
+			}
+			if err := waitForXact(ctx, xid); err != nil {
+				return err
+			}
+			ctx.riSnapshot()
+			return errAttachEnded
+		}
+	}
+	return nil
 }
 
 // setChildren is ri_set for SET NULL and SET DEFAULT, and RI_FKey_cascade_upd.
@@ -543,18 +591,6 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	found, err := lockMatchingRow(ctx, r.child, partitions, r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err
-	}
-	// A transaction that attaches the child as a partition has copied the
-	// constraint to it. When it commits, the parent's is the one to report.
-	// fk-partitioned-1.
-	if axid, ok := im.PendingAttachXID(r.child.OID); ok && r.ordinal > 0 {
-		if xid := storage.TransactionID(axid); !ctx.isOwnXID(xid) && ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(xid) {
-			if err := waitForXact(ctx, xid); err != nil {
-				return err
-			}
-			ctx.riSnapshot()
-			return errAttachEnded
-		}
 	}
 	name := fkConstraintName(r.child, r.fk)
 	if r.ordinal > 0 {

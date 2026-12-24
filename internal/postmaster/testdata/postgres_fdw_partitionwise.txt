@@ -179,6 +179,132 @@ SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND
   s2: SELECT id, qty FROM r.i2 WHERE ((line = 1))
   = (3,3,o3)|4
   = (17,3,o17)|3
+# partitions that a value of the execution leaves out are not asked
+SELECT id, note FROM o WHERE id = (SELECT max(line) + 149 FROM i3)
+  s2: SELECT note, id FROM r.o2 WHERE ((id = $1::integer)) [$1 = '150']
+  = 150|o150
+SELECT id, note FROM o WHERE id IN ((SELECT max(line) + 149 FROM i3), 205) ORDER BY id
+  s2: SELECT note, id FROM r.o2 WHERE ((id = ANY (ARRAY[$1::integer, 205])))
+  = 150|o150
+  = 205|o205
+SELECT x.* FROM (VALUES (5), (205)) v (n), LATERAL (SELECT * FROM o WHERE o.id = v.n OFFSET 0) x
+  s1: SELECT id, cust, note FROM r.o1 WHERE ((id = $1::integer)) [$1 = '5']
+  = 5|5|o5
+  = 205|2|o205
+# the only partition that is left has its columns in another order
+SELECT * FROM o WHERE id = 101
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 101))
+  = 101|3|o101
+SELECT o, o.tableoid::regclass, i.line FROM o LEFT JOIN i USING (id) WHERE id = 102
+  s2: SELECT id, line FROM r.i2 WHERE ((id = 102))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 102))
+  = (102,4,o102)|o2|1
+  = (102,4,o102)|o2|2
+SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDATE OF o
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 102)) AND ((line = 2))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 102)) FOR UPDATE
+  = 102|4|o102|4
+SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'
+  s2: SELECT note, id FROM r.o2 WHERE ((id = 105))
+  s2: SELECT r#1.note, r#1.id, r#2.cust FROM (r.o2 r#1 INNER JOIN r.o2 r#2 ON (((r#2.id = 105)) AND ((r#1.id = 105)) AND ((r#1.note = 'o105'))))
+  = o105|0|o105
+SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1
+  s2: SELECT note, cust FROM r.o2 WHERE ((id > 100)) AND ((id < 120))
+  = 0|3|o119
+  = 1|2|o113
+  = 2|2|o114
+  = 3|3|o115
+  = 4|3|o116
+  = 5|3|o117
+  = 6|3|o118
+UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
+  = 103|5|xo103
+  s2: UPDATE r.o2 SET note = ('x' || note) WHERE ((id = 103)) RETURNING note, id, cust
+UPDATE o SET cust = o.cust + i.qty, note = i.line || o.note FROM i WHERE o.id = 106 AND i.id = o.id AND i.line = 1 RETURNING o.*, i.qty
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 106)) AND ((line = 1))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 106)) FOR UPDATE
+  = 106|3|1o106|2
+  s2: UPDATE r.o2 SET note = $2, cust = $3 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,7)', $2 = '1o106', $3 = '3']
+  s2: DEALLOCATE pgsql_fdw_prep_1
+UPDATE o SET note = b.note || o.cust FROM o b WHERE o.id = 107 AND b.id = o.id RETURNING o, b
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 107))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 107)) FOR UPDATE
+  = (107,2,o1072)|(107,2,o107)
+  s2: UPDATE r.o2 SET note = $2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,8)', $2 = 'o1072']
+  s2: DEALLOCATE pgsql_fdw_prep_2
+DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
+  s2: SELECT id FROM r.o2 WHERE ((id = 104)) FOR UPDATE
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 104))
+  = (104,6,o104)
+  s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
+  s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
+  s2: DEALLOCATE pgsql_fdw_prep_3
+SELECT * FROM o WHERE id IN (103, 104)
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = ANY ('{103,104}'::integer[])))
+  = 103|5|xo103
+SELECT * FROM o WHERE id BETWEEN 105 AND 108 ORDER BY id
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id >= 105)) AND ((id <= 108))
+  = 105|0|o105
+  = 106|3|1o106
+  = 107|2|o1072
+  = 108|3|o108
+# a condition goes into a subquery that is joined
+SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
+  s1: SELECT id FROM r.i1 WHERE ((id = 7))
+  s1: SELECT id, note FROM r.o1 WHERE ((id = 7))
+  = o7|2
+# a parameter leaves one partition to change
+PREPARE u(int) AS UPDATE o SET cust = cust + 1 WHERE id = $1 RETURNING id, cust
+PREPARE d(int) AS DELETE FROM i WHERE id = $1 AND line = 2 RETURNING *
+PREPARE uj(int) AS UPDATE o SET cust = i.line FROM i WHERE o.id = $1 AND i.id = o.id AND i.line = 1 RETURNING o.id, o.cust
+EXECUTE u(8)
+  = 8|2
+  s1: UPDATE r.o1 SET cust = (cust + 1) WHERE ((id = 8)) RETURNING id, cust
+EXECUTE u(208)
+  = 208|6
+EXECUTE u(1000)
+EXECUTE d(109)
+  s2: DELETE FROM r.i2 WHERE ((id = 109)) AND ((line = 2)) RETURNING id, line, qty
+EXECUTE uj(13)
+  s1: SELECT id, cust, note FROM r.o1 WHERE ((id = 13)) FOR UPDATE
+  s1: SELECT id, line, qty FROM r.i1 WHERE ((id = 13)) AND ((line = 1))
+  = 13|1
+  s1: UPDATE r.o1 SET cust = $2 WHERE ctid = $1 RETURNING id, cust [$1 = '(0,13)', $2 = '1']
+  s1: DEALLOCATE pgsql_fdw_prep_4
+# PostgreSQL 18.3 crashes in a generic plan if the first partition is left out
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (COSTS OFF) EXECUTE u(8)
+  = Update on o
+  =   Foreign Update on o1 o_1
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Update on o1 o_1
+EXPLAIN (COSTS OFF) EXECUTE d(9)
+  = Delete on i
+  =   Foreign Delete on i1 i_1
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Delete on i1 i_1
+EXPLAIN (COSTS OFF) EXECUTE uj(12)
+  = Update on o
+  =   Foreign Update on o1 o_1
+  =   ->  Nested Loop
+  =         ->  Append
+  =               Subplans Removed: 2
+  =               ->  Foreign Scan on o1 o_1
+  =         ->  Materialize
+  =               ->  Append
+  =                     Subplans Removed: 2
+  =                     ->  Foreign Scan on i1 i_1
+RESET plan_cache_mode
+# a constant reaches the relation of EXISTS
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
+  s1: SELECT r#1.id FROM r.o1 r#1 WHERE ((r#1.id = 7)) AND EXISTS (SELECT NULL FROM r.i1 r#2 WHERE ((r#2.id = 7)))
+  = 7
+SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 8
+  s1: SELECT id FROM r.i1 WHERE ((id = 8))
+  s1: SELECT id FROM r.o1 WHERE ((id = 8))
+  = 8
 # * leaves the tableoid out
 SELECT * FROM o LEFT JOIN i ON o.id = i.id WHERE cust = 3 AND o.id < 30 ORDER BY o.id, line
   s1: SELECT r#1.id, r#1.cust, r#1.note, r#2.id, r#2.line, r#2.qty FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)))) WHERE ((r#1.id < 30)) AND ((r#1.cust = 3))
@@ -205,8 +331,59 @@ SELECT * FROM o FULL JOIN i ON o.id = i.id WHERE coalesce(cust, 3) = 3 AND coale
   = 66|3|o66|NULL|NULL|NULL
   = 73|3|o73|73|1|4
   = 80|3|o80|NULL|NULL|NULL
+# an outer join with a constant is not one of partitions, but both sides ask one
+SET plan_cache_mode = force_generic_plan
+PREPARE lj(int) AS SELECT o.note, i.qty FROM o LEFT JOIN i USING (id) WHERE id = $1 ORDER BY 2
+PREPARE aj(int) AS SELECT o.note FROM o WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id)
+EXPLAIN (COSTS OFF) EXECUTE lj(12)
+  = Sort
+  =   Sort Key: i.qty
+  =   ->  Nested Loop Left Join
+  =         ->  Append
+  =               Subplans Removed: 2
+  =               ->  Foreign Scan on o1 o_1
+  =         ->  Materialize
+  =               ->  Append
+  =                     Subplans Removed: 2
+  =                     ->  Foreign Scan on i1 i_1
+EXPLAIN (COSTS OFF) EXECUTE aj(12)
+  = Nested Loop Anti Join
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Scan on o1 o_1
+  =   ->  Materialize
+  =         ->  Append
+  =               Subplans Removed: 2
+  =               ->  Foreign Scan on i1 i_1
+EXECUTE lj(17)
+  s1: SELECT id, note FROM r.o1 WHERE ((id = $1::integer)) [$1 = '17']
+  s1: SELECT id, qty FROM r.i1 WHERE ((id = $1::integer)) [$1 = '17']
+  = o17|3
+  = o17|4
+EXECUTE lj(12)
+  s1: SELECT id, note FROM r.o1 WHERE ((id = $1::integer)) [$1 = '12']
+  s1: SELECT id, qty FROM r.i1 WHERE ((id = $1::integer)) [$1 = '12']
+  = o12|NULL
+EXECUTE aj(12)
+  s1: SELECT id FROM r.i1 WHERE ((id = $1::integer)) [$1 = '12']
+  s1: SELECT id, note FROM r.o1 WHERE ((id = $1::integer)) [$1 = '12']
+  = o12
+RESET plan_cache_mode
 # off
 SET enable_partitionwise_join = off
+# a simple subquery of JOIN USING takes the condition
+SET plan_cache_mode = force_generic_plan
+PREPARE sj(int) AS SELECT x.note, i.qty FROM (SELECT * FROM o) x JOIN i USING (id) WHERE id = $1
+EXPLAIN (COSTS OFF) EXECUTE sj(17)
+  = Nested Loop
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Scan on i1 i_1
+  =   ->  Materialize
+  =         ->  Append
+  =               Subplans Removed: 2
+  =               ->  Foreign Scan on o1 o_1
+RESET plan_cache_mode
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200
   = Hash Join
   =   Hash Cond: (i.id = o.id)

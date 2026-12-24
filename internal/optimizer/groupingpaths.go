@@ -19,7 +19,6 @@ package optimizer
 // (`createAggPlan`, createplansimple.go).
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -611,7 +610,7 @@ func aggInputPGWidth(child Node, agg *Aggregate) int {
 	for _, c := range cols {
 		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
 		// average the same way.
-		if sw := int(stawidths[strings.ToLower(c.Name)]); sw > 0 {
+		if sw := int(stawidths[c.Name]); sw > 0 {
 			w += sw
 			continue
 		}

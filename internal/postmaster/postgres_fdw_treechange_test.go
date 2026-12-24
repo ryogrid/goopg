@@ -8,8 +8,7 @@ import (
 
 // fdwTreeChangeDiffers is like fdwScanDiffers.
 var fdwTreeChangeDiffers = differs(map[string][]string{
-	"ANALYZE has one transaction for all partitions": {`ANALYZE p`},
-	"refused before the scans start":                 {`UPDATE p SET n = 1 WHERE CURRENT OF c`},
+	"refused before the scans start": {`UPDATE p SET n = 1 WHERE CURRENT OF c`},
 })
 
 // TestPostgresFdwTreeChange runs UPDATE and DELETE of partitioned and inherited

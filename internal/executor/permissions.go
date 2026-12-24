@@ -223,7 +223,7 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	if p.Select && !relation('r') {
 		sel := []privWant{{letter: 'r'}}
 		for _, name := range p.SystemColumns {
-			if !attribute(sel, systemAttNums[strings.ToLower(name)]) {
+			if !attribute(sel, systemAttNums[name]) {
 				return false
 			}
 		}
