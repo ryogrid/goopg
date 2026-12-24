@@ -11765,6 +11765,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalMathCall(x, slot, ctx)
 	}
 	switch name {
+	case optimizer.TupleHeaderFuncName:
+		return headerColumn(x, slot, ctx)
 	case optimizer.FieldSelectFuncName:
 		return evalFieldSelect(x, slot, ctx)
 	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":

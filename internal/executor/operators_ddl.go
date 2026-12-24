@@ -8159,6 +8159,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
 		return merr
 	}
+	if err := rejectSystemColumnsInIndex(s); err != nil {
+		return err
+	}
 	name := s.Name
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, indexNameColumns(s.Columns, s.ColExprs), s.IncludeColumns, "idx")
@@ -19436,6 +19439,9 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkTriggerAllowed(tbl, s); err != nil {
 		return err
 	}
+	if err := checkTriggerWhenSystemColumns(s); err != nil {
+		return err
+	}
 	rows := exprScope{construct: "WHEN", tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}
 	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, rows, "this trigger")
 	if err != nil {
@@ -23648,6 +23654,9 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 		tbl, ok := o.lookupTableWithSearch(s.FromTable)
 		if ok {
 			tableOID = tbl.OID
+		}
+		if slices.ContainsFunc(s.Columns, isSystemColumn) {
+			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
 		}
 	}
 	schema := s.Name.Schema

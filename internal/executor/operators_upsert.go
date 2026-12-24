@@ -1419,6 +1419,9 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		return err
 	}
 	o.retTID, o.hasRetTID = newPtr, true
+	if err := o.lockNewVersion(rel, newPtr); err != nil {
+		return err
+	}
 	// Link the old tuple to the new version via t_ctid so a concurrent locker
 	// (e.g. FOR KEY SHARE on a key-UPDATE conflict) that waits on the old
 	// tuple's xmax can follow the ctid chain to the live successor instead of
@@ -1455,6 +1458,28 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return err
 		}
 	}
+	return nil
+}
+
+// lockNewVersion gives the new version of a conflicting row the lock of this
+// transaction: heap_update carries on the one that ExecOnConflictLockRow took.
+// `RETURNING xmax = 0` tells an inserted row from an updated one by it.
+func (o *upsertOp) lockNewVersion(rel storage.RelFileNode, ptr storage.ItemPointer) error {
+	buf, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
+	}
+	defer o.ctx.Pool.Unpin(buf)
+	buf.Lock()
+	defer buf.Unlock()
+	t, err := storage.PageGetHeapTupleNoCopy(buf.Page(), ptr.Offset)
+	if err != nil || t.Header.Xmax != storage.InvalidTransactionID {
+		return err // other lockers are there, with this one
+	}
+	if err := storage.PageSetHeapTupleLockOnly(buf.Page(), ptr.Offset, effectiveWriterXID(o.ctx), storage.HeapXmaxKeyShrLock); err != nil {
+		return err
+	}
+	o.ctx.Pool.MarkDirtyHint(buf) // a lock has no meaning after a crash
 	return nil
 }
 

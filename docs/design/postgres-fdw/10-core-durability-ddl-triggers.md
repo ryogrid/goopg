@@ -325,6 +325,10 @@ Change: always add all columns, typed NULLs without a row; also for statement tr
 Values as `heap_getsysattr` (access/common/heaptuple.c): xmin and xmax raw (also multixact), cmin and cmax the raw command id. Index-only scans are not possible with them; `heapSystemColumnNames` (`pathindexonly.go:176`) has the list. NULL on the nullable side, by the mechanism that P16-6 makes for `tableoid`. RETURNING reads the new version's header.
 Also refuse them as column names (42701 `column name "xmin" conflicts with a system column name`).
 
+**As built.** Scans append only `ctid` and `tableoid`, as before. `xmin`, `xmax`, `cmin` and `cmax` are the internal function `__goopg_tuple_header(tableoid, ctid)`, which reads the header of that version again (`optimizer/ctidcolumn.go`, `executor/header_column.go`).
+So joins, locks and rechecks carry nothing new, and a statement without them pays nothing; one that reads them pins the page once more for each row and column. INSERT ... ON CONFLICT DO UPDATE locks the new version as PostgreSQL does, so that `xmax = 0` tells an inserted row from an updated one.
+Differences that stay: every statement counts as a command id; `DISTINCT ON (cmin)` is refused; the catalogs that goopg makes up in memory have no `xmin` (0A000); a pushed join computes the header columns locally; WHEN of a trigger knows only `tableoid`.
+
 **RETURNING WITH.** `grammar/pg_grammar.y:4088`: add `returning_with_clause`, `returning_options`, `returning_option_kind` (gram.y:12377). `resolveReturning` (`optimizer/returning_oldnew.go:30`) has the names `old` and `new` built in; pass them from the parse node. `transformReturningClause` (analyze.c:2645):
 42601 `OLD cannot be specified multiple times`; 42712 for a name that is in use; if renamed, `old.x` is a missing FROM entry (42P01). If a table is called `old`, the default name is not added. INSERT, UPDATE, DELETE, MERGE and ON CONFLICT share the rule.
 As built, RETURNING of MERGE also sees the columns of the source relation, which come first in `*`; without them the names of the WITH clause could not be checked against it.

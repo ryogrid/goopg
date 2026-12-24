@@ -810,13 +810,19 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 	}
 	switch x := e.(type) {
 	case *parser.ColumnRef:
-		dst[x.Column] = true
-		// M0146-0005bq-b: which relation the name was read FROM, as far as
-		// the text says — see neededQualKey.
-		if x.Table == "" {
-			dst[neededUnqualKey(x.Column)] = true
-		} else {
-			dst[neededQualKey(x.Table, x.Column)] = true
+		names := []string{x.Column}
+		if catalog.IsHeaderColumn(x.Column) {
+			names = append(names, "ctid", "tableoid") // what it is read by
+		}
+		for _, name := range names {
+			dst[name] = true
+			// M0146-0005bq-b: which relation the name was read FROM, as far as
+			// the text says — see neededQualKey.
+			if x.Table == "" {
+				dst[neededUnqualKey(name)] = true
+			} else {
+				dst[neededQualKey(x.Table, name)] = true
+			}
 		}
 		return true
 

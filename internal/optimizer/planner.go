@@ -5245,7 +5245,7 @@ func groupedJoinSystemColumns(b rangeBinding, scope *rtableScope) []string {
 		return nil
 	}
 	var names []string
-	if scope.foreignCtidWants(b.alias, b.table.Name) {
+	if scope.ctidWants(b.alias, b.table.Name, b.table.ForeignServerName == "") {
 		names = append(names, "ctid")
 	}
 	if scope.tableoidWants(b.alias, b.table.Name) {
@@ -5583,10 +5583,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
-				if fs, ok := leafNode.(*ForeignScan); ok && scope.foreignCtidWants(alias, leaf.Name) {
-					fs.addCtidColumn(sourceIdx)
-					b.ctidColIdx = len(tbl.Columns)
-				}
+				leafNode = scope.addCtid(leafNode, &b, alias, rv.Pos())
 				if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 					leafNode = addTableoidColumn(leafNode, &b, sourceIdx, rv.Pos())
 				}
@@ -5624,6 +5621,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// member (M0148-0001c3a8c) — so its RTID is allocated here
 				// in that position and kept on the appendrel.
 				var subpartRTIDs map[uint32]int32
+				memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 				for _, leaf := range leaves {
 					if len(leaves) > 1 {
 						var chain []*catalog.Table
@@ -5669,6 +5667,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 							return nil, rangeBinding{}, err
 						}
 					}
+					if memberCtid {
+						leafNode = wrapWithCtid(leafNode, sourceIdx, rv.Pos())
+					}
 					wrapped := wrapWithTableoid(leafNode, leaf.OID, sourceIdx, rv.Pos())
 					if root == nil {
 						root = wrapped
@@ -5692,7 +5693,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					top.partitioned = partitioned
 				}
 				if root != nil {
-					b.tableOidColIdx = len(b.table.Columns)
+					b.setMemberColumns(memberCtid)
 					ctx.schema = root.Output()
 					return root, b, nil
 				}
@@ -5723,6 +5724,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			}
 			single := len(members) == 1
 			var root Node
+			memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 			for _, m := range members {
 				m = readThrough(tbl, m)
 				// Use the child's own physical schema for the SeqScan so that
@@ -5754,10 +5756,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if m != tbl {
 						b.singleLeafOID = m.OID
 					}
-					if fs, ok := n.(*ForeignScan); ok && scope.foreignCtidWants(memberAlias, m.Name) {
-						fs.addCtidColumn(sourceIdx)
-						b.ctidColIdx = len(tbl.Columns)
-					}
+					n = scope.addCtid(n, &b, memberAlias, rv.Pos())
 					if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 						n = addTableoidColumn(n, &b, sourceIdx, rv.Pos())
 					}
@@ -5776,6 +5775,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 						return nil, rangeBinding{}, err
 					}
 				}
+				if memberCtid {
+					n = wrapWithCtid(n, sourceIdx, rv.Pos())
+				}
 				// Wrap with tableoid so each row carries the correct leaf OID.
 				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
 				if root == nil {
@@ -5789,7 +5791,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				top.AppendRelName = memberAlias
 				top.partitioned = inherited
 			}
-			b.tableOidColIdx = len(b.table.Columns)
+			b.setMemberColumns(memberCtid)
 			ctx.schema = root.Output()
 			return root, b, nil
 		}
@@ -5805,20 +5807,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
-		if fs := node.(*ForeignScan); scope.foreignCtidWants(rv.Alias, tbl.Name) {
-			fs.addCtidColumn(sourceIdx)
-			b.ctidColIdx = len(b.table.Columns)
-		}
+		node = scope.addCtid(node, &b, ref, rv.Pos())
 		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
 		}
 		return node, b, nil
 	}
 	var node Node = scan
-	if scope != nil && scope.ctid.wants(ref) && bindingIsRelation(b) {
-		// M0146-0238: the scan carries its ctid as a column (ctidcolumn.go).
-		b.ctidColIdx = len(b.table.Columns)
-		node = wrapWithCtid(scan, sourceIdx, rv.Pos())
+	if bindingIsRelation(b) {
+		node = scope.addCtid(scan, &b, ref, rv.Pos())
 	}
 	if nullable && bindingIsRelation(b) && scope.tableoidWants(rv.Alias, tbl.Name) {
 		node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
@@ -16866,8 +16863,8 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			if err != nil {
 				return nil, err
 			}
-			if at := readsCtid(cond, condCtx); at != nil {
-				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: "cannot use system column \"ctid\" in MERGE WHEN condition"}
+			if at, name := readsRowHeader(cond, condCtx); at != nil {
+				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: fmt.Sprintf("cannot use system column %q in MERGE WHEN condition", name)}
 			}
 			pc.Condition = cond
 		}
@@ -21038,15 +21035,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		if e, err := b.viewColumnNamed(x.Column, ctx, level); e != nil || err != nil {
 			return e, e != nil, err
 		}
-		// `<rel>.tableoid` system-column resolution. M0100-0005y.
-		if strings.EqualFold(x.Column, "tableoid") && bindingIsRelation(b) {
-			return resolveTableoidForBinding(b, level, x.Pos()), true, nil
-		}
-		// `<rel>.ctid` system-column resolution. M0097-0038; only a
-		// relation has one, read from its ctid column when the scan
-		// carries it (M0146-0238).
-		if strings.EqualFold(x.Column, "ctid") && bindingIsRelation(b) {
-			return resolveCtidForBinding(b, level, x.Pos()), true, nil
+		if _, is := catalog.SystemColumnType(x.Column); is && bindingIsRelation(b) {
+			e, err := resolveSystemColumn(x.Column, b, level, x.Pos())
+			return e, err == nil, err
 		}
 		// The qualifier matched a binding at this level but the
 		// column didn't — that's a hard error (no point walking
@@ -21124,11 +21115,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		}
 		found = refs[0]
 	}
-	// Unqualified `tableoid` system-column resolution. PG raises
-	// "column reference is ambiguous" when more than one binding
-	// could supply it; for a single-binding scope it resolves to
-	// that binding's `tableoid`. M0100-0005y.
-	if found == nil && strings.EqualFold(x.Column, "tableoid") {
+	// An unqualified system column is ambiguous if more than one relation could
+	// supply it.
+	if _, is := catalog.SystemColumnType(x.Column); found == nil && is {
 		var matchB *rangeBinding
 		for i := range ctx.bindings {
 			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
@@ -21140,23 +21129,8 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			matchB = &ctx.bindings[i]
 		}
 		if matchB != nil {
-			return resolveTableoidForBinding(*matchB, level, x.Pos()), true, nil
-		}
-	}
-	// Unqualified `ctid` system-column resolution. M0097-0038.
-	if found == nil && strings.EqualFold(x.Column, "ctid") {
-		var matchB *rangeBinding
-		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
-				continue
-			}
-			if matchB != nil {
-				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
-			}
-			matchB = &ctx.bindings[i]
-		}
-		if matchB != nil {
-			return resolveCtidForBinding(*matchB, level, x.Pos()), true, nil
+			e, err := resolveSystemColumn(x.Column, *matchB, level, x.Pos())
+			return e, err == nil, err
 		}
 	}
 	if found != nil {

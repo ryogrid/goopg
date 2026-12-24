@@ -721,16 +721,14 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 			// RHS via planSelectWithParent / resolveExpr.
 			for _, colName := range assign.Columns {
 				if _, ok := lookupColumn(tbl, colName); !ok {
-					return analyzeError(assign.Pos(), "42703",
-						fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name))
+					return unknownTargetColumn(assign.Pos(), colName, tbl)
 				}
 			}
 			continue
 		}
 		col, ok := lookupColumn(tbl, assign.Column)
 		if !ok {
-			return analyzeError(assign.Pos(), "42703",
-				fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
+			return unknownTargetColumn(assign.Pos(), assign.Column, tbl)
 		}
 		typ, err := analyzeExpr(assign.Expr, ctx)
 		if err != nil {
@@ -781,7 +779,7 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 			// Validate each target column and analyse the RHS expression.
 			for _, colName := range assign.Columns {
 				if _, ok := lookupColumn(tbl, colName); !ok {
-					return analyzeError(assign.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name))
+					return unknownTargetColumn(assign.Pos(), colName, tbl)
 				}
 			}
 			if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
@@ -791,7 +789,7 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 		}
 		col, ok := lookupColumn(tbl, assign.Column)
 		if !ok {
-			return analyzeError(assign.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
+			return unknownTargetColumn(assign.Pos(), assign.Column, tbl)
 		}
 		typ, err := analyzeExpr(assign.Expr, ctx)
 		if err != nil {
@@ -2320,7 +2318,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			// columns, not a subquery, function or CTE, nor the `excluded`
 			// pseudo-table (qualifiedOnly), which is not a stored tuple.
 			// M0100-0005y, M0097-0038.
-			if t, is := systemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
+			if t, is := catalog.SystemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
 				return t, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
@@ -2386,7 +2384,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if found == nil {
 		// Unqualified system column: ambiguous if more than one relation of
 		// this level has it. M0100-0005y, M0097-0038.
-		if t, is := systemColumnType(x.Column); is {
+		if t, is := catalog.SystemColumnType(x.Column); is {
 			var match *scopeRel
 			for i := range ctx.rels {
 				if ctx.rels[i].qualifiedOnly || !scopeRelIsRelation(ctx.rels[i]) {
@@ -2406,15 +2404,13 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	return *found, true, nil
 }
 
-// systemColumnType is the type of the system columns that can be read.
-func systemColumnType(name string) (catalog.Type, bool) {
-	switch strings.ToLower(name) {
-	case "tableoid":
-		return catalog.Type{Name: "oid"}, true
-	case "ctid":
-		return catalog.Type{Name: "tid"}, true
+// unknownTargetColumn is the error for a column that UPDATE cannot assign to
+// (transformAssignedExpr).
+func unknownTargetColumn(pos int, name string, tbl *catalog.Table) *AnalyzeError {
+	if _, is := catalog.SystemColumnType(name); is && catalog.HasSystemColumns(tbl) {
+		return analyzeError(pos, "0A000", fmt.Sprintf("cannot assign to system column %q", name))
 	}
-	return catalog.Type{}, false
+	return analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 }
 
 // wholeRowTypeAt resolves an unqualified name as a whole-row reference to a

@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -63,32 +64,33 @@ func statementCtidNeed(s *parser.SelectStmt, pulled bool) *ctidNeed {
 		return nil
 	}
 	n := &ctidNeed{}
-	collectCtidRefs(reflect.ValueOf(s), "ctid", n, 0)
+	collectCtidRefs(reflect.ValueOf(s), "ctid", true, n, 0)
 	if !n.all && len(n.quals) == 0 {
 		return nil
 	}
 	return n
 }
 
-// collectCtidRefs records every reference to the system column col reachable from v — the
+// collectCtidRefs records every reference to the system column col, and with
+// header to those that are read from the tuple header, reachable from v — the
 // statement's own clauses, its sublinks (a correlated `t.ctid` inside one
 // names this level's t) and its FROM subqueries. A subquery's own reference
 // over-states the need, which costs only a wrapped scan.
-func collectCtidRefs(v reflect.Value, col string, n *ctidNeed, depth int) {
+func collectCtidRefs(v reflect.Value, col string, header bool, n *ctidNeed, depth int) {
 	if depth > 128 || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {
 	case reflect.Interface:
 		if !v.IsNil() {
-			collectCtidRefs(v.Elem(), col, n, depth+1)
+			collectCtidRefs(v.Elem(), col, header, n, depth+1)
 		}
 	case reflect.Ptr:
 		if v.IsNil() || !v.CanInterface() {
 			return
 		}
 		if cr, ok := v.Interface().(*parser.ColumnRef); ok {
-			if strings.EqualFold(cr.Column, col) {
+			if cr.Column == col || header && catalog.IsHeaderColumn(cr.Column) {
 				if cr.Table == "" {
 					n.all = true
 				} else {
@@ -100,21 +102,21 @@ func collectCtidRefs(v reflect.Value, col string, n *ctidNeed, depth int) {
 			}
 			return
 		}
-		collectCtidRefs(v.Elem(), col, n, depth+1)
+		collectCtidRefs(v.Elem(), col, header, n, depth+1)
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
 			if f := v.Field(i); f.CanInterface() {
-				collectCtidRefs(f, col, n, depth+1)
+				collectCtidRefs(f, col, header, n, depth+1)
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
-			collectCtidRefs(v.Index(i), col, n, depth+1)
+			collectCtidRefs(v.Index(i), col, header, n, depth+1)
 		}
 	case reflect.Map:
 		iter := v.MapRange()
 		for iter.Next() {
-			collectCtidRefs(iter.Value(), col, n, depth+1)
+			collectCtidRefs(iter.Value(), col, header, n, depth+1)
 		}
 	}
 }
@@ -201,34 +203,107 @@ func resolveCtidForBinding(b rangeBinding, level, pos int) Expr {
 	return &CTIDExpr{pos: pos}
 }
 
+// addCtid makes the ctid a column of the scan n of binding b, called ref in the
+// statement, if the statement needs it there.
+func (s *rtableScope) addCtid(n Node, b *rangeBinding, ref string, pos int) Node {
+	if s == nil {
+		return n
+	}
+	if fs, ok := n.(*ForeignScan); ok {
+		if s.foreignCtidWants(ref, "") {
+			b.ctidColIdx = len(b.table.Columns)
+			fs.addCtidColumn(b.sourceIdx)
+		}
+		return fs
+	}
+	if s.ctid.wants(ref) {
+		b.ctidColIdx = len(b.table.Columns)
+		return wrapWithCtid(n, b.sourceIdx, pos)
+	}
+	return n
+}
+
+// setMemberColumns notes the columns that the members of a tree append: the ctid
+// if the statement needs it as a column, and tableoid.
+func (b *rangeBinding) setMemberColumns(ctid bool) {
+	b.tableOidColIdx = len(b.table.Columns)
+	if ctid {
+		b.ctidColIdx = b.tableOidColIdx
+		b.tableOidColIdx++
+	}
+}
+
+// resolveSystemColumn is a reference to the system column of binding b.
+func resolveSystemColumn(name string, b rangeBinding, level, pos int) (Expr, error) {
+	switch name {
+	case "tableoid":
+		return resolveTableoidForBinding(b, level, pos), nil
+	case "ctid":
+		return resolveCtidForBinding(b, level, pos), nil
+	}
+	if b.table.Virtual {
+		return nil, &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("column %q of system catalog %q is not supported", name, b.table.Name)}
+	}
+	typ, _ := catalog.SystemColumnType(name)
+	e := &FuncCall{pos: pos, Name: TupleHeaderFuncName, SQLName: name, ReturnType: typ.Name, Args: []Expr{resolveTableoidForBinding(b, level, pos)}}
+	if b.table.ForeignServerName == "" {
+		e.Args = append(e.Args, resolveCtidForBinding(b, level, pos))
+	}
+	return e, nil
+}
+
+// TupleHeaderFuncName is the internal function for xmin, cmin, xmax and cmax: it
+// reads the column SQLName from the header of the row version Args[1] of the
+// table Args[0]. Reading by address makes a join or sort that passes the ctid on
+// enough. A foreign table has zeros there and no Args[1].
+const TupleHeaderFuncName = "__goopg_tuple_header"
+
+// HeaderColumn is the name of the column that a call of it reads.
+func HeaderColumn(e Expr) (string, bool) {
+	f, ok := e.(*FuncCall)
+	if !ok || f.Name != TupleHeaderFuncName {
+		return "", false
+	}
+	return f.SQLName, true
+}
+
 // CTIDIndex is the Index of an OuterColumnRef that reads the ctid the outer row
 // carries beside its columns (SelfItemPointerAttributeNumber).
 const CTIDIndex = -1
 
-// readsCtid is the first expression in e, outside of its sublinks, that is the
-// ctid of a relation of ctx.
-func readsCtid(e Expr, ctx *resolveContext) (found Expr) {
+// readsRowHeader is the first system column in e, outside of its sublinks, that
+// is not tableoid.
+func readsRowHeader(e Expr, ctx *resolveContext) (found Expr, name string) {
 	walkExprTree(e, func(x Expr) {
+		if h, ok := HeaderColumn(x); found == nil && ok {
+			found, name = x, h
+		}
 		is := func(b rangeBinding) bool {
 			c, ok := x.(*ColumnRef)
 			return ok && b.ctidColIdx > 0 && c.Index == b.offset+b.ctidColIdx
 		}
 		if _, own := x.(*CTIDExpr); found == nil && (own || slices.ContainsFunc(ctx.bindings, is)) {
-			found = x
+			found, name = x, "ctid"
 		}
 	})
-	return found
+	return found, name
 }
 
 // foreignCtidWants reports whether the statement reads ctid of a foreign table
 // with this alias or name. Such a scan always returns it as a column, also when
 // it is the only relation: the wrapper has to know before it plans the scan.
 func (s *rtableScope) foreignCtidWants(alias, name string) bool {
+	return s.ctidWants(alias, name, false)
+}
+
+// ctidWants reports whether the statement reads ctid of the relation, or with
+// header a column that is read by its ctid.
+func (s *rtableScope) ctidWants(alias, name string, header bool) bool {
 	if s == nil || s.ctidStmt == nil {
 		return false
 	}
 	n := &ctidNeed{}
-	collectCtidRefs(reflect.ValueOf(s.ctidStmt), "ctid", n, 0)
+	collectCtidRefs(reflect.ValueOf(s.ctidStmt), "ctid", header, n, 0)
 	if alias == "" {
 		alias = name
 	}
@@ -243,7 +318,7 @@ func (s *rtableScope) tableoidWants(alias, name string) bool {
 	}
 	if s.tableoidStmt != s.ctidStmt {
 		s.tableoidStmt, s.tableoid = s.ctidStmt, &ctidNeed{}
-		collectCtidRefs(reflect.ValueOf(s.ctidStmt), "tableoid", s.tableoid, 0)
+		collectCtidRefs(reflect.ValueOf(s.ctidStmt), "tableoid", true, s.tableoid, 0)
 	}
 	if alias == "" {
 		alias = name

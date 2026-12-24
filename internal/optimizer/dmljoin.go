@@ -31,7 +31,7 @@ func planJoinedItems(items []parser.RangeVar, bindings []rangeBinding, width int
 		if n := node.Output(); len(n) > len(out) {
 			out = n // it has system columns
 		}
-		if b.ctidColIdx == 0 && bindingIsRelation(b) && scope.foreignCtidWants(b.alias, b.table.Name) {
+		if b.ctidColIdx == 0 && bindingIsRelation(b) && scope.ctidWants(b.alias, b.table.Name, b.table.ForeignServerName == "") {
 			// The combined row has the identity of the target's row only.
 			b.ctidColIdx = len(out)
 			node = wrapWithCtid(node, source, rv.Pos())

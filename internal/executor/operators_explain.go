@@ -5952,6 +5952,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return base
 		}
+		if name, ok := optimizer.HeaderColumn(x); ok {
+			// Qualified as the ctid or tableoid is.
+			for _, a := range x.Args {
+				if ref, ok := a.(*optimizer.ColumnRef); ok {
+					return strings.TrimSuffix(formatExprQual(ref, reg, qualify), ref.Name) + name
+				}
+			}
+			return name
+		}
 		if x.SQLName != "" {
 			// An overload resolved to its variant (bit_length(bit) →
 			// bitlength) prints under its SQL name. M0149-0001h1a1.
