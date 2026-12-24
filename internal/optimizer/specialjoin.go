@@ -708,9 +708,13 @@ func sjiQualRelids(e parser.Expr, sc *sjiScope, item int) (RelSet, bool) {
 		return rs, true
 	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
 		*parser.NullConst, *parser.BooleanConst, *parser.ParamRef,
-		*parser.TypedStringLit, *parser.IntervalLit, *parser.DefaultMarker,
-		*parser.StarExpr:
+		*parser.TypedStringLit, *parser.IntervalLit, *parser.DefaultMarker:
 		return 0, true
+	case *parser.StarExpr:
+		if x.Table == "" {
+			return 0, true // count(*)
+		}
+		return sjiQualRelids(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"}, sc, item)
 	default:
 		return 0, false
 	}

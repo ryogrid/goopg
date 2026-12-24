@@ -4952,8 +4952,14 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// `a.q1` in `FROM a, x LEFT JOIN LATERAL (SELECT a.q1 ...)` to
 		// position 0 of x's row — x.q1. Chain them instead: the left side
 		// at level 1, the earlier items as its parent at level 2.
-		var joinLateralCtx *resolveContext
-		if j.Right.MayBeLateral() {
+		// The right side of a RIGHT or FULL JOIN cannot read the left one
+		// (checkLateralRefOK): it is run once, with the levels of the left side.
+		joinLateralCtx := lateralCtx
+		lateral := false
+		if !j.Right.MayBeLateral() {
+			joinLateralCtx = nil
+		} else if j.Type != parser.JoinRight && j.Type != parser.JoinFull {
+			lateral = true
 			chained := *leftCtx
 			if chained.parent = lateralCtx; lateralCtx == nil {
 				chained.parent = planParentOf(cat)
@@ -4977,7 +4983,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		lateral := joinLateralCtx != nil
 		if lateral {
 			rightNode, lateral = settleLateral(rightNode)
 		}
