@@ -226,22 +226,38 @@ func (n *ForeignScan) narrow(outer *foreignNeed) error {
 	}
 	scan := *c.Scan
 	scan.need, scan.outputs = need, nil
-	rel, path := *c.Rel, *n.path
-	path.Rel = &rel
-	again := *c
-	again.Scan, again.Rel = &scan, &rel
+	rel := newRelOptInfo(c.Rel.Relids, float64(scan.EstRelRows), tupleWidth(scan.schema))
+	rel.NCols, rel.baseLeaf, rel.baseOffset = len(scan.schema), c.Rel.baseLeaf, c.Rel.baseOffset
+	again := newFdwRelContext(c.Env.Cat, rel, &scan, c.Restrict)
+	again.search, again.Offset, again.QueryPathkeys, again.joined = c.search, c.Offset, c.QueryPathkeys, c.joined
 	again.setNeeded(c.Restrict)
-	if rel.Width == c.NeededWidth() {
-		rel.Width = again.NeededWidth()
+	rel.foreign = again
+	if err := again.setForeignSize(); err != nil {
+		return err
 	}
-	// The path stays, as the plan of the subquery can rely on its order. The
-	// conditions checked here are those of the first plan, in the filter above.
-	planned, _, err := again.plan(&path)
+	if err := again.setForeignPathlist(); err != nil {
+		return err
+	}
+	// The plan of the subquery can rely on the order of the first path.
+	var path *Path
+	for _, p := range rel.Pathlist {
+		if p.RequiredOuter == 0 && pathkeysContainedIn(p.Pathkeys, n.path.Pathkeys) && (path == nil || p.Cost.Total < path.Cost.Total) {
+			path = p
+		}
+	}
+	if path == nil {
+		return nil
+	}
+	// The conditions checked here are those of the first plan, in the filter above.
+	planned, _, err := again.plan(path)
 	if err != nil {
 		return err
 	}
-	stampPlanCost(planned, &path)
+	stampPlanCost(planned, path)
 	planned.searchedTree = n.searchedTree
+	if planned.searchRel == c.Rel {
+		planned.searchRel = rel // the joins above take their estimates from it
+	}
 	*n = *planned
 	return nil
 }
