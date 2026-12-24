@@ -811,6 +811,16 @@ type CastExpr struct {
 	// Column is set on the coercion of an assigned value to the length or
 	// precision of this column's type: one that is too long is an error.
 	Column *catalog.Column
+	// Compared marks a cast of an operand to the type in which it is compared.
+	// A date or timestamp beyond the range of that type is no error then, but
+	// infinitely late or early (timestamp2timestamptz_opt_overflow).
+	Compared bool
+}
+
+func (e *CastExpr) withOperand(operand Expr) *CastExpr {
+	c := *e
+	c.Operand = operand
+	return &c
 }
 
 func (e *CastExpr) Pos() int { return e.pos }

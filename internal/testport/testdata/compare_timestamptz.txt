@@ -41,3 +41,5 @@ ERROR:  new row for relation "ck" violates check constraint "ck_tz_check"
 DETAIL:  Failing row contains (2019-12-31 23:59:00+09).
 truetrue
 13
+t|f|t|t
+ERROR:  date out of range for timestamp

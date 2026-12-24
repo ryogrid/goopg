@@ -68,7 +68,7 @@ func asOperandType(e Expr, from, to string) Expr {
 	if c, ok := e.(*NumericConst); ok && len(c.Value) <= 15 {
 		return e
 	}
-	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Compared: true}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation

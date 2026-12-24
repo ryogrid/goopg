@@ -47,3 +47,6 @@ create function f(a timestamptz, b timestamp) returns text language plpgsql as $
 select f('2020-01-01', '2020-01-01');
 prepare p1(date) as select count(*) from t1 where tz >= $1;
 execute p1('2020-01-03');
+-- dates that no timestamptz has
+select '2202020-10-05'::date > '2020-10-05'::timestamptz, '2202020-10-05'::date = now(), '4714-11-24 BC'::date < '2020-10-05'::timestamptz, 'infinity'::date > now();
+select '2202020-10-05'::date::timestamptz;

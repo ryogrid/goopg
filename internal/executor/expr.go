@@ -20685,6 +20685,11 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		return NewStringDatum(text), err
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
+	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
+		d := NewTimestampInfinity(v.Int > 0)
+		d.TimeSub = TimeSubTimestampTZ
+		return d, nil
+	}
 	if err != nil {
 		// What fails while the statement runs has no position; a cast that does
 		// not exist fails before. An implicit cast has the position of a literal
