@@ -220,16 +220,34 @@ SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cus
 UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
   = 103|5|xo103
   s2: UPDATE r.o2 SET note = ('x' || note) WHERE ((id = 103)) RETURNING note, id, cust
+UPDATE o SET cust = o.cust + i.qty, note = i.line || o.note FROM i WHERE o.id = 106 AND i.id = o.id AND i.line = 1 RETURNING o.*, i.qty
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 106)) AND ((line = 1))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 106)) FOR UPDATE
+  = 106|3|1o106|2
+  s2: UPDATE r.o2 SET note = $2, cust = $3 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,7)', $2 = '1o106', $3 = '3']
+  s2: DEALLOCATE pgsql_fdw_prep_1
+UPDATE o SET note = b.note || o.cust FROM o b WHERE o.id = 107 AND b.id = o.id RETURNING o, b
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 107))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 107)) FOR UPDATE
+  = (107,2,o1072)|(107,2,o107)
+  s2: UPDATE r.o2 SET note = $2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,8)', $2 = 'o1072']
+  s2: DEALLOCATE pgsql_fdw_prep_2
 DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
   s2: SELECT id FROM r.o2 WHERE ((id = 104)) FOR UPDATE
   s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 104))
   = (104,6,o104)
   s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
   s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
-  s2: DEALLOCATE pgsql_fdw_prep_1
+  s2: DEALLOCATE pgsql_fdw_prep_3
 SELECT * FROM o WHERE id IN (103, 104)
   s2: SELECT note, id, cust FROM r.o2 WHERE ((id = ANY ('{103,104}'::integer[])))
   = 103|5|xo103
+SELECT * FROM o WHERE id BETWEEN 105 AND 108 ORDER BY id
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id >= 105)) AND ((id <= 108))
+  = 105|0|o105
+  = 106|3|1o106
+  = 107|2|o1072
+  = 108|3|o108
 # a condition goes into a subquery that is joined
 SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
   s1: SELECT id FROM r.i1 WHERE ((id = 7))

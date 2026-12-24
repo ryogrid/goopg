@@ -3509,7 +3509,7 @@ alter_domain_action:
    ========================================================================= */
 
 copy_stmt:
-		COPY qualified_name opt_copy_cols copy_dir copy_endpoint opt_copy_opts
+		COPY qualified_name opt_copy_cols copy_dir copy_endpoint opt_copy_opts where_clause
 			{
 				st := NewCopyStmt($<p>1)
 				st.Table, st.Columns = objectNameFromQn($2), $3
@@ -3521,7 +3521,10 @@ copy_stmt:
 				   raises the same two messages. */
 				checkCopyEndpointDir(yylex, st.Direction, ep, $<p>5)
 				st.Endpoint, st.Filename = ep.kind, ep.name
-				st.Options = $6
+				st.Options, st.Where = $6, $7
+				if st.Where != nil && st.Direction == CopyTo {
+					raiseErr(yylex, &SyntaxError{Pos: $<p>7, Raw: true, Message: "WHERE clause not allowed with COPY TO"})
+				}
 				$$ = st
 			}
 	/* A query source is TO-only; legacy answers a FROM with a bare syntax

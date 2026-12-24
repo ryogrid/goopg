@@ -47,8 +47,11 @@ SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDAT
 SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'
 SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1
 UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
+UPDATE o SET cust = o.cust + i.qty, note = i.line || o.note FROM i WHERE o.id = 106 AND i.id = o.id AND i.line = 1 RETURNING o.*, i.qty
+UPDATE o SET note = b.note || o.cust FROM o b WHERE o.id = 107 AND b.id = o.id RETURNING o, b
 DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
 SELECT * FROM o WHERE id IN (103, 104)
+SELECT * FROM o WHERE id BETWEEN 105 AND 108 ORDER BY id
 # a condition goes into a subquery that is joined
 SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
 # a constant reaches the relation of EXISTS

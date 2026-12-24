@@ -4,8 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -126,11 +124,8 @@ func TestVacuumSecondHeapPassKeepsIndexesExact(t *testing.T) {
 	}
 }
 
-// TestAutovacuumSequenceCleansIndexesAndFreesItems pins the autovacuum path
-// (M0145-0008v): the launcher's sequence — heap pass, VacuumRelationIndexes,
-// VacuumDeadItems — leaves no LP_DEAD item on a capable cluster and keeps the
-// index exact, exactly like manual VACUUM. VacuumRelationIndexes resolves the
-// table's own catalog namespace; a table it cannot confirm answers false.
+// An autovacuum worker removes the index entries and frees the items like VACUUM,
+// and nothing is left for a second one.
 func TestAutovacuumSequenceCleansIndexesAndFreesItems(t *testing.T) {
 	storage.SetHeapLinePointerLifecycle(true)
 	defer storage.SetHeapLinePointerLifecycle(false)
@@ -146,33 +141,38 @@ func TestAutovacuumSequenceCleansIndexesAndFreesItems(t *testing.T) {
 		runSQL(t, ctx, s)
 	}
 	commitTx(t, ctx)
-	beginTx(t, ctx)
-
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "avt"})
-	rel := ctx.Catalog.RelFileNode(tbl)
-	release, ok := vacuum.TryLockRelationForVacuum(rel)
-	if !ok {
-		t.Fatal("relation VACUUM gate unexpectedly held")
+	entries := func() (n int) {
+		idx := ctx.Catalog.IndexesOnTable(tbl)[0]
+		tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = tree.RangeScan(nil, nil, func([]byte, storage.ItemPointer) (bool, error) { n++; return true, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	stats, err := vacuum.VacuumWithOptions(ctx.Pool, ctx.TxnMgr, rel, vacuum.VacuumOptions{})
-	if err != nil || len(stats.DeadTIDs) == 0 {
-		release()
-		t.Fatalf("heap pass: %d dead TIDs, %v", len(stats.DeadTIDs), err)
+	if n := entries(); n != 1500 {
+		t.Fatalf("%d index entries before", n)
 	}
-	if !VacuumRelationIndexes(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, stats.DeadTIDs) {
-		release()
-		t.Fatal("VacuumRelationIndexes did not report the btree-only table clean")
+	did := runAutovacuum(t, ctx)
+	if len(did) != 1 || did[0] != "autovacuum: VACUUM ANALYZE public.avt" {
+		t.Fatalf("the worker did %q", did)
 	}
-	if n, err := vacuum.VacuumDeadItems(ctx.Pool, rel, stats.DeadTIDs, vacuum.Visibility{}); err != nil || n != len(stats.DeadTIDs) {
-		release()
-		t.Fatalf("second pass freed %d of %d (%v)", n, len(stats.DeadTIDs), err)
+	if did := runAutovacuum(t, ctx); len(did) != 0 {
+		t.Errorf("a second worker did %q", did)
 	}
-	release()
+	if n := entries(); n != 1125 {
+		t.Errorf("%d index entries after, want 1125", n)
+	}
+	if st := tbl.Stats; st.RowCount != 1125 || len(st.Columns) != 2 {
+		t.Errorf("statistics %+v", st)
+	}
+	beginTx(t, ctx)
 	if dead, _ := countHeapLPDead(t, ctx, "avt"); dead != 0 {
 		t.Fatalf("%d LP_DEAD items left", dead)
-	}
-	if VacuumRelationIndexes(ctx.Pool, ctx.TxnMgr, ctx.Catalog, &catalog.Table{OID: tbl.OID, Name: "impostor"}, stats.DeadTIDs) {
-		t.Fatal("a table the catalog cannot confirm by identity must not be reported clean")
 	}
 	runSQL(t, ctx, "INSERT INTO avt SELECT g, 'new-' || g FROM generate_series(5000, 5400) g")
 	got := sortedRowValues(t, ctx, "SELECT id, v FROM avt WHERE id BETWEEN 30 AND 60")

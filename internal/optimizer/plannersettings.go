@@ -103,11 +103,14 @@ type PlannerSettings struct {
 	// `enable_seqscan` / `enable_indexscan` / `enable_bitmapscan` (B-17d):
 	// the scan producers' own flags, counted rather than gating the
 	// producer (costsize.c:295, 560, 1023). The generation gates that stay
-	// gates — enable_indexonlyscan, enable_memoize, and the vacuous TID and
-	// incremental-sort halves (no producer exists) — are NOT here.
+	// gates — enable_indexonlyscan, enable_memoize, and the vacuous
+	// incremental-sort half (no producer exists) — are NOT here.
 	EnableSeqScan    bool
 	EnableIndexScan  bool
 	EnableBitmapScan bool
+	// EnableTidScan is PG's `enable_tidscan`, a generation gate
+	// (create_tidscan_paths).
+	EnableTidScan bool
 
 	// EnableGatherMerge is PG's `enable_gathermerge` (C-19d): cost_gather_
 	// merge's own flag (costsize.c:536), counted onto the path's
@@ -302,6 +305,7 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableSeqScan:    true,
 		EnableIndexScan:  true,
 		EnableBitmapScan: true,
+		EnableTidScan:    true,
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
 		EnablePartitionPruning:  true,
@@ -372,6 +376,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableSeqScan:    ps.EnableSeqScan,
 		enableIndexScan:  ps.EnableIndexScan,
 		enableBitmapScan: ps.EnableBitmapScan,
+		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,

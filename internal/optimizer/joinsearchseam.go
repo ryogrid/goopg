@@ -1299,7 +1299,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// (deriveQueryPathkeys) at the same point in `planSelect` the
 		// fraction is, and in the SAME binding coordinates the conjuncts
 		// above are written in.
-		queryPathkeys: ctx.queryPathkeys,
+		queryPathkeys:    ctx.queryPathkeys,
+		queryPathkeysCut: ctx.queryPathkeysCut,
 		// M0146-0223: `root->group_pathkeys` / `distinct_pathkeys`, for
 		// truncate_useless_pathkeys' grouping and distinct arms.
 		groupPathkeys:    ctx.groupPathkeys,

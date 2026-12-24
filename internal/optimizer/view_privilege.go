@@ -49,6 +49,10 @@ func tagScanTree(n Node, owner uint32) {
 		if !p.PrivilegeCheckRoleSet {
 			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
 		}
+	case *TidScan:
+		if !p.PrivilegeCheckRoleSet {
+			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
+		}
 	case *ForeignScan:
 		// newForeignLeaf set it, the wrapper having to know while planning.
 	}

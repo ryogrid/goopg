@@ -2,10 +2,10 @@ package postmaster
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
@@ -149,8 +149,7 @@ func forwardPortalNotices(portal, stmt *executor.Context) {
 	portal.Notices, portal.NoticesWithDetail, portal.Warnings = nil, nil, nil
 }
 
-// appendCursorRow adds one row, and its self-tid for WHERE CURRENT OF
-// (M0134-0074), to the cursor's buffer.
+// appendCursorRow adds one row to the cursor's buffer.
 func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
 	if slot == nil {
 		return
@@ -159,14 +158,23 @@ func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
 	cloned := make(executor.Row, len(row))
 	copy(cloned, row)
 	cur.Rows = append(cur.Rows, cloned)
-	// A zero tid is stored when the slot does not carry one (synthesized
-	// rows) — CURRENT OF on such a row is a pre-existing gap.
-	tid := storage.ItemPointer{}
-	if block, off, ok := slot.TID(); ok {
-		tid.Block = storage.BlockNumber(block)
-		tid.Offset = off
+	cur.madeOf = append(cur.madeOf, cur.tables.Rows())
+}
+
+// cursorPosition is executor.Context.Cursor for a connection.
+func (c *connTxState) cursorPosition(name string) (*executor.CursorPosition, error) {
+	cur, ok := c.cursorLookup(name)
+	if !ok {
+		return nil, nil
 	}
-	cur.TIDs = append(cur.TIDs, tid)
+	if cur.held {
+		return nil, &executor.ExecError{Code: "24000", Message: fmt.Sprintf("cursor \"%s\" is held from a previous transaction", name)}
+	}
+	at := &executor.CursorPosition{Tables: cur.tables, OnRow: cur.Pos > 0 && !cur.AtEnd}
+	if at.OnRow {
+		at.Rows = cur.madeOf[cur.Pos-1]
+	}
+	return at, nil
 }
 
 // closeCursorPortals drops the portals of the given cursors.

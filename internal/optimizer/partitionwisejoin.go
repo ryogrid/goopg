@@ -230,6 +230,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 	if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 		return
 	}
+	s.addTidScanPath(rel, s.cat)
 	relTuples := float64(childRelTuples(rel.baseLeaf, tbl))
 	if relTuples < 1 {
 		relTuples = 1

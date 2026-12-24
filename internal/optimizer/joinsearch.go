@@ -226,6 +226,9 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// queryPathkeysCut says that the statement wants more than this. What a wrapper
+	// sorts has to be all of it.
+	queryPathkeysCut bool
 	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
 	// members (joinForeignMembers), and memberClauses are the originals of the
 	// clauses that forMembers has copied.
@@ -244,6 +247,11 @@ type searchCtx struct {
 	// planner assumed unconditionally. Consumed by `addIndexOnlyPaths`.
 	neededCols      map[string]bool
 	neededColsKnown bool
+
+	// volatileScans caches scanIsVolatile.
+	volatileScans map[*RelOptInfo]bool
+	// lateralKeys caches lateralLeafKeys.
+	lateralKeys map[*RelOptInfo][]*ColumnRef
 
 	// outputCols / outputColsKnown are the statement's ABOVE-TREE
 	// needed-column set (outputColumnNames), the union needed above the
@@ -809,7 +817,7 @@ func isSubplanLeaf(leaf Node) bool {
 		return false
 	}
 	switch leafBaseScan(leaf).(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan:
 		return false
 	case *ForeignScan:
 		// Before planning it is a relation, whose paths the wrapper adds;
@@ -971,7 +979,7 @@ func subplanLeafSubpathCost(leaf Node) PlanCost {
 // false, so their projection keeps its cpu_tuple_cost.
 func projectionCapableNode(n Node) bool {
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
 		*Aggregate, *WindowAgg, *Gather, *GatherMerge, *Result:
 		return true
 	case *Filter:

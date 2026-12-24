@@ -908,7 +908,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// plan, cache, then execute.
 		var precached optimizer.Node
 		var cacheKey string
-		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !isCurrentOfDML(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
+		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
 			if cached, rels, ok := s.pc.Get(cacheKey); ok {
 				precached, ectx.PlanRels = cached, rels
@@ -1623,6 +1623,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_seqscan", &ps.EnableSeqScan)
 	readBool("enable_indexscan", &ps.EnableIndexScan)
 	readBool("enable_bitmapscan", &ps.EnableBitmapScan)
+	readBool("enable_tidscan", &ps.EnableTidScan)
 	readBool("enable_sort", &ps.EnableSort)
 	readBool("enable_material", &ps.EnableMaterial)
 	readBool("enable_incremental_sort", &ps.EnableIncrementalSort)
@@ -1764,6 +1765,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableSeqScan),
 		bit(ps.EnableIndexScan),
 		bit(ps.EnableBitmapScan),
+		bit(ps.EnableTidScan),
 		bit(ps.EnableHashAgg),
 		bit(ps.EnablePresortedAggregate),
 		bit(ps.EnableGroupByReordering),
@@ -3525,18 +3527,6 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, autoCommitPtr); handled {
 		return err
 	}
-	// M0134-0074: resolve WHERE CURRENT OF at dispatch time. The cursor's
-	// current tid is substituted as a concrete `ctid = '(block,off)'` equality
-	// that flows through the existing ctid-string-equality path — no
-	// optimizer/executor change. The tid is statement-scoped, so CURRENT OF
-	// statements bypass the plan cache (see isCurrentOfDML at the cache site).
-	// EXPLAIN (ANALYZE ...) wraps the DML in an ExplainStmt — tidscan.sql runs
-	// every CURRENT OF statement under EXPLAIN ANALYZE — and optimizer.Plan
-	// recursively plans the ExplainStmt's Inner (planner.go:260), so resolving
-	// the inner DML's Where before the Plan call below covers both forms.
-	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
-		return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
-	}
 	planNow := func() (optimizer.Node, error) {
 		node, err := optimizer.PlanWithSettings(stmt, ctxPlanCatalog(ctx, s.cfg.Catalog), ctxPlannerSettings(ctx))
 		if err != nil {
@@ -3995,7 +3985,12 @@ func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEnt
 	total := len(cur.Rows)
 	fetchAll := count < 0
 	var rowsToSend []executor.Row
-	if forward {
+	if count == 0 {
+		// The current row again, without a move.
+		if cur.Pos > 0 && !cur.AtEnd {
+			rowsToSend = cur.Rows[cur.Pos-1 : cur.Pos]
+		}
+	} else if forward {
 		// FETCH [FORWARD] [n|ALL]
 		start := cur.Pos
 		if start >= total {
@@ -4014,9 +4009,8 @@ func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEnt
 			cur.AtEnd = true // FETCH ALL always ends at EOF (M0134-0074)
 		} else {
 			cur.Pos = end
-			// Past-end forward fetch returned nothing → positioned past the
-			// last row (M0134-0074).
-			cur.AtEnd = (len(rowsToSend) == 0)
+			// Too few rows leave the cursor behind the last one.
+			cur.AtEnd = len(rowsToSend) < int(count)
 		}
 	} else {
 		// FETCH BACKWARD [n|ALL]: a direct port of PostgreSQL's in-memory
@@ -4165,6 +4159,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	if buildErr != nil {
 		return buildErr
 	}
+	cur.tables = executor.FindCursorTables(ectx, op)
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is
@@ -4184,83 +4179,6 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	cur.Schema = op.Schema()
 	cur.portal = portal
 	return nil
-}
-
-// resolveCurrentOf resolves a WHERE CURRENT OF cursor reference to a concrete
-// `ctid = '(block,off)'` equality on the cursor's current row. Mirrors PG's
-// execCurrentOf (postgres/src/backend/executor/execCurrent.c:44,65-70,134-139):
-// an unknown cursor raises 34000 (ERRCODE_UNDEFINED_CURSOR) and a cursor
-// before the first row or past the last row raises 24000
-// (ERRCODE_INVALID_CURSOR_STATE). M0134-0074.
-func (s *Server) resolveCurrentOf(connTx *connTxState, name string) (parser.Expr, error) {
-	cur, ok := connTx.cursorLookup(name)
-	if !ok {
-		return nil, &executor.ExecError{Code: "34000", Message: fmt.Sprintf("cursor %q does not exist", name)}
-	}
-	if cur.Pos == 0 || cur.AtEnd {
-		return nil, &executor.ExecError{Code: "24000", Message: fmt.Sprintf("cursor %q is not positioned on a row", name)}
-	}
-	tid := cur.TIDs[cur.Pos-1]
-	return &parser.BinaryOp{
-		Op:    parser.OpEq,
-		Left:  &parser.ColumnRef{Column: "ctid"},
-		Right: &parser.StringConst{Value: fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)},
-	}, nil
-}
-
-// resolveCurrentOfInStmt resolves the WHERE CURRENT OF clause (if any) on an
-// UPDATE/DELETE to a concrete `ctid = '(block,off)'` equality, mutating the
-// DML's Where field in place. EXPLAIN (ANALYZE ...) wraps the DML in an
-// ExplainStmt (tidscan.sql does this for every CURRENT OF statement); the
-// inner DML is planned by the same optimizer.Plan call in the caller
-// (planner.go:260 ExplainStmt → Plan(s.Inner)), so resolving before that call
-// covers both the bare and EXPLAIN-wrapped forms. Returns nil when stmt
-// carries no CURRENT OF clause. M0134-0074.
-func (s *Server) resolveCurrentOfInStmt(connTx *connTxState, stmt parser.Stmt) error {
-	inner := stmt
-	if es, ok := stmt.(*parser.ExplainStmt); ok {
-		inner = es.Inner
-	}
-	switch d := inner.(type) {
-	case *parser.UpdateStmt:
-		if d.CurrentOf == "" {
-			return nil
-		}
-		where, err := s.resolveCurrentOf(connTx, d.CurrentOf)
-		if err != nil {
-			return err
-		}
-		d.Where = where
-	case *parser.DeleteStmt:
-		if d.CurrentOf == "" {
-			return nil
-		}
-		where, err := s.resolveCurrentOf(connTx, d.CurrentOf)
-		if err != nil {
-			return err
-		}
-		d.Where = where
-	}
-	return nil
-}
-
-// isCurrentOfDML reports whether stmt is an UPDATE or DELETE with a WHERE
-// CURRENT OF clause, unwrapping an EXPLAIN wrapper. Such statements carry a
-// statement-scoped tid resolution and must never be served from the
-// cross-session plan cache (the cursor position changes between executions).
-// M0134-0074.
-func isCurrentOfDML(stmt parser.Stmt) bool {
-	inner := stmt
-	if es, ok := stmt.(*parser.ExplainStmt); ok {
-		inner = es.Inner
-	}
-	switch d := inner.(type) {
-	case *parser.UpdateStmt:
-		return d.CurrentOf != ""
-	case *parser.DeleteStmt:
-		return d.CurrentOf != ""
-	}
-	return false
 }
 
 // executorNoticeFrames drains the executor Context's queued messages into

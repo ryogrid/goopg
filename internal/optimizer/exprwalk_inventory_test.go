@@ -385,6 +385,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
+	"agglevel.go:(aggregateSurface).rowIsDependent": nonRecursiveClassifier, // the walk is walkExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
@@ -403,6 +404,13 @@ var exprSwitchInventory = map[string]walkerRole{
 	"planwalk.go:countSublinksInExpr": nonRecursiveClassifier,
 	"appendrel_pushdown.go:appendRelConjunctMovable": nonRecursiveClassifier,
 	"appendrel_pushdown.go:replaceMemberColumns":     boundedQualSpine,
+	// The conditions of a Tid Scan: the shape of `ctid = …` itself. What is below it
+	// goes through walkExprRefs, of which readsRow is the Visit callback.
+	"tidscan.go:TidQualValues": nonRecursiveClassifier,
+	"tidscan.go:isTidQual":     nonRecursiveClassifier,
+	"tidscan.go:isTidValue":    nonRecursiveClassifier,
+	"tidscan.go:readsRow":      nonRecursiveClassifier,
+	"tidscan.go:typedTidQuals": nonRecursiveClassifier,
 	// deepVisitSublinkChildren descends through walkExprTreeDeep, which is a
 	// PLAN walker with no Expr switch of its own, so the census's mutual-
 	// recursion pass reports it non-recursive. It is a walker.

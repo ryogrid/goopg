@@ -53,6 +53,20 @@ type FdwUpper struct {
 	ColumnAt, TargetAt []int
 }
 
+// NumGroupKeys is the length of processed_groupClause: the keys that are neither
+// constants nor another key again.
+func (u *FdwUpper) NumGroupKeys() int {
+	n := 0
+	for i, e := range u.GroupBy {
+		constant := true
+		visitColumnRefNodes(e, func(*ColumnRef) { constant = false }, func() { constant = false })
+		if !constant && !slices.ContainsFunc(u.GroupBy[:i], func(b Expr) bool { return exprEqual(b, e) }) {
+			n++
+		}
+	}
+	return n
+}
+
 // FdwUpperColumn is a column that a grouping returns. It shows column Col of a
 // table if Rel is set.
 type FdwUpperColumn struct {
@@ -377,7 +391,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Rels, scan.relCols, scan.schema = in.ctx.Scan.BaseRels(), nil, nil
 	scan.Alias, scan.RTIndex, scan.RTID, scan.need = "", 0, 0, nil
-	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.SkipIfVanished = false, false, false, false
+	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.SkipIfVanished = false, false, false, false, false
 	scan.LockParentOID, scan.InheritParentOID = 0, 0
 	scan.Table = &catalog.Table{ForeignServerName: scan.Table.ForeignServerName, DBOid: scan.Table.DBOid}
 	scan.grouping = agg

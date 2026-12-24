@@ -146,10 +146,11 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 		traceOrderedCandidatePopulation(false, 0, 0)
 	}
 
-	addOrderedPaths(ordered, seed, input, pathkeysForSortKeys(keys), cp, limitTuples)
-	addOrderedAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, limitTuples)
-	addOrderedMemberPaths(ordered, input, pathkeysForSortKeys(keys), cp, u.catalog(), tupleFraction, limitTuples)
-	addOrderedPartitionAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, u.catalog())
+	want := ordered.SearchCandidateClasses.dropRedundant(pathkeysForSortKeys(keys))
+	addOrderedPaths(ordered, seed, input, want, cp, limitTuples)
+	addOrderedAppendPaths(ordered, input, want, cp, limitTuples)
+	addOrderedMemberPaths(ordered, input, want, cp, u.catalog(), tupleFraction, limitTuples)
+	addOrderedPartitionAppendPaths(ordered, input, want, cp, u.catalog())
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer
 	// files partial paths on the ORDERED rel), wired so a future one does
 	// not repeat 0006b's "producer with no reader" trap.

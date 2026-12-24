@@ -167,7 +167,7 @@ func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *cat
 		PartitionParentOID: parentIdx.OID,
 	}
 	if parentIdx.HasPredicate {
-		pred, err := optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), parentIdx, part)
+		pred, err := optimizer.ResolveIndexPredicateOf(storedPlanCatalog(o.ctx), parentIdx, part)
 		if err != nil {
 			return err
 		}

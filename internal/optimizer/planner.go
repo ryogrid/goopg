@@ -817,7 +817,8 @@ type resolveContext struct {
 	// and for the same reason: the ORDER BY / GROUP BY clauses are not
 	// resolved into SortKeys until far below the search. Empty in every
 	// context that is not a top-level FROM clause.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -879,7 +880,7 @@ type rangeBinding struct {
 	// the names of base.
 	base *catalog.Table
 	// star, if set, lists the columns of `*` and of the whole row, which are
-	// in another order than table's (planForeignMembers).
+	// in another order than table's.
 	star []int
 	// viewCols are the columns that table does not have: star has -1-i for the
 	// i-th.
@@ -2531,6 +2532,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// never reads its nullable side; PG plans that side as a dummy rel
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
+	memoizeLaterals(node, cat, plannerSet.costParams())
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
@@ -3194,10 +3196,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if lifted := liftLimitAboveLockRows(out, locks, s.Locking[0].Pos(), numCtid); lifted != nil {
 			out = lifted
 			if lr, ok := out.(*Limit).Child.(*LockRows); ok {
-				lr.Recheck, lr.members = recheck, scope.members()
+				lr.Recheck, lr.members, lr.rowTypes = recheck, scope.members(), scope.rowTypes()
 			}
 		} else {
-			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members()}
+			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members(), rowTypes: scope.rowTypes()}
 		}
 	}
 	// Collapse all-constant sub-expressions in the final plan tree.
@@ -3452,8 +3454,9 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 	// and each gets its own id. PG's rowmarkId is per-range-table-entry too.
 	// M0128-P6.1 resjunk-ctid rowmark.
 	seen := map[string]int{} // "OID@offset" → rowmarkId (dedup: same binding across multiple clauses)
+	change := changeOf(ctx.cat, s)
 	emit := func(b rangeBinding, strength LockStrength, policy LockWaitPolicy) {
-		if b.table.ForeignServerName != "" {
+		if b.table.ForeignServerName != "" && change == nil {
 			// Its wrapper locks the rows (ForeignScan.RowMark).
 			return
 		}
@@ -3483,6 +3486,10 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			RowMarkId: len(out) + 1,
 			CtidResno: -1, // wired later by the plan builder
 		})
+	}
+	if change != nil {
+		emit(ctx.bindings[0], LockStrengthForUpdate, LockWaitBlock) // whatever name a view gave it
+		return out, nil
 	}
 	for _, lc := range s.Locking {
 		strength := lockStrengthFromParser(lc.Strength)
@@ -3581,6 +3588,25 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		return 0, 0, nil
 	}
 	tagScan := func(leaf Node) {
+		if fs, ok := leaf.(*ForeignScan); ok {
+			if fs.tree == nil {
+				return
+			}
+			lk := lockOfRel(fs.Table, fs.Alias, fs.RTID, locks, scope)
+			if lk == nil {
+				return
+			}
+			fs.marked = true
+			fs.schema = append(fs.schema[:len(fs.schema):len(fs.schema)], SchemaColumn{Name: lk.CtidName(), Type: catalog.Type{Name: "tid"}, SourceTableIdx: -1, Resjunk: true})
+			if fs.tree.oldRow {
+				fs.schema = append(fs.schema, SchemaColumn{Name: oldRowMark(lk.CtidName()), Type: catalog.Type{Name: "record"}, SourceTableIdx: -1, Resjunk: true})
+			}
+			if lk.CtidResno == -1 {
+				lk.CtidResno = -2
+				numCtid++
+			}
+			return
+		}
 		lk := lockOf(leaf, locks, scope)
 		if lk == nil {
 			return
@@ -3608,7 +3634,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		// pre-injection width.
 		oldW[n] = len(n.Output())
 		switch s := n.(type) {
-		case *SeqScan, *IndexScan, *BitmapHeapScan:
+		case *SeqScan, *IndexScan, *BitmapHeapScan, *ForeignScan, *TidScan:
 			tagScan(n)
 		case *Project:
 			walk(s.Child)
@@ -3653,14 +3679,8 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		// DML wrappers / utility nodes that wrap a plan: walk their child.
 		case *Update:
 			walk(s.Child)
-			for _, m := range s.Members {
-				walk(m)
-			}
 		case *Delete:
 			walk(s.Child)
-			for _, m := range s.Members {
-				walk(m)
-			}
 		case *Insert:
 			if s.Source != nil {
 				walk(s.Source)
@@ -4243,6 +4263,10 @@ func findCtidLeafSchema(n Node, ctidName string) Schema {
 		if schemaHasCtidCol(s.schema, ctidName) {
 			return s.schema
 		}
+	case *TidScan:
+		if schemaHasCtidCol(s.schema, ctidName) {
+			return s.schema
+		}
 	}
 	for _, c := range boundaryWalkChildren(n) {
 		if r := findCtidLeafSchema(c, ctidName); r != nil {
@@ -4465,6 +4489,8 @@ type rtableScope struct {
 	// appendParent has the RTID of the inheritance parent for those of the
 	// members of its Append.
 	appendParent map[int32]int32
+	// rowType has the name of the partitioned table for those of its partitions.
+	rowType map[int32]string
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
@@ -4495,6 +4521,29 @@ func (s *rtableScope) markedRel(rtid int32) int32 {
 		}
 	}
 	return rtid
+}
+
+// memberOfLocal reports whether scan is of a member of an inheritance tree whose
+// root is a table of this server.
+func (s *rtableScope) memberOfLocal(scan *ForeignScan) bool {
+	return s != nil && s.appendParent[scan.RTID] != 0 && !scan.foreignRoot
+}
+
+func (s *rtableScope) setRowType(id int32, parent *catalog.Table) {
+	if s == nil {
+		return
+	}
+	if s.rowType == nil {
+		s.rowType = map[int32]string{}
+	}
+	s.rowType[id] = parent.Name
+}
+
+func (s *rtableScope) rowTypes() map[int32]string {
+	if s == nil {
+		return nil
+	}
+	return s.rowType
 }
 
 func (s *rtableScope) members() map[int32]int32 {
@@ -5579,7 +5628,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					leaves[i] = t
 				}
 			}
-			if len(leaves) == 1 && leaves[0].ForeignServerName != "" {
+			if len(leaves) == 1 && leaves[0].ForeignServerName != "" && !changesTree(cat, &rv, tbl) {
 				if t := inOrderOf(leaves[0], tbl); t != nil {
 					leaves = []*catalog.Table{t}
 				}
@@ -5593,6 +5642,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
 				scope.setMember(rtid, rtid)
+				scope.setRowType(rtid, tbl)
 				b.singleLeafOID = leaf.OID
 				leafNode, err := tableLeaf(cat, leafScan)
 				if err != nil {
@@ -5666,6 +5716,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					} else {
 						scope.setMember(rtid, rtid)
 					}
+					scope.setRowType(leafRTID, tbl)
 					firstLeaf = false
 					// The SeqScan must use the leaf's OWN physical schema so
 					// the decoder reads columns in the right order. When the leaf
@@ -5769,9 +5820,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if m != tbl {
 						b.singleLeafOID = m.OID
 					}
-					if fs, ok := n.(*ForeignScan); ok && scope.foreignCtidWants(memberAlias, m.Name) {
-						fs.addCtidColumn(sourceIdx)
-						b.ctidColIdx = len(tbl.Columns)
+					if fs, ok := n.(*ForeignScan); ok {
+						fs.foreignRoot = tbl.ForeignServerName != ""
+						if scope.foreignCtidWants(memberAlias, m.Name) {
+							fs.addCtidColumn(sourceIdx)
+							b.ctidColIdx = len(tbl.Columns)
+						}
 					}
 					if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 						n = addTableoidColumn(n, &b, sourceIdx, rv.Pos())
@@ -5782,6 +5836,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				n, err := memberLeaf(cat, memberScan, rv, scope)
 				if err != nil {
 					return nil, rangeBinding{}, err
+				}
+				if fs, ok := n.(*ForeignScan); ok {
+					fs.foreignRoot = tbl.ForeignServerName != ""
 				}
 				if m != tbl {
 					// If the child has a different column order than the parent,
@@ -11556,6 +11613,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveRoutineCall(agg.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		// pg_typeof(non-agg-expr) in post-aggregate context: resolve arg and fold.
 		if strings.ToLower(x.Name.String()) == "pg_typeof" && len(x.Args) == 1 {
 			arg, err := resolveExprAfterAggregate(x.Args[0], agg)
@@ -11870,6 +11928,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if e, ok, err := resolveRoutineCall(win.input.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		args := make([]Expr, 0, len(x.Args))
 		for _, a := range x.Args {
 			pa, err := resolveExprAfterWindow(a, win)
@@ -13471,7 +13530,13 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 		if err != nil {
 			return nil, false, nil
 		}
-		if _, isParam := rk.(*ParamRef); !isSAOPProbeElement(rk) || isParam && ix.Quantified && !ix.SplicedArray {
+		if runtimeArrayOperand(&InExpr{Quantified: ix.Quantified, SplicedArray: ix.SplicedArray, List: []Expr{rk}}) && len(ix.List) == 1 {
+			if keys, ok = saopArrayKey(catalog.Column{Type: col.Type}, rk); !ok {
+				return nil, false, nil
+			}
+			break
+		}
+		if !isSAOPProbeElement(rk) {
 			return nil, false, nil
 		}
 		if _, isStr := rk.(*StringConst); isStr {
@@ -15969,8 +16034,8 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 				// so expression ColumnRefs resolve against the insert row.
 				// ON CONFLICT expression resolution only; see the note in planSelect.
 				// EX3-03 cut 1: under ps — arbiter exprs can hide subqueries.
-				exprCtx := singleBindingContext(scopeTbl, scopeAlias, ps)
-				d.bind(&exprCtx.bindings[0])
+				// The index's expressions name the columns of the table, not of a view.
+				exprCtx := singleBindingContext(tbl, "", ps)
 				exprCtx.cat = cat
 				// A-01(ii) cut 2: keep the statement scope (arbiter index
 				// expressions cannot hang sublinks in practice, but the
@@ -15987,19 +16052,14 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 					// the index's own key expression, as
 					// ExecCheckIndexConstraints does through FormIndexDatum.
 					// M0148-0001c3a8.
-					var src parser.Expr
-					if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
-						src = *idx.ColExprs[i]
-					} else if i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
-						src = oc.Target.Exprs[i]
+					if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+						return nil, &PlanError{Code: "XX000", Message: fmt.Sprintf("index %q is missing expression metadata for ON CONFLICT", idx.Name)}
 					}
-					if src != nil {
-						resolved, rerr := resolveExpr(src, exprCtx)
-						if rerr != nil {
-							return nil, rerr
-						}
-						out.ArbiterExprs[i] = resolved
+					resolved, rerr := resolveExpr(*idx.ColExprs[i], exprCtx)
+					if rerr != nil {
+						return nil, rerr
 					}
+					out.ArbiterExprs[i] = resolved
 				}
 			}
 		}
@@ -16178,12 +16238,19 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	// within one inference clause (e.g. `ON CONFLICT (a, a)`), not about
 	// accepting an index that doesn't exactly match the named columns.
 	plainWanted := make(map[string]struct{}, len(target.Columns))
-	var exprWanted []parser.Expr
+	var exprWanted []Expr
 	for i, c := range target.Columns {
 		if c == "" {
-			var e parser.Expr
-			if i < len(target.Exprs) {
-				e = target.Exprs[i]
+			if i >= len(target.Exprs) || target.Exprs[i] == nil {
+				return nil, nil, &PlanError{Pos: target.Pos(), Code: "XX000", Message: "ON CONFLICT target without an expression"}
+			}
+			scope := tbl
+			if resolveTbl != nil {
+				scope = resolveTbl
+			}
+			e, err := arbiterExpr(target.Exprs[i], scope, cat)
+			if err != nil {
+				return nil, nil, err
 			}
 			exprWanted = append(exprWanted, e)
 		} else if resolveTbl != nil {
@@ -16224,15 +16291,18 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		// plancat.c:928-933) — so no len()-count check here, only
 		// membership in both directions.
 		indexedAttrs := make(map[string]struct{}, len(idx.Columns))
-		var idxExprs []parser.Expr
+		var idxExprs []Expr
 		for i, ic := range idx.Columns {
 			if ic == "" {
 				// idx.ColExprs is parallel to idx.Columns (same index i,
 				// not a compacted expr-only list) — see catalog.go's
 				// Index.ColExprs doc comment.
-				var e parser.Expr
-				if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
-					e = *idx.ColExprs[i]
+				var e Expr
+				if len(exprWanted) > 0 && i < len(idx.ColExprs) && idx.ColExprs[i] != nil && *idx.ColExprs[i] != nil {
+					var err error
+					if e, err = arbiterExpr(*idx.ColExprs[i], tbl, cat); err != nil {
+						return nil, nil, err
+					}
 				}
 				idxExprs = append(idxExprs, e)
 			} else {
@@ -16256,7 +16326,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		for _, ie := range idxExprs {
 			found := false
 			for _, we := range exprWanted {
-				if parserExprStructEqual(ie, we) {
+				if exprEqual(ie, we) {
 					found = true
 					break
 				}
@@ -16274,7 +16344,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		for _, we := range exprWanted {
 			found := false
 			for _, ie := range idxExprs {
-				if parserExprStructEqual(ie, we) {
+				if exprEqual(ie, we) {
 					found = true
 					break
 				}
@@ -16314,86 +16384,20 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	return nil, nil, &PlanError{Pos: 0, Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
 }
 
-// parserExprStructEqual is a position-insensitive structural equality
-// comparator for parser.Expr, scoped to the node kinds that
-// insert_conflict.sql's expression-index fixtures actually exercise:
-// *parser.FuncCall, *parser.ColumnRef, *parser.IntegerConst (the
-// `coalesce(a, 0)` literal argument), and *parser.CollateExpr (unwrapped,
-// see below — not a real comparison target).
-// M0134-0034: resolveArbiterIndex's column-list branch needs to compare
-// unresolved parser.Expr ASTs (index definitions and ON CONFLICT targets
-// are both parsed but never planned), which is a different type from the
-// already-resolved optimizer.Expr that exprEqual/exprIdentityKey
-// (planner.go above) compare — those cannot be reused here.
-//
-// FAIL-SAFE DIRECTION: an undecidable or unsupported node kind on either
-// side compares NOT equal, never silently matches — same convention as
-// exprEqual's comment (planner.go, "FAIL-CLOSED DIRECTION"). A false
-// negative here is at worst a spurious 42P10 (diagnosable); a false
-// positive would silently pick the wrong arbiter index.
-func parserExprStructEqual(a, b parser.Expr) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	// Unwrap a trailing COLLATE clause on either side before comparing.
-	// PG's index-expression equal() match (plancat.c:892-925) never sees
-	// collation as part of the expression tree at all — indcollation is
-	// separate per-column index metadata, checked independently by
-	// infer_collation_opclass_match (only when the ON CONFLICT element
-	// itself carries an explicit COLLATE/opclass, elem->infercollid /
-	// elem->inferopclass). goopg's general expression parser instead
-	// folds a trailing COLLATE into the expr tree as *parser.CollateExpr
-	// (both for the index column definition, e.g. `lower(fruit) collate
-	// "C"`, and — via the same general parseExpr path — the ON CONFLICT
-	// target), so unwrap it here rather than reject the match outright.
-	if ce, ok := a.(*parser.CollateExpr); ok {
-		return parserExprStructEqual(ce.Operand, b)
-	}
-	if ce, ok := b.(*parser.CollateExpr); ok {
-		return parserExprStructEqual(a, ce.Operand)
-	}
-	switch av := a.(type) {
-	case *parser.FuncCall:
-		bv, ok := b.(*parser.FuncCall)
+// arbiterExpr resolves an expression of an index or of a conflict target.
+// infer_arbiter_indexes compares transformed expressions. The collation of an
+// index column is no part of its expression.
+func arbiterExpr(e parser.Expr, tbl *catalog.Table, cat catalog.Catalog) (Expr, error) {
+	for {
+		ce, ok := e.(*parser.CollateExpr)
 		if !ok {
-			return false
+			break
 		}
-		if av.Name.Schema != bv.Name.Schema || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
-			return false
-		}
-		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
-			return false
-		}
-		if len(av.Args) != len(bv.Args) || !slices.Equal(av.ArgNames, bv.ArgNames) {
-			return false
-		}
-		for i := range av.Args {
-			if !parserExprStructEqual(av.Args[i], bv.Args[i]) {
-				return false
-			}
-		}
-		return true
-	case *parser.ColumnRef:
-		bv, ok := b.(*parser.ColumnRef)
-		if !ok {
-			return false
-		}
-		return strings.EqualFold(av.Column, bv.Column)
-	case *parser.IntegerConst:
-		// insert_conflict.sql exercises a literal-arg expression index
-		// (`create unique index insertconflicti1 on
-		// insertconflict(coalesce(a, 0))`, matched by `on conflict
-		// (coalesce(a, 0))`), so a bare integer literal argument must
-		// compare structurally too.
-		bv, ok := b.(*parser.IntegerConst)
-		if !ok {
-			return false
-		}
-		return av.Value == bv.Value
-	default:
-		// Unsupported node kind — fail safe, never claim equality.
-		return false
+		e = ce.Operand
 	}
+	rc := singleBindingContext(tbl, "", DefaultPlannerSettings())
+	rc.cat = cat
+	return resolveExpr(e, rc)
 }
 
 func insertValuesSchema(tbl *catalog.Table, colIndex []int) Schema {
@@ -16562,6 +16566,15 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}, dmlPlans), nil
 	}
+	if modifyTreeOf(cat, tbl, d.only) != nil {
+		tree, child, ch, err := planTreeChange(ForeignUpdate, change, cat, ps, scope)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Set: tree.assigned(ch), Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt,
+			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
+			Tree: tree}, dmlPlans), nil
+	}
 	resolveScope, targetAlias := d.scope(), d.alias
 	defer scope.setCtidStmt(s)()
 	// A-01(ii) cut 2 (F5): the target is the statement's first RTE (PG
@@ -16611,14 +16624,14 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// FromPred also carries the view's own qual (viewQual) when the
 		// target is a view, restricting the cross-product to rows the view
 		// itself would expose (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		upd := &Update{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf, Set: set,
 			FromScans: scans, FromSchema: joined,
 			FromPred:      andExpr(s.Pos(), viewQual, pred),
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
@@ -16632,9 +16645,6 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			upd.Returning = retExprs
 			upd.ReturningSchema = retSchema
 		}
-		if upd.Tree, upd.Members, err = planForeignMembers(ForeignUpdate, tbl, resolveScope, change, upd.FromPred, cat, ps, scope); err != nil {
-			return nil, err
-		}
 		return wrapDMLCTEPrefix(upd, dmlPlans), nil
 	}
 
@@ -16643,7 +16653,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: SET / WHERE sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16695,7 +16705,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, err
 		}
 	}
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
@@ -16704,15 +16714,6 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		upd.OldNewAt = at
 		upd.Returning = retExprs
 		upd.ReturningSchema = retSchema
-	}
-	if modifyTreeOf(cat, tbl, d.only) != nil {
-		pred, err := conditionOn(s.Where, viewQual, ctx)
-		if err != nil {
-			return nil, err
-		}
-		if upd.Tree, upd.Members, err = planForeignMembers(ForeignUpdate, tbl, resolveScope, change, pred, cat, ps, scope); err != nil {
-			return nil, err
-		}
 	}
 	return wrapDMLCTEPrefix(upd, dmlPlans), nil
 }
@@ -16751,6 +16752,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
 			Foreign: foreign}, dmlPlans), nil
+	}
+	if modifyTreeOf(cat, tbl, d.only) != nil {
+		tree, child, ch, err := planTreeChange(ForeignDelete, change, cat, ps, scope)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: ch.target.OldNewAt,
+			Tree: tree}, dmlPlans), nil
 	}
 	resolveScope, targetAlias := d.scope(), d.alias
 	// A-01(ii) cut 2 (F5): the target allocates before the USING list
@@ -16792,14 +16801,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// cross-product and applies UsingPred against the combined row.
 		// UsingPred also carries the view's own qual (viewQual) when the
 		// target is a view (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		del := &Delete{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf,
 			UsingScans: scans, UsingSchema: joined,
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
@@ -16811,9 +16820,6 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			del.OldNewAt = at
 			del.Returning = retExprs
 			del.ReturningSchema = retSchema
-		}
-		if del.Tree, del.Members, err = planForeignMembers(ForeignDelete, tbl, resolveScope, change, del.UsingPred, cat, ps, scope); err != nil {
-			return nil, err
 		}
 		return wrapDMLCTEPrefix(del, dmlPlans), nil
 	}
@@ -16828,7 +16834,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: WHERE / RETURNING sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16867,7 +16873,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	} else if viewQual != nil {
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
-	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only}
+	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
@@ -16876,15 +16882,6 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		del.OldNewAt = at
 		del.Returning = retExprs
 		del.ReturningSchema = retSchema
-	}
-	if modifyTreeOf(cat, tbl, d.only) != nil {
-		pred, err := conditionOn(s.Where, viewQual, ctx)
-		if err != nil {
-			return nil, err
-		}
-		if del.Tree, del.Members, err = planForeignMembers(ForeignDelete, tbl, resolveScope, change, pred, cat, ps, scope); err != nil {
-			return nil, err
-		}
 	}
 	return wrapDMLCTEPrefix(del, dmlPlans), nil
 }
@@ -20653,6 +20650,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveRoutineCall(ctx.cat, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		// pg_typeof(expr) returns the static type of its argument. Fold it at
 		// plan time by replacing the arg with a StringConst holding the type name,
 		// while keeping the FuncCall wrapper so the column label stays "pg_typeof".
@@ -21446,7 +21444,7 @@ func resolveTableoidForBinding(b rangeBinding, level, pos int) Expr {
 	if b.singleLeafOID != 0 {
 		return &TableOidExpr{pos: pos, TableOID: b.singleLeafOID, SourceTableIdx: b.sourceIdx}
 	}
-	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx}
+	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx, Old: b.mergeRowKind == 1}
 }
 
 // errorMissingRTEPlan is the planner-side twin of the analyzer's

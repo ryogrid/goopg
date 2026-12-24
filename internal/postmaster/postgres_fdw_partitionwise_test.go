@@ -23,9 +23,6 @@ var fdwPartitionwiseDiffers = differs(map[string][]string{
 		`SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1`,
 		`SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7`,
 	},
-	"the tables of USING are read whole": {
-		`DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o`,
-	},
 	"both partitions of i are read before o": {
 		`SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o`,
 	},

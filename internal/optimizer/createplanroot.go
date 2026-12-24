@@ -464,6 +464,11 @@ func boundaryWalkChildren(n Node) []Node {
 	case *Materialize:
 		// M0146-0010: single-child transparent wrapper — same rule.
 		return []Node{x.Child}
+	case *Result:
+		if x.Child != nil {
+			return []Node{x.Child}
+		}
+		return nil
 	case *Join:
 		return []Node{x.Left, x.Right}
 	case *SetOp:
@@ -471,9 +476,9 @@ func boundaryWalkChildren(n Node) []Node {
 	case *NestedLoopIndexJoin:
 		return []Node{x.Outer, x.Inner}
 	case *Update:
-		return append([]Node{x.Child}, x.Members...)
+		return []Node{x.Child}
 	case *Delete:
-		return append([]Node{x.Child}, x.Members...)
+		return []Node{x.Child}
 	case *Insert:
 		return []Node{x.Source}
 	}

@@ -167,7 +167,8 @@ type joinlistProblem struct {
 	// querypathkeys.go) to `searchCtx`. It is a property of the STATEMENT,
 	// so every sub-problem of one statement shares it — the same rule
 	// neededCols follows.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool
 	// groupPathkeys / distinctPathkeys carry `root->group_pathkeys` and
 	// `distinct_pathkeys` the same way (M0146-0223).
 	groupPathkeys    []PathKey
@@ -655,7 +656,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
-	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
+	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
 		return joinlistRel{}, err
 	}
@@ -715,7 +716,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	}
 	// C-07: `root->query_pathkeys`, published beside the clause list because
 	// `hasUsefulPathkeys` reads both.
-	s.queryPathkeys = prob.queryPathkeys
+	s.queryPathkeys, s.queryPathkeysCut = prob.queryPathkeys, prob.queryPathkeysCut
+	if lo == 0 && hi == len(prob.bindings) {
+		s.queryPathkeys = s.pathkeyUsefulnessFor(RelSet(1)<<uint(s.nrels) - 1).dropRedundant(s.queryPathkeys)
+	}
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan
 	// leaves, now that the clause list and query pathkeys it reads exist.

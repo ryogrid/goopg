@@ -135,7 +135,7 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 
 // sizeForeignRels runs GetForeignRelSize for the foreign relations of the
 // problem, before anything reads the size of a relation.
-func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey) (bool, error) {
+func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 	found := false
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
@@ -151,7 +151,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 		}
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
-		c.search, c.Offset, c.QueryPathkeys = s, rel.baseOffset, queryPathkeys
+		c.search, c.Offset = s, rel.baseOffset
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -162,60 +162,33 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	return found, nil
 }
 
-// queryKeysOf is the order that the query wants in expressions of the relations
-// rels: a key of another relation is replaced by a member of its equivalence
-// class (find_em_for_rel). It is nil if a key has none.
-func (s *searchCtx) queryKeysOf(rels RelSet) []PathKey {
-	out := slices.Clone(s.queryPathkeys)
-	if s.foreignPathkeys || s.clauses == nil {
-		return out
+// queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
+// is replaced by a member of its equivalence class (find_em_for_rel). It is nil if
+// the search knows only the first of the keys.
+func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
+	if s.queryPathkeysCut || len(s.queryPathkeys) == 0 {
+		return nil
 	}
-	for i, k := range out {
-		if in, ok := relidsOfExpr(k.Expr, s.itemSpans); !ok || in == 0 || relsSubset(in, rels) {
+	u := s.pathkeyUsefulnessFor(rel.Relids)
+	out := slices.Clone(s.queryPathkeys)
+	for i := range out {
+		rs, ok := relidsOfExpr(out[i].Expr, s.itemSpans)
+		if !ok || rs == 0 || relsSubset(rs, rel.Relids) {
 			continue
 		}
-		class := noEquivClass
-		for _, ri := range s.clauses.all {
-			if s.inEquivClass(ri) && (exprEqual(ri.leftKey, k.Expr) || exprEqual(ri.rightKey, k.Expr)) {
-				if class = ri.ecID; class != noEquivClass {
-					break
-				}
+		at := slices.IndexFunc(u.ecMembers, func(m classMember) bool {
+			if m.relids == 0 || !relsSubset(m.relids, rel.Relids) || !u.sameClass(m.expr, out[i].Expr) {
+				return false
 			}
+			// The clause of an outer join makes its sides no members of one class.
+			_, sameSide := s.nullableSidesOf(m.relids | rs)
+			return sameSide
+		})
+		if at >= 0 {
+			out[i].Expr = u.ecMembers[at].expr
 		}
-		var member Expr
-		for _, ri := range s.clauses.all {
-			if class == noEquivClass || !s.inEquivClass(ri) || ri.ecID != class {
-				continue
-			}
-			if relsSubset(ri.leftRelids, rels) {
-				member = ri.leftKey
-				break
-			} else if relsSubset(ri.rightRelids, rels) {
-				member = ri.rightKey
-				break
-			}
-		}
-		if member == nil {
-			return nil
-		}
-		out[i].Expr = member
 	}
 	return out
-}
-
-// inEquivClass reports whether ri says that its sides are equal in the result.
-// The condition of an outer join does not: PostgreSQL makes no equivalence class
-// of it (distribute_qual_to_rels).
-func (s *searchCtx) inEquivClass(ri *restrictInfo) bool {
-	if ri == nil || !ri.isEquijoin || ri.ojHeld {
-		return false
-	}
-	for _, sj := range s.joinInfoList {
-		if sj.Jointype != parser.JoinSemi && relsOverlap(ri.relids, sj.SynLefthand) && relsOverlap(ri.relids, sj.SynRighthand) {
-			return false
-		}
-	}
-	return true
 }
 
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
@@ -223,7 +196,7 @@ func (s *searchCtx) inEquivClass(ri *restrictInfo) bool {
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
-			rel.foreign.QueryPathkeys = s.queryKeysOf(rel.Relids)
+			rel.foreign.QueryPathkeys = s.queryPathkeysIn(rel)
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}
@@ -702,10 +675,14 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	}
 	leaves := unannotatedForeign(from)
 	need := statementNeed(s, ctx)
+	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.setNeed(need)
+			if l.setNeed(need); l.ownNeed != nil {
+				l.setNeed(l.ownNeed)
+			}
+			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
 		}
 	}

@@ -108,6 +108,9 @@ func createPlanNodeUnpriced(p *Path) (Node, outputLayout) {
 		// the probe machinery removed. createplansimple.go.
 		n := createSeqScanPlan(p)
 		return n, baseRelLayout(p.Rel, n)
+	case PathTidScan:
+		n := createTidScanPlan(p)
+		return n, baseRelLayout(p.Rel, n)
 	case PathForeign:
 		n := createForeignScanPlan(p)
 		return n, foreignJoinLayout(p.Rel, n)
@@ -175,7 +178,7 @@ func createPlanNodeUnpriced(p *Path) (Node, outputLayout) {
 		// Memoize path escaped into a position where nothing will bind its
 		// parameter, and emitting the bare child there would silently drop the
 		// cache the search costed.
-		panic("createPlan: PathMemoize outside a nested-loop inner; goopg's cache is NestedLoopIndexJoin.InnerMemo and has no free-standing node")
+		panic("createPlan: PathMemoize outside a nested-loop inner; the join has to give the cache its keys")
 	case PathBitmapHeapScan:
 		// M0128-P2.4: bitmap heap scan — the page-at-a-time heap visitor.
 		n, err := createBitmapHeapScanPlan(p)

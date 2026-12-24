@@ -872,15 +872,12 @@ func partialPathDrivingKind(p *Path) PathKind {
 		// prebuildBitmap would publish. The probe-shape check matches the
 		// producer's invariant (buildOneParameterizedBitmapPaths: a heap
 		// path over exactly one PathBitmapIndexScan child; the clause list
-		// lives on the heap path itself, pathbitmap.go:644-651). The
-		// Memoize-wrapped bitmap stays refused: createPlan's unwrap hands
-		// the child straight to createNestLoopBitmapJoinPlan, which would
-		// drop the cache the path was priced with.
+		// lives on the heap path itself, pathbitmap.go:644-651).
 		// M0146-0049e: a parameterised Append whose every member is one of
 		// the admitted probes below (createParamAppendNode's shape; the node
-		// twin is paramAppendIsPartialProbe). Not Memoize-wrapped.
+		// twin is paramAppendIsPartialProbe).
 		if probe != nil && probe.Kind == PathParamAppend {
-			if probe != in || len(probe.Children) == 0 {
+			if len(probe.Children) == 0 {
 				return PathPrebuilt
 			}
 			for _, c := range probe.Children {
@@ -902,7 +899,7 @@ func partialPathDrivingKind(p *Path) PathKind {
 		switch probe.Kind {
 		case PathIndexScan:
 		case PathBitmapHeapScan:
-			if probe != in || len(probe.Children) != 1 ||
+			if len(probe.Children) != 1 ||
 				probe.Children[0] == nil || probe.Children[0].Kind != PathBitmapIndexScan {
 				return PathPrebuilt
 			}

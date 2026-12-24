@@ -122,6 +122,8 @@ type lockRowsOp struct {
 	// non-rightmost leaf sits mid-row, so the trailing-NumCtidCols trim is
 	// only a fallback for hand-built plans without marks. M0143-0009.
 	junkPos map[int]bool
+	// keepRows makes each entry remember its rows, for WHERE CURRENT OF.
+	keepRows bool
 	// marks are the junk columns of plan.Locks, if plan.Recheck is set.
 	marks []lockMark
 
@@ -176,6 +178,7 @@ type pendingLockedRow struct {
 	// row from newPtr so callers see the post-update values.
 	newPtr      storage.ItemPointer
 	newPtrValid bool
+	rows        []CursorRow // if keepRows is set
 }
 
 func newLockRowsOp(p *optimizer.LockRows, child Operator) *lockRowsOp {
@@ -382,6 +385,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return v, nil
 		case *bitmapHeapScanOp:
 			return v, nil
+		case *tidScanOp:
+			return v, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
 			op = v.child
@@ -434,7 +439,10 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			if bs, ok := unwrapNLIInner(v.inner).(*bitmapHeapScanOp); ok {
 				return bs, nil
 			}
-			return nliInnerIndexScan(v.inner), nil
+			if is := nliInnerIndexScan(v.inner); is != nil {
+				return is, nil
+			}
+			return nil, nil // the cache of an index-only scan
 		// Known non-TID terminals — legitimate, no error.
 		// A LockRows above one of these gets only the relation-level lock
 		// and the slot side-channel (drainAndStamp fallback).
@@ -459,6 +467,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			*tsTokenTypeOp,
 			*callOp,
 			*foreignScanOp,
+			*memoizeScanOp, // no scan stands on a cached row
 			*recursiveUnionOp:
 			return nil, nil
 		// Barrier / DML / utility operators — with the M0128-P6.1
@@ -548,6 +557,8 @@ func disableFilterReadAhead(op Operator) {
 			// The inner is an index probe (nliInner), not an operator tree —
 			// no filterOp can sit there.
 			op = v.outer
+		case *memoizeScanOp:
+			op = v.child
 		default:
 			return
 		}
@@ -579,6 +590,11 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			return nil, nil
 		case *bitmapHeapScanOp:
 			if v.rel == targetRel || (v.tbl != nil && ctx != nil && ctx.Catalog.RelFileNode(v.tbl) == targetRel) {
+				return v, nil
+			}
+			return nil, nil
+		case *tidScanOp:
+			if v.rel == targetRel || ctx != nil && ctx.Catalog.RelFileNode(v.plan.Table) == targetRel {
 				return v, nil
 			}
 			return nil, nil
@@ -729,6 +745,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	case *projectSetOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *materializeOp:
+		return markJoinPreserveCTID(v.child, targetRel)
+	case *memoizeScanOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *instrumentedOp:
 		return markJoinPreserveCTID(v.inner, targetRel)
@@ -1348,6 +1366,7 @@ func (o *lockRowsOp) drainAndStamp() error {
 				entry.newPtrValid = true
 			}
 		}
+		o.noteRows(&entry)
 		o.pending = append(o.pending, entry)
 		successCount++
 	}
@@ -1442,6 +1461,7 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 			}
 			tid, newest[name] = successor, successor
 		}
+		o.noteRow(entry, tbl, tid)
 		if !entry.haveTID {
 			entry.rel, entry.ptr, entry.haveTID = rel, tid, true
 		}

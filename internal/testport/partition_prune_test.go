@@ -122,6 +122,12 @@ func TestPort_PartitionConstraintExclusionPlans(t *testing.T) {
 	comparePlans(t, "constraint_exclusion_plans")
 }
 
+// TestPort_ParameterArrayIndex: `col = ANY ($1)` uses an index as in PostgreSQL,
+// and finds the same rows.
+func TestPort_ParameterArrayIndex(t *testing.T) {
+	comparePlans(t, "param_array_index")
+}
+
 func comparePlans(t *testing.T, name string) {
 	if testing.Short() {
 		t.Skip("starts a server")
