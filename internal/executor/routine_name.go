@@ -19,6 +19,19 @@ type namedFunction struct {
 	agg *catalog.UserAggregate
 }
 
+// routineName is a function as the statement spells it.
+type routineName struct {
+	kind, name string
+	noList     bool
+	args       *parser.FunctionArg // the first of the list
+}
+
+// foundRoutine is what lookupFuncWithArgs found; without both, nothing.
+type foundRoutine struct {
+	f   *namedFunction
+	err error
+}
+
 func (f *namedFunction) builtin() bool { return f.r == nil && f.agg == nil }
 
 // functionCatalog looks functions up for a statement about them. One that the
@@ -41,7 +54,31 @@ func functionCatalog(ctx *Context) *parsefunc.Catalog {
 
 // lookupFuncWithArgs is LookupFuncWithArgs. args is nil when the statement has no
 // list. It returns nil for a missing function if missingOK is set.
+//
+// The owner check and the statement both come here. The name is looked up for the
+// first of them only: another session may move or create functions in between, and
+// the statement would change one that nobody checked.
 func (o *ddlOp) lookupFuncWithArgs(kind string, name parser.ObjectName, args []parser.FunctionArg, missingOK bool) (*namedFunction, error) {
+	key := routineName{kind: kind, name: name.String(), noList: args == nil}
+	if len(args) > 0 {
+		key.args = &args[0]
+	}
+	found, known := o.foundRoutines[key]
+	if !known || found == (foundRoutine{}) && !missingOK {
+		f, err := o.findFuncWithArgs(kind, name, args, missingOK)
+		if known && err == nil && f != nil {
+			return nil, concurrentUpdate()
+		}
+		found = foundRoutine{f, err}
+		if o.foundRoutines == nil {
+			o.foundRoutines = map[routineName]foundRoutine{}
+		}
+		o.foundRoutines[key] = found
+	}
+	return found.f, found.err
+}
+
+func (o *ddlOp) findFuncWithArgs(kind string, name parser.ObjectName, args []parser.FunctionArg, missingOK bool) (*namedFunction, error) {
 	if name.Schema != "" {
 		if err := checkSchemaUsage(o.ctx, name.Schema, 0); err != nil {
 			return nil, err
@@ -57,6 +94,24 @@ func (o *ddlOp) lookupFuncWithArgs(kind string, name parser.ObjectName, args []p
 		f.agg, _ = o.ctx.Catalog.LookupUserAggregateByOID(oid)
 	}
 	return f, nil
+}
+
+// createRoutine registers r. It replaces only the function whose owner it has
+// checked, and returns that one, too.
+func (o *ddlOp) createRoutine(rs *catalog.Routines, r *catalog.Routine, orReplace bool) (created, replaced *catalog.Routine, err error) {
+	if !orReplace {
+		created, err = rs.Create(r, false)
+		return created, nil, err
+	}
+	var oid uint32
+	if old, ok := rs.LookupWithArgModes(parser.ObjectName{Schema: r.Schema, Name: r.Name}, r.ArgTypes, r.ArgModes, r.DBOid); ok {
+		if im, isMem := underlyingInMemory(o.ctx.Catalog); isMem && !im.HasPrivsOfRole(currentRoleOID(im, o.ctx), old.OwnerOrDefault()) {
+			return nil, nil, notOwner("function", r.Name)
+		}
+		oid, replaced = old.OID, old
+	}
+	created, err = rs.CreateReplacing(r, oid)
+	return created, replaced, err
 }
 
 // parseFuncError gives an error of the package parsefunc to the client.
@@ -177,6 +232,24 @@ func (d *foreignDDL) dropRoutineRoot(o *ddlOp, r *catalog.Routine) *dropObject {
 		return nil
 	}
 	return obj
+}
+
+// aggregateNamed finds an aggregate through the search path, which the registry
+// does not know: it has one aggregate of a name.
+func (o *ddlOp) aggregateNamed(name parser.ObjectName) (*catalog.UserAggregate, bool) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil, false
+	}
+	a, ok := im.LookupUserAggregateByName(catalog.AggregateLookupName(name))
+	if !ok || catalog.IsTempSchemaName(name.Schema) {
+		return a, ok
+	}
+	schema := cmpOrPublic(im.SchemaNameForOID(a.NamespaceOID))
+	if name.Schema != "" && schema != name.Schema || name.Schema == "" && !RegObjectSchemaVisible(o.ctx, schema) {
+		return nil, false
+	}
+	return a, true
 }
 
 func (d *foreignDDL) dropAggregateObject(o *ddlOp, a *catalog.UserAggregate) *dropObject {

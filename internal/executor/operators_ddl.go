@@ -50,6 +50,10 @@ type ddlOp struct {
 	// heap scan saw — heapam_index_build_range_scan's return value, which
 	// index_update_stats publishes as the heap's reltuples.
 	buildHeapTuples float64
+	// foundRoutines remembers lookupFuncWithArgs' answers for one statement.
+	foundRoutines map[routineName]foundRoutine
+	// addedSchema has the names that qualifyNames gave a schema.
+	addedSchema map[string]bool
 	// pendingDropShadow carries the table a CREATE displaced by overwriting a
 	// same-transaction deferred-DROP's still-present catalog slot
 	// (M0134-0023). Set by execCreateTable right after
@@ -384,6 +388,14 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, err
 	}
 	o.placeNewObject()
+	if stmt, err := o.qualifyNames(o.plan.Stmt); err != nil || stmt == nil {
+		return nil, err
+	} else if stmt != o.plan.Stmt {
+		// The plan may be a cached one.
+		plan := *o.plan
+		plan.Stmt = stmt
+		o.plan = &plan
+	}
 	if err := o.checkDDLPermissions(o.plan.Stmt); err != nil {
 		return nil, err
 	}
@@ -17959,9 +17971,12 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			r.Body = s.Name.Name
 		}
 	}
-	replaced := routineToReplace(o.ctx, rs, r)
-	created, err := rs.Create(r, s.OrReplace)
+	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
+		var refused *ExecError
+		if errors.As(err, &refused) {
+			return refused
+		}
 		// ErrRoutineExists → SQLSTATE 42723 (duplicate function).
 		if errors.Is(err, catalog.ErrRoutineExists) {
 			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
@@ -18444,6 +18459,18 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 	return nil
 }
 
+// alterFunctionKind is the kind of object that ALTER FUNCTION, PROCEDURE or
+// ROUTINE names.
+func alterFunctionKind(s *parser.AlterFunctionStmt) string {
+	switch {
+	case s.IsProcedure:
+		return "procedure"
+	case s.IsRoutine:
+		return "routine"
+	}
+	return "function"
+}
+
 func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
@@ -18453,13 +18480,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	if err != nil {
 		return err
 	}
-	kind := "function"
-	if s.IsProcedure {
-		kind = "procedure"
-	} else if s.IsRoutine {
-		kind = "routine"
-	}
-	f, err := o.lookupFuncWithArgs(kind, s.Name, s.Args, false)
+	f, err := o.lookupFuncWithArgs(alterFunctionKind(s), s.Name, s.Args, false)
 	if err != nil {
 		return err
 	}
@@ -18769,9 +18790,12 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic),
 	}
-	replaced := routineToReplace(o.ctx, rs, r)
-	created, err := rs.Create(r, s.OrReplace)
+	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
+		var refused *ExecError
+		if errors.As(err, &refused) {
+			return refused
+		}
 		if errors.Is(err, catalog.ErrRoutineExists) {
 			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
 		}
@@ -22233,7 +22257,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// retired).
 			var aggOID uint32
 			signatureMatches := false
-			if agg, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(aggName)); found {
+			if agg, found := o.aggregateNamed(aggName); found {
 				aggOID = agg.OID
 				// root-0031: the registry is keyed by NAME only, so a bare name
 				// match used to drop whatever was registered no matter what
@@ -24587,8 +24611,8 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// A COMMENT on a built-in raises real PG's own "for encoding" wording
 		// (get_collation_oid, namespace.c) — goopg is always UTF8. DU-002
 		// slice 390.
-		uc, ok := im.CollationAttrsByName(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok || uc.OID == 0 {
+		uc := im.FindCollation(s.ObjName.Name, s.ObjName.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		if uc == nil || uc.OID == 0 {
 			enc, err := evalGetDatabaseEncoding(o.ctx)
 			if err != nil {
 				return err
@@ -25334,7 +25358,8 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 	}
 	oldName := catalog.AggregateLookupName(s.OldName)
 	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
-	if old, ok := im.LookupUserAggregateByName(oldName); ok {
+	old, found := o.aggregateNamed(s.OldName)
+	if found {
 		if other, taken := im.LookupUserAggregateByName(newName); taken {
 			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
 				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
@@ -25343,7 +25368,7 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
 		}
 	}
-	if !im.RenameUserAggregate(oldName, s.NewName) {
+	if !found || !im.RenameUserAggregate(oldName, s.NewName) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
 	}
@@ -25373,7 +25398,7 @@ func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error
 		}
 		ownerOID = oid
 	}
-	if !im.SetUserAggregateOwner(name, ownerOID) {
+	if _, found := o.aggregateNamed(s.Name); !found || !im.SetUserAggregateOwner(name, ownerOID) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("aggregate %s does not exist", name)}
 	}

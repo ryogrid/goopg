@@ -428,6 +428,16 @@ func nameKey(dbOid uint32, schema, name string) string {
 // language / return type in-place (preserving the OID so any
 // existing references stay valid).
 func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
+	return rs.create(r, func(*Routine) bool { return orReplace })
+}
+
+// CreateReplacing is Create with orReplace for a caller that has looked at the
+// routine to replace: another one than oid is an error, and 0 stands for none.
+func (rs *Routines) CreateReplacing(r *Routine, oid uint32) (*Routine, error) {
+	return rs.create(r, func(old *Routine) bool { return old.OID == oid })
+}
+
+func (rs *Routines) create(r *Routine, replace func(old *Routine) bool) (*Routine, error) {
 	if r == nil {
 		return nil, fmt.Errorf("Routines.Create: nil routine")
 	}
@@ -472,7 +482,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 	}
 	defer rs.mu.Unlock()
 	if existing, ok := rs.byKey[k]; ok {
-		if !orReplace {
+		if !replace(existing) {
 			return nil, fmt.Errorf("%w: %s%s", ErrRoutineExists, clone.QualifiedName(), signature)
 		}
 		// Cannot change a function to a procedure or vice versa, or change

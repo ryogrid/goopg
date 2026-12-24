@@ -711,6 +711,16 @@ the body of an ordinary SQL function; BEGIN ATOMIC bodies and rules should follo
 directory with such expressions. What older versions stored stays as it is: `SearchPathDependents` lists it in
 the log at each start; `docs/reference/upgrade-notes-part-two.md` says how to create it again.
 
+## 24. Functions in statements
+
+A statement that names a function (ALTER, DROP, GRANT, COMMENT, CREATE TRIGGER, EVENT TRIGGER, OPERATOR, CAST, TRANSFORM, LANGUAGE, ACCESS METHOD, CONVERSION, FOREIGN DATA WRAPPER, ALTER EXTENSION) finds it with `lookupFuncWithArgs` or `functionNamed` (`executor/routine_name.go`). Both use `parsefunc.LookupFuncWithArgs`, the counterpart of the C function: types by OID, the first schema of the search path, functions and procedures of one signature hiding each other, built-in functions included. The registry's own lookups by name without a schema look in all schemas and are not for statements.
+
+DROP FUNCTION, PROCEDURE and ROUTINE look up all their functions first and drop them together (`dropRoutines`), so a list may contain a function and what depends on it. In a transaction block the drop is carried out at the commit, but later statements of the transaction do not find the function (`functionCatalog`).
+
+The owner check and the statement share the result of the lookup (`ddlOp.foundRoutines`), and CREATE OR REPLACE replaces only the function whose owner it has checked (`Routines.CreateReplacing`): with two lookups the statement could change a function that nobody checked, because the name was ambiguous for one of them or because another session moved something in between. For the same reason `ddlOp.qualifyNames` gives a schema to the names of collations, conversions, statistics and text search objects before the check, since their registries take a name without one for public's.
+
+A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.
