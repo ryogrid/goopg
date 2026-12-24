@@ -5936,6 +5936,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return arg + "." + pgQuoteIdent(field)
 		}
+		if x.Name == optimizer.JSONRowFuncName {
+			var elems []string
+			for i := 2; i < len(x.Args); i += 2 {
+				elems = append(elems, formatExprQual(x.Args[i], reg, qualify))
+			}
+			return "ROW(" + strings.Join(elems, ", ") + ")"
+		}
 		// R66: renderer-synthesised Star/Distinct aggregate calls.
 		// Star fires only on aggregate-derived objects: scalar Star
 		// FuncCalls exist transiently in the planner but none survives

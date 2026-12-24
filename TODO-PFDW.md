@@ -254,7 +254,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-77 After ALTER TYPE ... RENAME, casts and functions with the type fail: their registries have the names of types as keys
 - [ ] P14-78 DROP FUNCTION does not see indexes, defaults, generated columns and CHECK constraints that call the function; DROP CAST is refused while a view uses the cast
 - [ ] P14-79 CREATE COLLATION, CONVERSION and TEXT SEARCH objects without a schema go to public, not to the first schema of search_path; ALTER and DROP OPERATOR look the name up twice
-- [ ] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
+- [x] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
+- [ ] P14-86 (rights, later) ALTER OPERATOR ... OWNER TO and SET SCHEMA report success and do nothing
 - [ ] P14-81 (rights, later) DROP and ALTER OPERATOR of a role that owns nothing work on another role's operator: name of a built-in one, or an older operator of the attacker on the search path
 - [ ] P14-82 (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
 - [ ] P14-83 `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
@@ -380,6 +381,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-57 A subquery in SET, RETURNING or MERGE that reads the ctid of the target row gets a wrong value
 - [x] P16-58 Outer joins lost rows: `rel.* = rel.*` beside another equality in ON; RIGHT JOIN with an empty left side over a parenthesised join that reads the enclosing query
 - [ ] P16-60 An index on an expression serves no condition: `where a*2 = 20` with an index on `(a*2)` is a Seq Scan
+- [x] P16-61 count(DISTINCT) and others over a LATERAL subquery that cuts a string out of the outer row gave wrong values
+- [ ] P16-62 Planner settings (enable_hashjoin ...) do not reach statements run by PL/pgSQL EXECUTE
 - [ ] P16-59 `ON CONFLICT ... DO UPDATE SET (a, b) = row(excluded.*)` is refused; a wider predicate infers a partial index; an ORDER BY key known from an equality is not removed
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
@@ -404,7 +407,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
 - [ ] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
-- [ ] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
+- [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)

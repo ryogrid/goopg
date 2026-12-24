@@ -111,6 +111,7 @@ func removeRelationStorage(pool *storage.Pool, fsm *storage.FSM, vm *storage.Vis
 		}
 	}
 	if heap {
+		toastIDs.Delete(rel)
 		if fsm != nil {
 			fsm.DropRelation(rel)
 		}
