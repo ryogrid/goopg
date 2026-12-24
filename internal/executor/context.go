@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
@@ -328,9 +329,11 @@ type Context struct {
 	// MultiAssignSubqCache caches the result row of a MultiAssignSubqRow
 	// evaluation (tuple SET subquery). Keyed by *planner.MultiAssignSubqRow
 	// pointer (as uintptr). Cleared by the update executor at the start of
-	// each row's SET evaluation so correlated subqueries are re-evaluated
-	// per row while non-correlated ones are evaluated once per row.
+	// each row's SET evaluation. Only for correlated subqueries.
 	MultiAssignSubqCache map[uintptr][]Datum
+
+	// directTargets are the scans below the statement that change a foreign table.
+	directTargets map[*optimizer.ForeignScan]*foreignChangeOp
 
 	// StatsTarget is the effective `default_statistics_target`
 	// GUC value for the current statement. ANALYZE uses
@@ -340,6 +343,11 @@ type Context struct {
 	// registry; tests leave it zero unless they care about
 	// sample-size behaviour.
 	StatsTarget int
+
+	// VacuumDelay paces the running VACUUM or ANALYZE. Autovacuum says that
+	// it is that of an autovacuum worker.
+	VacuumDelay *vacuum.Delay
+	Autovacuum  bool
 
 	// ── parallel-query settings (docs/design/parallel-query, P1) ──────────
 	//
@@ -446,6 +454,7 @@ type Context struct {
 	// (unique_insert.go). M0149-0124.
 	uniqueProbes   []uniqueProbe
 	uniqueProbeRow *Datum
+	exprKeys       []exprKey // likewise the keys that the checks evaluated
 	// uniqueHolder is an open transaction that decides a conflict the last
 	// check found (noteKeyHolder).
 	uniqueHolder storage.TransactionID
@@ -724,6 +733,9 @@ type Context struct {
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
+
+	// CursorRows returns the rows of pg_cursors.
+	CursorRows func() [][]string
 	LastSeqVal  int64
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)

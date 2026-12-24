@@ -34,8 +34,8 @@ package executor
 // matching PostgreSQL, where pg_stat_get_numscans of a dropped relation reads 0.
 
 import (
-	"strconv"
 	"sync"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -60,6 +60,12 @@ type relStatCounters struct {
 	// vacuum_count is bumped by pgstat_report_vacuum (reportVacuum).
 	insSinceVacuum int64
 	vacuumCount    int64
+
+	autovacuumCount, analyzeCount, autoanalyzeCount                    int64
+	lastScan, lastVacuum, lastAutovacuum, lastAnalyze, lastAutoanalyze int64 // TimestampTz
+	// in milliseconds
+	totalVacuum, totalAutovacuum, totalAnalyze, totalAutoanalyze int64
+
 	// truncDropped is meaningful only on a pending entry: a committed TRUNCATE /
 	// in-transaction DROP folded into this entry forgets all prior live/dead
 	// counts. It is consumed (and reset) when the pending entry is flushed into
@@ -85,166 +91,91 @@ type relXactCounters struct {
 	deletedPreTruncDrop  int64
 }
 
-// relTriggerCounters holds the three autovacuum-trigger accumulators for one
-// relation OID: dead tuples, inserts-since-vacuum and modifications-since-
-// analyze (upstream PgStat_TableStatus fields of the same names). Unlike the
-// tiered counters above, these are written DIRECTLY into the shared store at
-// DML time (no pending/staging round-trip): the autovacuum launcher must read
-// fresh values from another goroutine, and pending only reaches shared on an
-// explicit flush that nothing periodic performs. Transactional precision is
-// deliberately traded for launcher visibility — aborted transactions leave
-// bumps behind, the same class of approximation upstream's own triggers make
-// (docs/design/not_ralph/vacuum-autovacuum-parity/03-design.md F4).
-type relTriggerCounters struct {
-	dead int64 // updated+deleted since last vacuum (n_dead_tup)
-	ins  int64 // inserted since last vacuum   (n_ins_since_vacuum)
-	mod  int64 // inserted+updated+deleted since last analyze (n_mod_since_analyze)
+// relStatKey is PgStat_HashKey for a relation. CREATE DATABASE copies the
+// relations of its template with their OIDs, so the OID alone is ambiguous.
+type relStatKey struct{ db, oid uint32 }
+
+// relKey is the key of a relation of ctx's database.
+func relKey(ctx *Context, oid uint32) relStatKey {
+	var db uint32
+	if ctx != nil {
+		db = ctx.CurrentDatabaseOid
+	}
+	return relStatKey{catalog.NamespaceDBOid(db), oid}
 }
 
 // relationStatsManager is the process-global cumulative relation-stats store.
 type relationStatsManager struct {
 	mu       sync.Mutex
-	triggers map[uint32]*relTriggerCounters         // autovacuum-trigger inputs
-	shared   map[uint32]*relStatCounters            // flushed, cluster-global
-	pending  map[uint64]map[uint32]*relStatCounters // per-session, not yet flushed
-	staging  map[uint64]map[uint32]*relXactCounters // per-session current-transaction
-	prepared map[string]map[uint32]*relXactCounters // per-gid 2PC records
+	shared   map[relStatKey]*relStatCounters            // flushed, cluster-global
+	pending  map[uint64]map[relStatKey]*relStatCounters // per-session, not yet flushed
+	staging  map[uint64]map[relStatKey]*relXactCounters // per-session current-transaction
+	prepared map[string]map[relStatKey]*relXactCounters // per-gid 2PC records
 }
 
 func newRelationStatsManager() *relationStatsManager {
 	return &relationStatsManager{
-		triggers: make(map[uint32]*relTriggerCounters),
-		shared:   make(map[uint32]*relStatCounters),
-		pending:  make(map[uint64]map[uint32]*relStatCounters),
-		staging:  make(map[uint64]map[uint32]*relXactCounters),
-		prepared: make(map[string]map[uint32]*relXactCounters),
+		shared:   make(map[relStatKey]*relStatCounters),
+		pending:  make(map[uint64]map[relStatKey]*relStatCounters),
+		staging:  make(map[uint64]map[relStatKey]*relXactCounters),
+		prepared: make(map[string]map[relStatKey]*relXactCounters),
 	}
 }
 
 var relStats = newRelationStatsManager()
 
-// init wires the autovacuum-trigger counters into catalog's
-// pg_stat_user_tables renderer (same import-cycle-avoidance pattern as
-// AdvisoryLockRowsFunc). Formatted here so the catalog package stays
-// dependency-free.
+// init gives the counters to the views that catalog renders.
 func init() {
-	catalog.IndexScanStatsFunc = func(oid uint32) int64 {
-		c, _ := relStats.get(oid)
+	catalog.IndexScanStatsFunc = func(db, oid uint32) int64 {
+		c, _ := relStats.get(relStatKey{catalog.NamespaceDBOid(db), oid})
 		return c.numScans
 	}
-	catalog.UserTableTriggerStatsFunc = func(oid uint32) (dead, mod, ins string) {
-		// The view's n_dead_tup / n_mod_since_analyze / n_ins_since_vacuum read
-		// the same flushed shared entry as the pg_stat_get_* function getters
-		// (one PgStat_StatTabEntry upstream), not the non-transactional
-		// autovacuum-trigger store.
-		c, _ := relStats.get(oid)
-		return strconv.FormatInt(c.deltaDead, 10), strconv.FormatInt(c.changedTuples, 10), strconv.FormatInt(c.insSinceVacuum, 10)
-	}
-	catalog.UserTableVacuumCountFunc = func(oid uint32) string {
-		c, _ := relStats.get(oid)
-		return strconv.FormatInt(c.vacuumCount, 10)
+	catalog.TableStatsFunc = func(db, oid uint32) catalog.TableActivity {
+		c, _ := relStats.get(relStatKey{catalog.NamespaceDBOid(db), oid})
+		return c.activity()
 	}
 }
 
-// triggersFor returns (creating if needed) the shared trigger counters for an
-// OID. Caller must hold m.mu.
-func (m *relationStatsManager) triggersFor(oid uint32) *relTriggerCounters {
-	c := m.triggers[oid]
-	if c == nil {
-		c = &relTriggerCounters{}
-		m.triggers[oid] = c
+func (c *relStatCounters) activity() catalog.TableActivity {
+	return catalog.TableActivity{
+		SeqScan: c.numScans, LastSeqScan: fromTimestampTz(c.lastScan), SeqTupRead: c.tuplesReturned,
+		Inserted: c.tuplesInserted, Updated: c.tuplesUpdated, Deleted: c.tuplesDeleted,
+		Live: c.deltaLive, Dead: c.deltaDead, ModSinceAnalyze: c.changedTuples, InsSinceVacuum: c.insSinceVacuum,
+		LastVacuum: fromTimestampTz(c.lastVacuum), LastAutovacuum: fromTimestampTz(c.lastAutovacuum),
+		LastAnalyze: fromTimestampTz(c.lastAnalyze), LastAutoanalyze: fromTimestampTz(c.lastAutoanalyze),
+		VacuumCount: c.vacuumCount, AutovacuumCount: c.autovacuumCount,
+		AnalyzeCount: c.analyzeCount, AutoanalyzeCount: c.autoanalyzeCount,
 	}
-	return c
-}
-
-// bumpTriggers records DML-driven trigger deltas straight into the shared
-// store (see relTriggerCounters doc): insert bumps ins+mod, update bumps
-// dead+mod, delete bumps dead+mod.
-func (m *relationStatsManager) bumpTriggers(oid uint32, dead, ins, mod int64) {
-	if oid == 0 {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.bumpTriggersLocked(oid, dead, ins, mod)
-}
-
-func (m *relationStatsManager) bumpTriggersLocked(oid uint32, dead, ins, mod int64) {
-	if oid == 0 || (dead == 0 && ins == 0 && mod == 0) {
-		return
-	}
-	c := m.triggersFor(oid)
-	c.dead += dead
-	c.ins += ins
-	c.mod += mod
-}
-
-// resetVacuumTriggers zeroes n_dead_tup / n_ins_since_vacuum after a
-// successful VACUUM of the relation (pgstat_relation_vacuum_rel).
-func (m *relationStatsManager) resetVacuumTriggers(oid uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if c := m.triggers[oid]; c != nil {
-		c.dead = 0
-		c.ins = 0
-	}
-}
-
-// resetAnalyzeTriggers zeroes n_mod_since_analyze after a successful ANALYZE
-// (pgstat_relation_analyze).
-func (m *relationStatsManager) resetAnalyzeTriggers(oid uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if c := m.triggers[oid]; c != nil {
-		c.mod = 0
-	}
-}
-
-// truncateTriggersLocked forgets every counter after TRUNCATE (rows are
-// gone). Caller must hold m.mu (recordTruncate already runs under it).
-func (m *relationStatsManager) truncateTriggersLocked(oid uint32) {
-	delete(m.triggers, oid)
-}
-
-// triggerSnapshot reads the three counters for one OID (zeros when absent).
-func (m *relationStatsManager) triggerSnapshot(oid uint32) (dead, ins, mod int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c := m.triggers[oid]
-	if c == nil {
-		return 0, 0, 0
-	}
-	return c.dead, c.ins, c.mod
 }
 
 // pendingFor returns (creating if needed) the pending counter for a session+OID.
 // Caller must hold m.mu.
-func (m *relationStatsManager) pendingFor(sessionID uint64, oid uint32) *relStatCounters {
+func (m *relationStatsManager) pendingFor(sessionID uint64, key relStatKey) *relStatCounters {
 	sess := m.pending[sessionID]
 	if sess == nil {
-		sess = make(map[uint32]*relStatCounters)
+		sess = make(map[relStatKey]*relStatCounters)
 		m.pending[sessionID] = sess
 	}
-	c := sess[oid]
+	c := sess[key]
 	if c == nil {
 		c = &relStatCounters{}
-		sess[oid] = c
+		sess[key] = c
 	}
 	return c
 }
 
 // stagingFor returns (creating if needed) the per-transaction staging counter
 // for a session+OID. Caller must hold m.mu.
-func (m *relationStatsManager) stagingFor(sessionID uint64, oid uint32) *relXactCounters {
+func (m *relationStatsManager) stagingFor(sessionID uint64, key relStatKey) *relXactCounters {
 	sess := m.staging[sessionID]
 	if sess == nil {
-		sess = make(map[uint32]*relXactCounters)
+		sess = make(map[relStatKey]*relXactCounters)
 		m.staging[sessionID] = sess
 	}
-	c := sess[oid]
+	c := sess[key]
 	if c == nil {
 		c = &relXactCounters{}
-		sess[oid] = c
+		sess[key] = c
 	}
 	return c
 }
@@ -254,14 +185,14 @@ func (m *relationStatsManager) stagingFor(sessionID uint64, oid uint32) *relXact
 // which is a pure lookup: reading pg_stat_get_xact_tuples_inserted for an OID
 // the session never wrote in this transaction must not materialise a zeroed
 // staging entry for it. M0134-0020.
-func (m *relationStatsManager) peekStaging(sessionID uint64, oid uint32) (relXactCounters, bool) {
+func (m *relationStatsManager) peekStaging(sessionID uint64, key relStatKey) (relXactCounters, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess, ok := m.staging[sessionID]
 	if !ok {
 		return relXactCounters{}, false
 	}
-	c, ok := sess[oid]
+	c, ok := sess[key]
 	if !ok {
 		return relXactCounters{}, false
 	}
@@ -272,69 +203,65 @@ func (m *relationStatsManager) peekStaging(sessionID uint64, oid uint32) (relXac
 // visible tuples. Mirrors pgstat_count_heap_scan + per-tuple
 // pgstat_count_heap_getnext. Scans are NON-transactional, so this writes
 // straight into the pending counters.
-func (m *relationStatsManager) recordScan(sessionID uint64, oid uint32, returned int64) {
-	if oid == 0 {
+func (m *relationStatsManager) recordScan(sessionID uint64, key relStatKey, returned int64) {
+	if key.oid == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c := m.pendingFor(sessionID, oid)
+	c := m.pendingFor(sessionID, key)
 	c.numScans++
 	c.tuplesReturned += returned
 }
 
 // recordInsert stages n inserted tuples for the current transaction
 // (pgstat_count_heap_insert).
-func (m *relationStatsManager) recordInsert(sessionID uint64, oid uint32, n int64) {
-	if oid == 0 || n == 0 {
+func (m *relationStatsManager) recordInsert(sessionID uint64, key relStatKey, n int64) {
+	if key.oid == 0 || n == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stagingFor(sessionID, oid).tuplesInserted += n
-	m.bumpTriggersLocked(oid, 0, n, n)
+	m.stagingFor(sessionID, key).tuplesInserted += n
 }
 
 // recordUpdate stages n updated tuples for the current transaction
 // (pgstat_count_heap_update).
-func (m *relationStatsManager) recordUpdate(sessionID uint64, oid uint32, n int64) {
-	if oid == 0 || n == 0 {
+func (m *relationStatsManager) recordUpdate(sessionID uint64, key relStatKey, n int64) {
+	if key.oid == 0 || n == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stagingFor(sessionID, oid).tuplesUpdated += n
-	m.bumpTriggersLocked(oid, n, 0, n)
+	m.stagingFor(sessionID, key).tuplesUpdated += n
 }
 
 // recordDelete stages n deleted tuples for the current transaction
 // (pgstat_count_heap_delete).
-func (m *relationStatsManager) recordDelete(sessionID uint64, oid uint32, n int64) {
-	if oid == 0 || n == 0 {
+func (m *relationStatsManager) recordDelete(sessionID uint64, key relStatKey, n int64) {
+	if key.oid == 0 || n == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stagingFor(sessionID, oid).tuplesDeleted += n
-	m.bumpTriggersLocked(oid, n, 0, n)
+	m.stagingFor(sessionID, key).tuplesDeleted += n
 }
 
 // recordTruncate stages a TRUNCATE (pgstat_count_truncate): it saves the
 // pre-truncate insert/update/delete counts so an abort can restore them, marks
 // the staging entry truncdropped, then resets the in-transaction counters so the
 // post-truncate inserts/updates are counted afresh.
-func (m *relationStatsManager) recordTruncate(sessionID uint64, oid uint32) {
-	if oid == 0 {
+func (m *relationStatsManager) recordTruncate(sessionID uint64, key relStatKey) {
+	if key.oid == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	x := m.stagingFor(sessionID, oid)
+	x := m.stagingFor(sessionID, key)
 	saveTruncDropCounters(x)
 	x.tuplesInserted = 0
 	x.tuplesUpdated = 0
 	x.tuplesDeleted = 0
-	m.truncateTriggersLocked(oid)
 }
 
 // saveTruncDropCounters mirrors save_truncdrop_counters: record the current
@@ -413,8 +340,8 @@ func (m *relationStatsManager) foldStagingLocked(sessionID uint64, isCommit bool
 	if sess == nil {
 		return
 	}
-	for oid, x := range sess {
-		applyXactToPending(m.pendingFor(sessionID, oid), x, isCommit)
+	for key, x := range sess {
+		applyXactToPending(m.pendingFor(sessionID, key), x, isCommit)
 	}
 	delete(m.staging, sessionID)
 }
@@ -430,7 +357,7 @@ func (m *relationStatsManager) prepareXact(sessionID uint64, gid string) {
 	sess := m.staging[sessionID]
 	delete(m.staging, sessionID)
 	if sess == nil {
-		sess = make(map[uint32]*relXactCounters)
+		sess = make(map[relStatKey]*relXactCounters)
 	}
 	m.prepared[gid] = sess
 }
@@ -447,8 +374,8 @@ func (m *relationStatsManager) finalizePrepared(gid string, sessionID uint64, is
 		return
 	}
 	delete(m.prepared, gid)
-	for oid, x := range rec {
-		applyXactToPending(m.pendingFor(sessionID, oid), x, isCommit)
+	for key, x := range rec {
+		applyXactToPending(m.pendingFor(sessionID, key), x, isCommit)
 	}
 }
 
@@ -456,22 +383,24 @@ func (m *relationStatsManager) finalizePrepared(gid string, sessionID uint64, is
 // pending set. Mirrors pgstat_relation_flush_cb; the `stats` spec triggers it via
 // pg_stat_force_next_flush(). A truncdropped pending entry first resets the
 // shared live/dead totals to zero (forgetting already-flushed counts).
-func (m *relationStatsManager) flush(sessionID uint64) []uint32 {
+func (m *relationStatsManager) flush(sessionID uint64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess := m.pending[sessionID]
 	if sess == nil {
-		return nil
+		return false
 	}
-	flushed := make([]uint32, 0, len(sess))
-	for oid, c := range sess {
-		flushed = append(flushed, oid)
-		s := m.shared[oid]
+	now := timestampTz(time.Now())
+	for key, c := range sess {
+		s := m.shared[key]
 		if s == nil {
 			s = &relStatCounters{}
-			m.shared[oid] = s
+			m.shared[key] = s
 		}
 		s.numScans += c.numScans
+		if c.numScans > 0 {
+			s.lastScan = now
+		}
 		s.tuplesReturned += c.tuplesReturned
 		s.tuplesInserted += c.tuplesInserted
 		s.tuplesUpdated += c.tuplesUpdated
@@ -488,17 +417,18 @@ func (m *relationStatsManager) flush(sessionID uint64) []uint32 {
 		// extra autovacuum triggers are not worth a separate field).
 		s.changedTuples += c.changedTuples
 		s.insSinceVacuum += c.tuplesInserted
+		s.deltaLive, s.deltaDead = max(s.deltaLive, 0), max(s.deltaDead, 0)
 	}
 	delete(m.pending, sessionID)
-	return flushed
+	return true
 }
 
 // get returns a copy of the shared counters for an OID. The bool is false when
 // no flushed stats exist; the relation getters then return 0 (not NULL).
-func (m *relationStatsManager) get(oid uint32) (relStatCounters, bool) {
+func (m *relationStatsManager) get(key relStatKey) (relStatCounters, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.shared[oid]
+	c, ok := m.shared[key]
 	if !ok {
 		return relStatCounters{}, false
 	}
@@ -511,79 +441,106 @@ func (m *relationStatsManager) get(oid uint32) (relStatCounters, bool) {
 // pgstat_drop_relation: after the drop the getters read 0 and a concurrent
 // backend's stale counts for the OID are discarded rather than revived on a
 // later flush. M0118-0009 (`stats`).
-func (m *relationStatsManager) dropTable(oid uint32) {
-	if oid == 0 {
+func (m *relationStatsManager) dropTable(key relStatKey) {
+	if key.oid == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.shared, oid)
+	delete(m.shared, key)
 	for _, sess := range m.pending {
-		delete(sess, oid)
+		delete(sess, key)
 	}
 	for _, sess := range m.staging {
-		delete(sess, oid)
+		delete(sess, key)
 	}
 	for _, rec := range m.prepared {
-		delete(rec, oid)
+		delete(rec, key)
 	}
-	// The autovacuum-trigger inputs are part of the relation's stats entry too:
-	// upstream's pgstat_drop_relation drops the whole PgStat_StatTabEntry, dead
-	// tuples and n_ins_since_vacuum included. Leaving them behind kept a
-	// dropped relation's counters alive for whatever later relation inherits
-	// the OID, which would hand it a head start toward an autovacuum it has not
-	// earned (review/260831-2 ES-3).
-	delete(m.triggers, oid)
 }
 
-// resetAll zeroes every shared relation counter in place (the relation-stats
-// portion of pg_stat_reset). Existing entries are kept and zeroed.
-func (m *relationStatsManager) resetAll() {
+// resetDatabase zeroes the counters of a database's relations
+// (pgstat_reset_counters).
+func (m *relationStatsManager) resetDatabase(db uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, c := range m.shared {
-		*c = relStatCounters{}
+	for key, c := range m.shared {
+		if key.db == db {
+			*c = relStatCounters{}
+		}
 	}
 }
 
-// reportVacuum mirrors pgstat_report_vacuum: a successful VACUUM overwrites the
-// shared entry's live/dead tuple estimates with the pass's measured survivors
-// and remaining dead, zeroes ins_since_vacuum, and bumps vacuum_count. It
-// writes the shared entry directly — the pending/staging tiers are for
-// transactional tuple deltas, which a vacuum report is not.
-func (m *relationStatsManager) reportVacuum(oid uint32, live, dead int64) {
-	if oid == 0 {
+// dropDatabase removes all statistics of a database's relations.
+func (m *relationStatsManager) dropDatabase(db uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.shared {
+		if key.db == db {
+			delete(m.shared, key)
+		}
+	}
+}
+
+func (m *relationStatsManager) sharedFor(key relStatKey) *relStatCounters {
+	s := m.shared[key]
+	if s == nil {
+		s = &relStatCounters{}
+		m.shared[key] = s
+	}
+	return s
+}
+
+// reportVacuum is pgstat_report_vacuum: live and dead are what the VACUUM that
+// began at start left in the table.
+func (m *relationStatsManager) reportVacuum(key relStatKey, live, dead int64, auto bool, start time.Time) {
+	if key.oid == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.shared[oid]
-	if s == nil {
-		s = &relStatCounters{}
-		m.shared[oid] = s
-	}
+	s := m.sharedFor(key)
 	s.deltaLive = live
 	s.deltaDead = dead
 	s.insSinceVacuum = 0
-	s.vacuumCount++
+	now := time.Now()
+	if auto {
+		s.lastAutovacuum = timestampTz(now)
+		s.autovacuumCount++
+		s.totalAutovacuum += now.Sub(start).Milliseconds()
+	} else {
+		s.lastVacuum = timestampTz(now)
+		s.vacuumCount++
+		s.totalVacuum += now.Sub(start).Milliseconds()
+	}
 }
 
-// reportAnalyze mirrors the mod_since_analyze half of pgstat_report_analyze:
-// ANALYZE resets the modifications-since-analyze counter. (Upstream's report
-// also overwrites live/dead with the analyze scan's measured values; goopg's
-// analyze does not measure dead tuples, so the accumulated deltas stand.)
-func (m *relationStatsManager) reportAnalyze(oid uint32) {
-	if oid == 0 {
+// reportAnalyze is pgstat_report_analyze. The rows that the open transaction of
+// sessionID has changed are left out of live and dead: the transaction reports
+// them at its end. A partitioned table has none of its own.
+func (m *relationStatsManager) reportAnalyze(sessionID uint64, key relStatKey, live, dead int64, auto bool, start time.Time) {
+	if key.oid == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.shared[oid]
-	if s == nil {
-		s = &relStatCounters{}
-		m.shared[oid] = s
+	if x := m.staging[sessionID][key]; x != nil {
+		live -= x.tuplesInserted - x.tuplesDeleted
+		dead -= x.tuplesUpdated + x.tuplesDeleted
 	}
+	s := m.sharedFor(key)
+	s.deltaLive, s.deltaDead = max(live, 0), max(dead, 0)
 	s.changedTuples = 0
+	now := time.Now()
+	if auto {
+		s.lastAutoanalyze = timestampTz(now)
+		s.autoanalyzeCount++
+		s.totalAutoanalyze += now.Sub(start).Milliseconds()
+	} else {
+		s.lastAnalyze = timestampTz(now)
+		s.analyzeCount++
+		s.totalAnalyze += now.Sub(start).Milliseconds()
+	}
 }
 
 // shouldTrackCounts reports whether the calling session's track_counts GUC
@@ -617,7 +574,9 @@ func recordRelScan(ctx *Context, oid uint32, returned int64) {
 	if oid == 0 || !shouldTrackCounts(ctx) {
 		return
 	}
-	relStats.recordScan(sessionStatsID(ctx), oid, returned)
+	id := sessionStatsID(ctx)
+	relStats.recordScan(id, relKey(ctx, oid), returned)
+	flushWithoutSession(ctx, id)
 }
 
 // recordApplyIndexScan counts one index scan of index oid made by the
@@ -632,12 +591,9 @@ func recordApplyIndexScan(ctx *Context, oid uint32) {
 	}
 	relStats.mu.Lock()
 	defer relStats.mu.Unlock()
-	s := relStats.shared[oid]
-	if s == nil {
-		s = &relStatCounters{}
-		relStats.shared[oid] = s
-	}
+	s := relStats.sharedFor(relKey(ctx, oid))
 	s.numScans++
+	s.lastScan = timestampTz(time.Now())
 }
 
 // recordRelInsert / recordRelUpdate / recordRelDelete / recordRelTruncate stage
@@ -651,9 +607,10 @@ func recordRelInsert(ctx *Context, oid uint32, n int64) {
 		return
 	}
 	id := sessionStatsID(ctx)
-	relStats.recordInsert(id, oid, n)
+	relStats.recordInsert(id, relKey(ctx, oid), n)
 	if !inExplicitTxn(ctx) {
 		relStats.commitXact(id)
+		flushWithoutSession(ctx, id)
 	}
 }
 
@@ -662,9 +619,10 @@ func recordRelUpdate(ctx *Context, oid uint32, n int64) {
 		return
 	}
 	id := sessionStatsID(ctx)
-	relStats.recordUpdate(id, oid, n)
+	relStats.recordUpdate(id, relKey(ctx, oid), n)
 	if !inExplicitTxn(ctx) {
 		relStats.commitXact(id)
+		flushWithoutSession(ctx, id)
 	}
 }
 
@@ -673,9 +631,10 @@ func recordRelDelete(ctx *Context, oid uint32, n int64) {
 		return
 	}
 	id := sessionStatsID(ctx)
-	relStats.recordDelete(id, oid, n)
+	relStats.recordDelete(id, relKey(ctx, oid), n)
 	if !inExplicitTxn(ctx) {
 		relStats.commitXact(id)
+		flushWithoutSession(ctx, id)
 	}
 }
 
@@ -684,9 +643,10 @@ func recordRelTruncate(ctx *Context, oid uint32) {
 		return
 	}
 	id := sessionStatsID(ctx)
-	relStats.recordTruncate(id, oid)
+	relStats.recordTruncate(id, relKey(ctx, oid))
 	if !inExplicitTxn(ctx) {
 		relStats.commitXact(id)
+		flushWithoutSession(ctx, id)
 	}
 }
 
@@ -719,25 +679,6 @@ func tableOIDFromCatalog(t *catalog.Table) uint32 {
 	return t.OID
 }
 
-// TriggerSnapshot returns (nDeadTup, nInsSinceVacuum, nModSinceAnalyze) for a
-// relation OID — exported for the autovacuum launcher's trigger formula.
-func TriggerSnapshot(oid uint32) (dead, ins, mod int64) {
-	return relStats.triggerSnapshot(oid)
-}
-
-// ResetVacuumTriggers zeroes n_dead_tup / n_ins_since_vacuum after a
-// successful VACUUM (exported for the autovacuum launcher).
-func ResetVacuumTriggers(oid uint32) { relStats.resetVacuumTriggers(oid) }
-
-// ResetAnalyzeTriggers zeroes n_mod_since_analyze after a successful ANALYZE
-// (exported for the autovacuum launcher).
-func ResetAnalyzeTriggers(oid uint32) { relStats.resetAnalyzeTriggers(oid) }
-
-// BumpTriggersForTest is a test hook matching bumpTriggers.
-func BumpTriggersForTest(oid uint32, dead, ins, mod int64) {
-	relStats.bumpTriggers(oid, dead, ins, mod)
-}
-
 // FlushSessionStats is pgstat_shutdown_hook's flush at backend exit: a
 // session's pending relation and function statistics reach the shared store
 // when its connection ends, so other sessions see them (pg_stat_user_tables,
@@ -750,6 +691,87 @@ func FlushSessionStats(sessionID uint64, dbOid uint32) {
 		return
 	}
 	funcs := funcStats.flush(sessionID)
-	rels := relStats.flush(sessionID)
-	dbStats.noteFlush(dbOid, rels, funcs)
+	relStats.flush(sessionID)
+	dbStats.noteFlush(dbOid, funcs)
+}
+
+// flushWithoutSession reports what a background process counted. It has no
+// connection whose idle time reports it.
+func flushWithoutSession(ctx *Context, id uint64) {
+	if id == 0 && relStats.flush(0) {
+		dbStats.noteFlush(ctx.CurrentDatabaseOid, nil)
+	}
+}
+
+// StatsReporter is pgstat_report_stat of one connection: what its transactions
+// counted reaches the shared entries when it waits for a command, but not each
+// time.
+type StatsReporter struct {
+	mu           sync.Mutex
+	sessionID    uint64
+	dbOid        uint32
+	idle, closed bool
+	lastFlush    time.Time
+	timer        *time.Timer
+	timerSet     bool
+}
+
+// pgstat.c's PGSTAT_MIN_INTERVAL and PGSTAT_IDLE_INTERVAL. Its
+// PGSTAT_MAX_INTERVAL is about entries that somebody else has locked.
+const (
+	statsMinInterval  = time.Second
+	statsIdleInterval = 10 * time.Second
+)
+
+func NewStatsReporter(sessionID uint64, dbOid uint32) *StatsReporter {
+	return &StatsReporter{sessionID: sessionID, dbOid: dbOid}
+}
+
+// Idle is for a connection that waits for a command and has no transaction.
+func (r *StatsReporter) Idle() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.idle = true
+	if now := time.Now(); now.Sub(r.lastFlush) > statsMinInterval {
+		r.lastFlush = now
+		FlushSessionStats(r.sessionID, r.dbOid)
+		return
+	}
+	if r.timerSet {
+		return
+	}
+	r.timerSet = true
+	if r.timer == nil {
+		r.timer = time.AfterFunc(statsIdleInterval, r.timeout)
+	} else {
+		r.timer.Reset(statsIdleInterval)
+	}
+}
+
+func (r *StatsReporter) timeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.timerSet = false
+	if r.idle && !r.closed {
+		r.lastFlush = time.Now()
+		FlushSessionStats(r.sessionID, r.dbOid)
+	}
+}
+
+// Busy is for a connection that has got a command.
+func (r *StatsReporter) Busy() {
+	r.mu.Lock()
+	r.idle = false
+	r.mu.Unlock()
+}
+
+// Close reports the rest (pgstat_shutdown_hook).
+func (r *StatsReporter) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	FlushSessionStats(r.sessionID, r.dbOid)
 }

@@ -489,7 +489,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
+		if op.tree, err = newForeignTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -501,7 +501,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
+		if op.tree, err = newForeignTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -568,6 +568,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return newCallOp(p), nil
 	case *optimizer.BitmapIndexScan:
 		return maybeInstrument(p, newBitmapIndexScanOp(p), scope), nil
+	case *optimizer.TidScan:
+		return maybeInstrument(p, &tidScanOp{plan: p}, scope), nil
 	case *optimizer.BitmapHeapScan:
 		// EX1-02b: stamp the threaded bound — BitmapQual recheck refs and
 		// Cond refs folded first, then unioned with the parent walk; either
@@ -1118,7 +1120,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
+		if op.tree, err = newForeignTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpUpdate, childA: noChild, childB: noChild, state: &updateOpState{op: op}}), nil
@@ -1131,7 +1133,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
+		if op.tree, err = newForeignTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpDelete, childA: noChild, childB: noChild, state: &deleteOpState{op: op}}), nil

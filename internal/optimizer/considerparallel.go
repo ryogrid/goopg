@@ -228,6 +228,10 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, x.SAOPKeys) {
 			return false
 		}
+	case *TidScan:
+		if tableIsUnsafeForParallel(x.Table) || !exprListParallelSafe(cat, x.TidQuals) {
+			return false
+		}
 	case *BitmapHeapScan:
 		if tableIsUnsafeForParallel(x.Table) {
 			return false
@@ -610,6 +614,8 @@ func subPlanParallelSafe(n Node, cat catalog.Catalog) bool {
 		case *IndexOnlyScan:
 			ok = !tableIsUnsafeForParallel(x.Table)
 		case *BitmapHeapScan:
+			ok = !tableIsUnsafeForParallel(x.Table)
+		case *TidScan:
 			ok = !tableIsUnsafeForParallel(x.Table)
 		case *Project, *Filter, *Join, *NestedLoopIndexJoin, *Aggregate, *Sort,
 			*Distinct, *DistinctOn, *Limit, *Values:

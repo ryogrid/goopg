@@ -1447,13 +1447,13 @@ func BuildDefaultRegistry() *Registry {
 	r.MustRegister(NewVariable(Variable{
 		Name: "autovacuum_max_workers", Type: TypeInt, BootVal: "3",
 		MinVal: 1, MaxVal: 262143,
-		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); the autovacuum launcher does not read it yet
+		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c)
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "autovacuum_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "-1",
 		MinVal: -1, MaxVal: 2147483647,
-		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); the autovacuum launcher does not read it yet
+		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c)
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{

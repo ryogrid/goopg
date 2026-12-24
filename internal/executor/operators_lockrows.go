@@ -385,6 +385,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return v, nil
 		case *bitmapHeapScanOp:
 			return v, nil
+		case *tidScanOp:
+			return v, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
 			op = v.child
@@ -588,6 +590,11 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			return nil, nil
 		case *bitmapHeapScanOp:
 			if v.rel == targetRel || (v.tbl != nil && ctx != nil && ctx.Catalog.RelFileNode(v.tbl) == targetRel) {
+				return v, nil
+			}
+			return nil, nil
+		case *tidScanOp:
+			if v.rel == targetRel || ctx != nil && ctx.Catalog.RelFileNode(v.plan.Table) == targetRel {
 				return v, nil
 			}
 			return nil, nil

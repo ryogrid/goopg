@@ -1,0 +1,21 @@
+-- Columns of a subquery that nothing reads are NULL in its plan.
+set max_parallel_workers_per_gather = 0;
+create table zb (x int, y int, z text);
+explain (verbose, costs off) select x.z from (select * from zb order by y limit 3) x;
+explain (verbose, costs off) select x.z from (select * from zb order by y limit 3) x where x.x > 1;
+explain (verbose, costs off) select x.z from (select distinct on (y) * from zb) x;
+explain (verbose, costs off) select x.z from (select distinct * from zb) x;
+explain (verbose, costs off) select x from (select * from zb limit 3) x;
+explain (verbose, costs off) select x.x from (select * from zb for update) x;
+explain (verbose, costs off) select x.x from (select x, count(*) c, y from zb group by x, y) x;
+create view zv as select x, y from zb;
+explain (verbose, costs off) select x from zv;
+explain (verbose, costs off) select x from zb where exists (select 1);
+explain (verbose, costs off) select distinct x from zb;
+create table zp (k int, v text) partition by list (k);
+create table zp1 partition of zp for values in (1);
+create table zp2 partition of zp for values in (2);
+explain (verbose, costs off) select * from zp where k = 2;
+explain (verbose, costs off) select * from zp2 where k = 2;
+explain (verbose, costs off) select k, count(*) from zp where k = 2 group by k;
+explain (verbose, costs off) select * from zp where k = 3;

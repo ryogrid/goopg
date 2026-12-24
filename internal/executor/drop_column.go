@@ -34,6 +34,14 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 
+	before := []int{drop}
+	for _, at := range tbl.DroppedBefore {
+		if at > drop {
+			at--
+		}
+		before = append(before, at)
+	}
+	tbl.DroppedBefore = before
 	oldCols := tbl.Columns
 	newCols := make([]catalog.Column, 0, len(oldCols)-1)
 	newCols = append(append(newCols, oldCols[:drop]...), oldCols[drop+1:]...)
@@ -65,7 +73,65 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	if err := o.renumberAttributes(tbl, drop); err != nil {
 		return err
 	}
-	return rewriteStoredRules(ctx, rules)
+	if err := rewriteStoredRules(ctx, rules); err != nil {
+		return err
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		return followColumnInViews(ctx, im, tbl.OID, columnChange{kind: 'd', at: drop, columns: oldCols})
+	}
+	return nil
+}
+
+// dropColumnUsers is what DROP COLUMN does to the views, triggers and policies
+// that name the column: an error, or with CASCADE they go. With recurse the
+// columns of the children go with it.
+func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, recurse bool, behavior parser.DropBehavior) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil // such a catalog has none
+	}
+	used := false
+	var columns []*dropObject
+	var add func(tbl *catalog.Table, at int)
+	add = func(tbl *catalog.Table, at int) {
+		if recurse {
+			for _, child := range append(d.im.PartitionChildren(tbl.OID, d.dbOid), d.im.InheritanceChildren(tbl.OID, d.dbOid)...) {
+				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) {
+					add(child, i)
+				}
+			}
+		}
+		users := d.columnUsers(o, tbl, at)
+		used = used || len(users) > 0
+		columns = append(columns, &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
+			desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
+			deps: func() []*dropObject { return users }})
+	}
+	add(tbl, at)
+	if !used {
+		return nil
+	}
+	return o.performDeletions(columns, behavior)
+}
+
+func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []*dropObject) {
+	for _, v := range viewsUsingColumn(o.ctx, d.im, tbl, at) {
+		users = append(users, d.dropTableObject(o, v))
+	}
+	for i := range tbl.Triggers {
+		// A copy goes with its original.
+		if t := &tbl.Triggers[i]; t.ParentOID == 0 && triggerUsesColumn(tbl, t, at) {
+			users = append(users, d.dropTriggerObject(tbl, *t))
+		}
+	}
+	for _, t := range d.im.UserRelations(d.dbOid) {
+		for _, p := range t.Policies {
+			if t.OID == tbl.OID && policyUsesColumn(o.ctx, tbl, p, at) || policySubqueryUsesColumn(o.ctx, t, p, tbl, at) {
+				users = append(users, d.dropPolicyObject(t, p))
+			}
+		}
+	}
+	return users
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column

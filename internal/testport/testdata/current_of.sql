@@ -90,3 +90,13 @@ begin; declare c cursor for select * from par p where exists (select from o wher
 begin; declare c cursor for select * from pt left join o on o.id=pt.k+4 order by v for update of pt; fetch 4 from c; update pt set v=-1 where current of c returning *; rollback;
 \echo == a transaction that is rolled back in part
 begin; declare c cursor for select * from o where id=3 for update; fetch c; savepoint a; update o set x=1 where current of c returning *; rollback to a; update o set x=x+1 where current of c returning *; rollback;
+create table tt(k int, v int) partition by list(k); create table tt1 partition of tt for values in (1); create table tt2 partition of tt for values in (2); insert into tt values (1,10),(2,20),(1,11),(2,21);
+create table o2(id int primary key, x int); insert into o2 select i, i*10 from generate_series(1,5) i;
+\echo == a tid scan
+begin; declare c cursor for select * from o2 where ctid = any('{"(0,2)","(0,4)"}'); fetch 2 from c; update o2 set x=0 where current of c returning *; rollback;
+begin; declare c cursor for select * from o2 where ctid = '(0,2)' for update; fetch 1 from c; update o2 set x=0 where current of c returning *; update o2 set x=x+1 where current of c returning *; rollback;
+begin; declare c cursor for select * from tt where ctid = '(0,2)'; fetch 2 from c; update tt set v=0 where current of c returning *; rollback;
+begin; declare c cursor for select * from tt where ctid = '(0,2)' for update; fetch 1 from c; delete from tt1 where current of c returning *; rollback;
+begin; select * from tt where ctid = '(0,2)' for update; rollback;
+begin; declare c cursor for select o2.* from o2 join tt on tt.v = o2.x+1 where o2.ctid = '(0,2)' for update of o2; fetch 1 from c; update o2 set x=0 where current of c returning *; rollback;
+begin; declare c cursor for select * from o2 where ctid = '(0,2)'; fetch 2 from c; update o2 set x=0 where current of c returning *; rollback;

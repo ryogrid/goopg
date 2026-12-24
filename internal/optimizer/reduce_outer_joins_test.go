@@ -291,8 +291,8 @@ func TestReduceOuterJoinsMultiJoinChain(t *testing.T) {
 	}
 }
 
-func TestReduceOuterJoinsLikeNoDemotion(t *testing.T) {
-	// a LEFT JOIN b WHERE b.x LIKE 'foo' → no demotion (LIKE is not strict).
+func TestReduceOuterJoinsLikeDemotion(t *testing.T) {
+	// a LEFT JOIN b WHERE b.x LIKE 'foo' → INNER: textlike is strict.
 	from := []parser.FromExpr{{
 		Base: parser.RangeVar{Name: "a"},
 		Joins: []parser.JoinExpr{
@@ -307,8 +307,8 @@ func TestReduceOuterJoinsLikeNoDemotion(t *testing.T) {
 
 	reduceAll(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("LEFT JOIN with LIKE in WHERE: got %v, want JoinLeft (no demotion)", got)
+	if got := from[0].Joins[0].Type; got != parser.JoinInner {
+		t.Errorf("LEFT JOIN with LIKE in WHERE: got %v, want JoinInner", got)
 	}
 }
 

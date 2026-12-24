@@ -398,6 +398,10 @@ func matchSingleTableSAOPPredicate(f Expr) (*ColumnRef, []Expr, bool) {
 	if !ok {
 		return nil, nil, false
 	}
+	if runtimeArrayOperand(ix) {
+		keys, ok := saopArrayKey(catalog.Column{Type: col.Type}, ix.List[0])
+		return col, keys, ok
+	}
 	for _, e := range ix.List {
 		if !isSAOPProbeElement(e) {
 			return nil, nil, false

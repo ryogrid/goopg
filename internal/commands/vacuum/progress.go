@@ -69,9 +69,9 @@ func (p *Progress) setPhase(ph int32) {
 // blocks). An approximation, not TidStoreMemoryUsage itself (ledger).
 const deadItemsBlockBytes = 2176
 
-// deadItemsBytes is the dead-item store's memory estimate for tids, which
+// DeadItemsBytes is the dead-item store's memory estimate for tids, which
 // are in block order.
-func deadItemsBytes(tids []storage.ItemPointer) int64 {
+func DeadItemsBytes(tids []storage.ItemPointer) int64 {
 	var blocks int64
 	last := storage.BlockNumber(0)
 	for i, t := range tids {

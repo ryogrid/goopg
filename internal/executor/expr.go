@@ -8594,6 +8594,12 @@ func fkActionClause(a parser.FKAction) string {
 // or REFERENCING transition-table clauses, so neither is emitted.
 // DU-002 slice 319.
 func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
+	return triggerDef(tbl, trig, nil, nil)
+}
+
+// triggerDef is buildTriggerDefString with a table or a function without its
+// schema if the schema is on the search path given for it.
+func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string) string {
 	var b strings.Builder
 	// A CONSTRAINT TRIGGER deparses as `CREATE CONSTRAINT TRIGGER` (ruleutils.c
 	// pg_get_triggerdef_worker, gated on a valid tgconstraint). DU-002 slice 327.
@@ -8656,8 +8662,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(pgQuoteIdent(schema))
-	b.WriteByte('.')
+	if !slices.Contains(tablePath, schema) {
+		b.WriteString(pgQuoteIdent(schema))
+		b.WriteByte('.')
+	}
 	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
@@ -8717,8 +8725,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		if fnSchema == "" {
 			fnSchema = "public"
 		}
-		b.WriteString(pgQuoteIdent(fnSchema))
-		b.WriteByte('.')
+		if !slices.Contains(functionPath, fnSchema) {
+			b.WriteString(pgQuoteIdent(fnSchema))
+			b.WriteByte('.')
+		}
 	}
 	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
@@ -10306,6 +10316,22 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
+	case x.Quantified && !x.SplicedArray && len(x.List) == 1:
+		var bp int64
+		t, ok := optimizer.ExprResultType(x.List[0])
+		if p, isParam := x.List[0].(*optimizer.ParamRef); isParam {
+			t, ok = p.Type, true
+		}
+		if ok {
+			name, isArray := strings.CutSuffix(t.Name, "[]")
+			if (isArray || t.IsArray) && bpcharCatalogType(catalog.Type{Name: name}) {
+				bp = 1
+			}
+		}
+		lit := isBareStringLit(x.List[0])
+		for i := range itemBP {
+			itemBP[i], itemLit[i] = bp, lit
+		}
 	case len(values) == len(x.List):
 		for i, e := range x.List {
 			itemBP[i] = declaredBpcharTypmod(e)
@@ -10527,13 +10553,16 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		if v.Kind == KindString {
 			s := v.StringValue()
 			if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
-				elems := parseTextArray(s)
+				elems := parseTextArrayElems(s)
+				if arr, ok := parseMDArrayText(s, ','); ok {
+					elems = arr.elems // of all dimensions
+				}
 				out := make([]Datum, len(elems))
 				for i, el := range elems {
-					if el == "NULL" {
+					if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
 						out[i] = NullDatum
 					} else {
-						out[i] = NewStringDatum(el)
+						out[i] = NewStringDatum(el.Text)
 					}
 				}
 				return out, nil
@@ -11159,14 +11188,44 @@ func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
 // assignment and caches the full result row in ctx.MultiAssignSubqCache keyed
 // by the *MultiAssignSubqRow pointer. The cache is cleared per-row by the
-// update executor before evaluating SET expressions.
+// update executor before evaluating SET expressions; an uncorrelated subquery
+// is evaluated once.
 func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
+	if x.IsNonCorrelated {
+		// An initplan, as an uncorrelated ARRAY sublink.
+		stat := ctx.subPlanStat(x)
+		stat.Calls++
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == x.NCols {
+			stat.CacheHits++
+			return cached, nil
+		}
+		stat.CacheMisses++
+		row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctx.subqCachePut(cacheKey, true, row)
+		return row, nil
+	}
 	key := uintptr(unsafe.Pointer(x))
 	if ctx.MultiAssignSubqCache != nil {
 		if cached, ok := ctx.MultiAssignSubqCache[key]; ok {
 			return cached, nil
 		}
 	}
+	row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.MultiAssignSubqCache == nil {
+		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
+	}
+	ctx.MultiAssignSubqCache[key] = row
+	return row, nil
+}
+
+func evalMultiAssignSubqRowOnce(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
 	defer ctx.pushOuterRow(slot, 0)()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -11185,10 +11244,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		for i := range nulls {
 			nulls[i] = NullDatum
 		}
-		if ctx.MultiAssignSubqCache == nil {
-			ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-		}
-		ctx.MultiAssignSubqCache[key] = nulls
 		return nulls, nil
 	}
 	if err != nil {
@@ -11207,10 +11262,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		}
 		return nil, err2
 	}
-	if ctx.MultiAssignSubqCache == nil {
-		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-	}
-	ctx.MultiAssignSubqCache[key] = result
 	return result, nil
 }
 
@@ -13504,9 +13555,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				continue
 			}
 			if colno != 0 {
-				return NewStringDatum(catalog.BuildIndexDefColumn(idx, colno)), nil
+				return NewStringDatum(displayOperators(ctx, catalog.BuildIndexDefColumn(idx, colno))), nil
 			}
-			return NewStringDatum(buildIndexDefString(ctx, idx)), nil
+			return NewStringDatum(displayOperators(ctx, buildIndexDefString(ctx, idx))), nil
 		}
 		return NullDatum, nil
 
@@ -13652,7 +13703,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if def == "" {
 					return NullDatum, nil
 				}
-				return NewStringDatum(def), nil
+				if tbl, ok := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx)); ok {
+					if at := strings.LastIndex(def, " FROM "); at >= 0 {
+						def = def[:at] + " FROM " + displayRelation(ctx, im, tbl)
+					}
+				}
+				return NewStringDatum(displayOperators(ctx, def)), nil
 			}
 		}
 		return NullDatum, nil
@@ -13681,7 +13737,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if def == "" {
 					return NullDatum, nil
 				}
-				return NewStringDatum(def), nil
+				return NewStringDatum(displayOperators(ctx, def)), nil
 			}
 		}
 		return NullDatum, nil
@@ -13744,6 +13800,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			v, _ := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32)
 			targetOID = uint32(v)
 		}
+		pretty := 0 // with it, the table has its schema only if it needs one
+		if len(x.Args) > 1 {
+			d, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || d.IsNull() {
+				return NullDatum, err
+			}
+			if d.BoolValue() {
+				pretty = 1
+			}
+		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
@@ -13753,7 +13819,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
 						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
-					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
+					path := searchPathSchemas(ctx)
+					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path))), nil
 				}
 			}
 		}
@@ -13796,7 +13863,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if idx.OID != targetOID || (!idx.IsConstraint && !idx.IsExclusion) {
 				continue
 			}
-			return NewStringDatum(buildConstraintDefString(idx)), nil
+			return NewStringDatum(displayOperators(ctx, buildConstraintDefString(idx))), nil
 		}
 		// CHECK constraints are not index-backed; they live in the owning
 		// table's NamedChecks. pg_dump's getTableConstraints query selects
@@ -13911,7 +13978,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if err != nil || def == "" {
 			return NullDatum, err
 		}
-		return NewStringDatum(def), nil
+		return NewStringDatum(displayOperators(ctx, def)), nil
 
 	case "array_to_string":
 		// array_to_string(anyarray, text [, text]) → text — joins array elements with separator.
@@ -13979,7 +14046,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
-		return NewStringDatum(PartitionKeyDef(tbl)), nil
+		return NewStringDatum(displayOperators(ctx, PartitionKeyDef(tbl))), nil
 
 	case "pg_get_expr":
 		// pg_get_expr(tree pg_node_tree, relation oid [, pretty bool]) → text
@@ -14565,7 +14632,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NullDatum, nil
 			}
-			return NewStringDatum(buildFunctionDef(r)), nil
+			return NewStringDatum(buildFunctionDef(ctx, r)), nil
 		}
 	case "pg_get_function_arguments":
 		// pg_get_function_arguments(oid) → text: comma-separated arg list
@@ -14576,7 +14643,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
-					return NewStringDatum(buildFunctionArguments(r, true)), nil
+					return NewStringDatum(buildFunctionArguments(ctx, r, true)), nil
 				}
 				// A built-in function: PG 18.3's own text (M0149-0001h1a23).
 				if sig, ok := catalog.LookupBuiltinFunctionSignature(uint32(oidArg.Int)); ok {
@@ -14599,7 +14666,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
-					return NewStringDatum(buildFunctionArguments(r, false)), nil
+					return NewStringDatum(buildFunctionArguments(ctx, r, false)), nil
 				}
 				if sig, ok := catalog.LookupBuiltinFunctionSignature(uint32(oidArg.Int)); ok {
 					return NewStringDatum(sig.Identity), nil
@@ -18016,8 +18083,8 @@ case "pg_char_to_encoding":
 	// between mutating and observing steps. Design 0118-0124 (M0118-0009 rung 2).
 	case "pg_stat_force_next_flush":
 		funcs := funcStats.flush(sessionStatsID(ctx))
-		rels := relStats.flush(sessionStatsID(ctx))
-		dbStats.noteFlush(ctx.CurrentDatabaseOid, rels, funcs)
+		relStats.flush(sessionStatsID(ctx))
+		dbStats.noteFlush(ctx.CurrentDatabaseOid, funcs)
 		return NewStringDatum(""), nil
 	// pg_stat_have_stats(kind text, dboid oid, objid int8) → boolean: whether
 	// the cumulative statistics system holds an entry (pgstatfuncs.c,
@@ -18149,7 +18216,7 @@ case "pg_char_to_encoding":
 		return evalPgStatResetSubscriptionStats(x, slot, ctx)
 	case "pg_stat_reset":
 		funcStats.resetAll()
-		relStats.resetAll()
+		relStats.resetDatabase(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		// pgstat_reset_counters resets the current database's entry, its
 		// conflict_* counters (pg_stat_database_conflicts) included.
 		// M0149-0039.
@@ -18181,7 +18248,10 @@ case "pg_char_to_encoding":
 		"pg_stat_get_dead_tuples",
 		"pg_stat_get_ins_since_vacuum",
 		"pg_stat_get_mod_since_analyze",
-		"pg_stat_get_vacuum_count":
+		"pg_stat_get_vacuum_count",
+		"pg_stat_get_autovacuum_count",
+		"pg_stat_get_analyze_count",
+		"pg_stat_get_autoanalyze_count":
 		oid, ok, err := statFuncOIDArg(x, slot, ctx)
 		if err != nil {
 			return Datum{}, err
@@ -18189,7 +18259,7 @@ case "pg_char_to_encoding":
 		if !ok {
 			return NullDatum, nil
 		}
-		c, _ := relStats.get(oid)
+		c, _ := relStats.get(relKey(ctx, oid))
 		var v int64
 		switch name {
 		case "pg_stat_get_numscans":
@@ -18208,18 +18278,8 @@ case "pg_char_to_encoding":
 			v = c.tuplesDeleted
 		case "pg_stat_get_live_tuples":
 			v = c.deltaLive
-			if v < 0 {
-				v = 0 // PG clamps live-tuple estimate to non-negative
-			}
 		case "pg_stat_get_dead_tuples":
-			// Read the flushed shared entry (PgStat_StatTabEntry.dead_tuples),
-			// fed by the transactional fold — an aborted xact's inserted+updated
-			// tuples land here as dead — NOT the non-transactional
-			// autovacuum-trigger store, which is launcher-facing only.
 			v = c.deltaDead
-			if v < 0 {
-				v = 0 // PG clamps dead-tuple estimate to non-negative at flush
-			}
 		case "pg_stat_get_ins_since_vacuum":
 			// Flushed attempted inserts since the last VACUUM (aborted inserts
 			// count — pgstat_relation_flush_cb adds tuples_inserted).
@@ -18230,6 +18290,12 @@ case "pg_char_to_encoding":
 			v = c.changedTuples
 		case "pg_stat_get_vacuum_count":
 			v = c.vacuumCount
+		case "pg_stat_get_autovacuum_count":
+			v = c.autovacuumCount
+		case "pg_stat_get_analyze_count":
+			v = c.analyzeCount
+		case "pg_stat_get_autoanalyze_count":
+			v = c.autoanalyzeCount
 		}
 		return NewIntDatum(v), nil
 	// pg_stat_get_xact_tuples_inserted(oid) → bigint: rows inserted into the
@@ -18248,7 +18314,7 @@ case "pg_char_to_encoding":
 		if !ok {
 			return NullDatum, nil
 		}
-		c, _ := relStats.peekStaging(sessionStatsID(ctx), oid)
+		c, _ := relStats.peekStaging(sessionStatsID(ctx), relKey(ctx, oid))
 		return NewIntDatum(c.tuplesInserted), nil
 
 	// hashint2/hashint4/hashint8/hashoid/hashchar/hashfloat4/hashfloat8/
@@ -21887,7 +21953,7 @@ func routineOrAggregateArgs(cat catalog.Catalog, oid uint32) *catalog.Routine {
 	return nil
 }
 
-func buildFunctionArguments(r *catalog.Routine, printDefaults bool) string {
+func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool) string {
 	if len(r.ArgTypes) == 0 {
 		return ""
 	}
@@ -21940,7 +22006,7 @@ func buildFunctionArguments(r *catalog.Routine, printDefaults bool) string {
 		// deparse-canonical default expression positionally in ArgDefaults.
 		if printDefaults && i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			part.WriteString(" DEFAULT ")
-			part.WriteString(r.ArgDefaults[i])
+			part.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
 		}
 		parts = append(parts, part.String())
 	}
@@ -21999,7 +22065,7 @@ func argIsInput(modes []string, i int) bool {
 // buildFunctionDef reconstructs the CREATE FUNCTION / CREATE PROCEDURE DDL
 // for pg_get_functiondef(). Matches PostgreSQL's output format: schema-qualified
 // name, arg types, optional modifiers (STABLE/STRICT/etc.), then body.
-func buildFunctionDef(r *catalog.Routine) string {
+func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 	var sb strings.Builder
 
 	// Header: CREATE OR REPLACE FUNCTION/PROCEDURE schema.name(args)
@@ -22057,7 +22123,7 @@ func buildFunctionDef(r *catalog.Routine) string {
 		// of buildFunctionArguments; output args never have a default).
 		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			sb.WriteString(" DEFAULT ")
-			sb.WriteString(r.ArgDefaults[i])
+			sb.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
 		}
 	}
 	sb.WriteString(")\n")

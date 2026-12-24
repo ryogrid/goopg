@@ -108,6 +108,9 @@ func createPlanNodeUnpriced(p *Path) (Node, outputLayout) {
 		// the probe machinery removed. createplansimple.go.
 		n := createSeqScanPlan(p)
 		return n, baseRelLayout(p.Rel, n)
+	case PathTidScan:
+		n := createTidScanPlan(p)
+		return n, baseRelLayout(p.Rel, n)
 	case PathForeign:
 		n := createForeignScanPlan(p)
 		return n, foreignJoinLayout(p.Rel, n)

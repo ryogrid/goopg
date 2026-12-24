@@ -3,6 +3,8 @@ package optimizer
 import (
 	"fmt"
 	"slices"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // The target lists of a plan that LockRows computes again, for EXPLAIN. The
@@ -16,6 +18,9 @@ type RelOutput struct {
 	RTID   int32
 	Rel    Node
 	Column string
+	// Row is the name that RETURNING has for the old or the new row, if it is a
+	// column of one.
+	Row string
 }
 
 // relOutputs has the lists by node. members has the inheritance parents of the
@@ -23,6 +28,7 @@ type RelOutput struct {
 type relOutputs struct {
 	lists   map[Node][]RelOutput
 	members map[int32]int32
+	tree    *ModifyTree
 }
 
 // leafOutput is a column of a scan.
@@ -138,62 +144,138 @@ func markedOrigin(outer, inner Node, marks []int) originFunc {
 	}
 }
 
-// RowMarkOutputs are the junk columns of the plan in the order of
-// PlannerInfo.rowMarks, and then the tableoids of rows from an inheritance tree.
-func (n *LockRows) RowMarkOutputs() []RelOutput {
-	var locked, others, tableoids []RelOutput
-	add := func(isLocked bool, m RelOutput) {
-		if isLocked {
-			locked = appendOutput(locked, m)
-		} else {
-			others = appendOutput(others, m)
-		}
+// RowMarkOutputs are the junk columns of the plan: marks in the order of
+// PlannerInfo.rowMarks, and then identity, which the members of inheritance trees
+// add (expand_inherited_rtentry, add_row_identity_columns).
+func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
+	type markedRel struct {
+		row          RelOutput // its row, for the relation
+		member       bool
+		ctid, copied bool
+		locked       bool
+		target       bool
 	}
+	var rels []*markedRel
 	appended := appendedRels(n.Child)
+	add := func(row RelOutput, m markedRel) {
+		if parent := n.members[row.RTID]; parent != 0 {
+			m.member = true
+			if appended[parent] {
+				row.RTID = parent
+			}
+		}
+		for _, r := range rels {
+			if r.row == row {
+				r.ctid, r.copied, r.locked = r.ctid || m.ctid, r.copied || m.copied, r.locked || m.locked
+				return
+			}
+		}
+		m.row = row
+		rels = append(rels, &m)
+	}
 	for _, leaf := range RecheckLeaves(n.Child) {
 		if fs, ok := leaf.(*ForeignScan); ok {
-			rels := fs.rowCopies
+			copies := fs.rowCopies
 			if fs.Rels == nil && fs.marked {
-				rels = []*ForeignScan{fs}
+				copies = []*ForeignScan{fs}
 			}
-			for _, r := range rels {
-				id := r.RTID
-				if parent := n.members[id]; appended[parent] {
-					id = parent
-				}
-				add(r.RowMark != 0, RelOutput{RTID: id, Column: "*"})
+			for _, r := range copies {
+				add(RelOutput{RTID: r.RTID, Column: "*"}, markedRel{ctid: r.MarkCtid, copied: r.tree == nil || r.tree.oldRow, locked: r.RowMark != 0, target: r.tree != nil})
 			}
 			continue
 		}
 		if p, ok := leaf.(*Project); ok && p.rowCopy {
-			add(false, leafOutput(leaf, "*"))
+			add(leafOutput(leaf, "*"), markedRel{copied: true})
 			continue
 		}
-		mark := RowMarkColumn(leaf.Output())
-		if mark == "" {
-			continue
+		if mark := RowMarkColumn(leaf.Output()); mark != "" {
+			add(RelOutput{RTID: leafRTID(leaf), Column: "*"}, markedRel{ctid: true,
+				locked: slices.ContainsFunc(n.Locks, func(l LockedRel) bool { return l.CtidName() == mark }),
+				target: n.tree != nil && mark == n.tree.Ctid})
 		}
-		id := leafRTID(leaf)
-		if parent := n.members[id]; parent != 0 {
-			if appended[parent] {
-				id = parent
+	}
+	slices.SortStableFunc(rels, func(a, b *markedRel) int { return int(a.row.RTID - b.row.RTID) })
+	with := func(r *markedRel, column string) RelOutput {
+		c := r.row
+		c.Column = column
+		return c
+	}
+	for _, r := range rels {
+		switch {
+		case !r.member:
+		case r.target:
+			identity = append(identity, with(r, "tableoid"), with(r, "ctid"))
+			if n.tree.oldRow && slices.ContainsFunc(n.tree.List, func(m ModifyMember) bool { return m.Foreign != nil }) {
+				identity = append(identity, r.row)
 			}
-			tableoids = appendOutput(tableoids, RelOutput{RTID: id, Column: "tableoid"})
+		default:
+			if r.copied {
+				identity = append(identity, r.row)
+			}
+			identity = append(identity, with(r, "tableoid"))
 		}
-		add(slices.ContainsFunc(n.Locks, func(l LockedRel) bool { return l.CtidName() == mark }), RelOutput{RTID: id, Column: "ctid"})
 	}
-	byIndex := func(a, b RelOutput) int { return int(a.RTID - b.RTID) }
-	slices.SortStableFunc(locked, byIndex)
 	// The locking clauses name their relations in the order of the marks.
-	place := func(m RelOutput) int {
-		return slices.IndexFunc(n.Locks, func(l LockedRel) bool { return l.RTID == m.RTID })
+	place := func(r *markedRel) int {
+		return slices.IndexFunc(n.Locks, func(l LockedRel) bool { return l.RTID == r.row.RTID })
 	}
-	if !slices.ContainsFunc(locked, func(m RelOutput) bool { return place(m) < 0 }) {
-		slices.SortStableFunc(locked, func(a, b RelOutput) int { return place(a) - place(b) })
+	named := !slices.ContainsFunc(rels, func(r *markedRel) bool { return r.locked && place(r) < 0 })
+	slices.SortStableFunc(rels, func(a, b *markedRel) int {
+		switch {
+		case a.locked != b.locked && a.locked:
+			return -1
+		case a.locked != b.locked:
+			return 1
+		case a.locked && named:
+			return place(a) - place(b)
+		}
+		return 0
+	})
+	for _, r := range rels {
+		switch {
+		case r.target:
+		case r.ctid:
+			marks = append(marks, with(r, "ctid"))
+		default:
+			marks = append(marks, r.row)
+		}
 	}
-	slices.SortStableFunc(others, byIndex)
-	slices.SortStableFunc(tableoids, byIndex)
-	return slices.Concat(locked, others, tableoids)
+	return marks, identity
+}
+
+// RowText is the text of c, the row of a relation, whose name is rel: a member's
+// row is converted to the type of the partitioned table above its scan, and a local
+// table to change has none.
+func (n *LockRows) RowText(c RelOutput, rel string, atScan bool) string {
+	parent := func(id int32) int32 {
+		if p := n.members[id]; p != 0 {
+			return p
+		}
+		return id
+	}
+	if n.tree != nil {
+		for i, m := range n.tree.List {
+			id := leafRTID(m.Scan)
+			if id != c.RTID && (i > 0 || parent(id) != c.RTID) {
+				continue
+			}
+			switch {
+			case m.Foreign != nil:
+				return rel + ".*"
+			case atScan:
+				return "NULL::record"
+			}
+			return "(NULL::record)"
+		}
+	}
+	if !atScan && c.RTID != 0 {
+		for id, name := range n.rowTypes {
+			if id == c.RTID || parent(id) == c.RTID {
+				return "((" + rel + ".*)::" + sqlkeywords.QuoteIdentifier(name) + ")"
+			}
+		}
+	}
+	return rel + ".*"
 }
 
 // appendedRels are the relations whose members an Append in the plan returns.
@@ -223,22 +305,124 @@ func leafRTID(leaf Node) int32 {
 	return 0
 }
 
-// TargetExpr is an expression over the rows of the node Over.
+// TargetExpr is an expression over the rows of the node Over, or the column Mark.
 type TargetExpr struct {
 	Expr Expr
 	Over Node
+	Mark *RelOutput
+}
+
+// PlanTargets is the target list of the plan, whose top projection is proj, with
+// the keys of the Sort below it.
+func (n *LockRows) PlanTargets(proj *Project, keys []TargetExpr) []TargetExpr {
+	marks, identity := n.RowMarkOutputs()
+	columns := func(list []RelOutput) (out []TargetExpr) {
+		for i := range list {
+			out = append(out, TargetExpr{Mark: &list[i]})
+		}
+		return out
+	}
+	var targets []TargetExpr
+	for i, c := range proj.Output() {
+		if !c.Resjunk {
+			e, over := PlacedTarget(proj, i)
+			targets = append(targets, TargetExpr{Expr: e, Over: over})
+		}
+	}
+	targets = append(targets, keys...)
+	n2 := len(targets)
+	if n.tree != nil {
+		n2 = len(n.tree.SetColumns) // the others are for RETURNING
+	}
+	return slices.Concat(targets[:n2], columns(marks), targets[n2:], columns(identity))
+}
+
+// MemberTargets are the targets of the scan leaf, a partition of the table that
+// append returns the rows of, if PostgreSQL evaluates the target list there.
+func (n *LockRows) MemberTargets(append Node, leaf Node, targets []TargetExpr) ([]TargetExpr, bool) {
+	so, ok := append.(*SetOp)
+	if !ok || !isMemberAppend(so) || len(appendParents(so)) > 1 {
+		return nil, false
+	}
+	for _, m := range AppendMembers(so) {
+		if !slices.Contains(RecheckLeaves(m), leaf) {
+			continue
+		}
+		if n.rowTypes[leafRTID(leaf)] == "" {
+			return nil, false
+		}
+		out := slices.Clone(targets)
+		for i := range out {
+			if c := out[i].Mark; c != nil {
+				own := leafOutput(leaf, c.Column)
+				out[i].Mark = &own
+			} else {
+				out[i].Over = m
+			}
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// Projection is the projection of the target list, and first the node below it that
+// computes it in PostgreSQL.
+func (n *LockRows) Projection() (proj *Project, first Node) {
+	for first = n.Child; ; {
+		switch x := first.(type) {
+		case *Project:
+			if proj == nil {
+				proj = x
+			}
+			first = x.Child
+			continue
+		case *Filter:
+			first = x.Child
+			continue
+		}
+		return proj, first
+	}
+}
+
+// NeedsResult reports whether PostgreSQL has a Result above the Append of an
+// inheritance tree to compute the target list.
+func (n *LockRows) NeedsResult(first Node, targets []TargetExpr) bool {
+	so, ok := first.(*SetOp)
+	if !ok || n.tree == nil || !isMemberAppend(so) || len(appendParents(so)) > 1 {
+		return false
+	}
+	for _, name := range n.rowTypes {
+		if name == n.tree.root.Name && n.tree.root.PartitionMethod != "" {
+			return false
+		}
+	}
+	seen := map[int]bool{}
+	return slices.ContainsFunc(targets, func(t TargetExpr) bool {
+		if t.Mark != nil {
+			return false
+		}
+		c, ok := t.Expr.(*ColumnRef)
+		if !ok || seen[c.Index] {
+			return true
+		}
+		seen[c.Index] = true
+		return false
+	})
 }
 
 // NodeOutputs are the target lists of the nodes below root, a node of n's plan
-// that computes the expressions top and passes marks on.
-func (n *LockRows) NodeOutputs(root Node, top []TargetExpr, marks []RelOutput) map[Node][]RelOutput {
-	r := relOutputs{map[Node][]RelOutput{}, n.members}
+// that computes top.
+func (n *LockRows) NodeOutputs(root Node, top []TargetExpr) map[Node][]RelOutput {
+	r := relOutputs{map[Node][]RelOutput{}, n.members, n.tree}
 	leaves := RecheckLeaves(root)
 	var need []RelOutput
 	for _, e := range top {
-		need = addOutputs(need, e.Expr, originIn(e.Over))
+		if e.Mark != nil {
+			need = appendOutput(need, *e.Mark)
+		} else {
+			need = addOutputs(need, e.Expr, originIn(e.Over))
+		}
 	}
-	need = append(need, marks...)
 	r.walk(root, need)
 
 	// A table's columns in conditions that a constant took the place of are
@@ -334,7 +518,11 @@ func (r relOutputs) walk(n Node, need []RelOutput) []RelOutput {
 		}
 		out = r.join(x.Outer, x.Inner, quals, need)
 	case *ForeignScan:
-		out = x.targetOutputs()
+		if x.tree == nil && !x.MarkCtid {
+			out = x.targetOutputs()
+			break
+		}
+		out = r.member(x, need)
 	case *SetOp:
 		if !isMemberAppend(x) {
 			break
@@ -354,23 +542,36 @@ func (r relOutputs) walk(n Node, need []RelOutput) []RelOutput {
 			}
 			break
 		}
-		for _, c := range need {
-			if c == leafOutput(n, c.Column) {
-				out = append(out, c)
-			}
-		}
-		if r.members[leafRTID(n)] != 0 {
-			// expand_inherited_rtentry adds it after all others.
-			if at := slices.IndexFunc(out, func(c RelOutput) bool { return c.Column == "tableoid" }); at >= 0 {
-				oid := out[at]
-				out = append(slices.Delete(out, at, at+1), oid)
-			}
-		}
+		out = r.member(n, need)
 		if p, ok := n.(*Project); ok {
 			r.lists[p.Child] = out
 		}
 	}
 	r.lists[n] = out
+	return out
+}
+
+// member is the part of need that the scan leaf returns. What
+// expand_inherited_rtentry adds comes after all others.
+func (r relOutputs) member(leaf Node, need []RelOutput) []RelOutput {
+	var out []RelOutput
+	for _, c := range need {
+		if c == leafOutput(leaf, c.Column) {
+			out = append(out, c)
+		}
+	}
+	if r.members[leafRTID(leaf)] == 0 {
+		return out
+	}
+	late := []string{"tableoid"}
+	if fs, ok := leaf.(*ForeignScan); ok && fs.tree == nil {
+		late = []string{"*", "tableoid"}
+	} else if ok || r.tree != nil && RowMarkColumn(leaf.Output()) == r.tree.Ctid {
+		late = []string{"tableoid", "ctid", "*"}
+	}
+	slices.SortStableFunc(out, func(a, b RelOutput) int {
+		return slices.Index(late, a.Column) - slices.Index(late, b.Column)
+	})
 	return out
 }
 

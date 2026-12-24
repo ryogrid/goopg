@@ -333,9 +333,6 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if err := o.route.flush(); err != nil {
-				return nil, err
-			}
 		}
 		if isPartitioned {
 			leaf, leafTree, ferr := o.routeAndOpenLeaf(inserted)
@@ -373,7 +370,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// before the conflict probe, so BEFORE INSERT NOTICEs appear before any
 		// lock wait (M0100-0011).
 		if len(writeTbl.Triggers) > 0 {
-			ret, ok, err := fireTriggers(o.ctx, writeTbl, "before", "insert", nil, insertedForLeaf)
+			ret, ok, err := beforeInsertInPartition(o.ctx, writeTbl, insertedForLeaf, o.route.flush)
 			if err != nil {
 				return nil, err
 			}
@@ -1150,7 +1147,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
 		return none, nil, cerr
 	}
-	if err := checkPartitionConstraint(o.ctx, tbl, cols, insertedLeaf, o.plan.Table); err != nil {
+	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
 		return none, nil, err
 	}
 	// The other unique indexes: a duplicate there is an error, or skips the row
@@ -1617,9 +1614,12 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 // an AST node collectExprColumnNames does not understand — in which case the
 // caller re-evaluates the index expression. M0100-0006b.
 func (o *upsertOp) indexKeyUnchangedFromSpec(idx *catalog.Index, cols []catalog.Column, row Row) bool {
-	if o.specInsertedLeaf == nil {
-		return false
-	}
+	return o.specInsertedLeaf != nil && indexColumnsEqual(idx, cols, row, o.specInsertedLeaf)
+}
+
+// indexColumnsEqual reports that a and b have the same values in all columns
+// that the keys of idx are computed from. It evaluates no expression.
+func indexColumnsEqual(idx *catalog.Index, cols []catalog.Column, a, b Row) bool {
 	refs := make(map[string]struct{})
 	for i, colName := range idx.Columns {
 		if colName != "" {
@@ -1641,10 +1641,10 @@ func (o *upsertOp) indexKeyUnchangedFromSpec(idx *catalog.Index, cols []catalog.
 				break
 			}
 		}
-		if ord < 0 || ord >= len(row) || ord >= len(o.specInsertedLeaf) {
+		if ord < 0 || ord >= len(a) || ord >= len(b) {
 			return false
 		}
-		if !datumEquals(row[ord], o.specInsertedLeaf[ord]) {
+		if !datumEquals(a[ord], b[ord]) {
 			return false
 		}
 	}

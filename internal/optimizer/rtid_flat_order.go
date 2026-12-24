@@ -85,7 +85,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			// A partitionwise join's Append stands for its two parent
 			// appendrels (apprelids): their RTEs stay in the range table
 			// although no plan node carries them (M0148-0001c3a9).
-			if so, ok := n.(*SetOp); ok {
+			if so, ok := n.(*SetOp); ok && !so.SubpartitionMerge {
 				for _, par := range so.PartitionwiseParents {
 					if par != nil && par.RTID != 0 {
 						own = append(own, par.RTID)
@@ -194,6 +194,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	}
 	ids, subs := collectLevel(root)
 	place(ids)
+	switch root.(type) {
+	case *Update, *Delete:
+		// The WHERE clause is resolved before SET and RETURNING, but planned after.
+		placeSubplans(NodeSubplans(root))
+	}
 	placeSubplans(subs)
 
 	remap := make(map[int32]int32, len(order))
@@ -212,6 +217,21 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 				}
 				foreignDone[r] = true
 			}
+			if _, agg := fs.Grouping(); agg != nil {
+				// What it groups is not in the plan.
+				for _, leaf := range RecheckLeaves(agg.Child) {
+					in, ok := leaf.(*ForeignScan)
+					if !ok {
+						continue
+					}
+					for _, r := range in.BaseRels() {
+						if nw, ok := remap[r.RTID]; ok && r != fs && !foreignDone[r] {
+							r.RTID = nw
+						}
+						foreignDone[r] = true
+					}
+				}
+			}
 			if fs.localJoin != nil {
 				// Its scans are of the same relations.
 				for _, leaf := range RecheckLeaves(fs.localJoin) {
@@ -229,6 +249,9 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		}
 		if lr, ok := n.(*LockRows); ok {
 			locked = append(locked, lr)
+		}
+		if t := modifyTreeAt(n); t != nil {
+			locked = append(locked, t.lock)
 		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
@@ -257,7 +280,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		f.SetInt(int64(nw))
 	})
 	for _, lr := range locked {
-		members := map[int32]int32{}
+		members, rowTypes := map[int32]int32{}, map[int32]string{}
 		for id, parent := range lr.members {
 			nw, ok := remap[id]
 			if !ok {
@@ -266,8 +289,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			if members[nw] = remap[parent]; members[nw] == 0 {
 				members[nw] = -parent // no Append is left of it
 			}
+			if name := lr.rowTypes[id]; name != "" {
+				rowTypes[nw] = name
+			}
 		}
-		lr.members = members
+		lr.members, lr.rowTypes = members, rowTypes
 	}
 }
 

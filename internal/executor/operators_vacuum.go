@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -93,39 +92,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 	}
 
-	ages := o.freezeAges(vs)
-	// vacuum_truncate is a BOOL GUC ("on"/"off"); default on like upstream.
-	truncate := true
-	if o.ctx != nil && o.ctx.GetSetting != nil {
-		if raw, ok := o.ctx.GetSetting("vacuum_truncate"); ok {
-			switch strings.ToLower(strings.TrimSpace(raw)) {
-			case "off", "false", "0", "no":
-				truncate = false
-			}
-		}
-	}
-	if vs.NoTruncate {
-		truncate = false
-	}
-	failsafeAge, _ := o.lookupGUCInt("vacuum_failsafe_age")
-
-	opts := vacuum.VacuumOptions{
-		FSM:         o.ctx.FSM,
-		VM:          o.ctx.VM,
-		MultiXact:   o.ctx.MultiXact,
-		Truncate:    truncate,
-		FailsafeAge: failsafeAge,
-	}
-	if d, ok := o.lookupGUCInt("vacuum_cost_delay"); ok && d > 0 {
-		opts.CostDelayMS = d
-		opts.CostLimit = 200
-		opts.CostPageHit, _ = o.lookupGUCInt("vacuum_cost_page_hit")
-		opts.CostPageMiss, _ = o.lookupGUCInt("vacuum_cost_page_miss")
-		opts.CostPageDirty, _ = o.lookupGUCInt("vacuum_cost_page_dirty")
-		if l, ok := o.lookupGUCInt("vacuum_cost_limit"); ok && l > 0 {
-			opts.CostLimit = l
-		}
-	}
+	o.ctx.VacuumDelay = commandDelay(o.ctx)
 
 	// SKIP_LOCKED governs the per-relation lock taken to begin vacuuming.
 	// PostgreSQL takes AccessExclusiveLock for VACUUM FULL and
@@ -212,19 +179,6 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
-		// A TEMPORARY relation is private to its owning backend, so reclamation
-		// uses the session-local horizon (PG's GlobalVisTempRels) — a concurrent
-		// session's older snapshot must NOT pin temp-row reclamation it can never
-		// observe. Permanent relations keep the global OldestXmin (opts.Horizon
-		// left 0 → vacuumCore derives it). horizons.spec (M0118-0009).
-		relOpts := opts
-		if vt.heapRel == nil {
-			tag := o.ctx.relLockTag(rel)
-			relOpts.LockForTruncate = TruncateLocker(tag.DB, tag.Rel, o.ctx.BackendID)
-		}
-		if tbl.Temp {
-			relOpts.Horizon = o.ctx.TxnMgr.OldestXminForProc(int32(o.ctx.Tx.Handle) - 1)
-		}
 		// One VACUUM per relation from the first heap pass through the second
 		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
 		// above is only waited for). SKIP_LOCKED skips a relation another
@@ -248,106 +202,12 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				continue
 			}
 		}
-		// The deferred release keeps a panic in either pass from leaving the
-		// relation's VACUUM gate held.
-		vacuumed := false
-		var vacuumErr error
-		func() {
+		if err := func() error {
 			defer releaseVacuum()
-			// pg_stat_progress_vacuum and the dead-item budget
-			// (maintenance_work_mem) with its mid-scan index/heap passes
-			// (lazy_vacuum). M0149-0033d.
-			prog := &vacuum.Progress{}
-			defer o.startVacuumProgress(tbl, prog)()
-			relOpts.Progress = prog
-			relOpts.MaxDeadItemBytes = o.maintenanceWorkMemBytes()
-			if relOpts.Horizon == storage.InvalidTransactionID {
-				relOpts.Horizon = o.ctx.TxnMgr.OldestXmin()
-			}
-			relOpts.Aggressive = vs.Freeze || vs.Full || vs.DisablePageSkipping
-			freezing, err := StartFreezing(&relOpts, o.ctx.Pool, o.ctx.TxnMgr, o.ctx.Catalog, tableCatalogHeapDBOid(o.ctx), tbl, ages)
-			if err != nil {
-				vacuumErr = err
-				return
-			}
-			for _, w := range relOpts.Cutoffs.Warnings {
-				o.ctx.AddWarningWithHint("01000", w, vacuum.HeldBackHint)
-			}
-			vis := vacuum.Visibility{VM: relOpts.VM, OldestXmin: relOpts.Horizon}
-			relOpts.FlushDeadItems = func(tids []storage.ItemPointer) error {
-				o.vacuumDeadItemsPass(tbl, rel, tids, prog, vis)
-				return nil
-			}
-			stats, err := vacuum.VacuumWithOptions(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
-			vacuumed, vacuumErr = err == nil, err
-			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
-			// to dead heap tuples and delete any empty leaf pages. Then, only if
-			// every index is now free of those entries, the second heap pass
-			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
-			// M0145-0008v).
-			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
-				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog, vis)
-			}
-			if err == nil && !vt.idsOnly {
-				// Publish reltuples / relpages to pg_class (vac_update_relstats).
-				// reltuples is the count of tuples visible to a FRESH snapshot — the
-				// "currently live" definition upstream uses — NOT the prune's
-				// surviving-line-pointer count: a recently-dead tuple (deleted and
-				// committed, but not yet removable because a concurrent backend holds
-				// OldestXmin back) survives the prune yet must be excluded from
-				// reltuples, exactly as the vacuum-no-cleanup-lock spec requires.
-				// Preserves any per-column pg_statistic from a prior ANALYZE.
-				// M0118-0008 (vacuum-no-cleanup-lock).
-				if as, aerr := vacuum.Analyze(o.ctx.Pool, o.ctx.TxnMgr, rel, o.ctx.MultiXact); aerr == nil {
-					o.ctx.Catalog.UpdateRelStats(tbl, as.Pages, int64(as.Rows))
-					// heap_vacuum_rel: new_rel_allvisible from
-					// visibilitymap_count, stored by vac_update_relstats.
-					snapshotRelAllVisible(o.ctx, tbl, as.Pages)
-					// take2 P1-03: and PERSIST it. UpdateRelStats writes memory
-					// only, so before this an autovacuum-maintained cluster planned
-					// from stale sizes after every restart and only an explicit SQL
-					// ANALYZE ever reached disk. Upstream has no such split —
-					// vac_update_relstats writes pg_class for both paths.
-					//
-					// Non-fatal: a failed size write must not fail the VACUUM,
-					// which has already done its real work. The same convention
-					// persistStatsToPGStatistic uses for a column it cannot fit.
-					_ = persistRelSize(o.ctx, tbl, int64(as.Rows), as.Pages)
-				}
-			}
-			if err == nil {
-				// Successful VACUUM resets n_dead_tup / n_ins_since_vacuum
-				// (pgstat_relation_vacuum_rel). OID 0 (not yet nailed) skips.
-				relStats.resetVacuumTriggers(tbl.OID)
-				// The shared stats entry gets the same report (pgstat_report_vacuum):
-				// live/dead overwritten with the pass's measured values,
-				// ins_since_vacuum zeroed, vacuum_count++. A successful reclaim
-				// pass leaves ~0 dead tuples behind.
-				relStats.reportVacuum(tbl.OID, int64(stats.Live), 0)
-			}
-			if err == nil {
-				parts := []vacuum.Stats{stats}
-				toast, has, err := VacuumToast(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
-				if has {
-					parts = append(parts, toast)
-				}
-				if err == nil {
-					err = freezing.Finish(parts...)
-				}
-				vacuumErr = err
-			}
-		}()
-		if vacuumErr != nil {
-			return nil, vacuumErr
-		}
-
-		// If we vacuumed a nailed catalog relation (pg_class, pg_attribute,
-		// pg_proc, or pg_type), signal that the relcache init files need
-		// invalidation. This mirrors PG's in-place update path which calls
-		// RegisterInvalidationMessage with the nailed OID, causing both
-		// pg_internal.init files to be unlinked at commit. M0106-0010 batched-31.
-		if isNailedCatalogOID(tbl.OID) {
-			o.ctx.TxnMgr.SetRelcacheInvalPending()
+			_, err := o.vacuumRelation(vs, vt, rel, o.freezeAges(vs))
+			return err
+		}(); err != nil {
+			return nil, err
 		}
 
 		// VACUUM (ANALYZE): vacuum() runs analyze_rel on each target right
@@ -355,7 +215,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// its per-column statistics, not only the size pass above. It used
 		// to stop at reltuples/relpages, leaving pg_stats empty after
 		// regress test_setup.sql's VACUUM ANALYZE. M0146-0009j.
-		if vs.Analyze && vacuumed && !vt.idsOnly {
+		if vs.Analyze && !vt.idsOnly {
 			if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
 				return nil, analyzeError(err, vs.Pos())
 			}
@@ -409,6 +269,7 @@ type vacuumTarget struct {
 	// idsOnly is for a catalog that a VACUUM of the database takes along: its
 	// statistics stay.
 	idsOnly bool
+	ids     FrozenIDs
 }
 
 // childTargets are the partitions or inheritance children of tbl, as
@@ -526,10 +387,10 @@ func (o *vacuumOp) catalogTargets(dbOid uint32, known []vacuumTarget) (out []vac
 	for _, t := range known {
 		have[t.tbl.OID] = true
 	}
-	add := func(rel storage.RelFileNode, oid uint32, name string) {
+	add := func(rel storage.RelFileNode, oid uint32, name string, ids FrozenIDs) {
 		if !have[oid] && o.ctx.Pool.Exists(rel) {
 			have[oid] = true
-			out = append(out, vacuumTarget{tbl: &catalog.Table{OID: oid, Schema: "pg_catalog", Name: name, DBOid: dbOid}, heapRel: &rel, idsOnly: true})
+			out = append(out, vacuumTarget{tbl: &catalog.Table{OID: oid, Schema: "pg_catalog", Name: name, DBOid: dbOid}, heapRel: &rel, idsOnly: true, ids: ids})
 		}
 	}
 	store := frozenStore{pool: o.ctx.Pool, mgr: o.ctx.TxnMgr}
@@ -545,24 +406,17 @@ func (o *vacuumOp) catalogTargets(dbOid uint32, known []vacuumTarget) (out []vac
 		if rel.RelOid == 0 { // a mapped relation
 			rel.RelOid = row.OID
 		}
-		add(rel, row.OID, row.RelName)
+		_, ids, _ := ClassFrozenIDs(cols)
+		add(rel, row.OID, row.RelName, ids)
 		return false, nil
 	})
-	add(relSizeHeap(dbOid), catalog.GoopgRelStatsRelationId, "goopg_relstats")
+	// It has no horizons of its own, but those of the database are not newer.
+	add(relSizeHeap(dbOid), catalog.GoopgRelStatsRelationId, "goopg_relstats", DatabaseFrozenIDs(o.ctx.Pool, o.ctx.TxnMgr, dbOid))
 	return out, err
 }
 
 func relSizeHeap(dbOid uint32) storage.RelFileNode {
 	return storage.RelFileNode{DBOid: dbOid, RelOid: catalog.GoopgRelStatsRelationId, Fork: storage.MainFork}
-}
-
-// VacuumDatabase vacuums all of the database of ctx, for the autovacuum launcher.
-func VacuumDatabase(ctx *Context) error {
-	op := &vacuumOp{plan: &optimizer.Utility{Stmt: &parser.VacuumStmt{}}, ctx: ctx}
-	if _, err := op.Next(); err != EOF {
-		return err
-	}
-	return nil
 }
 
 // maintenancePermitted reports whether the session's effective role may run a
@@ -616,67 +470,6 @@ func relationStillExists(ctx *Context, tbl *catalog.Table) bool {
 	// was silently skipped right after taking its lock. M0125-0028.
 	_, _, exists := im.LookupTableByOIDAllDBs(tbl.OID)
 	return exists
-}
-
-// vacuumIndexes removes stale B-tree index entries that point to dead heap
-// tuples collected during the heap vacuum pass. Empty index leaf pages are
-// deleted and the tree is compacted if fully empty (M0047-0002).
-//
-// It reports whether EVERY index of tbl is now free of entries for deadTIDs,
-// which is the precondition for the second heap pass: an LP_UNUSED item may
-// be reused, so no index may still point at it. A non-btree index (goopg's
-// index vacuum covers btree only), an index that cannot be opened, or a
-// failed page vacuum answers false, and the LP_DEAD items stay dead.
-func vacuumIndexes(ctx *Context, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	return vacuumIndexesImpl(ctx, tbl, deadTIDs)
-}
-
-// VacuumRelationIndexes is vacuumIndexes for a caller without a session
-// (autovacuum, M0145-0008v): it builds the context the btree open needs from
-// the pool, transaction manager and catalog. The index list must come from the
-// catalog namespace that actually holds tbl: an empty list reads as "every
-// index clean" and would let the second heap pass free items that indexes
-// still reference. So the namespace is found by tbl's OID and confirmed by
-// identity; if it cannot be, the answer is false and the LP_DEAD items stay.
-func VacuumRelationIndexes(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	im, ok := cat.(*catalog.InMemory)
-	if !ok || tbl == nil {
-		return false
-	}
-	found, nsOid, ok := im.LookupTableByOIDAllDBs(tbl.OID)
-	if !ok || found != tbl {
-		return false
-	}
-	ctx := &Context{Pool: pool, TxnMgr: mgr, Catalog: cat, CurrentDatabaseOid: nsOid}
-	if len(im.IndexesOnTable(tbl, catalog.NamespaceDBOid(nsOid))) != len(im.IndexesOnTable(tbl, nsOid)) {
-		return false
-	}
-	return vacuumIndexesImpl(ctx, tbl, deadTIDs)
-}
-
-func vacuumIndexesImpl(ctx *Context, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	// System catalogs and TOAST relations can carry on-disk indexes that the
-	// catalog's IndexesOnTable does not list (the PG-format catalog indexes
-	// goopg writes for a PG reader), and an unlisted index reads as clean.
-	// Their LP_DEAD items therefore never become reusable (M0145-0008v).
-	clean := tbl != nil && tbl.OID >= firstNormalObjectOID && tbl.Schema != "pg_toast"
-	indexes := ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	for _, idx := range indexes {
-		if idx.Method != "btree" {
-			clean = false
-			continue
-		}
-		idxRel := ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(ctx, idx, idxRel)
-		if err != nil {
-			clean = false
-			continue // index may not exist yet (e.g. freshly created)
-		}
-		if _, err := tree.VacuumIndexPages(deadTIDs); err != nil {
-			clean = false
-		}
-	}
-	return clean
 }
 
 // isNailedCatalogOID returns true if oid is one of the four nailed local
@@ -736,48 +529,6 @@ func (o *vacuumOp) vacuumTargets(vs *parser.VacuumStmt) []storage.RelFileNode {
 		out = append(out, o.ctx.Catalog.RelFileNode(t))
 	}
 	return out
-}
-
-// vacuumDeadItemsPass is lazy_vacuum: the index pass over tids, then — only
-// if every index is now free of those entries — the second heap pass that
-// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel, M0145-0008v).
-// Each pass counts in pg_stat_progress_vacuum.index_vacuum_count.
-func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress, vis vacuum.Visibility) {
-	if o.ctx.Pool == nil || len(tids) == 0 {
-		return
-	}
-	prog.Phase.Store(vacuum.PhaseVacuumIndex)
-	ok := vacuumIndexes(o.ctx, tbl, tids)
-	prog.IndexVacuumCount.Add(1)
-	if ok {
-		prog.Phase.Store(vacuum.PhaseVacuumHeap)
-		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids, vis); err == nil {
-			blocks := int64(0)
-			for i, t := range tids {
-				if i == 0 || t.Block != tids[i-1].Block {
-					blocks++
-				}
-			}
-			prog.HeapBlksVacuumed.Add(blocks)
-		}
-	}
-}
-
-// maintenanceWorkMemBytes is maintenance_work_mem in bytes (the GUC's
-// effective value is kB); 0 when unset.
-func (o *vacuumOp) maintenanceWorkMemBytes() int64 {
-	if o.ctx.GetSetting == nil {
-		return 0
-	}
-	v, ok := o.ctx.GetSetting("maintenance_work_mem")
-	if !ok {
-		return 0
-	}
-	kb, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if err != nil || kb <= 0 {
-		return 0
-	}
-	return kb * 1024
 }
 
 // startVacuumProgress registers this backend's pg_stat_progress_vacuum row

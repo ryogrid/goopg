@@ -139,12 +139,9 @@ func TestEnumTraceAdjudicatesOuterPairing(t *testing.T) {
 	}
 }
 
-// TestEnumTraceSemiPairingIsNestloopOnly: the same adjudication for SEMI, where
-// the interesting fact is which PRODUCERS appear. The keyed operators are absent
-// by C-03b's rule, and the assertion is stated against the trace rather than
-// against the surviving pathlist — `addPath` prunes, and an absent path proves
-// nothing about whether its producer ran.
-func TestEnumTraceSemiPairingIsNestloopOnly(t *testing.T) {
+// TestEnumTraceSemiPairing: the same adjudication for SEMI, where the interesting fact
+// is which PRODUCERS appear.
+func TestEnumTraceSemiPairing(t *testing.T) {
 	enableDPTrace(t)
 	s := spineCtx(t, mkSJ(parser.JoinSemi, relsetOf(0), relsetOf(1)))
 	_, lines := runSpineSearch(t, s)
@@ -164,19 +161,13 @@ func TestEnumTraceSemiPairingIsNestloopOnly(t *testing.T) {
 		}
 	}
 	if !got["join.nestloop"] {
-		t.Fatal("no nested loop offered for the SEMI pairing; it is one of the two arms " +
-			"C-03b leaves open, so its absence is a hard failure, not a decline")
+		t.Error("no nested loop offered for the SEMI pairing")
 	}
-	// M0142-0008a-3(iii): hash is no longer declined for SEMI/ANTI — the
-	// design doc's §5 trace-through confirmed the executor already
-	// implements Semi/Anti hash semantics natively (join_batch.go), so this
-	// equi-keyed spine now also offers a hash candidate.
 	if !got["join.hash"] {
-		t.Fatal("no hash path offered for the SEMI pairing; M0142-0008a-3(iii) lifted the decline")
+		t.Error("no hash path offered for the SEMI pairing")
 	}
-	if got["mergejoin"] {
-		t.Error("producer mergejoin ran for a SEMI pairing; goopg's merge-join executor has " +
-			"no early-exit/dedup handling for SEMI/ANTI and a keyed merge would multiply rows")
+	if !got["mergejoin"] {
+		t.Error("no merge join offered for the SEMI pairing")
 	}
 }
 

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -29,7 +28,6 @@ type foreignRouter struct {
 	leaves    map[uint32]*foreignLeaf
 	all       []*foreignLeaf
 	queue     []*foreignLeaf // with rows not yet sent
-	at        *catalog.Table // the partition of the last row
 	processed int64
 }
 
@@ -39,7 +37,6 @@ type foreignLeaf struct {
 	columns []int // the parent's, as indexes into the leaf's
 	batch   int
 	rows    []Row
-	clone   string // a BEFORE ROW trigger that is the parent's
 }
 
 // newForeignRouter returns nil if parent has no foreign partition. event is the
@@ -51,7 +48,7 @@ func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returni
 	}
 	r := &foreignRouter{ctx: ctx, parent: parent, leaves: map[uint32]*foreignLeaf{}, captures: optimizer.CapturesNewRows(parent, event)}
 	r.opts.HasReturning, r.opts.CheckOptions = len(returning) > 0, check != nil
-	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt, false)
+	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt)
 	exprs := returning
 	if check != nil {
 		exprs = append(exprs[:len(exprs):len(exprs)], check)
@@ -84,11 +81,6 @@ func (r *foreignRouter) leaf(tbl *catalog.Table) (*foreignLeaf, error) {
 	t, err := optimizer.NewForeignInsertTarget(ctxPlanCatalog(r.ctx), tbl, opts)
 	if err != nil {
 		return nil, planErrorAsExec(err)
-	}
-	for _, trig := range t.Table.Triggers[len(tbl.Triggers):] {
-		if l.clone == "" && triggerMatchesEvent(&trig, "before", "insert") {
-			l.clone = trig.Name
-		}
 	}
 	if err := lockForeignTarget(r.ctx, tbl); err != nil {
 		return nil, err
@@ -140,11 +132,6 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 		if out, ok, err = l.beforeRow(nil, out); err != nil || !ok {
 			return err
 		}
-		if l.clone != "" {
-			if err := r.stillFits(l, tbl, out); err != nil {
-				return err
-			}
-		}
 	}
 	if err := computeStoredGenerated(r.ctx, l.target.Table, cols, out); err != nil {
 		return err
@@ -176,44 +163,6 @@ func (r *foreignRouter) sendAll(l *foreignLeaf) error {
 	for batch := range slices.Chunk(rows, l.batch) {
 		if err := r.send(l, batch, nil); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// stillFits is the check of ExecBRInsertTriggers after a trigger of the
-// partitioned table.
-func (r *foreignRouter) stillFits(l *foreignLeaf, tbl *catalog.Table, row Row) error {
-	im := r.ctx.Catalog.(*catalog.InMemory)
-	at, err := routeToAnyPartition(r.parent, l.toParent(row, len(r.parent.Columns)), im, r.ctx)
-	if err != nil || at != nil && at.OID == tbl.OID {
-		return err
-	}
-	return movedByTrigger(l.clone, tbl)
-}
-
-func movedByTrigger(trigger string, tbl *catalog.Table) error {
-	schema := tbl.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	return &ExecError{Code: "0A000", Message: "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
-		Detail: fmt.Sprintf("Before executing trigger \"%s\", the row was to be in partition \"%s.%s\".", trigger, schema, tbl.Name)}
-}
-
-// localStays is stillFits for the row last given to foreignLeafFor, which is not
-// for a foreign partition.
-func (r *foreignRouter) localStays(row Row) error {
-	if r == nil || r.at == nil {
-		return nil
-	}
-	at, err := routeToAnyPartition(r.parent, row, r.ctx.Catalog.(*catalog.InMemory), r.ctx)
-	if err != nil || at != nil && at.OID == r.at.OID {
-		return err
-	}
-	for i := range r.parent.Triggers {
-		if t := &r.parent.Triggers[i]; triggerMatchesEvent(t, "before", "insert") && t.ForEachRow {
-			return movedByTrigger(t.Name, r.at)
 		}
 	}
 	return nil
@@ -303,7 +252,6 @@ func (r *foreignRouter) finish() (int64, error) {
 // foreignLeafFor returns the partition for row if it is a foreign table.
 func (r *foreignRouter) foreignLeafFor(row Row) (*catalog.Table, error) {
 	leaf, err := routeToAnyPartition(r.parent, row, r.ctx.Catalog.(*catalog.InMemory), r.ctx)
-	r.at = leaf
 	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
 		return nil, err
 	}
@@ -319,31 +267,25 @@ type foreignParts struct {
 	// retFrom is the member that the next row for RETURNING is from, for
 	// tableoid.
 	retFrom *catalog.Table
-	retOf   map[uint32][]optimizer.Expr
+	// retOldFrom is the partition that this row was moved from, if it was.
+	retOldFrom *catalog.Table
+	retOf      map[[2]uint32][]optimizer.Expr
 }
 
-// begin reads the rows of the foreign members, and prepares for moving rows to
-// foreign partitions.
-func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) error {
-	if plan.Tree == nil {
-		return nil
+// begin prepares for moving rows to foreign partitions.
+func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) {
+	if plan.Table.PartitionMethod == "" {
+		return
 	}
-	if plan.Table.PartitionMethod != "" {
-		p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual)
-		if p.route != nil {
-			p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
-		}
+	if p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual); p.route != nil {
+		p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
 	}
-	return p.tree.read()
 }
 
 // reach is called before a row of the local member tbl is changed.
-func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
+func (p *foreignParts) reach(tbl *catalog.Table) error {
 	if p.tree == nil {
 		return nil
-	}
-	if err := p.tree.reach(tbl, retRows); err != nil {
-		return err
 	}
 	p.retFrom = tbl
 	if len(tbl.Triggers) > 0 {
@@ -352,13 +294,13 @@ func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
 	return nil
 }
 
-// end makes the changes that are left, and returns how many rows were changed on
-// servers.
-func (p *foreignParts) end(retRows *[]Row) (int64, error) {
+// end returns how many rows were changed on servers besides those that the
+// statement knows of.
+func (p *foreignParts) end() (int64, error) {
 	if p.tree == nil {
 		return 0, nil
 	}
-	n, err := p.tree.finish(retRows)
+	n, err := p.tree.finish()
 	if err != nil {
 		return 0, err
 	}
@@ -382,16 +324,23 @@ func (p *foreignParts) destination(row Row) (*catalog.Table, error) {
 // returningOf is the RETURNING list for a row of retFrom: the plan has the
 // parent for tableoid.
 func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr) []optimizer.Expr {
-	if p.retFrom == nil || p.retFrom.OID == parent.OID {
+	if p.retFrom == nil {
 		return exprs
 	}
-	out, ok := p.retOf[p.retFrom.OID]
+	of := [2]uint32{p.retFrom.OID, p.retFrom.OID}
+	if p.retOldFrom != nil {
+		of[1] = p.retOldFrom.OID
+	}
+	if of[0] == parent.OID && of[1] == parent.OID {
+		return exprs
+	}
+	out, ok := p.retOf[of]
 	if !ok {
-		out = optimizer.RetargetTableOid(exprs, parent.OID, p.retFrom.OID)
+		out = optimizer.RetargetTableOid(exprs, parent.OID, of[0], of[1])
 		if p.retOf == nil {
-			p.retOf = map[uint32][]optimizer.Expr{}
+			p.retOf = map[[2]uint32][]optimizer.Expr{}
 		}
-		p.retOf[p.retFrom.OID] = out
+		p.retOf[of] = out
 	}
 	return out
 }

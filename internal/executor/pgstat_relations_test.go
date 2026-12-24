@@ -2,6 +2,7 @@ package executor
 
 import (
 	"testing"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -13,7 +14,7 @@ import (
 // M0118-0009 (`stats`, rung 7; design 0118-0131).
 func TestRelStatsAccumulateFlushGet(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(42)
+	oid := relStatKey{5, 42}
 
 	// Before any flush, an absent OID reads as (zero, false) so the getters
 	// return 0 (PG returns 0, not NULL, for relation stats).
@@ -43,6 +44,10 @@ func TestRelStatsAccumulateFlushGet(t *testing.T) {
 	}
 	// Only session 1's pending applied: 1 scan, 2 returned, 3 inserted, +3 live.
 	// The 3 committed inserts are also 3 change events and 3 ins_since_vacuum.
+	if got.lastScan == 0 {
+		t.Error("no time of the last scan")
+	}
+	got.lastScan = 0
 	want := relStatCounters{numScans: 1, tuplesReturned: 2, tuplesInserted: 3, deltaLive: 3, changedTuples: 3, insSinceVacuum: 3}
 	if got != want {
 		t.Fatalf("after flush(1): got %+v want %+v", got, want)
@@ -51,6 +56,7 @@ func TestRelStatsAccumulateFlushGet(t *testing.T) {
 	// Session 2's delete is still pending; flush it and verify dead/live deltas.
 	m.flush(2)
 	got, _ = m.get(oid)
+	got.lastScan = 0
 	// delete: tuplesDeleted +1, deltaDead +1, deltaLive -1 → live 3-1=2, dead 1;
 	// the committed delete adds 1 change event (mod_since_analyze 4) but no
 	// attempted insert (ins_since_vacuum stays 3).
@@ -64,7 +70,7 @@ func TestRelStatsAccumulateFlushGet(t *testing.T) {
 // changing the live count (goopg has no HOT update).
 func TestRelStatsUpdateDeadDelta(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(7)
+	oid := relStatKey{5, 7}
 	m.recordInsert(1, oid, 1) // live +1
 	m.recordUpdate(1, oid, 2) // dead +2, live unchanged
 	m.commitXact(1)
@@ -81,7 +87,7 @@ func TestRelStatsUpdateDeadDelta(t *testing.T) {
 // delete totals still count.
 func TestRelStatsAbortDeadTuples(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(11)
+	oid := relStatKey{5, 11}
 	// Committed baseline: one live tuple (mirrors the spec's setup k0 row).
 	m.recordInsert(1, oid, 1)
 	m.commitXact(1)
@@ -113,7 +119,7 @@ func TestRelStatsAbortDeadTuples(t *testing.T) {
 // stats.spec s1_table_truncate + COMMIT PREPARED expected row.
 func TestRelStatsTruncateCommit(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(13)
+	oid := relStatKey{5, 13}
 	// Committed baseline: setup k0 (1 live) + an autocommit insert of 3 rows.
 	m.recordInsert(1, oid, 1)
 	m.commitXact(1)
@@ -153,7 +159,7 @@ func TestRelStatsTruncateCommit(t *testing.T) {
 // COMMIT PREPARED + flush applies them.
 func TestRelStatsTwoPhaseCommit(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(17)
+	oid := relStatKey{5, 17}
 	// Originating backend (session 1) stages an insert+update+delete, then prepares.
 	m.recordInsert(1, oid, 3)
 	m.recordUpdate(1, oid, 5)
@@ -181,7 +187,7 @@ func TestRelStatsTwoPhaseCommit(t *testing.T) {
 // finalising backend's pending counters (pgstat_twophase_postabort).
 func TestRelStatsTwoPhaseAbort(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(19)
+	oid := relStatKey{5, 19}
 	m.recordInsert(1, oid, 3)
 	m.recordUpdate(1, oid, 5)
 	m.recordDelete(1, oid, 1)
@@ -204,7 +210,7 @@ func TestRelStatsTwoPhaseAbort(t *testing.T) {
 // s1_table_truncate + ROLLBACK PREPARED expected row (3|9|4|2|0|4|2|0).
 func TestRelStatsTruncateAbortRestores(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(23)
+	oid := relStatKey{5, 23}
 	// Baseline: setup k0 + an autocommit 3-row insert (ins=4, live=4).
 	m.recordInsert(1, oid, 1)
 	m.commitXact(1)
@@ -239,13 +245,13 @@ func TestRelStatsTruncateAbortRestores(t *testing.T) {
 // on top of the report's absolute values at the next flush.
 func TestRelStatsReportVacuumAnalyze(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(29)
+	oid := relStatKey{5, 29}
 	m.recordInsert(1, oid, 5)
 	m.recordUpdate(1, oid, 2)
 	m.commitXact(1)
 	m.flush(1)
 	// Baseline: live 5, dead 2, ins_since_vacuum 5, mod_since_analyze 7.
-	m.reportVacuum(oid, 5, 0)
+	m.reportVacuum(oid, 5, 0, false, time.Now())
 	got, _ := m.get(oid)
 	if got.deltaLive != 5 || got.deltaDead != 0 || got.insSinceVacuum != 0 || got.vacuumCount != 1 {
 		t.Fatalf("after reportVacuum: got %+v want live=5 dead=0 insvac=0 vac=1", got)
@@ -258,7 +264,7 @@ func TestRelStatsReportVacuumAnalyze(t *testing.T) {
 	if got.deltaLive != 6 || got.changedTuples != 8 || got.insSinceVacuum != 1 {
 		t.Fatalf("post-vacuum flush: got %+v want live=6 mod=8 insvac=1", got)
 	}
-	m.reportAnalyze(oid)
+	m.reportAnalyze(1, oid, 6, 0, false, time.Now())
 	got, _ = m.get(oid)
 	if got.changedTuples != 0 || got.deltaLive != 6 || got.vacuumCount != 1 {
 		t.Fatalf("after reportAnalyze: got %+v want mod=0 live=6 vac=1", got)
@@ -270,7 +276,7 @@ func TestRelStatsReportVacuumAnalyze(t *testing.T) {
 // not revived on a later flush or finalise (pgstat_drop_relation).
 func TestRelStatsDropTable(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(99)
+	oid := relStatKey{5, 99}
 	m.recordInsert(1, oid, 5)
 	m.commitXact(1)
 	m.flush(1)
@@ -302,33 +308,39 @@ func TestRelStatsDropTable(t *testing.T) {
 // life already part-way to an autovacuum. review/260831-2 ES-3.
 func TestRelStatsDropTableClearsAutovacuumTriggers(t *testing.T) {
 	m := newRelationStatsManager()
-	const oid = uint32(4242)
+	oid := relStatKey{5, 4242}
 	m.recordInsert(1, oid, 100)
 	m.recordUpdate(1, oid, 40)
 	m.commitXact(1)
 	m.flush(1)
-	if dead, ins, mod := m.triggerSnapshot(oid); dead == 0 && ins == 0 && mod == 0 {
-		t.Fatalf("setup: expected non-zero trigger counters, got dead=%d ins=%d mod=%d", dead, ins, mod)
+	if c, _ := m.get(oid); c.deltaDead == 0 || c.insSinceVacuum == 0 || c.changedTuples == 0 {
+		t.Fatalf("setup: expected non-zero trigger counters, got %+v", c)
 	}
 
 	m.dropTable(oid)
-	if dead, ins, mod := m.triggerSnapshot(oid); dead != 0 || ins != 0 || mod != 0 {
-		t.Errorf("after dropTable: dead=%d ins=%d mod=%d, want all zero", dead, ins, mod)
+	if c, ok := m.get(oid); ok {
+		t.Errorf("after dropTable: %+v", c)
 	}
 }
 
-// TestUserTableVacuumCountFuncReadsSharedEntry pins M0149-0033e:
-// pg_stat_*_tables.vacuum_count reads the shared table entry that
-// pgstat_report_vacuum bumps, instead of a hard-coded 0.
-func TestUserTableVacuumCountFuncReadsSharedEntry(t *testing.T) {
-	const oid = uint32(0x7ffe0033)
-	if catalog.UserTableVacuumCountFunc == nil {
-		t.Fatal("catalog.UserTableVacuumCountFunc not installed")
+// pg_stat_*_tables read the entry that VACUUM and ANALYZE report to, by hand
+// (M0149-0033e) and in an autovacuum worker, of the table's own database.
+func TestTableActivityOfVacuums(t *testing.T) {
+	key := relStatKey{16999, 0x7ffe0033}
+	now := time.Now()
+	relStats.reportVacuum(key, 10, 3, false, now)
+	relStats.reportVacuum(key, 10, 3, false, now)
+	relStats.reportVacuum(key, 20, 4, true, now)
+	relStats.reportAnalyze(0, key, 30, 5, true, now)
+	defer relStats.dropTable(key)
+	a := catalog.TableStatsFunc(key.db, key.oid)
+	if a.VacuumCount != 2 || a.AutovacuumCount != 1 || a.AnalyzeCount != 0 || a.AutoanalyzeCount != 1 || a.Live != 30 || a.Dead != 5 {
+		t.Errorf("%+v", a)
 	}
-	before := catalog.UserTableVacuumCountFunc(oid)
-	relStats.reportVacuum(oid, 0, 0)
-	relStats.reportVacuum(oid, 0, 0)
-	if got := catalog.UserTableVacuumCountFunc(oid); before != "0" || got != "2" {
-		t.Fatalf("vacuum_count: before=%s after two VACUUMs=%s, want 0 then 2", before, got)
+	if a.LastVacuum.IsZero() || a.LastAutovacuum.IsZero() || !a.LastAnalyze.IsZero() || a.LastAutoanalyze.IsZero() {
+		t.Errorf("times %+v", a)
+	}
+	if a := catalog.TableStatsFunc(5, key.oid); a.VacuumCount != 0 {
+		t.Errorf("the table with this OID in another database: %+v", a)
 	}
 }

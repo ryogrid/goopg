@@ -251,7 +251,7 @@ func readsJoinCells(n optimizer.Node) bool {
 // was computed, so that none of them shares memory with a row n was opened for.
 func onlyScansTables(n optimizer.Node) bool {
 	switch p := n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 		return true
 	case *optimizer.Filter:
 		return onlyScansTables(p.Child)

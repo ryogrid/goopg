@@ -161,7 +161,7 @@ func isNarrowableLeaf(n Node) bool {
 		n = f.Child
 	}
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return true
 	default:
 		return false

@@ -184,3 +184,5 @@ SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2
 SELECT x.a, sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a HAVING sum(y.w) > 0 ORDER BY 2
 \plan SELECT id, b FROM t1 LIMIT 2
 SELECT id FROM t1 WHERE id = 4 LIMIT 2
+CREATE SEQUENCE sorted_once
+SELECT a - a - nextval('sorted_once') AS s, count(*) > 0 FROM t1 GROUP BY a ORDER BY 1

@@ -2884,7 +2884,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
-	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -2973,35 +2972,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := o.route.flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 
-		// BEFORE INSERT triggers (M0096-0012).
-		if len(o.plan.Table.Triggers) > 0 {
+		// BEFORE INSERT triggers (M0096-0012). Those for a partition are its own,
+		// below.
+		if !isPartitioned && len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
-			}
-			row = newRow
-			if err := o.route.localStays(row); err != nil {
-				return nil, err
-			}
-		}
-
-		if parts != nil {
-			newRow, ok, err := parts.beforeRow(row, o.route.flush)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
 			}
 			row = newRow
 		}
@@ -3063,6 +3044,13 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			partRow, ok, err := beforeInsertInPartition(o.ctx, partTable, partRow, o.route.flush)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 			// The partition may have another generation expression.
 			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
@@ -3073,7 +3061,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
+			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return nil, cerr
 			}
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
@@ -3126,11 +3114,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 				return nil, err
-			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
-				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {
@@ -3326,7 +3309,7 @@ func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr,
 		e = ctx.partKeyExprs[key]
 	}
 	if e == nil {
-		resolved, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), key, parent)
+		resolved, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), key, parent)
 		if err != nil || resolved == nil {
 			return evalPartitionKeyExpr(key, parent.Columns, row)
 		}
@@ -3715,10 +3698,11 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		keys := make([]optimizer.Expr, 0, len(ix.SAOPKeys))
 		keys = append(keys, ix.SAOPKeys...)
-		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys}
+		quantified := optimizer.SAOPArrayKey(keys)
+		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys, Quantified: quantified}
 		if ix.SAOPOp != parser.OpUnknown && ix.SAOPOp != parser.OpEq {
 			// M0148-0001c3a4 (a): `col op ANY (keys)`.
-			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp}
+			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp, Quantified: quantified}
 		}
 		if combined == nil {
 			combined = in
@@ -4614,7 +4598,7 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -4718,10 +4702,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	return nil
 }
 
-// storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+// storedForeign takes a row that was moved from one table to foreign table leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
 	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID = tid, has
+		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
@@ -5014,7 +4999,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if err := o.updateLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5054,7 +5039,7 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -5281,7 +5266,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	if err := o.deleteLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5813,8 +5798,11 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
 		// format needs this: a tuple-format index evaluates its expressions in
 		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-			return nil, indexRowError(err, idx, ptr, 0)
+		var known bool
+		if key, known = takeExprKey(ctx, row, idx); !known {
+			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
+				return nil, indexRowError(err, idx, ptr, 0)
+			}
 		}
 	}
 	p := takeUniqueProbe(ctx, row, idx)
@@ -5881,7 +5869,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), *idx.ColExprs[i], tbl)
+			planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
 				return nil, err
 			}
@@ -6248,7 +6236,8 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 			}
 			newlyAdmitted = !was
 		}
-		if !forceAll && oldRow != nil && !newlyAdmitted && !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog) {
+		if !forceAll && oldRow != nil && !newlyAdmitted &&
+			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue
 		}
@@ -6260,6 +6249,17 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 		}
 	}
 	return nil
+}
+
+// uniqueProbeKey is indexRowProbeKey for every index: the entries of an index
+// over an expression without a known type, such as a call of a user's function,
+// have a key of their own (insertIndexEntry).
+func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
+	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	if key == nil && err == nil && ctx.pgIndexKeyDesc(idx) == nil {
+		return encodeExprIndexKey(ctx, idx, tbl, row)
+	}
+	return key, err
 }
 
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
@@ -6276,9 +6276,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if err != nil {
 		return nil
 	}
-	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 	if err != nil {
-		return nil
+		return nil // it fails again, and with the row, when the entry is made
+	}
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
+		keepExprKey(ctx, row, idx, key)
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
@@ -6356,7 +6359,7 @@ func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		if err != nil {
 			return nil
 		}
-		key, err := ctx.indexRowProbeKey(idx, cols, row)
+		key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 		if err != nil || key == nil {
 			return nil
 		}

@@ -36,6 +36,8 @@ type PlannerSettings struct {
 	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
 	// placeTargets looks at it, the costs do not.
 	FirstRows bool
+	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.
+	Verbose bool
 
 	SeqPageCost       float64
 	RandomPageCost    float64
@@ -103,11 +105,14 @@ type PlannerSettings struct {
 	// `enable_seqscan` / `enable_indexscan` / `enable_bitmapscan` (B-17d):
 	// the scan producers' own flags, counted rather than gating the
 	// producer (costsize.c:295, 560, 1023). The generation gates that stay
-	// gates — enable_indexonlyscan, enable_memoize, and the vacuous TID and
-	// incremental-sort halves (no producer exists) — are NOT here.
+	// gates — enable_indexonlyscan, enable_memoize, and the vacuous
+	// incremental-sort half (no producer exists) — are NOT here.
 	EnableSeqScan    bool
 	EnableIndexScan  bool
 	EnableBitmapScan bool
+	// EnableTidScan is PG's `enable_tidscan`, a generation gate
+	// (create_tidscan_paths).
+	EnableTidScan bool
 
 	// EnableGatherMerge is PG's `enable_gathermerge` (C-19d): cost_gather_
 	// merge's own flag (costsize.c:536), counted onto the path's
@@ -172,6 +177,9 @@ type PlannerSettings struct {
 	// search builds partition-by-partition joins (try_partitionwise_join,
 	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
+
+	// EnablePartitionwiseAggregate is `enable_partitionwise_aggregate`.
+	EnablePartitionwiseAggregate bool
 
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
 	// that hold no row a condition is true for are left out.
@@ -299,6 +307,7 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableSeqScan:    true,
 		EnableIndexScan:  true,
 		EnableBitmapScan: true,
+		EnableTidScan:    true,
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
 		EnablePartitionPruning:  true,
@@ -369,9 +378,11 @@ func (ps PlannerSettings) costParams() costParams {
 		enableSeqScan:    ps.EnableSeqScan,
 		enableIndexScan:  ps.EnableIndexScan,
 		enableBitmapScan: ps.EnableBitmapScan,
+		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,
+		enablePartitionwiseAggregate: ps.EnablePartitionwiseAggregate && !ps.KeepAppendRelsWhole,
 		keepAppendRelsWhole:     ps.KeepAppendRelsWhole,
 		enableMaterial:  ps.EnableMaterial,
 		geqo:            ps.Geqo,

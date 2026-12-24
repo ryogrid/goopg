@@ -119,13 +119,14 @@ func replaceTriggerRows(ctx *Context, tbl *catalog.Table) error {
 // "" when unknown.
 func encodeTriggerWhen(ctx *Context, tbl *catalog.Table, e parser.Expr, sql string) (string, error) {
 	text := triggerWhenSQL(e, sql)
+	plain := func(sql string) string { return strings.ReplaceAll(sql, "pg_catalog.", "") } // older texts lack it
 	if rel, ok := relationInfoForTable(ctx.Catalog, tbl); ok {
 		names := make([]string, len(tbl.Columns))
 		for i, c := range tbl.Columns {
 			names[i] = c.Name
 		}
 		if tree, ok := nodes.EncodeTriggerQual(e, rel); ok {
-			if back, _, err := nodes.DecodeTriggerQual(tree, names); err == nil && defaultExprToSQL(back) == text {
+			if back, _, err := nodes.DecodeTriggerQual(tree, names); err == nil && plain(defaultExprToSQL(back)) == plain(text) {
 				return tree, nil
 			}
 		}
@@ -188,7 +189,7 @@ func missingTriggerFunction(t *catalog.Trigger) error {
 }
 
 // removeTriggers takes the triggers for which gone holds from tbl and from
-// pg_trigger.
+// pg_trigger, with their copies on the partitions.
 func removeTriggers(ctx *Context, tbl *catalog.Table, gone func(*catalog.Trigger) bool) error {
 	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
 	keep := func(list []catalog.Trigger) []catalog.Trigger {
@@ -198,18 +199,24 @@ func removeTriggers(ctx *Context, tbl *catalog.Table, gone func(*catalog.Trigger
 	if len(triggers) == len(was) && len(internal) == len(wasInternal) {
 		return nil
 	}
-	recordCatalogUndo(ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
-	tbl.Triggers, tbl.InternalTriggers = triggers, internal
+	changeTable(ctx, tbl, func() { tbl.Triggers, tbl.InternalTriggers = triggers, internal })
 	var dropped []dependObject
+	originals := map[uint32]bool{}
 	for _, t := range slices.Concat(was, wasInternal) {
 		if gone(&t) {
 			dropped = append(dropped, dependObject{class: pgTriggerRelOID, oid: t.OID})
+			originals[t.OID] = t.ForEachRow
 		}
 	}
 	if err := dropDependRows(ctx, dropped...); err != nil {
 		return err
 	}
-	return replaceTriggerRows(ctx, tbl)
+	if err := replaceTriggerRows(ctx, tbl); err != nil {
+		return err
+	}
+	return eachPartition(ctx, tbl, func(part *catalog.Table) error {
+		return removeTriggers(ctx, part, func(t *catalog.Trigger) bool { return t.ParentOID != 0 && originals[t.ParentOID] })
+	})
 }
 
 // removeInternalTriggers drops the kept rows of dropped constraints, which are
@@ -236,19 +243,23 @@ func triggerDesc(ctx *Context, tbl *catalog.Table, t *catalog.Trigger) string {
 	return "trigger " + t.Name + " on " + relationDependencyDesc(&named)
 }
 
+func (d *foreignDDL) dropTriggerObject(tbl *catalog.Table, t catalog.Trigger) *dropObject {
+	return &dropObject{class: pgTriggerRelOID, oid: t.OID, desc: triggerDesc(d.ctx, tbl, &t),
+		drop: func() error {
+			return removeTriggers(d.ctx, tbl, func(g *catalog.Trigger) bool { return g.OID == t.OID })
+		}}
+}
+
 // triggersOfFunction lists the triggers that call the routine, for DROP
 // FUNCTION.
 func (d *foreignDDL) triggersOfFunction(oid uint32) (out []*dropObject) {
 	for _, tbl := range d.im.TablesWithTriggers(d.dbOid) {
 		for i := range tbl.Triggers {
 			t := tbl.Triggers[i]
-			if r := lookupTriggerRoutine(d.ctx, &t); r == nil || r.OID != oid {
+			if r := lookupTriggerRoutine(d.ctx, &t); r == nil || r.OID != oid || t.ParentOID != 0 { // a copy goes with its original
 				continue
 			}
-			out = append(out, &dropObject{class: pgTriggerRelOID, oid: t.OID, desc: triggerDesc(d.ctx, tbl, &t),
-				drop: func() error {
-					return removeTriggers(d.ctx, tbl, func(g *catalog.Trigger) bool { return g.OID == t.OID })
-				}})
+			out = append(out, d.dropTriggerObject(tbl, t))
 		}
 	}
 	return out
@@ -276,41 +287,31 @@ func whenNamesColumn(t *catalog.Trigger, column string) bool {
 	return used
 }
 
-// dropTriggersOnColumn is what DROP COLUMN does to the triggers that name the
-// column: an error, or with CASCADE they go.
-func dropTriggersOnColumn(ctx *Context, tbl *catalog.Table, at int, cascade bool) error {
-	var using []string
-	gone := map[uint32]bool{}
-	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
-			using, gone[t.OID] = append(using, triggerDesc(ctx, tbl, t)), true
-		}
-	}
-	if len(using) == 0 {
+// checkColumnUsers refuses a new type for a column that a view, a trigger or a
+// policy names (RememberAllDependentForRebuilding).
+func checkColumnUsers(ctx *Context, tbl *catalog.Table, column string) error {
+	at := columnNumber(tbl, column)
+	if at < 0 {
 		return nil
 	}
-	column := fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(tbl))
-	if !cascade {
-		for i := range using {
-			using[i] += " depends on " + column
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, v := range viewsUsingColumn(ctx, im, tbl, at) {
+			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a view or rule",
+				Detail: fmt.Sprintf("rule %s on %s depends on column \"%s\"", viewRuleName, relationDependencyDesc(shownTable(ctx, v)), column)}
 		}
-		return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop %s because other objects depend on it", column),
-			Detail: strings.Join(using, "\n"), Hint: "Use DROP ... CASCADE to drop the dependent objects too."}
 	}
-	if len(using) == 1 {
-		ctx.AddNotice("drop cascades to " + using[0])
-	} else {
-		ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", len(using)), "drop cascades to "+strings.Join(using, "\ndrop cascades to "))
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, t := range im.UserRelations(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for _, p := range t.Policies {
+				if t.OID == tbl.OID && policyUsesColumn(ctx, tbl, p, at) || policySubqueryUsesColumn(ctx, t, p, tbl, at) {
+					return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a policy definition",
+						Detail: fmt.Sprintf("policy %s on %s depends on column \"%s\"", p.Name, relationDependencyDesc(shownTable(ctx, t)), column)}
+				}
+			}
+		}
 	}
-	return removeTriggers(ctx, tbl, func(t *catalog.Trigger) bool { return gone[t.OID] })
-}
-
-// checkTriggersOnColumn refuses a new type for a column that a trigger names
-// (RememberAllDependentForRebuilding).
-func checkTriggersOnColumn(ctx *Context, tbl *catalog.Table, column string) error {
-	at := columnNumber(tbl, column)
 	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; at >= 0 && triggerUsesColumn(tbl, t, at) {
+		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
 			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a trigger definition",
 				Detail: fmt.Sprintf("%s depends on column \"%s\"", triggerDesc(ctx, tbl, t), column)}
 		}

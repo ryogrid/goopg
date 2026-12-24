@@ -1,0 +1,258 @@
+# setup
+CREATE TABLE o (id int, cust int, note text) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE o1 PARTITION OF o FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE o2 (note text, id int, cust int) SERVER s2 OPTIONS (schema_name 'r')
+ALTER TABLE o ATTACH PARTITION o2 FOR VALUES FROM (100) TO (200)
+CREATE TABLE o3 PARTITION OF o FOR VALUES FROM (200) TO (300)
+CREATE TABLE i (id int, line int, qty int) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE i1 PARTITION OF i FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE i2 PARTITION OF i FOR VALUES FROM (100) TO (200) SERVER s2 OPTIONS (schema_name 'r')
+CREATE TABLE i3 PARTITION OF i FOR VALUES FROM (200) TO (300)
+INSERT INTO o3 SELECT g, g % 7, 'o' || g FROM generate_series(200, 210) g
+INSERT INTO i3 SELECT g, 1, g % 5 FROM generate_series(200, 210, 2) g
+ANALYZE o
+  s1: SELECT id, cust, note FROM r.o1
+  s1: SELECT id, cust, note FROM r.o1
+  s2: SELECT note, id, cust FROM r.o2
+  s2: SELECT note, id, cust FROM r.o2
+  s1: SELECT pg_catalog.pg_relation_size('r.o1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.o2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o1'::pg_catalog.regclass
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o2'::pg_catalog.regclass
+  s1: SELECT pg_catalog.pg_relation_size('r.o1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o1'::pg_catalog.regclass
+  s2: SELECT pg_catalog.pg_relation_size('r.o2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o2'::pg_catalog.regclass
+ANALYZE i
+  s1: SELECT id, line, qty FROM r.i1
+  s1: SELECT id, line, qty FROM r.i1
+  s2: SELECT id, line, qty FROM r.i2
+  s2: SELECT id, line, qty FROM r.i2
+  s1: SELECT pg_catalog.pg_relation_size('r.i1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.i2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i1'::pg_catalog.regclass
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i2'::pg_catalog.regclass
+  s1: SELECT pg_catalog.pg_relation_size('r.i1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i1'::pg_catalog.regclass
+  s2: SELECT pg_catalog.pg_relation_size('r.i2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i2'::pg_catalog.regclass
+SET enable_partitionwise_join = on
+SET enable_partitionwise_aggregate = on
+# the key is in GROUP BY: a partition is grouped on its server
+\plan SELECT id, count(*), min(note) FROM o GROUP BY id
+  = Append
+  =   ->  GroupAggregate
+  =         Group Key: o.id
+  =         ->  Foreign Scan on public.o1 o
+  =               Remote SQL: SELECT id, note FROM r.o1 ORDER BY id ASC NULLS LAST
+  =   ->  GroupAggregate
+  =         Group Key: o_1.id
+  =         ->  Foreign Scan on public.o2 o_1
+  =               Remote SQL: SELECT note, id FROM r.o2 ORDER BY id ASC NULLS LAST
+  =   ->  HashAggregate
+  =         Group Key: o_2.id
+  =         ->  Seq Scan on public.o3 o_2
+CREATE TEMP TABLE g1 AS SELECT id, count(*) AS n, min(note) AS m, sum(cust) AS s FROM o GROUP BY id
+  s1: SELECT id, cust, note FROM r.o1
+  s2: SELECT note, id, cust FROM r.o2
+SELECT count(*), sum(n), sum(s), min(m), max(m) FROM g1
+  = 210|210|630|o1|o99
+\plan SELECT o.id, sum(i.qty) FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 GROUP BY o.id
+  = Append
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on ((public.o1 o) INNER JOIN (public.i1 i))
+  =         Remote SQL: SELECT r#1.id, sum(r#2.qty) FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3)))) GROUP BY 1
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on ((public.o2 o_1) INNER JOIN (public.i2 i_1))
+  =         Remote SQL: SELECT r#1.id, sum(r#2.qty) FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3)))) GROUP BY 1
+  =   ->  GroupAggregate
+  =         Group Key: o_2.id
+  =         ->  Sort
+  =               Sort Key: o_2.id
+  =               ->  Hash Join
+  =                     Hash Cond: (i_2.id = o_2.id)
+  =                     ->  Seq Scan on public.i3 i_2
+  =                     ->  Hash
+  =                           ->  Seq Scan on public.o3 o_2
+  =                                 Filter: (o_2.cust = 3)
+SELECT o.id, sum(i.qty) FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 GROUP BY o.id ORDER BY 1
+  s1: SELECT r#1.id, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3))))
+  s2: SELECT r#1.id, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#1.cust = 3))))
+  = 3|9
+  = 17|7
+  = 31|5
+  = 45|3
+  = 59|11
+  = 73|9
+  (15 lines)
+  = 206|1
+# HAVING goes there, or stays here
+\plan SELECT id, sum(qty) FROM i GROUP BY id HAVING sum(qty) > 8
+  = Append
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.i1 i)
+  =         Remote SQL: SELECT id, sum(qty) FROM r.i1 GROUP BY 1 HAVING ((sum(qty) > 8))
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.i2 i_1)
+  =         Remote SQL: SELECT id, sum(qty) FROM r.i2 GROUP BY 1 HAVING ((sum(qty) > 8))
+  =   ->  HashAggregate
+  =         Group Key: i_2.id
+  =         Filter: (sum(i_2.qty) > 8)
+  =         ->  Seq Scan on public.i3 i_2
+SELECT id, sum(qty) FROM i GROUP BY id HAVING sum(qty) > 8 ORDER BY 1
+  s1: SELECT id, sum(qty) FROM r.i1 GROUP BY 1 HAVING ((sum(qty) > 8))
+  s2: SELECT id, sum(qty) FROM r.i2 GROUP BY 1 HAVING ((sum(qty) > 8))
+  = 3|9
+  = 9|11
+  = 13|9
+  = 19|11
+  = 23|9
+  = 29|11
+  (40 lines)
+  = 198|9
+CREATE FUNCTION here(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 % 2 = 0; END'
+\plan SELECT id, sum(qty) FROM i GROUP BY id HAVING here(max(line) + id)
+  = Append
+  =   ->  Foreign Scan
+  =         Filter: here(((max(i.line)) + i.id))
+  =         Relations: Aggregate on (public.i1 i)
+  =         Remote SQL: SELECT id, sum(qty), max(line) FROM r.i1 GROUP BY 1
+  =   ->  Foreign Scan
+  =         Filter: here(((max(i_1.line)) + i_1.id))
+  =         Relations: Aggregate on (public.i2 i_1)
+  =         Remote SQL: SELECT id, sum(qty), max(line) FROM r.i2 GROUP BY 1
+  =   ->  HashAggregate
+  =         Group Key: i_2.id
+  =         Filter: here((max(i_2.line) + i_2.id))
+  =         ->  Seq Scan on public.i3 i_2
+SELECT id, sum(qty) FROM i WHERE id < 8 OR id > 190 GROUP BY id HAVING here(max(line) + id + 1) ORDER BY 1
+  s1: SELECT id, line, qty FROM r.i1 WHERE (((id < 8) OR (id > 190)))
+  s2: SELECT id, line, qty FROM r.i2 WHERE (((id < 8) OR (id > 190)))
+  = 1|5
+  = 3|9
+  = 5|3
+  = 7|7
+  = 200|0
+  = 202|2
+  = 204|4
+  = 206|1
+  = 208|3
+  = 210|0
+# in the order of the groups
+SELECT id, count(*) FROM i GROUP BY id ORDER BY id DESC LIMIT 3
+  = 210|1
+  = 208|1
+  = 206|1
+SELECT id, sum(qty) AS q FROM i GROUP BY id ORDER BY q DESC, id LIMIT 4
+  s1: SELECT id, sum(qty) FROM r.i1 GROUP BY 1
+  s2: SELECT id, sum(qty) FROM r.i2 GROUP BY 1
+  = 9|11
+  = 19|11
+  = 29|11
+  = 39|11
+# partial groups are made here
+\plan SELECT cust, count(*), max(id) FROM o GROUP BY cust
+  = Finalize GroupAggregate
+  =   Group Key: o.cust
+  =   ->  Merge Append
+  =         Sort Key: o.cust
+  =         ->  Partial GroupAggregate
+  =               Group Key: o.cust
+  =               ->  Foreign Scan on public.o1 o
+  =                     Remote SQL: SELECT id, cust FROM r.o1 ORDER BY cust ASC NULLS LAST
+  =         ->  Partial GroupAggregate
+  =               Group Key: o_1.cust
+  =               ->  Foreign Scan on public.o2 o_1
+  =                     Remote SQL: SELECT id, cust FROM r.o2 ORDER BY cust ASC NULLS LAST
+  =         ->  Partial GroupAggregate
+  =               Group Key: o_2.cust
+  =               ->  Sort
+  =                     Sort Key: o_2.cust
+  =                     ->  Seq Scan on public.o3 o_2
+SELECT cust, count(*), max(id), avg(id) FROM o GROUP BY cust ORDER BY 1
+  s1: SELECT id, cust FROM r.o1
+  s2: SELECT id, cust FROM r.o2
+  = 0|30|210|108.5000000000000000
+  = 1|30|204|102.5000000000000000
+  = 2|30|205|103.5000000000000000
+  = 3|30|206|104.5000000000000000
+  = 4|30|207|105.5000000000000000
+  = 5|30|208|106.5000000000000000
+  = 6|30|209|107.5000000000000000
+\plan SELECT count(*) FROM o
+  = Finalize Aggregate
+  =   ->  Append
+  =         ->  Partial Aggregate
+  =               ->  Foreign Scan on public.o1 o
+  =                     Remote SQL: SELECT NULL FROM r.o1
+  =         ->  Partial Aggregate
+  =               ->  Foreign Scan on public.o2 o_1
+  =                     Remote SQL: SELECT NULL FROM r.o2
+  =         ->  Partial Aggregate
+  =               ->  Seq Scan on public.o3 o_2
+SELECT count(*), sum(id) FROM o
+  s1: SELECT id FROM r.o1
+  s2: SELECT id FROM r.o2
+  = 210|22155
+SELECT o.cust, sum(i.qty), count(*) FROM o JOIN i ON o.id = i.id AND i.line = 1 GROUP BY o.cust ORDER BY 1
+  s1: SELECT r#1.cust, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1))))
+  s2: SELECT r#1.cust, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1))))
+  = 0|40|15
+  = 1|45|16
+  = 2|49|15
+  = 3|45|15
+  = 4|38|15
+  = 5|45|15
+  = 6|48|15
+# what the grouping reads comes from which partition
+SELECT tableoid::regclass, count(*) FROM o GROUP BY 1 ORDER BY 1
+  s1: SELECT NULL FROM r.o1
+  s2: SELECT NULL FROM r.o2
+  = o1|99
+  = o2|100
+  = o3|11
+SELECT id, tableoid::regclass, count(*) FROM o WHERE cust = 1 AND id > 170 GROUP BY 1, 2 ORDER BY 1
+  s2: SELECT id FROM r.o2 WHERE ((id > 170)) AND ((cust = 1))
+  = 176|o2|1
+  = 183|o2|1
+  = 190|o2|1
+  = 197|o2|1
+  = 204|o3|1
+# DISTINCT over the orders of the servers
+\plan SELECT DISTINCT id FROM i
+  = Unique
+  =   ->  Append
+  =         ->  Foreign Scan on public.i1 i_1
+  =               Remote SQL: SELECT id FROM r.i1 ORDER BY id ASC NULLS LAST
+  =         ->  Foreign Scan on public.i2 i_2
+  =               Remote SQL: SELECT id FROM r.i2 ORDER BY id ASC NULLS LAST
+  =         ->  Sort
+  =               Sort Key: i_3.id
+  =               ->  Seq Scan on public.i3 i_3
+SELECT count(*) FROM (SELECT DISTINCT id FROM i) x
+  s1: SELECT id FROM r.i1
+  s2: SELECT id FROM r.i2
+  = 106
+SELECT DISTINCT qty FROM i ORDER BY 1
+  s1: SELECT qty FROM r.i1
+  s2: SELECT qty FROM r.i2
+  = 0
+  = 1
+  = 2
+  = 3
+  = 4
+  = 5
+  = 6
+# off
+SET enable_partitionwise_aggregate = off
+\plan SELECT id, count(*) FROM o GROUP BY id
+  = GroupAggregate
+  =   Group Key: o.id
+  =   ->  Append
+  =         ->  Foreign Scan on public.o1 o_1
+  =               Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+  =         ->  Foreign Scan on public.o2 o_2
+  =               Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+  =         ->  Sort
+  =               Sort Key: o_3.id
+  =               ->  Seq Scan on public.o3 o_3

@@ -111,6 +111,11 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 			if eventLow == "insert" || eventLow == "update" {
 				newRow = retRow
 			}
+			if eventLow == "insert" && trig.ParentOID != 0 {
+				if err := stillInPartition(ctx, trig.Name, tbl, newRow); err != nil {
+					return nil, false, err
+				}
+			}
 			// DELETE: if trigger returned OLD (non-nil), proceed.
 		}
 	}
@@ -144,17 +149,14 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
-		// goopg does not materialise transition tables (REFERENCING OLD /
-		// NEW TABLE), so a body reading one would fail and abort the DML.
-		// Such a trigger stays unfired, as every statement trigger was
-		// before M0146-0076 (deferral ledger 2026-10-06).
-		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
-			continue
-		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, nil, nil); err != nil {
 			return err
 		} else if !pass {
 			continue
+		}
+		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
+			return &ExecError{Code: "0A000", Message: "transition tables of a trigger are not supported",
+				Detail: fmt.Sprintf("Trigger \"%s\" on table \"%s\" has a REFERENCING clause.", trig.Name, tbl.Name)}
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
@@ -267,7 +269,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 		}
 		return nil, false
 	})
-	d, err := evalExprViaSQL(bound, ctx)
+	d, err := evalExprWithCatalog(bound, ctx, storedPlanCatalog(ctx))
 	if err != nil {
 		return false, err
 	}

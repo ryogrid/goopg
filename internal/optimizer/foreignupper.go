@@ -53,6 +53,20 @@ type FdwUpper struct {
 	ColumnAt, TargetAt []int
 }
 
+// NumGroupKeys is the length of processed_groupClause: the keys that are neither
+// constants nor another key again.
+func (u *FdwUpper) NumGroupKeys() int {
+	n := 0
+	for i, e := range u.GroupBy {
+		constant := true
+		visitColumnRefNodes(e, func(*ColumnRef) { constant = false }, func() { constant = false })
+		if !constant && !slices.ContainsFunc(u.GroupBy[:i], func(b Expr) bool { return exprEqual(b, e) }) {
+			n++
+		}
+	}
+	return n
+}
+
 // FdwUpperColumn is a column that a grouping returns. It shows column Col of a
 // table if Rel is set.
 type FdwUpperColumn struct {
@@ -160,7 +174,9 @@ func foreignInputOf(n Node) *upperInput {
 	if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
 		// The relation of the search counts even if its own path lost: the
 		// server may still be the best place for the grouping.
-		if rel := s.searchedRel(); rel != nil && rel.foreign != nil && rel.foreign.Private != nil {
+		if rel := s.searchedRel(); rel != nil && rel.memberForeign != nil {
+			return rel.memberForeign.upperInput()
+		} else if rel != nil && rel.foreign != nil && rel.foreign.Private != nil {
 			if in := searchedInput(n, rel.foreign); in != nil {
 				return in
 			}
@@ -262,7 +278,7 @@ func replaceColumns(e Expr, cols []Expr) (Expr, bool) {
 		if !isCol {
 			return x
 		}
-		if cr.Index < 0 || cr.Index >= len(cols) {
+		if cr.Index < 0 || cr.Index >= len(cols) || cols[cr.Index] == nil {
 			found = false
 			return x
 		}
@@ -375,7 +391,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Rels, scan.relCols, scan.schema = in.ctx.Scan.BaseRels(), nil, nil
 	scan.Alias, scan.RTIndex, scan.RTID, scan.need = "", 0, 0, nil
-	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.SkipIfVanished = false, false, false, false
+	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.SkipIfVanished = false, false, false, false, false
 	scan.LockParentOID, scan.InheritParentOID = 0, 0
 	scan.Table = &catalog.Table{ForeignServerName: scan.Table.ForeignServerName, DBOid: scan.Table.DBOid}
 	scan.grouping = agg
@@ -664,6 +680,9 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 		if len(sortAt) > 0 {
 			x := &Sort{pos: q.proj.pos, Child: n, Keys: slices.Clone(keys)}
 			for i, at := range sortAt {
+				if x.Keys[i].TargetRef = -1; at < len(q.proj.Targets) {
+					x.Keys[i].TargetRef = at + 1 // evaluated once, below the Sort
+				}
 				if x.Keys[i].Expr, err = u.target(at); err != nil {
 					return nil, noteFdwError(cat, err)
 				}
@@ -737,19 +756,11 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 		return pushForeignGroupingBelow(*child, order, cat)
 	}
 	local := upperInputPathCost(*child)
-	schema := agg.Output()
-	target := make([]Expr, len(schema))
-	for i, col := range schema {
-		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
-	}
-	c, err := groupForeign(agg, having, target, local, cat)
-	if c == nil || err != nil {
+	p, c, err := foreignGrouping(agg, having, local, cat)
+	if p == nil || err != nil {
 		return err
 	}
 	best := c.foreignPath()
-	if best == nil {
-		return nil
-	}
 	sorted := *best
 	if len(order) > 0 {
 		sorted.Cost.Startup, sorted.Cost.Total = c.SortCost(best.Cost.Total, best.Rows, c.Rel.Width, -1)
@@ -757,9 +768,35 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 	if !cheaperThan(&sorted, local) {
 		return nil
 	}
+	*child = p
+	if len(order) > 0 {
+		x := &Sort{pos: agg.pos, Child: p, Keys: order}
+		stampPlanCost(x, &sorted)
+		*child = x
+	}
+	return nil
+}
+
+// foreignGrouping is a plan with the columns of agg in which the server does the
+// grouping, and its relation. It is nil if the server cannot, or if the plan that
+// costs local is better.
+func foreignGrouping(agg *Aggregate, having []Expr, local PlanCost, cat catalog.Catalog) (Node, *FdwRelContext, error) {
+	schema := agg.Output()
+	target := make([]Expr, len(schema))
+	for i, col := range schema {
+		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+	}
+	c, err := groupForeign(agg, having, target, local, cat)
+	if c == nil || err != nil {
+		return nil, nil, err
+	}
+	best := c.foreignPath()
+	if best == nil {
+		return nil, nil, nil
+	}
 	scan, quals, err := c.plan(best)
 	if err != nil {
-		return noteFdwError(cat, err)
+		return nil, nil, noteFdwError(cat, err)
 	}
 	stampPlanCost(scan, best)
 	var out Node = scan
@@ -771,17 +808,11 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 	for i := range schema {
 		e, err := c.Upper.target(i)
 		if err != nil {
-			return noteFdwError(cat, err)
+			return nil, nil, noteFdwError(cat, err)
 		}
 		p.Targets = append(p.Targets, e)
 	}
-	*child = p
-	if len(order) > 0 {
-		x := &Sort{pos: agg.pos, Child: p, Keys: order}
-		stampPlanCost(x, &sorted)
-		*child = x
-	}
-	return nil
+	return p, c, nil
 }
 
 // UpperColumn is column i of those that FdwUpper.Target reads.

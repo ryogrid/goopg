@@ -19,15 +19,18 @@ func TestRebuildAttrdefExpr(t *testing.T) {
 		sql        string
 		targetType uint32
 		canonical  bool // whether the writer would store canonical bytes
+		readBack   string
 	}{
-		{"int4-op", "40 + 2", nodes.OidInt4, true},
-		{"int4-neg", "-1", nodes.OidInt4, true},
-		{"text-func", "upper('x')", nodes.OidText, true},
-		{"int8-lit", "5000000000", nodes.OidInt8, true},
+		{"int4-op", "40 + 2", nodes.OidInt4, true, ""},
+		{"int4-neg", "-1", nodes.OidInt4, true, ""},
+		// The node names the function by OID; a user's function of that name
+		// must not take its place.
+		{"text-func", "upper('x')", nodes.OidText, true, "pg_catalog.upper('x')"},
+		{"int8-lit", "5000000000", nodes.OidInt8, true, ""},
 		// Integer literal in a numeric column: canonical via the implicit
 		// int4_numeric cast FuncExpr; reload rebuilds it back to the bare "0"
 		// literal (M0123-S4 sub-slice 4a).
-		{"numeric-int-cast", "0", 1700, true},
+		{"numeric-int-cast", "0", 1700, true, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -36,6 +39,10 @@ func TestRebuildAttrdefExpr(t *testing.T) {
 				t.Fatalf("ParseExpr(%q): %v", tc.sql, err)
 			}
 			wantSQL := catalog.FormatExprForAttrdef(src)
+			readSQL := wantSQL
+			if tc.readBack != "" {
+				readSQL = tc.readBack
+			}
 
 			// Reproduce exactly what the writer stores.
 			var adbin string
@@ -52,8 +59,8 @@ func TestRebuildAttrdefExpr(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rebuildAttrdefExpr(%q): %v", adbin, err)
 			}
-			if gotSQL := catalog.FormatExprForAttrdef(got); gotSQL != wantSQL {
-				t.Fatalf("round-trip SQL = %q, want %q (adbin=%q)", gotSQL, wantSQL, adbin)
+			if gotSQL := catalog.FormatExprForAttrdef(got); gotSQL != readSQL {
+				t.Fatalf("round-trip SQL = %q, want %q (adbin=%q)", gotSQL, readSQL, adbin)
 			}
 		})
 	}
