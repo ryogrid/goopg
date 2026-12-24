@@ -550,10 +550,6 @@ func (o *joinOp) openMergeJoin(ctx *Context) error {
 	if err := o.left.Open(ctx); err != nil {
 		return err
 	}
-	if err := o.right.Open(ctx); err != nil {
-		_ = o.left.Close()
-		return err
-	}
 	// The key list and residual are resolved before either side is keyed:
 	// the two sides must produce the same key arity in the same order.
 	o.initMergeKeys()
@@ -561,19 +557,42 @@ func (o *joinOp) openMergeJoin(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	right, err := newMergeSortedSource(o, o.right, false)
-	if err != nil {
-		return err
-	}
 	leftWidth := len(o.left.Schema())
-	rightWidth := len(o.right.Schema())
+	rightWidth := 0
+	if o.plan.Right != nil { // the operator may know its columns only when it is open
+		rightWidth = len(o.plan.Right.Output())
+	}
+	left.streaming = leftWidth > 0 && rightWidth > 0 && left.canStream()
+	// The first outer row is read before the inner side is opened. Without one there is
+	// no result, unless the join emits inner rows without a match.
 	firstLeft, err := left.prime()
 	if err != nil {
 		return err
 	}
-	firstRight, err := right.prime()
+	if left.primedEOF && o.plan.Type != optimizer.JoinTypeRight && o.plan.Type != optimizer.JoinTypeFull {
+		o.mergeStream = &mergeJoinStream{o: o, left: left, phase: mjPhaseDone}
+		return nil
+	}
+	if err := o.right.Open(ctx); err != nil {
+		_ = o.left.Close()
+		return err
+	}
+	if w := len(o.right.Schema()); w > 0 && w != rightWidth {
+		if left.streaming {
+			return &ExecError{Code: "XX000", Message: "merge join input has other columns than its plan"}
+		}
+		rightWidth = w
+	}
+	right, err := newMergeSortedSource(o, o.right, false)
 	if err != nil {
 		return err
+	}
+	right.streaming = leftWidth > 0 && rightWidth > 0 && right.canStream()
+	var firstRight Row
+	if !right.streaming {
+		if firstRight, err = right.prime(); err != nil {
+			return err
+		}
 	}
 	if leftWidth == 0 && firstLeft != nil {
 		leftWidth = len(firstLeft)
@@ -583,8 +602,7 @@ func (o *joinOp) openMergeJoin(ctx *Context) error {
 	}
 	left.selfWidth, left.otherWidth = leftWidth, rightWidth
 	right.selfWidth, right.otherWidth = rightWidth, leftWidth
-	m := newMergeJoinStream(o, leftWidth, rightWidth, left, right)
-	o.mergeStream = m
+	o.mergeStream = newMergeJoinStream(o, leftWidth, rightWidth, left, right)
 	if err := left.fill(ctx); err != nil {
 		return err
 	}

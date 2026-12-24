@@ -1,0 +1,284 @@
+-- A merge join reads sorted inputs row by row and stops when one of them ends.
+SET enable_hashjoin = off; SET enable_nestloop = off;
+SET
+SET
+CREATE TABLE a (k int, j int, v int); CREATE TABLE b (k int, j int, w text); CREATE TABLE c (k numeric PRIMARY KEY, f float8);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT INTO a SELECT g % 700, g % 3, g FROM generate_series(1, 2000) g;
+INSERT 0 2000
+INSERT INTO a VALUES (NULL, 1, -1), (1, NULL, -2), (NULL, NULL, -3), (5000, 1, -4);
+INSERT 0 4
+INSERT INTO b SELECT g * 2 % 900, g % 4, 'w' || g FROM generate_series(1, 1500) g;
+INSERT 0 1500
+INSERT INTO b VALUES (NULL, 1, 'n1'), (2, NULL, 'n2'), (NULL, NULL, 'n3'), (6000, 2, 'n4');
+INSERT 0 4
+INSERT INTO c SELECT g, g / 2.0 FROM generate_series(1, 1000) g;
+INSERT 0 1000
+CREATE INDEX ON a (k); CREATE INDEX ON b (k, j); CREATE INDEX ON b (k DESC);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ANALYZE a, b, c;
+ANALYZE
+SELECT count(*), sum(v), max(w) FROM a JOIN b USING (k);
+ count |   sum   | max  
+-------+---------+------
+  3453 | 3388056 | w999
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(w) FROM a LEFT JOIN b USING (k);
+ count |   sum   | max  | count 
+-------+---------+------+-------
+  4457 | 4388046 | w999 |  3453
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(v) FROM a RIGHT JOIN b USING (k);
+ count |   sum   | max  | count 
+-------+---------+------+-------
+  3756 | 3388056 | w999 |  3453
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(v), count(w), count(k) FROM a FULL JOIN b USING (k);
+ count |   sum   | max  | count | count | count 
+-------+---------+------+-------+-------+-------
+  4760 | 4388046 | w999 |  4457 |  3756 |  4756
+(1 row)
+
+SELECT count(*), sum(v), max(w) FROM a JOIN b USING (k, j);
+ count |  sum   | max  
+-------+--------+------
+   861 | 845200 | w998
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(w) FROM a LEFT JOIN b USING (k, j);
+ count |   sum   | max  | count 
+-------+---------+------+-------
+  2366 | 2346190 | w998 |   861
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(v) FROM a RIGHT JOIN b USING (k, j);
+ count |  sum   | max  | count 
+-------+--------+------+-------
+  1504 | 845200 | w999 |   861
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(v), count(w), count(k), count(j) FROM a FULL JOIN b USING (k, j);
+ count |   sum   | max  | count | count | count | count 
+-------+---------+------+-------+-------+-------+-------
+  3009 | 2346190 | w999 |  2366 |  1504 |  3005 |  3005
+(1 row)
+
+SELECT count(*), sum(v) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.j = a.j);
+ count |  sum   
+-------+--------
+   499 | 500000
+(1 row)
+
+SELECT count(*), sum(v) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.j = a.j);
+ count |   sum   
+-------+---------
+  1505 | 1500990
+(1 row)
+
+SELECT count(*), sum(v) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.j > a.j);
+ count |   sum   
+-------+---------
+  1171 | 1167658
+(1 row)
+
+SELECT count(*), sum(v), sum(f) FROM a JOIN c USING (k);
+ count |   sum   |   sum    
+-------+---------+----------
+  1999 | 1998898 | 334800.5
+(1 row)
+
+SELECT count(*), sum(v), sum(f), count(f) FROM a LEFT JOIN c USING (k);
+ count |   sum   |   sum    | count 
+-------+---------+----------+-------
+  2004 | 2000990 | 334800.5 |  1999
+(1 row)
+
+SELECT count(*), sum(v), sum(f), count(v) FROM a FULL JOIN c USING (k);
+ count |   sum   |   sum    | count 
+-------+---------+----------+-------
+  2305 | 2000990 | 462725.5 |  2004
+(1 row)
+
+SELECT count(*) FROM a JOIN b ON a.k = b.k AND b.j > a.j;
+ count 
+-------
+  1725
+(1 row)
+
+SELECT k, v, w FROM a JOIN b USING (k) ORDER BY k DESC, v, w LIMIT 5;
+  k  |  v   |   w   
+-----+------+-------
+ 698 |  698 | w1249
+ 698 |  698 | w349
+ 698 |  698 | w799
+ 698 | 1398 | w1249
+ 698 | 1398 | w349
+(5 rows)
+
+SELECT k, v, w FROM a LEFT JOIN b USING (k) ORDER BY k DESC NULLS LAST, v, w LIMIT 5;
+  k   |  v   |   w   
+------+------+-------
+ 5000 |   -4 | 
+  699 |  699 | 
+  699 | 1399 | 
+  698 |  698 | w1249
+  698 |  698 | w349
+(5 rows)
+
+SELECT x.k, count(*) FROM a x JOIN b y USING (k) JOIN b z USING (k) GROUP BY x.k ORDER BY x.k LIMIT 3;
+ k | count 
+---+-------
+ 0 |    18
+ 2 |    75
+ 4 |    48
+(3 rows)
+
+SELECT count(*) FROM a JOIN b ON a.v = b.k WHERE false;
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM (SELECT * FROM a JOIN c USING (k) ORDER BY k LIMIT 10) s;
+ count 
+-------
+    10
+(1 row)
+
+PREPARE p(int) AS SELECT v, (SELECT count(*) FROM (SELECT 1 FROM b JOIN c USING (k) WHERE b.j = a.j AND c.f > $1) s) FROM a WHERE k = 7 ORDER BY v; EXECUTE p(5);
+PREPARE
+  v   | count 
+------+-------
+    7 |   369
+  707 |   369
+ 1407 |   370
+(3 rows)
+
+SELECT v FROM a JOIN c USING (k) WHERE k < 3 ORDER BY v FOR UPDATE OF a;
+  v   
+------
+   -2
+    1
+    2
+  701
+  702
+ 1401
+ 1402
+(7 rows)
+
+SET enable_seqscan = off; SET enable_sort = off;
+SET
+SET
+SELECT count(*), sum(v), max(w) FROM a JOIN b USING (k);
+ count |   sum   | max  
+-------+---------+------
+  3453 | 3388056 | w999
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(v), count(w), count(k) FROM a FULL JOIN b USING (k);
+ count |   sum   | max  | count | count | count 
+-------+---------+------+-------+-------+-------
+  4760 | 4388046 | w999 |  4457 |  3756 |  4756
+(1 row)
+
+SELECT count(*), sum(v), max(w), count(w) FROM a LEFT JOIN b USING (k, j);
+ count |   sum   | max  | count 
+-------+---------+------+-------
+  2366 | 2346190 | w998 |   861
+(1 row)
+
+BEGIN; DECLARE q CURSOR FOR SELECT k, f, v FROM c JOIN a USING (k) ORDER BY k, v; FETCH 3 FROM q; FETCH 2 FROM q; COMMIT;
+BEGIN
+DECLARE CURSOR
+ k |  f  |  v  
+---+-----+-----
+ 1 | 0.5 |  -2
+ 1 | 0.5 |   1
+ 1 | 0.5 | 701
+(3 rows)
+
+ k |  f  |  v   
+---+-----+------
+ 1 | 0.5 | 1401
+ 2 |   1 |    2
+(2 rows)
+
+COMMIT
+CREATE TABLE small (k int PRIMARY KEY); CREATE TABLE large (k int PRIMARY KEY);
+CREATE TABLE
+CREATE TABLE
+INSERT INTO small SELECT g FROM generate_series(1, 5) g; INSERT INTO large SELECT g FROM generate_series(1, 20000) g;
+INSERT 0 5
+INSERT 0 20000
+VACUUM ANALYZE small, large;
+VACUUM
+CREATE SEQUENCE seen;
+CREATE SEQUENCE
+SELECT count(*) FROM small JOIN (SELECT k, nextval('seen') FROM large ORDER BY k OFFSET 0) l USING (k);
+ count 
+-------
+     5
+(1 row)
+
+SELECT last_value FROM seen;
+ last_value 
+------------
+          6
+(1 row)
+
+SELECT count(*) FROM small RIGHT JOIN (SELECT k, nextval('seen') FROM large ORDER BY k OFFSET 0) l USING (k);
+ count 
+-------
+ 20000
+(1 row)
+
+SELECT last_value FROM seen;
+ last_value 
+------------
+      20006
+(1 row)
+
+SELECT count(*) FROM (SELECT k, n FROM large JOIN (SELECT k, nextval('seen') n FROM large ORDER BY k OFFSET 0) l USING (k) LIMIT 3) s;
+ count 
+-------
+     3
+(1 row)
+
+SELECT last_value FROM seen;
+ last_value 
+------------
+      20009
+(1 row)
+
+-- without an outer row the inner side is not read
+SELECT count(*) FROM (SELECT k FROM large WHERE k < 0 ORDER BY k OFFSET 0) x JOIN (SELECT k, nextval('seen') FROM large ORDER BY k OFFSET 0) l USING (k);
+ count 
+-------
+     0
+(1 row)
+
+SELECT last_value FROM seen;
+ last_value 
+------------
+      20010
+(1 row)
+
+SELECT count(*) FROM (SELECT k FROM large WHERE k < 0 ORDER BY k OFFSET 0) x FULL JOIN (SELECT k, nextval('seen') FROM large ORDER BY k OFFSET 0) l USING (k);
+ count 
+-------
+ 20000
+(1 row)
+
+SELECT last_value FROM seen;
+ last_value 
+------------
+      40010
+(1 row)
+

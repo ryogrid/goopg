@@ -49,6 +49,7 @@ package executor
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -114,6 +115,75 @@ type mergeSortedSource struct {
 	cursors []*mergeRunCursor
 
 	sortErr error
+
+	// streaming: the child has the order of the keys and is read row by row.
+	streaming bool
+	prevKeys  []Datum
+	sawNull   bool // no row with a key may follow
+}
+
+// canStream says whether the plan's promise about the input's order is enough.
+// Text may be sorted by a server under another collation. NULL keys come last here;
+// with more keys they are anywhere in the input, which only matters if this side's
+// rows without a match are part of the result.
+func (s *mergeSortedSource) canStream() bool {
+	o := s.o
+	if o.plan == nil || !o.plan.InputsSorted || s.nkeys == 0 || slices.Contains(o.mergeKeyText, true) {
+		return false
+	}
+	for _, e := range s.keyExprs {
+		if exprIsCharacterString(e) {
+			return false
+		}
+	}
+	return !s.emitsUnmatched() || s.nkeys == 1 && !(len(o.mergeKeyDesc) > 0 && o.mergeKeyDesc[0])
+}
+
+func (s *mergeSortedSource) emitsUnmatched() bool {
+	switch s.o.plan.Type {
+	case optimizer.JoinTypeFull:
+		return true
+	case optimizer.JoinTypeLeft, optimizer.JoinTypeAnti:
+		return s.isLeft
+	case optimizer.JoinTypeRight:
+		return !s.isLeft
+	}
+	return false
+}
+
+// nextSorted is next for a streaming source.
+func (s *mergeSortedSource) nextSorted() (mergeStreamRow, error) {
+	for {
+		row, err := s.pull()
+		if err != nil {
+			return mergeStreamRow{}, err
+		}
+		keys, nullKey, err := s.keyRow(row)
+		if err != nil {
+			return mergeStreamRow{}, err
+		}
+		if nullKey {
+			if !s.emitsUnmatched() {
+				continue
+			}
+			s.sawNull = true
+			return mergeStreamRow{row: row, keys: keys, nullKey: true}, nil
+		}
+		if s.prevKeys != nil {
+			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyDesc)
+			if err != nil {
+				return mergeStreamRow{}, err
+			}
+			if cmp > 0 {
+				s.sawNull = true
+			}
+		}
+		if s.sawNull {
+			return mergeStreamRow{}, &ExecError{Code: "XX000", Message: "mergejoin input data is out of order"}
+		}
+		s.prevKeys = keys
+		return mergeStreamRow{row: row, keys: keys}, nil
+	}
 }
 
 // mergeRunCursor is one sorted run — a spill file or the in-memory tail —
@@ -203,6 +273,9 @@ func (s *mergeSortedSource) pull() (Row, error) {
 // fill drains the child into sorted runs. Resident bytes never exceed the
 // budget: the chunk is sorted, written out and dropped each time it does.
 func (s *mergeSortedSource) fill(ctx *Context) error {
+	if s.streaming {
+		return nil
+	}
 	var chunkBytes int64
 	pulled := 0
 	for {
@@ -382,6 +455,9 @@ func (s *mergeSortedSource) flushRun() error {
 
 // next yields the smallest remaining row of the side, EOF when drained.
 func (s *mergeSortedSource) next() (mergeStreamRow, error) {
+	if s.streaming {
+		return s.nextSorted()
+	}
 	if len(s.cursors) == 0 {
 		// The whole side fit the budget: no run merge, just the sorted tail.
 		if s.tailIdx >= len(s.tail) {
@@ -692,6 +768,9 @@ func (m *mergeJoinStream) bufferGroup() error {
 			}
 		}
 		m.haveR = false
+		if m.o.mergeResidual == nil && (m.o.plan.InnerUnique || m.leftOnly) {
+			break // skip_mark_restore: no need to look for more
+		}
 	}
 	if m.groupWriter != nil {
 		if err := m.groupWriter.Close(); err != nil {
