@@ -18164,6 +18164,18 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		}
 	}
 
+	if strings.Contains(body, "'") {
+		for _, stmt := range stmts {
+			switch stmt.(type) {
+			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
+				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
+					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+				}
+			}
+		}
+	}
+
 	// Check for unsupported operator combinations (e.g. date > integer).
 	// This catches cases like RETURN x > 1 where x is a date parameter.
 	if err := checkBodyOperatorTypes(stmts, s.Args, funcName, s.Pos()); err != nil {

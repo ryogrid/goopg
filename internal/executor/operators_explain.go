@@ -7442,11 +7442,16 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 		typ = "bpchar"
 	case "date":
 		for i, e := range list {
-			sc, isStr := e.(*optimizer.StringConst)
-			if !isStr {
+			var text string
+			switch c := e.(type) {
+			case *optimizer.StringConst:
+				text = c.Value
+			case *optimizer.TypedStringLit:
+				text = c.Value
+			default:
 				return "", "", false
 			}
-			d, ok := canonicalISODateText(sc.Value)
+			d, ok := canonicalISODateText(text)
 			if !ok {
 				return "", "", false
 			}
