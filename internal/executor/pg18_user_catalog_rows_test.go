@@ -806,6 +806,16 @@ func TestUserPGAttributeStatTargetOverride(t *testing.T) {
 	}
 }
 
+// textArrayForTest is the text of the array that a row of a catalog stores.
+func textArrayForTest(t *testing.T, d Datum) string {
+	t.Helper()
+	elems, _, err := decodePGTextArrayElements(d.BytesValue())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog.ArrayTextLiteral(elems)
+}
+
 // TestUserPGAttributeOptionsOverride pins the per-column attribute-options
 // override (ALTER COLUMN ... SET (opt=value, …), DU-002 slice 185). A column
 // with no options reports pg_attribute.attoptions=NULL (the PG18 default → no
@@ -824,15 +834,15 @@ func TestUserPGAttributeOptionsOverride(t *testing.T) {
 
 	// A single option renders as a one-element text-array literal.
 	one := catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}, Ordinal: 0, Options: []string{"n_distinct=0.5"}}
-	if got := buildUserPGAttributeRow(nil, tbl, one)[attoptionsIdx]; got.StringValue() != "{n_distinct=0.5}" {
-		t.Errorf("one option: attoptions=%q want %q", got.StringValue(), "{n_distinct=0.5}")
+	if got := textArrayForTest(t, buildUserPGAttributeRow(nil, tbl, one)[attoptionsIdx]); got != "{n_distinct=0.5}" {
+		t.Errorf("one option: attoptions=%q want %q", got, "{n_distinct=0.5}")
 	}
 
 	// Multiple options render as a comma-joined text-array literal.
 	multi := catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}, Ordinal: 0,
 		Options: []string{"n_distinct=0.5", "n_distinct_inherited=-0.1"}}
-	if got := buildUserPGAttributeRow(nil, tbl, multi)[attoptionsIdx]; got.StringValue() != "{n_distinct=0.5,n_distinct_inherited=-0.1}" {
-		t.Errorf("multi option: attoptions=%q want %q", got.StringValue(), "{n_distinct=0.5,n_distinct_inherited=-0.1}")
+	if got := textArrayForTest(t, buildUserPGAttributeRow(nil, tbl, multi)[attoptionsIdx]); got != "{n_distinct=0.5,n_distinct_inherited=-0.1}" {
+		t.Errorf("multi option: attoptions=%q want %q", got, "{n_distinct=0.5,n_distinct_inherited=-0.1}")
 	}
 }
 
@@ -851,15 +861,15 @@ func TestUserPGAttributeFDWOptionsOverride(t *testing.T) {
 
 	// A single option renders as a one-element text-array literal.
 	one := catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}, Ordinal: 0, FDWOptions: []string{"column_name=col1"}}
-	if got := buildUserPGAttributeRow(nil, tbl, one)[attfdwoptionsIdx]; got.StringValue() != "{column_name=col1}" {
-		t.Errorf("one FDW option: attfdwoptions=%q want %q", got.StringValue(), "{column_name=col1}")
+	if got := textArrayForTest(t, buildUserPGAttributeRow(nil, tbl, one)[attfdwoptionsIdx]); got != "{column_name=col1}" {
+		t.Errorf("one FDW option: attfdwoptions=%q want %q", got, "{column_name=col1}")
 	}
 
 	// Multiple options render as a comma-joined text-array literal.
 	multi := catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}, Ordinal: 0,
 		FDWOptions: []string{"column_name=col1", "other_opt=val2"}}
-	if got := buildUserPGAttributeRow(nil, tbl, multi)[attfdwoptionsIdx]; got.StringValue() != "{column_name=col1,other_opt=val2}" {
-		t.Errorf("multi FDW option: attfdwoptions=%q want %q", got.StringValue(), "{column_name=col1,other_opt=val2}")
+	if got := textArrayForTest(t, buildUserPGAttributeRow(nil, tbl, multi)[attfdwoptionsIdx]); got != "{column_name=col1,other_opt=val2}" {
+		t.Errorf("multi FDW option: attfdwoptions=%q want %q", got, "{column_name=col1,other_opt=val2}")
 	}
 }
 

@@ -343,8 +343,13 @@ func bindTextOperators(ctx *Context, sql string, scope exprScope, what string) (
 	return text, nil
 }
 
-// domainValueColumn is VALUE in a domain's constraint.
-func domainValueColumn(base catalog.Type) []catalog.Column {
+// domainValueColumn is VALUE in a domain's constraint, typed as compileDomainChecker types it.
+func domainValueColumn(ctx *Context, base catalog.Type) []catalog.Column {
+	if im := catalog.BaseInMemory(ctx.Catalog); im != nil && !base.IsArray {
+		if below, ok := im.DomainBaseType(base.Name, ctx.CurrentDatabaseOid); ok {
+			base = below
+		}
+	}
 	return []catalog.Column{{Name: "value", Type: base}}
 }
 

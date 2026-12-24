@@ -2291,7 +2291,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// the node reaches pg_attrdef.adbin. Before this slice neither renderer had
 	// a *RowExpr arm, so it fell through to fmt.Sprintf("%v", e) — a Go pointer
 	// string — corrupting the dumped DEFAULT. Both twins now emit the ROW(…)
-	// form PG's ruleutils always prints for a RowExpr. The `pair integer` column
+	// form PG's ruleutils always prints for a RowExpr. The `pair` column, of a
+	// composite type since an integer column cannot have this default,
 	// guards the row-constructor path end-to-end.
 	//
 	// Slice 180: a column DEFAULT that is an interval literal (`DEFAULT INTERVAL
@@ -2304,7 +2305,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// const-folded value as `'1 day'::interval`; both are valid, re-parseable SQL
 	// that round-trips). The `span interval` column guards the interval-literal
 	// path end-to-end.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair integer DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TYPE public.defpair AS (a integer, b integer)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair public.defpair DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
 		t.Fatalf("create table defcol with function-call default: %v", err)
 	}
 

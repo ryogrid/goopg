@@ -11057,7 +11057,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				changed := false
 				for i := range tbl.Columns {
 					if tbl.Columns[i].Name == act.ColumnName {
-						tbl.Columns[i].Options = append([]string(nil), act.SetOptions...)
+						// transformRelOptions: the options that stay come first.
+						kept := slices.DeleteFunc(slices.Clone(tbl.Columns[i].Options), func(old string) bool {
+							name, _, _ := strings.Cut(old, "=")
+							return slices.ContainsFunc(act.SetOptions, func(set string) bool { return strings.HasPrefix(set, name+"=") })
+						})
+						tbl.Columns[i].Options = append(kept, act.SetOptions...)
 						changed = true
 						break
 					}
@@ -25072,7 +25077,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		if len(c.InValues) == 0 {
-			expr, err := bindCheck(o.ctx, c.Expr, "", domainValueColumn(baseType))
+			expr, err := bindCheck(o.ctx, c.Expr, "", domainValueColumn(o.ctx, baseType))
 			if err != nil {
 				return err
 			}
@@ -25257,7 +25262,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
 		} else {
 			var err error
-			if expr, err = bindCheck(o.ctx, expr, "", domainValueColumn(d.Base)); err != nil {
+			if expr, err = bindCheck(o.ctx, expr, "", domainValueColumn(o.ctx, d.Base)); err != nil {
 				return err
 			}
 		}

@@ -1507,7 +1507,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) && !(isRowType(scopeCatalog(ctx), leftTyp) && isRowType(scopeCatalog(ctx), rightTyp)) {
+			if !isComparable(leftTyp, rightTyp) && !isComparable(domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp)) && !xidIntEquality(x.Op, leftTyp, rightTyp) && !(isRowType(scopeCatalog(ctx), leftTyp) && isRowType(scopeCatalog(ctx), rightTyp)) {
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
 					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")

@@ -674,7 +674,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			{Name: "subconninfo", Type: catalog.Type{Name: "text"}},
 			{Name: "subslotname", Type: catalog.Type{Name: "text"}},
 			{Name: "subsynccommit", Type: catalog.Type{Name: "text"}},
-			{Name: "subpublications", Type: catalog.Type{Name: "text"}},
+			{Name: "subpublications", Type: catalog.Type{Name: "text", IsArray: true}},
 		},
 		Virtual: true,
 	}
