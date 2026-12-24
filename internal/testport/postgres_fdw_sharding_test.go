@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -163,6 +164,8 @@ type pgProxy struct {
 	mu       sync.Mutex
 	received []string
 	conns    map[net.Conn]bool
+	breakAt  string // the connection breaks at a statement that begins so
+	answered bool   // but the server gets it
 }
 
 func startPGProxy(t *testing.T, target string) *pgProxy {
@@ -206,13 +209,24 @@ func (p *pgProxy) serve() {
 			delete(p.conns, server)
 			p.mu.Unlock()
 		}
+		var silent atomic.Bool // the next reply is lost
 		go func() {
-			_, _ = io.Copy(client, server)
+			buf := make([]byte, 32<<10)
+			for {
+				n, err := server.Read(buf)
+				if err != nil || silent.Load() {
+					break
+				}
+				if _, err := client.Write(buf[:n]); err != nil {
+					break
+				}
+			}
 			end()
 		}()
 		go func() {
-			_ = p.requests(client, server)
-			end()
+			if err := p.requests(client, server, &silent); err != errReplyLost {
+				end()
+			}
 		}()
 	}
 }
@@ -235,8 +249,18 @@ func (p *pgProxy) take() []string {
 	return r
 }
 
+// breakAtNext has the connection break once, at a statement that begins with
+// text: before the server gets it, or after it has answered.
+func (p *pgProxy) breakAtNext(text string, answered bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.breakAt, p.answered = text, answered
+}
+
+var errReplyLost = errors.New("the reply is lost")
+
 // requests copies the messages of a client.
-func (p *pgProxy) requests(client, server net.Conn) error {
+func (p *pgProxy) requests(client, server net.Conn, silent *atomic.Bool) error {
 	head := make([]byte, 5)
 	read := func(typed bool) (typ byte, body []byte, err error) {
 		h := head[1:]
@@ -259,10 +283,23 @@ func (p *pgProxy) requests(client, server net.Conn) error {
 			if m := describePGRequest(typ, body); m != "" {
 				p.mu.Lock()
 				p.received = append(p.received, m)
+				breaks := p.breakAt != "" && strings.HasPrefix(strings.TrimPrefix(m, "prepare: "), p.breakAt)
+				if breaks {
+					p.received = append(p.received, "(connection broken)")
+					p.breakAt = ""
+				}
+				answered := p.answered
 				p.mu.Unlock()
+				if breaks && !answered {
+					return typ, nil, io.ErrUnexpectedEOF
+				}
+				silent.Store(breaks)
 			}
 		}
 		_, err = server.Write(append(append([]byte(nil), h...), body...))
+		if err == nil && silent.Load() {
+			err = errReplyLost
+		}
 		return typ, body, err
 	}
 	for {
