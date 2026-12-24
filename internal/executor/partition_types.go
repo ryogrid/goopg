@@ -215,7 +215,7 @@ func setPartitionCompare(im *catalog.InMemory, parent *catalog.Table, col *parti
 		}
 		return nil
 	}
-	name := strings.ToLower(typ.Name)
+	name := typ.Name
 	if !typ.IsArray && name == "jsonb" {
 		ext.value = func(_ *Context, d Datum) (partition.Value, error) {
 			return partition.Value{V: strings.Clone(d.StringValue())}, nil
@@ -258,7 +258,7 @@ func partitionValueInInt(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int2", "smallint", "smallserial", "serial2", "int4", "int", "integer", "serial", "serial4",
 		"int8", "bigint", "bigserial", "serial8", "oid", "bool", "boolean",
 		"date", "timestamp", "timestamp without time zone",
@@ -271,7 +271,7 @@ func partitionValueInInt(t catalog.Type) bool {
 // partitionKeyEncoder returns the function that turns a value into bytes in the
 // order of its type, or nil for a type goopg cannot order.
 func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *Context, d Datum) ([]byte, error) {
-	name := strings.ToLower(col.Type.Name)
+	name := col.Type.Name
 	column := &catalog.Column{Name: col.Name, Type: col.Type}
 	btree := func(ctx *Context, d Datum) ([]byte, error) {
 		b, err := encodeBTreeKeyForColumn(ctx, d, column, 0)
@@ -412,7 +412,7 @@ var storedOutputStyle = func() OutputStyle {
 // does without a type label.
 func partitionLiteral(typ catalog.Type, text string) string {
 	if !typ.IsArray {
-		switch strings.ToLower(typ.Name) {
+		switch typ.Name {
 		case "int4", "int", "integer", "serial", "serial4":
 			if text != "" && text[0] != '-' {
 				return text

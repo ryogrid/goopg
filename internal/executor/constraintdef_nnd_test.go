@@ -61,7 +61,7 @@ func TestBuildConstraintDefNullsNotDistinct(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		if got := buildConstraintDefString(c.idx); got != c.want {
+		if got := buildConstraintDefString(nil, c.idx, false); got != c.want {
 			t.Errorf("%s: buildConstraintDefString = %q, want %q", c.name, got, c.want)
 		}
 	}
@@ -102,7 +102,7 @@ func TestBuildConstraintDefExclusionWhere(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		if got := buildConstraintDefString(c.idx); got != c.want {
+		if got := buildConstraintDefString(nil, c.idx, false); got != c.want {
 			t.Errorf("%s: buildConstraintDefString = %q, want %q", c.name, got, c.want)
 		}
 	}

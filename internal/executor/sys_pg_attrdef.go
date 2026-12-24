@@ -17,6 +17,8 @@ package executor
 // replay). Column layout: postgres/src/include/catalog/pg_attrdef.h.
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -65,7 +67,55 @@ func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 	if node, ok := nodes.ResolveForColumnTypmod(col.DefaultExpr, targetOID, targetTypmod); ok {
 		return nodes.Out(node)
 	}
-	return catalog.FormatExprForAttrdef(col.DefaultExpr)
+	return catalog.FormatExprForAttrdef(labelledDefault(ctx, col))
+}
+
+func isDomainColumn(ctx *Context, col catalog.Column) bool {
+	c := functionCatalog(ctx)
+	_, domain := c.IsDomain(c.TypeOID(col.Type))
+	return domain
+}
+
+// labelledDefault is the default with the type of the column on an untyped
+// literal, which pg_get_expr shows (coerce_type makes the constant one of it).
+func labelledDefault(ctx *Context, col catalog.Column) parser.Expr {
+	lit, ok := col.DefaultExpr.(*parser.StringConst)
+	if !ok || lit.BitString {
+		return col.DefaultExpr
+	}
+	c := functionCatalog(ctx)
+	typ := c.GetBaseType(c.TypeOID(col.Type))
+	name := c.GoopgTypeName(typ)
+	if typ == 0 || typ == catalog.OIDText || name == "" {
+		return col.DefaultExpr
+	}
+	return &parser.CastExpr{Operand: lit, Type: parser.ObjectName{Name: name}}
+}
+
+// shownAttrdefRows gives the literals among the defaults their type and leaves out
+// DEFAULT NULL, for which PostgreSQL stores nothing.
+func shownAttrdefRows(ctx *Context, rows [][]string) [][]string {
+	im := catalog.BaseInMemory(ctx.Catalog)
+	if im == nil {
+		return rows
+	}
+	db, out := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), rows[:0:0]
+	for _, row := range rows {
+		rel, _ := strconv.ParseUint(row[1], 10, 32)
+		num, _ := strconv.Atoi(row[2])
+		if tbl, ok := im.LookupTableByOID(uint32(rel), db); ok && num > 0 && num <= len(tbl.Columns) {
+			col := tbl.Columns[num-1]
+			if _, null := col.DefaultExpr.(*parser.NullConst); null && col.GeneratedExpr == "" && !isDomainColumn(ctx, col) {
+				continue
+			}
+			if e := labelledDefault(ctx, col); e != col.DefaultExpr && col.GeneratedExpr == "" {
+				row = slices.Clone(row)
+				row[3] = catalog.FormatExprForAttrdef(e)
+			}
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 // checkDefaultStorable refuses a default that would read differently after a

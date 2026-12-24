@@ -70,7 +70,7 @@ func checkSchemaRefs(ctx *Context, refs []parser.ObjectName) error {
 
 func namesSchemaInConstant(x *optimizer.CastExpr, err error) bool {
 	e, ok := err.(*ExecError)
-	if !ok || e.Code != "42501" || !isRegIdentifierTypeName(strings.TrimSuffix(strings.ToLower(x.TargetType), "[]")) {
+	if !ok || e.Code != "42501" || !isRegIdentifierTypeName(strings.TrimSuffix(x.TargetType, "[]")) {
 		return false
 	}
 	_, ok = x.Operand.(*optimizer.StringConst)
@@ -131,8 +131,8 @@ func storedPlanCatalog(ctx *Context) catalog.Catalog {
 // typedDefault casts the constant of a default to a reg* type, as it is stored
 // in PostgreSQL.
 func typedDefault(typ catalog.Type, def parser.Expr) parser.Expr {
-	if lit, ok := def.(*parser.StringConst); ok && !typ.IsArray && isRegIdentifierTypeName(strings.ToLower(typ.Name)) {
-		return parser.NewCastExpr(lit.Pos(), lit, parser.ObjectName{Name: strings.ToLower(typ.Name)}, nil)
+	if lit, ok := def.(*parser.StringConst); ok && !typ.IsArray && isRegIdentifierTypeName(typ.Name) {
+		return parser.NewCastExpr(lit.Pos(), lit, parser.ObjectName{Name: typ.Name}, nil)
 	}
 	return def
 }

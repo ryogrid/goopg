@@ -6,7 +6,6 @@ package optimizer
 import (
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -878,7 +877,7 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // expression evaluated at the operand's own type.
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
-	typeName := strings.ToLower(x.Type.Name)
+	typeName := x.Type.Name
 	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,

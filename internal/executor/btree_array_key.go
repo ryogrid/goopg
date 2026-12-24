@@ -291,7 +291,7 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 				return "-", nil
 			}
 			if st.RegOut != nil && !st.RegAsOID {
-				return quoteArrayTextElem(st.RegOut(strings.ToLower(name), oid)), nil
+				return quoteArrayTextElem(st.RegOut(name, oid)), nil
 			}
 			return strconv.FormatUint(uint64(oid), 10), nil
 		}
@@ -318,7 +318,7 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 	case isNumericType(name):
 		return func(d Datum) (string, error) { return d.Format(), nil }
 	case isVarcharType(name), isCharType(name), isTextType(name), isNameType(name),
-		strings.ToLower(name) == "uuid":
+		name == "uuid":
 		return func(d Datum) (string, error) { return quoteArrayTextElem(d.StringValue()), nil }
 	}
 	return nil

@@ -346,7 +346,7 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 			}
 			once := e.astRefs == 1 && e.inlineEligible &&
 				e.materialized != "materialized" && !e.volatile && !e.isDML
-			if (once || e.inlinesEachReference()) && e.query != nil && len(e.aliasColumns) == 0 &&
+			if (once || e.inlinesEachReference()) && e.query != nil &&
 				len(rv.Columns) == 0 && cteBodyNamesResolveAsDeclared(e, cat) {
 				x.body, x.cte = e.query, e
 			}
@@ -596,7 +596,7 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 	rv := x.rv
 	switch {
 	case x.cte != nil:
-		return parser.RangeVar{Alias: x.alias, Subquery: body}, true
+		return parser.RangeVar{Alias: x.alias, Subquery: body, Columns: x.cte.aliasColumns}, true
 	case x.view != nil:
 		rv.ViewBody = body
 	default:

@@ -17,7 +17,6 @@ import (
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
@@ -48,7 +47,7 @@ func PGSequenceColumnsPG18() []catalog.Column {
 
 // seqTypIDForDataType maps the sequence AS type to seqtypid.
 func seqTypIDForDataType(dataType string) int64 {
-	switch strings.ToLower(dataType) {
+	switch dataType {
 	case "smallint", "int2":
 		return 21
 	case "integer", "int", "int4":

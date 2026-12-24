@@ -113,7 +113,7 @@ func timestampMicrosToTime(micros int64) time.Time {
 // catalog.Type{Name:<ELEMENT type>, IsArray:true}, so elemName here is the
 // element name — never "int4[]" and never "_int4".
 func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok bool) {
-	switch strings.ToLower(elemName) {
+	switch elemName {
 	case "int2", "smallint":
 		return 21, 2, 2, false, true
 	case "int4", "integer", "int", "serial", "serial4":
@@ -225,8 +225,8 @@ func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok boo
 		if !catalog.FixedLengthGeoTid() {
 			return 0, 0, 0, false, false
 		}
-		size, align, _ := fixedgeo.Width(strings.ToLower(elemName))
-		return fixedGeoElemOID[strings.ToLower(elemName)], size, align, false, true
+		size, align, _ := fixedgeo.Width(elemName)
+		return fixedGeoElemOID[elemName], size, align, false, true
 	default:
 		return 0, 0, 0, false, false
 	}
@@ -345,7 +345,7 @@ func DecodeElem(elemName string, data []byte, varlena bool, size int) (string, i
 // timetz_out are DateStyle-independent — confirmed against PG 18.3, where
 // `SET DateStyle='German'` leaves a time[] element as 10:00:00).
 func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st OutputStyle) (string, int, error) {
-	lower := strings.ToLower(elemName)
+	lower := elemName
 	if varlena {
 		if len(data) < 4 {
 			return "", 0, fmt.Errorf("truncated array text element")
@@ -581,7 +581,7 @@ var fixedGeoElemOID = map[string]uint32{
 // for every other type goopg stores. array_in splits and array_out joins and
 // quotes on it. M0149-0001k3.
 func ElemDelim(elemName string) byte {
-	if strings.EqualFold(elemName, "box") {
+	if elemName == "box" {
 		return ';'
 	}
 	return ','

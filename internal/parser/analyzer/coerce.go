@@ -1,7 +1,6 @@
 package analyzer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -14,7 +13,7 @@ import (
 // Returns -1 when typeName is not a numeric type.
 // Upstream reference: postgres/src/include/catalog/pg_cast.h implicit casts.
 func NumericCoercePrecedence(typeName string) int {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int2", "smallint":
 		return 0
 	case "int4", "int", "integer":
@@ -97,7 +96,7 @@ func PromoteTimestampType(l, r catalog.Type) catalog.Type {
 }
 
 func timestampPrecedence(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "date":
 		return 0
 	case "timestamp", "timestamp without time zone":

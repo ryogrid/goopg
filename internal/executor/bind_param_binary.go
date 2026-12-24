@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -34,7 +33,7 @@ var ErrBinaryLeftover = errors.New("incorrect binary data format")
 // ReceiveBindParam is exec_bind_message's OidReceiveFunctionCall for a
 // binary-format parameter of type t. An enum's receive function takes its label.
 func ReceiveBindParam(cat catalog.Catalog, dbOid uint32, t catalog.Type, payload []byte) (Datum, error) {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	enum := false
 	if !binaryRecvTypes[name] && !binaryTextTypes[name] && !t.IsArray {
 		if im, ok := underlyingInMemory(cat); ok {

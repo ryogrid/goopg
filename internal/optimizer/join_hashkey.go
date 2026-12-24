@@ -1,6 +1,5 @@
 package optimizer
 
-import "strings"
 
 // HashKeysAreInt64 reports whether BOTH of this hash join's key expressions are
 // statically typed as machine integers, so the executor can represent build-side
@@ -63,7 +62,7 @@ func (n *Join) hashKeyMayBeInt64(key Expr) bool {
 	if !ok || t.IsArray {
 		return false
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	return isMachineIntTypeName(name) || name == "numeric" || name == "decimal"
 }
 
@@ -83,7 +82,7 @@ func (n *Join) hashKeyIsInt64(key Expr) bool {
 	if !ok || t.IsArray {
 		return false
 	}
-	return isMachineIntTypeName(strings.ToLower(t.Name))
+	return isMachineIntTypeName(t.Name)
 }
 
 // mergedKeyColumn resolves an index in the merged (Left ++ Right) key column
@@ -111,7 +110,7 @@ func (n *Join) mergedKeyColumn(idx int) (SchemaColumn, bool) {
 // unsigned in PostgreSQL and its executor datum representation is not pinned by
 // this milestone.
 func isMachineIntTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
 		return true
 	}

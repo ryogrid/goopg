@@ -233,7 +233,7 @@ func lookupFDWHandler(ctx *Context, name parser.ObjectName) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !strings.EqualFold(r.ReturnType.Name, "fdw_handler") {
+	if r.ReturnType.Name != "fdw_handler" {
 		return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type fdw_handler", name.String())}
 	}
 	return r.OID, nil
