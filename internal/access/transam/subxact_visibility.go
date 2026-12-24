@@ -373,6 +373,13 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 	if h.Xmin == storage.InvalidTransactionID {
 		return false
 	}
+	// The usual tuple: its inserter is known to have committed, so it is not of this
+	// transaction, before the oldest one that the snapshot saw running; and nobody
+	// has deleted or locked it.
+	if h.Xmax == storage.InvalidTransactionID && h.Xmin < snap.Xmin &&
+		h.Infomask&(storage.HeapXminCommitted|storage.HeapXminInvalid) == storage.HeapXminCommitted && !snap.HasAborted(h.Xmin) {
+		return true
+	}
 	xmaxIsLockOnly := h.Xmax != storage.InvalidTransactionID && storage.IsHeapTupleLockOnly(h.Infomask)
 
 	// A tuple is self-visible when its xmin was written by the current

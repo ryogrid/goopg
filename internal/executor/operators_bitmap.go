@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -496,26 +497,20 @@ type bitmapHeapScanOp struct {
 	tbm  *TIDBitmap
 	iter *tbmIterator
 
-	// Current page state.
+	// The page of the scan: its visible tuples that the bitmap names (preparePage),
+	// and the next one of them.
 	pinned    *storage.Slot
 	pageBuf   storage.Page
 	pageBlock storage.BlockNumber
-	pageLossy bool
-	// lossyOff is the cursor within a LOSSY page: a lossy bitmap entry names a
-	// page but no offsets, so the scan must walk every line pointer and
-	// re-check each tuple. It has to survive across Next() calls, and
-	// `inLossyPage` is what stops the loop re-advancing the TBM iterator while
-	// a page is still being walked — the iterator yields a lossy page exactly
-	// once.
-	// parOffsets / parOff are the cursor within an EXACT page on the parallel
-	// path, and parRecheck the entry's recheck flag. They exist because a
-	// page's matches span multiple Next() calls; without them the scan emitted
-	// one row per page.
-	parOffsets  []uint16
-	parOff      int
-	parRecheck  bool
-	lossyOff    uint16
-	inLossyPage bool
+	vis       []visibleTuple
+	visAt     int
+	offsets   []uint16 // of the bitmap's entry for the page
+	pageTuple storage.HeapTuple
+	// recheck: BitmapQual decides for each tuple of the page.
+	recheck bool
+	// snap and cmdID are the snapshot of the scan (see seqScanOp).
+	snap  transam.Snapshot
+	cmdID storage.CommandId
 
 	// scanRow is reused per Next() — zero allocation per tuple.
 	scanRow Row
@@ -673,15 +668,7 @@ func (o *bitmapHeapScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	o.tbm = nil
 	o.iter = nil
 	o.ownBitmap = false
-	// R49 Slice B: reset the page-walk cursors too. Serial self-heals via the
-	// pinned==nil guard in nextLossyTuple, but a SEMI early-exit (match →
-	// innerExhausted → next-outer Rescan) can strand a lossy walk mid-page;
-	// the next probe would then resume the PREVIOUS outer row's page.
-	o.inLossyPage = false
-	o.lossyOff = 0
-	o.parOffsets = nil
-	o.parOff = 0
-	o.parRecheck = false
+	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
 	return nil
 }
 
@@ -690,6 +677,7 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "BitmapHeapScan requires storage handles in Context"}
 	}
 	o.ctx = ctx
+	o.snap, o.cmdID = ctx.Snap, ctx.CmdID
 	o.tbl = o.plan.Table
 	if o.tbl != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
@@ -788,10 +776,9 @@ func (o *bitmapHeapScanOp) Close() error {
 	return nil
 }
 
-// releasePinned unpins the current page if any. The page RLock is scoped
-// per tuple fetch (see fetchOneTuple), never held across a yield — the
-// same convention seqScanOp adopted in M0100-0005e — so this only Unpins.
+// releasePinned leaves the current page, if any.
 func (o *bitmapHeapScanOp) releasePinned() {
+	o.vis, o.visAt = o.vis[:0], 0
 	if o.pinned != nil {
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
@@ -799,304 +786,79 @@ func (o *bitmapHeapScanOp) releasePinned() {
 	}
 }
 
-// Next advances the bitmap iterator and returns the next matching heap tuple.
+// Next returns the next tuple that the bitmap names.
 func (o *bitmapHeapScanOp) Next() (TupleSlot, error) {
-	// S5.6: parallel path — claim pages from the shared atomic allocator.
-	if o.pbm != nil {
-		return o.nextParallel()
+	for {
+		for o.visAt < len(o.vis) {
+			v := &o.vis[o.visAt]
+			o.visAt++
+			if slot, err := o.finishTuple(v); err != nil || slot != nil {
+				return slot, err
+			}
+		}
+		if more, err := o.nextPage(); err != nil {
+			return nil, err
+		} else if !more {
+			o.releasePinned()
+			return nil, EOF
+		}
 	}
-	return o.nextSerial()
 }
 
-// nextSerial is the original serial Next() path.
-func (o *bitmapHeapScanOp) nextSerial() (TupleSlot, error) {
-	for {
-		// Lazily build the bitmap on first call.
+// nextPage is BitmapHeapScanNextBlock: it goes to the next page of the bitmap, or of
+// the bitmap that the participants of a parallel scan share. It reports false after
+// the last one.
+func (o *bitmapHeapScanOp) nextPage() (bool, error) {
+	if o.ctx.Ctx != nil {
+		if err := o.ctx.Ctx.Err(); err != nil {
+			return false, statementCanceled(err)
+		}
+	}
+	var page BitmapPageResult
+	if o.pbm != nil {
+		block, entry, ok := o.pbm.nextPage()
+		if !ok {
+			return false, nil
+		}
+		page = BitmapPageResult{Block: block, Lossy: entry.isLossy, Recheck: entry.recheck, internalPage: entry}
+	} else {
 		if o.tbm == nil {
 			tbm, err := o.outerBitmap.buildBitmap(o.ctx)
 			if err != nil {
-				return nil, err
+				return false, err
 			}
 			o.tbm = tbm
 			o.iter = tbmBeginIterate(tbm)
 			o.ownBitmap = true
 		}
-
-		// Still walking a lossy page: do NOT advance the iterator, which yields
-		// a lossy entry only once.
-		if o.inLossyPage {
-			if slot, err := o.nextLossyTuple(o.pageBlock); err != nil || slot != nil {
-				return slot, err
-			}
-			o.inLossyPage = false
-			continue
-		}
-
-		// Advance the TBM iterator.
-		block, offset, lossy, recheck, ok := o.iter.next()
-		if !ok {
-			// Exhausted.
-			//
-			// EOF, not (nil, nil). Every operator in this package signals
-			// exhaustion with EOF, and every consumer tests `err == EOF`; a nil
-			// slot with a nil error passes that test and reaches the caller as a
-			// REAL row that happens to be nil. A top-level pull tolerated it
-			// because it stops on a nil slot anyway, which is why this survived
-			// — but a `NestedLoopIndexJoin` inner following the contract does
-			// `slotRow(nil)` -> a zero-length row -> "index out of range with
-			// length 0" from inside the join's predicate evaluation, on a stack
-			// that names neither this line nor the bitmap scan.
-			o.releasePinned()
-			return nil, EOF
-		}
-
-		// If the page changed or we haven't pinned one yet, pin the new page.
-		if o.pinned == nil || block != o.pageBlock {
-			o.releasePinned()
-
-			slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.rel, Block: block})
-			if err != nil {
-				return nil, err
-			}
-			// The bitmap page fetch's heap_page_prune_opt (M0145-0008t).
-			pruneHeapPageOnAccess(o.ctx, slot, o.tbl, o.rel, block)
-			// Pin only — the page RLock is scoped per tuple fetch
-			// (fetchOneTuple). Holding it across a yield deadlocks
-			// lockRowsOp.stampLock, which write-locks the same page
-			// mid-drain (M0100-0005e sibling convention).
-			o.pinned = slot
-			o.pageBuf = slot.Page()
-			o.pageBlock = block
-			o.pageLossy = lossy
-
-			o.countPage(lossy)
-
-			// Reset per-page arena. The arena is only acquired when the
-			// executor Context carries one (see Open), and Close already
-			// guards the same way — these two Reset sites did not, so a
-			// bitmap heap scan running without a memory context crashed on
-			// its first page boundary. Reachable since take2 P1-25 changed
-			// DISTINCT sizing and with it which plans win: an unwinnable path
-			// is an untested path.
-			if o.mctx != nil {
-				o.mctx.Reset()
-			}
-		}
-
-		// For lossy pages, iterate ALL offsets. The iterator yields
-		// (block, 0, lossy=true) once; we walk every line pointer and re-check
-		// each tuple, which is PG's `bitgetpage` lossy branch
-		// (nodeBitmapHeapscan.c).
-		//
-		// This used to `continue`, under a comment promising "lossy handling
-		// below" that was never written — so every row on a lossy page was
-		// silently DROPPED. A TID bitmap goes lossy above work_mem, so a bitmap
-		// over TPC-H `lineitem` lost ~94% of its rows. It stayed invisible
-		// because bitmap paths never won on cost and so never ran.
-		if lossy {
-			o.inLossyPage = true
-			o.lossyOff = 0
-			if slot, err := o.nextLossyTuple(block); err != nil || slot != nil {
-				return slot, err
-			}
-			o.inLossyPage = false
-			continue
-		}
-
-		// Exact page: fetch the specific tuple at the given offset.
-		return o.fetchExact(block, offset, recheck)
-	}
-}
-
-// nextParallel claims pages from the shared parallelBitmapState.
-//
-// The leader built the TIDBitmap once before fan-out and published it in
-// o.pbm. Each worker (and the leader, when participating) calls this to
-// claim disjoint pages. The iteration is page-at-a-time — the same
-// granularity as the serial iterator, so the pin/release cadence is
-// identical.
-//
-// Unlike fetchExact (which recursively calls o.Next() for the serial path),
-// the parallel path inlines the fetch logic so that an invisible tuple
-// simply advances to the next offset on the same page rather than
-// accidentally claiming a new page from the shared allocator.
-func (o *bitmapHeapScanOp) nextParallel() (TupleSlot, error) {
-	for {
-		// Resume the current page before claiming another: a page's offsets
-		// span multiple Next() calls.
-		if o.parOff < len(o.parOffsets) {
-			if slot, err := o.nextParallelTuple(o.pageBlock); err != nil || slot != nil {
-				return slot, err
-			}
-		}
-		// Likewise a LOSSY page still being walked: the shared allocator
-		// hands each page out once, so claiming the next one here would
-		// drop the rest of this page's matches (M0148-0001c3a2).
-		if o.inLossyPage {
-			if slot, err := o.nextLossyTuple(o.pageBlock); err != nil || slot != nil {
-				return slot, err
-			}
-			o.inLossyPage = false
-		}
-		block, entry, ok := o.pbm.nextPage()
-		if !ok {
-			// Exhausted.
-			//
-			// EOF, not (nil, nil). Every operator in this package signals
-			// exhaustion with EOF, and every consumer tests `err == EOF`; a nil
-			// slot with a nil error passes that test and reaches the caller as a
-			// REAL row that happens to be nil. A top-level pull tolerated it
-			// because it stops on a nil slot anyway, which is why this survived
-			// — but a `NestedLoopIndexJoin` inner following the contract does
-			// `slotRow(nil)` -> a zero-length row -> "index out of range with
-			// length 0" from inside the join's predicate evaluation, on a stack
-			// that names neither this line nor the bitmap scan.
-			o.releasePinned()
-			return nil, EOF
-		}
-
-		// Pin the page. Pin only — the page RLock is scoped per tuple
-		// fetch (fetchOneTuple), never held across a yield.
-		o.releasePinned()
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.rel, Block: block})
-		if err != nil {
-			return nil, err
-		}
-		pruneHeapPageOnAccess(o.ctx, slot, o.tbl, o.rel, block) // M0145-0008t
-		o.pinned = slot
-		o.pageBuf = slot.Page()
-		o.pageBlock = block
-		// Sibling of the serial path's guard above — both Reset sites must
-		// tolerate a nil arena or only one of the two code paths is safe.
-		if o.mctx != nil {
-			o.mctx.Reset()
-		}
-
-		if entry.isLossy {
-			o.countPage(true)
-			// Walk every line pointer on the page, exactly as the serial path
-			// does. The previous code `continue`d here and claimed to be
-			// matching the serial path — which was itself dropping lossy pages,
-			// so the two agreed only in being wrong together.
-			//
-			// The walk is a cursor across Next() calls (`inLossyPage` /
-			// `lossyOff`, resumed at the top of this loop), as the exact-page
-			// walk below is. This arm used to return the page's first match
-			// and fall out, so the next Next() claimed a NEW page and every
-			// other match on this one was LOST — one row per lossy page:
-			// regress bitmapops' `a = 1` under work_mem 64kB returned 1273 (its
-			// lossy page count) of 1321 rows once the scan ran parallel.
-			o.lossyOff = 0
-			o.inLossyPage = true
-			if slot, err := o.nextLossyTuple(block); err != nil || slot != nil {
-				return slot, err
-			}
-			o.inLossyPage = false
-			continue
-		}
-
-		// Exact page: extract the offsets and walk them ACROSS Next() calls.
-		//
-		// The cursor is the whole point. This loop used to `return row, nil` on
-		// the first surviving tuple and then fall out of the function — so the
-		// next Next() claimed a NEW page from the shared allocator and every
-		// remaining match on this one was LOST. It emitted exactly one row per
-		// page, which is what the instrumentation showed:
-		// `exactPages=27379 emitted=27379` on TPC-H `lineitem`, i.e. ~1 row
-		// where the page held ~46, and Q3 returning 702 rows of 11415.
-		//
-		// It survived because bitmap paths never won on cost, so this arm had
-		// never run. `o.parOffsets`/`o.parOff` now hold the position, and the
-		// page is only released once its offsets are exhausted.
-		o.countPage(false)
-		n := tbmExtractPageTuple(entry, nil)
-		if n == 0 {
-			continue
-		}
-		o.parOffsets = make([]uint16, n)
-		tbmExtractPageTuple(entry, o.parOffsets)
-		o.parOff = 0
-		o.parRecheck = entry.recheck
-		if slot, err := o.nextParallelTuple(block); err != nil || slot != nil {
-			return slot, err
+		if !o.iter.nextPage(&page) {
+			return false, nil
 		}
 	}
-}
-
-// fetchOneTuple fetches and decodes a single tuple at (block, offset).
-// Returns (nil, nil) when the tuple is invisible or reclaimed — the caller
-// advances to the next offset. Does NOT recursively call Next().
-//
-// The page RLock is scoped to this call (M0100-0005e convention): the scan
-// holds only the pin across yields, so a consumer — lockRowsOp.stampLock
-// write-locking the same page mid-drain, or a concurrent writer — is never
-// stalled by a lock parked between Next() calls.
-func (o *bitmapHeapScanOp) fetchOneTuple(block storage.BlockNumber, offset uint16, recheck bool) (TupleSlot, error) {
-	o.pinned.RLock()
-	slot, read, err := o.fetchOneTupleLocked(block, offset, recheck)
-	o.pinned.RUnlock()
-	// SSI read path (M-NIGHTLY ReadWriteUnique4), after the page lock is
-	// released as indexScanOp does: PG's bitmap heap fetch predicate-locks and
-	// conflict-checks every visible tuple before its recheck/filter
-	// (heapam_handler.c BitmapHeapScanNextBlock: PredicateLockTID +
-	// HeapCheckForSerializableConflictOut), and conflict-checks an invisible
-	// one's inserter. A non-nil error is the reader closing a dangerous
-	// structure to an already-committed writer (40001).
-	if read.visible {
-		if serr := ssiRecordTupleRead(o.ctx, o.rel, block, read.slot, read.xmin, read.xmax); serr != nil {
-			return nil, serr
-		}
-	} else if read.invisXmin != storage.InvalidTransactionID {
-		if serr := ssiRecordInvisibleTupleRead(o.ctx, o.rel, read.invisXmin); serr != nil {
-			return nil, serr
-		}
-	}
-	return slot, err
-}
-
-// bitmapSSIRead is what fetchOneTupleLocked saw of one heap TID, for the SSI
-// calls fetchOneTuple makes once the page lock is released.
-type bitmapSSIRead struct {
-	visible    bool
-	slot       uint16 // HOT-resolved live slot of a visible tuple
-	xmin, xmax storage.TransactionID
-	invisXmin  storage.TransactionID // inserter of a present-but-invisible tuple
-}
-
-func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset uint16, recheck bool) (TupleSlot, bitmapSSIRead, error) {
-	var read bitmapSSIRead
-	id, err := storage.PageGetItemID(o.pageBuf, offset)
+	o.releasePinned()
+	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.rel, Block: page.Block})
 	if err != nil {
-		return nil, read, nil // entry reclaimed, skip
+		return false, err
 	}
-	if id.Flags == storage.ItemIDUnused || id.Flags == storage.ItemIDDead {
-		return nil, read, nil // entry reclaimed, skip
+	pruneHeapPageOnAccess(o.ctx, slot, o.tbl, o.rel, page.Block)
+	o.pinned, o.pageBuf, o.pageBlock = slot, slot.Page(), page.Block
+	o.countPage(page.Lossy)
+	if o.mctx != nil {
+		o.mctx.Reset()
 	}
+	o.recheck = page.Lossy || page.Recheck
+	return true, o.preparePage(&page)
+}
 
-	// Follow HOT chain + MVCC visibility.
-	tuple, liveSlot, found := followHOTChainNoCopy(o.pageBuf, offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
-	if !found {
-		// Present but invisible (a concurrent insert, or deleted at our
-		// snapshot): remember its inserter for the SSI phantom conflict-out.
-		if ssiActive(o.ctx) && id.Flags == storage.ItemIDNormal {
-			if raw, terr := storage.PageGetHeapTuple(o.pageBuf, offset); terr == nil {
-				read.invisXmin = raw.Header.Xmin
-			}
-		}
-		return nil, read, nil // tuple invisible, skip
-	}
-	if ssiActive(o.ctx) {
-		read = bitmapSSIRead{visible: true, slot: liveSlot, xmin: tuple.Header.Xmin, xmax: tuple.Header.Xmax}
-	}
-
-	// Lazily allocate scanRow.
+// finishTuple decodes a tuple and decides whether the scan returns it; if not, the
+// slot is nil.
+func (o *bitmapHeapScanOp) finishTuple(v *visibleTuple) (TupleSlot, error) {
 	if o.scanRow == nil || len(o.scanRow) != len(o.tbl.Columns) {
 		o.scanRow = acquireRow(len(o.tbl.Columns))
 	}
-
-	storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-	if err := o.decodeScanRow(tuple.Data, tuple.Bitmap, storedNatts); err != nil {
-		return nil, read, unreadableTuple(o.rel, storage.ItemPointer{Block: block, Offset: liveSlot}, err)
+	data, bitmap := v.body(o.pageBuf)
+	if err := o.decodeScanRow(data, bitmap, int(v.natts)); err != nil {
+		return nil, unreadableTuple(o.rel, storage.ItemPointer{Block: o.pageBlock, Offset: v.slot}, err)
 	}
 	bound := len(o.cols)
 	if o.deformBound > 0 {
@@ -1106,43 +868,39 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 	if needsDetoastPrefix(o.scanRow, bound) {
 		full, err := DetoastRowBound(o.ctx, o.rel, o.cols, o.scanRow, bound)
 		if err != nil {
-			return nil, read, err
+			return nil, err
 		}
 		copy(o.scanRow, full)
 	}
-
-	// If recheck is required, evaluate the original index qual.
-	if recheck && len(o.plan.BitmapQual) > 0 {
-		passed, evalErr := o.evalBitmapQual()
-		if evalErr != nil {
-			return nil, read, evalErr
+	if o.recheck && len(o.plan.BitmapQual) > 0 {
+		passed, err := o.evalBitmapQual()
+		if err != nil {
+			return nil, err
 		}
 		if !passed {
 			if o.recheckRemoved != nil {
 				*o.recheckRemoved++
 			}
-			return nil, read, nil // recheck failed, skip
+			return nil, nil
 		}
 	}
-
 	// PG's `Filter:` on a Bitmap Heap Scan: the relation's local quals,
 	// evaluated on EVERY tuple — unlike BitmapQual above, which is the recheck
 	// list and fires only on a lossy entry. Set only on an NLI inner, where the
 	// quals cannot live in a *Filter above (plan.go, BitmapHeapScan.Cond).
 	if o.plan.Cond != nil {
-		d, cerr := o.cond.eval(o.plan.Cond, o.scanRow, o.ctx)
-		if cerr != nil {
-			return nil, read, cerr
+		d, err := o.cond.eval(o.plan.Cond, o.scanRow, o.ctx)
+		if err != nil {
+			return nil, err
 		}
 		if d.IsNull() || d.Kind != KindBool || !d.BoolValue() {
 			if o.filterRemoved != nil {
 				*o.filterRemoved++
 			}
-			return nil, read, nil // filtered out; the caller skips a nil slot
+			return nil, nil
 		}
 	}
-
-	return o.emitRow(block, liveSlot), read, nil
+	return o.emitRow(o.pageBlock, v.slot), nil
 }
 
 // emitRow builds the output slot for a fetched tuple at (block, offset), the
@@ -1196,94 +954,6 @@ func (o *bitmapHeapScanOp) currentTID() (storage.RelFileNode, storage.ItemPointe
 	}, true
 }
 
-// fetchExact fetches a specific tuple at the given offset. On a skip
-// (reclaimed line pointer, invisible tuple, failed recheck/Cond) it
-// recurses through o.Next() to advance the TBM iterator — the same
-// sequence fetchOneTuple performs, differing only in skip handling.
-// The recursion happens after fetchOneTuple has released its per-tuple
-// page RLock, so no nested RLock is ever taken on this goroutine.
-func (o *bitmapHeapScanOp) fetchExact(block storage.BlockNumber, offset uint16, recheck bool) (TupleSlot, error) {
-	slot, err := o.fetchOneTuple(block, offset, recheck)
-	if err != nil {
-		return nil, err
-	}
-	if slot == nil {
-		return o.Next()
-	}
-	return slot, nil
-}
-
-// nextParallelTuple returns the next surviving tuple from the current exact
-// page, or (nil, nil) once its offsets are exhausted. `fetchOneTuple` is used
-// rather than `fetchExact` because the latter recurses through o.Next(), which
-// would claim a fresh page from the shared allocator and abandon this one.
-func (o *bitmapHeapScanOp) nextParallelTuple(block storage.BlockNumber) (TupleSlot, error) {
-	for o.parOff < len(o.parOffsets) {
-		off := o.parOffsets[o.parOff]
-		o.parOff++
-		slot, err := o.fetchOneTuple(block, off, o.parRecheck)
-		if err != nil {
-			return nil, err
-		}
-		if slot != nil {
-			return slot, nil
-		}
-	}
-	o.parOffsets = nil
-	o.parOff = 0
-	return nil, nil
-}
-
-// nextLossyTuple advances `lossyOff` over the pinned page and returns the next
-// tuple that survives visibility, the bitmap recheck and `Cond`, or (nil, nil)
-// when the page is exhausted.
-//
-// A LOSSY bitmap entry records only that a page contains matches, not which
-// offsets — so every line pointer has to be visited and every tuple re-checked.
-// That is why PG re-evaluates `bitmapqualorig` on a lossy page
-// (nodeBitmapHeapscan.c) and why `recheck` is passed unconditionally true here.
-//
-// `fetchOneTuple` is used rather than `fetchExact` deliberately: the latter
-// recurses through `o.Next()` when it skips a tuple, which would advance the
-// TBM iterator off this page mid-walk. `fetchOneTuple` reports a skip as
-// (nil, nil) and leaves the cursor to this loop.
-//
-// The page's end is found by `PageGetItemID` returning an error rather than by
-// a max-offset helper, because this package has none.
-func (o *bitmapHeapScanOp) nextLossyTuple(block storage.BlockNumber) (TupleSlot, error) {
-	if o.pinned == nil {
-		return nil, nil
-	}
-	for {
-		o.lossyOff++
-		if o.lossyOff == 0 || o.lossyOff > uint16(MaxOffsetNumber) {
-			return nil, nil
-		}
-		o.pinned.RLock()
-		id, err := storage.PageGetItemID(o.pageBuf, o.lossyOff)
-		heapOnly := false
-		if err == nil && id.Flags == storage.ItemIDNormal {
-			if tup, terr := storage.PageGetHeapTuple(o.pageBuf, o.lossyOff); terr == nil {
-				heapOnly = tup.Header.IsHeapOnly()
-			}
-		}
-		o.pinned.RUnlock()
-		if err != nil {
-			return nil, nil // past the last line pointer: page exhausted
-		}
-		if heapOnly {
-			continue // the chain's root leads to it
-		}
-		slot, err := o.fetchOneTuple(block, o.lossyOff, true)
-		if err != nil {
-			return nil, err
-		}
-		if slot != nil {
-			return slot, nil
-		}
-	}
-}
-
 // evalBitmapQual evaluates the BitmapHeapScan's BitmapQual against the
 // current scanRow.
 func (o *bitmapHeapScanOp) evalBitmapQual() (bool, error) {
@@ -1296,8 +966,7 @@ func (o *bitmapHeapScanOp) evalBitmapQual() (bool, error) {
 	}
 	if o.recheckSlot != nil {
 		// Refresh the inner source to this tuple — the NLI driver pattern
-		// (outerMS.row/innerMS.row per row). One place covers fetchOneTuple,
-		// fetchExact and nextLossyTuple.
+		// (outerMS.row/innerMS.row per row).
 		o.innerMS.row = o.scanRow
 		for _, qual := range o.plan.BitmapQual {
 			val, err := evalExprSlot(qual, o.recheckSlot, o.ctx)
