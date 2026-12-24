@@ -655,10 +655,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			outerLinks[i].pred = combineAnd(joinableEqualities(splitAnd(outerLinks[i].pred), spans))
 		}
 	}
-	var conjuncts, heldAbovePrefix []Expr
+	var conjuncts, whereConjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
-		conjuncts = predConjuncts
+		whereConjuncts = predConjuncts
 	default:
 		var nullable RelSet
 		for _, lk := range outerLinks {
@@ -675,7 +675,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				heldAbovePrefix = append(heldAbovePrefix, c)
 				continue
 			}
-			conjuncts = append(conjuncts, c)
+			whereConjuncts = append(whereConjuncts, c)
 		}
 	}
 	// A condition above an outer join that reads its nullable side is delayed:
@@ -697,6 +697,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			conjuncts = append(conjuncts, c)
 		}
 	}
+	// deconstruct_distribute goes from the joins at the bottom to the WHERE clause,
+	// which gives the members of the equivalence classes their order.
+	conjuncts = append(conjuncts, whereConjuncts...)
 	var stays []Expr
 	for _, c := range heldAbovePrefix {
 		if rs, ok := relidsWithSublinks(c, spans); ok && rs != 0 && !sublinkReadsRow(c) {
@@ -1269,7 +1272,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		bindings:  bindings,
 		scans:     leaves,
 		relInfos:  relInfos,
-		conjuncts: searchConjuncts,
+		conjuncts: withScanEqualities(conjuncts, searchConjuncts),
 		// M0147-0053: outer-join ON conjuncts on the preserved side only.
 		ojHeldQuals: ojHeld,
 		delayedQuals: delayedQuals,
