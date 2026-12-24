@@ -155,8 +155,13 @@ func acquireID() ContextID {
 	ctxMu.Lock()
 	var id ContextID
 	if n := len(ctxFreeList); n > 0 {
-		id = ctxFreeList[n-1]
-		ctxFreeList = ctxFreeList[:n-1]
+		if clobberFreed { // the id that was released first, so that a stale one stays invalid
+			id = ctxFreeList[0]
+			ctxFreeList = ctxFreeList[1:]
+		} else {
+			id = ctxFreeList[n-1]
+			ctxFreeList = ctxFreeList[:n-1]
+		}
 	} else {
 		id = ctxRegistryNext
 		ctxRegistryNext++
@@ -168,7 +173,11 @@ func acquireID() ContextID {
 func releaseID(id ContextID) {
 	// Clear the slot BEFORE the id can be handed out again: a reader that still
 	// holds the id must see nil, never the next owner's Context.
-	ctxRegistry[id].Store(nil)
+	if clobberFreed {
+		ctxRegistry[id].Store(releasedContext)
+	} else {
+		ctxRegistry[id].Store(nil)
+	}
 	ctxMu.Lock()
 	ctxFreeList = append(ctxFreeList, id)
 	ctxMu.Unlock()
@@ -267,6 +276,9 @@ func (c *Context) Generation() uint32 { return c.gen }
 // counters and are NOT reset.
 func (c *Context) Reset() {
 	c.ensureLC()
+	if clobberFreed {
+		clobber(c.chunks)
+	}
 	for i := range c.chunks {
 		c.chunks[i].buf = c.chunks[i].buf[:0]
 	}
@@ -302,6 +314,9 @@ func (c *Context) Release() {
 	for _, child := range children {
 		child.parent = nil
 		child.Release()
+	}
+	if clobberFreed {
+		clobber(c.chunks)
 	}
 	for i := range c.chunks {
 		putChunk(c.cs, c.chunks[i].buf)
@@ -505,10 +520,12 @@ func (c *Context) Bytes(offset, length uint32) []byte {
 	chunkIdx := offset / c.cs
 	chunkStart := offset % c.cs
 	if int(chunkIdx) >= len(c.chunks) {
+		checkReleased(c)
 		return nil
 	}
 	page := c.chunks[chunkIdx].buf
 	if int(chunkStart)+int(length) > cap(page) {
+		checkReleased(c)
 		return nil
 	}
 	// Use cap so we can read bytes allocated but past len — same as Arena.Bytes.

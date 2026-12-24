@@ -221,6 +221,9 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 // shared by the costing side and the building side, rather than two that could
 // drift into a clause charged twice or enforced never (rule #2).
 func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
+	if p != nil && p.Kind == PathAppendMember {
+		return probeEnforcedClauses(p.Children[0])
+	}
 	if p != nil && p.Kind == PathParamAppend {
 		// M0146-0049: a clause is enforced by the Append when EVERY member
 		// probe enforces it — each member's clauses keep the leaf's
@@ -329,6 +332,12 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 		noteNLIPathGate(jt, "jointype-right")
 		return
 	}
+	// A probe of the inner side finds a row once for every duplicate; upstream
+	// joins with the unique-ified cheapest path only (match_unsorted_outer).
+	if uniq == uniqueSideInner {
+		noteNLIPathGate(jt, "unique-inner")
+		return
+	}
 	// match_unsorted_outer (joinpath.c) builds nested loops over EVERY path
 	// in the outer rel's pathlist, not only the cheapest-total one: an ordered
 	// outer that is not the cheapest (TPC-DS Q44's rank merge join) must still
@@ -392,7 +401,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 			// changes nothing about which clauses the probe below it enforces, and
 			// re-deriving it per candidate would invite the two to disagree.
 			// M0127-P5.4b-ii-b-2.
-			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, innerUnique, residual)} {
+			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, jt, innerUnique, residual)} {
 				if in == nil {
 					continue
 				}
@@ -419,12 +428,13 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 				cost := nliNestLoopCost(cp, o, in, residual, semi)
 				filed = true
 				addPath(joinrel, &Path{
-					Kind:     PathNestLoop,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     joinrel.Rows,
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Kind:        PathNestLoop,
+					InnerUnique: cp.innerUnique,
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        joinrel.Rows,
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -607,7 +617,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			// machinery to mirror — and nothing to check: with `req == 0`
 			// and an unparameterised outer there is no parameterisation
 			// left to translate. Stated, not skipped silently.
-			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, innerUnique, residual)} {
+			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, jt, innerUnique, residual)} {
 				if in == nil {
 					continue
 				}
@@ -634,12 +644,13 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 				// here and undone by `computeGatherRows` — not two.
 				divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 				addPartialPath(joinrel, &Path{
-					Kind:     PathNestLoop,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     clampRowEst(joinrel.Rows / divisor),
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Kind:        PathNestLoop,
+					InnerUnique: cp.innerUnique,
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        clampRowEst(joinrel.Rows / divisor),
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -690,6 +701,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 			addPartialPath(joinrel, &Path{
 				Kind:            PathNestLoop,
+				InnerUnique:     cp.innerUnique,
 				Jointype:        jt,
 				Rel:             joinrel,
 				Rows:            clampRowEst(joinrel.Rows / divisor),
@@ -799,12 +811,20 @@ func nestLoopOuterPaths(outer *RelOptInfo, uniq uniqueSide, sjinfo *SpecialJoinI
 // restrict clause is left as a join filter, PG builds no Memoize at all. TPC-DS
 // Q72's date_dim d2 probe is the case: d_date_sk is unique, and
 // d1.d_week_seq = d2.d_week_seq stays a join filter.
-func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costParams, innerUnique bool, residual []*restrictInfo) *Path {
+func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costParams, jt parser.JoinType, innerUnique bool, residual []*restrictInfo) *Path {
+	// A semi or anti join leaves after the first match, with the entry incomplete.
+	if jt == parser.JoinSemi || jt == parser.JoinAnti {
+		return nil
+	}
 	if i != nil && i.Kind == PathHashJoin {
 		return nil
+	}
+	var leafQuals []*restrictInfo
+	if i != nil && i.Kind == PathPrebuilt {
+		leafQuals, residual = residual, nil
 	}
 	if innerUnique && (i == nil || i.RequiredOuter == 0 || len(residual) > 0) {
 		return nil
 	}
-	return getMemoizePath(s, outer, o, i, cp)
+	return getMemoizePath(s, outer, o, i, leafQuals, cp)
 }

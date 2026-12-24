@@ -1486,6 +1486,39 @@ func (p *parser) parseOpClassFuncArgs() []string {
 	return args
 }
 
+// parseAlterOpClassTail reads what follows ALTER OPERATOR CLASS or FAMILY name
+// USING method.
+func (p *parser) parseAlterOpClassTail(s *AlterOpClassStmt) (Stmt, error) {
+	var into *string
+	switch {
+	case p.acceptIdentKeyword("rename"):
+		into = &s.NewName
+	case p.acceptIdentKeyword("owner"):
+		into = &s.NewOwner
+	case p.acceptKeyword(KwSet):
+		if !p.acceptIdentKeyword("schema") {
+			return nil, p.errAtCur("expected SCHEMA")
+		}
+	default:
+		return nil, p.errAtCur("expected RENAME, OWNER or SET SCHEMA")
+	}
+	if into == nil {
+		into = &s.NewSchema
+	} else if _, err := p.expectKeyword(KwTo); err != nil {
+		return nil, err
+	}
+	if into == &s.NewOwner && (p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role")) {
+		s.NewOwner = "current_user"
+		return s, nil
+	}
+	tok, err := p.parseIdent()
+	if err != nil {
+		return nil, err
+	}
+	*into = identText(tok)
+	return s, nil
+}
+
 // parseAlterOpFamilyTail picks up after "ALTER OPERATOR FAMILY". Grammar
 // (opclasscmds.c AlterOpFamilyStmt):
 //
@@ -1500,8 +1533,8 @@ func (p *parser) parseOpClassFuncArgs() []string {
 // form is modeled as AlterOpFamilyDropStmt: its opclass_drop production
 // (gram.y) is narrower than opclass_item — a mandatory Iconst strategy/
 // support number and a mandatory parenthesized type list, no operator/
-// function name. Any other tail (RENAME TO, OWNER TO, SET SCHEMA, or any
-// unrecognized form) keeps the pre-existing *AlterTableStmt no-op stub.
+// function name. Any other tail (RENAME TO, OWNER TO, SET SCHEMA, or see
+// AlterOpClassStmt) goes to parseAlterOpClassTail.
 // DU-002 (M0119-0004).
 func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 	noop := func() (Stmt, error) {
@@ -1523,8 +1556,7 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 		return p.parseAlterOpFamilyDropTail(pos, name, method)
 	}
 	if !p.acceptKeyword(KwAdd) {
-		// RENAME TO / OWNER TO / SET SCHEMA / any unrecognized tail — noop.
-		return noop()
+		return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: pos, Kind: "operator family", Name: name, Method: method})
 	}
 	stmt := &AlterOpFamilyAddStmt{pos: pos, Schema: name.Schema, Name: name.Name, Method: method}
 	for {
@@ -8243,13 +8275,19 @@ func (p *parser) parseAlter() (Stmt, error) {
 			return p.parseAlterOpFamilyTail(t.Pos)
 		}
 		if tok := p.cur(); tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "class") {
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
+			p.advance()
+			name, err := p.parseObjectName()
+			if err != nil {
+				return nil, err
 			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER OPERATOR CLASS"}, nil
+			if _, err := p.expectKeyword(KwUsing); err != nil {
+				return nil, err
+			}
+			method, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: t.Pos, Kind: "operator class", Name: name, Method: identText(method)})
 		}
 		opName, err := p.parseOperatorName()
 		if err != nil {

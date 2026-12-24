@@ -160,7 +160,12 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	}
 
 	c := newForeignJoinContext(outer.foreign.Env, joinrel, j)
-	c.search, c.QueryPathkeys = s, outer.foreign.QueryPathkeys
+	c.search = s
+	if !s.foreignPathkeys {
+		c.QueryPathkeys = s.queryPathkeysIn(joinrel)
+	} else if !s.queryPathkeysCut {
+		c.QueryPathkeys = s.queryPathkeys
+	}
 	joinrel.foreign = c
 	r, ok := c.Scan.Routine.(FdwJoinRoutine)
 	if !ok || !usable || !c.joinable() {
@@ -204,7 +209,7 @@ func (s *searchCtx) derivedEquality(ri *restrictInfo, outer RelSet) Expr {
 func (c *FdwRelContext) joinable() bool {
 	seen := map[int]bool{}
 	for _, b := range c.BaseContexts() {
-		if b.Scan.target && (b.Scan.joinsHere || !c.joinsOfTargetOK()) {
+		if b.Scan.target && !c.joinsOfTargetOK() {
 			return false
 		}
 		if b.Scan.NeedCtid && !b.Scan.CtidColumn || b.Scan.SkipIfVanished || b.Scan.RTIndex <= 0 || seen[b.Scan.RTIndex] {
@@ -241,7 +246,7 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 	scan := &proto
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Alias, scan.RTIndex, scan.RTID, scan.RowMark = "", 0, 0, 0
-	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.need = false, false, false, nil
+	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.need = false, false, false, false, nil
 	scan.rowCopies, scan.recheck, scan.localJoin, scan.localCols = nil, nil, nil, nil
 	scan.LockParentOID, scan.InheritParentOID, scan.SkipIfVanished = 0, 0, false
 	scan.schema, scan.relCols, scan.Rels = nil, nil, nil
@@ -541,10 +546,7 @@ func (n *foreignNeed) readsRow(scan *ForeignScan) bool {
 	if n == nil || n.rows {
 		return true
 	}
-	alias := strings.ToLower(scan.Alias)
-	if alias == "" {
-		alias = strings.ToLower(scan.Table.Name)
-	}
+	alias := scan.nameInQuery()
 	reads := func(refs *foreignRefs) bool {
 		return slices.ContainsFunc(refs.seq, func(r foreignRef) bool {
 			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias) ||
@@ -566,10 +568,7 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 	if rel == nil || rel.need == nil {
 		return 0, true
 	}
-	alias := strings.ToLower(rel.Alias)
-	if alias == "" {
-		alias = strings.ToLower(rel.Table.Name)
-	}
+	alias := rel.nameInQuery()
 	name, key := strings.ToLower(rel.schema[col].Name), rel.needKey
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {

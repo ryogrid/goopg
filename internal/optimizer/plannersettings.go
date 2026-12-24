@@ -103,11 +103,14 @@ type PlannerSettings struct {
 	// `enable_seqscan` / `enable_indexscan` / `enable_bitmapscan` (B-17d):
 	// the scan producers' own flags, counted rather than gating the
 	// producer (costsize.c:295, 560, 1023). The generation gates that stay
-	// gates — enable_indexonlyscan, enable_memoize, and the vacuous TID and
-	// incremental-sort halves (no producer exists) — are NOT here.
+	// gates — enable_indexonlyscan, enable_memoize, and the vacuous
+	// incremental-sort half (no producer exists) — are NOT here.
 	EnableSeqScan    bool
 	EnableIndexScan  bool
 	EnableBitmapScan bool
+	// EnableTidScan is PG's `enable_tidscan`, a generation gate
+	// (create_tidscan_paths).
+	EnableTidScan bool
 
 	// EnableGatherMerge is PG's `enable_gathermerge` (C-19d): cost_gather_
 	// merge's own flag (costsize.c:536), counted onto the path's
@@ -170,8 +173,7 @@ type PlannerSettings struct {
 
 	// EnablePartitionwiseJoin is `enable_partitionwise_join`: whether the
 	// search builds partition-by-partition joins (try_partitionwise_join,
-	// M0148-0001c3a9). goopg's GUC default is on (owner-gated, see GUC
-	// defaults); PG's is off.
+	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
 
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
@@ -300,9 +302,9 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableSeqScan:    true,
 		EnableIndexScan:  true,
 		EnableBitmapScan: true,
+		EnableTidScan:    true,
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
-		EnablePartitionwiseJoin: true,
 		EnablePartitionPruning:  true,
 		EnableAsyncAppend: true,
 		EnableMaterial:  true,
@@ -371,6 +373,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableSeqScan:    ps.EnableSeqScan,
 		enableIndexScan:  ps.EnableIndexScan,
 		enableBitmapScan: ps.EnableBitmapScan,
+		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,

@@ -16,6 +16,7 @@
 package optimizer
 
 import (
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -121,6 +122,13 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		// is priced per element, as scalararraysel deconstructs the
 		// constant array; the probe splits it the same way
 		// (saopElementsFor).
+		if runtimeArrayOperand(e) {
+			sel := runtimeArraySelectivity(e, cr, child)
+			if e.Negated {
+				return 1 - sel
+			}
+			return sel
+		}
 		if len(e.List) == 1 {
 			// An empty literal (`'{}'`) prices 0, as scalararraysel's merge
 			// over no elements does (M0148-0001c3a4 (i)).
@@ -172,6 +180,16 @@ func inListSelectivity(e *InExpr, cr *ColumnRef, stats *catalog.ColumnStats, tup
 	})
 }
 
+// runtimeArraySelectivity is scalararraysel for an array of unknown contents:
+// ten elements of unknown value.
+func runtimeArraySelectivity(e *InExpr, cr *ColumnRef, child Node) float64 {
+	s2 := inListElementSelectivity(e, cr, &ParamRef{}, columnStatsForChild(cr.Index, child), columnRawRowsForChild(cr.Index, child), child)
+	if e.AllOp {
+		return clampProbability(math.Pow(s2, defaultArrayLength))
+	}
+	return clampProbability(1 - math.Pow(1-s2, defaultArrayLength))
+}
+
 // inListMergeSelectivity is scalararraysel's merge (selfuncs.c:1821): OR
 // (ANY) or AND (ALL) of the per-element selectivities elemSel returns, with
 // the equality-ANY disjoint sum (and the inequality-ALL twin) accepted when
@@ -216,6 +234,9 @@ func inListMergeSelectivity(e *InExpr, elemSel func(Expr) float64) float64 {
 // `operand <op> element`, so it is by construction what the same comparison
 // gets when written out (sibling agreement with `expr = const`).
 func inListExprSelectivity(e *InExpr, child Node) float64 {
+	if sel, ok := ctidArraySelectivity(e, child); ok {
+		return sel
+	}
 	op := e.AnyOp
 	if op == 0 {
 		op = parser.OpEq
@@ -242,6 +263,9 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 	eq := func() float64 {
 		if sel, ok := uniqueEqSelectivity(cr, elem, child); ok {
 			return sel
+		}
+		if _, isParam := elem.(*ParamRef); isParam {
+			return varEqNonConstSelectivity(stats, tuples)
 		}
 		return eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
 	}
@@ -361,6 +385,11 @@ func uniqueColumnTuples(idx int, child Node) (float64, bool) {
 // clause in PG, priced by eqjoinsel rather than eqsel, and this function must
 // not reach it through clauseSelectivity.
 func uniqueEqSelectivity(left, right Expr, child Node) (float64, bool) {
+	_, lCtid := left.(*CTIDExpr)
+	_, rCtid := right.(*CTIDExpr)
+	if lCtid != rCtid {
+		return ctidSelectivity(child)
+	}
 	_, lCol := left.(*ColumnRef)
 	_, rCol := right.(*ColumnRef)
 	if lCol == rCol {

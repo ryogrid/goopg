@@ -133,6 +133,7 @@ type VacuumStmt struct {
 	NoIndexCleanup      bool
 	ForceIndexCleanup   bool
 	NoTruncate          bool
+	ForceTruncate       bool
 	NoProcessMain       bool
 	NoProcessToast      bool
 	SkipDatabaseStats   bool
@@ -2477,6 +2478,21 @@ type CreateOpClassStmt struct {
 func (s *CreateOpClassStmt) Pos() int  { return s.pos }
 func (s *CreateOpClassStmt) stmtNode() {}
 
+// AlterOpClassStmt is ALTER OPERATOR CLASS or FAMILY ... RENAME TO, OWNER TO or
+// SET SCHEMA: one of the last three fields is set.
+type AlterOpClassStmt struct {
+	pos       int
+	Kind      string // "operator class" or "operator family"
+	Name      ObjectName
+	Method    string
+	NewName   string
+	NewOwner  string // "current_user" for the current role
+	NewSchema string
+}
+
+func (s *AlterOpClassStmt) Pos() int  { return s.pos }
+func (s *AlterOpClassStmt) stmtNode() {}
+
 // AlterOpFamilyAddStmt models the ADD form of ALTER OPERATOR FAMILY name
 // USING method ADD entry [, entry ...] — the "loose member" statement that
 // attaches OPERATOR/FUNCTION entries directly to an existing operator
@@ -4190,6 +4206,7 @@ type CopyStmt struct {
 	Endpoint   CopyEndpoint
 	Filename   string // filename or program command, when applicable
 	Options    []CopyOption
+	Where      Expr // of COPY FROM
 }
 
 func (s *CopyStmt) Pos() int  { return s.pos }

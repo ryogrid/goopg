@@ -642,12 +642,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 	in := joinInputsFor(p, "PathHashJoin", p.Children[0], p.Children[1])
 	pairs := in.keyPairs("PathHashJoin", p.HashKeys)
 
-	// C-03c: the join the PATH says it performs, not a constant. Stale claim
-	// corrected by M0142-0008a-3i-plumbing-c16: this comment used to say
-	// "SEMI/ANTI are nestloop-only", but M0142-0008a-3(iii) (joinpaths.go's
-	// `addPathsToJoinrel`, mergeDeclined comment) already lifted the hash
-	// arm's SEMI/ANTI decline — only MERGE stays nestloop-only for those
-	// jointypes.
+	// C-03c: the join the PATH says it performs, not a constant.
 	jt := planJoinTypeFor(p, "PathHashJoin")
 	j := &Join{
 		pos:  in.outer.Pos(),
@@ -655,9 +650,10 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		Algo: JoinAlgoHash,
 		// Outer drives the probe, inner is hashed — see the doc comment for
 		// why BuildLeft stays false rather than being re-decided here.
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		// M0146-0002: the build side is partial and built cooperatively.
 		ParallelHash: p.ParallelHash,
 		// `HashKeys[0] IS (LeftKey, RightKey), by pointer` (plan.go:840) — the
@@ -851,11 +847,12 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// Same child convention as the hash arm: Children[0] is the outer
 		// (streaming left) side. A merge join has no build side, so BuildLeft
 		// is meaningless here and stays false.
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
-		HashKeys:  pairs,
-		schema:    in.publishedSchema(jt),
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
+		HashKeys:    pairs,
+		schema:      in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.

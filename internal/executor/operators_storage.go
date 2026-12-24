@@ -1518,7 +1518,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// Two consequences worth stating rather than discovering: this removes
 	// pool-pollution protection for exactly the large relations the ring
 	// exists to protect, and — because the hint-bit path is gated on
-	// `o.pinned != nil`, which is nil under the ring — it turns hint-bit
+	// `o.pinned != nil`, which is nil for the ring's private pages — it turns hint-bit
 	// writing ON for those scans. Both are latched and PG-consistent, but
 	// neither is implied by the phrase "disable a buffering strategy".
 	if o.pscan == nil && ctx.Pool != nil && int(n) > ctx.Pool.Capacity()/4 {
@@ -1533,24 +1533,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 // Open so the two release paths cannot drift. Position fields are left to
 // the caller.
 func (o *seqScanOp) releaseScanState() {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		// M0100-0005e: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released before
-		// yielding the slot). At Close-time we hold only the pin
-		// — drop it. A double-RUnlock here surfaces as
-		// `sync: RUnlock of unlocked RWMutex` for any consumer
-		// (e.g. Limit, top-N Sort, or any client that closes
-		// before exhausting the scan). M0100-0005y caught this
-		// via `SELECT tableoid::regclass FROM t LIMIT 1`.
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: scrub tail poison before the pooled row is released so
 		// a poisoned buffer never leaks into a later flag-off scan.
@@ -1576,16 +1560,8 @@ func (o *seqScanOp) releaseScanState() {
 // scan is not finished; statReturned keeps accumulating and Close
 // records the total once.
 func (o *seqScanOp) rewind() error {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: same poison scrub as releaseScanState.
 		scrubDeformPoison(o.scanRow)
@@ -1678,13 +1654,16 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			if o.ring != nil {
-				// Ring strategy: cache hit → pool slot (with RLock);
+				// Ring strategy: cache hit → pool slot (pinned);
 				// cache miss → private ring buffer (no pool eviction).
 				page, err := o.ring.AcquirePage(o.curBlock)
 				if err != nil {
 					return nil, err
 				}
 				o.activePage = page
+				if o.pinned = o.ring.Slot(); o.pinned != nil {
+					o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
+				}
 			} else {
 				slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 				if err != nil {
@@ -2278,13 +2257,16 @@ func (o *seqScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool
 
 func (o *seqScanOp) releasePinned() {
 	if o.ring != nil {
+		o.dropPin()
 		o.ring.ReleasePage()
-		o.activePage = nil
+		o.pinned, o.activePage = nil, nil
 	} else if o.pinned != nil {
 		// M0100-0005: page RLock is now scoped per tuple inside
 		// Next() (acquired before PageGetHeapTuple, released
 		// before yielding the slot). When releasePinned runs we
-		// hold only the pin — drop it.
+		// hold only the pin — drop it. A double-RUnlock here surfaces as
+		// `sync: RUnlock of unlocked RWMutex` for any consumer that closes
+		// the scan before its end (M0100-0005y).
 		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
@@ -2631,8 +2613,7 @@ func (o *insertOp) Close() error {
 // its typed Datum. Skips NULL values and array-typed columns (an array
 // column's value is a "{...}" text literal, not a scalar — coercing it to
 // the element type would misparse it; M0118-0002). Shared by insertOp.Next
-// and every UPDATE new-row construction site (updateViaIndex, updateOp.Next,
-// updateRow — main path and EPQ retry); pattern_sibling_paths_must_agree.
+// and every UPDATE new-row construction site (updateOp.newVersion); pattern_sibling_paths_must_agree.
 // isTextLikeColumnType reports a string column type (text, varchar,
 // bpchar / char(n), name): the targets of PG's automatic I/O conversion
 // assignment cast.
@@ -2851,7 +2832,7 @@ func applyDefaultNumericTypmods(cols []catalog.Column, row Row, missing []bool, 
 }
 
 func (o *insertOp) Next() (TupleSlot, error) {
-	return o.give(o.plan.ReturningSchema, o.insertRows)
+	return o.nextReturned(o.plan.ReturningSchema, o.insertRows)
 }
 
 func (o *insertOp) insertRows() error {
@@ -3326,7 +3307,7 @@ func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr,
 		e = ctx.partKeyExprs[key]
 	}
 	if e == nil {
-		resolved, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), key, parent)
+		resolved, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), key, parent)
 		if err != nil || resolved == nil {
 			return evalPartitionKeyExpr(key, parent.Columns, row)
 		}
@@ -3683,8 +3664,8 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 
 	case len(ix.SAOPKeys) != 0:
 		// B-14 (P2-09a): ScalarArrayOp probe — rebuild `col IN (keys)`
-		// so the SeqScan fallback (updateViaIndex requires Key and
-		// declines this shape) still filters exactly the probed rows.
+		// so the SeqScan fallback (of targets
+		// without a ModifyTree) still filters exactly the probed rows.
 		// The reconstructed InExpr carries ANY (OR) semantics by its
 		// zero value, matching the probe's union-of-descents.
 		// M0148-0001c3a4 (b): an equality prefix (RangePrefix) puts the
@@ -3715,10 +3696,11 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		keys := make([]optimizer.Expr, 0, len(ix.SAOPKeys))
 		keys = append(keys, ix.SAOPKeys...)
-		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys}
+		quantified := optimizer.SAOPArrayKey(keys)
+		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys, Quantified: quantified}
 		if ix.SAOPOp != parser.OpUnknown && ix.SAOPOp != parser.OpEq {
 			// M0148-0001c3a4 (a): `col op ANY (keys)`.
-			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp}
+			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp, Quantified: quantified}
 		}
 		if combined == nil {
 			combined = in
@@ -4579,12 +4561,6 @@ type updateOp struct {
 	ctx          *Context
 	rowsAffected int64
 
-	// idxScan, when non-nil, is the IndexScan from the child plan.
-	// updateOp uses the B-tree to find matching tuples (O(log n))
-	// instead of the full SeqScan path (O(n)). Set by newUpdateOp
-	// when the planner produced an IndexScan.
-	idxScan *optimizer.IndexScan
-
 	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
@@ -4610,14 +4586,14 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
-	scan, pred, idxScan, err := extractScan(p.Child)
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &updateOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &updateOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 func (o *updateOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
@@ -4713,10 +4689,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+// storedForeign takes a row that was moved from one table to foreign table leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
 	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID = tid, has
+		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
@@ -4951,7 +4928,7 @@ func (o *updateOp) updateVirtualPgAmproc() error {
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *updateOp) Next() (TupleSlot, error) {
-	return o.give(o.plan.ReturningSchema, func() error {
+	return o.nextReturned(o.plan.ReturningSchema, func() error {
 		if len(o.plan.Table.Triggers) == 0 {
 			return o.updateRows()
 		}
@@ -4997,7 +4974,7 @@ func (o *updateOp) updateRows() error {
 	if err := o.updateLocal(); err != nil {
 		return err
 	}
-	n, err := o.end(&o.returned)
+	n, err := o.end()
 	if err != nil {
 		return err
 	}
@@ -5013,7 +4990,6 @@ type deleteOp struct {
 	pred         optimizer.Expr
 	ctx          *Context
 	rowsAffected int64
-	idxScan      *optimizer.IndexScan
 	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
@@ -5029,14 +5005,14 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
-	scan, pred, idxScan, err := extractScan(p.Child)
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &deleteOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &deleteOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
@@ -5208,7 +5184,7 @@ func (o *deleteOp) Close() error {
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *deleteOp) Next() (TupleSlot, error) {
-	return o.give(o.plan.ReturningSchema, func() error {
+	return o.nextReturned(o.plan.ReturningSchema, func() error {
 		if len(o.plan.Table.Triggers) == 0 {
 			return o.deleteRows()
 		}
@@ -5243,7 +5219,7 @@ func (o *deleteOp) deleteRows() error {
 	if err := o.deleteLocal(); err != nil {
 		return err
 	}
-	n, err := o.end(&o.returned)
+	n, err := o.end()
 	if err != nil {
 		return err
 	}
@@ -5286,12 +5262,21 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 // the whole call is one sequential scan reading every visible tuple, recorded
 // (numscans + tuples_returned) at clean completion. M0118-0009 (`stats`, rung 6).
 func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	return scanMatchingAt(ctx, rel, statOID, cols, pred, nil, fn)
+}
+
+// scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
+func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
 	}
+	first := storage.BlockNumber(0)
+	if at != nil {
+		first, nBlocks = at.Block, min(nBlocks, at.Block+1)
+	}
 	var examined int64 // visible tuples read across all blocks (tuples_returned)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	for blk := first; blk < nBlocks; blk++ {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
 			return err
@@ -5321,6 +5306,9 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		scanRow := make(Row, len(cols))
 		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
+			if at != nil && slot != at.Offset {
+				continue
+			}
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
 				if errors.Is(err, storage.ErrUnsupportedItem) || errors.Is(err, storage.ErrInvalidSlot) {
@@ -5694,7 +5682,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 
 // maintainUniqueIndexesForInsert updates all unique/primary btree indexes
 // on tbl after a heap row has been inserted at ptr. Ensures that subsequent
-// index scans (updateViaIndex, planIndexScanFromWhere) can locate the row.
+// index scans (planIndexScanFromWhere) can locate the row.
 // M0100-0005. A row that cannot be filed in one of them fails the statement, as
 // in PG: an index without an entry for a visible row gives wrong results and
 // lets duplicates in. M0149-0098.
@@ -5757,8 +5745,11 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
 		// format needs this: a tuple-format index evaluates its expressions in
 		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-			return nil, indexRowError(err, idx, ptr, 0)
+		var known bool
+		if key, known = takeExprKey(ctx, row, idx); !known {
+			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
+				return nil, indexRowError(err, idx, ptr, 0)
+			}
 		}
 	}
 	p := takeUniqueProbe(ctx, row, idx)
@@ -5825,7 +5816,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), *idx.ColExprs[i], tbl)
+			planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
 				return nil, err
 			}
@@ -6192,7 +6183,8 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 			}
 			newlyAdmitted = !was
 		}
-		if !forceAll && oldRow != nil && !newlyAdmitted && !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog) {
+		if !forceAll && oldRow != nil && !newlyAdmitted &&
+			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue
 		}
@@ -6204,6 +6196,17 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 		}
 	}
 	return nil
+}
+
+// uniqueProbeKey is indexRowProbeKey for every index: the entries of an index
+// over an expression without a known type, such as a call of a user's function,
+// have a key of their own (insertIndexEntry).
+func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
+	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	if key == nil && err == nil && ctx.pgIndexKeyDesc(idx) == nil {
+		return encodeExprIndexKey(ctx, idx, tbl, row)
+	}
+	return key, err
 }
 
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
@@ -6220,9 +6223,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if err != nil {
 		return nil
 	}
-	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 	if err != nil {
-		return nil
+		return nil // it fails again, and with the row, when the entry is made
+	}
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
+		keepExprKey(ctx, row, idx, key)
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
@@ -6300,7 +6306,7 @@ func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		if err != nil {
 			return nil
 		}
-		key, err := ctx.indexRowProbeKey(idx, cols, row)
+		key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 		if err != nil || key == nil {
 			return nil
 		}

@@ -157,7 +157,13 @@ func markScanBorrowChain(op Operator) {
 				// The loop's own output passes up the same chain, so it is
 				// borrowed too: the joined pair is emitted from the reused
 				// buffer, not cloned per row (M0122-0012 slice 37).
-				o.nlOuterBorrowed = true
+				//
+				// A LATERAL inner side that computes something from the outer
+				// row is different: substr() of a borrowed value points into
+				// the scan's page without an ArenaID, and whoever keeps the
+				// joined row cannot see that. The loop then has its own copy
+				// of the outer row.
+				o.nlOuterBorrowed = !o.plan.Lateral || onlyScansTables(o.plan.Right)
 				o.nlEmitBorrowed = true
 				op = o.left
 				continue
@@ -203,6 +209,71 @@ func markScanBorrowChain(op Operator) {
 			return
 		}
 	}
+}
+
+// readsJoinCells reports whether the rows of n can have cells of a join below
+// it. A hash join keeps the strings of its build side in memory that it gives
+// back when it is closed or built again, and that can be before the statement
+// ends: an Append closes each child at its end, a nested loop builds its inner
+// side once for every outer row. A value computed from such a cell can point
+// into it (ownComputedValue).
+func readsJoinCells(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.Join, *optimizer.NestedLoopIndexJoin:
+		return true
+	case *optimizer.Project:
+		return readsJoinCells(p.Child)
+	case *optimizer.Filter:
+		return readsJoinCells(p.Child)
+	case *optimizer.Limit:
+		return readsJoinCells(p.Child)
+	case *optimizer.LockRows:
+		return readsJoinCells(p.Child)
+	case *optimizer.SubqueryScan:
+		return readsJoinCells(p.Child)
+	case *optimizer.ProjectSet:
+		return readsJoinCells(p.Child)
+	case *optimizer.DistinctOn:
+		return readsJoinCells(p.Child)
+	case *optimizer.Gather:
+		return readsJoinCells(p.Child)
+	case *optimizer.CTEDMLPrefix:
+		return readsJoinCells(p.Body)
+	case *optimizer.Result:
+		return p.Child != nil && readsJoinCells(p.Child)
+	case *optimizer.SetOp:
+		return readsJoinCells(p.Left) || readsJoinCells(p.Right)
+	}
+	return false
+}
+
+// onlyScansTables reports that the rows of n hold columns of tables and nothing that
+// was computed, so that none of them shares memory with a row n was opened for.
+func onlyScansTables(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		return true
+	case *optimizer.Filter:
+		return onlyScansTables(p.Child)
+	case *optimizer.Materialize:
+		return onlyScansTables(p.Child)
+	case *optimizer.Memoize: // if not, what it keeps is computed from the join's copy
+		return onlyScansTables(p.Child)
+	case *optimizer.Project:
+		for _, t := range p.Targets {
+			if _, isColumn := t.(*optimizer.ColumnRef); !isColumn {
+				return false
+			}
+		}
+		return onlyScansTables(p.Child)
+	case *optimizer.Join:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
+	case *optimizer.NestedLoopIndexJoin:
+		return onlyScansTables(p.Outer) && onlyScansTables(p.Inner)
+	case *optimizer.SetOp:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
+	}
+	return false
 }
 
 // borrowBelow walks the slab's projections above idx's first operator as

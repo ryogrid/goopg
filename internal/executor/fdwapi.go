@@ -120,18 +120,6 @@ func foreignTargetOf(n optimizer.Node) *optimizer.ForeignTarget {
 	return nil
 }
 
-// modifyTreeOf returns the members of the target of n, if there are foreign ones,
-// and the word for what is done with them.
-func modifyTreeOf(n optimizer.Node) (*optimizer.ModifyTree, string) {
-	switch p := n.(type) {
-	case *optimizer.Update:
-		return p.Tree, "Update"
-	case *optimizer.Delete:
-		return p.Tree, "Delete"
-	}
-	return nil, ""
-}
-
 // foreignModifyProperties is the part of show_modifytable_info for wrappers.
 func foreignModifyProperties(t *optimizer.ForeignTarget, verbose bool) []explainProperty {
 	r, ok := t.Routine.(FdwModifyRoutine)
@@ -176,34 +164,60 @@ func foreignScanName(p *optimizer.ForeignScan) string {
 }
 
 func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row, nm *explainNames) {
+	addProps := func(indent string, props []explainProperty) {
+		for _, p := range props {
+			v, isText := p.value.(string)
+			if !isText {
+				v = strconv.FormatInt(p.value.(int64), 10)
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + p.label + ": " + v)})
+		}
+	}
 	var props []explainProperty
 	if scan, ok := n.(*optimizer.ForeignScan); ok {
 		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
-	} else if t, op := modifyTreeOf(n); t != nil {
+	} else if t := treeOf(n); t != nil && t.Expanded {
+		op := "Update"
+		if _, ok := n.(*optimizer.Delete); ok {
+			op = "Delete"
+		}
 		for _, m := range t.List {
 			line := indent
-			if f := m.Foreign(); f != nil {
+			if m.Foreign != nil {
 				line += "Foreign "
 			}
 			rel := explainRelName(m.Table, verbose)
 			if verbose {
 				rel = schemaQualify(rel)
 			}
-			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + rel + " " + sqlkeywords.QuoteIdentifier(m.Alias))})
-			if m.Node != nil {
-				foreignExplainLines(m.Node, indent+"  ", verbose, rows, nm)
+			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + scanTargetRef(rel, treeMemberName(m, nm)))})
+			if m.Foreign != nil {
+				addProps(indent+"  ", foreignModifyProperties(m.Foreign, verbose))
 			}
 		}
 	}
-	for _, p := range props {
-		v, isText := p.value.(string)
-		if !isText {
-			v = strconv.FormatInt(p.value.(int64), 10)
-		}
-		*rows = append(*rows, Row{NewStringDatum(indent + p.label + ": " + v)})
+	addProps(indent, props)
+}
+
+// modifyTargetRef is the name of a target with its alias.
+func modifyTargetRef(rel string, t *optimizer.ModifyTree) string {
+	if t == nil {
+		return rel
 	}
+	return scanTargetRef(rel, t.Alias)
+}
+
+// treeMemberName is the name of the member's scan.
+func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
+	if name := nm.disambiguatedName(m.Scan); name != "" {
+		return name
+	}
+	if name, ok := explainRelBaseName(m.Scan); ok {
+		return name
+	}
+	return strings.ToLower(m.Table.Name)
 }
 
 // foreignExplainObject adds a foreign scan's properties to a node of the other
@@ -215,15 +229,17 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm
 			for _, p := range foreignModifyProperties(t, verbose) {
 				obj[p.label] = p.value
 			}
-		} else if t, _ := modifyTreeOf(n); t != nil {
+		} else if t := treeOf(n); t != nil && t.Expanded {
 			var targets []any
 			for _, m := range t.List {
-				o := map[string]any{"Relation Name": m.Table.Name, "Alias": m.Alias}
+				o := map[string]any{"Relation Name": m.Table.Name, "Alias": treeMemberName(m, nm)}
 				if verbose {
 					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
 				}
-				if m.Node != nil {
-					foreignExplainObject(m.Node, verbose, o, nm)
+				if m.Foreign != nil {
+					for _, p := range foreignModifyProperties(m.Foreign, verbose) {
+						o[p.label] = p.value
+					}
 				}
 				targets = append(targets, o)
 			}
@@ -291,6 +307,10 @@ type foreignScanOp struct {
 	ncols int
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
+	// member is set if that is a member of a changeTree. The scan then does the
+	// work when its first row is asked for, and returns none.
+	member  *foreignChangeOp
+	counted bool // by EXPLAIN ANALYZE
 	// areq is set if an Append runs the scan asynchronously.
 	areq *AsyncRequest
 	// vanished is set for an inheritance child dropped before it was locked.
@@ -361,6 +381,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		}
 		return nil
 	}
+	if o.member = ctx.directTargets[o.plan]; o.member != nil {
+		o.target = o.member.target
+	}
 	if o.target == nil {
 		return &ExecError{Code: "XX000", Message: "foreign scan changes a table outside of an UPDATE or DELETE"}
 	}
@@ -377,6 +400,24 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 }
 
 func (o *foreignScanOp) Next() (TupleSlot, error) {
+	if o.member == nil {
+		return o.next()
+	}
+	if m := o.member; !m.done {
+		m.done, m.child, m.direct = true, directScan{o}, o
+		if err := m.runDirect(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, EOF
+}
+
+// directScan is the scan below the work that foreignScanOp.Next does.
+type directScan struct{ *foreignScanOp }
+
+func (o directScan) Next() (TupleSlot, error) { return o.next() }
+
+func (o *foreignScanOp) next() (TupleSlot, error) {
 	if o.vanished {
 		return nil, EOF
 	}
@@ -397,7 +438,7 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	}
 	copies := row[o.ncols:]
 	row = row[:o.ncols:o.ncols]
-	if o.plan.CtidColumn {
+	if o.plan.CtidColumn || o.member != nil {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
 	if o.plan.TableoidColumn {
@@ -408,7 +449,16 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 			return nil, err
 		}
 	}
-	if o.plan.Marked() {
+	if identified, copied := o.plan.Identified(); identified && o.plan.Operation == optimizer.ForeignSelect {
+		row = append(row, rowMarkDatum(tid))
+		if copied {
+			text, err := foreignRowText(o.ctx, o.plan.Table.Columns, row)
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, NewStringDatum(text))
+		}
+	} else if o.plan.Marked() && !identified {
 		if o.plan.Rels == nil {
 			text, err := foreignRowText(o.ctx, o.plan.Table.Columns, row)
 			if err != nil {

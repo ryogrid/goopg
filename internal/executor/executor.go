@@ -230,6 +230,12 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			return nil, err
 		}
 		return finishJoinNode(p, left, right, leftBound, rightBound, scope), nil
+	case *optimizer.Memoize:
+		child, err := buildNode(p.Child, bound, scope)
+		if err != nil {
+			return nil, err
+		}
+		return maybeInstrument(p, newMemoizeScanOp(p, child), scope), nil
 	case *optimizer.NestedLoopIndexJoin:
 		// EX1-02: the outer follows the left-side rule; inner rescans
 		// stay out (EX1-02b).
@@ -346,7 +352,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			markDistinctUnordered(child)
 		}
 		aggOp := newAggregateOp(p, child)
-		aggOp.retainOwned = borrowsScan
+		aggOp.retainOwned = borrowsScan || readsJoinCells(p.Child)
 		return maybeInstrument(p, aggOp, scope), nil
 	case *optimizer.WindowAgg:
 		child, err := buildNode(p.Child, deformBoundFull, scope)
@@ -483,7 +489,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -495,7 +501,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -562,6 +568,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return newCallOp(p), nil
 	case *optimizer.BitmapIndexScan:
 		return maybeInstrument(p, newBitmapIndexScanOp(p), scope), nil
+	case *optimizer.TidScan:
+		return maybeInstrument(p, &tidScanOp{plan: p}, scope), nil
 	case *optimizer.BitmapHeapScan:
 		// EX1-02b: stamp the threaded bound — BitmapQual recheck refs and
 		// Cond refs folded first, then unioned with the parent walk; either
@@ -917,6 +925,7 @@ func buildProjectNode(p *optimizer.Project, bound int, live []bool, scope *instr
 	markProjectScanReads(p, child, live)
 	pop := newProjectOp(p, child)
 	pop.live = live
+	pop.copyComputed = readsJoinCells(p.Child)
 	if from, ok := asLateralBindable(child); ok && p.RowCopyWidth() >= 0 {
 		return maybeInstrument(p, rowCopyOp{pop, from}, scope), nil
 	}
@@ -1060,7 +1069,8 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		schemaIdx := int32(len(tree.schemas))
 		tree.schemas = append(tree.schemas, p.Output())
 		return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
-			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...), ownNulls: p.OwnNulls}}), nil
+			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...),
+				copyComputed: readsJoinCells(p.Child), ownNulls: p.OwnNulls}}), nil
 
 	case *optimizer.Limit:
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))
@@ -1110,7 +1120,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpUpdate, childA: noChild, childB: noChild, state: &updateOpState{op: op}}), nil
@@ -1123,7 +1133,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpDelete, childA: noChild, childB: noChild, state: &deleteOpState{op: op}}), nil

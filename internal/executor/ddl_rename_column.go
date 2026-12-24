@@ -116,6 +116,7 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	}
 
 	// Statements in progress read the old slices, so each change makes a copy.
+	before := tbl.Columns
 	tbl.Columns = append([]catalog.Column(nil), tbl.Columns...)
 	tbl.Columns[at].Name = newName
 	renamePartitionKeyColumn(tbl, old, newName)
@@ -129,6 +130,9 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 		// a view changes only its own output column, not the query below it.
 		if tbl.View == nil {
 			im.RenameColumnInViews(tbl.Name, old, newName)
+		}
+		if err := followColumnInViews(o.ctx, im, tbl.OID, columnChange{kind: 'r', columns: before}); err != nil {
+			return err
 		}
 	}
 	if !catalogHeapSyncAvailable(o.ctx) {

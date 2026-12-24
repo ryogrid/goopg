@@ -134,7 +134,10 @@ As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/joi
   a condition of an outer join on its preserved side could be applied at a later join, conditions of an inner join were checked again
   at the outer join above it, and `a RIGHT JOIN b` at the head of a chain got relids with the sides exchanged. The first and the last
   give wrong results for local tables too.
-- Open: `tryPartitionwiseJoin` makes child joinrels of local scans only, so joins of foreign partitions are done here.
+- Partitions (`partitionedforeign.go`): the scan of a foreign member keeps the columns of its own table, so a join of two members on one server is a relation of
+  its own (`joinForeignMembers`), with the clauses moved to those columns. Its paths are paths of the child join that translate the rows
+  (`PathAppendMember`), and it is the input of the next join level. What is computed above such a join is not null for a missing row: if the statement reads
+  the `tableoid` of a nullable side, the join is done here.
 
 In a statement with a locking clause a foreign join carries copies of its relations' rows and a local plan of the same join (06 §7). The latter is `GetExistingLocalJoinPath`: the first
 local path without parameters (`localJoinPath`, `epqplan.go`); without one the join is not pushed down. Locking is handled remotely (§6).

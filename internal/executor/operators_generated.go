@@ -119,7 +119,7 @@ func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) (
 			continue
 		}
 		if cat == nil && ctx.Catalog != nil {
-			cat = ctxPlanCatalog(ctx)
+			cat = storedPlanCatalog(ctx)
 		}
 		e, err := optimizer.VirtualColumnExpr(cat, &over, i)
 		if err != nil {
@@ -150,7 +150,7 @@ func fillMissingDefaults(ctx *Context, tbl *catalog.Table, row Row, missing []bo
 		e, ok := ctx.columnDefaults[def]
 		if !ok {
 			var err error
-			if e, err = optimizer.ResolveColumnDefault(def, ctxPlanCatalog(ctx)); err != nil {
+			if e, err = optimizer.ResolveColumnDefault(def, storedPlanCatalog(ctx)); err != nil {
 				return err
 			}
 			if ctx.columnDefaults == nil {

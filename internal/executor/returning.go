@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/activity"
 )
 
 // returned gives out what RETURNING makes of the rows of a statement that changes
@@ -15,8 +16,6 @@ import (
 // each row, so that the main query, or a trigger that it fires, sees the rows
 // changed so far. steps asks for that.
 type returned struct {
-	into *returned // a member of a tree adds to the operator of the statement
-
 	done    bool
 	retRows []Row
 	retIdx  int
@@ -33,8 +32,6 @@ func (r *returned) steps() { r.stepwise = true }
 
 func (r *returned) add(row Row) error {
 	switch {
-	case r.into != nil:
-		return r.into.add(row)
 	case r.yield == nil:
 		r.retRows = append(r.retRows, row)
 	case !r.yield(row):
@@ -43,8 +40,8 @@ func (r *returned) add(row Row) error {
 	return nil
 }
 
-// give returns the next row. work does the whole statement and calls add.
-func (r *returned) give(schema optimizer.Schema, work func() error) (TupleSlot, error) {
+// nextReturned returns the next row. work does the whole statement and calls add.
+func (r *returned) nextReturned(schema optimizer.Schema, work func() error) (TupleSlot, error) {
 	if r.stepwise {
 		return r.step(schema, work)
 	}
@@ -67,7 +64,12 @@ func (r *returned) step(schema optimizer.Schema, work func() error) (TupleSlot, 
 		return nil, EOF
 	}
 	if r.pull == nil {
+		reg, proc, tracked := activity.LookupCurrentGoroutine()
 		r.pull, r.stop = iter.Pull2(func(yield func(Row, error) bool) {
+			if tracked { // what it waits for is what the session waits for
+				activity.SetCurrentGoroutine(reg, proc)
+				defer activity.ClearCurrentGoroutine()
+			}
 			r.yield = func(row Row) bool { return yield(row, nil) }
 			if err := work(); err != nil && err != errStepsEnded {
 				yield(nil, err)
@@ -103,6 +105,7 @@ type contextState struct {
 	cteRows     map[string][]Row
 	workTable   []Row
 	multiAssign map[uintptr][]Datum
+	direct      map[*optimizer.ForeignScan]*foreignChangeOp
 }
 
 // queryState is the state in which a WITH query starts: it reads nothing of the
@@ -119,4 +122,5 @@ func (s *contextState) swap(ctx *Context) {
 	ctx.CTERowCache, s.cteRows = s.cteRows, ctx.CTERowCache
 	ctx.WorkTableRows, s.workTable = s.workTable, ctx.WorkTableRows
 	ctx.MultiAssignSubqCache, s.multiAssign = s.multiAssign, ctx.MultiAssignSubqCache
+	ctx.directTargets, s.direct = s.direct, ctx.directTargets
 }

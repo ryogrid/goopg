@@ -220,6 +220,10 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
 			}
+		case *optimizer.TidScan:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
 		case *optimizer.SeqScan, *optimizer.ForeignScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 			*optimizer.Values, *optimizer.GenerateSeries, *optimizer.GenerateSubscripts:
 			// Leaves. IndexOnlyScan re-Open safety has not been

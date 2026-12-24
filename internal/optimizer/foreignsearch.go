@@ -134,7 +134,7 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 
 // sizeForeignRels runs GetForeignRelSize for the foreign relations of the
 // problem, before anything reads the size of a relation.
-func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey) (bool, error) {
+func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 	found := false
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
@@ -150,7 +150,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 		}
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
-		c.search, c.Offset, c.QueryPathkeys = s, rel.baseOffset, queryPathkeys
+		c.search, c.Offset = s, rel.baseOffset
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -161,11 +161,41 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	return found, nil
 }
 
+// queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
+// is replaced by a member of its equivalence class (find_em_for_rel). It is nil if
+// the search knows only the first of the keys.
+func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
+	if s.queryPathkeysCut || len(s.queryPathkeys) == 0 {
+		return nil
+	}
+	u := s.pathkeyUsefulnessFor(rel.Relids)
+	out := slices.Clone(s.queryPathkeys)
+	for i := range out {
+		rs, ok := relidsOfExpr(out[i].Expr, s.itemSpans)
+		if !ok || rs == 0 || relsSubset(rs, rel.Relids) {
+			continue
+		}
+		at := slices.IndexFunc(u.ecMembers, func(m classMember) bool {
+			if m.relids == 0 || !relsSubset(m.relids, rel.Relids) || !u.sameClass(m.expr, out[i].Expr) {
+				return false
+			}
+			// The clause of an outer join makes its sides no members of one class.
+			_, sameSide := s.nullableSidesOf(m.relids | rs)
+			return sameSide
+		})
+		if at >= 0 {
+			out[i].Expr = u.ecMembers[at].expr
+		}
+	}
+	return out
+}
+
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
+			rel.foreign.QueryPathkeys = s.queryPathkeysIn(rel)
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}
@@ -538,13 +568,10 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		return out
 	}
-	alias := strings.ToLower(scan.Alias)
-	if alias == "" {
-		alias = strings.ToLower(scan.Table.Name)
-	}
-	key := scan.needKey
+	alias, key := scan.nameInQuery(), scan.needKey
+	anyName := scan.member && (scan.parentName == "" || key == "")
 	mine := func(qual string) bool {
-		return qual == "" || qual == alias || qual == key || scan.member
+		return qual == "" || qual == alias || qual == key || anyName
 	}
 	reads := func(r *foreignRefs, i int) bool {
 		for q := range r.cols[strings.ToLower(scan.schema[i].Name)] {
@@ -562,7 +589,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		// The name of a relation is a reference to its row.
 		for name := range r.cols {
-			if r.cols[name][""] && (name == alias || scan.member) && !schemaHasColumn(scan.schema, name) {
+			if r.cols[name][""] && (name == alias || anyName) && !schemaHasColumn(scan.schema, name) {
 				return true
 			}
 		}
@@ -600,6 +627,17 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	return out
 }
 
+// nameInQuery is the name by which the query refers to the scan's columns.
+func (n *ForeignScan) nameInQuery() string {
+	switch {
+	case n.member && n.parentName != "":
+		return n.parentName
+	case n.Alias != "":
+		return strings.ToLower(n.Alias)
+	}
+	return strings.ToLower(n.Table.Name)
+}
+
 func schemaHasColumn(s Schema, name string) bool {
 	for _, c := range s {
 		if strings.EqualFold(c.Name, name) {
@@ -621,10 +659,14 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	}
 	leaves := unannotatedForeign(from)
 	need := statementNeed(s, ctx)
+	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.setNeed(need)
+			if l.setNeed(need); l.ownNeed != nil {
+				l.setNeed(l.ownNeed)
+			}
+			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
 		}
 	}

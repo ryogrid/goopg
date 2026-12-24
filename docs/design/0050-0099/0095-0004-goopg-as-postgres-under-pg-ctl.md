@@ -122,12 +122,11 @@ pg\_createsubscriber's `check_subscriber` and `check_publisher` read their limit
 - Where goopg accepts a different enum option set from the oracle build \(lz4, io\_uring\), goopg's list is shown\.
 - Wiring: executor `Context.SettingsRows`, set on both the simple and the extended protocol path; the catalog's
   session\-less fallback uses `misc.DefaultPGSettingsRows` \(boot values\)\.
-- Owner\-held boot divergences: `enable_partitionwise_join` / `_aggregate` boot `on` in goopg and `off` in PostgreSQL
-  \(M0122\-0008 audit, owner decision\)\. The old rows showed `off`, which the pass\-required sysviews case depends on, so
-  while a session has not SET them their row shows PostgreSQL's value\.
+- `enable_partitionwise_join` / `_aggregate` boot `off`, as in PostgreSQL \(P17\-25\)\. They booted `on` before, and their rows
+  showed `off` all the same\.
 - Tests: `TestPGSettingsBootValuesMatchPostgres` checks every row's boot\_val/setting/reset\_val against PostgreSQL's
   boot\_val \(the known default divergences listed\); `TestPGSettingsSessionValues`; `TestPGSettingsHidesNoShowAll`;
-  `TestPGSettingsOwnerHeldBoot`\.
+  `TestPGSettingsPartitionwiseOff`\.
 - Regress: misc\_functions 183→179, psql 238→232 mismatch lines; sysviews still passes\.
 - Not done \(ledger\): sourcefile/sourceline are NULL \(goopg does not record a setting's file and line\);
   `GUC_SUPERUSER_ONLY` rows are not hidden from roles without pg\_read\_all\_settings; pending\_restart is always `f`;

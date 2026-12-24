@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -296,11 +297,11 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 		if ferr != nil {
 			return ferr
 		}
-		owner := uint32(catalog.BootstrapSuperuserOID) // of a built-in one
+		owner := cmp.Or(im.BuiltinProcOwners(d.dbOid)[f.oid], catalog.BootstrapSuperuserOID)
 		if f.r != nil {
-			owner = d.routineMember(f.r).owner
+			owner = f.r.OwnerOrDefault()
 		} else if f.agg != nil {
-			owner = d.aggregateMember(f.agg).owner
+			owner = f.agg.OwnerOrDefault()
 		}
 		class, oid, err = pgProcRelOID, f.oid, mustOwn(owner)
 	case "operator", "operator class", "operator family", "text search configuration", "text search dictionary":
@@ -322,7 +323,7 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 		}
 		class, oid = pgTransformClassOID, tf.OID
 	case "text search parser", "text search template":
-		// The only ones are the built-in ones, which no catalog of goopg lists.
+		// Users cannot make any.
 		return missing(s.ObjKind)
 	}
 	if err != nil {
@@ -401,6 +402,12 @@ func (o *ddlOp) builtinCommentTarget(s *parser.CommentOnStmt) (class, oid uint32
 		class, oid = pgOpclassRelOID, catalog.BuiltinOpclassOID(name, catalog.AccessMethodOIDByName(s.UsingMethod))
 	case "operator family":
 		class, oid = pgOpfamilyRelOID, catalog.BuiltinOpfamilyOID(name, catalog.AccessMethodOIDByName(s.UsingMethod))
+	case "text search parser": // pg_ts_parser.dat
+		if name == "default" {
+			class, oid = 3601, 3722
+		}
+	case "text search template": // pg_ts_template.dat
+		class, oid = 3764, map[string]uint32{"simple": 3727, "synonym": 3730, "ispell": 3733, "thesaurus": 3742}[name]
 	case "type":
 		class, oid = pgTypeRelOID, typeOID(name)
 	case "collation":

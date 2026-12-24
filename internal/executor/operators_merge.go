@@ -137,7 +137,7 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 // STATEMENT in INSERT, UPDATE, DELETE order, AFTER STATEMENT in DELETE,
 // UPDATE, INSERT order.
 func (o *mergeOp) Next() (TupleSlot, error) {
-	return o.give(o.plan.ReturningSchema, o.mergeWithTriggers)
+	return o.nextReturned(o.plan.ReturningSchema, o.mergeWithTriggers)
 }
 
 func (o *mergeOp) mergeWithTriggers() error {
@@ -246,7 +246,7 @@ func (o *mergeOp) merge() error {
 	if tbl.View != nil {
 		return o.mergeView(source)
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), "")
 	if err != nil {
 		return err
 	}
@@ -258,8 +258,8 @@ func (o *mergeOp) merge() error {
 			m.inView = []optimizer.Expr{o.plan.TargetQual}
 		}
 		if m.tbl != tbl {
-			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID)
-			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID)
+			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID, m.tbl.OID)
+			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID, m.tbl.OID)
 		}
 	}
 

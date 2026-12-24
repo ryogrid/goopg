@@ -136,7 +136,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 # Part two (P14 to P18)
 
 Design: documents 10 to 14, order and owners in [document 15](docs/design/postgres-fdw/15-roadmap-part-two.md). The number says the document: P14 → 10, P15 → 11, P16 → 12, P17 → 13, P18 → 14.
-Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-11.
+Not planned: P15-17 (no entry below needs it). P17-13 is S-3b. P14-14 is part of P16-11.
 
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
 - [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
@@ -152,14 +152,15 @@ three shards with PostgreSQL 18.3 as coordinator: 6 have the same scans and Remo
 PostgreSQL (one shard for a key, top n, UPDATE of all or one shard, join with a small local
 table); joins and aggregates are done above the Append, not per shard.
 
-- [ ] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
-- [ ] S-2 `TestPostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
-- [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
+- [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
+- [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
+- [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
-- [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
+- [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
+- [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
-- [ ] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
+- [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
 
@@ -228,12 +229,12 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-37 Heap `t_ctid` has the halves of the block number in the wrong order; stale HEAP_HOT_UPDATED; no decoding of non-HOT updates from a PostgreSQL primary; `wal_receiver_status_interval` ignored; per-role settings not applied to workers; `autovacuum_naptime = 1s` rejected
 - [x] P14-40 USAGE on a schema is not checked: a role with a privilege on the object can use it without USAGE on its schema (PostgreSQL: 42501, and the schema is skipped in the search path)
 - [x] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
-- [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
+- [x] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
 - [x] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [x] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
 - [x] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
 - [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
-- [ ] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
+- [x] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
 - [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
 - [ ] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
 - [ ] P14-51 DROP FUNCTION ignores the operators that use the function (without CASCADE no error, with it they are left): every later use of an operator of that name fails with 0A000
@@ -254,19 +255,22 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-77 After ALTER TYPE ... RENAME, casts and functions with the type fail: their registries have the names of types as keys
 - [ ] P14-78 DROP FUNCTION does not see indexes, defaults, generated columns and CHECK constraints that call the function; DROP CAST is refused while a view uses the cast
 - [ ] P14-79 CREATE COLLATION, CONVERSION and TEXT SEARCH objects without a schema go to public, not to the first schema of search_path; ALTER and DROP OPERATOR look the name up twice
-- [ ] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
+- [x] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
+- [ ] P14-88 Arrays, numeric, tsvector, ranges and composites are never stored out of line: a value above 8 kB fails with "not enough free space in page"
+- [ ] P14-87 (later) Reading an out-of-line value scans the whole TOAST relation (10 s for 1200 values); an index on an enum column is not used for `e > 'z'`; elements of enum arrays compare as text; no index-only scan over INCLUDE columns; `goopg stop` leaves a server whose query does not end
+- [ ] P14-86 (rights, later) ALTER OPERATOR ... OWNER TO and SET SCHEMA report success and do nothing
 - [ ] P14-81 (rights, later) DROP and ALTER OPERATOR of a role that owns nothing work on another role's operator: name of a built-in one, or an older operator of the attacker on the search path
 - [ ] P14-82 (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
 - [ ] P14-83 `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
 - [ ] P14-84 (later) EXCLUDE constraints with operators other than btree `=` and box `&&` are accepted and never checked, nor are those of a directory made by PostgreSQL; half a fix, with P14-22c, P14-22d and P14-5, on branch p22c
-- [ ] P14-85 A bitmap heap scan compares enums by their text, does not fetch out-of-line values and leaves out rows that it cannot decode; ON UPDATE CASCADE compares TOAST pointers and changes rows of other keys
+- [x] P14-85 A bitmap heap scan compares enums by their text, does not fetch out-of-line values and leaves out rows that it cannot decode; ON UPDATE CASCADE compares TOAST pointers and changes rows of other keys
 - [ ] P14-66 TOAST values of deleted and updated rows are never removed
-- [ ] P14-67 Autovacuum works in the database postgres only and does not clean index entries
+- [x] P14-67 Autovacuum works in the database postgres only and does not clean index entries
 - [ ] P14-68 UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
 - [ ] P14-69 A table with pending events of deferred foreign keys can be dropped, truncated or rewritten; the truncation lock of VACUUM is not in the WAL for standbys; a rollback flushes the WAL
 - [ ] P14-70 `(SELECT ...) LIMIT n FOR UPDATE` locks all rows; `NEW."Col"` in SQL of triggers is not replaced; `SELECT * FROM f()` of a composite type gives one column; `pg_isolation_test_session_is_blocked` cannot be called
 - [x] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
-- [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
+- [x] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [x] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
 - [x] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
 - [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
@@ -325,7 +329,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-12 Whole-row values: record_in, CONTEXT, `record_eq`/`record_cmp`
 - [x] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
 - [x] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
-- [ ] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
+- [x] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
 - [ ] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
 - [ ] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
 - [ ] P18-8 Reltarget and order handed to the wrapper; repeated group key (§6)
@@ -336,8 +340,13 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [x] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
+- [ ] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
+- [x] P16-68 A statement that changes a row of a large table (more than a quarter of the buffer pool) whose page an open scan of the same statement had latched waited for itself for ever; the scan latches the page for each row now
+- [x] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` changed rows of other partitions, and every row in a data-modifying `WITH` or a SQL function; the executor asks the cursor for the row now, like `execCurrentOf`
+- [x] P16-65 A bitmap scan gave the ctid of the old version after a HOT update: `SELECT ... FOR UPDATE` left the row out, and postgres_fdw's UPDATE on a goopg shard failed with 40001
 - [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
-- [ ] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
+- [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
 - [ ] P14-17 Transition tables for statement triggers (§9)
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
@@ -353,12 +362,12 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-30 Wrong results seen by the P16-28 work: `MERGE ... RETURNING *` without the source columns, `row(a.*)` nested, set-returning functions only in ORDER BY do not multiply the rows, `VALUES ... WITH TIES`, `EXISTS (SELECT 1/0)`
 - [ ] P16-31 Accepted without error: duplicate column names in CREATE VIEW and CREATE TABLE AS (42701), `GROUP BY null`, `a.id = 'x'` for an integer, text into a date through `INSERT ... VALUES ... UNION`, `x IN (SELECT null)`
 - [ ] P16-32 Rejected although valid: GROUP BY a set-returning function of columns, `(y).*` of a record from a subquery, `(array_agg(c))[1].p`, column definition lists (`json_to_recordset(...) AS z(q int)`), EXECUTE with a `row()` parameter, `SIMILAR TO column`, WITH TIES on a set operation, `FOR UPDATE OF a` inside an aliased join, columns that differ only in case
-- [ ] P16-33 Views: a view over a composite function fails when the type gains a column, DROP TYPE CASCADE leaves the view behind, pg_dump of a view that cannot be deparsed loses its column list
+- [x] P16-33 Views: a view over a composite function fails when the type gains a column, DROP TYPE CASCADE leaves the view behind, pg_dump of a view that cannot be deparsed loses its column list
 - [ ] P16-34 `ALTER POLICY ... RENAME` and `ALTER TRIGGER ... RENAME` are syntax errors; `SET SCHEMA pg_toast` for types and functions not compared; unqualified collations, conversions and text search objects are created in public whatever search_path is
 - [ ] P16-35 Statements that are accepted and do nothing: ALTER MATERIALIZED VIEW RENAME/SET, ALTER OPERATOR OWNER/RENAME/SET SCHEMA, ALTER DOMAIN SET SCHEMA/VALIDATE, ALTER AGGREGATE SET SCHEMA, GRANT on tablespaces and languages, many COMMENT ON kinds CREATE RULE does nothing and says nothing.
 - [ ] P16-36 Wrongly accepted: ALTER SEQUENCE OWNED BY a table of another owner, DISABLE TRIGGER ALL by the owner, DROP COLUMN with a dependent view, foreign keys between temporary and permanent tables; ALTER DEFAULT PRIVILEGES IN SCHEMA does not reach an unqualified CREATE TABLE; CREATE and ALTER ROLE are not transactional
 - [ ] P16-37 Set-returning functions in window clauses and in GROUP BY only (0A000); TABLESAMPLE arguments with outer references; `EXISTS (... OFFSET 0)` becomes a semi join
-- [ ] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
+- [x] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
 - [x] P16-39 (1373dc4ab, for wave 3) `statement_timeout` and a cancel do not stop planning
 - [x] P16-40 The whole row of `left join lateral (select b.w) u on true` is NULL instead of `()`
 - [x] P16-41 `UPDATE ... FROM s1 JOIN s2 USING (x)` and DELETE USING do not find `s2.x`; `CREATE TABLE AS SELECT t FROM t` fails since P16-28
@@ -366,7 +375,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-43 `v = v` on a row with a NULL field gives NULL instead of true; `$1.a` in SQL functions and `table.function` are not supported
 - [ ] P16-44 CREATE ROLE in a query string of several statements and `FROM ONLY t x(b, a)` are syntax errors
 - [x] P16-45 A user-defined `=` in a btree or hash operator family is not used for merge or hash joins; with P16-10 a FULL JOIN on one fails (0A000), it ran before
-- [ ] P16-46 Virtual generated columns are not expanded in the planner: filters on them are priced too low (generated_virtual: nested loop instead of hash join)
+- [x] P16-46 Virtual generated columns are not expanded in the planner: filters on them are priced too low (generated_virtual: nested loop instead of hash join)
 - [ ] P16-47 pgbench takes 2 to 7 % more instructions per transaction after wave 2 than after wave 1: find what costs it
 - [ ] P16-48 The support functions of a user-defined operator family are used by no sort, merge or hash; `ORDER BY ... USING` such an operator is 0A000
 - [ ] P16-49 An index on an expression is never used for WHERE (`(id+1) = 77`), nor one on a user's function for ORDER BY
@@ -380,6 +389,9 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-57 A subquery in SET, RETURNING or MERGE that reads the ctid of the target row gets a wrong value
 - [x] P16-58 Outer joins lost rows: `rel.* = rel.*` beside another equality in ON; RIGHT JOIN with an empty left side over a parenthesised join that reads the enclosing query
 - [ ] P16-60 An index on an expression serves no condition: `where a*2 = 20` with an index on `(a*2)` is a Seq Scan
+- [x] P16-61 count(DISTINCT) and others over a LATERAL subquery that cuts a string out of the outer row gave wrong values
+- [ ] P16-62 Planner settings (enable_hashjoin ...) do not reach statements run by PL/pgSQL EXECUTE
+- [ ] P15-30 `row_to_json(x)` of a view with column aliases gives the aliases as names, PostgreSQL the names of the columns of the view
 - [ ] P16-59 `ON CONFLICT ... DO UPDATE SET (a, b) = row(excluded.*)` is refused; a wider predicate infers a partial index; an ORDER BY key known from an equality is not removed
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
@@ -403,9 +415,9 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
 - [x] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
-- [ ] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
-- [ ] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
-- [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
+- [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
+- [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
+- [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)

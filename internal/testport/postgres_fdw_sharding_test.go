@@ -1,0 +1,370 @@
+package testport
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// TestPort_PostgresFdwSharding runs testdata/fdwsharding/steps.sql, a table
+// partitioned over three servers, and compares the answers, the plans and the
+// statements that the shards receive (docs/design/postgres-fdw/16-sharding.md).
+//
+//   - coordinator: goopg against PostgreSQL as the coordinator, over shards of
+//     PostgreSQL.
+//   - shards: goopg against PostgreSQL as the shards of a PostgreSQL
+//     coordinator.
+//   - both: goopg as coordinator and shards. Only the answers of statements
+//     other than EXPLAIN are compared.
+//
+// The differences are listed as those of TestPort_PostgresFdwUpstream.
+func TestPort_PostgresFdwSharding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping server test in short mode")
+	}
+	repo := repoRoot(t)
+	bin := postgresFdwBin(t, repo)
+	script, err := os.ReadFile("testdata/fdwsharding/steps.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := splitFdwScript(string(script))
+	t.Setenv("PGHOST", "127.0.0.1")
+	t.Setenv("PGUSER", "postgres")
+	pg := func(name string) string { return startUpstreamPG(t, bin, name) }
+	goopg := func() string { return startUpstreamGoopg(t, repo) }
+
+	want := runFdwSharding(t, bin, pg("coordinator"), pg("shards"), steps)
+	if f := os.Getenv("GOOPG_FDW_SHARDING_OUT"); f != "" { // what PostgreSQL answers
+		var b strings.Builder
+		for i, st := range steps {
+			b.WriteString(st.sql + "\n" + want[i].reply + want[i].sent + "\n\n")
+		}
+		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := func(t *testing.T, file string, got []fdwShardAnswer, answersOnly bool) {
+		w, g := make([]string, len(steps)), make([]string, len(steps))
+		for i, st := range steps {
+			if answersOnly && strings.HasPrefix(st.sql, "EXPLAIN") {
+				continue
+			}
+			w[i], g[i] = want[i].reply, got[i].reply
+			if !answersOnly {
+				w[i], g[i] = w[i]+want[i].sent, g[i]+got[i].sent
+			}
+		}
+		compareFdwUpstream(t, file, steps, w, g)
+	}
+	t.Run("coordinator", func(t *testing.T) {
+		report(t, "testdata/fdwsharding/coordinator.diff", runFdwSharding(t, bin, goopg(), pg("shards"), steps), false)
+	})
+	t.Run("shards", func(t *testing.T) {
+		report(t, "testdata/fdwsharding/shards.diff", runFdwSharding(t, bin, pg("coordinator"), goopg(), steps), false)
+	})
+	t.Run("both", func(t *testing.T) {
+		report(t, "testdata/fdwsharding/both.diff", runFdwSharding(t, bin, goopg(), goopg(), steps), true)
+	})
+}
+
+type fdwShardAnswer struct {
+	reply string
+	sent  string // what the shards received
+}
+
+// runFdwSharding runs the steps on the coordinator. The shards are three
+// databases of one server, each behind a proxy. A line "\shards SQL" runs on
+// every shard.
+func runFdwSharding(t *testing.T, bin, coordinator, shards string, steps []fdwUpstreamStep) []fdwShardAnswer {
+	t.Helper()
+	psql := func(db string, args ...string) {
+		cmd := exec.Command(filepath.Join(bin, "psql"), append([]string{"-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", shards, "-d", db}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("shard %s: %v\n%s", db, err, out)
+		}
+	}
+	var names []string
+	var proxies []*pgProxy
+	ports := []string{coordinator, "COORDINATOR", shards, "SHARDS"}
+	params := []string{}
+	for i := 1; i <= 3; i++ {
+		db := fmt.Sprintf("shard%d", i)
+		psql("postgres", "-c", "CREATE DATABASE "+db)
+		psql(db, "-f", "testdata/fdwsharding/shard.sql")
+		p := startPGProxy(t, "127.0.0.1:"+shards)
+		names, proxies = append(names, db), append(proxies, p)
+		ports = append(ports, p.port, fmt.Sprintf("PORT%d", i))
+		params = append(params, fmt.Sprintf("PORT%d", i), p.port)
+	}
+	fill, hide := strings.NewReplacer(params...), strings.NewReplacer(ports...)
+	s := openFdwPsql(t, bin, coordinator)
+	answers := make([]fdwShardAnswer, len(steps))
+	async := false
+	for i, st := range steps {
+		if sql, ok := strings.CutPrefix(st.sql, `\shards `); ok {
+			for _, db := range names {
+				psql(db, "-c", sql)
+			}
+			continue
+		}
+		if strings.Contains(st.sql, "async_capable") {
+			async = strings.Contains(st.sql, "async_capable 'true'")
+		}
+		reply := s.run(fill.Replace(st.sql))
+		var sent strings.Builder
+		for n, p := range proxies {
+			messages := p.take()
+			if async { // which cursor goes first depends on the time
+				slices.Sort(messages)
+			}
+			for _, m := range messages {
+				if strings.HasPrefix(m, "EXPLAIN ") {
+					continue // use_remote_estimate; the plan shows what comes of it
+				}
+				fmt.Fprintf(&sent, "\ns%d < %s", n+1, m)
+			}
+		}
+		answers[i] = fdwShardAnswer{hide.Replace(reply), renameFdwStatements(sent.String())}
+	}
+	return answers
+}
+
+var fdwPreparedRE = regexp.MustCompile(`pgsql_fdw_prep_\d+`)
+
+// renameFdwStatements numbers the prepared statements of one step from 1. Their
+// real numbers depend on all statements before.
+func renameFdwStatements(sent string) string {
+	names := map[string]string{}
+	return fdwPreparedRE.ReplaceAllStringFunc(sent, func(name string) string {
+		if names[name] == "" {
+			names[name] = fmt.Sprintf("p%d", len(names)+1)
+		}
+		return names[name]
+	})
+}
+
+// pgProxy passes on connections to a server and keeps what the clients ask it.
+type pgProxy struct {
+	port   string
+	target string
+	ln     net.Listener
+
+	mu       sync.Mutex
+	received []string
+	conns    map[net.Conn]bool
+	breakAt  string // the connection breaks at a statement that begins so
+	answered bool   // but the server gets it
+}
+
+func startPGProxy(t *testing.T, target string) *pgProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	p := &pgProxy{port: port, target: target, ln: ln, conns: map[net.Conn]bool{}}
+	go p.serve()
+	t.Cleanup(func() {
+		ln.Close()
+		p.cut()
+	})
+	return p
+}
+
+func (p *pgProxy) serve() {
+	for {
+		client, err := p.ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			continue
+		}
+		server, err := net.Dial("tcp", p.target)
+		if err != nil {
+			client.Close()
+			continue
+		}
+		p.mu.Lock()
+		p.conns[client], p.conns[server] = true, true
+		p.mu.Unlock()
+		end := func() {
+			client.Close()
+			server.Close()
+			p.mu.Lock()
+			delete(p.conns, client)
+			delete(p.conns, server)
+			p.mu.Unlock()
+		}
+		var silent atomic.Bool // the next reply is lost
+		go func() {
+			buf := make([]byte, 32<<10)
+			for {
+				n, err := server.Read(buf)
+				if err != nil || silent.Load() {
+					break
+				}
+				if _, err := client.Write(buf[:n]); err != nil {
+					break
+				}
+			}
+			end()
+		}()
+		go func() {
+			if err := p.requests(client, server, &silent); err != errReplyLost {
+				end()
+			}
+		}()
+	}
+}
+
+// cut closes all connections.
+func (p *pgProxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for c := range p.conns {
+		c.Close()
+	}
+}
+
+// take returns what has arrived since the last call.
+func (p *pgProxy) take() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.received
+	p.received = nil
+	return r
+}
+
+// breakAtNext has the connection break once, at a statement that begins with
+// text: before the server gets it, or after it has answered.
+func (p *pgProxy) breakAtNext(text string, answered bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.breakAt, p.answered = text, answered
+}
+
+var errReplyLost = errors.New("the reply is lost")
+
+// requests copies the messages of a client.
+func (p *pgProxy) requests(client, server net.Conn, silent *atomic.Bool) error {
+	head := make([]byte, 5)
+	read := func(typed bool) (typ byte, body []byte, err error) {
+		h := head[1:]
+		if typed {
+			h = head
+		}
+		if _, err = io.ReadFull(client, h); err != nil {
+			return 0, nil, err
+		}
+		n := binary.BigEndian.Uint32(head[1:])
+		if n < 4 || n > 1<<30 {
+			return 0, nil, fmt.Errorf("message of %d bytes", n)
+		}
+		body = make([]byte, n-4)
+		if _, err = io.ReadFull(client, body); err != nil {
+			return 0, nil, err
+		}
+		if typed {
+			typ = head[0]
+			if m := describePGRequest(typ, body); m != "" {
+				p.mu.Lock()
+				p.received = append(p.received, m)
+				breaks := p.breakAt != "" && strings.HasPrefix(strings.TrimPrefix(m, "prepare: "), p.breakAt)
+				if breaks {
+					p.received = append(p.received, "(connection broken)")
+					p.breakAt = ""
+				}
+				answered := p.answered
+				p.mu.Unlock()
+				if breaks && !answered {
+					return typ, nil, io.ErrUnexpectedEOF
+				}
+				silent.Store(breaks)
+			}
+		}
+		_, err = server.Write(append(append([]byte(nil), h...), body...))
+		if err == nil && silent.Load() {
+			err = errReplyLost
+		}
+		return typ, body, err
+	}
+	for {
+		_, body, err := read(false)
+		if err != nil {
+			return err
+		}
+		if len(body) < 4 {
+			return errors.New("short startup packet")
+		}
+		if v := binary.BigEndian.Uint32(body); v>>16 != 1234 { // no request for SSL or GSSAPI
+			break
+		}
+	}
+	for {
+		if _, _, err := read(true); err != nil {
+			return err
+		}
+	}
+}
+
+func describePGRequest(typ byte, body []byte) string {
+	str := func() string {
+		s, rest, _ := strings.Cut(string(body), "\x00")
+		body = []byte(rest)
+		return s
+	}
+	num := func() int {
+		if len(body) < 2 {
+			return 0
+		}
+		n := binary.BigEndian.Uint16(body)
+		body = body[2:]
+		return int(n)
+	}
+	switch typ {
+	case 'Q':
+		return oneLine(str())
+	case 'P':
+		name := str()
+		return strings.TrimSpace("prepare "+name) + ": " + oneLine(str())
+	case 'B':
+		str()
+		name := str()
+		for range num() {
+			num()
+		}
+		var vals []string
+		n := num()
+		for i := 0; i < n && len(body) >= 4; i++ {
+			size := int(int32(binary.BigEndian.Uint32(body)))
+			body = body[4:]
+			if size < 0 {
+				vals = append(vals, "NULL")
+				continue
+			}
+			vals = append(vals, fmt.Sprintf("%q", body[:size]))
+			body = body[size:]
+		}
+		if n > 12 {
+			vals = append(vals[:5:5], fmt.Sprintf("... %d values", n))
+		}
+		return strings.TrimSpace("bind "+name) + ": " + strings.Join(vals, ", ")
+	}
+	return ""
+}
+
+func oneLine(s string) string { return strings.ReplaceAll(s, "\n", " ") }

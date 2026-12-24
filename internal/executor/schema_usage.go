@@ -20,8 +20,12 @@ func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string)
 	if role == "" || !ok || schema == "pg_temp" {
 		return true
 	}
-	if isTempSchemaName(schema) && schema == im.OwnTempSchema() {
-		return true // pg_namespace_aclmask; that of another session has no ACL
+	if catalog.IsStoredName(schema) {
+		return false // only a stored query has them, and that is not checked
+	}
+	if isTempSchemaName(schema) {
+		// pg_namespace_aclmask; that of another session has no ACL
+		return schema == im.OwnTempSchema() || im.SchemaOID(schema, catalog.NamespaceDBOid(dbOid)) == 0
 	}
 	db := catalog.NamespaceDBOid(dbOid)
 	roleOID, _ := im.RoleOID(role)

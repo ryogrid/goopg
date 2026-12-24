@@ -166,7 +166,7 @@ func TestMemoizeKeyWidthsUsesAnalyzedStatThenTypeWidth(t *testing.T) {
 		s.relInfos[0].table.Stats.Columns[0].AvgWidth = 37
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
 		ip := inner.CheapestParameterized[1]
-		if got := memoizeKeyWidths(s, ip, outerRelids); got != 37 {
+		if got := memoizeKeyWidths(s, testMemoizeKeys(t, s, ip, outerRelids)); got != 37 {
 			t.Fatalf("memoizeKeyWidths = %v, want 37 (the ANALYZEd stawidth)", got)
 		}
 	})
@@ -176,7 +176,7 @@ func TestMemoizeKeyWidthsUsesAnalyzedStatThenTypeWidth(t *testing.T) {
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
 		ip := inner.CheapestParameterized[1]
 		want := float64(typeWidth(catalog.Type{Name: "int4"}))
-		if got := memoizeKeyWidths(s, ip, outerRelids); got != want {
+		if got := memoizeKeyWidths(s, testMemoizeKeys(t, s, ip, outerRelids)); got != want {
 			t.Fatalf("memoizeKeyWidths = %v, want %v (get_typavgwidth fallback)", got, want)
 		}
 	})
@@ -199,7 +199,7 @@ func TestGetMemoizePathGates(t *testing.T) {
 		off.enableMemoize = false
 		outer := newOuter(10000)
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
-		if p := getMemoizePath(s, outer, outer.CheapestTotal, inner.CheapestParameterized[1], off); p != nil {
+		if p := getMemoizePath(s, outer, outer.CheapestTotal, inner.CheapestParameterized[1], nil, off); p != nil {
 			t.Fatal("enable_memoize = off must suppress the path")
 		}
 	})
@@ -209,7 +209,7 @@ func TestGetMemoizePathGates(t *testing.T) {
 		// overhead.
 		outer := newOuter(1)
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
-		if p := getMemoizePath(s, outer, outer.CheapestTotal, inner.CheapestParameterized[1], cp); p != nil {
+		if p := getMemoizePath(s, outer, outer.CheapestTotal, inner.CheapestParameterized[1], nil, cp); p != nil {
 			t.Fatal("an outer of one row must not get a cache")
 		}
 	})
@@ -220,7 +220,7 @@ func TestGetMemoizePathGates(t *testing.T) {
 		// offered rather than one being offered on a guess.
 		outer := newOuter(10000)
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
-		if p := getMemoizePath(nil, outer, outer.CheapestTotal, inner.CheapestParameterized[1], cp); p != nil {
+		if p := getMemoizePath(nil, outer, outer.CheapestTotal, inner.CheapestParameterized[1], nil, cp); p != nil {
 			t.Fatal("a nil search context must not produce a cache path")
 		}
 	})
@@ -229,7 +229,7 @@ func TestGetMemoizePathGates(t *testing.T) {
 		outer := newOuter(10000)
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
 		ip := inner.CheapestParameterized[1]
-		p := getMemoizePath(s, outer, outer.CheapestTotal, ip, cp)
+		p := getMemoizePath(s, outer, outer.CheapestTotal, ip, nil, cp)
 		if p == nil {
 			t.Fatal("the eligible case produced no path; the gauntlet is refusing everything")
 		}
@@ -372,13 +372,22 @@ func TestNLIMemoizeRefusesUniqueJoinWithFilter(t *testing.T) {
 	ip := inner.CheapestParameterized[1]
 	filter := []*restrictInfo{{}}
 
-	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, false, filter) == nil {
+	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, false, filter) == nil {
 		t.Fatal("a non-unique join with a join filter must still get its cache")
 	}
-	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, true, nil) == nil {
+	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, true, nil) == nil {
 		t.Fatal("a unique join whose parameterization enforces every clause must still get its cache")
 	}
-	if p := nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, true, filter); p != nil {
+	if p := nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, true, filter); p != nil {
 		t.Fatal("a unique join with a join filter must get no Memoize (PG builds none)")
 	}
+}
+
+func testMemoizeKeys(t *testing.T, s *searchCtx, p *Path, outer RelSet) []memoizeKey {
+	t.Helper()
+	keys, _, ok := memoizeCacheKeys(s, p, outer, nil)
+	if !ok {
+		t.Fatal("no cache keys")
+	}
+	return keys
 }

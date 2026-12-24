@@ -67,6 +67,22 @@ REINDEX TABLE orders;      -- one table
 REINDEX DATABASE mydb;     -- everything, while connected to mydb
 ```
 
+## Unique indexes over calls of your own functions
+
+Older versions let duplicates into a unique index over an expression that calls
+a function made with `CREATE FUNCTION`, such as `CREATE UNIQUE INDEX ON t
+(norm(name))`: only `CREATE INDEX` itself and `ON CONFLICT` with that index as
+its target looked for them. An `INSERT` or `UPDATE` did not. This version checks
+every row. It does not look for old duplicates. This finds the indexes:
+
+```sql
+SELECT i.indrelid::regclass, i.indexrelid::regclass, pg_get_indexdef(i.indexrelid)
+FROM pg_index i WHERE i.indisunique AND i.indexrelid >= 16384 AND i.indkey::text ~ '\m0\M';
+```
+
+`REINDEX INDEX` of such an index fails with `could not create unique index` and
+names the key if there is a duplicate. Remove the duplicates, then repeat it.
+
 ## CHECK constraints
 
 Older versions let rows in that break a `CHECK` constraint, and wrote some
@@ -826,6 +842,70 @@ partition also lock the partitioned table, so other sessions see them after the 
 only. An index that an older version built while rows were being written can lack some:
 `REINDEX` it if in doubt.
 
+## Views, defaults and policies that depend on search_path
+
+A view, a column default, a constraint, an index expression, a policy or a trigger
+condition now keeps the tables, sequences and functions it was created with. Renaming them
+or their schema, or another `search_path`, changes nothing. Older versions looked the names
+up at each use, with the `search_path` of the user: whoever can create objects in a schema
+in front of the right one could make a view or policy use them. Objects made by an older
+version keep that behaviour until they are created again. The server does not do that
+itself, for it cannot know which `search_path` was meant. It lists them in its log at every
+start:
+
+```
+WARN objects made by an older version find relations and functions by the search_path of their reader ... database=5 count=2 objects="view v1; policy p on table d"
+```
+
+`database` is the OID in `pg_database`. To repair a database, connect to it as a superuser,
+set the `search_path` under which the objects were created, look at the definitions and
+create them again. In psql:
+
+```sql
+SET search_path = public;
+
+SELECT format('CREATE OR REPLACE VIEW %s AS %s', oid::regclass, pg_get_viewdef(oid))
+FROM pg_class WHERE relkind = 'v' AND oid >= 16384 ORDER BY oid \gexec
+
+SELECT format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT %s',
+              adrelid::regclass, attname, pg_get_expr(adbin, adrelid))
+FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum
+WHERE adrelid >= 16384 AND attgenerated = '' \gexec
+
+-- Policies: drop each of these and create it again with its names qualified.
+SELECT polname, polrelid::regclass, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)
+FROM pg_policy;
+```
+
+CHECK constraints, generated columns, indexes, triggers, materialized views and functions
+with default arguments have to be dropped and created again; or dump the database with
+`pg_dump` and restore it. Restart the server afterwards: the warning is gone when nothing is
+left. A view with `SELECT *` also has fixed columns now, as in PostgreSQL, and does not
+get those that its table gets later.
+
+An older version cannot use a directory in which this version has created such objects.
+
+## Functions outside of search_path
+
+Up to now a function could be called by its name alone when its schema was not in
+`search_path`. PostgreSQL does not find it, and neither does this version:
+
+```
+ERROR:  function g(integer) does not exist
+```
+
+Write the schema in the call, or set `search_path`, for the role, the database or in the
+function that makes the call (`ALTER FUNCTION ... SET search_path = ...`). Views, defaults and
+the other stored expressions keep working.
+
+These are the functions that are in neither `public` nor `pg_catalog`; look for calls of them
+in the application and in function bodies:
+
+```sql
+SELECT oid::regprocedure FROM pg_proc
+WHERE oid >= 16384 AND pronamespace NOT IN ('public'::regnamespace, 'pg_catalog'::regnamespace);
+```
+
 ## Statements that changed the object of another role
 
 `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE` and `CREATE OR REPLACE` for functions, procedures
@@ -865,5 +945,4 @@ FROM pg_conversion WHERE oid >= 16384 ORDER BY 1, 3, 2;
 
 Repair them with `ALTER ... OWNER TO`, and create a function again whose body you do not know.
 `ALTER FUNCTION f ...` without an argument list changed all functions of the name; it is now an
-error if there are several. A call without a schema still finds a function that is not in
-`search_path`.
+error if there are several.

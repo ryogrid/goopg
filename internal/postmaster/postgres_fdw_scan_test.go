@@ -69,16 +69,13 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
 	"an order by an expression that a view computes stays here": {
-		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`, `SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1`,
+		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`,
 	},
 	"a view with security_barrier is planned by itself": {`SELECT b FROM vbar WHERE a = 2`},
 	"goopg also plans the subquery by itself, and asks for its costs": {
 		`\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
 		`\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
 		`SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
-	},
-	"goopg has no Memoize above a foreign scan": {
-		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
 	},
 	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
 	"a scan that a false condition prevents is not started": {

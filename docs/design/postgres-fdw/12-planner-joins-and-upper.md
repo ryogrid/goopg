@@ -340,6 +340,10 @@ A sublink in FILTER (925) works like any expression, and EXPLAIN shows it below 
 
 ## 6. UPDATE and DELETE
 
+**Done** for UPDATE and DELETE (P16-11, P16-64): every target that a scan identifies has a `ModifyTree` (06 §6), a tree of one member for a plain table, and `changeTree.change` takes `ctid` and `tableoid`
+from the plan's rows. There is no separate node `ModifyTable`: the nodes `Update` and `Delete` keep their names and carry the tree. A query with FOR UPDATE semantics is planned, and the LockRows is taken away from its top.
+Only system catalogs and views with triggers still have the old loops. MERGE is P16-12. What follows is the state before, and the plan.
+
 Local `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not go through the join search. `planUpdate` (`planner.go:16787`) gives the executor a list of scans and one predicate;
 `updateWithFrom` (`executor/operators_storage.go:8199`) and `deleteWithUsing` (:8829) test every combination. Without FROM, sublinks in WHERE stay SubPlans. Consequences:
 
@@ -392,11 +396,20 @@ nullable side (`s.d IS NULL`), which stays above all joins and keeps such a stat
 
 Left: the last two rows; a sublink that reads only outer rows is a SubPlan, in PostgreSQL an InitPlan of the subquery.
 
+**Virtual generated columns (P16-46, done).** goopg stores them for local tables, and a condition read the stored value: it was estimated by statistics that PostgreSQL does not have, and a constant column was not folded. `expandVirtual` (`virtualcolumns.go`) puts the expression into WHERE and ON conditions when they are resolved, as `expand_virtual_generated_columns` does.
+- Where an outer join can replace the row by NULLs, the column stays unless its expression is strict for a column it reads; PostgreSQL has a PlaceHolderVar there, and the stored column is one. A condition with the whole row keeps the column too, since a NULL row is known by its columns.
+- Targets, GROUP BY, ORDER BY and RETURNING still read the column, so EXPLAIN shows its name there.
+- An index on an expression serves no condition in goopg yet, neither `a * 2 = 20` nor the virtual column that stands for it.
+
 A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
 The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
 the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go` tests it, and `subquerypushqual_ast.go` needs `contain_leaked_vars`. The present order is luck of the cost sort and must not be relied on.
 
 ## 8. Plans: joins, sorts, upper relations
+
+**Query order and merge joins (P16-18, first part done).** The keys that the query wants lose those that repeat an equivalence class (`pathkeyUsefulness.dropRedundant`, make_canonical_pathkey). A foreign relation or join gets them in its own columns (`searchCtx.queryPathkeysIn`, find_em_for_rel); a member that an outer join separates from the key does not count, and if the search does not know all keys (`queryPathkeysCut`) no sorted foreign path is offered. Semi and anti joins have merge paths, except the null aware anti join of NOT IN, and merge keys follow the query's order and direction (`selectOuterPathkeys`). Left: the merge join returns NULL keys last, so an order with NULLS FIRST above an outer or anti join sorts; no Merge Right Anti Join; an IN list that returns an expression is not made unique (`createUniquePath` takes columns only).
+
+**Derived tables below an outer join (open).** `expandDerivedPullups` takes only items of the FROM list and operands of inner joins. PostgreSQL pulls a simple subquery up below an outer join too, so entries 1383 and 1473 send one statement where goopg joins two foreign scans.
 
 **FULL joins (P16-10, done).** They took no part in the search: always a merge join or a nested loop, wide inputs, and `a FULL JOIN b ON a.a<b.id` returned rows where PostgreSQL has 0A000. Now a FULL join is a special join as any other
 (`JOIN_FULL` in `make_outerjoininfo`), its two sides are a problem of their own (`deconstruct_recurse`), and hash and merge paths are offered in both directions. 0A000 is raised when no path was found.
@@ -414,9 +427,10 @@ the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go
 
 Left: 3294 (name of a whole row in EXPLAIN), 3304 (partitionwise, document 13), 569 (a derived table inside a derived table below an outer join is not flattened).
 
-**Memoize.** `memoizeCacheKeys` (`joinpathsmemoize.go:353`) takes keys only from `IndexClauses`. `get_memoize_path` (joinpath.c:675) takes `ppi_clauses` and `lateral_vars` of any inner path. Change: keys from `paramClauses`
-of the path (foreign scans have them in `foreignparam.go`) and from the lateral references of a subquery. Keep PostgreSQL's refusals: SEMI and ANTI without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for
-lateral references. Entries: 681, scan "goopg has no Memoize above a foreign scan".
+**Memoize.** Done for every inner path that PostgreSQL caches (`get_memoize_path`, joinpath.c:675): index and bitmap scans, an Append of them, foreign scans, and LATERAL subqueries and functions. `memoizeCacheKeys` takes the keys from the parameterised conditions of the path and from the
+lateral references of the leaf. PostgreSQL's refusals are kept: SEMI and ANTI joins without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for lateral references and for operators that do not hash.
+A LATERAL item outside the join search gets its Memoize from `memoizeLaterals`, by cost. The probe of an index join stays fused with its cache (`InnerMemo`); every other inner side has a `memoizeScanOp`. The cache may use `work_mem * hash_mem_multiplier`, as the planner counts.
+Differences: a LATERAL subquery with a volatile function is not cached (PostgreSQL looks for volatile functions in the `reltarget` of the leaf, which has only the columns of the subquery, and so runs the function once per key), and EXPLAIN ANALYZE has no "Memory Usage".
 
 **Parameters of an outer relation.** A parameterised path for a *join* relation does not exist for foreign tables, nor for subqueries whose body reads the outer relation below an outer join (1100, 4051).
 `get_joinrel_parampathinfo` (relnode.c) and `reparameterize_path` for appends. The wrapper's part is there: `GetForeignJoinPaths` gets the required outer relations in the `FdwRelContext`; `foreignparam.go` calls it as for base relations. Size M.
@@ -565,7 +579,7 @@ PostgreSQL 18.3 returns the *constants* of a source subquery in WHEN NOT MATCHED
 | P16-45 | done: user-defined operators as merge and hash clauses; members of built-in operator families (§8) | P16-10 | M | `operator_call.go`, `joinpaths.go`, `operators_ddl.go` | `TestPort_JoinableOperators`; regress `equivclass` |
 | P16-13 | Constants, gates on outer rows, HAVING (§7) | P16-4 | M | `pseudoconstant_gate.go`, `havingtowhere.go`, `foreignclause.go`, `joinsearchseam.go` | 696; join "a constant is not carried over", "checks the condition on the outer row above"; upper "keeps a condition on an InitPlan" |
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
-| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
+| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7). Memoize is done; parameterised joins are not |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
 | P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |

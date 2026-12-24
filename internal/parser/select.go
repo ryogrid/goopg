@@ -378,18 +378,21 @@ func RewriteIndirectionStarTargets(s *SelectStmt, onAggregate func(pos int) erro
 		}
 		alias := fmt.Sprintf("__irs_%d", i)
 		rv := RangeVar{
+			pos:      fc.pos,
+			Schema:   fc.Name.Schema,
 			Alias:    alias,
 			OfTarget: true,
 			TableFunc: &TableFuncRef{
-				Name: fc.Name.String(),
-				Args: fc.Args,
+				pos:  fc.pos,
+				Name: fc.Name.Name,
+				Args: fc.Args, ArgNames: fc.ArgNames, Variadic: fc.ExplicitArray(),
 			},
 		}
 		s.From = append(s.From, rv)
 		if len(s.FromExprs) > 0 {
 			s.FromExprs = append(s.FromExprs, FromExpr{Base: rv})
 		}
-		s.Targets[i].Expr = &StarExpr{Table: alias}
+		s.Targets[i].Expr = &StarExpr{pos: is.pos, Table: alias}
 	}
 	return nil
 }
@@ -436,7 +439,9 @@ func isParserAggregateName(name string) bool {
 		"bool_and", "bool_or", "every",
 		"bit_and", "bit_or", "bit_xor",
 		"string_agg", "array_agg", "json_agg", "jsonb_agg",
-		"json_object_agg", "jsonb_object_agg",
+		"json_agg_strict", "jsonb_agg_strict",
+		"json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
+		"jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict",
 		"xmlagg", "any_value",
 		"percentile_cont", "percentile_disc", "mode",
 		// Hypothetical-set aggregates. These are also window functions (rank, etc.),

@@ -3,6 +3,7 @@ package optimizer
 import (
 	"maps"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -20,7 +21,11 @@ type appendMember struct {
 	targets []Expr // per column of the appendrel, over the output of the scan
 	schema  Schema
 	from    int // baseOffset of the scan's relation
+	at      []int // the coordinates of the targets, if they are not one after the other
 }
+
+// maxMemberColumns is more columns than a scan has (MaxTupleAttributeNumber).
+const maxMemberColumns = 2048
 
 // splitAppendMember takes the projections off member. Without a translation for
 // every column the member is a relation that only its own plan can read.
@@ -150,8 +155,11 @@ func (s *searchCtx) memberRel(parent *RelOptInfo, member Node, restrict *Filter,
 		for _, r := range s.levelRels(1) {
 			scan.baseOffset = max(scan.baseOffset, r.baseOffset+r.NCols)
 		}
+		// Members of two relations can be joined where their server is.
+		scan.baseOffset += bits.TrailingZeros32(uint32(parent.Relids)) * maxMemberColumns
 	}
 	m.from = scan.baseOffset
+	rel.memberScan, rel.memberOf = scan, m
 	pathlist := func() error {
 		s.addLocalMemberPaths(parent, scan, base, m, pinfo)
 		return nil
@@ -291,7 +299,7 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	back := map[Expr]Expr{}
 	for _, pk := range s.queryPathkeys {
 		e, ok := m.toMember(pk.Expr, parent.baseOffset)
-		if !ok {
+		if !ok || s.queryPathkeysCut {
 			c.QueryPathkeys = nil
 			break
 		}
@@ -378,7 +386,11 @@ func createAppendMemberPlan(p *Path) (Node, outputLayout) {
 		}
 		pr.Targets = append(pr.Targets, e)
 		pr.schema = append(pr.schema, p.member.schema[i])
-		have = append(have, p.Rel.baseOffset+i)
+		at := p.Rel.baseOffset + i
+		if p.member.at != nil {
+			at = p.member.at[i]
+		}
+		have = append(have, at)
 	}
 	return pr, have
 }

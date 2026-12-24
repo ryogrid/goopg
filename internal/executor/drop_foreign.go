@@ -18,6 +18,7 @@ import (
 // dropObject is an object to delete, and how to find what depends on it.
 type dropObject struct {
 	class, oid uint32
+	sub        int    // objsubid
 	desc       string // getObjectDescription
 	auto       bool   // goes with what it depends on, unreported (a partition)
 	deps       func() []*dropObject
@@ -28,25 +29,28 @@ type dropTarget struct{ obj, dependee *dropObject }
 
 // compareDropObjects is object_address_comparator: newest first.
 func compareDropObjects(x, y *dropObject) int {
-	return cmp.Or(cmp.Compare(y.oid, x.oid), cmp.Compare(x.class, y.class))
+	return cmp.Or(cmp.Compare(y.oid, x.oid), cmp.Compare(x.class, y.class), cmp.Compare(x.sub, y.sub))
 }
 
 // planDrop is findDependentObjects for every root: what is to be deleted, in
 // that order, dependents first. owner finds the extension an object belongs
 // to: it goes in the object's place, or the object cannot be a root.
 func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
-	type address struct{ class, oid uint32 }
+	type address struct {
+		class, oid uint32
+		sub        int
+	}
 	seen := map[address]*dropObject{}
 	var list []dropTarget
 	var failure error
 	var visit func(obj, dependee *dropObject)
 	visit = func(obj, dependee *dropObject) {
-		a := address{obj.class, obj.oid}
+		a := address{obj.class, obj.oid, obj.sub}
 		if prior := seen[a]; prior != nil {
 			prior.auto = prior.auto || obj.auto
 			return
 		}
-		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid}] == nil {
+		if ext := owner(obj); ext != nil && seen[address{class: ext.class, oid: ext.oid}] == nil {
 			switch {
 			case dependee != nil:
 				visit(ext, dependee)
@@ -76,7 +80,7 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 func dropReport(list []dropTarget, roots []*dropObject, cascade bool) []string {
 	var lines []string
 	for _, t := range slices.Backward(list) {
-		if t.obj.auto || slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == t.obj.class && r.oid == t.obj.oid }) {
+		if t.obj.auto || slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == t.obj.class && r.oid == t.obj.oid && r.sub == t.obj.sub }) {
 			continue
 		}
 		if cascade {
@@ -231,10 +235,11 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				views = viewsDependingOnView(d.im, name, d.dbOid)
 			}
 			for _, vn := range append(views, matViewsDependingOnRelation(d.im, name, d.dbOid)...) {
-				if v, ok := d.im.LookupTable(catalog.ExplicitName(vn.Schema, vn.Name), d.dbOid); ok && v.Temp == tbl.Temp {
+				if v, ok := d.im.LookupTable(catalog.ExplicitName(vn.Schema, vn.Name), d.dbOid); ok {
 					out = append(out, d.dropTableObject(o, v))
 				}
 			}
+			out = append(out, d.storedUses(o, tbl.OID)...)
 			for _, r := range functionsDependingOnTable(d.im, d.dbOid, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
@@ -252,14 +257,21 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + routineDependencyDesc(r),
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r),
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
 					out = append(out, d.dropWrapperObject(o, f))
 				}
 			}
-			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
+			deps := functionsDependingOnRoutineOID(d.im, r.OID)
+			for _, f := range d.im.Routines().List() {
+				if f.OID != r.OID && f.DBOid == d.dbOid && !slices.Contains(deps, f) &&
+					slices.ContainsFunc(f.ArgDefaults, func(e string) bool { return expressionNames(r.OID, e) }) {
+					deps = append(deps, f)
+				}
+			}
+			for _, dep := range deps {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
 			for _, c := range d.im.ListCasts(d.dbOid) {
@@ -268,6 +280,12 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 						drop: func() error { return dropCast(d.ctx, d.im, c) }})
 				}
 			}
+			for _, v := range d.im.UserRelations(d.dbOid) {
+				if v.View != nil && viewCalls(v, r.OID) {
+					out = append(out, d.dropTableObject(o, v))
+				}
+			}
+			out = append(out, d.storedUses(o, r.OID)...)
 			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
@@ -279,21 +297,27 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 		}}
 }
 
-// dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger or a cast calls. The function itself is left to the caller.
-func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
+// viewCalls reports whether the query of v calls the function oid.
+func viewCalls(v *catalog.Table, oid uint32) bool {
+	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
+		got, ok := catalog.StoredOID(r.Schema)
+		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef)
+	})
+}
+
+// dropRoutineDependents is the part of DROP FUNCTION for what needs the
+// function: wrappers, triggers, views, stored expressions and other functions.
+// The function itself is left to the caller.
+func (o *ddlOp) dropRoutineDependents(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil
 	}
 	fn := d.dropFunctionObject(o, r)
-	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { 
-		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != pgCastClassOID
-	})
-	if len(wrappers) == 0 {
+	if len(fn.deps()) == 0 {
 		return nil
 	}
-	fn.deps, fn.drop = func() []*dropObject { return wrappers }, nil
+	fn.drop = nil
 	return o.performDeletions([]*dropObject{fn}, behavior)
 }
 

@@ -167,7 +167,8 @@ type joinlistProblem struct {
 	// querypathkeys.go) to `searchCtx`. It is a property of the STATEMENT,
 	// so every sub-problem of one statement shares it — the same rule
 	// neededCols follows.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool
 	// groupPathkeys / distinctPathkeys carry `root->group_pathkeys` and
 	// `distinct_pathkeys` the same way (M0146-0223).
 	groupPathkeys    []PathKey
@@ -225,6 +226,8 @@ type joinlistRel struct {
 	// that is the slice's gate. nil for a leaf item, which has no searched
 	// rel of its own.
 	rel *RelOptInfo
+	// partition makes the partitioning of rel for the enclosing problem.
+	partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
 	// lo, hi is the half-open range of FROM items this rel covers. Contiguity
 	// is an invariant, checked where it is established.
 	lo, hi int
@@ -651,8 +654,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
 			s.findRel(RelSet(1) << uint(i)).foreign = it.rel.foreign
 		}
+		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
-	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
+	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
 		return joinlistRel{}, err
 	}
@@ -712,7 +716,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	}
 	// C-07: `root->query_pathkeys`, published beside the clause list because
 	// `hasUsefulPathkeys` reads both.
-	s.queryPathkeys = prob.queryPathkeys
+	s.queryPathkeys, s.queryPathkeysCut = prob.queryPathkeys, prob.queryPathkeysCut
+	if lo == 0 && hi == len(prob.bindings) {
+		s.queryPathkeys = s.pathkeyUsefulnessFor(RelSet(1)<<uint(s.nrels) - 1).dropRedundant(s.queryPathkeys)
+	}
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan
 	// leaves, now that the clause list and query pathkeys it reads exist.
@@ -871,6 +878,8 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				if qual == "" && id.table != nil {
 					qual = id.table.Name
 				}
+			} else if so, _ := appendRelLeafNode(scans[i]); so != nil && setOpExpandsTableHierarchy(so) {
+				qual = so.AppendRelName // childNeededColumns has the same name
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
 				// Either set can hold a name for the sake of another relation,
@@ -890,6 +899,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0148: the sub-problem's ordered runner-up paths, rebuilt on
 	// demand by the enclosing problem (baseRelInfo.subproblemAlts).
 	alts := func() []Node { return subproblemAltTrees(p, node, base, width, fill) }
+	var partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
+	if len(items) > 1 && p.Rel != nil && p.Rel.part != nil {
+		partition = p.Rel.part.asItem(s, p.Rel, func(m *Path) Node { return buildSubproblemAltTree(m, base, width, fill) })
+	}
 	return joinlistRel{
 		// The hole-filler licenses a PADDED boundary slot for exactly the
 		// coordinates a narrowed leaf legitimately dropped. Take2 P4-01
@@ -910,6 +923,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		// this boundary performs (file header; ledgered).
 		binding: rangeBinding{offset: base},
 		info:    baseRelInfo{bindingIdx: -1, sourceIdx: -1, subproblemAlts: alts, subproblemBaseRows: baseRows, subproblemBaseVars: baseVars},
+		partition: partition,
 		lo:      lo,
 		hi:      hi,
 		// R21 slice 1: the chosen path's parent rel — the search's own

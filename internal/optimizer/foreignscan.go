@@ -42,6 +42,11 @@ type ForeignScan struct {
 	// an expression directly above the scan reads.
 	CtidColumn bool
 	NeedCtid   bool
+	// MarkCtid asks the server for the ctid too, which nothing reads: the row mark
+	// of an inheritance parent on this server has it for all its members.
+	MarkCtid bool
+	// foreignRoot says that the root of its inheritance tree is a foreign table.
+	foreignRoot bool
 	// TableoidColumn says that the output has a column tableoid, the last one.
 	TableoidColumn bool
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
@@ -105,11 +110,15 @@ type ForeignScan struct {
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
-	// joinsHere keeps the joins of such a table on this side.
-	joinsHere bool
+	// tree is set if it is a member of the target, and ownNeed is what the
+	// statement reads of the members before it changes them.
+	tree    *ModifyTree
+	ownNeed *foreignNeed
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// parentName is the name of that parent in the query.
+	parentName string
 	// barrier keeps the conditions of a query apart from those of the view the
 	// scan is in (security_barrier).
 	barrier bool
@@ -194,6 +203,9 @@ func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *r
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
+		if fs.parentName = strings.ToLower(rv.Alias); fs.parentName == "" {
+			fs.parentName = strings.ToLower(rv.Name)
+		}
 		if st := planStateOf(cat); st != nil && len(st.lock.clauses) > 0 {
 			name := rv.Alias
 			if name == "" {
@@ -214,7 +226,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
 	restoreScope := hideStatementScope(cat)
-	restoreUsage := ignoreSchemaUsage(cat)
+	restoreUsage, restoreWatch := ignoreSchemaUsage(cat), pauseWatch(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = 0, false
@@ -225,6 +237,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
 		restoreScope()
 		restoreUsage()
+		restoreWatch()
 	}
 }
 

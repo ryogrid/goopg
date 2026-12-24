@@ -1,0 +1,204 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1v s2u s1c s2r
+step s1v: UPDATE p1 SET v = v || '-1' WHERE id = 1; UPDATE p3 SET v = v || '-1' WHERE id = 21;
+step s2u: UPDATE p SET v = p.v || d.w FROM d WHERE d.k = p.k AND d.k < 3 RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+id|k|v     |k|w  
+--+-+------+-+---
+ 1|1|a-1one|1|one
+ 2|2|btwo  |2|two
+11|1|cone  |1|one
+12|2|dtwo  |2|two
+21|1|e-1one|1|one
+22|2|ftwo  |2|two
+(6 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v     
+--------+--+-+------
+p1      | 1|1|a-1one
+p1      | 2|2|btwo  
+p2      |11|1|cone  
+p2      |12|2|dtwo  
+p3      |21|1|e-1one
+p3      |22|2|ftwo  
+(6 rows)
+
+
+starting permutation: s1k s2u s1c s2r
+step s1k: UPDATE p1 SET k = 2 WHERE id = 1; UPDATE p3 SET k = 9 WHERE id = 21;
+step s2u: UPDATE p SET v = p.v || d.w FROM d WHERE d.k = p.k AND d.k < 3 RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+id|k|v   |k|w  
+--+-+----+-+---
+ 2|2|btwo|2|two
+11|1|cone|1|one
+12|2|dtwo|2|two
+22|2|ftwo|2|two
+(4 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v   
+--------+--+-+----
+p1      | 1|2|a   
+p1      | 2|2|btwo
+p2      |11|1|cone
+p2      |12|2|dtwo
+p3      |21|9|e   
+p3      |22|2|ftwo
+(6 rows)
+
+
+starting permutation: s1d s2u s1c s2r
+step s1d: DELETE FROM p1 WHERE id = 1;
+step s2u: UPDATE p SET v = p.v || d.w FROM d WHERE d.k = p.k AND d.k < 3 RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+id|k|v   |k|w  
+--+-+----+-+---
+ 2|2|btwo|2|two
+11|1|cone|1|one
+12|2|dtwo|2|two
+21|1|eone|1|one
+22|2|ftwo|2|two
+(5 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v   
+--------+--+-+----
+p1      | 2|2|btwo
+p2      |11|1|cone
+p2      |12|2|dtwo
+p3      |21|1|eone
+p3      |22|2|ftwo
+(5 rows)
+
+
+starting permutation: s1m s2u s1c s2r
+step s1m: UPDATE p SET id = 23 WHERE id = 1;
+step s2u: UPDATE p SET v = p.v || d.w FROM d WHERE d.k = p.k AND d.k < 3 RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2u: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v
+--------+--+-+-
+p1      | 2|2|b
+p2      |11|1|c
+p2      |12|2|d
+p3      |21|1|e
+p3      |22|2|f
+p3      |23|1|a
+(6 rows)
+
+
+starting permutation: s1v s2o s1c s2r
+step s1v: UPDATE p1 SET v = v || '-1' WHERE id = 1; UPDATE p3 SET v = v || '-1' WHERE id = 21;
+step s2o: UPDATE p SET v = v || '-2' WHERE k = 1 RETURNING tableoid::regclass, old.v, new.v; <waiting ...>
+step s1c: COMMIT;
+step s2o: <... completed>
+tableoid|v  |v    
+--------+---+-----
+p1      |a-1|a-1-2
+p2      |c  |c-2  
+p3      |e-1|e-1-2
+(3 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v    
+--------+--+-+-----
+p1      | 1|1|a-1-2
+p1      | 2|2|b    
+p2      |11|1|c-2  
+p2      |12|2|d    
+p3      |21|1|e-1-2
+p3      |22|2|f    
+(6 rows)
+
+
+starting permutation: s1k s2o s1c s2r
+step s1k: UPDATE p1 SET k = 2 WHERE id = 1; UPDATE p3 SET k = 9 WHERE id = 21;
+step s2o: UPDATE p SET v = v || '-2' WHERE k = 1 RETURNING tableoid::regclass, old.v, new.v; <waiting ...>
+step s1c: COMMIT;
+step s2o: <... completed>
+tableoid|v|v  
+--------+-+---
+p2      |c|c-2
+(1 row)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v  
+--------+--+-+---
+p1      | 1|2|a  
+p1      | 2|2|b  
+p2      |11|1|c-2
+p2      |12|2|d  
+p3      |21|9|e  
+p3      |22|2|f  
+(6 rows)
+
+
+starting permutation: s1v s2d s1c s2r
+step s1v: UPDATE p1 SET v = v || '-1' WHERE id = 1; UPDATE p3 SET v = v || '-1' WHERE id = 21;
+step s2d: DELETE FROM p USING d WHERE d.k = p.k AND d.w = 'one' RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2d: <... completed>
+id|k|v  |k|w  
+--+-+---+-+---
+ 1|1|a-1|1|one
+11|1|c  |1|one
+21|1|e-1|1|one
+(3 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v
+--------+--+-+-
+p1      | 2|2|b
+p2      |12|2|d
+p3      |22|2|f
+(3 rows)
+
+
+starting permutation: s1k s2d s1c s2r
+step s1k: UPDATE p1 SET k = 2 WHERE id = 1; UPDATE p3 SET k = 9 WHERE id = 21;
+step s2d: DELETE FROM p USING d WHERE d.k = p.k AND d.w = 'one' RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2d: <... completed>
+id|k|v|k|w  
+--+-+-+-+---
+11|1|c|1|one
+(1 row)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v
+--------+--+-+-
+p1      | 1|2|a
+p1      | 2|2|b
+p2      |12|2|d
+p3      |21|9|e
+p3      |22|2|f
+(5 rows)
+
+
+starting permutation: s1d s2d s1c s2r
+step s1d: DELETE FROM p1 WHERE id = 1;
+step s2d: DELETE FROM p USING d WHERE d.k = p.k AND d.w = 'one' RETURNING p.*, d.*; <waiting ...>
+step s1c: COMMIT;
+step s2d: <... completed>
+id|k|v|k|w  
+--+-+-+-+---
+11|1|c|1|one
+21|1|e|1|one
+(2 rows)
+
+step s2r: SELECT tableoid::regclass, * FROM p ORDER BY id, v;
+tableoid|id|k|v
+--------+--+-+-
+p1      | 2|2|b
+p2      |12|2|d
+p3      |22|2|f
+(3 rows)
+

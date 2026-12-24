@@ -140,7 +140,7 @@ func memberIsFixed(e Expr, outerRefs bool) (Expr, Expr, columnIdent) {
 			return side[0], side[1], id
 		}
 		o, isOuter := side[1].(*OuterColumnRef)
-		if cr, isCol := side[0].(*ColumnRef); isCol && isOuter && outerRefs && cr.Type.Name == o.Type.Name && cr.Type.IsArray == o.Type.IsArray {
+		if cr, isCol := side[0].(*ColumnRef); isCol && isOuter && outerRefs && commonTypeCanonical(cr.Type.Name) == commonTypeCanonical(o.Type.Name) && cr.Type.IsArray == o.Type.IsArray {
 			return cr, o, id
 		}
 	}

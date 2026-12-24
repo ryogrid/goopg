@@ -234,6 +234,9 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		if lr, ok := n.(*LockRows); ok {
 			locked = append(locked, lr)
 		}
+		if t := modifyTreeAt(n); t != nil {
+			locked = append(locked, t.lock)
+		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
 				if par == nil || par.RTID == 0 || parentsDone[par] {
@@ -261,7 +264,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		f.SetInt(int64(nw))
 	})
 	for _, lr := range locked {
-		members := map[int32]int32{}
+		members, rowTypes := map[int32]int32{}, map[int32]string{}
 		for id, parent := range lr.members {
 			nw, ok := remap[id]
 			if !ok {
@@ -270,8 +273,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			if members[nw] = remap[parent]; members[nw] == 0 {
 				members[nw] = -parent // no Append is left of it
 			}
+			if name := lr.rowTypes[id]; name != "" {
+				rowTypes[nw] = name
+			}
 		}
-		lr.members = members
+		lr.members, lr.rowTypes = members, rowTypes
 	}
 }
 

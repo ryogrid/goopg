@@ -313,37 +313,31 @@ func (r *foreignRouter) foreignLeafFor(row Row) (*catalog.Table, error) {
 // foreignParts is what the operators for local tables keep for the foreign
 // members of their target. It is empty if there are none.
 type foreignParts struct {
-	tree  *foreignTree
+	tree  *changeTree
 	route *foreignRouter
 
 	// retFrom is the member that the next row for RETURNING is from, for
 	// tableoid.
 	retFrom *catalog.Table
-	retOf   map[uint32][]optimizer.Expr
+	// retOldFrom is the partition that this row was moved from, if it was.
+	retOldFrom *catalog.Table
+	retOf      map[[2]uint32][]optimizer.Expr
 }
 
-// begin reads the rows of the foreign members, and prepares for moving rows to
-// foreign partitions.
-func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) error {
-	if plan.Tree == nil {
-		return nil
+// begin prepares for moving rows to foreign partitions.
+func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) {
+	if plan.Table.PartitionMethod == "" {
+		return
 	}
-	if plan.Table.PartitionMethod != "" {
-		p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual)
-		if p.route != nil {
-			p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
-		}
+	if p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual); p.route != nil {
+		p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
 	}
-	return p.tree.read()
 }
 
 // reach is called before a row of the local member tbl is changed.
-func (p *foreignParts) reach(tbl *catalog.Table, ret *returned) error {
+func (p *foreignParts) reach(tbl *catalog.Table) error {
 	if p.tree == nil {
 		return nil
-	}
-	if err := p.tree.reach(tbl, ret); err != nil {
-		return err
 	}
 	p.retFrom = tbl
 	if len(tbl.Triggers) > 0 {
@@ -352,13 +346,13 @@ func (p *foreignParts) reach(tbl *catalog.Table, ret *returned) error {
 	return nil
 }
 
-// end makes the changes that are left, and returns how many rows were changed on
-// servers.
-func (p *foreignParts) end(ret *returned) (int64, error) {
+// end returns how many rows were changed on servers besides those that the
+// statement knows of.
+func (p *foreignParts) end() (int64, error) {
 	if p.tree == nil {
 		return 0, nil
 	}
-	n, err := p.tree.finish(ret)
+	n, err := p.tree.finish()
 	if err != nil {
 		return 0, err
 	}
@@ -382,16 +376,23 @@ func (p *foreignParts) destination(row Row) (*catalog.Table, error) {
 // returningOf is the RETURNING list for a row of retFrom: the plan has the
 // parent for tableoid.
 func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr) []optimizer.Expr {
-	if p.retFrom == nil || p.retFrom.OID == parent.OID {
+	if p.retFrom == nil {
 		return exprs
 	}
-	out, ok := p.retOf[p.retFrom.OID]
+	of := [2]uint32{p.retFrom.OID, p.retFrom.OID}
+	if p.retOldFrom != nil {
+		of[1] = p.retOldFrom.OID
+	}
+	if of[0] == parent.OID && of[1] == parent.OID {
+		return exprs
+	}
+	out, ok := p.retOf[of]
 	if !ok {
-		out = optimizer.RetargetTableOid(exprs, parent.OID, p.retFrom.OID)
+		out = optimizer.RetargetTableOid(exprs, parent.OID, of[0], of[1])
 		if p.retOf == nil {
-			p.retOf = map[uint32][]optimizer.Expr{}
+			p.retOf = map[[2]uint32][]optimizer.Expr{}
 		}
-		p.retOf[p.retFrom.OID] = out
+		p.retOf[of] = out
 	}
 	return out
 }

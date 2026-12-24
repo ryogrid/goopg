@@ -336,6 +336,8 @@ PostgreSQL (since 14) plans the source once: an Append over the target's members
 `ctid` or the wrapper's row identity as junk columns (`add_row_identity_var`, `distribute_row_identity_vars`, appendinfo.c); one ModifyTable
 picks the result relation by `tableoid` (`ExecModifyTable`, `ExecLookupResultRelByOid`).
 
+**Done** (06 §6, 12 §6): one plan, one loop, rows given to the members by `tableoid`, for local trees and those with foreign members. What follows is the state before, and the plan.
+
 goopg has three designs: loops for local targets, `planForeignChange` for a foreign one, and `ModifyTree` (06 §6), which plans each foreign
 member on its own and runs the loop for the local ones. That is why "other tables are read once for each foreign member", why the join is not in EXPLAIN,
 why 15 upstream lines have the reason `inherit`, and why local joins are quadratic.
@@ -416,8 +418,16 @@ relations, so that joins of joins, and grouping above, find children. Change:
 8. FOR UPDATE: done with P14-7b. The rows have `tableoid` and `ctid` as junk columns (`preprocess_rowmarks`, `expand_single_inheritance_child`), so LockRows takes the
    same plans as other queries. `KeepAppendRelsWhole` remains for UPDATE, DELETE and MERGE.
 
-`EnablePartitionwiseJoin` defaults to true (`plannersettings.go:299`), although PostgreSQL's default is off and `SHOW` says off. Statements of the
-server read the setting, so this matters only for planning without a session. Set it to false with P17-11.
+Built in P17-11 (`partitionedrel.go`, `partitionedforeign.go`): `relPartition` with the members, key expressions and nullable key expressions of a relation or join; inner, outer, semi
+and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`); children that are joined on their server. Two things follow PostgreSQL that are easily missed: an
+Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
+is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
+
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
+conditions are not sent; different bounds (5); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+
+`enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
+while `pg_settings` said off. Planning without a session has them off too.
 
 ## 9. Partitionwise aggregation
 

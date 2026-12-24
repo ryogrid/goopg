@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -298,6 +299,15 @@ func EstimateRows(n Node) int64 {
 			return r
 		}
 		return bitmapHeapScanRows(x)
+	case *TidScan:
+		if r, ok := stampedUpperRows(&x.PlanCost); ok {
+			return r
+		}
+		if x.CurrentOf != "" {
+			return 1
+		}
+		all := &SeqScan{Table: x.Table}
+		return scaleByFloat(seqScanRows(all), clauseSelectivity(x.TidQual(), all))
 	case *NestedLoopIndexJoin:
 		// M0146-0009k: as *Join — the searched size wins.
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
@@ -2444,7 +2454,7 @@ func groupVarSourceNode(idx int, child Node, depth int) Node {
 		return nil
 	}
 	switch x := child.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return nil
 	case *Filter:
 		return groupVarSourceNode(idx, x.Child, depth+1)
@@ -2541,6 +2551,8 @@ func setOpExpandsTableHierarchy(so *SetOp) bool {
 		case *IndexOnlyScan:
 			tbl = sc.Table
 		case *BitmapHeapScan:
+			tbl = sc.Table
+		case *TidScan:
 			tbl = sc.Table
 		case *ForeignScan:
 			tbl = sc.Table
@@ -2668,6 +2680,23 @@ func indexProbeHasOuterRef(is *IndexScan) bool {
 	return exprHasOuterRef(is.Key) || exprHasOuterRefList(is.Keys) || exprHasOuterRefList(is.RangePrefix)
 }
 
+// bitmapProbeHasOuterRef is indexProbeHasOuterRef for the indexes of a bitmap.
+func bitmapProbeHasOuterRef(n Node) bool {
+	var inputs []Node
+	switch x := n.(type) {
+	case *BitmapIndexScan:
+		return exprHasOuterRef(x.Key) || exprHasOuterRef(x.LowKey) || exprHasOuterRef(x.HighKey) ||
+			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(x.SAOPKeys)
+	case *BitmapAnd:
+		inputs = x.Inputs
+	case *BitmapOr:
+		inputs = x.Inputs
+	default:
+		return true
+	}
+	return slices.ContainsFunc(inputs, bitmapProbeHasOuterRef)
+}
+
 func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 	if n == nil {
 		return 0, false, false
@@ -2687,6 +2716,9 @@ func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 		// collapsed the grouping estimate 3911 -> 60).
 		if ios, ok := n.(*IndexOnlyScan); ok && ios != nil &&
 			(exprHasOuterRef(ios.Key) || exprHasOuterRefList(ios.Keys)) {
+			return 0, false, false
+		}
+		if bhs, ok := n.(*BitmapHeapScan); ok && bitmapProbeHasOuterRef(bhs.Outer) {
 			return 0, false, false
 		}
 		return float64(EstimateRows(n)), true, false

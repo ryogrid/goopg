@@ -117,6 +117,8 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
+	// Old says that it is old.tableoid, that of a row's partition before it moved.
+	Old bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -864,6 +866,9 @@ type RowExpr struct {
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
+	// FieldNames are the names of the fields of a whole-row reference, for jsonRow.
+	// Expressions that are made of this one do not keep them.
+	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
 	// Whole says that the row is one value, a relation's row, and not a row
@@ -984,6 +989,8 @@ type SeqScan struct {
 	// parallel-scan claiming) keeps working unchanged. EXPLAIN renders
 	// "Sample Scan on t" instead of "Seq Scan on t" when it is set.
 	TableSample *TableSampleSpec
+	// CurrentOf is Update.CurrentOf, for EXPLAIN: the scan reads one row.
+	CurrentOf string
 	// EstRelRows is the relation-size fallback's row estimate for Table,
 	// stamped once at plan-build time and 0 when it did not apply (the
 	// relation is ANALYZEd, or no live block count was available).
@@ -1164,9 +1171,8 @@ type IndexScan struct {
 	// column after the array (M0148-0001c3a4 (b)/(c)); the elements descend
 	// sorted and de-duplicated in index order. A node carrying SAOPKeys is never promoted to IndexOnlyScan
 	// (tryPromoteIndexOnlyScan declines: the IOS operator has no
-	// multi-descent) and DML falls back to its SeqScan+predicate path
-	// (updateViaIndex requires Key; indexScanPredicate rebuilds the IN
-	// qual for the fallback).
+	// multi-descent). DML of a target without a ModifyTree reads the
+	// table with the qual that indexScanPredicate rebuilds.
 	SAOPKeys []Expr
 	// SAOPOp is the array's operator: OpUnknown for `= ANY`, or an
 	// inequality (`col < ANY (…)`) — one range up to the extreme element
@@ -1346,7 +1352,9 @@ type NestedLoopIndexJoin struct {
 	// insertion gate requires ANALYZE stats, which are in-memory and
 	// restart-lost).
 	InnerMemo *Memoize
-	marks     []int // as those of a Join
+	// InnerUnique is that of a Join.
+	InnerUnique bool
+	marks       []int // as those of a Join
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1392,8 +1400,8 @@ func (n *NestedLoopIndexJoin) Output() Schema { return n.schema }
 // KeyExprs are the probe-key expressions (they reference OUTER columns
 // and are evaluated against the bound outer slot — the same expressions
 // the aliased Child probe — an *IndexScan or, since M0146-0005bq, an
-// *IndexOnlyScan — consumes as Key/Keys). SingleRow marks a
-// provably-unique probe (entries complete after the first row, PG's
+// *IndexOnlyScan — consumes as Key/Keys). SingleRow marks
+// the inner side of an InnerUnique join (entries complete after the first row, PG's
 // `singlerow`). EstEntries is the planner's cache-population estimate
 // for initial sizing (cost_memoize_rescan analog); the executor clamps
 // by the runtime memory budget.
@@ -1408,6 +1416,10 @@ type Memoize struct {
 	KeyExprs   []Expr
 	SingleRow  bool
 	EstEntries int64
+	// Binary asks for keys that are the same and not only equal, because the child
+	// may tell equal values apart. Only a Memoize below a lateral join has it, whose
+	// keys are OuterColumnRefs of level 1.
+	Binary bool
 }
 
 func (n *Memoize) Pos() int       { return n.pos }
@@ -1670,6 +1682,10 @@ type Join struct {
 	Left      Node
 	Right     Node
 	Predicate Expr
+	// InnerUnique is Join.inner_unique: at most one row of the inner side
+	// satisfies Predicate for an outer row, so the executor reads no further
+	// after the first.
+	InnerUnique bool
 
 	// ParallelAware is PG's `Plan.parallel_aware` for this node: the join
 	// participates in parallelism itself rather than merely sitting under a
@@ -2335,6 +2351,9 @@ type Filter struct {
 	// (applyJoinTreePosMap, remapPosMapAfterRewrite), which
 	// assume cumulative coordinates.
 	LeafLocal bool
+	// onQual marks the ON conditions of an outer join that planFromItem has put on
+	// the scan of the nullable relation.
+	onQual bool
 	// PushedBelow lists the conjuncts of Predicate that a qual-placement
 	// pass DUPLICATED onto a descendant node — `pushInnerJoinInputQuals`
 	// and `pushResidualQualsIntoMHJTables` both copy a single-relation
@@ -3412,8 +3431,12 @@ type LockRows struct {
 	Recheck bool
 
 	// members has the RTID of the inheritance parent for those of the scans of
-	// its members, for EXPLAIN.
-	members map[int32]int32
+	// its members, for EXPLAIN. rowTypes has the name of the partitioned table for
+	// the scans of its partitions, tree the target of the UPDATE or DELETE that
+	// the plan is for.
+	members  map[int32]int32
+	rowTypes map[int32]string
+	tree     *ModifyTree
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -3533,11 +3556,12 @@ type OnConflictPlan struct {
 // combined row. The FromSchema field holds the concatenated schema
 // of all FROM tables so the executor can allocate the right row size.
 type Update struct {
-	planPermissions
+	InitPlanCharge
 	pos             int
 	Table           *catalog.Table
 	Child           Node
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
@@ -3562,10 +3586,9 @@ type Update struct {
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
 
-	// Tree is set if there are foreign tables below Table, and Members are the
-	// nodes that change them.
-	Tree    *ModifyTree
-	Members []Node
+	// Tree is set if there are foreign tables below Table. Child computes the new
+	// values then, and Set only says which columns have one.
+	Tree *ModifyTree
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3574,11 +3597,12 @@ func (n *Update) Output() Schema { return n.ReturningSchema }
 // Delete — marks the visible rows of Table that survive the child's
 // filter as dead.
 type Delete struct {
-	planPermissions
+	InitPlanCharge
 	pos             int
 	Table           *catalog.Table
 	Child           Node
-	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
+	Only            bool   // DELETE FROM ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Returning       []Expr
 	ReturningSchema Schema
 	// OldNewAt is where RETURNING finds the old and then the new row of the
@@ -3594,10 +3618,9 @@ type Delete struct {
 	UsingSchema Schema
 	UsingPred   Expr
 
-	// Foreign, Tree and Members are as in Update.
+	// Foreign and Tree are as in Update.
 	Foreign *ForeignTarget
 	Tree    *ModifyTree
-	Members []Node
 }
 
 func (n *Delete) Pos() int       { return n.pos }
@@ -3826,7 +3849,10 @@ type Copy struct {
 	Endpoint    CopyEndpoint
 	Filename    string
 	Options     []parser.CopyOption
-	schema      Schema
+	// Where is the WHERE of COPY FROM, over the columns of Table.
+	Where         Expr
+	WhereVolatile bool
+	schema        Schema
 }
 
 func (n *Copy) Pos() int       { return n.pos }

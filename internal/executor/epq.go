@@ -49,6 +49,9 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 	}
 	for _, leaf := range optimizer.RecheckLeaves(n) {
 		if fs, ok := leaf.(*optimizer.ForeignScan); ok {
+			if target, _ := fs.Identified(); target {
+				continue // the version is of a local member
+			}
 			rels := fs.RowCopies()
 			if fs.Rels == nil {
 				rels = fs.BaseRels()
@@ -270,6 +273,13 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		return r.indexScan(x, nil)
 	case *optimizer.BitmapHeapScan:
 		return r.bitmapScan(x, nil)
+	case *optimizer.TidScan:
+		row, ok := r.leaf(x.Table, x.Output())
+		if !ok || x.CurrentOf != "" { // TidRecheck
+			return row, ok, nil
+		}
+		ok, err := r.holds(x.TidQual(), row)
+		return row, ok, err
 	case *optimizer.ForeignScan:
 		return r.foreignScan(x)
 	}

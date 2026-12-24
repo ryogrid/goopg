@@ -36,126 +36,6 @@ import (
 // yet), and outer / semi / anti joins, N-way partitionwise joins (a child
 // join joined again) and partition_bounds_merge are later slices.
 
-// tryPartitionwiseJoin adds the partitionwise Append to joinrel when rel1 ⋈
-// rel2 qualifies.
-func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clauses []*restrictInfo, sjinfo *SpecialJoinInfo) error {
-	if s == nil || !s.cp.enablePartitionwiseJoin || sjinfo != nil || s.builder == nil {
-		return nil
-	}
-	i1, ok1 := s.baseRelIndex(rel1)
-	i2, ok2 := s.baseRelIndex(rel2)
-	if !ok1 || !ok2 {
-		return nil
-	}
-	ps1, ps2 := relPartScheme(rel1), relPartScheme(rel2)
-	switch {
-	case ps1 != nil && ps2 == nil:
-		ps2 = singlePartScheme(s.cat, s.relInfos[i2].table)
-	case ps1 == nil && ps2 != nil:
-		ps1 = singlePartScheme(s.cat, s.relInfos[i1].table)
-	}
-	if ps1 == nil || ps2 == nil || !partitionBoundsEqual(ps1, ps2) {
-		return nil
-	}
-	if !partkeyEquiJoined(ps1, ps2, s.relInfos[i1].sourceIdx, s.relInfos[i2].sourceIdx, clauses) {
-		return nil
-	}
-	so1, f1 := appendRelLeaf(rel1)
-	so2, f2 := appendRelLeaf(rel2)
-	var m1, m2 []Node
-	var parents []*SetOp
-	if so1 != nil {
-		m1, parents = unionAllMembers(so1), append(parents, so1)
-	}
-	if so2 != nil {
-		m2, parents = unionAllMembers(so2), append(parents, so2)
-	}
-	if so1 != nil && len(m1) != len(ps1.parts) || so2 != nil && len(m2) != len(ps2.parts) {
-		return nil
-	}
-	pairs := livePairs(ps1, ps2)
-	if len(pairs) == 0 {
-		return nil
-	}
-	children := make([]*Path, 0, len(pairs))
-	fills := make([]map[int]Expr, 0, len(pairs))
-	for _, at := range pairs {
-		// A table with one partition left is that partition.
-		c1, c2 := rel1, rel2
-		var fill1, fill2 map[int]Expr
-		if so1 != nil {
-			c1, fill1 = s.appendChildRel(rel1, m1[at[0]], f1, so1.Output(), s.relInfos[i1], ps1, at[0])
-		}
-		if so2 != nil {
-			c2, fill2 = s.appendChildRel(rel2, m2[at[1]], f2, so2.Output(), s.relInfos[i2], ps2, at[1])
-		}
-		if c1 == nil || c2 == nil {
-			return nil
-		}
-		fill := map[int]Expr{}
-		for k, v := range fill1 {
-			fill[k] = v
-		}
-		for k, v := range fill2 {
-			fill[k] = v
-		}
-		fills = append(fills, fill)
-		own, ownClauses := s.withStatisticsOf(clauses, map[int]*catalog.Table{i1: ps1.parts[at[0]], i2: ps2.parts[at[1]]})
-		rows, width := own.calcJoinrelSize(s.cat, c1, c2, ownClauses, nil)
-		if !(rows >= 1) {
-			rows = 1
-		}
-		child := newRelOptInfo(joinrel.Relids, rows, width)
-		child.NCols = joinrel.NCols
-		child.AvgVarBytes = joinrel.AvgVarBytes
-		child.ConsiderStartup = joinrel.ConsiderStartup
-		child.NeededCols, child.NeededColsKnown = joinrel.NeededCols, joinrel.NeededColsKnown
-		child.OutputCols, child.OutputColsKnown = joinrel.OutputCols, joinrel.OutputColsKnown
-		child.memberRels = []*RelOptInfo{c1, c2}
-		child.publishedMembers = []*RelOptInfo{c1, c2}
-		child.colVarFrom = [2]*RelOptInfo{c1, c2}
-		child.colVarPending = true
-		child.joinNarrow = joinrel.joinNarrow
-		if err := s.builder.addPaths(child, c1, c2, clauses, nil); err != nil {
-			return err
-		}
-		if err := s.builder.addPaths(child, c2, c1, clauses, nil); err != nil {
-			return err
-		}
-		setCheapest(child)
-		best := cheapestUnparameterized(child)
-		if best == nil {
-			return nil
-		}
-		children = append(children, best)
-	}
-	pa := newPartitionwiseAppendPath(joinrel, children, s.cp)
-	pa.pwParents = parents
-	pa.pwFills = fills
-	addPath(joinrel, pa, "partitionwise-join")
-	return nil
-}
-
-// withStatisticsOf is the search with the partitions at their parents' places,
-// for the selectivity of clauses between them: PG estimates a child join with
-// the children's statistics (adjust_appendrel_attrs over the restrictlist).
-func (s *searchCtx) withStatisticsOf(clauses []*restrictInfo, parts map[int]*catalog.Table) (*searchCtx, []*restrictInfo) {
-	own := *s
-	own.relInfos = slices.Clone(s.relInfos)
-	for i, tbl := range parts {
-		info := &own.relInfos[i]
-		info.table, info.statsTable = tbl, nil
-		info.baseRows = max(tableRows(tbl), 1)
-	}
-	copies := make([]*restrictInfo, len(clauses))
-	for i, ri := range clauses {
-		cp := *ri
-		cp.normSelecValid = false
-		copies[i] = &cp
-	}
-	return &own, copies
-}
-
 // baseRelIndex is the search position of a base rel (its one relid bit).
 func (s *searchCtx) baseRelIndex(rel *RelOptInfo) (int, bool) {
 	if rel == nil || rel.baseLeaf == nil || bits.OnesCount32(uint32(rel.Relids)) != 1 {
@@ -351,6 +231,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 	if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 		return
 	}
+	s.addTidScanPath(rel, s.cat)
 	relTuples := float64(childRelTuples(rel.baseLeaf, tbl))
 	if relTuples < 1 {
 		relTuples = 1
@@ -551,7 +432,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		}
 		if ps == nil {
 			for _, keys := range s.childOrderings(childRels) {
-				s.addMergeAppendRelChildPaths(rel, so, childRels, fills, keys)
+				s.addMergeAppendRelChildPaths(rel, []*SetOp{so}, childRels, fills, keys)
 			}
 			for _, p := range rel.Pathlist {
 				p.pwNumbers = numbers
@@ -616,7 +497,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	if _, ok := qk[0].Expr.(*ColumnRef); !ok {
 		// partitions_are_ordered is judged on a leading column key only.
 		for _, keys := range childOrderingPrefixes(childRels, qk) {
-			s.addMergeAppendRelChildPaths(rel, so, childRels, fills, keys)
+			s.addMergeAppendRelChildPaths(rel, []*SetOp{so}, childRels, fills, keys)
 		}
 		return
 	}
@@ -626,7 +507,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 		// Merge Append of the children (slice 5), for every useful ordering
 		// a child delivers.
 		for _, keys := range childOrderingPrefixes(childRels, qk) {
-			s.addMergeAppendRelChildPaths(rel, so, childRels, fills, keys)
+			s.addMergeAppendRelChildPaths(rel, []*SetOp{so}, childRels, fills, keys)
 		}
 		return
 	}
@@ -769,7 +650,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 // total one when they differ, and the fractional one. As all_child_pathkeys
 // only proposes orderings some child delivers, it declines when no child
 // does. M0148-0001c3a10 slice 5.
-func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, so *SetOp, childRels []*RelOptInfo, fills []map[int]Expr, qk []PathKey) {
+func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, parents []*SetOp, childRels []*RelOptInfo, fills []map[int]Expr, qk []PathKey) {
 	n := len(childRels)
 	startup, total := make([]*Path, n), make([]*Path, n)
 	var fractional []*Path
@@ -808,12 +689,12 @@ func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, so *SetOp, chil
 	if !anyOrdered {
 		return
 	}
-	addPath(rel, s.mergeAppendRelChildPath(rel, so, startup, fills, qk), "appendrel-children.merge")
+	addPath(rel, s.mergeAppendRelChildPath(rel, parents, startup, fills, qk), "appendrel-children.merge")
 	if neq {
-		addPath(rel, s.mergeAppendRelChildPath(rel, so, total, fills, qk), "appendrel-children.merge")
+		addPath(rel, s.mergeAppendRelChildPath(rel, parents, total, fills, qk), "appendrel-children.merge")
 	}
 	if fractional != nil {
-		addPath(rel, s.mergeAppendRelChildPath(rel, so, fractional, fills, qk), "appendrel-children.merge")
+		addPath(rel, s.mergeAppendRelChildPath(rel, parents, fractional, fills, qk), "appendrel-children.merge")
 	}
 }
 
@@ -821,7 +702,7 @@ func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, so *SetOp, chil
 // already in qk order gets a Sort, bounded by the query's LIMIT as the rel is
 // the whole query (pathnode->limit_tuples), and cost_merge_append prices the
 // merge over the children's startup and total costs.
-func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, so *SetOp, subs []*Path, fills []map[int]Expr, qk []PathKey) *Path {
+func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, parents []*SetOp, subs []*Path, fills []map[int]Expr, qk []PathKey) *Path {
 	limit := -1.0
 	if s.nrels == 1 && s.tupleFraction >= 1 {
 		limit = s.tupleFraction
@@ -844,7 +725,7 @@ func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, so *SetOp, subs []*
 	pa.DisabledNodes = disabled
 	pa.Pathkeys = qk
 	pa.pwMerge = true
-	pa.pwParents = []*SetOp{so}
+	pa.pwParents = parents
 	pa.pwFills = append([]map[int]Expr(nil), fills...)
 	return pa
 }

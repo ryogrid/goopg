@@ -524,6 +524,11 @@ func subtreeHasUnsafeNode(n Node) bool {
 				unsafe = true
 				return
 			}
+		case *TidScan:
+			if tableIsUnsafeForParallel(x.Table) {
+				unsafe = true
+				return
+			}
 		}
 		for _, c := range parallelChildren(cur) {
 			walk(c)
@@ -1615,6 +1620,12 @@ func lateralProbeIsPartialProbe(n Node) bool {
 		// rescan, as the fused NLI bitmap probe does (slice 27). PG's Q54
 		// runs this shape: Gather → NL(Parallel Seq Scan item, Append(…)).
 		return paramAppendIsPartialProbe(x)
+	case *Memoize:
+		// Each worker has its own cache.
+		if b, isBitmap := x.Child.(*BitmapHeapScan); isBitmap {
+			return nliBitmapProbeIsPartialProbe(b)
+		}
+		return lateralProbeIsPartialProbe(x.Child)
 	}
 	return false
 }
@@ -1894,6 +1905,8 @@ func scanTable(n Node) *catalog.Table {
 	case *SeqScan:
 		return x.Table
 	case *BitmapHeapScan:
+		return x.Table
+	case *TidScan:
 		return x.Table
 	case *IndexOnlyScan:
 		return x.Table
@@ -2740,7 +2753,7 @@ func unstampParallelScan(n Node) Node {
 // isBaseScanNode reports whether n scans one base relation directly.
 func isBaseScanNode(n Node) bool {
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return true
 	}
 	return false

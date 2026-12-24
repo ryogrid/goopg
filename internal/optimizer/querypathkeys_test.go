@@ -594,3 +594,18 @@ func TestDeriveQueryPathkeysOrderedAggregates(t *testing.T) {
 		t.Errorf("enable_presorted_aggregate=off: query pathkeys = %v, want none", qpkKeys(got))
 	}
 }
+
+// TestDropRedundantPathkeys: a key equal to an earlier one on every row orders
+// nothing; one that an outer join may set to NULL does.
+func TestDropRedundantPathkeys(t *testing.T) {
+	col := func(i int) Expr { return &ColumnRef{Index: i, Name: "c", SourceTableIdx: int16(i)} }
+	u := &pathkeyUsefulness{relids: 7}
+	u.classMembers = append(u.classMembers, u.newClassMember(col(0), 1, 0), u.newClassMember(col(1), 2, 0), u.newClassMember(col(2), 4, 1))
+	keys := []PathKey{{Expr: col(0), SortAsc: true}, {Expr: col(1), SortAsc: true}, {Expr: col(2), SortAsc: true}}
+	if got := u.dropRedundant(keys); len(got) != 2 || got[0] != keys[0] || got[1] != keys[2] {
+		t.Errorf("got %v", got)
+	}
+	if got := u.dropRedundant(keys[1:]); len(got) != 2 {
+		t.Errorf("got %v", got)
+	}
+}
