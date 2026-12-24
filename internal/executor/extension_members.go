@@ -56,6 +56,15 @@ func (d *foreignDDL) visibleName(schema, name string) string {
 	return sqlkeywords.QuoteIdentifier(schema) + "." + name
 }
 
+// visibleRoutine is visibleName for a routine, which is never found in the
+// temporary schema.
+func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
+	if RegObjectSchemaVisible(d.ctx, r.Schema) {
+		return routineDependencyDesc(r)
+	}
+	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + routineDependencyDesc(r)
+}
+
 func quotedName(schema, name string) string {
 	return sqlkeywords.QuoteIdentifier(schema) + "." + sqlkeywords.QuoteIdentifier(name)
 }
@@ -66,7 +75,7 @@ func (d *foreignDDL) routineMember(r *catalog.Routine) *memberObject {
 		kind = "procedure"
 	}
 	return &memberObject{addr: catalog.ObjectAddress{Class: pgProcRelOID, OID: r.OID}, name: r.Name, schema: r.Schema, owner: r.OwnerOrDefault(),
-		kind: kind, desc: "function " + d.visibleName(r.Schema, routineDependencyDesc(r)), routine: r}
+		kind: kind, desc: "function " + d.visibleRoutine(r), routine: r}
 }
 
 func (d *foreignDDL) aggregateMember(a *catalog.UserAggregate) *memberObject {
@@ -410,7 +419,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			m = d.languageMember(n.Name)
 		case "aggregate":
 			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := d.im.LookupUserAggregateByName(n.Name); ok {
+			if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(n)); ok {
 				m = d.aggregateMember(a)
 			}
 		case "operator":

@@ -22,6 +22,7 @@ import (
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
@@ -759,12 +760,11 @@ type Table struct {
 	// `docs/design/0125-0043-smalldimension-name-tag-extinction.md`.
 	SmallDimension bool
 
-	// RelFrozenXID is the minimum XID still present in the heap as an
-	// unfrozen xmin. VACUUM FREEZE advances this toward the current XID.
-	// When currentXID − RelFrozenXID exceeds autovacuum_freeze_max_age,
-	// autovacuum triggers an anti-wraparound vacuum. Zero means no freeze
-	// pass has run yet on this table. Mirrors pg_class.relfrozenxid.
+	// RelFrozenXID and RelMinMXID are pg_class.relfrozenxid and relminmxid, of
+	// a relation and its TOAST table: neither has an older id. Zero means that
+	// they are not known.
 	RelFrozenXID storage.TransactionID
+	RelMinMXID   multixact.MultiXactId
 
 	// CheckConstraints holds the raw SQL expressions for table-level and
 	// column-level CHECK constraints. M0097-0014.
@@ -3124,6 +3124,8 @@ func newTableNamespace() *tableNamespace {
 // handle takes to read or change it. WithUndo makes a handle whose lock also
 // records how to reverse each change.
 type InMemory struct {
+	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+
 	*inMemoryState
 	mu catalogLock
 
@@ -3142,6 +3144,7 @@ func newInMemory(st *inMemoryState) *InMemory {
 
 // inMemoryState is the catalog every handle shares.
 type inMemoryState struct {
+	tempLeftovers []TempLeftover // see TakeTempLeftovers
 	rw sync.RWMutex // taken through InMemory.mu
 	// version counts the critical sections that could change the catalog, see
 	// InMemory.Version.
@@ -3912,6 +3915,9 @@ func (et *EnumType) OwnerOrDefault() uint32 {
 
 // Domain holds one user-defined domain type. M0097-0017.
 type Domain struct {
+	// TempOwner is the session whose temporary schema has the type, "" for others.
+	TempOwner string
+
 	Name string
 	OID  uint32
 	// ArrayOID is the pg_type OID of the domain's auto-generated array type
@@ -4093,6 +4099,9 @@ type CompositeField struct {
 // and its array); the implicit relation + pg_attribute rows are a follow-up
 // (see fix_plan DU-002). DU-002 slice 242.
 type CompositeType struct {
+	// TempOwner is the session whose temporary schema has the type, "" for others.
+	TempOwner string
+
 	// SendFunc / ReceiveFunc are a user base type's typsend / typreceive
 	// function names (ALTER TYPE … SET (send = …, receive = …)); empty when
 	// it has none, so binary I/O of the type is refused as in PG.
@@ -4138,6 +4147,9 @@ func (ct *CompositeType) OwnerOrDefault() uint32 {
 // EnumType.ArrayOID / CompositeType.ArrayOID). goopg synthesizes all four
 // pg_type rows. DU-002, M0110-0001.
 type RangeType struct {
+	// TempOwner is the session whose temporary schema has the type, "" for others.
+	TempOwner string
+
 	Name               string // lower-case range type name
 	OID                uint32 // pg_type.oid of the range type
 	ArrayOID           uint32 // pg_type.oid of the range's auto-generated `_name` array type
@@ -4763,7 +4775,14 @@ func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain
 	}
 	var best *Domain
 	for _, d := range c.domains {
-		if d.DBOid != dbOid || d.Name != lname {
+		if d.DBOid != dbOid || d.Name != lname || c.foreignTemp(d.TempOwner) {
+			continue
+		}
+		if d.TempOwner != "" {
+			if !c.permanentTypeLocked(enumKey(dbOid, lname)) {
+				best = d
+				break
+			}
 			continue
 		}
 		switch {
@@ -5453,7 +5472,8 @@ func (c *InMemory) RegisterUserAggregate(agg *UserAggregate) {
 	if agg.OID == 0 {
 		agg.OID = c.allocOIDLocked()
 	}
-	c.userAggregates[strings.ToLower(agg.Name)] = agg
+	key, _ := c.newTypeKey(strings.ToLower(agg.Name), agg.NamespaceOID)
+	c.userAggregates[key] = agg
 }
 
 // LookupUserAggregateByName looks up a user-defined aggregate by name (case-insensitive).
@@ -5461,7 +5481,7 @@ func (c *InMemory) RegisterUserAggregate(agg *UserAggregate) {
 func (c *InMemory) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	a, ok := c.userAggregates[strings.ToLower(name)]
+	a, ok := c.userAggregates[c.aggregateKey(name)]
 	return a, ok
 }
 
@@ -5484,14 +5504,15 @@ func (c *InMemory) LookupUserAggregateByOID(oid uint32) (*UserAggregate, bool) {
 func (c *InMemory) RenameUserAggregate(oldName, newName string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	oldKey := strings.ToLower(oldName)
+	oldKey := c.aggregateKey(oldName)
 	agg, ok := c.userAggregates[oldKey]
 	if !ok {
 		return false
 	}
 	delete(c.userAggregates, oldKey)
 	agg.Name = newName
-	c.userAggregates[strings.ToLower(newName)] = agg
+	key, _ := c.newTypeKey(strings.ToLower(newName), agg.NamespaceOID)
+	c.userAggregates[key] = agg
 	return true
 }
 
@@ -5501,7 +5522,7 @@ func (c *InMemory) RenameUserAggregate(oldName, newName string) bool {
 func (c *InMemory) DropUserAggregate(name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := strings.ToLower(name)
+	key := c.aggregateKey(name)
 	if _, ok := c.userAggregates[key]; !ok {
 		return false
 	}
@@ -5563,7 +5584,7 @@ func (c *InMemory) RenameUserAggregateDuringRecovery(oldName, newName string) {
 func (c *InMemory) SetUserAggregateOwner(name string, ownerOID uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	agg, ok := c.userAggregates[strings.ToLower(name)]
+	agg, ok := c.userAggregates[c.aggregateKey(name)]
 	if !ok {
 		return false
 	}
@@ -8094,10 +8115,11 @@ func (c *InMemory) ListDatabases() []string {
 // FUNCTION; the analyzer / executor wiring lands in subsequent
 // slices. Pointer is stable for the catalog's lifetime.
 func (c *InMemory) Routines() *Routines {
+	rs := c.routines
 	if c.mu.record != nil {
-		return c.routines.withUndo(c.mu.record)
+		rs = rs.withUndo(c.mu.record)
 	}
-	return c.routines
+	return rs.forSession(c.tempOwner)
 }
 
 // registerSystemTables installs the minimal pg_catalog v0 needs:
@@ -9009,6 +9031,11 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// M0149-0001h1a26.
 		relOwner := strconv.FormatUint(uint64(t.OwnerOID()), 10)
 		relacl := c.objectACLTextLocked(ObjectACLKey(dbOid, t.OID))
+		frozenXID, minMXID := "0", "0"
+		if strings.Contains("rmt", relkind) {
+			frozenXID = strconv.FormatUint(uint64(max(t.RelFrozenXID, storage.FirstNormalTransactionID)), 10)
+			minMXID = strconv.FormatUint(uint64(max(t.RelMinMXID, multixact.FirstMultiXactId)), 10)
+		}
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)),        // 0:  oid
 			t.Name,                          // 1:  relname
@@ -9044,8 +9071,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			replIdent,                        // 26: relreplident
 			isPartition,                      // 27: relispartition
 			"0",                              // 28: relrewrite
-			"0",                              // 29: relfrozenxid
-			"1",                              // 30: relminmxid
+			frozenXID,                        // 29: relfrozenxid
+			minMXID,                          // 30: relminmxid
 			relacl,                           // 31: relacl (NULL until a table GRANT, slice 331)
 			reloptions,                       // 32: reloptions ({fillfactor=N} or NULL)
 			partBound,                        // 33: relpartbound
@@ -9098,8 +9125,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"n",                    // 26: relreplident
 				"f",                    // 27: relispartition
 				"0",                    // 28: relrewrite
-				"0",                    // 29: relfrozenxid
-				"1",                    // 30: relminmxid
+				frozenXID,              // 29: relfrozenxid
+				minMXID,                // 30: relminmxid
 				"",                     // 31: relacl (NULL)
 				toastReloptions,        // 32: reloptions ({autovacuum_enabled=false})
 				"",                     // 33: relpartbound
@@ -9146,7 +9173,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"f",                       // 27: relispartition
 				"0",                       // 28: relrewrite
 				"0",                       // 29: relfrozenxid
-				"1",                       // 30: relminmxid
+				"0",                       // 30: relminmxid
 				"",                        // 31: relacl (NULL)
 				"",                        // 32: reloptions (NULL)
 				"",                        // 33: relpartbound
@@ -9303,7 +9330,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			idxIsPartition,              // 27: relispartition (M0149-0001h1a29)
 			"0",                         // 28: relrewrite
 			"0",                         // 29: relfrozenxid
-			"1",                         // 30: relminmxid
+			"0",                         // 30: relminmxid
 			"",                          // 31: relacl (NULL)
 			idxReloptions,               // 32: reloptions ({fillfactor=N} or NULL)
 			"",                          // 33: relpartbound
@@ -9331,7 +9358,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		out = append(out, []string{
 			strconv.Itoa(int(ct.RelOID)), // 0:  oid
 			ct.Name,                      // 1:  relname
-			"2200",                       // 2:  relnamespace (public)
+			strconv.Itoa(int(cmp.Or(ct.NamespaceOID, PublicNamespaceOID))), // 2:  relnamespace
 			strconv.Itoa(int(ct.OID)),    // 3:  reltype (the composite pg_type OID)
 			"0",                          // 4:  reloftype
 			strconv.Itoa(int(ct.OwnerOrDefault())), // 5:  relowner
@@ -10133,18 +10160,6 @@ func (c *InMemory) registerSystemTables() {
 		// of hard-coding a single `postgres` row. CREATE DATABASE
 		// adds entries; the recovery driver replays them.
 		names := c.ListDatabases()
-		// datfrozenxid: the cluster-wide candidate (min relfrozenxid across user
-		// heaps). When no user heap has been frozen yet DatFrozenXID returns
-		// InvalidTransactionID(0); report the bootstrap FrozenTransactionID(2)
-		// instead so the column never shows a non-existent XID 0 (mirrors PG's
-		// fresh-database datfrozenxid). datminmxid is the FirstMultiXactId(1)
-		// bootstrap value — goopg never advances a per-database multixact freeze
-		// horizon, so 1 is the accurate floor.
-		datFrozen := c.DatFrozenXID()
-		if datFrozen == storage.InvalidTransactionID {
-			datFrozen = storage.FrozenTransactionID
-		}
-		datFrozenStr := strconv.FormatUint(uint64(datFrozen), 10)
 		out := make([][]string, 0, len(names))
 		for _, n := range names {
 			// The bootstrap template databases carry their canonical PG
@@ -10217,6 +10232,12 @@ func (c *InMemory) registerSystemTables() {
 					}
 				}
 			}
+			frozenXID, minMXID := storage.FirstNormalTransactionID, multixact.FirstMultiXactId
+			if read := c.databaseHorizons.Load(); read != nil {
+				if db, err := strconv.ParseUint(oid, 10, 32); err == nil {
+					frozenXID, minMXID = (*read)(uint32(db))
+				}
+			}
 			out = append(out, []string{
 				oid, // oid: conventional database OID (M0097-0021)
 				n,
@@ -10229,8 +10250,8 @@ func (c *InMemory) registerSystemTables() {
 				// filter on `datconnlimit <> -2`.
 				strconv.FormatInt(int64(c.DatabaseConnLimit(n)), 10),
 				datistemplate,  // datistemplate: true for template0/template1
-				datFrozenStr,   // datfrozenxid: cluster-wide min(relfrozenxid), bootstrap floor 2
-				"1",            // datminmxid: FirstMultiXactId bootstrap floor
+				strconv.FormatUint(uint64(frozenXID), 10), // datfrozenxid
+				strconv.FormatUint(uint64(minMXID), 10),   // datminmxid
 				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
 				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
 				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
@@ -19938,7 +19959,7 @@ func (c *InMemory) LookupUserOperatorByNameAndTypeOIDs(name string, leftOID, rig
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, op := range c.userOperators {
-		if op.Name != name || op.DBOid != schemaDBOid(dbOid) {
+		if op.Name != name || op.DBOid != schemaDBOid(dbOid) || c.tempOwnerOfLocked(op.NamespaceOID) != "" {
 			continue
 		}
 		if l, r := op.OperandOIDs(); l == leftOID && r == rightOID {
@@ -19977,8 +19998,8 @@ func (c *InMemory) LookupUserOperatorByName(name string, dbOid ...uint32) (*User
 	defer c.mu.RUnlock()
 	var best *UserOperator
 	for _, op := range c.userOperators {
-		if op.FuncOID == 0 {
-			continue // shell operator, not yet defined
+		if op.FuncOID == 0 || c.tempOwnerOfLocked(op.NamespaceOID) != "" {
+			continue // shell operator, not yet defined, or a temporary one
 		}
 		if op.DBOid != schemaDBOid(dbOid) {
 			continue
@@ -21721,6 +21742,7 @@ func (c *InMemory) DropSessionTempObjects(owner string, dbOid ...uint32) int {
 	defer c.mu.Unlock()
 	// The session's temp enums go with its temp namespace. M0095-0004i1.
 	c.dropSessionTempEnumsLocked(owner)
+	c.dropSessionTempTypesLocked(owner)
 	ns := c.ns(resolveDBOid(dbOid))
 	var victims []string
 	for k, t := range ns.tables {
@@ -22454,35 +22476,10 @@ func (c *InMemory) AllViews(dbOid ...uint32) []*Table {
 	return out
 }
 
-// DatFrozenXID returns the minimum RelFrozenXID across all user (non-virtual,
-// non-system) tables that have a valid relfrozenxid, or 0 when none do. This
-// is the cluster-wide datfrozenxid candidate: every XID strictly below it is
-// frozen in every user heap, so CLOG status for those XIDs can be truncated.
-// Mirrors PG's per-database datfrozenxid = min(pg_class.relfrozenxid) computed
-// at the end of VACUUM (vac_update_datfrozenxid). System relations are
-// excluded because goopg does not freeze them; including their default-zero
-// relfrozenxid would pin truncation at 0. Does NOT mutate any catalog state.
-func (c *InMemory) DatFrozenXID() storage.TransactionID {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var oldest storage.TransactionID
-	for _, t := range c.ns(DefaultDBOid).tables {
-		if t.Virtual || IsSystemRelation(t.OID) {
-			continue
-		}
-		if t.RelFrozenXID == storage.InvalidTransactionID {
-			continue
-		}
-		// Select the oldest relfrozenxid using wraparound-safe modular
-		// comparison (mirrors PG vac_update_datfrozenxid's
-		// TransactionIdPrecedes). Plain `<` would mis-order XIDs that
-		// straddle the 2^32 boundary and pick a too-recent horizon,
-		// truncating CLOG status still needed by older frozen tuples.
-		if oldest == storage.InvalidTransactionID || storage.XIDPrecedes(t.RelFrozenXID, oldest) {
-			oldest = t.RelFrozenXID
-		}
-	}
-	return oldest
+// SetDatabaseHorizons sets what reads datfrozenxid and datminmxid of a database
+// from pg_database.
+func (c *InMemory) SetDatabaseHorizons(read func(dbOid uint32) (storage.TransactionID, multixact.MultiXactId)) {
+	c.databaseHorizons.Store(&read)
 }
 
 // SetDatabaseACLChangeXID records xid as the writer of the most recent
@@ -23070,15 +23067,15 @@ func (c *InMemory) SetEnumOwner(name string, ownerOID uint32, dbOid ...uint32) b
 // exist" (42710) instead of renaming it.
 func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	ok := compositeKey(oid, oldName)
-	nk := compositeKey(oid, newName)
 	lowerNewName := strings.ToLower(newName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	ok := sessionTypeKey(c, c.compositeTypes, compositeKey(oid, oldName))
 	ct, found := c.compositeTypes[ok]
 	if !found {
 		return fmt.Errorf("type %q does not exist", oldName)
 	}
+	nk, _ := c.newTypeKey(compositeKey(oid, newName), ct.NamespaceOID)
 	if _, exists := c.compositeTypes[nk]; exists {
 		return fmt.Errorf("type %q already exists", newName)
 	}
@@ -23096,9 +23093,9 @@ func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32)
 // composite type. Returns false if no such composite type is registered.
 // Mirrors SetEnumOwner. M0122-0005 (m0097-0017 follow-up).
 func (c *InMemory) SetCompositeTypeOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
-	k := compositeKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k := sessionTypeKey(c, c.compositeTypes, compositeKey(resolveDBOid(dbOid), name))
 	ct, ok := c.compositeTypes[k]
 	if !ok {
 		return false
@@ -23118,15 +23115,15 @@ func (c *InMemory) SetCompositeTypeOwner(name string, ownerOID uint32, dbOid ...
 // real PostgreSQL). M0122-0005 (range-type follow-up).
 func (c *InMemory) RenameRangeType(oldName, newName string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	ok := rangeKey(oid, oldName)
-	nk := rangeKey(oid, newName)
 	lowerNewName := strings.ToLower(newName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	ok := sessionTypeKey(c, c.rangeTypes, rangeKey(oid, oldName))
 	rt, found := c.rangeTypes[ok]
 	if !found {
 		return fmt.Errorf("type %q does not exist", oldName)
 	}
+	nk, _ := c.newTypeKey(rangeKey(oid, newName), rt.NamespaceOID)
 	if _, exists := c.rangeTypes[nk]; exists {
 		return fmt.Errorf("type %q already exists", newName)
 	}
@@ -23140,9 +23137,9 @@ func (c *InMemory) RenameRangeType(oldName, newName string, dbOid ...uint32) err
 // Returns false if no such range type is registered. Mirrors
 // SetCompositeTypeOwner/SetEnumOwner. M0122-0005 (range-type follow-up).
 func (c *InMemory) SetRangeTypeOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
-	k := rangeKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k := sessionTypeKey(c, c.rangeTypes, rangeKey(resolveDBOid(dbOid), name))
 	rt, ok := c.rangeTypes[k]
 	if !ok {
 		return false
@@ -23310,11 +23307,16 @@ func (c *InMemory) DropEnum(name string, cascade bool, dbOid ...uint32) error {
 // tracking the name is enough for DROP TYPE to avoid a false-positive error.
 // M0097-0064.
 func (c *InMemory) RegisterCompositeType(name string, dbOid ...uint32) {
+	c.RegisterBaseTypeIn(name, 0, dbOid...)
+}
+
+// RegisterBaseTypeIn is RegisterCompositeType for a type in schema nsOID.
+func (c *InMemory) RegisterBaseTypeIn(name string, nsOID uint32, dbOid ...uint32) *CompositeType {
 	oid := resolveDBOid(dbOid)
 	lowerName := strings.ToLower(name)
-	k := compositeKey(oid, lowerName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k, owner := c.newTypeKey(compositeKey(oid, lowerName), nsOID)
 	c.compositeTypeNames[k] = true
 	// Also allocate a real OID-bearing entry in compositeTypes (mirroring
 	// RegisterCompositeTypeWithFields, just with a nil field list) so a "base"
@@ -23328,19 +23330,26 @@ func (c *InMemory) RegisterCompositeType(name string, dbOid ...uint32) {
 	// compositeTypeNames saying it exists — the type's own OID never leaked
 	// out anywhere. M0134-0110.
 	if _, ok := c.compositeTypes[k]; !ok {
-		c.compositeTypes[k] = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid}
+		c.compositeTypes[k] = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
 		c.nextOID += 3
 	}
+	return c.compositeTypes[k]
 }
 
 // RegisterCompositeTypeWithFields records a composite type together with its
 // ordered field list, enabling PL/pgSQL field access/assignment. M0097-composite.
 func (c *InMemory) RegisterCompositeTypeWithFields(name string, fields []CompositeField, dbOid ...uint32) *CompositeType {
+	return c.RegisterCompositeTypeIn(name, fields, 0, dbOid...)
+}
+
+// RegisterCompositeTypeIn is RegisterCompositeTypeWithFields for a type in
+// schema nsOID.
+func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField, nsOID uint32, dbOid ...uint32) *CompositeType {
 	oid := resolveDBOid(dbOid)
 	lowerName := strings.ToLower(name)
-	k := compositeKey(oid, lowerName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k, owner := c.newTypeKey(compositeKey(oid, lowerName), nsOID)
 	c.compositeTypeNames[k] = true
 	c.compositeTypeFields[k] = fields
 	// Allocate three OIDs (the type itself, its auto-generated `_name` array
@@ -23351,7 +23360,7 @@ func (c *InMemory) RegisterCompositeTypeWithFields(name string, fields []Composi
 	// pg_attribute. DU-002 slice 242 (type+array), slice 243 (relation).
 	ct, ok := c.compositeTypes[k]
 	if !ok {
-		ct = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid}
+		ct = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
 		c.nextOID += 3
 		c.compositeTypes[k] = ct
 	}
@@ -23366,7 +23375,7 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, ct := range c.compositeTypes {
-		if ct.DBOid == dbOid {
+		if ct.DBOid == dbOid && ct.TempOwner == "" {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
 			delete(c.compositeTypeFields, k)
@@ -23405,7 +23414,7 @@ func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeT
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		return c.compositeTypes[compositeKey(dbOid[0], lowerName)]
+		return c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], lowerName))]
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid, falling back to a
@@ -23420,12 +23429,16 @@ func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeT
 // doc comment). Caller holds c.mu (read or write). Mirrors
 // lookupEnumByNameLocked/lookupDomainByNameLocked. M0122-0007 4e follow-up.
 func (c *InMemory) lookupCompositeTypeByNameLocked(lowerName string) *CompositeType {
+	var temp *CompositeType
 	for _, ct := range c.compositeTypes {
-		if ct.Name == lowerName {
-			return ct
+		if ct.Name == lowerName && !c.foreignTemp(ct.TempOwner) {
+			if ct.TempOwner == "" {
+				return ct
+			}
+			temp = ct
 		}
 	}
-	return nil
+	return temp
 }
 
 // LookupCompositeTypeByOID finds a composite type by its pg_type OID. Used by
@@ -23979,6 +23992,11 @@ func (c *InMemory) resolveRangeCollation(subtypeOID uint32, collationName string
 // Returns a *RangeTypeOptionError (carrying PG's own SQLSTATE) if any option
 // fails to resolve. M0110-0001.
 func (c *InMemory) RegisterRangeType(name, subtypeName, explicitMultirangeName, opclassName, collationName string, dbOid ...uint32) (*RangeType, error) {
+	return c.RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName, opclassName, collationName, 0, dbOid...)
+}
+
+// RegisterRangeTypeIn is RegisterRangeType for a type in schema nsOID.
+func (c *InMemory) RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName, opclassName, collationName string, nsOID uint32, dbOid ...uint32) (*RangeType, error) {
 	subtypeOID := TypeNameToOID(subtypeName)
 	opclassOID, rerr := c.resolveRangeOpclass(subtypeName, subtypeOID, opclassName)
 	if rerr != nil {
@@ -23996,7 +24014,8 @@ func (c *InMemory) RegisterRangeType(name, subtypeName, explicitMultirangeName, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	rt, exists := c.rangeTypes[rangeKey(oid, k)]
+	key, owner := c.newTypeKey(rangeKey(oid, k), nsOID)
+	rt, exists := c.rangeTypes[key]
 	if !exists {
 		rt = &RangeType{
 			Name:               k,
@@ -24005,10 +24024,12 @@ func (c *InMemory) RegisterRangeType(name, subtypeName, explicitMultirangeName, 
 			MultirangeOID:      c.nextOID + 2,
 			MultirangeArrayOID: c.nextOID + 3,
 			DBOid:              oid,
+			TempOwner:          owner,
 		}
 		c.nextOID += 4
-		c.rangeTypes[rangeKey(oid, k)] = rt
+		c.rangeTypes[key] = rt
 	}
+	rt.NamespaceOID = nsOID
 	rt.SubtypeName = subtypeName
 	rt.OpclassOID = opclassOID
 	rt.CollationOID = collationOID
@@ -24023,7 +24044,7 @@ func (c *InMemory) LookupRangeType(name string, dbOid ...uint32) (*RangeType, bo
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		rt, ok := c.rangeTypes[rangeKey(dbOid[0], k)]
+		rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid[0], k))]
 		return rt, ok
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
@@ -24042,12 +24063,16 @@ func (c *InMemory) LookupRangeType(name string, dbOid ...uint32) (*RangeType, bo
 // comment). Caller holds c.mu (read or write). Mirrors
 // lookupEnumByNameLocked/lookupDomainByNameLocked. M0122-0007 4e follow-up.
 func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
+	var temp *RangeType
 	for _, rt := range c.rangeTypes {
-		if rt.Name == lowerName {
-			return rt
+		if rt.Name == lowerName && !c.foreignTemp(rt.TempOwner) {
+			if rt.TempOwner == "" {
+				return rt
+			}
+			temp = rt
 		}
 	}
-	return nil
+	return temp
 }
 
 // LookupRangeTypeByMultirangeName finds a user-defined range type by its
@@ -24059,12 +24084,16 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	lower := strings.ToLower(name)
+	var temp *RangeType
 	for _, rt := range c.rangeTypes {
-		if rt.MultirangeName == lower && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
-			return rt, true
+		if rt.MultirangeName == lower && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
+			if rt.TempOwner == "" {
+				return rt, true
+			}
+			temp = rt
 		}
 	}
-	return nil, false
+	return temp, temp != nil
 }
 
 // LookupRangeTypeByOID finds a user-defined range type by its pg_type OID,
@@ -24141,9 +24170,9 @@ func (c *InMemory) ListRangeTypes() []*RangeType {
 // DropRangeType removes a range type. Returns an error if not found.
 // M0110-0001.
 func (c *InMemory) DropRangeType(name string, dbOid ...uint32) error {
-	k := rangeKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k := sessionTypeKey(c, c.rangeTypes, rangeKey(resolveDBOid(dbOid), name))
 	if _, ok := c.rangeTypes[k]; !ok {
 		return fmt.Errorf("type %q does not exist", name)
 	}
@@ -24213,7 +24242,7 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		return c.compositeTypeFields[compositeKey(dbOid[0], lowerName)]
+		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], lowerName))]
 	}
 	// No dbOid supplied: fall back to the dbOid-agnostic composite lookup so
 	// existing callers keep working unchanged. Mirrors LookupCompositeType's
@@ -24227,19 +24256,18 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 // HasCompositeType reports whether the given name refers to a composite type.
 func (c *InMemory) HasCompositeType(name string, dbOid ...uint32) bool {
 	oid := resolveDBOid(dbOid)
-	k := compositeKey(oid, name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.compositeTypeNames[k]
+	return c.compositeTypeNames[sessionTypeKey(c, c.compositeTypeNames, compositeKey(oid, name))]
 }
 
 // DropCompositeType removes a composite type name. Returns an error if not
 // found. M0097-0064.
 func (c *InMemory) DropCompositeType(name string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	k := compositeKey(oid, name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	k := sessionTypeKey(c, c.compositeTypeNames, compositeKey(oid, name))
 	if !c.compositeTypeNames[k] {
 		return fmt.Errorf("type %q does not exist", name)
 	}
@@ -24283,7 +24311,7 @@ func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull boo
 		NotNull:  notNull,
 		DBOid:    oid,
 	}
-	d.NamespaceOID = nsOID
+	d.NamespaceOID, d.TempOwner = nsOID, c.tempOwnerOfLocked(nsOID)
 	c.nextOID += 2
 	c.domains[domainKey(oid, nsOID, k)] = d
 	return d, nil
@@ -25193,7 +25221,7 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		}
 	}
 	// Composite type: recurse into every field's declared type.
-	ct, ok := c.compositeTypes[compositeKey(dbOid, base)]
+	ct, ok := c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid, base))]
 	if !ok {
 		ct = c.lookupCompositeTypeByNameLocked(base)
 	}
@@ -25215,7 +25243,7 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		}
 	}
 	// Range type: recurse into the subtype name.
-	rt, ok := c.rangeTypes[rangeKey(dbOid, base)]
+	rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid, base))]
 	if !ok {
 		rt = c.lookupRangeTypeByNameLocked(base)
 	}
@@ -25320,10 +25348,10 @@ func (c *InMemory) lookupDomainByNameLocked(lowerName string) *Domain {
 	}
 	var best *Domain
 	for _, d := range c.domains {
-		if d.Name != lowerName {
+		if d.Name != lowerName || c.foreignTemp(d.TempOwner) {
 			continue
 		}
-		if best == nil || d.OID < best.OID {
+		if best == nil || best.TempOwner != "" && d.TempOwner == "" || d.OID < best.OID && (d.TempOwner == "" || best.TempOwner != "") {
 			best = d
 		}
 	}

@@ -123,7 +123,7 @@ func SearchPathDependents(cat *catalog.InMemory, dbOid uint32) []string {
 	}
 	for _, r := range routines {
 		if slices.ContainsFunc(r.ArgDefaults, func(e string) bool { return unresolved(e) }) {
-			out = append(out, "function "+d.visibleName(r.Schema, routineDependencyDesc(r)))
+			out = append(out, "function "+d.visibleRoutine(r))
 		}
 	}
 	for _, use := range d.expressionUses(&ddlOp{ctx: ctx}, 0, unresolved) {

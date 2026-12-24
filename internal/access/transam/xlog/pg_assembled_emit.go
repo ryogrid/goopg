@@ -236,16 +236,16 @@ const (
 // lock bits), and replay reproduces it with PageSetHeapTupleXmax, matching the
 // native replay. xl_xid = xmax (the deleting xact).
 func EncodeHeapDeletePG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte) ([]byte, error) {
-	return EncodeHeapDeletePGVis(rel, blk, lineSlot, xmax, oldTuple, false)
+	return EncodeHeapDeletePGVis(rel, blk, lineSlot, storage.TupleXmax{Xid: xmax, Xmax: xmax}, oldTuple, false)
 }
 
 // EncodeHeapDeletePGVis is EncodeHeapDeletePG for a delete that cleared the
 // page's visibility-map bits (XLH_DELETE_ALL_VISIBLE_CLEARED, heap_delete).
-func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
+func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
 	mainData := make([]byte, sizeOfXLogHeapDeleteData)
-	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax))
+	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax.Xmax))
 	binary.LittleEndian.PutUint16(mainData[4:6], lineSlot)
-	mainData[6] = 0 // infobits_set
+	mainData[6] = computeInfobits(xmax.Infomask, xmax.Infomask2)
 
 	var flags uint8
 	if visCleared {
@@ -259,21 +259,26 @@ func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 	}
 	mainData[7] = flags
 
-	return framedAssemble(RmgrHeap, xlogHeapDelete, uint32(xmax), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
+	return framedAssemble(RmgrHeap, xlogHeapDelete, uint32(xmax.Xid), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
 }
 
 // EncodeHeapLockPG builds the xl_heap_lock record of a row lock (heapam.c,
 // heap_lock_tuple): main data {xmax, offnum, infobits_set, flags}, block 0 the
-// tuple's page. infomask and infomask2 are the locked tuple's.
-func EncodeHeapLockPG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, infomask, infomask2 uint16, frozenCleared bool, images ...storage.Page) ([]byte, error) {
+// tuple's page.
+func EncodeHeapLockPG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, frozenCleared bool, images ...storage.Page) ([]byte, error) {
 	mainData := make([]byte, sizeOfXLogHeapLockData)
-	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax))
+	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax.Xmax))
 	binary.LittleEndian.PutUint16(mainData[4:6], lineSlot)
-	mainData[6] = computeInfobits(infomask, infomask2)
+	mainData[6] = computeInfobits(xmax.Infomask, xmax.Infomask2)
 	if frozenCleared {
 		mainData[7] = xlhLockAllFrozenCleared
 	}
-	return framedAssemble(RmgrHeap, xlogHeapLock, uint32(xmax), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
+	return framedAssemble(RmgrHeap, xlogHeapLock, uint32(xmax.Xid), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
+}
+
+// EncodeMultiXactPG frames a record of the multixact package.
+func EncodeMultiXactPG(info uint8, data []byte) ([]byte, error) {
+	return framedAssemble(RmgrMultiXact, info, 0, data, nil)
 }
 
 // computeInfobits is compute_infobits: the xmax bits of a tuple header as the
@@ -350,7 +355,7 @@ func EncodeHeapHotUpdatePG(rel storage.RelFileNode, blk storage.BlockNumber, old
 // XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED for the old page, and a HOT update has
 // no other page.
 func EncodeHeapHotUpdatePGVis(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple []byte, visCleared bool) ([]byte, error) {
-	return EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, xmax, newTuple, nil, visCleared)
+	return EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, storage.TupleXmax{Xid: xmax, Xmax: xmax}, newTuple, nil, visCleared)
 }
 
 // xlhUpdateContainsOldTuple is PG's XLH_UPDATE_CONTAINS_OLD_TUPLE
@@ -366,14 +371,14 @@ const xlhUpdateContainsOldKey uint8 = 0x08
 // old tuple to main data (xl_heap_header + the tuple bytes past the fixed
 // header) and sets XLH_UPDATE_CONTAINS_OLD_TUPLE when the relation's replica
 // identity is FULL at wal_level = logical. oldTuple nil omits it.
-func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
+func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TupleXmax, newTuple, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
 	if len(newTuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-hot-update new tuple %d bytes < fixed header %d", len(newTuple), storage.SizeOfHeapTupleHeaderData)
 	}
 	mainData := make([]byte, sizeOfXLogHeapUpdateData)
-	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax)) // old_xmax
-	binary.LittleEndian.PutUint16(mainData[4:6], oldSlot)      // old_offnum
-	mainData[6] = 0                                            // old_infobits_set
+	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax.Xmax)) // old_xmax
+	binary.LittleEndian.PutUint16(mainData[4:6], oldSlot)           // old_offnum
+	mainData[6] = computeInfobits(xmax.Infomask, xmax.Infomask2)    // old_infobits_set
 	block := BlockRef{ID: 0, Rel: rel, Block: blk, Data: heapHeaderPlusData(newTuple)}
 	if attachTupleImage(&block, images, true) {
 		mainData[7] = xlhUpdateContainsNewTuple // flags
@@ -381,14 +386,14 @@ func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, 
 	if visCleared {
 		mainData[7] |= xlhUpdateOldAllVisibleCleared
 	}
-	// new_xmax [8:12] stays 0 (the new tuple is not deleted).
+	copy(mainData[8:12], newTuple[4:8])                     // new_xmax: lockers of the old version
 	binary.LittleEndian.PutUint16(mainData[12:14], newSlot) // new_offnum
 	if len(oldTuple) >= storage.SizeOfHeapTupleHeaderData {
 		mainData[7] |= xlhUpdateContainsOldTuple
 		mainData = append(mainData, heapHeaderPlusData(oldTuple)...)
 	}
 
-	return framedAssemble(RmgrHeap, xlogHeapHotUpdate, uint32(xmax), mainData, []BlockRef{block})
+	return framedAssemble(RmgrHeap, xlogHeapHotUpdate, uint32(xmax.Xid), mainData, []BlockRef{block})
 }
 
 // EncodeHeapUpdatePG builds a PostgreSQL xl_heap_update record for one NON-HOT
@@ -957,10 +962,7 @@ const pruneReasonVacuumCleanup = 2
 // infomask, frzflags), with offsets ascending inside each plan. That is
 // rebuilt here from the frozen tuples' own headers.
 //
-// goopg freezes by rewriting xmin to FrozenTransactionId and leaves the
-// other fields unchanged, so PG's redo leaves those headers as goopg wrote
-// them, except xmin, which plans do not carry. goopg's own replay rewrites
-// xmin through PageFreezeBySlots. M0149-0002.
+// M0149-0002.
 func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image ...storage.Page) ([]byte, error) {
 	if len(frozenSlots) == 0 {
 		return nil, fmt.Errorf("wal: heap-freeze with no frozen slots")
@@ -2066,6 +2068,19 @@ func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs 
 	}
 	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
 }
+
+// EncodeHeapInplacePG is the record of heap_inplace_update_and_unlock: the tuple
+// at off gets data as its columns. There are no invalidation messages, so redo
+// does not use the database and the tablespace.
+func EncodeHeapInplacePG(rel storage.RelFileNode, blk storage.BlockNumber, off uint16, data []byte, image ...storage.Page) ([]byte, error) {
+	main := make([]byte, sizeOfHeapInplace)
+	binary.LittleEndian.PutUint16(main, off)
+	return framedAssemble(RmgrHeap, xlogHeapInplace, 0, main, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: data}}, image))
+}
+
+// sizeOfHeapInplace is MinSizeOfHeapInplace: offnum, dbId, tsId,
+// relcacheInitFileInval and nmsgs.
+const sizeOfHeapInplace = 20
 
 // withFullPageImage attaches the full-page images a change record must carry:
 // XLogRecordAssemble's needs_backup case for REGBUF_STANDARD buffers. images

@@ -97,7 +97,8 @@ disabled for the table.
 The anti-wraparound vacuum freezes all tuples older than the
 freeze horizon, allowing the XID space to be reused.
 
-goopg does not freeze tuples or track `relfrozenxid`.
+goopg does the same, and takes the database with the oldest
+`datfrozenxid` as a whole if that is too old.
 
 ### Per-Table Storage Parameters
 
@@ -163,14 +164,6 @@ page operation. When the cost limit is exceeded, sleep for the
 delay duration.
 
 **Impact:** Prevents autovacuum from saturating disk I/O.
-
-### P2: Anti-Wraparound
-
-Track `relfrozenxid` per table. When the freeze age exceeds
-`autovacuum_freeze_max_age` (or a goopg-specific threshold),
-trigger a compulsory vacuum that freezes tuples.
-
-**Impact:** Prevents XID wraparound on long-running deployments.
 
 ## References
 

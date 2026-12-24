@@ -2215,16 +2215,10 @@ func nonNilExprs(e []Expr) []Expr {
 	return e
 }
 
-// insertTarget reproduces a legacy quirk of `INSERT INTO t AS alias (cols)`:
-// with an alias present, the column list is recorded as the RangeVar's
-// alias column list and InsertStmt.Columns stays nil.
+// insertTarget is the target of `INSERT INTO t AS alias (cols)`: the list names the
+// columns of t, it is no list of aliases.
 func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
-	rv := rangeVarFromName(q, alias)
-	if alias != "" && cols != nil {
-		rv.Columns = cols
-		return rv, nil
-	}
-	return rv, cols
+	return rangeVarFromName(q, alias), cols
 }
 
 // joinCheckTokens is legacy parseCheckExpr's capture: a PLAIN space join of the

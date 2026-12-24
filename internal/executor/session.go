@@ -13,12 +13,17 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// DeferredFKCheck records one FK constraint to be verified at COMMIT time.
-// DEFERRABLE INITIALLY DEFERRED constraints queue checks here instead of
-// enforcing immediately. M0096-0011.
+// DeferredFKCheck is the event of a deferred foreign key constraint, to be fired
+// at COMMIT or by SET CONSTRAINTS. M0096-0011.
 type DeferredFKCheck struct {
 	ChildOID uint32
 	FK             catalog.ForeignKey
+	// row is the referencing row that was stored, in the file rel, with the key
+	// vals. ref is there instead if a referenced row was updated or deleted.
+	row  *fkEvent
+	rel  storage.RelFileNode
+	vals []Datum
+	ref  *fkReference
 }
 
 // Session stores per-connection state the Transaction operator needs
@@ -484,16 +489,8 @@ func (s *BasicSession) ensureStatsSnapshot() *funcStatSnapshot {
 // pg_stat_clear_snapshot(). M0118-0009.
 func (s *BasicSession) ClearStatsSnapshot() { s.statsSnapshot = nil }
 
-// AddDeferredFKCheck queues a FK constraint to be checked at COMMIT time.
-// M0096-0011.
+// AddDeferredFKCheck queues an event of a foreign key constraint. M0096-0011.
 func (s *BasicSession) AddDeferredFKCheck(check DeferredFKCheck) {
-	// Deduplicate: if an identical
-	// check is already queued, skip — one full-table scan at COMMIT suffices.
-	for _, existing := range s.deferredFKChecks {
-		if existing.ChildOID == check.ChildOID && existing.FK.OID == check.FK.OID && existing.FK.Name == check.FK.Name {
-			return
-		}
-	}
 	s.deferredFKChecks = append(s.deferredFKChecks, check)
 }
 

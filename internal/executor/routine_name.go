@@ -183,7 +183,7 @@ func (d *foreignDDL) dropAggregateObject(o *ddlOp, a *catalog.UserAggregate) *dr
 	return &dropObject{class: depClassProc, oid: a.OID, desc: d.aggregateMember(a).desc,
 		deps: func() []*dropObject { return nil },
 		drop: func() error {
-			if !d.im.DropUserAggregate(a.Name) {
+			if !d.im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: d.im.SchemaNameForOID(a.NamespaceOID), Name: a.Name})) {
 				return concurrentUpdate()
 			}
 			deleteAggregateCatalogRows(d.ctx, a.OID)

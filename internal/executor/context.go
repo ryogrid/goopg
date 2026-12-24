@@ -685,11 +685,6 @@ type Context struct {
 	// after verifying all tuples are universally visible.
 	VM *storage.VisibilityMap
 
-	// FreezeMinAge is the vacuum_freeze_min_age GUC value (M0046-0005).
-	// VACUUM rewrites xmin → FrozenTransactionID for tuples older than
-	// currentXID − FreezeMinAge. Zero disables freezing.
-	FreezeMinAge int64
-
 	// Notices accumulates NOTICE messages emitted during statement execution
 	// (e.g. "table X does not exist, skipping" from DROP IF EXISTS).
 	// The server reads this after each statement and emits NoticeResponse
@@ -927,6 +922,10 @@ type Context struct {
 	// afterTrigQuery is the current query level's AFTER trigger queue
 	// (after_trigger.go, M0146-0076); nil when no statement root opened one.
 	afterTrigQuery *afterTriggerQuery
+
+	// riCrosscheck is the transaction's snapshot while a foreign key query runs
+	// with a newer one (beginRIQuery).
+	riCrosscheck *transam.Snapshot
 
 	// CmdID is this context's command id RELATIVE to the enclosing statement's
 	// `estate->es_output_cid`: 0 while the statement's own plan (its CTEs and

@@ -197,3 +197,26 @@ i|v|i|v
 (0 rows)
 
 step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_in s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_in: SELECT l.* FROM l WHERE l.i IN (SELECT i FROM fu) FOR UPDATE; <waiting ...>
+step s0_commit: COMMIT;
+step s1_in: <... completed>
+i|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_in s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_in: SELECT l.* FROM l WHERE l.i IN (SELECT i FROM fu) FOR UPDATE; <waiting ...>
+step s0_commit: COMMIT;
+step s1_in: <... completed>
+i|v  
+-+---
+1|new
+(1 row)
+
+step s1_commit: COMMIT;

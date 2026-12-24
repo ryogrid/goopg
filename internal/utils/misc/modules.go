@@ -164,6 +164,9 @@ func (s *SessionRegistry) CheckAssignableName(name string) error {
 	if _, ok := s.lookupVariable(name); ok {
 		return nil
 	}
+	if isPostgresGUC(name) {
+		return nil // one that goopg does not have, or an old name
+	}
 	return customNameError(name, s.reserved)
 }
 

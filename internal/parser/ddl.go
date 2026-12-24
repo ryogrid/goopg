@@ -1189,6 +1189,11 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 			// valStr is the raw value; for string literals the lexer stores
 			// the literal without surrounding quotes already.
 			valStr := valTok.Value
+			for p.cur().Kind == TokenSymbol && p.cur().Value == "." { // a name with a schema
+				p.advance()
+				valStr += "." + p.cur().Value
+				p.advance()
+			}
 			switch key {
 			case "basetype":
 				stmt.HasBaseType = true

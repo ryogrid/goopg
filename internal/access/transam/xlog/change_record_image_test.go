@@ -103,10 +103,10 @@ func TestChangeRecordImageRestoresTornPages(t *testing.T) {
 			return EncodeHeapInsertPGVis(rel, 1, 1, tup, false, false, a)
 		}},
 		{"delete", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
-			return EncodeHeapDeletePGVis(rel, 1, 1, 90, nil, false, a)
+			return EncodeHeapDeletePGVis(rel, 1, 1, xmaxOf(90), nil, false, a)
 		}},
 		{"hot update", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
-			return EncodeHeapHotUpdatePGOld(rel, 1, 1, 2, 90, tup, nil, false, a)
+			return EncodeHeapHotUpdatePGOld(rel, 1, 1, 2, xmaxOf(90), tup, nil, false, a)
 		}},
 		{"update on one page", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
 			return EncodeHeapUpdatePGVis(rel, 1, 1, 1, 2, 90, tup, false, false, false, a)
@@ -115,7 +115,7 @@ func TestChangeRecordImageRestoresTornPages(t *testing.T) {
 			return EncodeHeapUpdatePGVis(rel, 1, 1, 2, 1, 90, tup, false, false, false, a, b)
 		}},
 		{"lock", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
-			return EncodeHeapLockPG(rel, 1, 1, 90, storage.HeapXmaxLockOnly|storage.HeapXmaxExclLock, 0, false, a)
+			return EncodeHeapLockPG(rel, 1, 1, storage.TupleXmax{Xid: 90, Xmax: 90, Infomask: storage.HeapXmaxLockOnly | storage.HeapXmaxExclLock}, false, a)
 		}},
 		{"btree insert", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
 			return EncodeBtreeInsertPG(rel, 1, 1, []byte("0123456789abcdef"), a)
@@ -213,7 +213,7 @@ func TestImageKeepsTupleForLogicalDecoding(t *testing.T) {
 		rel := storage.RelFileNode{DBOid: 1, RelOid: tc.oid}
 		for name, framed := range map[string][]byte{
 			"insert":     mustFrame(EncodeHeapInsertPGVis(rel, 1, 1, tup, false, false, img)),
-			"hot update": mustFrame(EncodeHeapHotUpdatePGOld(rel, 1, 1, 2, 90, tup, nil, false, img)),
+			"hot update": mustFrame(EncodeHeapHotUpdatePGOld(rel, 1, 1, 2, xmaxOf(90), tup, nil, false, img)),
 		} {
 			rec := decodeFramed(t, framed, 100)
 			if kept := len(rec.XLog.Blocks[0].Data) > 0; kept != tc.kept || !rec.XLog.Blocks[0].HasImage {
@@ -271,4 +271,8 @@ func TestReplayOldWALOverTornPage(t *testing.T) {
 		}
 		mgr.Close()
 	}
+}
+
+func xmaxOf(xid storage.TransactionID) storage.TupleXmax {
+	return storage.TupleXmax{Xid: xid, Xmax: xid}
 }

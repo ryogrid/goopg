@@ -358,14 +358,10 @@ func PageAllVisible(p Page, horizon TransactionID) bool {
 	return true
 }
 
-// PageAllFrozen reports whether every LP_NORMAL tuple on page p carries an
-// xmin strictly below freezeBelow (already frozen or older than this pass's
-// cutoff) and no unresolved xmax — i.e., after this pass the page can carry
-// the ALL_FROZEN bit. A page with zero live tuples qualifies vacuously.
-func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
-	if freezeBelow == InvalidTransactionID || freezeBelow == 0 {
-		return false
-	}
+// PageAllFrozen reports whether no tuple on p has a transaction id or
+// MultiXactId that is not frozen, so that the page can carry the ALL_FROZEN bit:
+// a VACUUM that skips it may still advance relfrozenxid and relminmxid.
+func PageAllFrozen(p Page) bool {
 	count, err := PageLinePointerCount(p)
 	if err != nil {
 		return false
@@ -394,11 +390,7 @@ func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
 		if err != nil {
 			return false
 		}
-		// review/260831-2 ST-7: circular comparison, as in PageAllVisible.
-		if !xminVisibleToAll(t.Header, freezeBelow) {
-			return false
-		}
-		if t.Header.Xmax != InvalidTransactionID && !IsHeapTupleLockOnly(t.Header.Infomask) {
+		if h := t.Header; h.Xmin >= FirstNormalTransactionID && !HeapXminIsFrozen(h.Infomask) || h.Xmin == InvalidTransactionID || h.Xmax != InvalidTransactionID {
 			return false
 		}
 	}

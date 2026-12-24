@@ -193,6 +193,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column
@@ -392,6 +407,72 @@ WHERE c.oid >= 16384 AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
 ```
 
 `GRANT USAGE ON SCHEMA s TO role` gives it.
+
+## Functions and types that were made in pg_temp
+
+Every role that can connect could make objects that lasted for everybody: a function,
+procedure, aggregate, operator or domain with `pg_temp` in its name stayed in the
+catalogs after the session, and with the next restart it was in `pg_catalog`, where all
+sessions, also those of superusers, find it without a schema. Now such objects belong to
+their session, need the `TEMP` privilege on the database, and go away with the session.
+
+The first start drops what is left there, with a warning for each:
+
+```
+WARN dropped an object that a session left in its temporary schema object="function abs(int8)" oid=16402 owner=joe database=postgres
+```
+
+A function, operator or type in `pg_catalog` stays if it belongs to an extension, or if
+its owner is a superuser or has `CREATE` on `pg_catalog`. A type that a table or another
+object uses stays too, with the warning `type in pg_catalog was made in a temporary schema`.
+**An owner in these warnings who is not trusted is a reason to look closer**: statements of
+other roles may have run the function. This lists the functions and types with the old
+version, before the upgrade (it shows the operators as those of `public`), and with this
+version what has stayed. Run it in every database:
+
+```sql
+SELECT 'function' AS kind, oid::regprocedure::text AS name, proowner::regrole AS owner
+FROM pg_proc WHERE oid >= 16384 AND pronamespace = 'pg_catalog'::regnamespace
+UNION ALL
+SELECT 'operator', oprname, oprowner::regrole FROM pg_operator o WHERE oid >= 16384
+  AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.oid = oprnamespace AND nspname <> 'pg_catalog')
+UNION ALL
+SELECT 'type', typname, typowner::regrole FROM pg_type t WHERE oid >= 16384 AND typtype <> 'p'
+  AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.oid = typnamespace AND nspname <> 'pg_catalog');
+```
+
+What the server cannot tell apart is left to you:
+
+- Composite and range types, collations and text search objects of `pg_temp` were written
+  as objects of `public`. Drop those that nobody knows.
+- Defaults, checks, policies, indexes and views can name a function of `pg_temp`. They fail
+  with `schema "pg_temp" does not exist` or `function pg_temp.f(integer) does not exist`. A
+  session that has a function of this name in its own `pg_temp` runs that one, **so replace
+  such a policy at once**:
+
+```sql
+SELECT 'policy' AS kind, polname::text AS name, polrelid::regclass::text AS "table" FROM pg_policy
+WHERE coalesce(pg_get_expr(polqual, polrelid), '') || coalesce(pg_get_expr(polwithcheck, polrelid), '') LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'constraint', conname, conrelid::regclass::text FROM pg_constraint
+WHERE contype = 'c' AND pg_get_constraintdef(oid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'default', '', adrelid::regclass::text FROM pg_attrdef WHERE pg_get_expr(adbin, adrelid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'index', indexrelid::regclass::text, indrelid::regclass::text FROM pg_index
+WHERE indexrelid >= 16384 AND pg_get_indexdef(indexrelid) LIKE '%pg_temp.%'
+UNION ALL
+SELECT 'view', oid::regclass::text, '' FROM pg_class
+WHERE oid >= 16384 AND relkind IN ('v', 'm') AND pg_get_viewdef(oid) LIKE '%pg_temp.%';
+```
+
+- Triggers, event triggers, casts, aggregates and operators whose function was dropped
+  fail with a message that names it. Drop them.
+
+This version refuses to make permanent objects that use a function, operator or type of
+`pg_temp`; PostgreSQL makes them and drops them with the session. Casts, collations,
+conversions, operator classes and text search objects in `pg_temp` are refused as well, and
+a temporary type cannot have the name of a permanent one.
 
 ## Other statements that did not last
 
@@ -656,7 +737,7 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
-Two more gave wrong rows whenever a statement had a certain form:
+Four more gave wrong rows whenever a statement had a certain form:
 
 - `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
   the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
@@ -664,6 +745,13 @@ Two more gave wrong rows whenever a statement had a certain form:
 - A list of column aliases that uses the name of another column of the table, as in
   `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
   an `UPDATE` through a view of this form could change the wrong column.
+- `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
+  ignored, and the values went into the first columns of the table in their order. With
+  `ON CONFLICT` the wrong row could be updated, or a new one inserted.
+- Two conditions `x IN (SELECT ...)`, `NOT IN`, `= ANY` or `op ALL` in one statement whose
+  subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
+  `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
+  could change or delete the wrong rows.
 
 Look for such statements in applications and views, and check what they have written.
 

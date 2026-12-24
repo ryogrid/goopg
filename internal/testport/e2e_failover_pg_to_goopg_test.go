@@ -191,7 +191,9 @@ func runFailoverPGToGoopg(t *testing.T, repo, pgBasebackupBin, psqlBin string, m
 				if workCtx.Err() != nil {
 					return
 				}
-				if _, err := conn.ExecContext(workCtx,
+				// Not with workCtx: PostgreSQL commits an INSERT that is cancelled
+				// while it waits for the standby, and it would count as replicated.
+				if _, err := conn.ExecContext(context.Background(),
 					"INSERT INTO public.bench_log (client, src) VALUES ($1, 'pre')",
 					clientID); err != nil {
 					if workCtx.Err() != nil {

@@ -33,6 +33,7 @@ type ddlFunction struct {
 // namedFunctions returns the functions of the name in schema, or in those of the
 // search path for "". Unlike a call, a statement never finds one elsewhere.
 func (c *Catalog) namedFunctions(schema, name string) []ddlFunction {
+	schema = c.realSchema(schema)
 	var out []ddlFunction
 	where := func(s string) int {
 		if schema != "" {

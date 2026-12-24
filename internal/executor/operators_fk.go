@@ -9,7 +9,6 @@ package executor
 // queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -134,38 +133,98 @@ func RunDeferredFKChecks(ctx *Context, sess *BasicSession) error {
 
 func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
+	if !ok || len(checks) == 0 {
 		return nil
 	}
-	// PG runs deferred RI checks at COMMIT under a freshly pushed "latest"
-	// snapshot, not the firing statement's (possibly long-pinned) snapshot.
-	// Install one for the duration of these scans so the parent-existence probe
-	// (and the child-row scan in fullTableFKCheck) sees rows committed by
-	// concurrent transactions after this transaction's snapshot was taken — the
-	// fk-snapshot spec's s2 (REPEATABLE READ) must see s1's just-committed
-	// fk_parted_pk(2) at COMMIT. Own uncommitted writes stay visible because
-	// TupleVisibleSubxact classifies ctx.Tx.XID as self regardless of snapshot.
-	// 0119-0004 (deferred-ri-fresh-snapshot).
+	snap, query := ctx.Snap, ctx.afterTrigQuery
+	defer func() { ctx.Snap, ctx.afterTrigQuery = snap, query }()
+	ctx.afterTrigQuery = &afterTriggerQuery{firing: true}
 	if ctx.TxnMgr != nil {
-		savedSnap := ctx.Snap
-		ctx.Snap = ctx.TxnMgr.FreshSnapshot()
-		defer func() { ctx.Snap = savedSnap }()
+		s, err := ctx.TxnMgr.SnapshotFor(ctx.Tx)
+		if err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
+		}
+		ctx.Snap = s.Clone()
 	}
-	for _, check := range checks {
-		childTbl, ok := im.LookupTableByOID(check.ChildOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	// The tables may have been altered since.
+	current := func(tbl *catalog.Table) (*catalog.Table, bool) {
+		return im.LookupTableByOID(tbl.OID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	}
+	type constraint struct {
+		child uint32
+		name  string
+	}
+	scanned := map[constraint]bool{}
+	for i := range checks {
+		c := &checks[i]
+		if err := checkInterrupts(ctx); err != nil {
+			return err
+		}
+		if c.ref != nil {
+			ref := *c.ref
+			var child, parent, row bool
+			ref.child, child = current(ref.child)
+			ref.parent, parent = current(ref.parent)
+			ref.row, row = current(ref.row)
+			if !child || !parent || !row {
+				continue
+			}
+			err := func() error {
+				defer ctx.beginRIQuery(true)()
+				return ref.assertUnreferenced(ctx, true)
+			}()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		// Not c.row.owner: the constraint can be one of a partition of it.
+		owner, ok := im.LookupTableByOID(c.ChildOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
-		if err := fullTableFKCheck(ctx, childTbl, check.FK); err != nil {
+		stored, ok := current(c.row.stored)
+		if !ok {
+			continue
+		}
+		if ctx.Catalog.RelFileNode(stored) != c.rel {
+			// PostgreSQL does not let the table be rewritten or truncated with
+			// events pending. Here it can be, and the row is somewhere else.
+			if key := (constraint{owner.OID, c.FK.Name}); !scanned[key] {
+				scanned[key] = true
+				if err := fullTableFKCheckLatest(ctx, owner, c.FK); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		ev := &fkEvent{owner: owner, stored: stored, ptr: c.row.ptr}
+		alive, now, err := ev.storedRow(ctx)
+		if err != nil {
+			return err
+		}
+		if now != nil {
+			vals, _ := fkColValues(stored.Columns, c.FK.Columns, now)
+			alive = slices.EqualFunc(vals, c.vals, datumEquals)
+		}
+		if !alive {
+			continue
+		}
+		if err := lockReferencedRow(ctx, owner, stored, c.FK, c.vals); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// fullTableFKCheckLatest is fullTableFKCheck with a new snapshot.
+func fullTableFKCheckLatest(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKey) error {
+	defer ctx.beginRIQuery(true)()
+	return fullTableFKCheck(ctx, tbl, fk)
+}
+
 // fullTableFKCheck scans every row in childTbl and verifies each row's FK
-// column values exist in the referenced parent table. Used for deferred
-// constraint checks at COMMIT time.
+// column values exist in the referenced parent table (RI_Initial_Check).
 //
 // childTbl is frequently the storage-less partitioned ROOT: the deferred-FK
 // queue (fkEvent.run, operators_storage.go) and ALTER TABLE
@@ -173,7 +232,7 @@ func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 // on the root), never the leaf a row was actually routed into. A root has
 // zero physical blocks, so scanning only childTbl silently finds nothing —
 // this is the M0134-0005h COMMIT-tier integrity gap. Mirror the sibling scans
-// scanTableForMatch/scanTableForMatchFKWait: scan childTbl itself (a no-op for
+// scanTableForMatchFKWait: scan childTbl itself (a no-op for
 // a storage-less root, harmless/needed for a real table) THEN every
 // allDescendants(childTbl) partition/inheritance descendant, so a violating
 // row that lives only in a leaf partition (or a partition of a partition) is
@@ -292,44 +351,68 @@ func cloneAndValidateAttachPartitionFKs(ctx *Context, parentTbl, childTbl *catal
 // %q` shape, where %q-table is the actual relation being written (leaf) and
 // %q-constraint inherits the parent's autogenerated name.
 func assertParentExists(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *catalog.Table, fk catalog.ForeignKey, vals []Datum) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	parentTbl := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	parentTbl, refCols := referencedKey(ctx, fk)
 	if parentTbl == nil {
 		return nil // referenced table not found (CREATE TABLE out of order) — skip
 	}
-	// Determine the referenced columns.
-	refCols := fk.RefColumns
-	if len(refCols) == 0 {
-		refCols = pkColumns(ctx, parentTbl)
-	}
-	// FK INSERT check uses the wait-aware scan: when a matching parent row's
-	// xmax is in-flight, block until that updater commits or aborts, then
-	// either re-scan or surface a moved-partition error (M0100-0005q). This
-	// mirrors PostgreSQL's RI_FKey_check SELECT FOR KEY SHARE semantics.
+	// Wait-aware: when a matching parent row's xmax is in-flight, block until
+	// that updater commits or aborts, then either re-scan or surface a
+	// moved-partition error (M0100-0005q).
 	found, err := scanTableForMatchFKWait(ctx, parentTbl, refCols, vals, 0)
-	if err != nil {
+	if err != nil || found {
 		return err
 	}
-	if !found {
-		if reportTbl == nil {
-			reportTbl = fkOwnerTbl
-		}
-		reportName := ""
-		if reportTbl != nil {
-			reportName = reportTbl.Name
-		}
-		return (&ExecError{
-			Code: "23503",
-			Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q",
-				reportName, fkConstraintName(fkOwnerTbl, fk)),
-			Detail: fmt.Sprintf("Key (%s)=(%s) is not present in table %q.",
-				strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkOwnerTbl, fk.Columns, vals), parentTbl.Name),
-		}).aboutConstraint(cmp.Or(reportTbl, fkOwnerTbl), fkConstraintName(fkOwnerTbl, fk))
+	return errNoReferencedRow(ctx, fkOwnerTbl, reportTbl, fk, vals, parentTbl)
+}
+
+// lockReferencedRow is the query of RI_FKey_check: it looks for the row that a
+// new row of the foreign key refers to and locks it FOR KEY SHARE, so that it
+// stays until this transaction ends. The errors are those of assertParentExists.
+func lockReferencedRow(ctx *Context, owner, stored *catalog.Table, fk catalog.ForeignKey, vals []Datum) error {
+	parent, refCols := referencedKey(ctx, fk)
+	if parent == nil {
+		return nil
 	}
-	return nil
+	defer ctx.beginRIQuery(parent.PartitionMethod != "")()
+	found, err := lockRowWithKey(ctx, parent, refCols, vals)
+	if err != nil || found {
+		return err
+	}
+	return errNoReferencedRow(ctx, owner, stored, fk, vals, parent)
+}
+
+// referencedKey returns the table that fk refers to, if it exists, and the
+// columns there.
+func referencedKey(ctx *Context, fk catalog.ForeignKey) (*catalog.Table, []string) {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil, nil
+	}
+	parent := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if parent == nil {
+		return nil, nil
+	}
+	if len(fk.RefColumns) > 0 {
+		return parent, fk.RefColumns
+	}
+	return parent, pkColumns(ctx, parent)
+}
+
+func errNoReferencedRow(ctx *Context, owner, stored *catalog.Table, fk catalog.ForeignKey, vals []Datum, parent *catalog.Table) error {
+	if stored == nil {
+		stored = owner
+	}
+	name := ""
+	if stored != nil {
+		name = stored.Name
+	}
+	return (&ExecError{
+		Code: "23503",
+		Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q",
+			name, fkConstraintName(owner, fk)),
+		Detail: fmt.Sprintf("Key (%s)=(%s) is not present in table %q.",
+			strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, owner, fk.Columns, vals), parent.Name),
+	}).aboutConstraint(stored, fkConstraintName(owner, fk))
 }
 
 // fkConstraintName synthesises the auto-generated PG constraint name
@@ -527,8 +610,6 @@ func fkValsForDetail(ctx *Context, tbl *catalog.Table, colNames []string, vals [
 	return sb.String()
 }
 
-// scanTableForMatch returns true if tbl has a visible row where the named
-// columns match the given values exactly.
 // allDescendants returns all partition/inheritance descendants of tbl
 // (direct children, their children, etc.) in breadth-first order.
 // Multi-level partition hierarchies (e.g. trunc_a → trunc_a2 → trunc_a21)
@@ -615,29 +696,115 @@ func lockForRICheck(ctx *Context, tbl *catalog.Table, partitions []*catalog.Tabl
 	}
 	if ctx.TxnMgr != nil && ExclusiveLockEpoch() != ctx.LockEpoch {
 		// Somebody may have put the rows into a new file since the snapshot.
-		snap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx)
-		if err != nil {
-			return err
-		}
-		ctx.Snap = snap.Clone()
+		ctx.riSnapshot()
 	}
 	return nil
 }
 
-func scanTableForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
-	found, err := scanRelForMatch(ctx, tbl, colNames, vals)
-	if err != nil || found {
-		return found, err
+// lockRowWithKey is lockMatchingRow for a unique key of tbl.
+func lockRowWithKey(ctx *Context, tbl *catalog.Table, cols []string, vals []Datum) (bool, error) {
+	return lockMatchingRow(ctx, tbl, keyPartitions(ctx, tbl, cols, vals), cols, vals)
+}
+
+// keyPartitions are the partitions of tbl that can have a row with a unique key:
+// the one for the key, or all if that is not known.
+func keyPartitions(ctx *Context, tbl *catalog.Table, cols []string, vals []Datum) []*catalog.Table {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok || tbl.PartitionMethod == "" {
+		return nil
 	}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx)) {
-			found, err = scanRelForMatch(ctx, child, colNames, vals)
-			if err != nil || found {
-				return found, err
-			}
+	all := foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx))
+	key := make(Row, len(tbl.Columns))
+	for i := range key {
+		key[i] = NullDatum
+	}
+	for i, at := range fkColumnIndexes(tbl.Columns, cols) {
+		if at >= 0 {
+			key[at] = vals[i]
+		}
+	}
+	if leaf, err := routeToAnyPartition(tbl, key, im, ctx); err == nil && leaf != nil && slices.Contains(all, leaf) {
+		return []*catalog.Table{leaf}
+	}
+	return all
+}
+
+// lockMatchingRow is the query of the foreign key triggers for one row,
+//
+//	SELECT 1 FROM tbl WHERE cols = vals FOR KEY SHARE
+//
+// where partitions are those of tbl to look at. It runs with ctx.Snap.
+func lockMatchingRow(ctx *Context, tbl *catalog.Table, partitions []*catalog.Table, cols []string, vals []Datum) (bool, error) {
+	if err := lockForRICheck(ctx, tbl, partitions); err != nil {
+		return false, err
+	}
+	for _, t := range append([]*catalog.Table{tbl}, partitions...) {
+		if t.PartitionMethod != "" {
+			continue // it has no rows itself
+		}
+		if found, err := lockMatchingRowOf(ctx, t, cols, vals); err != nil || found {
+			return found, err
 		}
 	}
 	return false, nil
+}
+
+func lockMatchingRowOf(ctx *Context, tbl *catalog.Table, cols []string, vals []Datum) (found bool, err error) {
+	rel := ctx.Catalog.RelFileNode(tbl)
+	o := &lockRowsOp{ctx: ctx, lockStrength: storage.HeapXmaxKeyShrLock, lockRelName: tbl.Name,
+		plan: &optimizer.LockRows{Locks: []optimizer.LockedRel{{Table: tbl}}}}
+	at := fkColumnIndexes(tbl.Columns, cols)
+	lock := func(ptr storage.ItemPointer) (bool, error) {
+		newest, followed, skipped, err := o.stampLock(rel, ptr)
+		if err != nil || skipped {
+			return false, err
+		}
+		if !followed {
+			return true, nil
+		}
+		row, err := o.refetchRow(rel, newest)
+		return row != nil && fkRowMatchesAt(at, row, vals), err
+	}
+	tree, key := openFKIndex(ctx, tbl, cols, vals)
+	if tree == nil {
+		err = scanHeap(ctx, rel, tbl.Columns, ctx.tupleVisible, func(ptr storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+			if fkRowMatchesAt(at, row, vals) {
+				found, err = lock(ptr)
+			}
+			return found, err
+		})
+		return found, err
+	}
+	// No index page may be held while the lock is waited for.
+	var ptrs []storage.ItemPointer
+	err = scanFKIndex(ctx, rel, tree, key, func(ptr storage.ItemPointer, _ storage.HeapTuple) bool {
+		ptrs = append(ptrs, ptr)
+		return true
+	})
+	for i := 0; err == nil && !found && i < len(ptrs); i++ {
+		found, err = lock(ptrs[i])
+	}
+	return found, err
+}
+
+// crosscheckSees says whether the transaction's own snapshot sees the version at
+// ptr, if a query runs with a newer one (beginRIQuery).
+func (c *Context) crosscheckSees(rel storage.RelFileNode, ptr storage.ItemPointer) (bool, error) {
+	if c.riCrosscheck == nil {
+		return true, nil
+	}
+	s, err := c.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return false, err
+	}
+	s.RLock()
+	tup, err := storage.PageGetHeapTuple(s.Page(), ptr.Offset)
+	s.RUnlock()
+	c.Pool.Unpin(s)
+	if err != nil {
+		return false, unreadableTuple(rel, ptr, err)
+	}
+	return heapTupleVisible(&tup.Header, c.riCrosscheck, c.Tx.XID, c.TxnMgr, c.CmdID, c.comboStore(), c.MultiXact), nil
 }
 
 // detachPartitionFKRefCheck implements RI_PartitionRemove_Check
@@ -757,18 +924,6 @@ func scanRefTableForDetachedPartitionMatch(ctx *Context, im *catalog.InMemory, f
 	return found, err
 }
 
-func scanRelForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
-	rel := ctx.Catalog.RelFileNode(tbl)
-	cols := tbl.Columns
-	colIdx := fkColumnIndexes(cols, colNames)
-	found := false
-	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
-		found = fkRowMatchesAt(colIdx, row, vals)
-		return found, nil
-	})
-	return found, err
-}
-
 // fkPendingRef carries identity of a matched-but-blocked FK parent row so
 // the wait+retry loop in scanTableForMatchFKWait can (a) wait on the updater
 // XID and (b) detect the moved-to-another-partition sentinel on the same slot
@@ -780,7 +935,7 @@ type fkPendingRef struct {
 	slot uint16
 }
 
-// scanRelForFKMatch is scanRelForMatch with one extra outcome: it surfaces the
+// scanRelForFKMatch surfaces the
 // (xid, rel, blk, slot) of the first matched parent row whose xmax is in-flight
 // (a non-self transaction in the live active set, ignoring lock-only xmax).
 //
@@ -932,11 +1087,29 @@ func fkPendingOutcome(ctx *Context, tuple storage.HeapTuple, rel storage.RelFile
 func scanIndexForFKMatch(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (bool, *fkPendingRef, error) {
 	var pending *fkPendingRef
 	found := false
-	err := tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		if ctx.Ctx != nil {
-			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return false, cerr
-			}
+	err := scanFKIndex(ctx, rel, tree, key, func(ptr storage.ItemPointer, tuple storage.HeapTuple) bool {
+		clean, pend := fkPendingOutcome(ctx, tuple, rel, ptr.Block, ptr.Offset)
+		if clean {
+			found = true
+			return false
+		}
+		if pending == nil {
+			pending = pend
+		}
+		return true
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return found, pending, nil
+}
+
+// scanFKIndex calls fn for the visible rows that have the key in the index, until
+// it returns false. An index page is locked meanwhile.
+func scanFKIndex(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, fn func(ptr storage.ItemPointer, tuple storage.HeapTuple) bool) error {
+	return tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		if err := checkInterrupts(ctx); err != nil {
+			return false, err
 		}
 		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
@@ -948,13 +1121,11 @@ func scanIndexForFKMatch(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// deeper in the same-page chain, so visibility must be evaluated
 		// per member — reading only the root reports a false no-match for
 		// a perfectly live parent (the fk-contention regression, M0143-0010).
-		// The visibility test is the seq-scan twin's TupleVisibleSubxact so
-		// the two paths cannot diverge.
 		var tuple storage.HeapTuple
 		var slot uint16
 		visible := false
 		eachHeapChainMember(s.Page(), ptr.Offset, func(t storage.HeapTuple, mslot uint16) bool {
-			if !transam.TupleVisibleSubxact(t.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
+			if !ctx.tupleVisible(&t.Header) {
 				return true // invisible member — try its HOT successor
 			}
 			tuple, slot, visible = t, mslot, true
@@ -962,21 +1133,26 @@ func scanIndexForFKMatch(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		})
 		s.RUnlock()
 		ctx.Pool.Unpin(s)
-		if !visible {
-			return true, nil
-		}
-		if clean, pend := fkPendingOutcome(ctx, tuple, rel, ptr.Block, slot); clean {
-			found = true
-			return false, nil
-		} else if pending == nil {
-			pending = pend
-		}
-		return true, nil
+		return !visible || fn(storage.ItemPointer{Block: ptr.Block, Offset: slot}, tuple), nil
 	})
-	if err != nil {
-		return false, nil, err
+}
+
+// openFKIndex returns the unique index on colNames and the key of vals in it, or
+// nil if there is none that can be used.
+func openFKIndex(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (*nbtree.BTree, []byte) {
+	idx := findFKCoveringUniqueIndex(ctx, tbl, colNames)
+	if idx == nil {
+		return nil, nil
 	}
-	return found, pending, nil
+	key := fkProbeKeyForIndex(ctx, idx, tbl, colNames, vals)
+	if key == nil {
+		return nil, nil
+	}
+	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+	if err != nil {
+		return nil, nil
+	}
+	return tree, key
 }
 
 // scanRelForFKMatchSeq is the unindexed full-heap-scan fallback, used when no
@@ -1021,19 +1197,15 @@ func scanRelForFKMatchSeq(ctx *Context, tbl *catalog.Table, colNames []string, v
 // index exists or the probe key can't be built (e.g. a partial-NULL
 // multi-column FK value).
 func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, *fkPendingRef, error) {
-	if idx := findFKCoveringUniqueIndex(ctx, tbl, colNames); idx != nil {
-		if key := fkProbeKeyForIndex(ctx, idx, tbl, colNames, vals); key != nil {
-			idxRel := ctx.Catalog.IndexRelFileNode(idx)
-			if tree, err := openIndexBTree(ctx, idx, idxRel); err == nil {
-				return scanIndexForFKMatch(ctx, ctx.Catalog.RelFileNode(tbl), tree, key)
-			}
-		}
+	if tree, key := openFKIndex(ctx, tbl, colNames, vals); tree != nil {
+		return scanIndexForFKMatch(ctx, ctx.Catalog.RelFileNode(tbl), tree, key)
 	}
 	return scanRelForFKMatchSeq(ctx, tbl, colNames, vals)
 }
 
-// scanTableForMatchFKWait performs scanTableForMatch with row-level wait
-// semantics for FK enforcement (M0100-0005q).  When the scan finds a matching
+// scanTableForMatchFKWait says whether tbl has a visible row where the named
+// columns match the given values, with row-level wait semantics for FK
+// validation (M0100-0005q).  When the scan finds a matching
 // parent row whose xmax is from an in-flight non-self transaction, it waits
 // for that transaction to commit or abort, then either:
 //   - raises 40001 "tuple to be locked was already moved to another partition
@@ -1044,24 +1216,7 @@ func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals
 //
 // pos is the AST position used for the error.  Pass 0 if unavailable.
 func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum, pos int) (bool, error) {
-	im, _ := ctx.Catalog.(*catalog.InMemory)
-	var children []*catalog.Table
-	if im != nil && tbl.PartitionMethod != "" {
-		children = foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx))
-		// Only one partition can have the key; the others are not locked.
-		key := make(Row, len(tbl.Columns))
-		for i := range key {
-			key[i] = NullDatum
-		}
-		for i, at := range fkColumnIndexes(tbl.Columns, colNames) {
-			if at >= 0 {
-				key[at] = vals[i]
-			}
-		}
-		if leaf, err := routeToAnyPartition(tbl, key, im, ctx); err == nil && leaf != nil && slices.Contains(children, leaf) {
-			children = []*catalog.Table{leaf}
-		}
-	}
+	children := keyPartitions(ctx, tbl, colNames, vals)
 	if err := lockForRICheck(ctx, tbl, children); err != nil {
 		return false, err
 	}
@@ -1124,101 +1279,12 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// heap_lock_tuple's HeapTupleUpdated → ERRCODE_T_R_SERIALIZATION_FAILURE.
 		// Under READ COMMITTED we fall through and re-scan, which finds the row
 		// gone (DELETE) and lets the caller emit the 23503 FK violation, or
-		// re-finds a still-matching version.  Mirrors fkChildWaitForInFlightInsert
-		// on the referenced-DELETE side (isolation spec fk-partitioned-2).
+		// re-finds a still-matching version (isolation spec fk-partitioned-2).
 		if ctx.Tx.Isolation != transam.IsolationReadCommitted &&
 			ctx.TxnMgr != nil && !ctx.TxnMgr.HasAbortedXID(pending.xid) {
 			return false, &ExecError{
 				Code:    "40001",
 				Message: "could not serialize access due to concurrent update",
-			}
-		}
-	}
-}
-
-// detectInFlightChildInsert scans childTbl (plus its partition / inheritance
-// children) for the first row whose FK columns match vals AND whose xmin is
-// an in-flight non-self transaction.  Returns (xid, true) when such a row is
-// found, or (0, false) otherwise.
-//
-// "In-flight" here means: xmin is recorded as in-progress in our snapshot
-// (so the inserter started before us OR materialised its xid into the active
-// set at any point we still observe) AND the inserter is still active in the
-// txn manager.  Subxacts roll up to their top-level via SubxactResolver — we
-// pin to the simpler top-level check here because FK enforcement always sees
-// the top-level xid stamped on the heap row by the inserter.  This match
-// criterion mirrors the upstream RI_FKey_*_del trigger's "did a concurrent
-// transaction insert a referencing row I cannot see in my snapshot?" probe.
-//
-// Used by fkChildWaitForInFlightInsert (M0100-0005w): when a parent DELETE
-// would touch (CASCADE / SET NULL) or guard against (NO ACTION / RESTRICT)
-// child rows that a concurrent INSERT made invisible to our snapshot, block
-// on the inserter, then surface 40001 in RR/Serializable.
-func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (holder storage.TransactionID, found bool, err error) {
-	tables := []*catalog.Table{childTbl}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, foreignKeyPartitions(im, childTbl, 0)...)
-	}
-	for _, t := range tables {
-		rel := ctx.Catalog.RelFileNode(t)
-		cols := t.Columns
-		fkIdx := fkColumnIndexes(cols, fkCols)
-		inFlight := func(h *storage.HeapTupleHeader) bool {
-			return h.Xmin != storage.InvalidTransactionID && !ctx.isOwnXID(h.Xmin) && ctx.Snap.HasInProgress(h.Xmin) &&
-				ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(h.Xmin)
-		}
-		err := scanHeap(ctx, rel, cols, inFlight, func(_ storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
-			if found = fkRowMatchesAt(fkIdx, row, vals); found {
-				holder = tuple.Header.Xmin
-			}
-			return found, nil
-		})
-		if found || err != nil {
-			return holder, found, err
-		}
-	}
-	return 0, false, nil
-}
-
-// fkChildWaitForInFlightInsert is the wait+retry wrapper around
-// detectInFlightChildInsert (M0100-0005w).  When a concurrent xact has
-// inserted a referencing row that our snapshot cannot see, this function
-// blocks on the inserter and then surfaces 40001 under RR/Serializable
-// (matching upstream's RI_FKey_*_del crosscheck-snapshot serialization
-// error).  Under RC, the snapshot is refreshed and the caller is expected
-// to proceed with its scan — the now-committed child row will be visible
-// and processed normally by CASCADE / SET NULL / RESTRICT / NO ACTION.
-func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) error {
-	for {
-		xid, found, err := detectInFlightChildInsert(ctx, childTbl, fkCols, vals)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
-		}
-		if err := waitForXact(ctx, xid); err != nil {
-			return err
-		}
-		// RR / Serializable: if the inserter committed, the FK enforcement
-		// would touch a row that didn't exist in our snapshot — that's
-		// the upstream "concurrent update" serialization break.  Match
-		// the wire shape ExecError emits for plain DML EPQ retries.
-		if ctx.Tx.Isolation != transam.IsolationReadCommitted {
-			if ctx.TxnMgr != nil && !ctx.TxnMgr.HasAbortedXID(xid) {
-				return &ExecError{
-					Code:    "40001",
-					Message: "could not serialize access due to concurrent update",
-				}
-			}
-		}
-		// RC: refresh snapshot so the next iteration (and the caller's
-		// own scans) see the committed insert.  Loop in case another
-		// concurrent xact slipped in a fresh in-flight INSERT while we
-		// were waiting.
-		if ctx.TxnMgr != nil {
-			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
-				ctx.Snap = snap.Clone()
 			}
 		}
 	}
