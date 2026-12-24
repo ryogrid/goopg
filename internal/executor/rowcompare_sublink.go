@@ -99,7 +99,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (
 	switch {
 	case lowered:
 	case x.IsNonCorrelated:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 	default:
 		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}

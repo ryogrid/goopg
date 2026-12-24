@@ -10482,7 +10482,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 				return nil, err
 			}
 		case x.IsNonCorrelated:
-			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 		default:
 			// All sublinks of the statement share the store: the row alone
 			// is the key of another sublink too.
@@ -10666,7 +10666,7 @@ func evalExistsExpr(x *optimizer.ExistsExpr, slot SlotView, ctx *Context) (Datum
 		// where lowering verified it, and a non-correlated EXISTS is
 		// never lowered (no params) — keep the historical
 		// clear-on-depth-change guard (Stage 10).
-		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == 1 {
 			stat.CacheHits++
 			return cached[0], nil
@@ -10773,7 +10773,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum
 	case lowered:
 		cacheKey = loweredKey
 	case x.IsNonCorrelated:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 	default:
 		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}
@@ -11131,7 +11131,7 @@ func evalArraySubquery(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *Conte
 	if x.IsNonCorrelated {
 		stat := ctx.subPlanStat(x)
 		stat.Calls++
-		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == 1 {
 			stat.CacheHits++
 			return cached[0], nil
@@ -11236,7 +11236,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		// An initplan, as an uncorrelated ARRAY sublink.
 		stat := ctx.subPlanStat(x)
 		stat.Calls++
-		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == x.NCols {
 			stat.CacheHits++
 			return cached, nil
@@ -19392,14 +19392,11 @@ func subqueryCacheKey(row Row) string {
 	return strings.Join(parts, "\x00")
 }
 
-// nonCorrelatedCacheKey returns a constant cache key for a given
-// non-correlated subquery node. The pointer-derived suffix keeps
-// keys for distinct subquery sites distinct within a single query
-// (so two unrelated non-correlated SubPlans don't share a cached
-// result), while collapsing all outer rows for the same SubPlan
-// onto a single entry. (M0058-0001.)
-func nonCorrelatedCacheKey(x interface{}) string {
-	return fmt.Sprintf("\x00nc:%p", x)
+// nonCorrelatedCacheKey returns the one cache key of a non-correlated subquery
+// (M0058-0001). Copies of the expression, such as those for the members of a
+// partitioned table, have the same plan: it is one InitPlan, which runs once.
+func nonCorrelatedCacheKey(x optimizer.Expr, plan optimizer.Node) string {
+	return fmt.Sprintf("\x00nc:%T:%p", x, plan)
 }
 
 // isValidBoolInput reports whether v is a valid PostgreSQL boolean literal.
