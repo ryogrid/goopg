@@ -11568,7 +11568,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -11867,7 +11867,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -13420,7 +13420,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 		if col.Type.IsArray {
 			// An array column's key literal takes the array type
 			// (array_in), as the comparison coercion does
-			// (coerceDatetimeArrayOperands): '{1, 2, 3}' must probe and
+			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
 				TargetType: strings.ToLower(col.Type.Name) + "[]", SourceType: "unknown"}
@@ -15839,6 +15839,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				used = append(used, i)
 			}
 		}
+		sel = CastAssignedRows(sel, func(i int) catalog.Type { return tbl.Columns[mapped[i]].Type })
 		appended := defaultAppendableColumns(cat, tbl, present)
 		if keepsSelectScan(s.Select, sel, tbl, used, mapped, cat) {
 			sel = selectScan(sel)
@@ -15880,7 +15881,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				if perr != nil {
 					return nil, perr
 				}
-				targets = append(targets, pe)
+				targets = append(targets, CastAssigned(pe, col.Type))
 				outSchema = append(outSchema, SchemaColumn{Name: col.Name, Type: col.Type})
 				colIndex = append(colIndex, ord)
 			}
@@ -15912,12 +15913,12 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			ctx := &resolveContext{cat: cat, settings: ps}
 			// A-01(ii) cut 2: those subqueries allocate from the statement scope.
 			ctx.rtScope = scope
-			for _, e := range r {
+			for i, e := range r {
 				pe, err := resolveExpr(e, ctx)
 				if err != nil {
 					return nil, err
 				}
-				row = append(row, pe)
+				row = append(row, CastAssigned(pe, tbl.Columns[colIndex[i]].Type))
 			}
 			rows = append(rows, row)
 		}
@@ -15939,7 +15940,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				if err != nil {
 					return nil, err
 				}
-				rows[i] = append(rows[i], pe)
+				rows[i] = append(rows[i], CastAssigned(pe, tbl.Columns[ord].Type))
 			}
 		}
 		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
@@ -16497,7 +16498,7 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 				if err != nil {
 					return err
 				}
-				set[col.Ordinal] = expr
+				set[col.Ordinal] = CastAssigned(expr, col.Type)
 			}
 			return nil
 		case *parser.SubqueryExpr:
@@ -16519,6 +16520,14 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 			if err != nil {
 				return err
 			}
+			innerPlan = CastAssignedRows(innerPlan, func(i int) catalog.Type {
+				if i < len(a.Columns) {
+					if col, ok := cat.LookupColumn(tbl, a.Columns[i]); ok {
+						return col.Type
+					}
+				}
+				return catalog.Type{}
+			})
 			sharedRow := &MultiAssignSubqRow{
 				pos:             a.Pos(),
 				Plan:            innerPlan,
@@ -16571,10 +16580,13 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 		if serr != nil {
 			return serr
 		}
+		if expr, err = castElementAssigned(cat, expr, col, a.Pos()); err != nil {
+			return err
+		}
 		expr = &FuncCall{pos: a.Pos(), Name: "array_assign_subscript", Args: []Expr{cur, sub, expr},
 			ReturnType: col.Type.Name + "[]"}
 	}
-	set[col.Ordinal] = expr
+	set[col.Ordinal] = CastAssigned(expr, col.Type)
 	return nil
 }
 
@@ -17150,7 +17162,10 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 					return nil, false, nil
 				}
 				pe, err := resolveExpr(def, defaultCtx)
-				return pe, err == nil, err
+				if err != nil {
+					return nil, false, err
+				}
+				return CastAssigned(pe, col.Type), true, nil
 			}
 			for i, ve := range wc.InsertValues {
 				ord := ordinals[i]
@@ -17178,7 +17193,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 				if err != nil {
 					return nil, err
 				}
-				exprs = append(exprs, expr)
+				exprs = append(exprs, CastAssigned(expr, tbl.Columns[ord].Type))
 				colIdx = append(colIdx, ord)
 			}
 			for ord := range tbl.Columns {
@@ -20583,10 +20598,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		// of by declaration order. M0097-enum-cmp.
 		switch x.Op {
 		case parser.OpContains, parser.OpContainedBy, parser.OpOverlap:
-			l, r = coerceDatetimeArrayOperands(l, r)
+			l, r = coerceArrayLiterals(l, r)
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			l, r = coerceComparisonOperands(l, r)
-			l, r = coerceDatetimeArrayOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
 			if strings.EqualFold(lt.Name, "name") && !strings.EqualFold(rt.Name, "name") && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
@@ -20624,7 +20638,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}

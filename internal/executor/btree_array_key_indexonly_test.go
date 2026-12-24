@@ -168,7 +168,8 @@ func TestArrayIndexOnlyScanAnswersFromKey(t *testing.T) {
 			`{"2021-03-04 05:06:07+00"}`},
 		// array_out escapes the backslash inside the quoted element, so PG prints
 		// the two-character run `\\` before the hex: {"\\x0304"}.
-		{"bytea", "bytea[]", `{\x0102}`, `{\x0304}`, `{"\\x0304"}`},
+		// array_in removes an unquoted backslash too, so the input has two.
+		{"bytea", "bytea[]", `{"\\x0102"}`, `{"\\x0304"}`, `{"\\x0304"}`},
 		// reg* family: the element's key is the 8-byte unsigned OID, and the
 		// NAME literal is resolved to that OID on encode through the SAME
 		// regIdentifierInput the heap element path uses. The `want` is the name
@@ -255,7 +256,7 @@ func arrBulkInserts(name string) []string {
 		}
 	case "bytea":
 		for i := 0; i < n; i++ {
-			vals = append(vals, fmt.Sprintf("'{\\x%04x}'", 0x1000+i))
+			vals = append(vals, fmt.Sprintf(`'{"\\x%04x"}'`, 0x1000+i))
 		}
 	default:
 		return nil

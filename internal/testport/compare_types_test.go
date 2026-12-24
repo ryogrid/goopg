@@ -39,3 +39,15 @@ func TestPort_ComparePlans(t *testing.T) { runCompareScript(t, "compare_plans") 
 
 // TestPort_FunctionLiterals: date and time literals in functions.
 func TestPort_FunctionLiterals(t *testing.T) { runCompareScript(t, "function_literals") }
+
+// TestPort_AssignFloat: float4 and float8 stored as numeric and as integers.
+func TestPort_AssignFloat(t *testing.T) { runCompareScript(t, "assign_float") }
+
+func TestPort_AssignFloatFunctions(t *testing.T) { runCompareScript(t, "assign_float_functions") }
+
+func TestPort_AssignFloatPLpgSQL(t *testing.T) { runCompareScript(t, "assign_float_plpgsql") }
+
+func TestPort_AssignFloatArrays(t *testing.T) { runCompareScript(t, "assign_float_arrays") }
+
+// TestPort_ArrayLiterals: how the text of an array is read.
+func TestPort_ArrayLiterals(t *testing.T) { runCompareScript(t, "array_literals") }

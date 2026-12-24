@@ -71,6 +71,54 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 	return "(" + strings.Join(parts, ",") + ")", nil
 }
 
+// castRowFields is coerce_record_to_complex: the text of the row that row made of
+// elems, with its fields cast to those of the type typeName.
+func castRowFields(ctx *Context, row optimizer.Expr, elems []optimizer.Expr, text, typeName string, fields []catalog.Column) (string, error) {
+	if len(elems) != len(fields) {
+		detail := "Input has too few columns."
+		if len(elems) > len(fields) {
+			detail = "Input has too many columns."
+		}
+		return "", &ExecError{Code: "42846", Pos: row.Pos(), Message: "cannot cast type record to " + typeName, Detail: detail}
+	}
+	var vals []string
+	var nulls []bool
+	for i, e := range elems {
+		from, to := optimizer.ExprType(e), fields[i].Type
+		if from.IsArray || to.IsArray || !castNeedsElementType(from.Name, strings.ToLower(to.Name)) {
+			continue
+		}
+		if vals == nil {
+			var err error
+			if vals, nulls, err = parseRecordText(text); err != nil || len(vals) != len(fields) {
+				return text, nil // the input function reports it
+			}
+		}
+		if nulls[i] {
+			continue
+		}
+		d, err := typedFieldInput(ctx, from, vals[i], e.Pos())
+		if err == nil {
+			d, err = evalCastTyped(d, to.Name, from.Name, e.Pos(), ctx)
+		}
+		if err != nil {
+			return "", err
+		}
+		vals[i] = fieldText(ctx, to, d)
+	}
+	if vals == nil {
+		return text, nil
+	}
+	for i := range vals {
+		if nulls[i] {
+			vals[i] = ""
+		} else {
+			vals[i] = recordFieldQuote(vals[i])
+		}
+	}
+	return "(" + strings.Join(vals, ",") + ")", nil
+}
+
 // typedFieldInput is one field's (or array element's) input function: an
 // array field re-renders element by element, a composite field recurses,
 // everything else goes through evalCast to the field type.
@@ -171,15 +219,19 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 		return text, nil
 	}
 	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
-		if uses, err := usesDomain(ctx, catalog.Type{Name: elemType}); !uses || err != nil {
-			return text, err
+		if _, ok := nestedArrayDims(s); !ok {
+			return "", &ExecError{Code: "22P02", Pos: pos, Message: fmt.Sprintf("malformed array literal: \"%s\"", text),
+				Detail: "Multidimensional arrays must have sub-arrays with matching dimensions."}
 		}
-		for _, sub := range splitArrayElements(s) {
-			if _, err := arrayInElems(ctx, elemType, sub, pos); err != nil {
+		subs := splitArrayElements(s)
+		for i, sub := range subs {
+			out, err := arrayInElems(ctx, elemType, sub, pos)
+			if err != nil {
 				return "", err
 			}
+			subs[i] = out
 		}
-		return text, nil
+		return "{" + strings.Join(subs, ",") + "}", nil
 	}
 	delim := array.ElemDelim(elemType)
 	elems := parseTextArrayElemsDelim(s, delim)
@@ -210,17 +262,45 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 	return b.String(), nil
 }
 
+// nestedArrayDims is the dimensions of an array, as text to compare them; ok is
+// false if those of its parts differ.
+func nestedArrayDims(s string) (dims string, ok bool) {
+	if s = strings.TrimSpace(s); !strings.HasPrefix(s, "{") {
+		return "", true
+	}
+	subs := splitArrayElements(s)
+	for i, sub := range subs {
+		d, ok := nestedArrayDims(sub)
+		if !ok || i > 0 && d != dims {
+			return "", false
+		}
+		dims = d
+	}
+	return fmt.Sprintf("%d,%s", len(subs), dims), true
+}
+
 // castNeedsElementType tells whether the elements of an array have to be cast
 // from their type, because the text of one means another value in the type to.
 func castNeedsElementType(from, to string) bool {
 	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
 	case "float4":
-		return canonicalNumberType(to) == "float8"
+		return canonicalNumberType(to) == "float8" || isNumberBelowFloat(to)
+	case "float8", "numeric", "decimal":
+		return isNumberBelowFloat(to) || canonicalNumberType(to) == "float4"
 	case "timestamptz", "timestamp with time zone":
 		switch to {
 		case "date", "timestamp", "timestamp without time zone":
 			return true
 		}
+	}
+	return false
+}
+
+// isNumberBelowFloat reports a type that rounds a float or a numeric.
+func isNumberBelowFloat(to string) bool {
+	switch to {
+	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "numeric", "decimal":
+		return true
 	}
 	return false
 }
@@ -341,7 +421,7 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 	if val.IsNull() {
 		elems[i-1] = "NULL"
 	} else {
-		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, string(val.AppendValueText(nil)), x.Pos())
+		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, string(val.AppendValueText(nil)), x.Args[2].Pos())
 		if err != nil {
 			return NullDatum, err
 		}

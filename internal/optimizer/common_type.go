@@ -218,8 +218,13 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 			// The result has the type of the first argument, so the executor
 			// casts for the comparison only.
 			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
-			l, r = coerceDatetimeArrayOperands(l, r)
+			l, r = coerceArrayLiterals(l, r)
 			fc.Args[0], fc.Args[1] = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
+		}
+		return nil
+	case "array_cat":
+		if len(fc.Args) == 2 {
+			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -409,13 +414,13 @@ func coerceLiteralOperand(e, other Expr) Expr {
 	return &CastExpr{pos: lit.Pos(), Operand: lit, TargetType: name, SourceType: "unknown"}
 }
 
-// coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
-// that array type, so its elements are read as the element type.
-func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
+// coerceArrayLiterals casts a bare literal opposite an array to the type of the
+// array.
+func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	cast := func(lit, other Expr) Expr {
 		s, ok := lit.(*StringConst)
 		t := exprType(other)
-		if !ok || !t.IsArray {
+		if !ok || !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
 			return lit
 		}
 		switch n := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")); n {
@@ -446,7 +451,8 @@ func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
 		}
 		return l, r
 	}
-	return coerceMixedOperands(typedTimestampLiterals(l, r))
+	l, r = coerceMixedOperands(typedTimestampLiterals(l, r))
+	return coerceArrayLiterals(l, r)
 }
 
 func typedTimestampLiterals(l, r Expr) (Expr, Expr) {

@@ -140,6 +140,58 @@ func checkFloatRange(op parser.OpCode, l, r, result float64) error {
 	return nil
 }
 
+// floatDecimalDigits is FLT_DIG or DBL_DIG, 0 for another type.
+func floatDecimalDigits(typ string) int {
+	switch floatAggInput(typ) {
+	case isFloat4:
+		return 6
+	case isFloat8:
+		return 15
+	}
+	return 0
+}
+
+// castFloatToNumber is the cast of the float d, which prints with digits digits,
+// to numeric (float8_numeric) or an integer type (dtoi4, which rounds half to
+// even). ok is false for another type.
+func castFloatToNumber(d Datum, target string, digits, pos int) (out Datum, ok bool, err error) {
+	var limit float64
+	var name string
+	switch strings.ToLower(target) {
+	case "numeric", "decimal":
+	case "int2", "smallint":
+		limit, name = 1<<15, "smallint"
+	case "int4", "integer", "int":
+		limit, name = 1<<31, "integer"
+	case "int8", "bigint":
+		limit, name = 1<<63, "bigint"
+	default:
+		return d, false, nil
+	}
+	f, ok := floatAggValue(d, isFloat8)
+	if !ok {
+		return d, false, nil
+	}
+	if digits == 6 {
+		f = float64(float32(f)) // d is the shortest text of the float4
+	}
+	if name != "" {
+		f = math.RoundToEven(f)
+		if !(f >= -limit && f < limit) {
+			return Datum{}, true, &ExecError{Code: "22003", Message: name + " out of range"}
+		}
+		return NewIntDatum(int64(f)), true, nil
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return d, false, nil
+	}
+	m, scale, err := parseNumeric(strconv.FormatFloat(f, 'g', digits, 64))
+	if err != nil {
+		return Datum{}, true, &ExecError{Code: "22P02", Pos: pos, Message: err.Error()}
+	}
+	return newNumeric(m, int(scale)), true, nil
+}
+
 // floatAggDatum is a float8 that an aggregate or window function returns.
 func floatAggDatum(f float64) Datum {
 	return floatTextDatum(PGFloatOut(f, 64))

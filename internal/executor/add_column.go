@@ -227,6 +227,7 @@ func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
 	if add.def, err = optimizer.ResolveColumnDefault(e, storedPlanCatalog(o.ctx)); err != nil {
 		return withoutPosition(err)
 	}
+	add.def = optimizer.CastAssigned(add.def, add.col.Type)
 	if add.once = defaultHasOneValue(o.ctx, e); add.once {
 		add.value, err = add.evalDefault(o.ctx)
 	}
