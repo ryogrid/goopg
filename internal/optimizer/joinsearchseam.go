@@ -1305,6 +1305,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// truncate_useless_pathkeys' grouping and distinct arms.
 		groupPathkeys:    ctx.groupPathkeys,
 		distinctPathkeys: ctx.distinctPathkeys,
+		target:           ctx.target,
+		selectColumns:    ctx.selectColumns,
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.

@@ -25,6 +25,7 @@ var seqScanOnly = map[string]struct {
 	"considerparallel.go:subPlanParallelSafe":          {1, "unknown nodes are unsafe, as a foreign scan is"},
 	"targetlist_dml.go:nameTarget":                     {1, "a foreign target gets its alias where its change is planned"},
 	"groupingpaths.go:indexOrderedAggInput":            {1, "looks for an index"},
+	"targetcost.go:applyMemberTargets":                 {1, "the scans that appendRelSeqScanCost has priced"},
 	"joinsearch.go:appendRelSeqScanCost":               {1, "declines appendrels with other members"},
 	"joinsearch.go:baseSeqScanCostInputs":              {1, "a wrapper costs its paths itself"},
 	"joinsearch.go:initialRelRows":                     {1, "sizeForeignRels sets the size later"},

@@ -859,6 +859,10 @@ type resolveContext struct {
 	// context that is not a top-level FROM clause.
 	queryPathkeys    []PathKey
 	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
+	target           targetCost // of the scan or join (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
+	lateTarget       targetCost // what it leaves for the sorted rows
+	resolved         map[parser.Expr]Expr // select-list entries with sublinks (selectListTarget)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -2345,6 +2349,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2504,6 +2509,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2576,6 +2582,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
 	memoizeLaterals(node, cat, plannerSet.costParams())
+
+	ctx.chargeScanJoinTarget(node)
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
@@ -2796,6 +2804,49 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	// The target of the last stage is computed below the Sort.
+	var (
+		targets    []Expr
+		schema     Schema
+		targetsErr error
+		resolved   bool
+	)
+	if late := ctx.lateTarget; agg != nil || win != nil {
+		if change == nil && ps == nil && selectSrfPending == nil {
+			if resolved = true; win != nil {
+				targets, schema, targetsErr = resolveTargetsAfterWindow(s.Targets, win)
+			} else {
+				targets, schema, targetsErr = resolveTargetsAfterAggregate(s.Targets, agg)
+			}
+			if targetsErr != nil {
+				return nil, targetsErr
+			}
+			entries := slices.Clone(targets)
+			if len(targets) == len(s.Targets) {
+				for _, o := range s.OrderBy {
+					if e := resolveOrderBySubstitution(o.Expr, s.Targets); targetNumber(e, s.Targets) < 0 && !hasParserSublink(e) {
+						if r, err := resolveKey(e, ctx, agg, win); err == nil {
+							entries = append(entries, r)
+						}
+					}
+				}
+			}
+			var grouped *Aggregate
+			kind := UpperWindow
+			if agg != nil {
+				grouped = agg.node
+			}
+			if win == nil {
+				kind = UpperGroupAgg
+			}
+			now, wait := sortInputTarget(s, entries, orderTupleFraction > 0, cat, aggOutputOps(grouped))
+			chargeUpperTarget(plannerSet.costParams(), fetchUpperRel(upper, kind, 0, orderTupleFraction), node, now)
+			late = wait
+		}
+		ctx.lateTarget = late
+	}
+	lateTarget := ctx.lateTarget
+
 	// Build ORDER BY sort keys.  For SRF mode:
 	//   - Pre-sort (selectSrfPreSort): resolve against child schema (ctx unchanged).
 	//   - Post-sort (default SRF): resolve against PS output schema.
@@ -3011,11 +3062,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	var (
-		targets []Expr
-		schema  Schema
-	)
-	if change != nil {
+	if resolved {
+		// above
+	} else if change != nil {
 		if ps != nil || win != nil || agg != nil {
 			return nil, change.misplaced(agg != nil, win != nil)
 		}
@@ -3151,6 +3200,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if lateTarget != (targetCost{}) {
+		proj.ownTarget = lateTarget.asResult(plannerSet.costParams())
+	}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
 	}
@@ -9887,6 +9939,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		relKeep, relKnown := deriveWindowRelNarrowKeep(windowChain[len(windowChain)-1], aboveNames, aboveKnown)
 		if !relKnown {
 			relKeep = nil
+		}
+		if agg != nil {
+			chargeUpperTarget(ps.costParams(), nil, child, windowKeysTarget(windowChain, agg.node))
 		}
 		built, werr := createWindowPaths(upper, windowChain, child, ps, tupleFraction, chainKeep, relKeep)
 		if werr != nil {
@@ -17318,8 +17373,10 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 			schema = append(schema, cols...)
 			continue
 		}
-		expr, err := resolveExpr(t.Expr, ctx)
-		if err != nil {
+		expr, err := ctx.resolved[t.Expr], error(nil)
+		if expr != nil {
+			delete(ctx.resolved, t.Expr)
+		} else if expr, err = resolveExpr(t.Expr, ctx); err != nil {
 			return nil, nil, err
 		}
 		name, typ := targetMeta(expr, t)

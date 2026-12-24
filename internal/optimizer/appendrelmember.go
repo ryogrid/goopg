@@ -215,7 +215,7 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 	info.hasLocalFilter = info.localFilter != nil
 	p := newPrebuiltPath(scan, base)
 	_, _, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
-	pages, tuples := memberSeqScanSize(base, tbl)
+	pages, tuples := memberSeqScanSize(base, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps)
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, base)
 	addPath(scan, p, "append-member.seqscan")

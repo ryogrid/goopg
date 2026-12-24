@@ -373,6 +373,8 @@ type Path struct {
 	// copies it verbatim onto `IncrementalSort.PresortedCount`. Zero for
 	// every other kind.
 	PresortedCount int
+	// WindowInput is what the input of a PathWindow costs with its Sort.
+	WindowInput Cost
 
 	Rel *RelOptInfo
 
@@ -662,6 +664,8 @@ type RelOptInfo struct {
 	// rel so a candidate rebuilt from this rel's paths after the seam
 	// (searchedBoundaryRebuild) prints its clauses as the committed tree
 	// does (M0146-0042a). nil elsewhere.
+	// targetApplied: the paths compute the scan/join target.
+	targetApplied bool
 	ecWant ecOrientation
 	Relids RelSet
 	Rows   float64

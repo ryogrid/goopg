@@ -85,7 +85,7 @@ func mathCastOps(exprs []Expr) (ops float64) {
 			if fc, ok := x.(*FuncCall); ok && fc.Math != nil {
 				for _, a := range fc.Args {
 					if cast, ok := a.(*CastExpr); ok {
-						ops += numericFamilyCastOps(cast)
+						ops += castOps(cast)
 					}
 				}
 			}

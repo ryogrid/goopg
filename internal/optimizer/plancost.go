@@ -214,6 +214,10 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		return out
 	}
 	switch x := n.(type) {
+	case *Insert, *Update, *Delete:
+		// cost of the rows only (create_modifytable_path); it returns no rows
+		// without RETURNING, see ModifiesWithoutRows.
+		out.StartupCost, out.TotalCost = childStartup, childTotal
 	case *Project:
 		// M0149-0001h1a78a: a Project returning a SELECT-list ProjectSet's
 		// columns unchanged is the ProjectSet's own target list to PG — no
@@ -223,8 +227,17 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 			pc.CostSet = false
 			return pc
 		}
-		out.StartupCost = childStartup
-		out.TotalCost = childTotal + perRow
+		// The level below has computed the target (scanJoinTarget), or this
+		// node has it as its own.
+		c := x.ownTarget.over(cp, Cost{Startup: childStartup, Total: childTotal}, float64(rows))
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
+	case *SubqueryScan:
+		// cost_subqueryscan
+		c := x.ownTarget.over(cp, Cost{Startup: childStartup, Total: childTotal}, float64(rows))
+		if !x.trivial {
+			c.Total += perRow
+		}
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
 	case *ProjectSet:
 		if isSelectListProjectSet(x) {
 			// M0149-0001h1a78a: create_set_projection_path, plus the Result
@@ -264,7 +277,7 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		// emerges until the input is consumed, so startup is the child's
 		// total (costsize.c, cost_tuplesort).
 		out.StartupCost = childTotal + sortComparisonDisplayCost(cp, rows)
-		out.TotalCost = out.StartupCost + perRow
+		out.TotalCost = out.StartupCost + cp.cpuOperatorCost*float64(rows)
 	case *Aggregate:
 		// Charge cpu_operator_cost per aggregate per input row, as cost_agg
 		// does. A hashed or plain aggregate is blocking; a sorted one streams,
@@ -423,6 +436,12 @@ func legacyDisplayChildren(n Node) []Node {
 	case *SubqueryScan:
 		// M0146-0005w: the subplan must be priced beneath the label.
 		return []Node{p.Child}
+	case *Insert:
+		return []Node{p.Source}
+	case *Update:
+		return append([]Node{p.Child}, p.FromScans...)
+	case *Delete:
+		return append([]Node{p.Child}, p.UsingScans...)
 	case *CTEScan:
 		// A reference PG would inline is an ordinary subquery there, priced
 		// by cost_subqueryscan over its body (costsize.c:1491-1493). A kept
@@ -435,4 +454,18 @@ func legacyDisplayChildren(n Node) []Node {
 		}
 	}
 	return nil
+}
+
+// ModifiesWithoutRows says that n is an INSERT, UPDATE or DELETE without
+// RETURNING, which PostgreSQL expects to return no rows.
+func ModifiesWithoutRows(n Node) bool {
+	switch p := n.(type) {
+	case *Insert:
+		return p.Returning == nil
+	case *Update:
+		return p.Returning == nil
+	case *Delete:
+		return p.Returning == nil
+	}
+	return false
 }
