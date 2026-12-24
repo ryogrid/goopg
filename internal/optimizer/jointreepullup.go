@@ -1764,9 +1764,8 @@ func extractNestedPullups(quals []Expr, allowLarg bool, bodyCtx *resolveContext,
 	// `&j->larg` under `available_rels1`, the scope THIS body converted
 	// into — before jtlink2 — `&j->rarg` under `child_rels`, this
 	// body's own rels (prepjointree.c:749-754). Binding the nested body
-	// against `bodyCtx.parent` IS the available-rels test: a reference
-	// to this body's own rels cannot resolve there (the arm declines),
-	// while a reference to the enclosing scope lands as a Level-1
+	// against `bodyCtx.parent` is for bodies that do not read this one; a
+	// reference to the enclosing scope lands as a Level-1
 	// correlation — exactly the semi/anti link the j->larg insert
 	// needs. Bounded to depth-1 children: deeper larg bindings name a
 	// pulled body's own scope rather than the emitting problem, and
@@ -1794,7 +1793,9 @@ func extractNestedPullups(quals []Expr, allowLarg bool, bodyCtx *resolveContext,
 			continue
 		}
 		if ex, negated, okEx := existsPullupConjunct(q); okEx && ex.Subquery != nil {
-			if allowLarg {
+			// The names of a body that reads this one could be found in the
+			// enclosing scope, too, and mean another table there.
+			if allowLarg && !exprReadsLevel(ex, 0) {
 				if child, _, ok := pullUpExistsBody(ex, negated, largCtx, cat, ps, depth+1); ok {
 					largChildren = append(largChildren, child)
 					continue

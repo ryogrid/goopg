@@ -16,6 +16,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
@@ -1319,46 +1320,13 @@ func setOpNumericRank(name string) int {
 	return 0
 }
 
-// setOpDateTimeRank does it for date, timestamp and timestamptz.
-func setOpDateTimeRank(name string) int {
-	switch commonTypeCanonical(name) {
-	case "date":
-		return 1
-	case "timestamp":
-		return 2
-	case "timestamptz":
-		return 3
-	}
-	return 0
-}
-
-// setOpCommonTypeName is the subset of PostgreSQL's select_common_type
-// (postgres/src/backend/parser/parse_coerce.c:1342) that goopg models for set
-// operations, returning the resolved type name and whether the pair is modelled
-// at all.
-//
-// goopg used to resolve a set operation's output type to the FIRST member's,
-// and coerce only the RIGHT branch to it. That is not what PostgreSQL does, and
-// the consequence reached the wire: `SELECT 1 UNION ALL SELECT 2.5` was
-// described as `bigint` while carrying a row of 2.5, so a typed client (JDBC,
-// psycopg) was told int8 for a numeric column. The values were right; only the
-// declared type was wrong, which is why no row-count gate could see it.
-//
-// Modelled here: the all-same fast path (upstream's own first loop, and the
-// only way a domain survives unsmashed), the numeric category and the dates. Outside that
-// the pair is declined and the caller keeps its previous behaviour, so this
-// narrows the divergence rather than trading it for a new one. Cross-category
-// pairs, which upstream REJECTS with 42804 "types %s and %s cannot be matched",
-// are among the declined set — goopg still accepts them, and that is recorded
-// in the deferral ledger rather than silently fixed here.
+// setOpCommonTypeName is select_common_type for two equal types and for two numeric
+// ones. setOpCommonType asks the catalog about all others.
 func setOpCommonTypeName(l, r string) (string, bool) {
 	if strings.EqualFold(l, r) {
 		return l, true
 	}
 	lr, rr := setOpNumericRank(l), setOpNumericRank(r)
-	if lr == 0 && rr == 0 {
-		lr, rr = setOpDateTimeRank(l), setOpDateTimeRank(r)
-	}
 	if lr == 0 || rr == 0 {
 		return "", false
 	}
@@ -1377,26 +1345,46 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 // made the first member win. With both sides coerced, `SetOp.Output()` needs no
 // change to become correct.
 //
-// Columns whose pair `setOpCommonTypeName` declines are left exactly as they
-// were, so the existing generic-string validation path (setOpNeedsCast) still
-// runs for them unchanged.
-func setOpUnifyBranches(pos int, left, right Node) (Node, Node) {
+// A literal takes the type of the other side. One on the right is left to
+// wrapSetOpBranchWithCasts.
+func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right Node) (Node, Node, error) {
 	ls, rs := left.Output(), right.Output()
 	n := min(len(ls), len(rs))
 	common := make([]string, n)
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
-		c, ok := setOpCommonTypeName(ls[i].Type.Name, rs[i].Type.Name)
+		lt, rt := ls[i].Type, rs[i].Type
+		c, ok := setOpTypeName(lt), sameSetOpType(lt, rt)
+		le, re := setOpLiteral(left, i), setOpLiteral(right, i)
+		switch {
+		case le != nil && re != nil:
+			// A later branch meets text. The literal itself may stay as it is.
+			if ls[i].Type.Name == UnknownTypeName {
+				common[i], anyLeft = "text", true
+			}
+			continue
+		case le != nil && !ok:
+			c, ok = setOpTypeName(rt), true
+		case re != nil && !ok:
+			if !lt.IsArray {
+				continue
+			}
+			ok = true
+		case !ok && !lt.IsArray && !rt.IsArray:
+			c, ok = setOpCommonTypeName(lt.Name, rt.Name)
+		}
 		if !ok {
+			var err error
+			if c, err = setOpCommonType(cat, what, left, right, i); err != nil {
+				return nil, nil, err
+			}
+		}
+		if c == "" {
 			continue
 		}
 		common[i] = c
-		if !strings.EqualFold(c, ls[i].Type.Name) {
-			anyLeft = true
-		}
-		if !strings.EqualFold(c, rs[i].Type.Name) {
-			anyRight = true
-		}
+		anyLeft = anyLeft || !strings.EqualFold(c, setOpTypeName(lt))
+		anyRight = anyRight || !strings.EqualFold(c, setOpTypeName(rt))
 	}
 	if anyLeft {
 		left = setOpCastBranchTo(pos, left, common)
@@ -1404,7 +1392,97 @@ func setOpUnifyBranches(pos int, left, right Node) (Node, Node) {
 	if anyRight {
 		right = setOpCastBranchTo(pos, right, common)
 	}
-	return left, right
+	return left, right, nil
+}
+
+func sameSetOpType(l, r catalog.Type) bool {
+	return strings.EqualFold(setOpTypeName(l), setOpTypeName(r))
+}
+
+// setOpTypeName is the name of a type as in a cast, with [] for an array.
+func setOpTypeName(t catalog.Type) string {
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return t.Name + "[]"
+	}
+	return t.Name
+}
+
+// setOpLiteral returns the untyped literal or NULL that a branch has as column i.
+func setOpLiteral(n Node, i int) Expr {
+	if p, ok := n.(*Project); ok && i < len(p.Targets) && isUntypedLiteral(p.Targets[i]) {
+		return p.Targets[i]
+	}
+	return nil
+}
+
+// setOpCommonType is select_common_type for column i of the two branches, "" if goopg
+// does not know one of the types.
+func setOpCommonType(cat catalog.Catalog, what string, left, right Node, i int) (string, error) {
+	c := parsefunc.NewCatalog(cat)
+	types := []uint32{setOpColumnType(c, left, i), setOpColumnType(c, right, i)}
+	if types[0] == 0 || types[1] == 0 || types[0] == types[1] {
+		return "", nil
+	}
+	common := c.SelectCommonType(types)
+	if common == 0 {
+		return "", &PlanError{Pos: setOpColumnPos(right, i), Code: "42804", Message: fmt.Sprintf("%s types %s and %s cannot be matched",
+			what, c.FormatTypeBE(types[0]), c.FormatTypeBE(types[1]))}
+	}
+	for side, n := range []Node{left, right} {
+		if !c.CanCoerceType(types[side:side+1], []uint32{common}, parsefunc.CoerceImplicit) {
+			return "", &PlanError{Pos: setOpColumnPos(n, i), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
+				what, c.FormatTypeBE(types[side]), c.FormatTypeBE(common))}
+		}
+	}
+	return c.GoopgTypeName(common), nil
+}
+
+func setOpColumnType(c *parsefunc.Catalog, n Node, i int) (oid uint32) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			oid = 0
+		}
+	}()
+	if p, ok := n.(*Project); ok && !isUntypedLiteral(p.Targets[i]) {
+		return argTyper{c}.typeOf(p.Targets[i])
+	}
+	return argTyper{c}.typeOf(columnRefsOf(n.Output())[i])
+}
+
+// setOpColumnPos is the position of column i in the first query of a branch, 0 if it
+// is a column of a VALUES list.
+func setOpColumnPos(n Node, i int) int {
+	for {
+		switch x := n.(type) {
+		case *Project:
+			if _, values := x.Child.(*Values); values {
+				if _, col := x.Targets[i].(*ColumnRef); col {
+					return 0
+				}
+			}
+			return exprStartPos(x.Targets[i])
+		case *SetOp:
+			n = x.Left
+		case *Distinct:
+			n = x.Child
+		case *DistinctOn:
+			n = x.Child
+		case *Sort:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Values:
+			if len(x.Rows) == 1 {
+				return exprStartPos(x.Rows[0][i])
+			}
+			return 0
+		default:
+			return n.Pos()
+		}
+	}
 }
 
 // setOpBranchTypesDiffer is `!tlist_same_datatypes(member_tlist, colTypes)`
@@ -1479,11 +1557,14 @@ func setOpCastBranchTo(pos int, branch Node, common []string) Node {
 		var e Expr = &ColumnRef{pos: pos, Index: i, Name: sch[i].Name,
 			Type: sch[i].Type, SourceTableIdx: sch[i].SourceTableIdx}
 		out[i] = sch[i]
-		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], sch[i].Type.Name) {
-			e = &CastExpr{pos: pos, Operand: e,
-				TargetType: common[i], SourceType: sch[i].Type.Name}
+		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], setOpTypeName(sch[i].Type)) {
+			x := &CastExpr{pos: pos, Operand: e, TargetType: common[i], SourceType: setOpTypeName(sch[i].Type)}
+			if lit := setOpLiteral(branch, i); lit != nil {
+				x.pos, x.SourceType = lit.Pos(), "unknown"
+			}
+			e = x
 			out[i] = SchemaColumn{Name: sch[i].Name,
-				Type:           catalog.Type{Name: common[i]},
+				Type:           catalog.Type{Name: strings.TrimSuffix(common[i], "[]"), IsArray: strings.HasSuffix(common[i], "[]")},
 				SourceTableIdx: sch[i].SourceTableIdx,
 				Resjunk:        sch[i].Resjunk}
 		}
@@ -1521,8 +1602,12 @@ func wrapSetOpBranchWithCasts(pos int, leftSchema Schema, right Node) Node {
 		lc := leftSchema[i]
 		rc := rightSchema[i]
 		if setOpNeedsCast(lc.Type.Name, rc.Type.Name) {
+			at := pos
+			if lit := setOpLiteral(right, i); lit != nil {
+				at = lit.Pos()
+			}
 			expr = &CastExpr{
-				pos:        pos,
+				pos:        at,
 				Operand:    expr,
 				TargetType: lc.Type.Name,
 				SourceType: rc.Type.Name,
@@ -1530,6 +1615,7 @@ func wrapSetOpBranchWithCasts(pos int, leftSchema Schema, right Node) Node {
 		}
 		targets[i] = expr
 		outSchema[i] = SchemaColumn{Name: rc.Name, Type: lc.Type}
+		outSchema[i].Type.Args = nil // the cast is to the type without a typmod
 	}
 	return &Project{pos: pos, Child: right, Targets: targets, schema: outSchema}
 }
@@ -1861,7 +1947,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 			}
 			typesDiffer := setOpBranchTypesDiffer(acc, right)
-			acc, right = setOpUnifyBranches(seg.opPos, acc, right)
+			var castErr error
+			if acc, right, castErr = setOpUnifyBranches(cat, setOpKeyword(seg.opType), seg.opPos, acc, right); castErr != nil {
+				return nil, castErr
+			}
 			right = wrapSetOpBranchWithCasts(seg.opPos, acc.Output(), right)
 			// A deduplicating set operation compares its columns for
 			// equality (get_sort_group_operators). M0149-0001h1a41.

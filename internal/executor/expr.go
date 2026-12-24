@@ -17656,6 +17656,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !modArg.IsNull() {
 					typmod = modArg.Int
+					if name := formatTypeNoLength[typeOID]; name != "" && typmod < 0 {
+						return NewStringDatum(name), nil
+					}
 				}
 			}
 			return NewStringDatum(formatTypeWithTypmod(ctx, uint32(typeOID), typmod)), nil
@@ -21091,6 +21094,12 @@ func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
 		}
 	}
 	return name
+}
+
+// formatTypeNoLength has the names format_type gives when the typmod is given as -1.
+// character and bit alone mean a length of one.
+var formatTypeNoLength = map[int64]string{
+	1042: "bpchar", 1014: "bpchar[]", 1560: `"bit"`, 1561: `"bit"[]`,
 }
 
 // formatTypeOID implements PostgreSQL's format_type(oid, typemod) built-in.
