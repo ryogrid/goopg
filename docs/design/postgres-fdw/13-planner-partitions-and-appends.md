@@ -271,8 +271,12 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   A foreign partition keeps the conditions with values of the execution as recheck conditions even if they are sent, so that its Append can prune by them.
 - **Constants of joins.** A constant on the key reaches the other relation by the equivalence class, also into the relation of IN, EXISTS and NOT EXISTS (`deriveOuterLinkConstants`).
   Parameters and the values of InitPlans are such constants too (`memberIsFixed`).
-- **Subqueries, views, CTEs.** Conditions on their columns go into them before they are planned (`pushWhereQualsIntoSubqueries`), so that the partitions inside are pruned.
+- **Subqueries, views, CTEs.** Conditions on their columns go into them before they are planned (`pushWhereQualsIntoSubqueries`), so that the partitions inside are pruned. This includes a simple
+  subquery that PostgreSQL pulls up and goopg does not (JOIN USING, outer joins).
   Only conditions on plain columns, and none with a sublink; PostgreSQL also moves those with an InitPlan.
+- **Joins.** `a JOIN b USING (k) WHERE k = $1` prunes both sides: a parameter is a constant of an equivalence class. With a partitionwise join it asks all
+  shards, as in PostgreSQL, because an Append of joins is not pruned at run time; only an outer join with such a condition is never partitionwise.
+  PostgreSQL avoids this with a custom plan, which goopg does not make for prepared statements.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
   It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader

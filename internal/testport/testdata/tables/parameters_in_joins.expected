@@ -181,3 +181,77 @@ EXPLAIN (COSTS OFF) SELECT * FROM o WHERE NOT EXISTS (SELECT FROM n WHERE n.k = 
                      Filter: (k = (InitPlan 1).col1)
 (17 rows)
 
+-- the merged column of FULL JOIN USING
+CREATE TABLE fj1 (a int, x text);
+CREATE TABLE
+CREATE TABLE fj2 (a int, y text);
+CREATE TABLE
+INSERT INTO fj1 VALUES (1, 'l1'), (2, 'l2'), (2, 'l2b'), (NULL, 'ln');
+INSERT 0 4
+INSERT INTO fj2 VALUES (2, 'r2'), (3, 'r3'), (3, 'r3b'), (NULL, 'rn');
+INSERT 0 4
+SET plan_cache_mode = force_generic_plan;
+SET
+PREPARE fj(int) AS SELECT * FROM fj1 FULL JOIN fj2 USING (a) WHERE a = $1 ORDER BY x, y;
+PREPARE
+PREPARE fjc(int) AS SELECT a, count(*) FROM fj1 FULL JOIN fj2 USING (a) WHERE $1 = a AND coalesce(x, y) IS NOT NULL GROUP BY a;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE fj(2);
+              QUERY PLAN              
+--------------------------------------
+ Sort
+   Sort Key: fj1.x, fj2.y
+   ->  Merge Full Join
+         ->  Seq Scan on fj1
+               Filter: (a = $1)
+         ->  Materialize
+               ->  Seq Scan on fj2
+                     Filter: (a = $1)
+(8 rows)
+
+EXECUTE fj(1);
+ a | x  | y 
+---+----+---
+ 1 | l1 | 
+(1 row)
+
+EXECUTE fj(2);
+ a |  x  | y  
+---+-----+----
+ 2 | l2  | r2
+ 2 | l2b | r2
+(2 rows)
+
+EXECUTE fj(3);
+ a | x |  y  
+---+---+-----
+ 3 |   | r3
+ 3 |   | r3b
+(2 rows)
+
+EXECUTE fj(4);
+ a | x | y 
+---+---+---
+(0 rows)
+
+EXECUTE fj(NULL);
+ a | x | y 
+---+---+---
+(0 rows)
+
+EXECUTE fjc(2);
+ a | count 
+---+-------
+ 2 |     2
+(1 row)
+
+EXECUTE fjc(3);
+ a | count 
+---+-------
+ 3 |     2
+(1 row)
+
+RESET plan_cache_mode;
+RESET
+DROP TABLE fj1, fj2;
+DROP TABLE
