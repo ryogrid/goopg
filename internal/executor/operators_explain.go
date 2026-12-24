@@ -9081,6 +9081,9 @@ func explainCostFields(n optimizer.Node, rows int64) (est int64, startup, total 
 		}
 	}
 	d := optimizer.DeriveLegacyDisplayCost(n, rows)
+	if optimizer.ModifiesWithoutRows(n) {
+		return 0, d.StartupCost + ch, d.TotalCost + ch, 0
+	}
 	return planCostRows(d.PlanRows, rows), d.StartupCost + ch, d.TotalCost + ch, d.PlanWidth
 }
 

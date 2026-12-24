@@ -563,18 +563,20 @@ func distinctClauseItems(s *parser.SelectStmt) []presearchSortItem {
 // window: its PARTITION BY keys, which the executor needs grouped and which
 // therefore carry the default ordering, followed by its ORDER BY keys.
 //
-// "First" is upstream's `linitial(activeWindows)`. goopg does not reorder
-// window specifications — `buildWindowStage` (planner.go:6666-6680) groups the
-// calls by specification key in TARGET-LIST order and chains the groups in
-// that order — so the bottom window is the specification of the first window
-// call the target list mentions, and `collectWindowCalls` returns exactly that
-// list in exactly that order.
+// "First" is upstream's `linitial(activeWindows)`, in the order that
+// buildWindowStage stacks the windows in (orderWindowDefsLikePG).
 func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
 	calls, err := collectWindowCalls(s)
 	if err != nil || len(calls) == 0 || calls[0].Over == nil {
 		return nil
 	}
-	w := calls[0].Over
+	defs := make([]*parser.WindowDef, 0, len(calls))
+	for _, c := range calls {
+		if c.Over != nil {
+			defs = append(defs, c.Over)
+		}
+	}
+	w := defs[orderWindowDefsLikePG(s, defs)[0]]
 	items := make([]presearchSortItem, 0, len(w.PartitionBy)+len(w.OrderBy))
 	for _, p := range w.PartitionBy {
 		items = append(items, defaultSortItem(p))

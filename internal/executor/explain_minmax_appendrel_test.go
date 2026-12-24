@@ -5,6 +5,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // M0148-0001c slice (c2): min/max over an inheritance parent plans PG's
@@ -212,6 +214,8 @@ func TestExplainMinMaxAppendRelDistinctElection(t *testing.T) {
 func TestInheritanceParentRelSize(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	t.Cleanup(cleanup)
+	catalog.RelationBlocksFunc = func(*catalog.Table) (int64, bool) { return 0, true }
+	t.Cleanup(func() { catalog.RelationBlocksFunc = nil })
 	for _, q := range []string{
 		"create table ip1 (a int, b int, c int, d int, primary key (a, b))",
 		"create table ip1c () inherits (ip1)",
@@ -224,7 +228,7 @@ func TestInheritanceParentRelSize(t *testing.T) {
 	}
 	// Members print with the parent's refname suffixed (M0148-0001k):
 	// `Seq Scan on ip1 ip1_1`, `Seq Scan on ip1c ip1_2`, as PG 18.3 does.
-	for _, want := range []string{"Seq Scan on ip1 ip1_1  (cost=0.00..0.01 rows=1 ", "Seq Scan on ip1c ip1_2  (cost=0.00..28.50 rows=1850 "} {
+	for _, want := range []string{"Seq Scan on ip1 ip1_1  (cost=0.00..0.00 rows=1 ", "Seq Scan on ip1c ip1_2  (cost=0.00..28.50 rows=1850 "} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("member estimate %q missing:\n%s", want, plan)
 		}

@@ -203,7 +203,7 @@ func targetExprOps(e Expr) (startup, perTuple float64) {
 	}
 	startup, perTuple = qualEvalOps(e)
 	walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
-		if fc, ok := x.(*FuncCall); ok && (fc.Name == "array_construct" || fc.Name == "array_subscript") {
+		if fc, ok := x.(*FuncCall); ok && (fc.Name == "array_construct" || fc.Name == "array_subscript" || fc.Name == "row") {
 			perTuple--
 		}
 		return true
