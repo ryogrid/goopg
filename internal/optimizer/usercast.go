@@ -74,6 +74,19 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
 }
 
+// castTypeName is goopg's name of the type that a cast names.
+func castTypeName(cat catalog.Catalog, n parser.ObjectName) string {
+	name := strings.ToLower(n.Name)
+	if cat == nil || n.Schema == "" || n.Schema == "pg_catalog" {
+		return name
+	}
+	c := parsefunc.NewCatalog(cat)
+	if oid := c.TypeOID(catalog.Type{Name: n.Schema + "." + name}); oid >= parsefunc.FirstGenbkiObjectID {
+		return c.GoopgTypeName(oid)
+	}
+	return name
+}
+
 func isUserTypeName(name string) bool {
 	return name != "" && name != UnknownTypeName && name != "record" && !parsefunc.IsBuiltinType(strings.ToLower(strings.TrimSuffix(name, "[]")))
 }

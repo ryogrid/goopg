@@ -116,6 +116,9 @@ func coerceUnnestElem(ctx *Context, d Datum, typeName string) Datum {
 	if d.IsNull() || d.Kind != KindString {
 		return d
 	}
+	if base, err := domainInputType(ctx, typeName); err == nil {
+		typeName = base
+	}
 	if v, ok := elemInput(ctx, typeName, d.StringValue()); ok {
 		return v
 	}
