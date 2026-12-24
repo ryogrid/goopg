@@ -33,6 +33,8 @@ func pruneEnv(im *catalog.InMemory, s optimizer.PlannerSettings) partition.Env {
 			v = s.DateStyle
 		case "timezone_abbreviations":
 			v = s.TimezoneAbbreviations
+		case "intervalstyle":
+			v = s.IntervalStyle
 		}
 		return v, v != ""
 	}
@@ -110,7 +112,7 @@ func pruneArgOf(ctx *Context, key *partition.Key, i int, d Datum, from, to strin
 	case from == "bpchar" && to == "text":
 		d = NewStringDatum(strings.TrimRight(d.StringValue(), " "))
 	case from != to:
-		d, err = evalCast(d, to, 0, ctx)
+		d, err = evalCastTyped(d, to, from, 0, ctx)
 	}
 	if err != nil {
 		return arg, err

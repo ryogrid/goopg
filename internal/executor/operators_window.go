@@ -162,7 +162,7 @@ func (o *windowOp) Open(ctx *Context) error {
 			}
 			a, b := keys[perm[x]], keys[perm[y]]
 			for j, pe := range o.plan.PartitionBy {
-				cmp, decided, err := compareSortDatums(a[j], b[j], pe.Pos(), false, false, pe)
+				cmp, decided, err := compareSortDatums(o.ctx, a[j], b[j], pe.Pos(), false, false, pe)
 				if err != nil {
 					sortErr = err
 					return false
@@ -173,7 +173,7 @@ func (o *windowOp) Open(ctx *Context) error {
 			}
 			off := len(o.plan.PartitionBy)
 			for j, ok := range o.plan.OrderBy {
-				cmp, decided, err := compareSortDatums(a[off+j], b[off+j], ok.Expr.Pos(), ok.Desc, ok.NullsFirst, ok.Expr)
+				cmp, decided, err := compareSortDatums(o.ctx, a[off+j], b[off+j], ok.Expr.Pos(), ok.Desc, ok.NullsFirst, ok.Expr)
 				if err != nil {
 					sortErr = err
 					return false
@@ -1372,7 +1372,7 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 			return false, nil
 		}
 		a, b = o.obForms.of(o.ctx, i, a), o.obForms.of(o.ctx, i, b)
-		cmp, err := compareDatumTyped(a, b, ok.Expr.Pos(), ok.Expr)
+		cmp, err := compareSortValues(o.ctx, ok.Expr, a, b, ok.Expr.Pos())
 		if err != nil {
 			return false, err
 		}
@@ -1393,7 +1393,7 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 // Formula for NULL vs non-null:
 //   cmp = 1  when nullsFirst == desc  (both true or both false)
 //   cmp = -1 when nullsFirst != desc
-func compareSortDatums(a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
+func compareSortDatums(ctx *Context, a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
 	if a.IsNull() && !b.IsNull() {
 		if nullsFirst == desc {
 			return 1, true, nil
@@ -1409,7 +1409,7 @@ func compareSortDatums(a, b Datum, pos int, desc bool, nullsFirst bool, e optimi
 	if a.IsNull() && b.IsNull() {
 		return 0, false, nil
 	}
-	c, err := compareDatumTyped(a, b, pos, e)
+	c, err := compareSortValues(ctx, e, a, b, pos)
 	if err != nil {
 		return 0, false, err
 	}

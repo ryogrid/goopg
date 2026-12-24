@@ -47,6 +47,10 @@ func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) 
 	settings := optimizer.DefaultPlannerSettings()
 	settings.TimeZone = timeZoneFromCtx(ctx)
 	settings.DateStyle = "ISO, " + dateStyleOrder(ctx)
+	settings.LiteralClock = nowFromCtx(ctx)
+	if ctx.GetSetting != nil {
+		settings.IntervalStyle, _ = ctx.GetSetting("intervalstyle")
+	}
 	if set := abbrevSetFromCtx(ctx); set != "" {
 		settings.TimezoneAbbreviations = set
 	}
@@ -138,7 +142,7 @@ func quotedLiteralAt(s string, pos int) (start, end int, value string, ok bool) 
 
 func isDateTimeLiteralType(t string) bool {
 	switch strings.ToLower(t) {
-	case "date", "time", "timetz", "timestamp", "timestamptz",
+	case "date", "time", "timetz", "timestamp", "timestamptz", "interval",
 		"time without time zone", "time with time zone",
 		"timestamp without time zone", "timestamp with time zone":
 		return true

@@ -253,20 +253,6 @@ func exprsKeyForms(exprs []optimizer.Expr) keyForms {
 	return forms
 }
 
-// isRecordExpr reports a value of a composite type. Without a catalog it is also
-// true for a type that it does not know.
-func isRecordExpr(ctx *Context, e optimizer.Expr) bool {
-	t, ok := keyImageType(e, nil)
-	if !ok || t.IsArray || strings.EqualFold(t.Name, "jsonb") {
-		return false
-	}
-	if ctx == nil || ctx.Catalog == nil {
-		return true
-	}
-	_, ok = compositeKeyFields(ctx, t.Name)
-	return ok
-}
-
 type keyEncoderName struct {
 	name  string
 	array bool
@@ -316,6 +302,9 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		return nil
 	}
 	if fields, ok := compositeKeyFields(ctx, t.Name); ok {
+		if !recordHasOrder(ctx, fields, 0) {
+			return nil // recordComparer reports the column that has none
+		}
 		return recordKeyEncoder(ctx, fields)
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
@@ -387,6 +376,19 @@ func arrayKeyEncoder(ctx *Context, elem catalog.Type) keyEncoder {
 		}
 		return buf, nil
 	}
+}
+
+// recordHasOrder says that each column has a default btree operator class.
+func recordHasOrder(ctx *Context, fields []catalog.Column, depth int) bool {
+	for _, f := range fields {
+		if !comparableType(f.Type, false) || depth > 20 {
+			return false
+		}
+		if sub, ok := compositeKeyFields(ctx, f.Type.Name); ok && !recordHasOrder(ctx, sub, depth+1) {
+			return false
+		}
+	}
+	return true
 }
 
 // recordKeyEncoder is the order of record_cmp.

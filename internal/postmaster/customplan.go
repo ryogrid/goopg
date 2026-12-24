@@ -127,7 +127,7 @@ func (s *Server) planExtended(ctx *executor.Context, sess *misc.SessionRegistry,
 		if err != nil {
 			return nil, nil, false, err
 		}
-		if optimizer.PlanIgnoresValues(p.node) {
+		if optimizer.PlanIgnoresValues(p.node) && planCacheIsCacheable(p.node) {
 			src.genericPlans++
 			s.pc.store(key, p.node, epoch)
 			return p.node, nil, false, nil
@@ -145,7 +145,7 @@ func (s *Server) planExtended(ctx *executor.Context, sess *misc.SessionRegistry,
 		if err != nil {
 			return p, err
 		}
-		if caching && withValues && optimizer.PlanIgnoresValues(p.node) {
+		if caching && withValues && optimizer.PlanIgnoresValues(p.node) && planCacheIsCacheable(p.node) {
 			s.pc.markValueFree(key)
 		} else if caching && !withValues && planCacheIsCacheable(p.node) {
 			s.pc.store(key, p.node, epoch)
@@ -153,18 +153,6 @@ func (s *Server) planExtended(ctx *executor.Context, sess *misc.SessionRegistry,
 		return p, nil
 	})
 	return node, rels, custom, err
-}
-
-// preparedParamTypes completes the types of PREPARE's list from the uses of the
-// parameters; ok is false if there is nothing to complete.
-func preparedParamTypes(stmt parser.Stmt, cat catalog.Catalog, dbOid uint32, spelled []string, n int, settings optimizer.PlannerSettings) (types []catalog.Type, ok bool) {
-	declared := declaredParamTypes(spelled)
-	n = max(n, len(declared))
-	if !openParams(declared, n) {
-		return nil, false
-	}
-	types, _, err := deduceParamTypes(stmt, cat, dbOid, declared, n, settings)
-	return types, err == nil && !openParams(types, n)
 }
 
 func planCacheMode(sess *misc.SessionRegistry) string {

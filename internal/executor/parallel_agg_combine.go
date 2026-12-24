@@ -18,6 +18,7 @@ package executor
 // must be refused by the planner rather than approximated here.
 
 import (
+	"slices"
 	"fmt"
 	"math/big"
 	"strings"
@@ -184,7 +185,7 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 			break
 		}
 		if dst.arrayOfArrays || src.arrayOfArrays {
-			if !sameArrayShape(dst.arrayShape, src.arrayShape) {
+			if !slices.Equal(dst.arrayShape, src.arrayShape) {
 				return &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
 			}
 		}

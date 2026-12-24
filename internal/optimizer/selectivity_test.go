@@ -527,7 +527,7 @@ func TestRowCompareSelectivityLeadingPair(t *testing.T) {
 	})
 	ca := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
 	cb := &ColumnRef{Index: 1, Name: "b", Type: catalog.Type{Name: "int4"}}
-	row := func(x, y Expr) *RowExpr { return &RowExpr{Elems: []Expr{x, y}} }
+	row := func(x, y Expr) *RowExpr { return &RowExpr{Elems: []Expr{x, y}, Constructor: true} }
 	one := &IntegerConst{Value: 1}
 	two := &IntegerConst{Value: 2}
 
@@ -558,7 +558,7 @@ func TestRowCompareSelectivityDeclines(t *testing.T) {
 		Columns: []catalog.ColumnStats{{NDistinct: 100, NullFrac: 0}},
 	}, []catalog.Column{{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0}})
 	ca := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
-	row := func(x, y Expr) *RowExpr { return &RowExpr{Elems: []Expr{x, y}} }
+	row := func(x, y Expr) *RowExpr { return &RowExpr{Elems: []Expr{x, y}, Constructor: true} }
 	one := &IntegerConst{Value: 1}
 	for _, tc := range []struct {
 		name string

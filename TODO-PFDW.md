@@ -342,11 +342,25 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
-- [ ] P15-36 `timestamptz` compared with `timestamp` or `date` ignores the time zone of the session
-- [ ] P15-37 float4 compared with float8 or a numeric constant is equal where PostgreSQL's is not
-- [ ] P15-38 A bpchar parameter with trailing blanks finds nothing
-- [ ] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
-- [x] P16-72 An index condition with a value outside the type of the column fails (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 finds 7
+- [x] P15-36 `timestamptz` compared with `timestamp` or `date` ignored the time zone of the session
+- [x] P15-37 float4 compared with float8 or a numeric constant was equal where PostgreSQL's is not
+- [x] P15-38 A bpchar parameter with trailing blanks found nothing
+- [x] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
+- [x] P15-40 A cast or assignment of float4 or float8 to numeric kept 17 digits (PostgreSQL 15 and 6); float8 2.5 assigned to an integer gave 3 instead of 2
+- [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets
+- [x] P15-43 `int[] = array[1,2]` failed with "operator does not exist: integer = int8[]"
+- [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
+- [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
+- [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
+- [x] P15-41 NULLIF of an array and a literal does not find equal arrays written differently
+- [x] P16-72 An index condition with a value outside the type of the column failed (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 found 7
+- [x] P16-74 DISTINCT, UNION, EXCEPT, IN and NULLIF compared the texts of values: 'v1.10' and 'v1.1' were one row, the intervals '1 day' and '24:00' two
+- [ ] P15-45 PL/pgSQL: a variable of a table's row type has no fields to assign (`r.a := 3`), and `(q.x).a` of a column that is a row fails
+- [ ] P15-46 PL/pgSQL: `RETURN row(...)` whose columns have other types than the result is cast; PostgreSQL refuses it (42804)
+- [ ] P15-47 `'{ab}'::char(4)[]` and `::varchar(3)[]` are syntax errors
+- [ ] P15-48 Accepted, but errors in PostgreSQL: `INSERT ... SELECT row(...)` into a column of a composite type, `row(1,2) = row(1,'x'::text)`, DISTINCT and GROUP BY of a composite type with a json column
+- [ ] P15-49 `CREATE TABLE`, `CREATE DOMAIN`, `CREATE TYPE` and `CREATE FUNCTION` accept types that do not exist and make text of them; with a schema the name loses its case in the message
+- [ ] P15-50 Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
@@ -360,7 +374,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
 - [x] P16-65 A bitmap scan gave the ctid of the old version after a HOT update: `SELECT ... FOR UPDATE` left the row out, and postgres_fdw's UPDATE on a goopg shard failed with 40001
 - [x] P16-68 A statement that changes a row of a large table (more than a quarter of the buffer pool) whose page an open scan of the same statement had latched waited for itself for ever; the scan latches the page for each row now
-- [ ] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
+- [x] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
 - [x] P16-67 Cursors: FETCH ABSOLUTE, RELATIVE and LAST run as FORWARD n (wrong rows); no INSENSITIVE, ASENSITIVE, BINARY; NO SCROLL is ignored; pg_cursors is empty; FOR UPDATE returns a row that the transaction changed after DECLARE
 - [x] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` on a partitioned or inherited table changes the rows of all members that have the ctid of the cursor's row
 - [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)

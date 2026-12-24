@@ -91,6 +91,12 @@ func (m *dmlMember) referenced(ctx *Context) bool {
 	return *m.refs
 }
 
+// rowRead says whether event reads the columns of the rows of m, apart from what the
+// statement itself does with them.
+func (m *dmlMember) rowRead(ctx *Context, event string) bool {
+	return tableHasTrigger(m.tbl, "before", event, true) || tableHasTrigger(m.tbl, "after", event, true) || m.referenced(ctx)
+}
+
 // toTarget returns row in the column order of the target.
 func (m *dmlMember) toTarget(ctx *Context, row Row) (Row, error) {
 	if len(m.virtual) == 0 {
@@ -547,7 +553,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
 			}
 		} else {
-			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow); err != nil {
+			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow, o.unchecked); err != nil {
 				return false, err
 			}
 			hot := o.hot && m.tbl == o.plan.Table
@@ -766,7 +772,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
+	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row, o.unchecked); err != nil {
 		return err
 	}
 	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {
@@ -861,6 +867,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 // prepare finds out what SET changes.
 func (o *updateOp) prepare() {
 	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateSetsIndexColumn(o.plan, o.ctx, true)
+	o.unchecked = uncheckedColumns(o.plan.Table.Columns, o.plan.Uncertain, nil)
 	o.fks = o.childFKsToRecheck()
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		o.isPartition = partitionParentTable(im, o.plan.Table) != nil
@@ -1015,6 +1022,7 @@ func (o *deleteOp) deleteLocal() error {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
 	if o.tree != nil {
+		o.tree.byPlace = len(o.plan.Returning) == 0
 		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
 			return o.deleted(tbl, at, row, from)
 		})

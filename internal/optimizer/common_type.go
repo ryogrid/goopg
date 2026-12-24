@@ -179,6 +179,9 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 // exprStartPos is exprLocation for a cast, which reports its operand's start.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
+		if _, row := anonymousRowElems(c.Operand); row {
+			return c.pos
+		}
 		return exprStartPos(c.Operand)
 	}
 	return e.Pos()
@@ -218,9 +221,14 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 			// The result has the type of the first argument as the operator =
 			// takes it. For an operator with two types the executor casts.
 			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
-			l, r = coerceDatetimeArrayOperands(l, r)
+			l, r = coerceArrayLiterals(l, r)
 			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
 			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
+		}
+		return nil
+	case "array_cat":
+		if len(fc.Args) == 2 {
+			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -464,13 +472,13 @@ func equalOperandType(t, other string) string {
 	return ""
 }
 
-// coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
-// that array type, so its elements are read as the element type.
-func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
+// coerceArrayLiterals casts a bare literal opposite an array to the type of the
+// array.
+func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	cast := func(lit, other Expr) Expr {
 		s, ok := lit.(*StringConst)
 		t := exprType(other)
-		if !ok || !t.IsArray {
+		if !ok || !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
 			return lit
 		}
 		switch n := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")); n {
@@ -501,7 +509,8 @@ func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
 		}
 		return l, r
 	}
-	return coerceMixedOperands(typedTimestampLiterals(l, r))
+	l, r = coerceMixedOperands(typedTimestampLiterals(l, r))
+	return coerceArrayLiterals(l, r)
 }
 
 func typedTimestampLiterals(l, r Expr) (Expr, Expr) {

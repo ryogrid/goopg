@@ -157,7 +157,7 @@ func TestPort_UpdatableViews(t *testing.T) {
 		{sql: `INSERT INTO ex VALUES (5, 'a', 1) RETURNING *`, want: `5|a|1|2|c`},
 		{sql: `INSERT INTO ex (id, v) VALUES (1, 'up') ON CONFLICT (id) DO UPDATE SET v = excluded.v || ex.d || excluded.d RETURNING *`, want: `1|up414|2|4|c`},
 		{sql: `INSERT INTO ex (id, v) VALUES (1, 'up') ON CONFLICT (id) DO UPDATE SET d = 3`, want: `ERROR: cannot insert into column "d" of view "ex" (0A000)`},
-		{sql: `INSERT INTO ex (id, id) VALUES (1, 2)`, want: `ERROR: column "id" specified more than once (42701)`},
+		{sql: `INSERT INTO ex (id, id) VALUES (1, 2)`, want: `ERROR: column "id" specified more than once at column 21 (42701)`},
 		{sql: `DELETE FROM ex WHERE d = 2 AND k = 'c' RETURNING d, v`, want: `2|a`},
 		{sql: `INSERT INTO exx (id, v) VALUES (51, 'a') RETURNING *`, want: `51|14|a`},
 		{sql: `UPDATE exx SET v = d::text WHERE d = 14 RETURNING *`, want: `51|14|14`},

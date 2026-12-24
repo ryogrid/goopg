@@ -452,7 +452,8 @@ func (ch *foreignChange) readsTarget() bool {
 	refs.collect(reflect.ValueOf(ch.stmt.Where), false)
 	for _, a := range ch.set {
 		refs.collect(reflect.ValueOf(a.Expr), false)
-		refs.collect(reflect.ValueOf(a.Subscript), false)
+		refs.collect(reflect.ValueOf(a.Path), false)
+		refs.collect(reflect.ValueOf(a.ColumnPaths), false)
 	}
 	for _, r := range ch.returning {
 		refs.collect(reflect.ValueOf(r.Expr), false)
@@ -537,19 +538,10 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 		schema = append(schema, c)
 	}
 	set := make([]Expr, len(table.Columns))
+	values := newAssigner(cat, table)
 	for _, a := range ch.set {
-		assigned := make([]Expr, len(set))
-		if err := applyUpdateAssign(a, table, assigned, ctx, cat, scope); err != nil {
+		if err := applyUpdateAssign(a, values, set, ctx, cat, scope); err != nil {
 			return nil, nil, err
-		}
-		for i, e := range assigned {
-			if e == nil {
-				continue
-			}
-			if set[i] != nil {
-				return nil, nil, &PlanError{Code: "42601", Pos: pos, Message: fmt.Sprintf("multiple assignments to same column \"%s\"", t.Table.Columns[i].Name)}
-			}
-			set[i] = e
 		}
 	}
 	for i, e := range set {

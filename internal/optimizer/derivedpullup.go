@@ -732,7 +732,18 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 	sort.SliceStable(order, func(i, j int) bool { return order[i].depth > order[j].depth })
 	relOf := make(map[*derivedPullupCandidate]*pulledDerivedRel, len(cands))
 	qualOf := make(map[*derivedPullupCandidate]Expr, len(cands))
+	st, uses := planStateOf(cat), (*Uses)(nil)
+	if st != nil {
+		uses = st.uses
+		defer func() { st.uses = uses }()
+	}
 	for _, c := range order {
+		if st != nil {
+			// What the body of a view calls is a use of the view.
+			if st.uses = uses; c.inView() {
+				st.uses = nil
+			}
+		}
 		bodyBindings := make([]rangeBinding, 0, c.bindHi-c.bindLo)
 		for bi := c.bindLo; bi < c.bindHi; bi++ {
 			b := bindings[bi]
@@ -786,7 +797,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if err != nil {
 				return nil, nil, nil, false
 			}
-			if e, err = foldQualConstants(e); err != nil {
+			if e, err = foldQualConstants(e, cat); err != nil {
 				return nil, nil, nil, false
 			}
 			lowered, lok := lower(e)
@@ -819,7 +830,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if q, err = expandVirtualBody(q, c.body, bodyCtx.bindings, cat); err != nil {
 				return nil, nil, nil, false
 			}
-			if q, err = foldQualConstants(q); err != nil {
+			if q, err = foldQualConstants(q, cat); err != nil {
 				return nil, nil, nil, false
 			}
 			lowered, lok := lower(q)
@@ -954,7 +965,7 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	}
 	// No outer join is above a pulled-up table, so its row is never NULL, though
 	// an outer join inside it can make every field NULL.
-	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, Whole: true, FieldNames: r.names}
+	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, FieldNames: r.names}
 	if r.view != nil {
 		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
 	}

@@ -37,6 +37,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 	"pg_timezone_names": pgTimezoneNames,
 
+	"pg_stat_get_activity": pgStatGetActivity,
+
 	"pg_get_loaded_modules":           pgGetLoadedModules,
 	"pg_available_extensions":         pgAvailableExtensions,
 	"pg_available_extension_versions": pgAvailableExtensionVersions,
@@ -45,19 +47,9 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 // generateSubscripts is generate_subscripts (arrayfuncs.c) in a target list.
 func generateSubscripts(_ *Context, args []Datum) ([]Row, error) {
-	dim := args[1].Int
-	lower, n := int64(1), int64(0)
-	text := args[0].StringValue()
-	if bounds, elems, ok := strings.Cut(text, "="); ok && strings.HasPrefix(bounds, "[") {
-		text = elems
-		if d := strings.Split(strings.Trim(bounds, "[]"), "]["); dim >= 1 && dim <= int64(len(d)) {
-			if _, err := fmt.Sscanf(d[dim-1], "%d:", &lower); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if shape, ok := arrayTextShape(text); ok && dim >= 1 && dim <= int64(len(shape)) {
-		n = int64(shape[dim-1])
+	lower, n, err := arrayDimension(args[0].StringValue(), args[1].Int)
+	if err != nil {
+		return nil, err
 	}
 	rows := make([]Row, n)
 	for i := range rows {
@@ -89,12 +81,14 @@ func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
 
 // builtinSRFNotStrict names the functions whose NULL arguments are
 // meaningful (proisstrict = false): the slot-changes functions take NULL
-// upto_lsn / upto_nchanges for "no limit".
+// upto_lsn / upto_nchanges for "no limit", pg_stat_get_activity a NULL pid for
+// all backends.
 var builtinSRFNotStrict = map[string]bool{
 	"pg_logical_slot_get_binary_changes":  true,
 	"pg_logical_slot_peek_binary_changes": true,
 	"pg_logical_slot_get_changes":         true,
 	"pg_logical_slot_peek_changes":        true,
+	"pg_stat_get_activity":                true,
 }
 
 type builtinSRFScanOp struct {

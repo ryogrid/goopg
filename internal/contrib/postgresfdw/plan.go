@@ -410,27 +410,35 @@ func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer
 	}
 	var out []SortKey
 	for _, k := range keys {
-		n, reason := scope.Resolve(k.Expr)
+		n, reason := scope.Resolve(optimizer.SortOperand(k.Expr))
 		if _, isConst := n.(*rexpr.Const); isConst && reason == "" {
 			continue // what a member of UNION ALL has for the column
 		}
 		if reason != "" || !p.hasVar(n) || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}
-		lt, _, gt, ok := p.cat.SortOperators(n.Type())
-		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) {
+		op, family, ok := p.sortOperator(k, n)
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) {
 			return nil, false
 		}
 		if p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
-		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
-		if !k.SortAsc {
-			key.SortOp = gt
-		}
-		out = append(out, key)
+		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})
 	}
 	return out, true
+}
+
+// sortOperator returns the operator of a pathkey and its operator family.
+func (p *relPrivate) sortOperator(k optimizer.PathKey, n rexpr.Node) (op, family uint32, ok bool) {
+	if u, ok := k.Expr.(*optimizer.SortUsing); ok {
+		return u.Op, u.Family, true
+	}
+	lt, _, gt, ok := p.cat.SortOperators(n.Type())
+	if !k.SortAsc {
+		lt = gt
+	}
+	return lt, btreeFamily, ok
 }
 
 // btreeFamily stands for the operator family of a default sort order. Only

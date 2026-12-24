@@ -16,6 +16,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"math"
 	"math/big"
 	"strconv"
@@ -116,7 +117,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		if len(e.List) == 0 {
 			return defaultGenericSelectivity
 		}
-		cr, ok := e.Operand.(*ColumnRef)
+		cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 		if !ok {
 			// M0145-0008g: scalararraysel over an expression operand.
 			sel := inListExprSelectivity(e, child)
@@ -413,6 +414,7 @@ func uniqueEqSelectivity(left, right Expr, child Node) (float64, bool) {
 }
 
 func eqOpSelectivity(left, right Expr, child Node) float64 {
+	left, right = comparedOperand(left), comparedOperand(right)
 	// M0145-0029 follow-up: without this branch a never-ANALYZEd primary key
 	// fell to 1/200 (5000 rows of 1M), and once CREATE INDEX published the
 	// heap size the planner seq-scanned a point lookup PG index-scans.
@@ -496,6 +498,9 @@ func isBpcharTypeName(typeName string) bool {
 // byte compare missed the MCV — TPC-DS Q43's `s_gmt_offset = -5` estimated
 // 1 row of store instead of PG's 12, and the join order followed.
 func statLiteralEqual(stamped, literal, typeName string) bool {
+	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
+		return a == b
+	}
 	if isBpcharTypeName(typeName) {
 		return strings.TrimRight(stamped, " ") == strings.TrimRight(literal, " ")
 	}
@@ -522,6 +527,11 @@ func statNumericEqual(a, b, typeName string) (eq, ok bool) {
 		}
 		return ca == cb, true
 	case "numeric", "decimal", "int2", "int4", "int8", "smallint", "integer", "int", "bigint":
+		if ia, err := strconv.ParseInt(a, 10, 64); err == nil {
+			if ib, err := strconv.ParseInt(b, 10, 64); err == nil {
+				return ia == ib, true
+			}
+		}
 		ra, okA := new(big.Rat).SetString(strings.TrimSpace(a))
 		rb, okB := new(big.Rat).SetString(strings.TrimSpace(b))
 		if !okA || !okB {
@@ -652,17 +662,8 @@ func scalarIneqSelStats(op parser.OpCode, stats *catalog.ColumnStats, literal, t
 	mcvHits := 0.0
 	for _, mcv := range stats.MCV {
 		mcvMass += mcv.Frequency
-		if histCmp(mcv.Value, literal, typeName) >= 0 {
-			// Need to know if this MCV value satisfies op.
-			c := histCmp(mcv.Value, literal, typeName)
-			if rangeOpMatches(op, c) {
-				mcvHits += mcv.Frequency
-			}
-		} else {
-			c := -1
-			if rangeOpMatches(op, c) {
-				mcvHits += mcv.Frequency
-			}
+		if rangeOpMatches(op, histCmp(mcv.Value, literal, typeName)) {
+			mcvHits += mcv.Frequency
 		}
 	}
 	nonMCVMass := 1.0 - mcvMass - stats.NullFrac
@@ -938,6 +939,9 @@ func rangeOpMatches(op parser.OpCode, cmp int) bool {
 // path (same function); anything else falls back to byte-wise
 // compare.
 func histCmp(a, b, typeName string) int {
+	if ia, ib, ok := smallIntegers(a, b, typeName); ok {
+		return cmp.Compare(ia, ib)
+	}
 	// bpchar ordering is truelen ordering (bpcharcmp, varchar.c:909):
 	// the stats-stamped bound is blank-padded and the literal is not,
 	// so trailing blanks must be stripped on both sides before any
@@ -960,6 +964,49 @@ func histCmp(a, b, typeName string) int {
 		}
 	}
 	return strings.Compare(a, b)
+}
+
+// smallIntegers returns a and b if they are integers of a number type that a
+// float64 holds exactly. A plan compares every common value and many bounds for
+// every clause and index, and the general way to read a number is slow.
+func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
+	if x, ok = smallInteger(a); !ok {
+		return 0, 0, false
+	}
+	if y, ok = smallInteger(b); !ok {
+		return 0, 0, false
+	}
+	switch typeName {
+	case "int4", "int8", "numeric":
+		return x, y, true
+	}
+	switch strings.ToLower(typeName) {
+	case "int", "int2", "int4", "int8", "smallint", "integer", "bigint", "numeric", "decimal", "float4", "float8", "real", "double precision":
+		return x, y, true
+	}
+	return 0, 0, false
+}
+
+func smallInteger(s string) (int64, bool) {
+	digits := s
+	if len(s) > 0 && s[0] == '-' {
+		digits = s[1:]
+	}
+	if len(digits) == 0 || len(digits) > 15 {
+		return 0, false
+	}
+	var v int64
+	for i := range len(digits) {
+		c := digits[i] - '0'
+		if c > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(c)
+	}
+	if len(digits) < len(s) {
+		v = -v
+	}
+	return v, true
 }
 
 // numericValue parses a histogram-bound or literal string back to
@@ -1227,6 +1274,7 @@ func convertStringBucketScales(lit, lo, hi string) (litN, loN, hiN float64) {
 // for equality. Returns the column ref and the constant side; ok
 // is false when the predicate isn't shaped that way.
 func normalizeColumnConst(l, r Expr) (*ColumnRef, Expr, bool) {
+	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isConstExpr(r) {
 		return cr, r, true
 	}
@@ -1260,6 +1308,22 @@ func normalizeColumnConst(l, r Expr) (*ColumnRef, Expr, bool) {
 		}
 	}
 	return nil, nil, false
+}
+
+// comparedOperand is a column or constant without the cast to the type in which
+// it is compared: PG's cross-type operators read the statistics of the column.
+func comparedOperand(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && commonTypeCanonical(c.TargetType) == "float8" {
+		_, isNum := c.Operand.(*NumericConst)
+		if _, isInt := c.Operand.(*IntegerConst); isInt || isNum {
+			return c.Operand // 100.5::float8
+		}
+	}
+	below := BelowComparedCast(e)
+	if _, isCol := below.(*ColumnRef); isCol || isConstExpr(below) {
+		return below
+	}
+	return e
 }
 
 // integerCastLiteral reads an explicit cast of an integer literal to an
@@ -1343,6 +1407,7 @@ func moneyCastLiteral(e Expr) (*StringConst, bool) {
 // normalizeColumnConst, but it also reports whether the column
 // was on the right (so callers can flip the operator).
 func normalizeColumnConstRange(l, r Expr) (*ColumnRef, Expr, bool, bool) {
+	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isConstExpr(r) {
 		return cr, r, false, true
 	}
@@ -1572,7 +1637,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 		if len(e.List) == 0 {
 			return selectivityEstimate{value: defaultGenericSelectivity, reliable: false}
 		}
-		cr, ok := e.Operand.(*ColumnRef)
+		cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 		if !ok {
 			// M0145-0008g: scalararraysel over an expression operand — the
 			// same estimate the plain arm returns (sibling twins agree).
@@ -1609,6 +1674,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 // `eqOpSelectivity`. Reliable iff a `column = const` shape is
 // matched AND the column has stats.
 func eqOpSelectivityWithSource(left, right Expr, child Node) selectivityEstimate {
+	left, right = comparedOperand(left), comparedOperand(right)
 	// The isunique branch, as in eqOpSelectivity (sibling twins must agree);
 	// catalog-proven, so reliable.
 	if sel, ok := uniqueEqSelectivity(left, right, child); ok {
@@ -1727,7 +1793,7 @@ func isFalseMCVValue(v string) bool {
 }
 
 func boolTestSelectivityInner(e *IsBoolExpr, child Node) (float64, bool) {
-	cr, ok := e.Operand.(*ColumnRef)
+	cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 	var cs *catalog.ColumnStats
 	if ok {
 		cs = columnStatsForChild(cr.Index, child)
@@ -1810,7 +1876,7 @@ func boolTestSelectivityInner(e *IsBoolExpr, child Node) (float64, bool) {
 // 1 - stanullfrac for IS NOT NULL; with no statistics it falls back to
 // DEFAULT_UNK_SEL / DEFAULT_NOT_UNK_SEL.
 func nullTestSelectivity(e *IsNullExpr, child Node) float64 {
-	cr, ok := e.Operand.(*ColumnRef)
+	cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 	if !ok {
 		// Not a bare column — PG's nulltestsel handles only Var and Const
 		// operands and defaults for anything else.

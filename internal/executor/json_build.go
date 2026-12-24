@@ -599,11 +599,11 @@ func (s *jsonAggState) write(b *strings.Builder, p jsonAggPart, first, jsonb, ob
 
 // finish is the final function. The state stays usable, for a window whose frame
 // grows.
-func (s *jsonAggState) finish(ctx *Context, jsonb, object bool, call *optimizer.AggregateCall) Datum {
+func (s *jsonAggState) finish(jsonb, object bool, call *optimizer.AggregateCall, compare sortCompare) Datum {
 	parts := s.parts
 	if sortsAggInput(call) {
 		parts = make([]jsonAggPart, len(s.parts))
-		for i, from := range aggOrderBySortedIdx(ctx, s.keys, aggInputSort(call)) {
+		for i, from := range aggOrderBySortedIdx(s.keys, aggInputSort(call), compare) {
 			parts[i] = s.parts[from]
 		}
 	}

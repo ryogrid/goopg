@@ -1,10 +1,3 @@
-#### 85 output
-# EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO orders SELECT g, g%200, chr(65+g%5), date '2026-01-01'+g%365, g%977 FROM generate_series(0, 1999) g;
- Insert on public.orders
-   ->  Function Scan on pg_catalog.generate_series g
--        Output: g.g, (g.g % 200), chr((65 + (g.g % 5))), ('01-01-2026'::date + (g.g % 365)), (g.g % 977)
-+        Output: g.g, (g.g % 200), chr((65 + (g.g % 5))), ('2026-01-01'::date + (g.g % 365)), (g.g % 977)
-         Function Call: generate_series(0, 1999)
 #### 141 output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, i.qty FROM orders o JOIN items i ON o.oid = i.oid WHERE o.oid = 42 ORDER BY i.line;
  Sort
@@ -2932,7 +2925,7 @@
                      Group Key: o.region
                      ->  Hash Join
 -                          Output: o.region, i.qty, i.price
-+                          Output: o.oid, o.cust, o.region, o.d, o.amount, tableoid, i.oid, i.qty, i.price
++                          Output: o.oid, o.cust, o.region, o.d, o.amount, o.tableoid, i.oid, i.qty, i.price
                            Hash Cond: (o.oid = i.oid)
                            ->  Foreign Scan on public.orders_1 o
 -                                Output: o.region, o.oid
@@ -2949,7 +2942,7 @@
                      Group Key: o_1.region
                      ->  Hash Join
 -                          Output: o_1.region, i_1.qty, i_1.price
-+                          Output: o_1.oid, o_1.cust, o_1.region, o_1.d, o_1.amount, tableoid, i_1.oid, i_1.qty, i_1.price
++                          Output: o_1.oid, o_1.cust, o_1.region, o_1.d, o_1.amount, o_1.tableoid, i_1.oid, i_1.qty, i_1.price
                            Hash Cond: (o_1.oid = i_1.oid)
                            ->  Foreign Scan on public.orders_2 o_1
 -                                Output: o_1.region, o_1.oid
@@ -2966,7 +2959,7 @@
                      Group Key: o_2.region
                      ->  Hash Join
 -                          Output: o_2.region, i_2.qty, i_2.price
-+                          Output: o_2.oid, o_2.cust, o_2.region, o_2.d, o_2.amount, tableoid, i_2.oid, i_2.qty, i_2.price
++                          Output: o_2.oid, o_2.cust, o_2.region, o_2.d, o_2.amount, o_2.tableoid, i_2.oid, i_2.qty, i_2.price
                            Hash Cond: (o_2.oid = i_2.oid)
                            ->  Foreign Scan on public.orders_3 o_2
 -                                Output: o_2.region, o_2.oid

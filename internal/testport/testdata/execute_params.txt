@@ -66,3 +66,44 @@ t|t
 f|f|-1.100000023841858
 2
 3
+ERROR:  parameter $3 of type boolean cannot be coerced to the expected type double precision
+LINE 1: execute w1(5::smallint, 10.5::float, false, 4::bigint, 'byte...
+                                             ^
+HINT:  You will need to rewrite or cast the expression.
+a|5|10.5|f|4
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: execute w2('x');
+                   ^
+ERROR:  parameter $1 of type boolean cannot be coerced to the expected type integer
+LINE 1: execute w2(true);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type text cannot be coerced to the expected type integer
+LINE 1: execute w2('1'::text);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+2
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: execute w3('{1,x}');
+                   ^
+ERROR:  parameter $1 of type integer cannot be coerced to the expected type integer[]
+LINE 1: execute w3(1);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type text[] cannot be coerced to the expected type integer[]
+LINE 1: execute w3(array['1']);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type integer cannot be coerced to the expected type boolean
+LINE 1: execute w4(1);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  invalid input syntax for type boolean: "q"
+LINE 1: execute w4('q');
+                   ^
+ERROR:  parameter $1 of type text cannot be coerced to the expected type boolean
+LINE 1: execute w4('t'::text);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+2020-02-02
+{"double precision[]"}

@@ -66,7 +66,7 @@ func (t *RoutineTypes) Apply(r *catalog.Routine) *catalog.Routine {
 // unlistedFuncNames are the calls that goopg's parser makes of syntax, and the
 // functions of extensions, that the executor knows by name.
 var unlistedFuncNames = map[string]bool{
-	"array_assign_subscript": true, "array_construct": true, "array_slice": true, "array_subscript": true,
+	"array_assign_slice": true, "array_assign_subscript": true, "field_store": true, "array_construct": true, "array_slice": true, "array_subscript": true,
 	"coalesce": true, "greatest": true, "least": true, "nullif": true, "row": true, "grouping": true, "merge_action": true,
 	"current_catalog": true, "current_date": true, "current_role": true, "current_time": true, "current_timestamp": true,
 	"localtime": true, "localtimestamp": true, "user": true,
@@ -184,12 +184,29 @@ func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(pa
 	if bc.cast != "" {
 		return &CastExpr{pos: x.Pos(), Operand: bc.args[0], TargetType: bc.cast, SourceType: exprType(bc.args[0]).Name, Explicit: true}, true, nil
 	}
-	return bc.call(x.Pos(), x.Name.String()), true, nil
+	noteRoutine(cat, bc.routine)
+	e, err = inlineResolved(cat, bc.call(x.Pos(), x.Name.String()))
+	return e, err == nil, err
+}
+
+// noteRoutine is max_parallel_hazard for a function of a user: the parse tree is
+// searched, so a function counts that is inlined later.
+func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
+	st := planStateOf(cat)
+	if st == nil || r == nil {
+		return
+	}
+	if r.Parallel != "s" && r.Parallel != "r" {
+		st.parallelUnsafe = true
+	}
+	if st.uses != nil && !st.inView && !st.inline.resolving {
+		st.uses.Routines = append(st.uses.Routines, r.OID)
+	}
 }
 
 func (bc *boundCall) call(pos int, name string) *FuncCall {
 	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
-		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types}
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Cost: routineProCost(bc.routine)}
 }
 
 // ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,
@@ -309,7 +326,14 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 	}
 	in := make([]Expr, len(args))
 	for i, p := range fn.Params {
-		in[p] = coerceArgument(c, args[i], actual[i], fn.Declared[i])
+		if actual[i] == parsefunc.UnknownOID {
+			if err := checkConstant(cat, args[i], c.GoopgTypeName(fn.Declared[i])); err != nil {
+				return nil, err
+			}
+		}
+		if in[p], err = coerceArgument(cat, c, args[i], actual[i], fn.Declared[i]); err != nil {
+			return nil, err
+		}
 		if t := paramTyper(cat); t != nil {
 			deduceNode(t, in[p])
 		}
@@ -393,21 +417,24 @@ func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, erro
 }
 
 // coerceArgument is make_fn_arguments for one argument.
-func coerceArgument(c *parsefunc.Catalog, e Expr, from, to uint32) Expr {
+func coerceArgument(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, from, to uint32) (Expr, error) {
 	if from == to || to == parsefunc.AnyOID || to == parsefunc.RecordOID || parsefunc.IsPolymorphic(to) {
-		return e
+		return e, nil
 	}
 	name := c.GoopgTypeName(to)
+	if _, _, user := c.UserCastPathway(to, from, parsefunc.CoerceImplicit); user {
+		return ApplyCast(cat, c, &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, parsefunc.CoerceImplicit)
+	}
 	if _, domain := c.IsDomain(to); domain {
-		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}
+		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 	}
 	if c.IsRowType(from) && !c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
-		return e
+		return e, nil
 	}
 	if n, ok := e.(*NullConst); ok {
-		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}
+		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}, nil
 	}
-	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 }
 
 // checkPlainFunction refuses what only aggregate and window functions take.

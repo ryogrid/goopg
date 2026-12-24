@@ -107,8 +107,8 @@ func TestCoerceTimestampOperands(t *testing.T) {
 	if _, r := coerceComparisonOperands(col("date"), lit()); typeOf(r) != "" {
 		t.Errorf("date column must keep the literal: %T", r)
 	}
-	left := &RowExpr{Elems: []Expr{col("timestamptz"), col("int4")}, Types: make([]catalog.Type, 2)}
-	right := &RowExpr{Elems: []Expr{lit(), lit()}, Types: make([]catalog.Type, 2)}
+	left := &RowExpr{Elems: []Expr{col("timestamptz"), col("int4")}, Types: make([]catalog.Type, 2), Constructor: true}
+	right := &RowExpr{Elems: []Expr{lit(), lit()}, Types: make([]catalog.Type, 2), Constructor: true}
 	coerceComparisonOperands(left, right)
 	if typeOf(right.Elems[0]) != "timestamptz" || typeOf(right.Elems[1]) != "" {
 		t.Errorf("row elements: %T, %T", right.Elems[0], right.Elems[1])

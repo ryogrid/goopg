@@ -97,6 +97,9 @@ func (s *Scope) Resolve(e optimizer.Expr) (Node, string) {
 // ResolveAssigned is Resolve for a value that is assigned to column i of tbl
 // (transformAssignedExpr).
 func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (Node, string) {
+	if c, ok := e.(*optimizer.CastExpr); ok && c.Assigned != nil {
+		e = c.Operand
+	}
 	return s.run(func(r *resolver) Node {
 		col := r.c.ColumnVar(0, tbl, i, nil)
 		n := r.coerceToTargetType(r.expr(e), col.Type(), col.Typmod(), parsefunc.CoerceAssignment, ImplicitCast)
@@ -168,7 +171,8 @@ func (r *resolver) constOf(typ uint32, text string) *Const {
 	if t == nil || t.TypType == 'd' {
 		parsefunc.Fail("constant type")
 	}
-	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: r.input(typ, -1, text)}
+	value, object := r.value(typ, -1, text)
+	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: value, Object: object}
 }
 
 // expr is transformExprRecurse.
@@ -427,8 +431,16 @@ func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
 }
 
 func (r *resolver) interval(x *optimizer.IntervalLit) Node {
-	if x.Qualified || x.HasPrec {
-		parsefunc.Fail("interval literal with fields or precision")
+	if x.HasPrec {
+		parsefunc.Fail("interval literal with a precision")
+	}
+	if x.Qualified {
+		typmod, ok := parsefunc.IntervalFieldsTypmod(x.Unit)
+		if !ok {
+			parsefunc.Fail("interval literal with fields")
+		}
+		text := r.eval("interval "+literalSQL(x.Value)+" "+x.Unit, parsefunc.IntervalOID)
+		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.checked(parsefunc.IntervalOID, text)}
 	}
 	text := ""
 	if x.PreComputed {
@@ -510,6 +522,12 @@ func castTypmod(typ uint32, m int64) int32 {
 }
 
 func (r *resolver) cast(x *optimizer.CastExpr) Node {
+	if x.Elem != nil {
+		parsefunc.Fail("array cast that calls a user's function")
+	}
+	if x.Compared {
+		return r.expr(x.Operand) // the operator takes the type or casts it
+	}
 	name := x.TargetType
 	isArray := strings.HasSuffix(name, "[]")
 	elemName := strings.TrimSuffix(name, "[]")
@@ -1006,8 +1024,10 @@ func (r *resolver) subscript(x *optimizer.FuncCall) Node {
 		return index(e)
 	}
 	ref.TypeOID = container
-	ref.Lower = []Node{bound(x.Args[1])}
-	ref.Upper = []Node{bound(x.Args[2])}
+	for i := 1; i+1 < len(x.Args); i += 2 {
+		ref.Lower = append(ref.Lower, bound(x.Args[i]))
+		ref.Upper = append(ref.Upper, bound(x.Args[i+1]))
+	}
 	return ref
 }
 
@@ -1072,7 +1092,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 		}
 		order = x.WithinGroupOrderBy
 		for _, k := range order {
-			args = append(args, r.expr(k.Expr))
+			args = append(args, r.expr(optimizer.SortOperand(k.Expr)))
 		}
 	}
 	types := make([]uint32, len(args))
@@ -1127,7 +1147,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	for i, k := range order {
 		at := i
 		if !x.WithinGroup {
-			at = r.sortTarget(a, k.Expr)
+			at = r.sortTarget(a, optimizer.SortOperand(k.Expr))
 		}
 		a.Order = r.addSort(a, a.Order, at, k)
 	}
@@ -1198,13 +1218,9 @@ func (r *resolver) addSort(a *Aggref, list []SortGroupClause, at int, k optimize
 	if t.Expr.Type() == parsefunc.UnknownOID {
 		t.Expr = r.coerceType(t.Expr, parsefunc.TextOID, -1, parsefunc.CoerceImplicit, ImplicitCast)
 	}
-	lt, eq, gt, ok := r.c.SortOperators(t.Expr.Type())
-	if !ok || lt == 0 || eq == 0 || gt == 0 {
+	eq, op, ok := r.sortOperator(t.Expr.Type(), k)
+	if !ok {
 		parsefunc.Fail("no sort operator")
-	}
-	op := lt
-	if k.Desc {
-		op = gt
 	}
 	if t.Ref != 0 {
 		for _, s := range list {
@@ -1219,6 +1235,19 @@ func (r *resolver) addSort(a *Aggref, list []SortGroupClause, at int, k optimize
 		t.Ref++
 	}
 	return append(list, SortGroupClause{Ref: t.Ref, EqOp: eq, SortOp: op, NullsFirst: k.NullsFirst})
+}
+
+// sortOperator returns the operators of a SortGroupClause.
+func (r *resolver) sortOperator(typ uint32, k optimizer.SortKey) (eq, op uint32, ok bool) {
+	lt, eq, gt, ok := r.c.SortOperators(typ)
+	if u, isUser := k.Expr.(*optimizer.SortUsing); isUser {
+		return u.Equality, u.Op, u.Equality != 0
+	}
+	op = lt
+	if k.Desc {
+		op = gt
+	}
+	return eq, op, ok && lt != 0 && eq != 0 && gt != 0
 }
 
 // StripImplicitCoercions is nodeFuncs.c's.

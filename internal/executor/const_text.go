@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -36,6 +37,7 @@ func EvalConstSQL(expr string, typ catalog.Type, in, out *Context) (text string,
 		ps.TimeZone, _ = in.GetSetting("timezone")
 		ps.DateStyle, _ = in.GetSetting("datestyle")
 		ps.TimezoneAbbreviations, _ = in.GetSetting("timezone_abbreviations")
+		ps.IntervalStyle, _ = in.GetSetting("intervalstyle")
 	}
 	plan, err := optimizer.PlanWithSettings(stmts[0], cat, ps)
 	if err != nil {
@@ -67,6 +69,34 @@ func EvalConstSQL(expr string, typ catalog.Type, in, out *Context) (text string,
 // the catalog and the session's settings.
 func ConstContext(cat catalog.Catalog, settings func(string) (string, bool)) *Context {
 	return &Context{Catalog: cat, GetSetting: settings, CmdID: storage.InvalidCommandId}
+}
+
+// RegConst reads text as a value of the reg* type typ, and writes it as a session does
+// whose search_path is pg_catalog.
+func RegConst(cat catalog.Catalog, settings func(string) (string, bool), typ, text string) (oid uint32, name string, err error) {
+	in := planningContext(cat)
+	if settings != nil {
+		in.GetSetting = settings
+	}
+	v, err := regIdentifierInput(NewStringDatum(text), typ, in, 0)
+	if err != nil {
+		return 0, "", err
+	}
+	if v.Kind != KindInt {
+		return 0, "", fmt.Errorf("%s of %q is not an OID", typ, text)
+	}
+	out := *in
+	out.GetSetting = func(name string) (string, bool) {
+		if strings.EqualFold(name, "search_path") {
+			return "pg_catalog", true
+		}
+		return in.GetSetting(name)
+	}
+	oid = uint32(v.Int)
+	if oid == 0 {
+		return 0, "-", nil
+	}
+	return oid, RegOutSession(&out, typ, oid), nil
 }
 
 // ColumnTypeIdentity returns the pg_attribute atttypid, atttypmod and

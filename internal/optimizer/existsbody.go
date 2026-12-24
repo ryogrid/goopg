@@ -41,7 +41,7 @@ func simplifyExists(s *parser.SelectStmt, parent *resolveContext) (*parser.Selec
 		if err != nil {
 			return s, nil // planning the body reports it
 		}
-		if e, err = foldQualConstants(e); err != nil {
+		if e, err = foldQualConstants(e, cat); err != nil {
 			return s, nil
 		}
 		if _, null := e.(*NullConst); !null {

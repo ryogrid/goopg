@@ -439,6 +439,9 @@ func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, Pr
 
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
+	if c, ok := e.(*CastExpr); ok && c.Assigned != nil {
+		e = c.Operand // the node above has the assignment
+	}
 	if c, ok := e.(*ColumnRef); ok && over != nil {
 		return EntryOf(over, c.Index)
 	}
@@ -485,7 +488,7 @@ func sameRow(n Node) Node {
 
 // wholeRow is the entry for a reference to the row of a relation.
 func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
-	if !r.Whole || len(r.Elems) == 0 {
+	if r.Constructor || len(r.Elems) == 0 {
 		return OutputEntry{}, false
 	}
 	c, ok := r.Elems[0].(*ColumnRef)

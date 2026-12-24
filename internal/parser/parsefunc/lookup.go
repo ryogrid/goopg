@@ -59,6 +59,23 @@ func (c *Catalog) operators(name string, kind byte) []Candidate {
 	return out
 }
 
+// builtinOper is OpernameGetOprid if no user operator has the name. It is what most
+// operators of a statement need, without the list of candidates.
+func (c *Catalog) builtinOper(name string, left, right uint32) uint32 {
+	if left == UnknownOID || right == UnknownOID {
+		return 0
+	}
+	for _, o := range c.operByName[name] {
+		if o.Left == left && o.Right == right && o.Kind == 'b' {
+			if c.schemaPosition(o.Schema) < 0 || c.mem != nil && len(c.mem.UserOperatorsByName(name, c.db)) > 0 {
+				return 0
+			}
+			return o.OID
+		}
+	}
+	return 0
+}
+
 func exactOper(cands []Candidate, left, right uint32) uint32 {
 	for _, cd := range cands {
 		if cd.Args[0] == left && cd.Args[1] == right {
@@ -270,7 +287,7 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 			s := c.schemaName(a.NamespaceOID)
 			if f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
 				p := c.userAggregate(a)
-				if p == nil {
+				if p == nil || len(a.ArgTypes) == 0 && f.NArgs > 0 { // f(*) and f("any") are the same there
 					Fail("a user aggregate of this name cannot be identified")
 				}
 				add(p)

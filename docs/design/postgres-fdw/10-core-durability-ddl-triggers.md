@@ -731,6 +731,16 @@ The owner check and the statement share the result of the lookup (`ddlOp.foundRo
 
 A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
 
+## 25. Page locks of scans
+
+A sequential or bitmap heap scan holds the content lock of a page only while it looks for the visible tuples (`executor/scan_pagemode.go`, the counterpart of `heap_prepare_pagescan` and `BitmapHeapScanNextBlock`). It notes offset, length and attribute count of each tuple that its snapshot sees, releases the lock, keeps the pin, and decodes the rows one by one from the page. A lock that is held while a row is returned is held for as long as the plan above takes, and a statement that reads the page again waits for itself as soon as a writer queues between the two.
+
+Without the lock only what the pin protects may be read: the body of a tuple, since pruning needs the cleanup lock. xmin, xmax and the infomask can change, so whatever depends on them is decided under the lock: visibility, the conflicts of SERIALIZABLE, and which hint bits are missing. The snapshot and the command id are those that the scan was opened with, not the current ones of the context, which a function in the statement can have moved. On a page marked all-visible the tuples are not tested, except on a standby. Hint bits are set for the whole page at once, under the exclusive lock.
+
+Index scans, index-only scans and TID scans fetch one tuple under the lock and evaluate nothing while they hold it.
+
+A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

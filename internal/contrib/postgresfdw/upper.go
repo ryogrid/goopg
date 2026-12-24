@@ -238,25 +238,21 @@ func (Routine) GetForeignFinalPath(c *optimizer.FdwRelContext, f *optimizer.FdwF
 func (p *relPrivate) groupedSortKeys(keys []optimizer.PathKey) ([]SortKey, bool) {
 	var out []SortKey
 	for _, k := range keys {
-		n, reason := p.scope.Resolve(k.Expr)
+		n, reason := p.scope.Resolve(optimizer.SortOperand(k.Expr))
 		if reason != "" || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}
 		if _, isConst := n.(*rexpr.Const); isConst {
 			continue
 		}
-		lt, _, gt, ok := p.cat.SortOperators(n.Type())
-		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) || p.tlistAt(n) < 0 {
+		op, family, ok := p.sortOperator(k, n)
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) || p.tlistAt(n) < 0 {
 			return nil, false
 		}
 		if slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
-		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
-		if !k.SortAsc {
-			key.SortOp = gt
-		}
-		out = append(out, key)
+		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})
 	}
 	return out, true
 }

@@ -162,7 +162,7 @@ func (t *ForeignTarget) setReturnedOrder(returning []Expr) {
 // rowOfOther are the columns of r if it is the row of a relation that is joined to
 // the target.
 func (t *ForeignTarget) rowOfOther(r *RowExpr) []int {
-	if !r.Whole {
+	if r.Constructor {
 		return nil
 	}
 	var row []int

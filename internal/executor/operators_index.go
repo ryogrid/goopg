@@ -1041,7 +1041,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		if err != nil {
 			return nil, err
 		}
-		v, _, err := ctx.probeBound(col, elemOp, raw, ke.Pos())
+		v, _, err := ctx.probeBound(col, elemOp, raw, ke)
 		if err != nil {
 			return nil, err
 		}
@@ -1793,7 +1793,7 @@ func (o *indexScanOp) lookupKeys() ([]byte, bool, error) {
 				Message: fmt.Sprintf("indexed column %q not found on table %q", colName, o.plan.Table.Name),
 			}
 		}
-		if v, err = o.ctx.probeValue(col, v, ke.Pos()); err != nil || v.IsNull() {
+		if v, err = o.ctx.probeValue(col, v, ke); err != nil || v.IsNull() {
 			return nil, false, err
 		}
 		parts = append(parts, indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
@@ -1822,7 +1822,7 @@ func (o *indexScanOp) lookupKey() ([]byte, bool, error) {
 	if !ok {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", o.plan.Index.Columns[0], o.plan.Table.Name)}
 	}
-	if v, err = o.ctx.probeValue(col, v, o.plan.Key.Pos()); err != nil || v.IsNull() {
+	if v, err = o.ctx.probeValue(col, v, o.plan.Key); err != nil || v.IsNull() {
 		return nil, false, err
 	}
 	parts := []indexProbeKeyPart{{col: col, val: v, pos: o.plan.Key.Pos()}}

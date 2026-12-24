@@ -318,6 +318,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 			Detail:   qe.Detail,
 			Hint:     qe.Hint,
 			Position: qe.Position,
+			Context:  qe.Context,
 			Routine:  "postmaster.handleParseFrame",
 		}
 	}
@@ -1049,7 +1050,8 @@ func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *mis
 			}
 			var perr error
 			var schemaOnly bool
-			node, schemaOnly, perr = planForSchemaOnly(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess).WithContext(ctx))
+			planCat := withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared)
+			node, schemaOnly, perr = planForSchemaOnly(stmts[0], planCat, sessionPlannerSettings(sess).WithContext(ctx))
 			if perr != nil {
 				return nil, false
 			}

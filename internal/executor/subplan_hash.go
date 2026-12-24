@@ -466,6 +466,9 @@ func evalRowHashProbe(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotVi
 		if err != nil {
 			return Datum{}, err, true
 		}
+		if v.Kind == KindString && strings.HasPrefix(v.StringValue(), "(") && mayBeRecord(ctx, e) {
+			return Datum{}, nil, false // equal records can have different texts
+		}
 		elems[i] = v
 	}
 	for _, v := range elems {
