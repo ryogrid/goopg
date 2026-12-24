@@ -100,10 +100,10 @@ func (o *aggregateOp) floatTransition(st *aggRuntime, call *optimizer.AggregateC
 }
 
 // addFloatInput returns the state with the sorted input added.
-func (st *aggRuntime) addFloatInput(call *optimizer.AggregateCall) (*aggRuntime, error) {
+func (st *aggRuntime) addFloatInput(ctx *Context, call *optimizer.AggregateCall) (*aggRuntime, error) {
 	out := *st
 	out.floatInput = nil
-	for _, i := range aggOrderBySortedIdx(st.floatInput.keys, aggInputSort(call)) {
+	for _, i := range aggOrderBySortedIdx(ctx, st.floatInput.keys, aggInputSort(call)) {
 		if err := out.addFloat(call, st.floatInput.values[i]); err != nil {
 			return nil, err
 		}

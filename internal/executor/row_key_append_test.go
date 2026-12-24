@@ -33,12 +33,12 @@ func TestAppendRowKeyTrimmedDistinguishesRows(t *testing.T) {
 	seen := map[string][2]int{}
 	for i := range vals {
 		for j := range vals {
-			key := rowKeyTrimmed(Row{vals[i], vals[j]}, nil, nil)
+			key := rowKeyTrimmed(nil, Row{vals[i], vals[j]}, nil, nil)
 			if old, dup := seen[key]; dup {
 				t.Errorf("(%v, %v) and (%v, %v) have the key %q", vals[old[0]], vals[old[1]], vals[i], vals[j], key)
 			}
 			seen[key] = [2]int{i, j}
-			if got := string(appendRowKeyTrimmed([]byte("prefix"), Row{vals[i], vals[j]}, nil, nil)); got != "prefix"+key {
+			if got := string(appendRowKeyTrimmed(nil, []byte("prefix"), Row{vals[i], vals[j]}, nil, nil)); got != "prefix"+key {
 				t.Fatalf("appended to a prefix: %q, want %q", got, "prefix"+key)
 			}
 		}
@@ -49,12 +49,12 @@ func TestAppendRowKeyTrimmedDistinguishesRows(t *testing.T) {
 		{NewStringDatum("x"), NewStringDatum("x  ")},
 	}
 	for _, e := range equal {
-		if a, b := rowKeyTrimmed(Row{e[0]}, nil, []bool{true}), rowKeyTrimmed(Row{e[1]}, nil, []bool{true}); a != b {
+		if a, b := rowKeyTrimmed(nil, Row{e[0]}, nil, keyForms{{trim: true}}), rowKeyTrimmed(nil, Row{e[1]}, nil, keyForms{{trim: true}}); a != b {
 			t.Errorf("%v and %v have the keys %q and %q", e[0], e[1], a, b)
 		}
 	}
 	row := Row{NewIntDatum(1), NewIntDatum(2)}
-	if rowKeyTrimmed(row, map[int]bool{0: true}, nil) != rowKeyTrimmed(row[1:], nil, nil) {
+	if rowKeyTrimmed(nil, row, map[int]bool{0: true}, nil) != rowKeyTrimmed(nil, row[1:], nil, nil) {
 		t.Error("a column that is left out is in the key")
 	}
 }

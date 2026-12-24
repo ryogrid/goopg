@@ -88,11 +88,11 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 		}
 
 	case "min":
-		if err := combineExtremum(dst, src, true, arg); err != nil {
+		if err := combineExtremum(ctx, dst, src, true, arg); err != nil {
 			return err
 		}
 	case "max":
-		if err := combineExtremum(dst, src, false, arg); err != nil {
+		if err := combineExtremum(ctx, dst, src, false, arg); err != nil {
 			return err
 		}
 
@@ -254,7 +254,7 @@ func combineFloatSpecial(a, b floatSpecialKind) floatSpecialKind {
 }
 
 // combineExtremum merges min/max state.
-func combineExtremum(dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) error {
+func combineExtremum(ctx *Context, dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) error {
 	if !src.hasValue {
 		return nil
 	}
@@ -262,11 +262,11 @@ func combineExtremum(dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) err
 		dst.value, dst.hasValue = src.value, true
 		return nil
 	}
-	cmp, err := compareDatumTyped(src.value, dst.value, 0, arg)
+	cmp, err := compareValues(ctx, src.value, dst.value, 0, arg)
 	if err != nil {
 		return err
 	}
-	if (wantMin && cmp < 0) || (!wantMin && cmp > 0) {
+	if (wantMin && cmp < 0) || (!wantMin && cmp > 0) || cmp == 0 && !identicalDatum(src.value, dst.value) {
 		dst.value = src.value
 	}
 	return nil
