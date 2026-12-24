@@ -407,7 +407,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
 - [x] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
-- [ ] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
+- [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
