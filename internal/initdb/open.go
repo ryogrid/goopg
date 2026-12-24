@@ -2063,28 +2063,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 	}
 
-	// TOAST OID counter restart persistence (root-0022 follow-up): the
-	// executor's toastOIDCounter is process-local and always starts at 0,
-	// but the TOAST relations it writes chunk_id rows into survive a
-	// restart on disk. Without reseeding, the first TOAST write after
-	// every restart would reissue chunk_id 1, colliding with whatever
-	// chunk_id 1 already resides in the same table's TOAST relation from
-	// before the restart and corrupting detoast reassembly for BOTH
-	// values (deferral ledger 2026-07-02, WordPress wp_options neighbor-row
-	// corruption). Runs unconditionally (even on the M0114 cache-hit path)
-	// since the counter always resets on process start regardless of how
-	// the catalog was loaded. Skips any table whose TOAST relation has no
-	// on-disk file yet (cheap Pool.Exists check inside).
-	{
-		mainRels := make([]storage.RelFileNode, 0, len(cat.AllTables()))
-		for _, tbl := range cat.AllTables() {
-			mainRels = append(mainRels, cat.RelFileNode(tbl))
-		}
-		if err := executor.SeedToastOIDCounter(pool, mainRels); err != nil {
-			slog.Error("could not read all chunk_ids of the TOAST tables", "err", err)
-		}
-	}
-
 	// B4.6 Stage 3 (was M0054-0001): reload the database registry from the
 	// pg_database heap (global/1262). CREATE/DROP DATABASE now journal a real
 	// pg_database heap row (Stage 1) + an RM_DBASE XLOG_DBASE_CREATE_WAL_LOG /

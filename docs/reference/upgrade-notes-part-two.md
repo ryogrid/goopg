@@ -791,3 +791,45 @@ ORDER BY l.relation, l.granted DESC;
 partition also lock the partitioned table, so other sessions see them after the commit
 only. An index that an older version built while rows were being written can lack some:
 `REINDEX` it if in doubt.
+
+## Statements that changed the object of another role
+
+`ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE` and `CREATE OR REPLACE` for functions, procedures
+and aggregates now find an object without a schema in its name through `search_path`, as in
+PostgreSQL, and look for it once:
+
+```
+ERROR:  function g(integer) does not exist
+```
+
+Older versions looked in all schemas, once for the owner check and again for the change. If
+several schemas had a function of the name, a user could change, take over or drop one of
+somebody else. The same was possible with `ALTER ROUTINE` for a schema that has a function and a
+procedure of one name, and with `ALTER COLLATION` and `ALTER CONVERSION` for an object in
+`public`. Every user who could own such an object could do this, so look at the objects that
+have the name of another one. For functions:
+
+```sql
+SELECT p.oid::regprocedure, p.proowner::regrole AS owner, n.nspowner::regrole AS schema_owner,
+       p.prosecdef, p.proconfig, p.proacl
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE p.oid >= 16384 AND EXISTS (SELECT 1 FROM pg_proc q
+  WHERE q.oid >= 16384 AND q.oid <> p.oid AND q.proname = p.proname
+    AND (q.pronamespace = p.pronamespace OR q.proargtypes = p.proargtypes))
+ORDER BY p.proname, 1;
+```
+
+An owner, `SECURITY DEFINER`, a setting or a privilege that nobody meant shows such a change.
+Then the collations and conversions:
+
+```sql
+SELECT 'collation' AS kind, collnamespace::regnamespace AS schema, collname AS name, collowner::regrole AS owner
+FROM pg_collation WHERE oid >= 16384
+UNION ALL SELECT 'conversion', connamespace::regnamespace, conname, conowner::regrole
+FROM pg_conversion WHERE oid >= 16384 ORDER BY 1, 3, 2;
+```
+
+Repair them with `ALTER ... OWNER TO`, and create a function again whose body you do not know.
+`ALTER FUNCTION f ...` without an argument list changed all functions of the name; it is now an
+error if there are several. A call without a schema still finds a function that is not in
+`search_path`.

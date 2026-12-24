@@ -19,11 +19,8 @@ package testport
 // ToastThreshold) read back with foreign bytes from one of the
 // post-restart transients.
 //
-// The fix seeds executor.toastOIDCounter once at startup
-// (internal/initdb/open.go, after loadUserTablesFromHeap) by scanning
-// every user table's TOAST relation for the highest chunk_id physically
-// present and advancing the counter past it
-// (executor.SeedToastOIDCounter/MaxToastChunkIDInRel).
+// The first value stored in a TOAST relation after a start moves the counter
+// past the chunk_ids that are in it (executor.toastNewID).
 
 import (
 	"path/filepath"
@@ -68,8 +65,8 @@ func TestPort_ToastValueSurvivesRestartWithoutCollision(t *testing.T) {
 	}
 
 	// Clean stop -> restart. executor.toastOIDCounter resets to 0 in the
-	// new process; SeedToastOIDCounter must reseed it above the chunk_id
-	// already used by row id=1's TOAST chunks before any new TOAST write.
+	// new process; the next TOAST write must move it above the chunk_id
+	// already used by row id=1's TOAST chunks.
 	if err := c.Stop(cluster.ShutdownFast); err != nil {
 		t.Fatalf("stop cluster: %v", err)
 	}

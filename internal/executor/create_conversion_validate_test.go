@@ -116,16 +116,16 @@ func TestResolveConversionFunc(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rs := catalog.NewRoutines()
+			ctx := routineTestContext(t)
 			for _, r := range tc.routines {
 				clone := *r
 				clone.Schema = "public"
-				if _, err := rs.Create(&clone, false); err != nil {
+				if _, err := ctx.Catalog.Routines().Create(&clone, false); err != nil {
 					t.Fatalf("seed routine: %v", err)
 				}
 			}
 			name := parser.ObjectName{Schema: "public", Name: "myconv_func"}
-			r, err := resolveConversionFunc(rs, name)
+			r, err := resolveConversionFunc(ctx, name)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("expected success, got error: %v", err)
@@ -152,17 +152,15 @@ func TestResolveConversionFunc(t *testing.T) {
 	}
 }
 
-// TestResolveConversionFuncBuiltinFallback exercises the fallback to
-// catalog.LookupBuiltinProc when the FROM function is not a user-created
-// routine (mirrors resolveTransformFunc's identical fallback). PG's real
+// TestResolveConversionFuncBuiltin: the FROM function can be built in. PG's real
 // encoding-conversion functions (e.g. iso8859_1_to_utf8, the FROM function in
 // upstream pg_dump's `002_pg_dump.pl` "CREATE CONVERSION dump_test.test_conversion"
 // fixture) are pg_catalog builtins with no user-routine registry entry.
-func TestResolveConversionFuncBuiltinFallback(t *testing.T) {
-	rs := catalog.NewRoutines()
+func TestResolveConversionFuncBuiltin(t *testing.T) {
+	ctx := routineTestContext(t)
 
 	t.Run("unqualified builtin resolves", func(t *testing.T) {
-		r, err := resolveConversionFunc(rs, parser.ObjectName{Name: "iso8859_1_to_utf8"})
+		r, err := resolveConversionFunc(ctx, parser.ObjectName{Name: "iso8859_1_to_utf8"})
 		if err != nil {
 			t.Fatalf("expected success, got error: %v", err)
 		}
@@ -171,7 +169,7 @@ func TestResolveConversionFuncBuiltinFallback(t *testing.T) {
 		}
 	})
 	t.Run("pg_catalog-qualified builtin resolves", func(t *testing.T) {
-		r, err := resolveConversionFunc(rs, parser.ObjectName{Schema: "pg_catalog", Name: "iso8859_1_to_utf8"})
+		r, err := resolveConversionFunc(ctx, parser.ObjectName{Schema: "pg_catalog", Name: "iso8859_1_to_utf8"})
 		if err != nil {
 			t.Fatalf("expected success, got error: %v", err)
 		}
@@ -180,7 +178,7 @@ func TestResolveConversionFuncBuiltinFallback(t *testing.T) {
 		}
 	})
 	t.Run("other-schema-qualified builtin stays unresolved", func(t *testing.T) {
-		_, err := resolveConversionFunc(rs, parser.ObjectName{Schema: "public", Name: "iso8859_1_to_utf8"})
+		_, err := resolveConversionFunc(ctx, parser.ObjectName{Schema: "public", Name: "iso8859_1_to_utf8"})
 		ee, ok := err.(*ExecError)
 		if !ok || ee.Code != "42883" {
 			t.Fatalf("expected 42883, got %v", err)
@@ -189,7 +187,7 @@ func TestResolveConversionFuncBuiltinFallback(t *testing.T) {
 	t.Run("curated builtin with wrong signature stays unresolved", func(t *testing.T) {
 		// int4recv is a real curated builtin but takes a single `internal`
 		// argument, not the 6-arg conversion signature — must not match.
-		_, err := resolveConversionFunc(rs, parser.ObjectName{Name: "int4recv"})
+		_, err := resolveConversionFunc(ctx, parser.ObjectName{Name: "int4recv"})
 		ee, ok := err.(*ExecError)
 		if !ok || ee.Code != "42883" {
 			t.Fatalf("expected 42883, got %v", err)
