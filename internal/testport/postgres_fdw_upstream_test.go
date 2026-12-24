@@ -147,8 +147,15 @@ func openFdwPsql(t *testing.T, bin, port string, options ...string) *fdwPsql {
 	if out, err := exec.Command(psql[0], append(psql[1:len(psql):len(psql)], setup...)...).CombinedOutput(); err != nil {
 		t.Fatalf("create the database: %v\n%s", err, out)
 	}
+	return attachFdwPsql(t, bin, port, fdwUpstreamDB, options...)
+}
+
+// attachFdwPsql is openFdwPsql for a database that exists.
+func attachFdwPsql(t *testing.T, bin, port, db string, options ...string) *fdwPsql {
+	t.Helper()
+	psql := []string{filepath.Join(bin, "psql"), "-X", "-q", "-h", "127.0.0.1", "-p", port, "-U", "postgres"}
 	// Line buffering keeps the results and the messages in order.
-	cmd := exec.Command("stdbuf", append(append([]string{"-oL"}, psql...), "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on", "-d", fdwUpstreamDB)...)
+	cmd := exec.Command("stdbuf", append(append([]string{"-oL"}, psql...), "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on", "-d", db)...)
 	opts := "-c intervalstyle=postgres_verbose"
 	for _, o := range options {
 		opts += " -c " + o

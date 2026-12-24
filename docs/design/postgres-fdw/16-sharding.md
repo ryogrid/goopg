@@ -140,7 +140,7 @@ so users can see it. goopg follows it: `connCache.entries` is kept in the order 
 **A concurrent change** of a row that a sharded UPDATE or DELETE wants gives 40001 from the shard, since the remote transaction is REPEATABLE READ.
 Only rows of local targets are checked again (EvalPlanQual); see the deviations in the README.
 
-Failure points that S-8 tests. "Before" and "after" mean the position in the order of the commits.
+Failure points, as `TestPort_PostgresFdwShardingTransactions` runs them. "Before" and "after" mean the position in the order of the commits.
 
 | Point | One after the other (default) | `parallel_commit`, `parallel_abort` |
 |---|---|---|
@@ -157,8 +157,8 @@ In a savepoint:
 | Point | Result |
 |---|---|
 | a shard reports an error | `ROLLBACK TO` undoes the work of all shards since the savepoint; the transaction goes on |
-| connection lost | `ROLLBACK TO` works locally, but the entry stays marked: the next use of that shard, and COMMIT, fail with 08000 `connection to server "s1" was lost` (`pgfdw_reject_incomplete_xact_state_change`, connection.c:1346). Work on other shards can go on until then, and is rolled back |
-| RELEASE fails on one shard | the savepoint is rolled back on all |
+| connection lost | `ROLLBACK TO` works locally, but the entry stays marked: the next use of that shard, and COMMIT, fail with 08000 `connection to server "s1" was lost` (`pgfdw_reject_incomplete_xact_state_change`, connection.c:1346). In the order of the commits: **the shards before it stay committed**, those after it roll back, with `parallel_commit` as without |
+| connection lost at RELEASE | the savepoint is gone already, so the whole transaction rolls back |
 
 ## 6. Limits of the original, kept
 
@@ -216,7 +216,7 @@ A new difference fails the test, and one that has gone must be removed from the 
 | S-5 writes with joins | P17-10 | L | P16-11 | UPDATE and DELETE | `dmljoin`, `inherit` |
 | S-6 placement | tests, repairs; text keys in all three runs | M | — | placement, moved rows, partitions come and go | any |
 | S-7 pruning | tests, repairs; with and without `use_remote_estimate` | M | P17-4, -5 (done) | one shard for a key, pruning at run time | any |
-| S-8 transactions | its own test over the same proxy, which cuts a connection at a chosen statement; outcomes compared by position in the commit order | M | — | — | — |
+| S-8 transactions | `TestPort_PostgresFdwShardingTransactions`: `transactions.sql`, serial and parallel; the proxy cuts a connection at a chosen statement; `f1` to `f3` are placed in the commit order of each coordinator | M | — | — | — |
 | S-9 parallel shards | `async_capable` on; plans and times | M | S-3, S-4 | asynchronous scans; the others run with it off | `async` |
 | S-10 user documentation | sections 1 to 6 for users | S | all | — | — |
 
