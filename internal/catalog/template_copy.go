@@ -35,7 +35,8 @@ type TemplateObjects struct {
 }
 
 const (
-	classPgOperator      = 2617
+	OperatorRelationId   = 2617
+	classPgOperator      = OperatorRelationId
 	classPgFdw           = 2328
 	classPgForeignServer = 1417
 )

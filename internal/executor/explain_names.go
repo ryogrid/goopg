@@ -533,7 +533,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				}
 			}
 		}
-		if t := treeOf(node); t != nil && len(t.List) == 1 && !t.Pruned {
+		if t := treeOf(node); t != nil && t.Expanded && len(t.List) == 1 && !t.Pruned {
 			// The Append that has the name of the target is not in the plan.
 			found = append(found, entry{rtid: -1, base: t.Alias, node: node})
 		}
@@ -808,7 +808,7 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Table.Name), true
+		return p.Table.Name, true
 	case *optimizer.BitmapHeapScan:
 		if p.Alias != "" {
 			return p.Alias, true

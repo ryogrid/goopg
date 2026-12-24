@@ -318,7 +318,7 @@ func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Tabl
 	for _, rv := range groupedFromItems(s.From) {
 		names := rangeVarNames(rv)
 		for _, name := range names {
-			own[strings.ToLower(name)] = true
+			own[name] = true
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 		if len(names) != 1 || rv.Subquery != nil || rv.TableFunc != nil || len(rv.Columns) > 0 || !ok ||
@@ -332,7 +332,7 @@ func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Tabl
 	}
 	var out []string
 	for name := range collectNonNullableTableNames(s.Where, merged, cat) {
-		if !own[strings.ToLower(name)] {
+		if !own[name] {
 			out = append(out, name)
 		}
 	}

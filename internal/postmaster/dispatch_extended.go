@@ -267,6 +267,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	defer sendQueued()
 	ectx.Catalog = s.sessionCatalog(sess)
+	ectx.PubSub = pubSubOf(s.cfg.PubSub, sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
@@ -284,6 +285,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// the simple path.
 	if own.open && !sess.InTransactionBlock() {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmt)
 	}
 	ectx.Snap = snap
 	own.wireStatementLocks(ectx, lockEpoch)
@@ -435,7 +437,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	} else if ectx.Session != nil {
 		own.advisoryOwner = ectx.Session
 	}
-	ectx.PubSub = s.cfg.PubSub
 	ectx.Activity = s.cfg.Activity // shows what the statement waits for
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
 	ectx.SyncRep = s.cfg.SyncRep

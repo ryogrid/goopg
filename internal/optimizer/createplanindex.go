@@ -67,7 +67,6 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -611,7 +610,7 @@ func createIndexScanPlan(p *Path) Node {
 			// column at the covered column of the same name.
 			cond, ok := CloneExprReplacingColumnRefs(ioPrefixNullCond, func(cr *ColumnRef) Expr {
 				for i, sc := range schema {
-					if strings.EqualFold(sc.Name, cr.Name) {
+					if sc.Name == cr.Name {
 						return &ColumnRef{pos: cr.pos, Index: i, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
 					}
 				}

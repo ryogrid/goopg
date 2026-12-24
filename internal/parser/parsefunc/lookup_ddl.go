@@ -74,7 +74,7 @@ func (c *Catalog) namedFunctions(schema, name string) []ddlFunction {
 				continue
 			}
 			for _, r := range rs.LookupByName(parser.ObjectName{Schema: s, Name: name}) {
-				if r.Name != name || c.Dropped != nil && c.Dropped(r.OID) {
+				if r.Name != name {
 					continue
 				}
 				f := ddlFunction{oid: r.OID, kind: 'f', pos: pos}

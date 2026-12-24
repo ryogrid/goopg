@@ -1,0 +1,21 @@
+b|5
+a|-1
+b|5
+c|-0.5005
+2000
+a|-1
+b|5
+c|-0.5005
+a|-0.5005
+b|5
+c|-0.5005
+p|b|t|-1
+p1|b|f|-1
+p2|b|f|-1
+1
+1
+--
+ERROR:  column "nosuch" of relation "z2" does not exist
+ERROR:  relation "nosuch" does not exist
+ERROR:  relation "nosuch" does not exist
+ERROR:  VACUUM cannot run inside a transaction block

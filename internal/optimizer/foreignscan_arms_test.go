@@ -41,6 +41,7 @@ var seqScanOnly = map[string]struct {
 	"planner.go:findCtidLeafSchema":                    {1, "a foreign leaf has its ctid column from the start"},
 	"planner.go:planIsBareSeqScanTree":                 {1, "asks whether an index scan could replace it"},
 	"planner.go:tryPromoteOrderedIndexOnlyScan":        {1, "looks for an index"},
+	"tidscan.go:currentRowScans":                      {1, "CURRENT OF is refused for foreign tables"},
 	"epqplan.go:heapScanOf":                            {1, "scans of heaps only"},
 	"reduce_unique_semijoins.go:pulledSemiRhsIsUnique": {1, "looks for a unique index"},
 	"executor.go:buildCompleteChild":                   {2, "heap scan that builds with its filter"},

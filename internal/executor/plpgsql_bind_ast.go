@@ -94,7 +94,7 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 	if !trigRow && !frame.isRecordVar(cr.Table) {
 		return nil, false
 	}
-	fi, ok := frame.lookup("_" + strings.ToLower(cr.Table) + "_" + strings.ToLower(cr.Column))
+	fi, ok := frame.lookup("_" + cr.Table + "_" + cr.Column)
 	if !ok {
 		return nil, false
 	}
@@ -126,6 +126,9 @@ func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
 		return lit
 	}
 	typeName := t.Name
+	if name == "char" && len(t.Args) > 0 || name == "character" {
+		typeName = "bpchar" // the bare names mean length 1
+	}
 	if t.IsArray {
 		typeName += "[]"
 	}

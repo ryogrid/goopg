@@ -3,7 +3,6 @@ package analyzer
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -60,7 +59,7 @@ func JoinColumns(j parser.JoinExpr, left, right []JoinColumn) (cols []JoinColumn
 
 func findJoinColumn(cols []JoinColumn, name string) (n int, found JoinColumn) {
 	for _, c := range cols {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			n++
 			found = c
 		}

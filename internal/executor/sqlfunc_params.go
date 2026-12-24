@@ -2,7 +2,6 @@ package executor
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -94,7 +93,7 @@ func bindSQLFuncParams(child *Context, stmt parser.Stmt, function string, names 
 		_ = analyzer.Analyze(stmt, withColumnParams(ctxPlanCatalog(child), p))
 	}
 	param := func(x *parser.ColumnRef) parser.Expr {
-		if scan.outputs[x] || p.columns[sqlFuncRef{x.Pos(), x.Column}] || x.Table != "" && scan.relations[strings.ToLower(x.Table)] {
+		if scan.outputs[x] || p.columns[sqlFuncRef{x.Pos(), x.Column}] || x.Table != "" && scan.relations[x.Table] {
 			return nil
 		}
 		return p.param(x)
@@ -111,7 +110,7 @@ func bindSQLFuncParams(child *Context, stmt parser.Stmt, function string, names 
 			to := param(x)
 			return to, to != nil
 		case *parser.StarExpr:
-			if x.Table == "" || scan.relations[strings.ToLower(x.Table)] {
+			if x.Table == "" || scan.relations[x.Table] {
 				return nil, false
 			}
 			if x.Schema != "" && x.Schema != p.function {
@@ -177,7 +176,7 @@ func (n *stmtNames) walk(v reflect.Value, depth int) {
 			if name == "" {
 				name = rv.Name
 			}
-			n.relations[strings.ToLower(name)] = true
+			n.relations[name] = true
 		}
 		for i := range v.NumField() {
 			if v.Type().Field(i).IsExported() {
@@ -191,13 +190,13 @@ func (n *stmtNames) outputNames(s *parser.SelectStmt) {
 	names := map[string]bool{}
 	for _, t := range s.Targets {
 		if t.Alias != "" {
-			names[strings.ToLower(t.Alias)] = true
+			names[t.Alias] = true
 		} else if c, ok := t.Expr.(*parser.ColumnRef); ok {
-			names[strings.ToLower(c.Column)] = true
+			names[c.Column] = true
 		}
 	}
 	item := func(e parser.Expr) {
-		if c, ok := e.(*parser.ColumnRef); ok && c.Table == "" && names[strings.ToLower(c.Column)] {
+		if c, ok := e.(*parser.ColumnRef); ok && c.Table == "" && names[c.Column] {
 			n.outputs[c] = true
 		}
 	}

@@ -352,6 +352,18 @@ func (r *rescanByReexec) Rescan() error {
 // all that a new scan can keep, such as a remote cursor. A nested loop runs such
 // an inner side again; any other keeps its rows in the join (nlBareReexec).
 func rescansItself(op Operator) bool {
+	switch o := belowFilters(op).(type) {
+	case *foreignScanOp:
+		return o.plan.Operation == optimizer.ForeignSelect
+	case *asyncAppendOp:
+		return true
+	}
+	return false
+}
+
+// belowFilters is the operator that op reads its rows from, below filters and
+// projections.
+func belowFilters(op Operator) Operator {
 	for {
 		switch o := op.(type) {
 		case *instrumentedOp:
@@ -366,15 +378,11 @@ func rescansItself(op Operator) bool {
 				i = o.tree.ops[i].childA
 			}
 			if i == noChild || o.tree.ops[i].Kind != OpAdapter {
-				return false
+				return op
 			}
 			op = o.tree.ops[i].state.(*opAdapterState).op
-		case *foreignScanOp:
-			return o.plan.Operation == optimizer.ForeignSelect
-		case *asyncAppendOp:
-			return true
 		default:
-			return false
+			return op
 		}
 	}
 }

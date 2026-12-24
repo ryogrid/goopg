@@ -23,7 +23,7 @@ const rightsCacheMax = 1 << 16
 // Rights returns what compute answered for key since the catalog changed.
 // compute must read the catalog only through its methods.
 func (c *InMemory) Rights(key RightsKey, compute func() uint64) uint64 {
-	r := &c.rights
+	r := c.state().rights
 	// Read first: a change whose version compute does not know yet makes the
 	// answer too old, never too new.
 	version := c.Version()

@@ -130,7 +130,7 @@ func checkLockedItems(s *parser.SelectStmt, only *string, strength parser.LockSt
 			continue
 		}
 		if !rv.InParentheses() {
-			if only != nil && !strings.EqualFold(rv.Alias, *only) {
+			if only != nil && rv.Alias != *only {
 				continue
 			}
 			if err := CheckSelectLocking(sub, strength, cat); err != nil {
@@ -164,7 +164,7 @@ func lockedKind(name string, from []parser.FromExpr, ctx *scope) (kind string, o
 		case visible == "":
 			visible = rv.Name
 		}
-		if visible != "" && strings.EqualFold(visible, name) {
+		if visible != "" && visible == name {
 			ok = true
 			switch {
 			case rv.InParentheses():

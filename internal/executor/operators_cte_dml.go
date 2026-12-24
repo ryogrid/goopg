@@ -207,7 +207,7 @@ func (o *cteDMLPrefixOp) runDMLCTE(i int) error {
 	}
 	op.Close()
 	o.ran[i] = true
-	ctx.MaterializedCTEs[strings.ToLower(o.plan.Names[i])] = rows
+	ctx.MaterializedCTEs[o.plan.Names[i]] = rows
 	return nil
 }
 
@@ -215,7 +215,7 @@ func (o *cteDMLPrefixOp) runDMLCTE(i int) error {
 // materializedCTEScanOp.Open — the demand half of PG's model.
 func (o *cteDMLPrefixOp) ensureCTE(name string) error {
 	for i, n := range o.plan.Names {
-		if strings.EqualFold(n, name) {
+		if n == name {
 			return o.runDMLCTE(i)
 		}
 	}
@@ -486,7 +486,7 @@ func (o *cteScanOp) Next() (TupleSlot, error) {
 func (o *materializedCTEScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *materializedCTEScanOp) Open(ctx *Context) error {
-	key := strings.ToLower(o.plan.Name)
+	key := o.plan.Name
 	// Demand half of PG's model: a data-modifying CTE runs when something
 	// pulls from it. Reaching the driver here rather than deciding
 	// referenced-ness at plan time keeps the split fail-safe — a CTE the

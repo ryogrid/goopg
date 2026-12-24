@@ -28,7 +28,6 @@ package optimizer
 //     plan pointer.
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -395,7 +394,7 @@ func indexOrderKeys(n Node) ([]SortKey, bool) {
 		}
 		src := int16(-1)
 		for _, c := range scanOut {
-			if strings.EqualFold(c.Name, col) {
+			if c.Name == col {
 				src = c.SourceTableIdx
 				break
 			}
@@ -405,7 +404,7 @@ func indexOrderKeys(n Node) ([]SortKey, bool) {
 		}
 		pos := -1
 		for j, c := range out {
-			if strings.EqualFold(c.Name, col) && c.SourceTableIdx == src {
+			if c.Name == col && c.SourceTableIdx == src {
 				pos = j
 				break
 			}

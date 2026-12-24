@@ -1393,6 +1393,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	//
 	// Installed on this catalog instance, not process-wide: a test binary
 	// starts several servers and each must see its own storage.
+	cat.SetPlansOutdated(executor.PlansOutdated)
 	cat.SetRelationSizer(func(rfn storage.RelFileNode) (int64, bool) {
 		// A relation without storage (a function scan's or VALUES'
 		// pseudo-table, OID 0) has no file; NBlocks would create base/<db>/0

@@ -480,6 +480,9 @@ func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat c
 			return out, err
 		}
 	}
+	if s.Distinct && len(s.DistinctOn) == 0 {
+		keys = nil // DISTINCT sorts what it needs
+	}
 	return proj, pushForeignGroupingBelow(proj, keys, cat)
 }
 
@@ -803,12 +806,20 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 	default:
 		return nil
 	}
-	var having []Expr
-	agg, ok := (*child).(*Aggregate)
-	if f, isFilter := (*child).(*Filter); isFilter && !ok {
-		if agg, ok = f.Child.(*Aggregate); ok {
-			having = splitAnd(f.Predicate)
+	agg, having, ok := groupingOf(*child)
+	if x, isProject := n.(*Project); isProject {
+		sorted, isSort := (*child).(*Sort)
+		if isSort {
+			if agg, having, ok = groupingOf(sorted.Child); ok {
+				order = sorted.Keys
+			}
 		}
+		if ok {
+			if done, err := x.pushGroupingTarget(agg, having, sorted, order, cat); done || err != nil {
+				return err
+			}
+		}
+		ok = ok && !isSort
 	}
 	if !ok {
 		if _, isProject := (*child).(*Project); isProject && len(order) > 0 {
@@ -838,6 +849,73 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 	return nil
 }
 
+// groupingOf is the grouping that n is, and its HAVING.
+func groupingOf(n Node) (agg *Aggregate, having []Expr, ok bool) {
+	if f, isFilter := n.(*Filter); isFilter {
+		if agg, ok = f.Child.(*Aggregate); ok {
+			having = splitAnd(f.Predicate)
+		}
+		return agg, having, ok
+	}
+	agg, ok = n.(*Aggregate)
+	return agg, having, ok
+}
+
+// pushGroupingTarget replaces the grouping agg below p by a scan that returns
+// what p computes: the grouping has the target of the select list and ORDER BY in
+// PostgreSQL (make_sort_input_target). sorted is the Sort between them, which
+// planSelect may take out again, or nil.
+func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort, order []SortKey, cat catalog.Catalog) (bool, error) {
+	target := slices.Clone(p.Targets)
+	place := func(e Expr) int {
+		if i := slices.IndexFunc(target, func(t Expr) bool { return exprEqual(t, e) }); i >= 0 {
+			return i
+		}
+		target = append(target, e)
+		return len(target) - 1
+	}
+	at := make([]int, len(order))
+	for i, k := range order {
+		at[i] = place(k.Expr)
+	}
+	for i, e := range agg.GroupExprs {
+		col := agg.schema[i]
+		place(&ColumnRef{pos: e.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+	}
+	local := upperInputPathCost(p.Child)
+	n, above, c, err := foreignGroupingTarget(agg, having, target, local, cat)
+	if n == nil || err != nil {
+		return false, err
+	}
+	path := *c.foreignPath()
+	var x *Sort
+	if len(order) > 0 {
+		path.Cost.Startup, path.Cost.Total = c.SortCost(path.Cost.Total, path.Rows, c.Rel.Width, -1)
+		x = &Sort{pos: agg.pos}
+		if sorted != nil {
+			*x = *sorted
+		}
+		x.Child, x.Keys = n, slices.Clone(order)
+		for i := range x.Keys {
+			x.Keys[i].Expr, x.Keys[i].TargetRef = above[at[i]], -1
+			if at[i] < len(p.Targets) {
+				x.Keys[i].TargetRef = at[i] + 1 // evaluated once, below the Sort
+			}
+		}
+		stampPlanCost(x, &path)
+		n = x
+	}
+	if !cheaperThan(&path, local) {
+		return false, nil
+	}
+	if sorted != nil {
+		*sorted = *x
+		n = sorted
+	}
+	p.Child, p.Targets = n, above[:len(p.Targets):len(p.Targets)]
+	return true, nil
+}
+
 // foreignGrouping is a plan with the columns of agg in which the server does the
 // grouping, and its relation. It is nil if the server cannot, or if the plan that
 // costs local is better.
@@ -847,17 +925,27 @@ func foreignGrouping(agg *Aggregate, having []Expr, local PlanCost, cat catalog.
 	for i, col := range schema {
 		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
 	}
+	n, targets, c, err := foreignGroupingTarget(agg, having, target, local, cat)
+	if n == nil || err != nil {
+		return nil, nil, err
+	}
+	return &Project{pos: agg.pos, Child: n, Targets: targets, schema: schema}, c, nil
+}
+
+// foreignGroupingTarget is the scan of foreignGrouping and target in its
+// columns.
+func foreignGroupingTarget(agg *Aggregate, having, target []Expr, local PlanCost, cat catalog.Catalog) (Node, []Expr, *FdwRelContext, error) {
 	c, err := groupForeign(agg, having, target, local, cat)
 	if c == nil || err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	best := c.foreignPath()
 	if best == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	scan, quals, err := c.plan(best)
 	if err != nil {
-		return nil, nil, noteFdwError(cat, err)
+		return nil, nil, nil, noteFdwError(cat, err)
 	}
 	stampPlanCost(scan, best)
 	var out Node = scan
@@ -865,15 +953,13 @@ func foreignGrouping(agg *Aggregate, having []Expr, local PlanCost, cat catalog.
 		out = &Filter{pos: scan.pos, Child: out, Predicate: combineAnd(quals), LeafLocal: true}
 		stampPlanCost(out, best)
 	}
-	p := &Project{pos: agg.pos, Child: out, schema: schema}
-	for i := range schema {
-		e, err := c.Upper.target(i)
-		if err != nil {
-			return nil, nil, noteFdwError(cat, err)
+	above := make([]Expr, len(target))
+	for i := range target {
+		if above[i], err = c.Upper.target(i); err != nil {
+			return nil, nil, nil, noteFdwError(cat, err)
 		}
-		p.Targets = append(p.Targets, e)
 	}
-	return p, c, nil
+	return out, above, c, nil
 }
 
 // UpperColumn is column i of those that FdwUpper.Target reads.

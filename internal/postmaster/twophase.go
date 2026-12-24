@@ -41,6 +41,7 @@ package postmaster
 // hand-off.
 
 import (
+	"github.com/goopg/goopg/internal/catalog"
 	"fmt"
 	"sync"
 
@@ -273,6 +274,9 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	}
 	if sess := connTx.Session(); sess != nil {
 		sess.RelocateTransaction(newTx)
+	}
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+		im.KeepUncommitted()
 	}
 	px := connTx.DetachPrepared(st.Gid, newTx)
 	connTx.XactCallbacks.Prepare()

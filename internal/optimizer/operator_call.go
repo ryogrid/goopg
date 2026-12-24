@@ -182,6 +182,9 @@ func joinableCall(x *FuncCall) bool {
 // resolveNamedOperator is make_op for an operator without an OpCode.
 func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (Expr, error) {
 	unsupported := &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("unsupported operator %q", op.Name)}
+	if cat == nil { // see ResolveIndexPredicate
+		return nil, unsupported
+	}
 	r, err := ResolveOperator(cat, pos, op, args)
 	if err != nil {
 		return nil, err
@@ -189,8 +192,8 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 	if r.Builtin {
 		return nil, unsupported
 	}
-	if op.Schema == "" {
-		noteUserOperator(cat, pos, r.Call.Schema)
+	if !catalog.IsStoredName(op.Schema) {
+		noteUserOperator(cat, pos, r.Call.OID)
 	}
 	return operatorFuncCall(pos, r, args), nil
 }
@@ -222,7 +225,7 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if err != nil {
 		return nil, false, err
 	}
-	noteUserOperator(cat, pos, r.Call.Schema)
+	noteUserOperator(cat, pos, r.Call.OID)
 	return operatorFuncCall(pos, r, args), true, nil
 }
 
@@ -253,10 +256,10 @@ func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Exp
 	return nil
 }
 
-func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
+func noteUserOperator(cat catalog.Catalog, pos int, oid uint32) {
 	for cat != nil {
 		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {
-			x.OnUserOperator(pos, schema)
+			x.OnUserOperator(pos, oid)
 			return
 		}
 		u, ok := cat.(interface{ Unwrap() catalog.Catalog })

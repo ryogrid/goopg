@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -553,7 +552,7 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 				"arbiterKey: index %q: arbiter column %d has ordinal %d on a %d-column table / %d-column row",
 				idx.Name, i+1, ord, len(tbl.Columns), len(row))}
 		}
-		if !strings.EqualFold(tbl.Columns[ord].Name, keyCols[i].Name) {
+		if tbl.Columns[ord].Name != keyCols[i].Name {
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 				"arbiterKey: index %q: arbiter column %d is %q, index key attribute %d is %q",
 				idx.Name, i+1, tbl.Columns[ord].Name, i+1, keyCols[i].Name)}

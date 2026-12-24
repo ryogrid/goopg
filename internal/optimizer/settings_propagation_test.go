@@ -638,16 +638,7 @@ func scalarInnerPlans(n Node) []Node {
 			})
 		})
 		if u, ok := m.(*Update); ok {
-			for _, e := range u.Set {
-				if e == nil {
-					continue
-				}
-				walkExprTree(e, func(inner Expr) {
-					if x, ok := inner.(*MultiAssignSubqRow); ok {
-						add(x.Plan)
-					}
-				})
-			}
+			visitNode(u.Child)
 		}
 		if j, ok := m.(*Join); ok && j.Type == JoinTypeSemi {
 			add(j.Right)

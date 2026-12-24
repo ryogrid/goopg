@@ -179,7 +179,11 @@ func treeReturningOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]str
 			if reg.boundaryKeyName == nil {
 				reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
 			}
-			reg.boundaryKeyName[&cp] = rel + "." + explainIdent(c.Name)
+			name := explainIdent(c.Name)
+			if qualify {
+				name = rel + "." + name
+			}
+			reg.boundaryKeyName[&cp] = name
 			return &cp
 		})
 		if !ok {

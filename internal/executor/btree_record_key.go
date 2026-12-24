@@ -54,8 +54,7 @@ func compositeKeyFields(ctx *Context, typeName string) ([]catalog.Column, bool) 
 	}
 	cols := make([]catalog.Column, len(fields))
 	for i, f := range fields {
-		_, _, base, isArray := parseCompositeFieldType(f.ColType)
-		cols[i] = catalog.Column{Name: f.Name, Type: catalog.Type{Name: compositeFieldBaseTypeName(base), IsArray: isArray}}
+		cols[i] = catalog.Column{Name: f.Name, Type: declaredFieldType(ctx, f)}
 	}
 	return cols, true
 }

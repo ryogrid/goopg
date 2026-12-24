@@ -246,7 +246,7 @@ func (f *plpgsqlFrame) recordTypes(e parser.Expr) []catalog.Column {
 			return nil
 		}
 		var cols []catalog.Column
-		for _, c := range f.compositeVarFields[strings.ToLower(x.Column)] {
+		for _, c := range f.compositeVarFields[x.Column] {
 			cols = append(cols, catalog.Column{Name: c.Name, Type: typeFromSpelling(c.ColType)})
 		}
 		return cols

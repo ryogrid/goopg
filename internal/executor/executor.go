@@ -489,7 +489,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = newForeignTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -501,7 +501,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		if op.tree, err = newForeignTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, nestedBuild(scope)); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -1120,7 +1120,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = newForeignTree(p.Tree, p.Child, tree.buildNested); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpUpdate, childA: noChild, childB: noChild, state: &updateOpState{op: op}}), nil
@@ -1133,7 +1133,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
-		if op.tree, err = newForeignTree(p.Tree, p.Child, tree.buildNested); err != nil {
+		if op.tree, err = newChangeTree(p.Tree, p.Child, tree.buildNested); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpDelete, childA: noChild, childB: noChild, state: &deleteOpState{op: op}}), nil

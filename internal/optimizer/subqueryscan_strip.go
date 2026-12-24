@@ -37,7 +37,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -458,7 +457,7 @@ func subqueryStripTlistReset(n Node) bool {
 func leafLocalPosition(out Schema, cr *ColumnRef) (int, bool) {
 	pos := -1
 	for i, c := range out {
-		if !strings.EqualFold(c.Name, cr.Name) {
+		if c.Name != cr.Name {
 			continue
 		}
 		if pos >= 0 {

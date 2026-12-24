@@ -79,7 +79,12 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 	if terr != nil {
 		return nil, terr
 	}
-	for _, at := range targets {
+	for i, at := range targets {
+		if i > 0 {
+			if err := o.ctx.commitBetweenRelations(); err != nil {
+				return nil, err
+			}
+		}
 		tbl := at.tbl
 		// Maintenance-privilege check (vacuum_is_permitted_to_vacuum, analyze
 		// verb), performed here — in the main per-target execution loop over
@@ -119,7 +124,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 				continue
 			}
 		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
-			continue
+			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
 		// transaction that committed while we waited (see vacuumOp). Skip it,
@@ -131,7 +136,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
-		if err := analyzeRel(o.ctx, tbl, o.stmt.Verbose); err != nil {
+		if err := analyzeRel(o.ctx, tbl, at.cols, o.stmt.Verbose); err != nil {
 			return nil, analyzeError(err, o.stmt.Pos())
 		}
 	}
@@ -144,7 +149,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 // statistics. ANALYZE and VACUUM (ANALYZE) both run it for every target —
 // PG's vacuum() calls analyze_rel after vacuum_rel when VACOPT_ANALYZE is
 // set (M0146-0009j).
-func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
+func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 	if ctx.Pool != nil {
 		_, release, ok, err := ctx.gateRelation(tbl, lmgr.ShareUpdateExclusiveLock, ctx.Autovacuum)
 		if err != nil {
@@ -156,7 +161,8 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 		defer release()
 	}
 	start := time.Now()
-	stats, dead, err := analyzeRelationCtx(ctx, tbl)
+	selected := columnsToAnalyze(tbl, cols)
+	stats, dead, err := analyzeRelationCtx(ctx, selected)
 	if err != nil {
 		return err
 	}
@@ -168,12 +174,29 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 	// stores relallvisible through vac_update_relstats (M0146-0216).
 	snapshotRelAllVisible(ctx, tbl, stats.Pages)
 	// M0112: persist stats to pg_statistic so they survive restart.
-	if werr := persistStatsToPGStatistic(ctx, tbl, stats); werr != nil {
+	if werr := persistStatsToPGStatistic(ctx, selected, stats); werr != nil {
 		// Non-fatal: stats are in memory; log and continue.
 		_ = werr
 	}
-	reportAnalyze(ctx, tbl, stats.RowCount, dead, start)
+	reportAnalyze(ctx, tbl, stats.RowCount, dead, cols == nil, start)
 	return nil
+}
+
+// columnsToAnalyze is tbl as ANALYZE with a column list sees it, nil for all: the
+// other columns have the statistics target 0.
+func columnsToAnalyze(tbl *catalog.Table, cols []string) *catalog.Table {
+	if cols == nil {
+		return tbl
+	}
+	none := 0
+	cp := *tbl
+	cp.Columns = slices.Clone(tbl.Columns)
+	for i := range cp.Columns {
+		if !slices.Contains(cols, cp.Columns[i].Name) {
+			cp.Columns[i].StatTarget = &none
+		}
+	}
+	return &cp
 }
 
 // resolveAnalyzeColumns validates an ANALYZE / VACUUM ANALYZE per-relation
@@ -181,8 +204,7 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 // (postgres/src/backend/parser/parse_relation.c:3589-3609,
 // postgres/src/backend/commands/analyze.c:372-400): a case-sensitive lookup
 // that skips dropped columns; the first unresolved name is 42703 and a repeat
-// (same resolved column Ordinal twice) is 42701. Validation only — the
-// per-column stats restriction is deferred. NOT InMemory.LookupColumn, which is
+// (same resolved column Ordinal twice) is 42701. NOT InMemory.LookupColumn, which is
 // case-insensitive and ignores Dropped.
 func resolveAnalyzeColumns(tbl *catalog.Table, cols []string, pos int) *ExecError {
 	seen := make(map[int]bool)
@@ -247,6 +269,10 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 		return out, nil
 	}
 	for i, name := range o.stmt.Targets {
+		var cols []string
+		if i < len(o.stmt.TargetCols) {
+			cols = o.stmt.TargetCols[i]
+		}
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
 			return nil, &ExecError{Code: "42P01", Pos: o.stmt.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
@@ -264,21 +290,17 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 		// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 		if !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to analyze %q, skipping it", tbl.Name))
-			out = append(out, childTargets(o.ctx, tbl)...)
+			out = append(out, childTargets(o.ctx, tbl, cols)...)
 			continue
 		}
-		// Per-relation column list (ANALYZE tab (col, ...)): validate the names
-		// after the permission check. PG resolves va_cols in analyze_rel
-		// (analyze.c:372-400) and aborts the statement on a bad column
-		// (42703/42701). No per-column stats restriction yet (deferred).
-		if i < len(o.stmt.TargetCols) && o.stmt.TargetCols[i] != nil {
-			if cerr := resolveAnalyzeColumns(tbl, o.stmt.TargetCols[i], o.stmt.Pos()); cerr != nil {
+		if tbl.Virtual {
+			// It is not analyzed, but the names are checked, as analyzeRel does.
+			if cerr := resolveAnalyzeColumns(tbl, cols, o.stmt.Pos()); cerr != nil {
 				return nil, cerr
 			}
-		}
-		if !tbl.Virtual {
-			out = append(out, vacuumTarget{tbl: tbl, explicit: true})
-			out = append(out, childTargets(o.ctx, tbl)...)
+		} else {
+			out = append(out, vacuumTarget{tbl: tbl, cols: cols, explicit: true})
+			out = append(out, childTargets(o.ctx, tbl, cols)...)
 		}
 	}
 	return out, nil
@@ -826,7 +848,7 @@ func analyzeRelation(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catal
 // session context is available (falls back to ISO/MDY, matching
 // Datum.Format()'s pre-existing hardcoded default).
 func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (stats *catalog.TableStats, dead int64, err error) {
-	sample, err := acquireSampleRows(pool, mgr, cat, tbl, target*upstreamSampleMultiplier, rng, mxs, dsCtx)
+	sample, err := acquireSampleRows(pool, mgr, cat, tbl, sampleRowsWanted(tbl, target), rng, mxs, dsCtx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1088,9 +1110,19 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 // column of tbl; inh says that the sample is of its inheritance tree.
 func computeSampleStats(tbl *catalog.Table, sample []Row, target int, totalRows int64, inh bool, dsCtx *Context) []catalog.ColumnStats {
 	columns := make([]catalog.ColumnStats, len(tbl.Columns))
+	var kept []catalog.ColumnStats // of the columns that are left out
+	if tbl.Stats != nil {
+		kept = tbl.Stats.Columns
+		if inh {
+			kept = tbl.Stats.InhColumns
+		}
+	}
 	for i := range tbl.Columns {
 		colTarget, ok := columnStatsTarget(&tbl.Columns[i], target)
 		if !ok {
+			if i < len(kept) {
+				columns[i] = kept[i]
+			}
 			continue
 		}
 		columns[i] = computeColumnStats(sample, i, colTarget, totalRows, tbl.Columns[i].Type, dsCtx)

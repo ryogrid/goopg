@@ -524,6 +524,11 @@ func TestInsertFillsMissingColumnDefaultNextval(t *testing.T) {
 	defer DropSequence(seqName)
 
 	cim := cat.(*catalog.InMemory)
+	seq, err := cim.CreateTable(parser.ObjectName{Name: seqName}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq.IsSequence = true
 	defExpr := &parser.FuncCall{
 		Name: parser.ObjectName{Name: "nextval"},
 		Args: []parser.Expr{&parser.StringConst{Value: seqName}},

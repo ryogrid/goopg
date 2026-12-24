@@ -66,7 +66,7 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 		OID:     catalog.AggregateRelationId,
 		Virtual: true,
 	}
-	tbl.VirtualRows = func() [][]string {
+	tbl.SetRowsFor(cat, func(cat *catalog.InMemory, _ uint32) [][]string {
 		// review/260831 IN-4: the 161 BKI rows are constant — they used to be
 		// rebuilt (and re-formatted into strings, with an OID->name lookup per
 		// column) on EVERY query against pg_aggregate. They are built once here
@@ -101,7 +101,8 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 			})
 		}
 		return rows
-	}
+	})
+
 	return cat.RegisterVirtualTable(tbl)
 }
 

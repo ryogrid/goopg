@@ -631,6 +631,9 @@ func baseColumnOfTable(scan Node, tbl *catalog.Table, uniq [][]string, idx int) 
 		}
 		if fs, ok := scan.(*ForeignScan); ok {
 			ref.rawRows = float64(foreignRowsGuess(fs.Table))
+			if fs.ctx != nil && fs.ctx.Tuples > 0 {
+				ref.rawRows = fs.ctx.Tuples // what the wrapper assumed
+			}
 		}
 	}
 	// take2 P1-19: `get_variable_numdistinct`'s isunique branch
@@ -669,7 +672,7 @@ func uniqueSingleColumnKey(uniq [][]string, col string) bool {
 		return false
 	}
 	for _, k := range uniq {
-		if len(k) == 1 && strings.EqualFold(k[0], col) {
+		if len(k) == 1 && k[0] == col {
 			return true
 		}
 	}
