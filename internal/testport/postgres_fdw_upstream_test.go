@@ -582,7 +582,6 @@ var fdwUpstreamReasons = map[string]string{
 	"typecase":   "goopg folds the name of a type to lower case",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
-	"typecase":   "goopg folds the name of a type to lower case",
 	"opclass":    "goopg does not take the sort operator of the user",
 
 	// Lines of plans that say the same in another way.
