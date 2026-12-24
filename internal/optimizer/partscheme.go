@@ -54,7 +54,7 @@ type partScheme struct {
 // newPartScheme builds the scheme for parent expanded into leaves (already in
 // PartitionDesc order), of all of its partitions, or nil when the table is outside today's scope.
 func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves, all []*catalog.Table) *partScheme {
-	if parent == nil || !partitionsSound(desc) || len(parent.PartitionKey) == 0 || len(all) < 2 {
+	if parent == nil || !partitionsSound(desc) || len(parent.PartitionKey) == 0 || len(all) == 0 {
 		return nil
 	}
 	exprKey := false

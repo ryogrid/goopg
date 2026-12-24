@@ -941,6 +941,7 @@ type rangeBinding struct {
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
+	usingReads  []usingRead     // of all joins of a FROM item, at its first binding
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -2637,8 +2638,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// aggregate joins the Passthrough list BEFORE the election, so no
 		// candidate that narrows the aggregate's input can omit it.
 		prefetchFuncDepPassthroughs(s, agg)
-		if _, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction); gerr != nil {
+		grouped, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction)
+		if gerr != nil {
 			return nil, gerr
+		}
+		if grouped != Node(agg.node) { // partition by partition, with HAVING
+			agg.serial, agg.appended, node = node, grouped, grouped
 		}
 		// B-01c second cut: the producer above may replace the
 		// Aggregate's child with a narrower IndexOnlyScan and remap the
@@ -3064,6 +3069,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	if agg != nil && agg.appended != nil && len(agg.appended.Output()) != len(agg.node.Output()) {
+		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column was added to a partitionwise grouping"}
+	}
 	entries := targets
 	if selectSrfPending != nil {
 		entries = selectSrfPending.OtherExprs
@@ -9267,11 +9275,7 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 func buildUsingPredicate(pos int, cols []string, leftCtx, rightCtx *resolveContext) (Expr, error) {
 	var pred Expr
 	for _, col := range cols {
-		l, err := resolveColumnRef(&parser.ColumnRef{Column: col}, leftCtx)
-		if err != nil {
-			return nil, err
-		}
-		r, err := resolveColumnRef(&parser.ColumnRef{Column: col}, rightCtx)
+		l, r, err := usingColumns(pos, col, leftCtx, rightCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -9504,6 +9508,9 @@ type aggregateSurface struct {
 	// i.e. every slot is common. Only these slots may prove a functional
 	// dependency; see isColumnFunctionallyDetermined. M0125-0048.
 	groupCommonSlots map[int]bool
+	// appended is the plan of the grouping if it is an Append of the grouped
+	// partitions, and serial the plan without, with HAVING above node.
+	appended, serial Node
 	// node is the Aggregate plan node; mutated by resolveExprAfterAggregate
 	// when functionally-determined passthrough columns are discovered.
 	node *Aggregate
@@ -12750,6 +12757,20 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		}
 	case "min", "max":
 		outType = minMaxType(exprType(argExpr))
+	case "bool_and", "bool_or", "every":
+		outType = catalog.Type{Name: "bool"}
+	case "bit_and", "bit_or", "bit_xor", "any_value":
+		outType = typeWithoutTypmod(exprType(argExpr))
+		if outType.Name == "" || outType.Name == "unknown" {
+			outType = catalog.Type{Name: "text"}
+		}
+	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
+		outType = catalog.Type{Name: "numeric"}
+		if isFloatTypeName(exprType(argExpr).Name) {
+			outType = catalog.Type{Name: "float8"}
+		}
+	case "xmlagg":
+		outType = catalog.Type{Name: "xml"}
 	case "regr_count":
 		outType = catalog.Type{Name: "int8"}
 	case "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
@@ -16599,14 +16620,14 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// FromPred also carries the view's own qual (viewQual) when the
 		// target is a view, restricting the cross-product to rows the view
 		// itself would expose (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		upd := &Update{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf, Set: set,
 			FromScans: scans, FromSchema: joined,
 			FromPred:      andExpr(s.Pos(), viewQual, pred),
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
@@ -16631,7 +16652,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: SET / WHERE sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16684,7 +16705,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 	}
 	alias := d.nameTarget(node)
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Alias: alias, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Alias: alias, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
@@ -16787,14 +16808,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// cross-product and applies UsingPred against the combined row.
 		// UsingPred also carries the view's own qual (viewQual) when the
 		// target is a view (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		del := &Delete{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf,
 			UsingScans: scans, UsingSchema: joined,
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
@@ -16823,7 +16844,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: WHERE / RETURNING sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16863,7 +16884,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
 	alias := d.nameTarget(node)
-	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Alias: alias}
+	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Alias: alias}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {

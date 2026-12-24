@@ -85,7 +85,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			// A partitionwise join's Append stands for its two parent
 			// appendrels (apprelids): their RTEs stay in the range table
 			// although no plan node carries them (M0148-0001c3a9).
-			if so, ok := n.(*SetOp); ok {
+			if so, ok := n.(*SetOp); ok && !so.SubpartitionMerge {
 				for _, par := range so.PartitionwiseParents {
 					if par != nil && par.RTID != 0 {
 						own = append(own, par.RTID)
