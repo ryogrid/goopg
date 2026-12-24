@@ -486,7 +486,7 @@ func (s *searchCtx) resolveJoinVarColumn(key Expr, relids RelSet) (int, *ColumnR
 	if s == nil || key == nil {
 		return -1, nil, false
 	}
-	cr, ok := key.(*ColumnRef)
+	cr, ok := BelowComparedCast(key).(*ColumnRef)
 	if !ok {
 		return -1, nil, false
 	}
@@ -1074,7 +1074,7 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 	if e.Negated || e.AllOp || e.NotEqualAny || e.Plan != nil {
 		return decline()
 	}
-	cr, ok := e.Operand.(*ColumnRef)
+	cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 	if !ok {
 		return s.orInListExprSelectivity(e)
 	}

@@ -115,6 +115,8 @@ type planState struct {
 	inline    inlining
 	// parallelUnsafe says that the statement calls a function that is PARALLEL UNSAFE.
 	parallelUnsafe bool
+	// indexFiles has what is known of the files of indexes.
+	indexFiles map[*catalog.Index]indexFile
 	// subqueryChecks are the conditions that a subquery in FROM has got from the
 	// query above it, which still has them (pushWhereQualsIntoSubqueries).
 	subqueryChecks map[*parser.SelectStmt][]pushedQual

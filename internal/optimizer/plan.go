@@ -843,6 +843,10 @@ type CastExpr struct {
 	// Elem converts one element of an array, which is a CaseTestExpr in it, where a
 	// user's cast does that (ArrayCoerceExpr).
 	Elem Expr
+	// Compared marks a cast of an operand to the type in which it is compared.
+	// A date or timestamp beyond the range of that type is no error then, but
+	// infinitely late or early (timestamp2timestamptz_opt_overflow).
+	Compared bool
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts.
@@ -872,16 +876,17 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // to return the bare operand for `*parser.CastExpr`, silently DROPPING every
 // cast written inside a PL/pgSQL expression (`i::text`, `n::numeric`), so the
 // expression evaluated at the operand's own type.
-func NewCastExprFromParser(x *parser.CastExpr, operand Expr) *CastExpr {
+// The types of cat give the fields of a row constructor theirs.
+func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := strings.ToLower(x.Type.Name)
-	return &CastExpr{
+	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   true,
-	}
+	})
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -2633,31 +2638,38 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
-// CTEDMLPrefix executes data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE)
-// before the outer query. DMls are executed in order; each plan's RETURNING
-// rows are collected into ctx.MaterializedCTEs[Names[i]] for CTEScan
-// (IsDML=true) consumers.
+// CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs
+// (INSERT/UPDATE/DELETE/MERGE) of its WITH clause: as far as a
+// MaterializedCTEScan asks for their rows, and the rest of them at the end.
 type CTEDMLPrefix struct {
 	planPermissions
-	pos   int
-	Names []string // CTE name for each DML plan
-	DMls  []Node   // DML plans to execute first
-	Body  Node     // outer query plan
+	pos      int
+	Names    []string // CTE name for each DML plan
+	DMls     []Node
+	declSeqs []int // like plannedCTE.declSeq
+	Body     Node
+}
+
+// DeclSeq is CTEScan.DeclSeq for the CTE of plan i.
+func (n *CTEDMLPrefix) DeclSeq(i int) int {
+	if i < len(n.declSeqs) {
+		return n.declSeqs[i]
+	}
+	return 0
 }
 
 func (n *CTEDMLPrefix) Pos() int       { return n.pos }
 func (n *CTEDMLPrefix) nodeTag()       {}
 func (n *CTEDMLPrefix) Output() Schema { return n.Body.Output() }
 
-// MaterializedCTEScan reads rows from a pre-executed DML CTE stored in
-// ctx.MaterializedCTEs[Name]. Used when a DML CTE body's RETURNING rows
-// are consumed by the outer SELECT.
+// MaterializedCTEScan is the CteScan of a data-modifying CTE. Its rows are what the
+// RETURNING list of the CTE gives; the CTEDMLPrefix above makes them on demand.
 type MaterializedCTEScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
 	pos    int
-	Name   string // CTE name (key into ctx.MaterializedCTEs)
+	Name   string // CTE name
 	Alias  string
 	schema Schema
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1):
@@ -2673,6 +2685,7 @@ type MaterializedCTEScan struct {
 	// reference's columns by its alias, as PG does (`t_s_firstyear.customer_id`,
 	// M0146-0021). 0 = unknown.
 	SourceIdx int16
+	rows      int64 // of the body, as the planner estimates them
 }
 
 func (n *MaterializedCTEScan) Pos() int       { return n.pos }

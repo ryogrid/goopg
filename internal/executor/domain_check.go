@@ -149,6 +149,9 @@ func (c *domainChecker) coerce(ctx *Context, v Datum, x *optimizer.CastExpr) (Da
 	// does it: an explicit cast of a too long literal truncates.
 	cast := *x
 	cast.TargetType, cast.Typmod = c.base.Name, 0
+	if len(c.base.Args) > 0 && bpcharCatalogType(c.base) {
+		cast.TargetType = "bpchar" // char alone is char(1); the length follows
+	}
 	if c.base.IsArray {
 		cast.TargetType += "[]"
 	}

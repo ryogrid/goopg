@@ -104,6 +104,11 @@ func collectCTEHoist(root optimizer.Node) *cteHoist {
 		if n == nil {
 			return
 		}
+		if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+			for i, body := range d.DMls {
+				h.order = append(h.order, &cteSection{name: d.Names[i], body: body, declSeq: d.DeclSeq(i)})
+			}
+		}
 		if scan, ok := n.(*optimizer.CTEScan); ok && scan.Child != nil {
 			if isRecursiveSelfRef(scan) {
 				// The recursive self-reference (with.go registers the working

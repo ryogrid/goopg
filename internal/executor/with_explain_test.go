@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,9 +128,8 @@ func TestExplainCTEScanAnalyzeReportsActualRows(t *testing.T) {
 	}
 }
 
-// TestExplainCTEDMLPrefixAnalyzeReportsActualRows: the "CTE DML"
-// summary node (wrapping data-modifying CTEs run before the outer
-// query) reports actual rows/time.
+// TestExplainCTEDMLPrefixAnalyzeReportsActualRows: a data-modifying CTE prints as
+// a section of the main plan, whose scan of it reports what it read.
 func TestExplainCTEDMLPrefixAnalyzeReportsActualRows(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -137,25 +137,19 @@ func TestExplainCTEDMLPrefixAnalyzeReportsActualRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lines := runExplainRows(t, ctx, "EXPLAIN ANALYZE WITH ins AS (INSERT INTO t VALUES (1),(2) RETURNING id) SELECT * FROM ins")
-	joined := strings.Join(lines, "\n")
-	dmlLine := ""
-	for _, l := range lines {
-		if strings.Contains(l, "CTE DML") {
-			dmlLine = l
-			break
-		}
+	lines := runExplainRows(t, ctx, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) WITH ins AS (INSERT INTO t VALUES (1),(2) RETURNING id) SELECT * FROM ins")
+	want := []string{
+		"CTE Scan on ins (actual rows=2.00 loops=1)",
+		"  CTE ins",
+		"    ->  Insert on t (actual rows=2.00 loops=1)",
 	}
-	if dmlLine == "" {
-		t.Fatalf("CTE DML label not found:\n%s", joined)
-	}
-	if !strings.Contains(dmlLine, "actual time=") || !strings.Contains(dmlLine, "rows=2.00") {
-		t.Errorf("CTE DML node missing actual rows/time instrumentation:\n%s", dmlLine)
+	if len(lines) < len(want) || !slices.Equal(lines[:len(want)], want) {
+		t.Errorf("got\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 }
 
 // TestExplainCTEDMLPrefixNestedInsertReportsActualRows: the DML plans
-// nested under "CTE DML" (e.g. "Insert on t") are Built lazily inside
+// of the CTEs (e.g. "Insert on t") are Built lazily inside
 // cteDMLPrefixOp.Open(), after the top-level withInstrumentation()
 // scope established around explainOp's Build() call has already been
 // torn down. Without reinstating that scope around the nested Build()

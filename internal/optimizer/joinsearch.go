@@ -841,8 +841,14 @@ func isSubplanLeaf(leaf Node) bool {
 // sub-plan shape charged its 2 surviving rows. The qual term is
 // cost_qual_eval's (qualEvalOps), the currency every scan leaf uses.
 func costKeptCTEScanLeaf(cp costParams, ri baseRelInfo, leaf Node) (Cost, bool) {
-	cs, ok := leafBaseScan(leaf).(*CTEScan)
-	if !ok || cs.Inlined() {
+	cs := leafBaseScan(leaf)
+	switch x := cs.(type) {
+	case *CTEScan:
+		if x.Inlined() {
+			return Cost{}, false
+		}
+	case *MaterializedCTEScan:
+	default:
 		return Cost{}, false
 	}
 	tuples := float64(EstimateRows(cs))

@@ -227,7 +227,10 @@ func compareRecordField(ctx *Context, l, r *recordColumn, a, b string, equality 
 		return 0, err
 	}
 	if av.Kind == KindString {
-		// An enum, array, range or domain: its key in an index sorts like the value.
+		if x, y := keyImage(ctx, t, av), keyImage(ctx, t, bv); x.Kind == KindBytes && y.Kind == KindBytes {
+			return compareDatum(x, y, 0)
+		}
+		// An enum or a domain: its key in an index sorts like the value.
 		col := catalog.Column{Type: t}
 		if ak, e := encodeBTreeKeyForColumn(ctx, av, &col, 0); e == nil {
 			if bk, e := encodeBTreeKeyForColumn(ctx, bv, &col, 0); e == nil {

@@ -16,12 +16,6 @@ const fdwAsyncFile = "testdata/postgres_fdw_async.txt"
 
 // fdwAsyncDiffers is like fdwScanDiffers.
 var fdwAsyncDiffers = differs(map[string][]string{
-	"foreign partitions are not joined one by one": {
-		`\plan INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
-		`INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
-		`\plan INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
-		`INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
-	},
 	"which of two servers with two cursors each answers first": {
 		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
 	},
@@ -61,10 +55,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	},
 	"a nested append is opened after the first requests, which completes those on its connections": {
 		`INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * FROM async_p1 WHERE a < 1010)`,
-	},
-	"WITH has another plan, and a command in it runs first": {
-		`\plan WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *) INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE leq(async_pt.b, 505)`,
-		`WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *) INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE leq(async_pt.b, 505)`,
 	},
 	"a FOR loop reads all rows before the first turn": {
 		`DO $$ DECLARE r record; n int := 0; BEGIN FOR r IN SELECT * FROM async_pt LOOP n := n + 1; IF n > 150 THEN EXIT; END IF; END LOOP; RAISE NOTICE '%', n; END $$`,

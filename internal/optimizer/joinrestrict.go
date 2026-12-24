@@ -1103,3 +1103,8 @@ func (l *restrictInfoList) placeHeldClauses(sjis []*SpecialJoinInfo, spans []lea
 		}
 	}
 }
+
+// mergeKeys are the two sides as a merge join sorts them.
+func (ri *restrictInfo) mergeKeys() (left, right Expr) {
+	return orderedAs(ri.leftKey), orderedAs(ri.rightKey)
+}

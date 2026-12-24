@@ -1,0 +1,31 @@
+ERROR:  new row for relation "b_1" violates partition constraint
+DETAIL:  Failing row contains (2, direct, 2).
+CONTEXT:  COPY b_1, line 2: "2	direct	2"
+NOTICE:  1 row was skipped due to data type incompatibility
+ERROR:  cannot perform COPY FREEZE on a partitioned table
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "w": "x"
+NOTICE:  1 row was skipped due to data type incompatibility
+1|ig2|1
+1|ign|1
+2|ign|3
+ERROR:  child table is missing constraint "c_v_check"
+ERROR:  child table "c1" has different definition for check constraint "c_v_check"
+1|a|1
+2|b|2
+a
+ERROR:  cannot insert a non-DEFAULT value into column "id"
+DETAIL:  Column "id" is an identity column defined as GENERATED ALWAYS.
+HINT:  Use OVERRIDING SYSTEM VALUE to override.
+
+ERROR:  null value in column "id" of relation "c1" violates not-null constraint
+DETAIL:  Failing row contains (4, d, null).
+ERROR:  table "c2" being attached contains an identity column "id"
+DETAIL:  The new partition may not contain an identity column.
+20||4
+ERROR:  child table is missing constraint "i_a_check"
+ERROR:  child table "ic2" has different definition for check constraint "i_a_check"
+ERROR:  column "k" in child table "n1" must be marked NOT NULL
+
+d
+a
+ERROR:  cannot drop identity from a column of a partition

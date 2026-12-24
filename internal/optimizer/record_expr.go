@@ -60,9 +60,15 @@ func recordElems(e Expr) (elems []Expr, typed, ok bool) {
 	return nil, false, false
 }
 
-// castRecord is coerce_record_to_complex (parse_coerce.c) for an explicit cast of a row
-// to a composite type: it gives each column its type. Other casts it returns unchanged.
-func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
+// castRecord is coerce_record_to_complex (parse_coerce.c) for the cast of a row to a
+// composite type, which is an assignment if it is not explicit: it gives each column its
+// type. Other casts it returns unchanged.
+func castRecord(cat catalog.Catalog, x *CastExpr) (Expr, error) {
+	return castRecordTo(cat, x, catalog.Type{Name: x.TargetType})
+}
+
+// castRecordTo is castRecord to the type t, which can say more than the name in x.
+func castRecordTo(cat catalog.Catalog, x *CastExpr, t catalog.Type) (out Expr, err error) {
 	if cat == nil {
 		return x, nil
 	}
@@ -73,7 +79,7 @@ func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
 	if !ok || typed {
 		return x, nil
 	}
-	cols := catalog.RowTypeColumns(cat, catalog.Type{Name: x.TargetType})
+	cols := catalog.RowTypeColumns(cat, t)
 	if cols == nil {
 		return x, nil
 	}
@@ -86,19 +92,26 @@ func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
 			out, err = x, nil
 		}
 	}()
-	refuse := func(detail string) error {
-		return &PlanError{Pos: x.pos, Code: "42846", Detail: detail,
-			Message: "cannot cast type record to " + c.FormatTypeBE(c.TypeOID(catalog.Type{Name: x.TargetType}))}
+	refuse := func(pos int, detail string) error {
+		if pos == 0 {
+			pos = x.Operand.Pos()
+		}
+		return &PlanError{Pos: pos, Code: "42846", Detail: detail,
+			Message: "cannot cast type record to " + c.FormatTypeBE(c.TypeOID(t))}
 	}
 	row := &RowExpr{pos: x.Operand.Pos(), Constructor: true}
-	t := argTyper{c}
+	args := argTyper{c}
+	cc := parsefunc.CoerceExplicit
+	if !x.Explicit {
+		cc = parsefunc.CoerceAssignment
+	}
 	for i, col := range cols {
 		if i >= len(elems) {
-			return nil, refuse("Input has too few columns.")
+			return nil, refuse(x.pos, "Input has too few columns.")
 		}
-		from, to := t.typeOf(elems[i]), c.TypeOID(col.Type)
-		if !c.CanCoerceType([]uint32{from}, []uint32{to}, parsefunc.CoerceExplicit) {
-			return nil, refuse(fmt.Sprintf("Cannot cast type %s to %s in column %d.", c.FormatTypeBE(from), c.FormatTypeBE(to), i+1))
+		from, to := args.typeOf(elems[i]), c.TypeOID(col.Type)
+		if !c.CanCoerceType([]uint32{from}, []uint32{to}, cc) {
+			return nil, refuse(exprStartPos(elems[i]), fmt.Sprintf("Cannot cast type %s to %s in column %d.", c.FormatTypeBE(from), c.FormatTypeBE(to), i+1))
 		}
 		name := c.GoopgTypeName(to)
 		mod := encodeTypmod(strings.ToLower(col.Type.Name), col.Type.Args)
@@ -108,7 +121,16 @@ func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
 				if err := checkConstant(cat, el, name); err != nil {
 					return nil, err
 				}
-				el = &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: UnknownTypeName, Typmod: mod, Explicit: true}
+				field := &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: UnknownTypeName, Typmod: mod, Explicit: true}
+				if !x.Explicit {
+					field.Typmod, field.Explicit, field.Assigned = 0, false, &col
+				}
+				el = field
+			} else if !x.Explicit {
+				field := &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: exprType(el).Name, Assigned: &col}
+				if el, err = coerceCast(cat, field, cc); err != nil {
+					return nil, err
+				}
 			} else if el, err = resolveCast(cat, el.Pos(), el, name, mod); err != nil {
 				return nil, err
 			}
@@ -116,7 +138,7 @@ func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
 		row.Elems, row.Types = append(row.Elems, el), append(row.Types, col.Type)
 	}
 	if len(elems) > len(cols) {
-		return nil, refuse("Input has too many columns.")
+		return nil, refuse(x.pos, "Input has too many columns.")
 	}
 	cp := *x
 	cp.Operand = row

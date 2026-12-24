@@ -630,8 +630,9 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 	// the index relation it opened (M0146-0178 slice 2): the package-level
 	// lookup put a DBOid-less index in database 1, missed the file in
 	// database 5, and priced the width guess instead.
-	if real, ok := catalog.IndexRealPagesIn(cat, idx); ok && real > 0 {
-		indexPages = float64(real)
+	file := indexFileOf(cat, idx)
+	if file.pages > 0 {
+		indexPages = float64(file.pages)
 		if perPage < indexTuples/indexPages {
 			perPage = math.Ceil(indexTuples / indexPages)
 		}
@@ -644,10 +645,8 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 	// roots, height 0, where the tuple-count guess below said 1 and priced
 	// every descent 0.125 too high). The estimate stays the fallback for a
 	// catalog with no storage attached.
-	if idx != nil && isBTreeIndex(idx) && idx.HasStorage() {
-		if h, ok := catalog.IndexTreeHeightIn(cat, idx); ok {
-			return indexPages, indexTuples, h
-		}
+	if file.height >= 0 {
+		return indexPages, indexTuples, file.height
 	}
 	// PG's `_bt_getrootheight` reports 0 for a single-page index, which is
 	// what log_fanout(tuples) - 1 gives once the leaf level is discounted.
@@ -659,6 +658,39 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 		}
 	}
 	return indexPages, indexTuples, treeHeight
+}
+
+// indexFile is what get_relation_info reads of an index's file: its pages, or 0,
+// and the height of its tree, or -1.
+type indexFile struct {
+	pages  int64
+	height int
+}
+
+// indexFileOf reads it once per statement.
+func indexFileOf(cat catalog.Catalog, idx *catalog.Index) indexFile {
+	st := planStateOf(cat)
+	if st != nil {
+		if f, ok := st.indexFiles[idx]; ok {
+			return f
+		}
+	}
+	f := indexFile{height: -1}
+	if real, ok := catalog.IndexRealPagesIn(cat, idx); ok {
+		f.pages = real
+	}
+	if idx != nil && isBTreeIndex(idx) && idx.HasStorage() {
+		if h, ok := catalog.IndexTreeHeightIn(cat, idx); ok {
+			f.height = h
+		}
+	}
+	if st != nil {
+		if st.indexFiles == nil {
+			st.indexFiles = map[*catalog.Index]indexFile{}
+		}
+		st.indexFiles[idx] = f
+	}
+	return f
 }
 
 // indexTupleWidth is the on-page size of one B-tree entry: the key columns'
