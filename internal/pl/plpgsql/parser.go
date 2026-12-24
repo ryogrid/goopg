@@ -32,6 +32,10 @@ func (e *SyntaxError) Error() string {
 // IF / ELSIF / ELSE, LOOP / WHILE / FOR, EXIT / CONTINUE, PERFORM,
 // SELECT INTO, and embedded SQL arrive in subsequent slices.
 func Parse(src string) (*Block, error) {
+	src, conflict, err := cutOptions(src)
+	if err != nil {
+		return nil, err
+	}
 	toks, err := parser.Lex(src)
 	if err != nil {
 		// LexError already pins the byte offset cleanly; wrap it
@@ -48,7 +52,67 @@ func Parse(src string) (*Block, error) {
 		}
 	}
 	p := &bodyParser{src: src, tokens: toks}
-	return p.parseTopBlock()
+	b, err := p.parseTopBlock()
+	if err == nil {
+		b.VariableConflict = conflict
+	}
+	return b, err
+}
+
+// cutOptions blanks the options before the outermost block (comp_options), which are no
+// SQL tokens, and returns the last #variable_conflict.
+func cutOptions(src string) (rest, conflict string, err error) {
+	word := func(i int) int {
+		for i < len(src) && (src[i] == '_' || src[i] >= 'a' && src[i] <= 'z' || src[i] >= 'A' && src[i] <= 'Z') {
+			i++
+		}
+		return i
+	}
+	for i := 0; ; {
+		i = skipSpaceAndComments(src, i)
+		if i >= len(src) || src[i] != '#' {
+			return src, conflict, nil
+		}
+		nameEnd := word(i + 1)
+		start := skipSpaceAndComments(src, nameEnd)
+		end := word(start)
+		name, value := strings.ToLower(src[i+1:nameEnd]), strings.ToLower(src[start:end])
+		switch {
+		case name == "option" && value == "dump":
+		case name == "print_strict_params" && (value == "on" || value == "off"):
+		case name == "variable_conflict" && (value == "error" || value == "use_variable" || value == "use_column"):
+			conflict = value
+		default:
+			return "", "", &SyntaxError{Pos: i, Message: fmt.Sprintf("syntax error at or near %q", "#")}
+		}
+		src = src[:i] + strings.Repeat(" ", end-i) + src[end:]
+		i = end
+	}
+}
+
+// skipSpaceAndComments is the position of the next token at or after i.
+func skipSpaceAndComments(src string, i int) int {
+	for i < len(src) {
+		switch {
+		case strings.IndexByte(" \t\r\n\f\v", src[i]) >= 0:
+			i++
+		case strings.HasPrefix(src[i:], "--"):
+			n := strings.IndexByte(src[i:], '\n')
+			if n < 0 {
+				return len(src)
+			}
+			i += n
+		case strings.HasPrefix(src[i:], "/*"):
+			n := strings.Index(src[i+2:], "*/")
+			if n < 0 {
+				return i
+			}
+			i += n + 4
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 type bodyParser struct {

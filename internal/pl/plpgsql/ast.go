@@ -43,6 +43,8 @@ type Block struct {
 	pos          int
 	Declarations []*Declaration
 	Statements   []Stmt
+	// VariableConflict is what #variable_conflict says, on the outermost block.
+	VariableConflict string
 }
 
 func (b *Block) Pos() int         { return b.pos }

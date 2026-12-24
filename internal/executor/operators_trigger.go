@@ -233,6 +233,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 		}
 		return true, nil
 	}
+	cat := ctxPlanCatalog(ctx)
 	rowOf := func(name string) (Row, bool) {
 		switch strings.ToLower(name) {
 		case "old":
@@ -252,7 +253,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			if i < len(row) {
 				d = row[i]
 			}
-			elems = append(elems, typedDatumLiteral(pos, d, col.Type))
+			elems = append(elems, typedDatumLiteral(pos, d, col.Type, cat))
 		}
 		return parser.NewRowExpr(pos, elems)
 	}
@@ -280,7 +281,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			// AFTER trigger), which goopg's rows do not carry; such a
 			// reference is left unbound and fails to plan (ledgered).
 			if r.Column == "tableoid" {
-				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}), true
+				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}, cat), true
 			}
 			for i, col := range tbl.Columns {
 				if !col.Dropped && col.Name == r.Column {
@@ -288,7 +289,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 					if i < len(row) {
 						d = row[i]
 					}
-					return typedDatumLiteral(r.Pos(), d, col.Type), true
+					return typedDatumLiteral(r.Pos(), d, col.Type, cat), true
 				}
 			}
 		case *parser.StarExpr:

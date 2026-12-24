@@ -325,6 +325,12 @@ The class is found once per text and kept with the parameter types. Gate: `pgben
 
 **Literals in stored text (P15-26 c).** goopg stores the text of views, defaults, checks, generated columns, index predicates, WHEN, domains and parsed function bodies, where PostgreSQL stores constants. `optimizer.StoredLiterals` finds the date/time literals in the resolved expression, also in domains, arrays and ranges and next to an operand that gives them their type; `rewriteDateTimeLiterals` writes their values in ISO form into the text when the object is made. Not done: multiranges, which have no input function yet, and literals with `E''` or `U&''`.
 
+**Variables of PL/pgSQL in queries (P15-28).** The variables were put into the text of a query, wherever the word appeared: also as
+the target of an INSERT, in an alias, or for a column. Now the names in the parsed query are resolved as for SQL functions: the
+analyzer says which references are columns, and the rest is replaced by typed literals in a copy (`bindStatement`). A name that is
+both is the error of PostgreSQL (42702), or what `#variable_conflict` or `plpgsql.variable_conflict` say. Utility commands get no
+variables. PostgreSQL reads the setting when it compiles the function, goopg when it calls it. A loop parses its queries once.
+
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:
 - DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. money is not folded, as it depends on `lc_monetary`;
   `default_text_search_config` is due with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.

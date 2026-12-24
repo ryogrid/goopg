@@ -177,6 +177,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 // node already (FuncCall.ReturnType), which takes precedence — it is not in the
 // built-in seed.
 func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if strings.EqualFold(x.Name, "pg_typeof") {
+		return catalog.Type{Name: "regtype"}, true
+	}
 	if x.ReturnType != "" {
 		return catalog.Type{Name: strings.ToLower(x.ReturnType)}, true
 	}

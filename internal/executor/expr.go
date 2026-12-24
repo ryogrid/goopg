@@ -15531,10 +15531,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if e != nil {
 						return Datum{}, e
 					}
-					if !v.IsNull() && v.Kind != KindInt { // an integer can be a width
+					// An integer can be a width.
+					if !v.IsNull() && (v.Kind != KindInt || !isIntegerTypeName(optimizer.ExprType(a).Name)) {
 						v = NewStringDatum(exprText(ctx, a, v))
-					} else {
-						v = regArgText(a, v, ctx)
 					}
 					args = append(args, v)
 				}

@@ -36,7 +36,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 	}
 	switch v := e.(type) {
 	case *parser.ColumnRef:
-		return &ExecError{Code: "42P17", Pos: v.Pos(),
+		return &ExecError{Code: "0A000", Pos: v.Pos(),
 			Message: "cannot use column reference in DEFAULT expression"}
 	case *parser.FuncCall:
 		name := strings.ToLower(v.Name.Name)

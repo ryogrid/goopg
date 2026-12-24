@@ -244,7 +244,8 @@ type exprScope struct {
 }
 
 func tableScope(construct string, cols []catalog.Column) exprScope {
-	return exprScope{construct: construct, tables: []*catalog.Table{{Name: "t", Columns: cols}}, aliases: []string{""}}
+	// The OID, of no object, makes it a relation: with tableoid.
+	return exprScope{construct: construct, tables: []*catalog.Table{{OID: 1, Name: "t", Columns: cols}}, aliases: []string{""}}
 }
 
 // bindExprOperators qualifies the user-defined operators of an expression, and

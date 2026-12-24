@@ -75,6 +75,12 @@ type plpgsqlFrame struct {
 	cat         catalog.Catalog
 	// paramTypes are the declared types of $1, $2, ….
 	paramTypes []catalog.Type
+	// function is the name of the routine, which can qualify its variables; conflict is
+	// what a name means that is a variable and a column (plpgsql.variable_conflict).
+	function, conflict string
+	// parsed are the queries that ran once, for a loop. They are not shared by
+	// sessions: planning may write to them.
+	parsed map[string][]parser.Stmt
 	indexByName    map[string]int
 	types          []catalog.Type
 	values         Row
@@ -140,6 +146,31 @@ func newPLpgSQLFrame() *plpgsqlFrame {
 		indexByName:        make(map[string]int),
 		compositeVarFields: make(map[string][]catalog.CompositeField),
 	}
+}
+
+func (f *plpgsqlFrame) describe(ctx *Context, r *catalog.Routine, block *plpgsql.Block) {
+	f.function, f.conflict = r.Name, block.VariableConflict
+	if f.conflict == "" && ctx != nil && ctx.GetSetting != nil {
+		f.conflict, _ = ctx.GetSetting("plpgsql.variable_conflict")
+	}
+}
+
+func (f *plpgsqlFrame) parse(sql string) ([]parser.Stmt, error) {
+	if stmts, ok := f.parsed[sql]; ok {
+		return slices.Clone(stmts), nil
+	}
+	stmts, err := parser.Parse(sql)
+	if err != nil || len(stmts) != 1 {
+		return stmts, err
+	}
+	switch stmts[0].(type) {
+	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
+		if f.parsed == nil {
+			f.parsed = map[string][]parser.Stmt{}
+		}
+		f.parsed[sql] = slices.Clone(stmts)
+	}
+	return stmts, nil
 }
 
 func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
@@ -1503,6 +1534,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.describe(ctx, r, block)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -1630,6 +1662,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.describe(ctx, r, block)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -2108,39 +2141,31 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ReturnQueryStmt:
 		// RETURN QUERY SELECT — run query and append all result rows to SETOF accumulator.
 		sql := s.QuerySrc
+		var stmts []parser.Stmt
+		var perr error
 		if s.Dynamic != nil {
-			var err error
-			if sql, err = dynamicSQL(ctx, s.Dynamic, frame); err != nil {
-				return Datum{}, flowNone, err
+			if sql, perr = dynamicSQL(ctx, s.Dynamic, frame); perr != nil {
+				return Datum{}, flowNone, perr
 			}
 			chain := ctx.PLpgSQLCommitChain
 			ctx.PLpgSQLCommitChain = nil
 			defer func() { ctx.PLpgSQLCommitChain = chain }()
-		} else {
-			// The query text is planned as plain SQL, so every PL/pgSQL variable it
-			// references must be substituted first — exactly as the SelectIntoStmt
-			// and execPLpgSQLEmbeddedSQL siblings do. Without this NO frame variable
-			// worked here (not even a function parameter): `return query select v+n`
-			// planned `v`/`n` as missing columns and raised 42703. M0134-0172.
-			frame.bindCatalog(ctx)
-			if frame.trig != nil {
-				sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
-			}
-			// The routine's own OUT / RETURNS TABLE column names are excluded: they
-			// are always-NULL frame variables that shadow the result column names,
-			// so substituting them would rewrite `select a from t` to
-			// `select NULL from t`. See plpgsqlFrame.outParamNames.
-			sql = substitutePlpgsqlFrameVarsInSQL(sql, frame, frame.outParamNames...)
-		}
-		stmts, perr := parser.Parse(sql)
-		if perr != nil {
-			if s.Dynamic != nil {
+			if stmts, perr = parser.Parse(sql); perr != nil {
 				return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
 			}
-			return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
+		} else {
+			frame.bindCatalog(ctx)
+			if stmts, perr = frame.parse(sql); perr != nil {
+				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
+			}
 		}
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, &ExecError{Code: "42601", Message: "empty query does not return tuples"}
+		}
+		if s.Dynamic == nil {
+			if stmts[0], perr = frame.bindStatement(ctx, stmts[0]); perr != nil {
+				return Datum{}, flowNone, perr
+			}
 		}
 		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
@@ -2377,21 +2402,15 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// INTO clause stripped by the parser. M0118-0008 (plpgsql-toast).
 		sql := s.SQL
 		frame.bindCatalog(ctx)
-		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
-		}
-		// Substitute PL/pgSQL frame variables (scalars and record-field refs
-		// like `r.a`) into the query before planning, mirroring the embedded
-		// SQL path (execPLpgSQLEmbeddedSQL). Without this a SELECT … INTO whose
-		// WHERE clause references a loop record field (`… where a = r.a`) plans
-		// `r` as a missing table. M0118-0008 (plpgsql-toast fetch-after-commit).
-		sql = substitutePlpgsqlFrameVarsInSQL(sql, frame)
-		stmts, err := parser.Parse(sql)
+		stmts, err := frame.parse(sql)
 		if err != nil {
 			return Datum{}, flowNone, &ExecError{Code: "42601", Message: fmt.Sprintf("SELECT INTO query parse error: %v", err)}
 		}
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
+		}
+		if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
+			return Datum{}, flowNone, err
 		}
 		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
@@ -2459,23 +2478,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// FOR rec IN query LOOP ... END LOOP — query cursor loop. M0097-0012.
 		sql := s.SQL
 		frame.bindCatalog(ctx)
-		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
-		}
 		// FOR rec IN EXECUTE expr LOOP — dynamic SQL cursor. M0097-0073.
 		// The captured SQL text starts with EXECUTE; evaluate the rest as an
 		// expression to get the actual SQL string.
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "EXECUTE ") {
-			// Static query form: substitute frame variables before planning, as
-			// the SelectIntoStmt / execPLpgSQLEmbeddedSQL siblings do. Without
-			// this `for r in select a from t where a >= v loop` planned `v` as a
-			// missing column and raised 42703. The EXECUTE form is deliberately
-			// excluded — there the variables are passed via USING and the string
-			// is PG-opaque. The loop's own record variable is excluded so a
-			// stale binding from a previous iteration cannot be substituted into
-			// the query that produces the next one. M0134-0172.
-			sql = substitutePlpgsqlFrameVarsInSQL(sql, frame, append([]string{s.Var}, frame.outParamNames...)...)
-		}
 		dynamic, restore := false, func() {}
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "EXECUTE ") {
 			exprText := strings.TrimSpace(sql[strings.IndexByte(sql, ' '):])
@@ -2496,7 +2501,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			defer func() { restore() }()
 		}
 		// Execute the query and collect rows.
-		stmts, err := parser.Parse(sql)
+		parse := frame.parse
+		if dynamic {
+			parse = func(sql string) ([]parser.Stmt, error) { return parser.Parse(sql) }
+		}
+		stmts, err := parse(sql)
 		if err != nil {
 			return Datum{}, flowNone, &ExecError{Code: "42601", Message: fmt.Sprintf("FOR query parse error: %v", err)}
 		}
@@ -2507,6 +2516,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err := refuseParams(stmts[0], sql); err != nil {
 				return Datum{}, flowNone, err
 			}
+		} else if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
+			return Datum{}, flowNone, err
 		}
 		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
@@ -2868,7 +2879,7 @@ func wrapNeedsSQL(ee *ExecError) error {
 // re-parsed from generated SQL text, since an expression has no reliable
 // textual round-trip. docs/design/m0134-0014-plpgsql-sublink-sql-fallback.md
 // §Design step 3. The caller binds the frame's variables into e first
-// (bindPlpgsqlFrameVarsInExpr, M0146-0072); evalScalarSubquery's caller
+// (bindStatement, M0146-0072); evalScalarSubquery's caller
 // does the same for sq.
 func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, catalog.Type, error) {
 	return evalExprWithCatalog(e, ctx, ctxPlanCatalog(ctx))
@@ -3029,9 +3040,13 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bo
 		// The subquery's variable references (a WITH clause and its CTE
 		// bodies included) bind to the frame's current values, as PG's
 		// parameters do (M0146-0072).
-		if bound, ok := bindPlpgsqlFrameVarsInExpr(sq, frame).(*parser.SubqueryExpr); ok {
-			sq = bound
+		inner, err := frame.bindSelect(ctx, sq.Inner)
+		if err != nil {
+			return Datum{}, t, err
 		}
+		bound := *sq
+		bound.Inner = inner
+		sq = &bound
 		return evalScalarSubquery(sq, ctx)
 	}
 	frame.bindCatalog(ctx)
@@ -3044,7 +3059,11 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bo
 		// PostgreSQL always does. docs/design/m0134-0014-plpgsql-sublink-sql-fallback.md
 		// §Design steps 2/4, M0134-0014c.
 		if errors.Is(err, errPLpgSQLExprNeedsSQL) {
-			return evalExprViaSQL(bindPlpgsqlFrameVarsInExpr(e, frame), ctx)
+			bound, err := frame.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}})
+			if err != nil {
+				return Datum{}, t, err
+			}
+			return evalExprViaSQL(bound.Targets[0].Expr, ctx)
 		}
 		return Datum{}, t, err
 	}
@@ -3424,6 +3443,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if optimizer.IsMathFunctionName(x.Name.String()) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this function needs casts that only the planner adds"})
 		}
+		if strings.EqualFold(x.Name.Name, "pg_typeof") {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner knows the type of an expression"})
+		}
 		isRow := strings.EqualFold(x.Name.String(), "row")
 		args := make([]optimizer.Expr, 0, len(x.Args))
 		for _, a := range x.Args {
@@ -3501,11 +3523,6 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, err
 			}
 			args = append(args, arg)
-		}
-		// tg_argv uses 0-based indexing (PostgreSQL convention for trigger arguments).
-		// Adjust by adding 1 to convert to our 1-based array_subscript function.
-		if cr, ok := baseExpr.(*parser.ColumnRef); ok && cr.Column == "tg_argv" {
-			args[1] = &optimizer.BinaryOp{Op: parser.OpAdd, Left: args[1], Right: &optimizer.IntegerConst{Value: 1}}
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name
@@ -3933,6 +3950,9 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 			elems = append(elems, a)
 		}
 		arrStr := "{" + strings.Join(elems, ",") + "}"
+		if len(elems) > 0 {
+			arrStr = fmt.Sprintf("[0:%d]=", len(elems)-1) + arrStr
+		}
 		_ = frame.add("tg_argv", arrType, NewStringDatum(arrStr))
 	}
 	// Inject OLD/NEW as composite-text row variables so RAISE NOTICE '%', OLD works.
@@ -4012,6 +4032,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	bindRoutineScope(child, r, nil)
 	frame := newPLpgSQLFrame()
+	frame.describe(ctx, r, block)
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)
 	// Process DECLARE section.
@@ -4209,14 +4230,8 @@ func parseErrorText(err error) string {
 }
 
 func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
-	// Substitute OLD.* → VALUES(v1, v2, ...) and OLD.col → literal.
 	frame.bindCatalog(ctx)
-	if frame.trig != nil {
-		sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
-	}
-	// Substitute PL/pgSQL frame variable references (tg_argv[N], tg_op, etc.).
-	sql = substitutePlpgsqlFrameVarsInSQL(sql, frame)
-	stmts, err := parser.Parse(sql)
+	stmts, err := frame.parse(sql)
 	if err != nil {
 		if handled, derr := runCompatDDL(ctx, sql); handled {
 			return 0, derr
@@ -4230,6 +4245,10 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 	// can derive FOUND (PostgreSQL sets FOUND from the final query's row count).
 	rows := 0
 	for _, stmt := range stmts {
+		stmt, err := frame.bindStatement(ctx, stmt)
+		if err != nil {
+			return 0, err
+		}
 		plan, err := planNested(ctx, stmt)
 		if err != nil {
 			return 0, err
@@ -4280,118 +4299,6 @@ func planIsDMLStatement(plan optimizer.Node) bool {
 		return planIsDMLStatement(p.Body)
 	}
 	return false
-}
-
-// substituteTriggerRefs replaces OLD.* / NEW.* / OLD.colname / NEW.colname
-// in a SQL text with the actual literal values from the trigger context.
-// Used by execPLpgSQLEmbeddedSQL for embedded SQL in trigger bodies. M0096-0012.
-func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx, cat catalog.Catalog) string {
-	// Replace "OLD.*" and "NEW.*" with their column value lists.
-	for _, which := range []string{"old", "new"} {
-		var row Row
-		if which == "old" {
-			row = trig.OldRow
-		} else {
-			row = trig.NewRow
-		}
-		literal := func(i int) string {
-			val := NullDatum
-			if i < len(row) {
-				val = row[i]
-			}
-			return typedSQLLiteral(val, trig.Cols[i].Type, cat)
-		}
-		// Replace "OLD.*" / "NEW.*" with "val1, val2, ..."
-		star := strings.ToUpper(which) + ".*"
-		if strings.Contains(strings.ToUpper(sql), star) {
-			var vals []string
-			for i, col := range trig.Cols {
-				if !col.Dropped {
-					vals = append(vals, literal(i))
-				}
-			}
-			replacement := strings.Join(vals, ", ")
-			sql = replaceRecordRef(sql, star, replacement)
-		}
-		// Replace "OLD.colname" / "NEW.colname" with literal values.
-		for i, col := range trig.Cols {
-			ref := strings.ToUpper(which) + "." + strings.ToUpper(col.Name)
-			if col.Dropped || !strings.Contains(strings.ToUpper(sql), ref) {
-				continue
-			}
-			sql = replaceRecordRef(sql, ref, literal(i))
-		}
-	}
-	return sql
-}
-
-// replaceRecordRef replaces every case-insensitive occurrence of ref
-// (NEW.col, OLD.*) that stands as a whole reference: not preceded by an
-// identifier character, and, unless ref ends in '*', not followed by one.
-// A bare substring match replaced NEW.id inside NEW.id2 and left "2"
-// behind (018_wal_optimize's ins_trig). M0149-0006.
-//
-// Strings and quoted names are no references: a value that was put in for
-// another one can look like one.
-func replaceRecordRef(sql, ref, replacement string) string {
-	isIdent := func(b byte) bool {
-		return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
-	}
-	var out strings.Builder
-	for i := 0; i < len(sql); {
-		if end := quotedEnd(sql, i); end > i {
-			out.WriteString(sql[i:end])
-			i = end
-			continue
-		}
-		end := i + len(ref)
-		if end <= len(sql) && strings.EqualFold(sql[i:end], ref) && (i == 0 || !isIdent(sql[i-1])) &&
-			(strings.HasSuffix(ref, "*") || end == len(sql) || !isIdent(sql[end])) {
-			out.WriteString(replacement)
-			i = end
-			continue
-		}
-		out.WriteByte(sql[i])
-		i++
-	}
-	return out.String()
-}
-
-// quotedEnd is the end of the string or quoted name that begins at sql[i], or i.
-func quotedEnd(sql string, i int) int {
-	switch q := sql[i]; q {
-	case '\'', '"':
-		escapes := q == '\'' && i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i == 1 || !isIdentContByte(sql[i-2]))
-		for j := i + 1; j < len(sql); j++ {
-			if escapes && sql[j] == '\\' {
-				j++
-			} else if sql[j] == q {
-				if j+1 < len(sql) && sql[j+1] == q {
-					j++
-					continue
-				}
-				return j + 1
-			}
-		}
-		return len(sql)
-	case '$':
-		if i > 0 && isIdentContByte(sql[i-1]) {
-			return i
-		}
-		j := i + 1
-		for j < len(sql) && isIdentContByte(sql[j]) && sql[j] != '$' && !(j == i+1 && sql[j] >= '0' && sql[j] <= '9') {
-			j++
-		}
-		if j >= len(sql) || sql[j] != '$' {
-			return i
-		}
-		tag := sql[i : j+1]
-		if k := strings.Index(sql[j+1:], tag); k >= 0 {
-			return j + 1 + k + len(tag)
-		}
-		return len(sql)
-	}
-	return i
 }
 
 // nullLiteral is a NULL of type t, if the type has a plain name.
@@ -4573,7 +4480,7 @@ func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, err
 		// PL/pgSQL expression. That lowering failure, and every evaluation
 		// error, used to print as an empty string (M0146-0080). An
 		// evaluation error now aborts the RAISE, as in PG.
-		val, err := evalPLpgSQLExpr(parsed, frame, ctx)
+		val, typ, err := evalPLpgSQLTyped(parsed, frame, ctx, false)
 		if err != nil {
 			return "", err
 		}
@@ -4582,7 +4489,7 @@ func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, err
 			continue
 		}
 		lowered, _ := lowerPLpgSQLExpr(parsed, frame)
-		argVals = append(argVals, raiseDatumText(val, lowered, ctx))
+		argVals = append(argVals, raiseDatumText(val, typ, lowered, ctx))
 	}
 
 	// Substitute: each % (not %%) is replaced by the next arg in order.
@@ -4610,9 +4517,9 @@ func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, err
 
 // raiseDatumText renders a RAISE argument / USING option value as text
 // (convert_value_to_string).
-func raiseDatumText(val Datum, lowered optimizer.Expr, ctx *Context) string {
+func raiseDatumText(val Datum, typ catalog.Type, lowered optimizer.Expr, ctx *Context) string {
 	if lowered == nil {
-		return OutputText(ctx, catalog.Type{}, val)
+		return OutputText(ctx, typ, val)
 	}
 	return exprText(ctx, lowered, val)
 }
@@ -4672,7 +4579,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		if err != nil {
 			return err
 		}
-		val, err := evalPLpgSQLExpr(parsed, frame, ctx)
+		val, typ, err := evalPLpgSQLTyped(parsed, frame, ctx, false)
 		if err != nil {
 			return err
 		}
@@ -4680,7 +4587,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 			return raiseOptionError("22004", "RAISE statement option cannot be null", 0)
 		}
 		lowered, _ := lowerPLpgSQLExpr(parsed, frame)
-		text := raiseDatumText(val, lowered, ctx)
+		text := raiseDatumText(val, typ, lowered, ctx)
 		dup := raiseOptionError("42601", fmt.Sprintf("RAISE option already specified: %s", o.Name), 0)
 		switch o.Name {
 		case "ERRCODE":
@@ -4795,185 +4702,6 @@ func splitTopLevelCommas(s string) []string {
 	return parts
 }
 
-// substitutePlpgsqlFrameVarsInSQL replaces PL/pgSQL frame variable references
-// in embedded SQL text with SQL literal equivalents from the frame.
-// This enables INSERT/SELECT with PL/pgSQL variable values (e.g. tg_op, tg_argv[0], c).
-// Two passes: first varname[N] subscripts, then bare identifier references.
-// A preceding or following "." is treated as a table/column qualifier and suppresses substitution.
-// String literals and double-quoted identifiers are skipped.
-// Names listed in `except` are never substituted — used by the FOR-IN-query
-// loop to shield its own record variable from a stale previous binding.
-func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...string) string {
-	excluded := func(name string) bool {
-		for _, e := range except {
-			if e == name {
-				return true
-			}
-		}
-		return false
-	}
-	// Pass 1: substitute varname[N] patterns (array subscripts).
-	var p1 strings.Builder
-	i := 0
-	for i < len(sql) {
-		if isIdentStartByte(sql[i]) {
-			j := i
-			for j < len(sql) && isIdentContByte(sql[j]) {
-				j++
-			}
-			varName := strings.ToLower(sql[i:j]) // as the scanner folds it
-			if j < len(sql) && sql[j] == '[' {
-				k := j + 1
-				numStart := k
-				for k < len(sql) && sql[k] >= '0' && sql[k] <= '9' {
-					k++
-				}
-				// A leading "." makes this a qualified name (r.tmp[1]), not a
-				// bare frame variable — leave it for pass 2's record-field arm.
-				precededByDot := i > 0 && sql[i-1] == '.'
-				if k < len(sql) && sql[k] == ']' && k > numStart && !precededByDot && !excluded(varName) {
-					idxStr := sql[numStart:k]
-					if idx64, err2 := strconv.ParseInt(idxStr, 10, 64); err2 == nil {
-						if fi, ok := frame.lookup(varName); ok {
-							val := frame.values[fi]
-							// A subscript of a NULL array, or one outside the
-							// array's bounds, yields NULL in PostgreSQL
-							// (array_subscript / ExecEvalSubscriptingRef in
-							// execExprInterp.c). Emitting the bare `tmp[1]` text
-							// instead made the planner resolve `tmp` as a column
-							// and raise 42703. M0134-0172.
-							if val.IsNull() {
-								p1.WriteString("NULL")
-								i = k + 1
-								continue
-							}
-							elems := parseTextArrayElems(val.StringValue())
-							var elemIdx int
-							if strings.EqualFold(varName, "tg_argv") {
-								elemIdx = int(idx64) // tg_argv is 0-based
-							} else {
-								elemIdx = int(idx64) - 1 // regular PL/pgSQL arrays are 1-based
-							}
-							if elemIdx >= 0 && elemIdx < len(elems) && (elems[elemIdx].Quoted || !strings.EqualFold(elems[elemIdx].Text, "NULL")) {
-								p1.WriteString(typedSQLLiteral(NewStringDatum(elems[elemIdx].Text), elemType(frame.types[fi]), frame.cat))
-							} else {
-								p1.WriteString("NULL")
-							}
-							i = k + 1
-							continue
-						}
-					}
-				}
-			}
-			p1.WriteString(sql[i:j])
-			i = j
-		} else {
-			p1.WriteByte(sql[i])
-			i++
-		}
-	}
-	s1 := p1.String()
-
-	// Pass 2: substitute bare variable names (skip string/quoted literals, skip qualified names).
-	var out strings.Builder
-	i = 0
-	// Every caller passes a whole statement, whose first word is its command
-	// keyword (`COMMENT ON ...`, `SELECT ...`), never a ColumnRef -- so it is
-	// never a variable reference even when a variable shares the name
-	// (plpgsql.sql unreserved_test declares `comment int`). M0095-0004i8.
-	firstWord := true
-	for i < len(s1) {
-		switch {
-		case s1[i] == '\'':
-			// Skip single-quoted string literal.
-			j := i + 1
-			for j < len(s1) {
-				if s1[j] == '\'' {
-					j++
-					if j < len(s1) && s1[j] == '\'' {
-						j++
-						continue
-					}
-					break
-				}
-				j++
-			}
-			out.WriteString(s1[i:j])
-			i = j
-		case s1[i] == '"':
-			// Skip double-quoted identifier.
-			j := i + 1
-			for j < len(s1) && s1[j] != '"' {
-				j++
-			}
-			if j < len(s1) {
-				j++
-			}
-			out.WriteString(s1[i:j])
-			i = j
-		case isIdentStartByte(s1[i]):
-			j := i
-			for j < len(s1) && isIdentContByte(s1[j]) {
-				j++
-			}
-			// Skip if preceded by '.' (qualified name) or followed by '.' or '['.
-			preceded := i > 0 && s1[i-1] == '.'
-			followed := j < len(s1) && (s1[j] == '.' || s1[j] == '[')
-			// A word followed by '(' is a function call or a keyword construct
-			// (`EXISTS (SELECT ...)`), never a ColumnRef, so PL/pgSQL's
-			// plpgsql_pre_column_ref hook never sees it and no variable is
-			// substituted -- even when a variable has the same name.
-			// M0095-0004i8.
-			if k := skipSQLSpace(s1, j); k < len(s1) && s1[k] == '(' {
-				followed = true
-			}
-			if firstWord {
-				firstWord = false
-				followed = true
-			}
-			varName := strings.ToLower(s1[i:j])
-			// Qualified record-field reference: `r.field` where `r` is a
-			// record/composite PL/pgSQL variable. Substitute the whole
-			// `r.field` with the field's SQL literal — the field is bound as
-			// `_<var>_<field>` in the frame by bindRecordRowComposite. Only a
-			// single-level qualifier with no further `.`/`[` is handled; a
-			// plain table.column reference (varName is not a record var) falls
-			// through untouched, so a real column qualifier is unaffected.
-			// M0118-0008 (plpgsql-toast fetch-after-commit).
-			if !preceded && !excluded(varName) && j < len(s1) && s1[j] == '.' && frame.isRecordVar(varName) {
-				k := j + 1
-				if k < len(s1) && isIdentStartByte(s1[k]) {
-					f := k
-					for f < len(s1) && isIdentContByte(s1[f]) {
-						f++
-					}
-					if !(f < len(s1) && (s1[f] == '.' || s1[f] == '[')) {
-						fieldKey := "_" + varName + "_" + strings.ToLower(s1[k:f])
-						if fi, ok := frame.lookup(fieldKey); ok {
-							out.WriteString(typedSQLLiteral(frame.values[fi], frame.types[fi], frame.cat))
-							i = f
-							continue
-						}
-					}
-				}
-			}
-			if !preceded && !followed && !excluded(varName) {
-				if fi, ok := frame.lookup(varName); ok {
-					out.WriteString(typedSQLLiteral(frame.values[fi], frame.types[fi], frame.cat))
-					i = j
-					continue
-				}
-			}
-			out.WriteString(varName)
-			i = j
-		default:
-			out.WriteByte(s1[i])
-			i++
-		}
-	}
-	return out.String()
-}
-
 func plpgsqlExtractMsgText(msg string) string {
 	msg = strings.TrimSpace(msg)
 	if len(msg) == 0 {
@@ -5048,11 +4776,3 @@ func updateCompositeField(current Datum, fieldIdx, nFields int, newVal string, n
 	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 }
 
-// skipSQLSpace returns the index of the first non-whitespace byte of s at or
-// after i.
-func skipSQLSpace(s string, i int) int {
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
-		i++
-	}
-	return i
-}
