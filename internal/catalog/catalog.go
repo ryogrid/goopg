@@ -3082,6 +3082,9 @@ type Catalog interface {
 // through.
 type tableNamespace struct {
 	tables  map[string]*Table
+	// keyOfOID has the keys in tables that tableOfOID found. An entry can be
+	// out of date, or of another view of the namespace, and is checked at each use.
+	keyOfOID *sync.Map
 	indexes map[string]*Index
 	byTable map[uint32]map[string]*Index
 	// schemas holds this database's user schemas (CREATE SCHEMA), lowercase
@@ -3105,6 +3108,7 @@ type tableNamespace struct {
 func newTableNamespace() *tableNamespace {
 	return &tableNamespace{
 		tables:          make(map[string]*Table),
+		keyOfOID:        &sync.Map{},
 		indexes:         make(map[string]*Index),
 		byTable:         make(map[uint32]map[string]*Index),
 		schemas:         make(map[string]uint32),
@@ -7900,15 +7904,29 @@ func (c *InMemory) UnregisterIndexDuringRecovery(schema, name string) {
 	}
 }
 
+// tableOfOID is called with c.mu held for reading at least.
+func (n *tableNamespace) tableOfOID(oid uint32) (*Table, bool) {
+	if key, ok := n.keyOfOID.Load(oid); ok {
+		if t := n.tables[key.(string)]; t != nil && t.OID == oid {
+			return t, true
+		}
+	}
+	for key, t := range n.tables {
+		if t.OID == oid {
+			n.keyOfOID.Store(oid, key)
+			return t, true
+		}
+	}
+	return nil, false
+}
+
 // tableByOID returns the *Table whose OID matches; caller must
 // hold c.mu (read or write). Used by the recovery hooks to map
 // a WAL-encoded table OID back to the in-memory entry without
 // re-walking c.ns(DefaultDBOid).tables on every call site.
 func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
-	for _, t := range c.ns(dbOid).tables {
-		if t.OID == oid {
-			return t, true
-		}
+	if t, ok := c.ns(dbOid).tableOfOID(oid); ok {
+		return t, true
 	}
 	// System catalogs (pg_class, pg_attribute, ...) are registered exactly
 	// once, under DefaultDBOid, by registerSystemTables — CREATE DATABASE
@@ -7924,14 +7942,8 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 	// real *user* tables (which stay correctly isolated via the loop above).
 	// M0119-0006bp.
 	if dbOid != DefaultDBOid {
-		for _, t := range c.ns(DefaultDBOid).tables {
-			if t.OID != oid {
-				continue
-			}
-			if t.Schema == "pg_catalog" || t.Schema == "information_schema" {
-				return t, true
-			}
-			break
+		if t, ok := c.ns(DefaultDBOid).tableOfOID(oid); ok && (t.Schema == "pg_catalog" || t.Schema == "information_schema") {
+			return t, true
 		}
 	}
 	return nil, false

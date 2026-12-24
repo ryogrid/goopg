@@ -146,6 +146,7 @@ type VacuumStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *VacuumStmt) Pos() int  { return s.pos }
@@ -160,6 +161,7 @@ type AnalyzeStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *AnalyzeStmt) Pos() int  { return s.pos }

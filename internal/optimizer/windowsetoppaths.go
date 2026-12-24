@@ -124,6 +124,9 @@ func createWindowPaths(u *upperRels, windows []*WindowAgg, input Node, ps Planne
 	narrowWindowRelWidth(winRel, top, relKeep)
 
 	seed := seedPathForNode(winRel, input)
+	if sr := searchedRelOf(input); sr != nil && sr.CheapestTotal != nil {
+		seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+	}
 	addWindowPaths(winRel, seed, windows, input, cp, chainKeep)
 	addPresortedWindowPaths(winRel, seed.Rows, windows, input, cp, chainKeep)
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer

@@ -3858,14 +3858,14 @@
 -                  ->  Foreign Scan on public.ref1
 -                        Output: ref1.id
 -                        Remote SQL: SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
++  InitPlan 1
++    ->  Foreign Scan
++          Output: (max(ref1.id))
++          Relations: Aggregate on (public.ref1)
++          Remote SQL: SELECT max(id) FROM public.ref
    ->  Async Foreign Scan on public.orders_1
          Output: orders_1.cust
          Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+        InitPlan 1
-+          ->  Foreign Scan
-+                Output: (max(ref1.id))
-+                Relations: Aggregate on (public.ref1)
-+                Remote SQL: SELECT max(id) FROM public.ref
    ->  Async Foreign Scan on public.orders_2
          Output: orders_2.cust
          Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))

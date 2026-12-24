@@ -2941,11 +2941,13 @@ func fetchStmt(pos int, v any, isMove bool) Stmt {
 type vacTarget struct {
 	name ObjectName
 	cols []string
+	only bool
 }
 
 type vacTargets struct {
 	names []ObjectName
 	cols  [][]string
+	only  []bool
 }
 
 func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
@@ -2954,13 +2956,15 @@ func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
 	}
 	t.names = append(t.names, one.name)
 	t.cols = append(t.cols, one.cols)
+	t.only = append(t.only, one.only)
 	return t
 }
 
 // isFalseWord reports whether an option's value word is a FALSE spelling
-// (legacy's defGetBoolean/parse_bool "false"/"off"). Legacy treats anything
-// else — including an absent word — as true.
-func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") }
+// (defGetBoolean: "false", "off", 0). Anything else, an absent word too, is true.
+func isFalseWord(s string) bool {
+	return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") || s == "0"
+}
 
 // vacuumNamedOpt handles the VACUUM options whose names are ordinary
 // identifiers rather than keywords (parser.go parseVacuumOptionList). An
@@ -2969,31 +2973,32 @@ func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || string
 // statement simply carries no such flag — the same outcome the executor sees
 // for an option goopg does not implement.
 func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
+	on := !isFalseWord(val)
 	switch strings.ToLower(name) {
 	// The four keyword options are spelled as their own vacuum_opt_name
 	// alternatives (they are type_func_name keywords, not ColIds) but land here
-	// with the rest. Their value word is consumed and IGNORED by legacy.
+	// with the rest.
 	case "verbose":
-		return func(v *VacuumStmt) { v.Verbose = true }
+		return func(v *VacuumStmt) { v.Verbose = on }
 	case "analyze", "analyse":
-		return func(v *VacuumStmt) { v.Analyze = true }
+		return func(v *VacuumStmt) { v.Analyze = on }
 	case "full":
-		return func(v *VacuumStmt) { v.Full = true }
+		return func(v *VacuumStmt) { v.Full = on }
 	case "freeze":
-		return func(v *VacuumStmt) { v.Freeze = true }
+		return func(v *VacuumStmt) { v.Freeze = on }
 	case "truncate":
 		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val); v.ForceTruncate = !v.NoTruncate }
 	case "parallel":
 		n := reloptInt(val)
 		return func(v *VacuumStmt) { v.ParallelWorkers = n }
 	case "disable_page_skipping":
-		return func(v *VacuumStmt) { v.DisablePageSkipping = true }
+		return func(v *VacuumStmt) { v.DisablePageSkipping = on }
 	case "skip_database_stats":
-		return func(v *VacuumStmt) { v.SkipDatabaseStats = true }
+		return func(v *VacuumStmt) { v.SkipDatabaseStats = on }
 	case "only_database_stats":
-		return func(v *VacuumStmt) { v.OnlyDatabaseStats = true }
+		return func(v *VacuumStmt) { v.OnlyDatabaseStats = on }
 	case "skip_locked":
-		return func(v *VacuumStmt) { v.SkipLocked = true }
+		return func(v *VacuumStmt) { v.SkipLocked = on }
 	case "index_cleanup":
 		// Three-valued: true forces cleanup, false suppresses it, and the
 		// default "auto" sets neither field.
