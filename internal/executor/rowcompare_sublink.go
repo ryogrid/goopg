@@ -18,7 +18,7 @@ import (
 // of the element results, and the ordering operators let the first unequal
 // pair decide. P0-E16.
 func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
-	right, found, err := evalRowSublinkRow(sq, slotToRow(slot), ctx)
+	right, found, err := evalRowSublinkRow(sq, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -75,7 +75,7 @@ func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Dat
 // is evalSubquery's row twin: the same PARAM_EXEC binding for a lowered
 // correlated sublink, the same outer-row push otherwise, and the same result
 // cache, holding the whole row (an empty slice for "no row").
-func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datum, bool, error) {
+func evalRowSublinkRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) ([]Datum, bool, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
 			return nil, false, statementCanceled(err)
@@ -84,7 +84,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 	lowered := len(x.ParParam) > 0
 	var cacheKey string
 	if lowered {
-		k, err := bindSubPlanParams(x, x.ParParam, x.Args, row, ctx)
+		k, err := bindSubPlanParams(x, x.ParParam, x.Args, slot, ctx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -97,7 +97,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 	case x.IsNonCorrelated:
 		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
 	default:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}
 	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
 	scoped := !lowered
@@ -108,7 +108,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 		}
 	}
 	stat.CacheMisses++
-	vals, err := rowSublinkReadRow(x, row, ctx, lowered)
+	vals, err := rowSublinkReadRow(x, slot, ctx, lowered)
 	if err != nil {
 		return nil, false, err
 	}
@@ -120,10 +120,9 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 
 // rowSublinkReadRow executes the sub-SELECT and reads at most one row, with
 // the outer row pushed for an unlowered correlated sublink.
-func rowSublinkReadRow(x *optimizer.SubqueryExpr, row Row, ctx *Context, lowered bool) ([]Datum, error) {
+func rowSublinkReadRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context, lowered bool) ([]Datum, error) {
 	if !lowered {
-		ctx.OuterRows = append(ctx.OuterRows, padOuterRow(row, x.OuterRowPad))
-		defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+		defer ctx.pushOuterRow(slot, x.OuterRowPad)()
 	}
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
@@ -131,14 +130,14 @@ func rowSublinkReadRow(x *optimizer.SubqueryExpr, row Row, ctx *Context, lowered
 		return nil, err
 	}
 	defer done()
-	slot, err := op.Next()
+	res, err := op.Next()
 	if err == EOF {
 		return []Datum{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	src := slotRow(slot)
+	src := slotRow(res)
 	width := optimizer.RowCompareSublinkWidth(x)
 	if width > len(src) {
 		width = len(src)

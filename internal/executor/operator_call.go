@@ -69,7 +69,7 @@ func evalOperatorArray(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	if err != nil || arr.IsNull() {
 		return NullDatum, err
 	}
-	items, err := collectInValues(&optimizer.InExpr{Operand: x.Args[0], List: []optimizer.Expr{x.Args[1]}, Quantified: true}, slotToRow(slot), ctx)
+	items, err := collectInValues(&optimizer.InExpr{Operand: x.Args[0], List: []optimizer.Expr{x.Args[1]}, Quantified: true}, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}

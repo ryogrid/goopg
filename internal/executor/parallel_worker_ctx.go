@@ -153,6 +153,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.ParamSet = append([]bool(nil), leader.ParamSet...)
 	w.ParamDirty = append([]bool(nil), leader.ParamDirty...)
 	w.OuterRows = append([]Row(nil), leader.OuterRows...)
+	w.outerTIDs = append([]outerTID(nil), leader.outerTIDs...)
 
 	// ── created empty ────────────────────────────────────────────────────
 	// NewContext() already gives fresh maps/slices for the caches, stats,
