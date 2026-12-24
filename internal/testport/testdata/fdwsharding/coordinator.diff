@@ -8217,7 +8217,7 @@
                Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
 -              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
-#### 432 ?
+#### 432 traffic
 # UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
  
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ

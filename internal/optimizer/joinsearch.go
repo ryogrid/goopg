@@ -230,6 +230,9 @@ type searchCtx struct {
 	// members (joinForeignMembers), and memberClauses are the originals of the
 	// clauses that forMembers has copied.
 	foreignPathkeys bool
+	// fdwPathkeys is the order the query asks for, for foreign tables and their
+	// joins, which build it themselves.
+	fdwPathkeys []PathKey
 	memberClauses   []*restrictInfo
 	// groupPathkeys / distinctPathkeys are `root->group_pathkeys` and
 	// `distinct_pathkeys` (M0146-0223), read by truncate_useless_pathkeys'

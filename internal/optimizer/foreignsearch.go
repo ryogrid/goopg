@@ -136,6 +136,7 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 // problem, before anything reads the size of a relation.
 func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey) (bool, error) {
 	found := false
+	s.fdwPathkeys = queryPathkeys
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
 	}
@@ -166,6 +167,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
+			rel.foreign.QueryPathkeys = s.pathkeysFor(rel.Relids)
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}

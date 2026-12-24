@@ -18,7 +18,7 @@ SELECT * FROM state ORDER BY t
 \plan UPDATE p SET v = v || 'x' WHERE id < 20
 \plan UPDATE p SET n = random()
 \plan DELETE FROM p WHERE k = 15
-\plan DELETE FROM p WHERE k = 35 AND id > random()
+\plan DELETE FROM p WHERE k = 35 AND n > random()::numeric
 \plan UPDATE p SET v = d.w FROM d WHERE d.k = p.k
 \plan UPDATE p SET v = d.w FROM d WHERE d.k = p.k AND d.k = 25
 \plan DELETE FROM p USING d WHERE d.k = p.k AND d.w <> 'w5'

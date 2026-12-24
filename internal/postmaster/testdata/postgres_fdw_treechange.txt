@@ -82,13 +82,13 @@ SELECT * FROM state ORDER BY t
   =   Foreign Delete on public.f2 p_1
   =   ->  Foreign Delete on public.f2 p_1
   =         Remote SQL: DELETE FROM r.f2 WHERE ((k = 15))
-\plan DELETE FROM p WHERE k = 35 AND id > random()
+\plan DELETE FROM p WHERE k = 35 AND n > random()::numeric
   = Delete on public.p
   =   Foreign Delete on public.f4 p_1
   =     Remote SQL: DELETE FROM r.f4 WHERE ctid = $1
   =   ->  Foreign Scan on public.f4 p_1
-  =         Filter: ((p_1.id)::double precision > random())
-  =         Remote SQL: SELECT id, ctid FROM r.f4 WHERE ((k = 35)) FOR UPDATE
+  =         Filter: (p_1.n > (random())::numeric)
+  =         Remote SQL: SELECT n, ctid FROM r.f4 WHERE ((k = 35)) FOR UPDATE
 \plan UPDATE p SET v = d.w FROM d WHERE d.k = p.k
   = Update on public.p
   =   Update on public.p1 p_1
