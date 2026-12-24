@@ -17,8 +17,11 @@ import (
 // that does not exist is left to the caller.
 func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string) bool {
 	im, ok := underlyingInMemory(cat)
-	if role == "" || !ok || isTempSchemaName(schema) {
+	if role == "" || !ok || schema == "pg_temp" {
 		return true
+	}
+	if isTempSchemaName(schema) && schema == im.OwnTempSchema() {
+		return true // pg_namespace_aclmask; that of another session has no ACL
 	}
 	db := catalog.NamespaceDBOid(dbOid)
 	oid := im.SchemaOID(schema, db)
@@ -36,6 +39,9 @@ func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string)
 }
 
 func schemaInPath(ctx *Context, schema string) bool {
+	if owner := sessionTempOwner(ctx); owner != "" && schema == catalog.TempSchemaName(owner) {
+		return true // ctx.Catalog need not be the handle of the session
+	}
 	return ctx.allSchemas || SchemaUsable(ctx.Catalog, ctx.NonSuperuserRole, ctx.CurrentDatabaseOid, schema)
 }
 

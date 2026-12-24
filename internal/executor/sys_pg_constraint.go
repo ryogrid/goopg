@@ -775,7 +775,7 @@ func buildPGConstraintRowForDomainNotNull(d *catalog.Domain) Row {
 // writeDomainNotNullConstraintRow journals d's not-null constraint row; a
 // no-op when the domain has none. M0110-0001e.
 func writeDomainNotNullConstraintRow(ctx *Context, d *catalog.Domain) error {
-	if d == nil || d.NotNullOID == 0 {
+	if d == nil || d.NotNullOID == 0 || d.TempOwner != "" {
 		return nil
 	}
 	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
@@ -784,6 +784,9 @@ func writeDomainNotNullConstraintRow(ctx *Context, d *catalog.Domain) error {
 }
 
 func writeDomainCheckConstraintRow(ctx *Context, d *catalog.Domain, chk catalog.DomainCheck) error {
+	if d.TempOwner != "" {
+		return nil
+	}
 	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
 		buildPGConstraintRowForDomainCheck(d, chk))
 	return err

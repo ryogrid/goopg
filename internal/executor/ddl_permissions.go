@@ -40,7 +40,10 @@ func (o *ddlOp) checkDDLPermissions(stmt parser.Stmt) error {
 			return err
 		}
 	}
-	return p.keepSystemCatalogs(stmt)
+	if err := p.keepSystemCatalogs(stmt); err != nil {
+		return err
+	}
+	return o.refuseTempRefs(im, stmt)
 }
 
 // keepSystemCatalogs refuses changes of system catalogs, and new relations
@@ -166,7 +169,7 @@ func (p *ddlPermissions) createIn(role uint32, schema string) error {
 			return &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
 		}
 	}
-	if isTempSchemaName(schema) {
+	if p.o.isOwnTempSchema(schema) {
 		if databasePrivHeld(p.d.im, role, p.o.ctx.CurrentDatabase, []privWant{{letter: 'T'}}) {
 			return nil
 		}
@@ -208,7 +211,15 @@ func (p *ddlPermissions) setSchema(obj *ownedObject, schema string) error {
 	if err := p.o.lookupCreationNamespace(p.d, schema); err != nil {
 		return err
 	}
-	return p.owns(obj)
+	if err := p.owns(obj); err != nil {
+		return err
+	}
+	if obj != nil {
+		if err := refuseTempMove(obj.schema); err != nil {
+			return err
+		}
+	}
+	return refuseTempMove(schema)
 }
 
 // changeOwner is AlterObjectOwner_internal.
@@ -296,7 +307,7 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 		obj.written = obj.name
 		return obj
 	case "aggregate":
-		if a, ok := p.d.im.LookupUserAggregateByName(name.Name); ok {
+		if a, ok := p.d.im.LookupUserAggregateByName(catalog.AggregateLookupName(name)); ok {
 			return member(p.d.aggregateMember(a))
 		}
 	case "operator class", "operator family", "text search configuration", "text search dictionary":

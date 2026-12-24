@@ -507,6 +507,32 @@ does not wait. If the table is locked, it is tried again after
 `wal_retrieve_retry_interval`; the retry waits for the lock, visibly, before it stops the
 apply worker. `lock_timeout` does not apply to that wait.
 
+## Objects in pg_temp
+
+Temporary relations are per session (`catalog/temp_relation.go`); the other objects of a
+temporary schema are too (`catalog/temp_objects.go`). A name `pg_temp` in a statement becomes
+`pg_temp_N` of the session (`ddlOp.realTempSchema`), after the check of TEMP on the database.
+Nothing of them is written to the catalog heaps, so a crash leaves nothing. The end of a
+session and DISCARD TEMP drop them with CASCADE (`dropTempRoutines`, `DropSessionTempObjects`).
+
+- Functions, aggregates and operators are never found without the schema, as in PostgreSQL.
+  Types are; their registries have one entry per name, so a temporary one has a key with its
+  session in it.
+- Columns store the name of a type. A temporary domain with the name of a permanent one would
+  take the place of its CHECK in the session, so a permanent type wins, and making a temporary
+  type of that name is an error (0A000). PostgreSQL lets it hide the permanent one.
+- A permanent object may not use a temporary function, operator or type (0A000,
+  `refuseTempRefs`, `checkTypeFor`). PostgreSQL makes the object and drops it with the session.
+  Expressions are texts here, in which `pg_temp` is the schema of whoever reads them.
+- Casts, collations, conversions, operator classes and families, statistics and text search
+  objects in pg_temp are 0A000.
+- pg_type does not list temporary types; pg_proc, pg_operator and pg_aggregate list all.
+
+Older versions wrote these functions with the OID of pg_catalog. The reload leaves them out,
+and `Server.dropTempLeftovers` deletes the rows before the first connection. A routine that is
+made in pg_catalog on purpose has the mark `InPGCatalog` in its row; without the mark the owner
+decides (`executor.FindTempLeftovers`).
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

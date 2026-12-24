@@ -143,32 +143,84 @@ func (o *ddlOp) checkCreationNamespace() error {
 		schema = s.Name.Schema
 	case *parser.CreateTypeStmt:
 		schema = s.Schema
+		if err := o.refuseTempTypeName(schema, s.Name); err != nil {
+			return err
+		}
 	case *parser.CreateDomainStmt:
 		schema = s.Schema
+		if err := o.refuseTempTypeName(schema, s.Name); err != nil {
+			return err
+		}
+	case *parser.CreateAggregateStmt:
+		if isTempSchemaName(s.Name.Schema) {
+			schema = s.Name.Schema
+		}
+	case *parser.CreateCollationStmt:
+		return refuseTempSchema("collations", s.Name.Schema)
+	case *parser.CreateOpClassStmt:
+		return refuseTempSchema("operator classes", s.Schema)
+	case *parser.CreateStatisticsStmt:
+		return refuseTempSchema("statistics objects", s.Name.Schema)
+	case *parser.CompatNoopStmt:
+		switch s.ObjType {
+		case "conversion", "operator family", "text search dictionary", "text search configuration", "text search parser", "text search template":
+			if strings.HasPrefix(s.Tag, "CREATE ") {
+				return refuseTempSchema(s.ObjType+" objects", s.ObjName.Schema)
+			}
+		}
 	}
 	return o.requireSchema(schema, pos)
 }
 
-// placeNewObject gives the unqualified name of a new type or aggregate the
-// schema that new objects go to (QualifiedNameGetCreationNamespace). The
-// statement stays as it is: a cached plan may run again under another
-// search_path. Collations, conversions and text search objects still go to
-// public, since their lookup knows no search_path.
+// placeNewObject gives the name of a new type, domain, aggregate or routine the
+// schema that the object goes to (QualifiedNameGetCreationNamespace): the
+// session's temporary schema by its real name, or for a type or aggregate
+// without a schema the first of the search path. The statement stays as it is:
+// a cached plan may run again under another search_path. Collations,
+// conversions and text search objects still go to public, since their lookup
+// knows no search_path.
 func (o *ddlOp) placeNewObject() {
-	schema := currentWritableSchema(o.ctx)
 	im, ok := underlyingInMemory(o.ctx.Catalog)
-	if !ok || schema == "public" || isTempSchemaName(schema) || im.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
+	if !ok {
 		return
+	}
+	first := currentWritableSchema(o.ctx)
+	if !isTempSchemaName(first) && (first == "public" || im.SchemaOID(first, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0) {
+		first = ""
+	}
+	place := func(schema string, always bool) (string, bool) {
+		if schema == "" && (always || isTempSchemaName(first)) {
+			schema = first
+		}
+		if o.isOwnTempSchema(schema) {
+			schema = catalog.TempSchemaName(sessionTempOwner(o.ctx))
+		}
+		return schema, schema != ""
 	}
 	var placed parser.Stmt
 	switch s := o.plan.Stmt.(type) {
 	case *parser.CreateTypeStmt:
-		if s.Schema == "" {
+		if schema, ok := place(s.Schema, true); ok {
 			c := *s
 			c.Schema, placed = schema, &c
 		}
 	case *parser.CreateAggregateStmt:
-		if s.Name.Schema == "" {
+		if schema, ok := place(s.Name.Schema, true); ok {
+			c := *s
+			c.Name.Schema, placed = schema, &c
+		}
+	case *parser.CreateDomainStmt:
+		if schema, ok := place(s.Schema, false); ok {
+			c := *s
+			c.Schema, placed = schema, &c
+		}
+	case *parser.CreateFunctionStmt:
+		if schema, ok := place(s.Name.Schema, false); ok {
+			c := *s
+			c.Name.Schema, placed = schema, &c
+		}
+	case *parser.CreateProcedureStmt:
+		if schema, ok := place(s.Name.Schema, false); ok {
 			c := *s
 			c.Name.Schema, placed = schema, &c
 		}
@@ -177,6 +229,27 @@ func (o *ddlOp) placeNewObject() {
 		plan := *o.plan
 		plan.Stmt = placed
 		o.plan = &plan
+	}
+}
+
+// makeTempSchema makes the session's temporary schema when the statement
+// creates something in it; the right to do so has been checked.
+func (o *ddlOp) makeTempSchema() {
+	schema := ""
+	switch s := o.plan.Stmt.(type) {
+	case *parser.CreateTypeStmt:
+		schema = s.Schema
+	case *parser.CreateAggregateStmt:
+		schema = s.Name.Schema
+	case *parser.CreateDomainStmt:
+		schema = s.Schema
+	case *parser.CreateFunctionStmt:
+		schema = s.Name.Schema
+	case *parser.CreateProcedureStmt:
+		schema = s.Name.Schema
+	}
+	if o.isOwnTempSchema(schema) {
+		o.tempSchema()
 	}
 }
 
@@ -223,6 +296,8 @@ func (o *ddlOp) noteTempNamespaceAccess() {
 		temp = isTempSchemaName(s.Schema)
 	case *parser.CreateDomainStmt:
 		temp = isTempSchemaName(s.Schema)
+	case *parser.CreateAggregateStmt:
+		temp = isTempSchemaName(s.Name.Schema)
 	case *parser.CompatNoopStmt:
 		temp = isTempSchemaName(s.ObjName.Schema)
 	case *parser.DropFunctionStmt:
@@ -303,6 +378,7 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	if err := o.checkDDLPermissions(o.plan.Stmt); err != nil {
 		return nil, err
 	}
+	o.makeTempSchema()
 	o.noteTempNamespaceAccess()
 	if err := o.checkDropsNoMember(o.plan.Stmt); err != nil {
 		return nil, err
@@ -3807,7 +3883,7 @@ afterExistsCheck:
 	var ofTypeOID uint32
 	if s.OfType != nil {
 		// check_of_type: USAGE on the row type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.OfType.Name); err != nil {
+		if err := o.checkTypeFor(s.Temporary, s.OfType.Name); err != nil {
 			return err
 		}
 		im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -4088,7 +4164,7 @@ afterExistsCheck:
 			return false, nil
 		}
 		addCol := func(c parser.ColumnDef) error {
-			col, err := o.columnFromDef(s.Name.Name, c)
+			col, err := o.columnFromDef(s.Name.Name, s.Temporary, c)
 			if err != nil {
 				return err
 			}
@@ -6816,7 +6892,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		}
 		// create_ctas_internal → DefineRelation → BuildDescForRelation: USAGE
 		// on each result column type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, typeName); err != nil {
+		if err := o.checkTypeFor(s.Temporary, typeName); err != nil {
 			return err
 		}
 		colName := sc.Name
@@ -18339,11 +18415,11 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
 	for _, a := range s.Args {
-		if err := checkTypeUsage(o.ctx, a.Type.Name); err != nil {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
 			return err
 		}
 	}
-	if err := checkTypeUsage(o.ctx, s.ReturnType.Name); err != nil {
+	if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.ReturnType.Name); err != nil {
 		return err
 	}
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
@@ -19137,7 +19213,13 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	// SET SCHEMA: move the routine to a new schema. M0097-0150.
 	if s.NewSchema != "" {
+		if err := refuseTempMove(s.NewSchema); err != nil {
+			return err
+		}
 		for _, r := range routines {
+			if err := refuseTempMove(r.Schema); err != nil {
+				return err
+			}
 			oid := r.OID
 			if err := rs.SetSchema(r, s.NewSchema); err != nil {
 				if errors.Is(err, catalog.ErrRoutineNameConflict) {
@@ -19202,6 +19284,11 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	for _, a := range s.Args {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
+			return err
+		}
+	}
 	// interpret_function_parameter_list serves CREATE PROCEDURE too.
 	// M0110-0001e2d.
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, nil); err != nil {
@@ -20087,7 +20174,7 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 // Mirrors to DBOid=5 (postgres db) so the seqScan (which reads from the
 // session's DBOID) finds the row. M0097-0022 (enum → pg_type parity).
 func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if et.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// With the auto-generated array type (`_name`) so a `mood[]` column's
@@ -20218,7 +20305,7 @@ func syncCompositeTypeToCatalogHeap(ctx *Context, ct *catalog.CompositeType) {
 // before the old rows were stamped, so the array keeps its name
 // (M0149-0001h1a36).
 func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType, prevBase, prevArray string) {
-	if ct == nil || !catalogHeapSyncAvailable(ctx) {
+	if ct == nil || ct.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForComposite(ct), buildUserPGTypeRowForCompositeArray(ct), false, prevBase, prevArray); err != nil {
@@ -20278,7 +20365,7 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 // syncEnumTypeToCatalogHeap. pg_dump's getTypes reads pg_type to discover the
 // domain and dumpDomain re-renders it via typbasetype/typtypmod. DU-002 slice 90.
 func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if d.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// With the auto-generated array type (`_name`) so a `d[]` column's
@@ -20302,7 +20389,7 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 // for a registered range type without a heap write — pg_range/pg_opclass are
 // not heap-backed like pg_type). DU-002 (M0110-0001).
 func syncRangeTypeToCatalogHeap(ctx *Context, rt *catalog.RangeType) {
-	if !catalogHeapSyncAvailable(ctx) {
+	if rt.TempOwner != "" || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
 	// The range and the multirange each with its array, named by
@@ -21403,6 +21490,11 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
 			return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
 		}
+		if !tbl.Temp {
+			if err := o.refuseTempFunction("trigger", tbl.Schema, parser.ObjectName{Schema: fn.Schema, Name: fn.Name}); err != nil {
+				return err
+			}
+		}
 		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
 	}
 	if slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
@@ -22315,6 +22407,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		name := sc.Name
 		if i < len(s.ColumnAliases) {
 			name = s.ColumnAliases[i]
+		}
+		if err := o.checkTypeFor(temp, sc.Type.Name); err != nil {
+			return err
 		}
 		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
 	}
@@ -23254,7 +23349,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// retired).
 			var aggOID uint32
 			signatureMatches := false
-			if agg, found := im.LookupUserAggregateByName(aggName.Name); found {
+			if agg, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(aggName)); found {
 				aggOID = agg.OID
 				// root-0031: the registry is keyed by NAME only, so a bare name
 				// match used to drop whatever was registered no matter what
@@ -23267,7 +23362,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				// does-not-exist path built below.
 				signatureMatches = dropAggregateSignatureMatches(s.ArgTypes, agg.ArgTypes)
 			}
-			if signatureMatches && im.DropUserAggregate(aggName.Name) {
+			if signatureMatches && im.DropUserAggregate(catalog.AggregateLookupName(aggName)) {
 				if aggOID != 0 {
 					deleteAggregateCatalogRows(o.ctx, aggOID)
 				}
@@ -23857,6 +23952,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 		return t, "", nil
 	}
 	name := strings.ToLower(t.Name)
+	schema = im.RealSchemaName(schema)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
 	// finds this domain and not a same-named one elsewhere (M0110-0001e2b).
@@ -23866,7 +23962,9 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	var d *catalog.Domain
 	if schema != "" {
 		d, _ = im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
-	} else if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
+	} else if cand, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists && cand.TempOwner != "" {
+		d = cand
+	} else if exists {
 		for _, sch := range append([]string{"pg_catalog"}, searchPathSchemas(ctx)...) {
 			if cand, ok := im.LookupDomain(sch+"."+name, ctx.CurrentDatabaseOid); ok {
 				d = cand
@@ -23966,9 +24064,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 		dbOid = catalog.DefaultDBOid
 	}
 	name = strings.ToLower(name)
+	if d, ok := im.LookupDomain(name, dbOid); ok && d.TempOwner != "" {
+		return d // of this session, before all others
+	}
 	var cands []*catalog.Domain
 	for _, d := range im.AllDomains() {
-		if d.DBOid == dbOid && strings.EqualFold(d.Name, name) {
+		if d.DBOid == dbOid && d.TempOwner == "" && strings.EqualFold(d.Name, name) {
 			cands = append(cands, d)
 		}
 	}
@@ -24303,11 +24404,14 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if t == "" {
 					continue
 				}
-				if err := checkTypeUsage(o.ctx, t); err != nil {
+				if err := o.checkTypeFor(isTempSchemaName(schema), t); err != nil {
 					return err
 				}
 			}
 			if err := checkSupportFunctionExecute(o.ctx, s.OpFuncName); err != nil {
+				return err
+			}
+			if err := o.refuseTempFunction("operator", schema, s.OpFuncName); err != nil {
 				return err
 			}
 			var args []uint32
@@ -24495,6 +24599,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// ArgTypes carries [source, target]; CastContext/CastMethod carry
 		// castcontext/castmethod. DU-002 slice 395.
 		if len(s.ArgTypes) == 2 {
+			if err := o.refuseTempCast(im, s); err != nil {
+				return err
+			}
 			var funcOID uint32
 			var routine *catalog.Routine
 			if s.CastMethod == "f" {
@@ -26475,7 +26582,7 @@ func dropCompatCanonicalType(typeName string) string {
 func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// DefineAggregate: USAGE on the argument type (M0148-0001j3).
 	if s.HasBaseType {
-		if err := checkTypeUsage(o.ctx, s.BaseType); err != nil {
+		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.BaseType); err != nil {
 			return err
 		}
 	}
@@ -26493,7 +26600,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 		found := knownBuiltinAggFinalFuncs[ffLower]
 		if !found {
 			if rs := routineRegistry(o.ctx); rs != nil {
-				if candidates := rs.LookupByName(parser.ObjectName{Name: s.FinalFunc}); len(candidates) > 0 {
+				if candidates := rs.LookupByName(parseRoutineName(s.FinalFunc)); len(candidates) > 0 {
 					found = true
 				}
 			}
@@ -26506,7 +26613,12 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	}
 	// AggregateCreate: EXECUTE on every component function (lookup_agg_function).
 	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
-		if err := checkSupportFunctionExecute(o.ctx, parser.ObjectName{Name: fn}); err != nil {
+		if err := checkSupportFunctionExecute(o.ctx, parseRoutineName(fn)); err != nil {
+			return err
+		}
+	}
+	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
+		if err := o.refuseTempFunction("aggregate", s.Name.Schema, parseRoutineName(fn)); err != nil {
 			return err
 		}
 	}
@@ -26532,7 +26644,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	if s.CombineFunc != "" {
 		agg.CombineFuncStrict = true
 		if rs := routineRegistry(o.ctx); rs != nil {
-			if candidates := rs.LookupByName(parser.ObjectName{Name: s.CombineFunc}); len(candidates) > 0 {
+			if candidates := rs.LookupByName(parseRoutineName(s.CombineFunc)); len(candidates) > 0 {
 				agg.CombineFuncStrict = candidates[0].Strict
 			}
 		}
@@ -26540,7 +26652,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// Check if the sfunc is STRICT by looking it up in the routine registry.
 	// A strict sfunc skips NULL inputs (the aggregate state is unchanged on NULL rows). M0097-0035.
 	if rs := routineRegistry(o.ctx); rs != nil && s.SFunc != "" {
-		sfuncName := parser.ObjectName{Name: s.SFunc}
+		sfuncName := parseRoutineName(s.SFunc)
 		if candidates := rs.LookupByName(sfuncName); len(candidates) > 0 {
 			agg.SFuncStrict = candidates[0].Strict
 		}
@@ -26560,7 +26672,7 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	agg.NamespaceOID = nsOID
 	agg.Owner = o.currentDDLOwnerOID()
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		if old, found := im.LookupUserAggregateByName(agg.Name); found {
+		if old, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
 			agg.Owner = old.Owner // a replaced one keeps its owner
 		}
 	}
@@ -26601,8 +26713,8 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 	if !ok {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE RENAME requires InMemory catalog"}
 	}
-	oldName := s.OldName.Name
-	newName := s.NewName
+	oldName := catalog.AggregateLookupName(s.OldName)
+	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
 	if old, ok := im.LookupUserAggregateByName(oldName); ok {
 		if other, taken := im.LookupUserAggregateByName(newName); taken {
 			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
@@ -26612,9 +26724,9 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
 		}
 	}
-	if !im.RenameUserAggregate(oldName, newName) {
+	if !im.RenameUserAggregate(oldName, s.NewName) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", oldName)}
+			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
 	}
 	// B2.2 slice 2: the rename is a canonical pg_proc heap UPDATE of the
 	// aggregate's prokind='a' row (kind 47 retired).
@@ -26633,7 +26745,7 @@ func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error
 	if !ok {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
 	}
-	name := s.Name.Name
+	name := catalog.AggregateLookupName(s.Name)
 	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 	if !strings.EqualFold(s.NewOwner, "current_user") {
 		oid, found := im.RoleOID(s.NewOwner)
@@ -27119,7 +27231,19 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
-			rt, err := cat.RegisterRangeType(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, o.ctx.CurrentDatabaseOid)
+			// Resolve the type's schema to a namespace OID so pg_type
+			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
+			// schema-with-public-fallback resolution). M0119-0006 (deferral
+			// ledger row 1355).
+			schema := s.Schema
+			if schema == "" {
+				schema = "public"
+			}
+			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if nsOID == 0 {
+				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			}
+			rt, err := cat.RegisterRangeTypeIn(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, nsOID, o.ctx.CurrentDatabaseOid)
 			if err != nil {
 				// RegisterRangeType reports option-resolution failures (missing
 				// default/named opclass, datatype mismatch, unsupported/missing
@@ -27133,19 +27257,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
 			}
 			rt.Owner = o.currentDDLOwnerOID()
-			// Resolve the type's schema to a namespace OID so pg_type
-			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
-			// schema-with-public-fallback resolution). M0119-0006 (deferral
-			// ledger row 1355).
-			schema := s.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if nsOID == 0 {
-				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			}
-			rt.NamespaceOID = nsOID
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err
 			}
@@ -27167,7 +27278,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				}
 				// DefineCompositeType → BuildDescForRelation: USAGE on each
 				// attribute type (M0148-0001j3).
-				if err := checkTypeUsage(o.ctx, f.ColType); err != nil {
+				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
 					return err
 				}
 			}
@@ -27192,7 +27303,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && len(old.Fields) > 0 && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
-			ct := cat.RegisterCompositeTypeWithFields(s.Name, fields, o.ctx.CurrentDatabaseOid)
+			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
 			ct.NamespaceOID = nsOID
 			// Write pg_type heap rows (typtype='c' + its `_name` array) so the
@@ -27225,23 +27336,20 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 						Message: fmt.Sprintf("type %q already exists", s.Name)}
 				}
 			}
-			cat.RegisterCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-			if ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); ct != nil {
-				ct.Owner = o.currentDDLOwnerOID()
-				// Resolve the type's schema to a namespace OID so pg_type
-				// typnamespace is recorded faithfully (mirrors
-				// execCreateAggregate's schema-with-public-fallback resolution).
-				// M0119-0006 (deferral ledger row 1355).
-				schema := s.Schema
-				if schema == "" {
-					schema = "public"
-				}
-				nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if nsOID == 0 {
-					nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				}
-				ct.NamespaceOID = nsOID
+			// Resolve the type's schema to a namespace OID so pg_type
+			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
+			// schema-with-public-fallback resolution). M0119-0006 (deferral
+			// ledger row 1355).
+			schema := s.Schema
+			if schema == "" {
+				schema = "public"
 			}
+			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if nsOID == 0 {
+				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			}
+			ct := cat.RegisterBaseTypeIn(s.Name, nsOID, o.ctx.CurrentDatabaseOid)
+			ct.Owner, ct.NamespaceOID = o.currentDDLOwnerOID(), nsOID
 		}
 		return nil
 	}
@@ -27375,7 +27483,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 		}
 		// ATExecAddColumn: USAGE on the attribute type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.AddAttrType); err != nil {
+		if err := o.checkTypeFor(ct.TempOwner != "", s.AddAttrType); err != nil {
 			return err
 		}
 		if strings.EqualFold(s.AddAttrType, "unknown") {
@@ -27389,7 +27497,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// implicit pg_class relation + its pg_attribute field rows) before the
 		// re-sync re-writes them, mirroring execDropType's composite branch.
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -27422,7 +27530,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		copy(newFields, ct.Fields)
 		newFields[idx].Name = s.RenameAttrNew
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -27458,7 +27566,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		newFields = append(newFields, ct.Fields[:idx]...)
 		newFields = append(newFields, ct.Fields[idx+1:]...)
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -27487,7 +27595,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				Message: fmt.Sprintf("column %q of relation %q does not exist", s.AlterAttrName, s.Name)}
 		}
 		// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-		if err := checkTypeUsage(o.ctx, s.AlterAttrType); err != nil {
+		if err := o.checkTypeFor(ct.TempOwner != "", s.AlterAttrType); err != nil {
 			return err
 		}
 		if strings.EqualFold(s.AlterAttrType, "unknown") {
@@ -27502,7 +27610,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// present (DU-002 slice 259), else reset to the new type's default (empty).
 		newFields[idx].Collation = s.AlterAttrCollation
 		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
+		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
@@ -27546,6 +27654,11 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if s.RenameTo != "" {
 		if err := checkRenamedTypeName(o.ctx, "", s.RenameTo); err != nil {
 			return err
+		}
+		if o.isTempType(cat, s.Name) {
+			if err := o.refuseTempTypeName("pg_temp", s.RenameTo); err != nil {
+				return err
+			}
 		}
 		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
 			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
@@ -27688,7 +27801,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		// ALTER TYPE … ADD / ALTER ATTRIBUTE … TYPE: USAGE on the attribute
 		// type (ATExecAddColumn / ATPrepAlterColumnType; M0148-0001j3).
 		if cmd.Kind == "add" || cmd.Kind == "alter" {
-			if err := checkTypeUsage(o.ctx, cmd.Type); err != nil {
+			if err := o.checkTypeFor(ct.TempOwner != "", cmd.Type); err != nil {
 				return err
 			}
 		}
@@ -27756,7 +27869,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 // rationale). Shared with DROP TYPE … CASCADE's attribute drop (M0148-0001j2).
 func (o *ddlOp) replaceCompositeFields(cat *catalog.InMemory, ct *catalog.CompositeType, fields []catalog.CompositeField) {
 	o.deleteCompositeCatalogRows(ct)
-	ct2 := cat.RegisterCompositeTypeWithFields(ct.Name, fields, o.ctx.CurrentDatabaseOid)
+	ct2 := cat.RegisterCompositeTypeIn(ct.Name, fields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
 	syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 }
 
@@ -27878,7 +27991,7 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 
 func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// DefineDomain: USAGE on the base type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, s.BaseType); err != nil {
+	if err := o.checkTypeFor(isTempSchemaName(s.Schema), s.BaseType); err != nil {
 		return err
 	}
 	if e := s.NullClauseError; e != nil { // M0110-0001e
@@ -28044,6 +28157,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 	}
 	switch s.Action {
 	case "rename":
+		if o.isTempType(cat, name) {
+			if err := o.refuseTempTypeName("pg_temp", s.NewName); err != nil {
+				return err
+			}
+		}
 		if err := checkRenamedTypeName(o.ctx, s.Schema, s.NewName); err != nil {
 			return err
 		}
@@ -29042,7 +29160,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	oldCatalogType := tbl.Columns[colIdx].Type
 	// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, act.NewType.Name); err != nil {
+	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
 		return err
 	}
 	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
