@@ -316,8 +316,8 @@ data directories of older versions (P14-22 and the like come last).
 
 ## Wave 3 — plans and lists
 
-- [ ] P14-11 System columns (§11)
-- [ ] P14-12 Column names exact, then aliases, CTEs, windows (§5.2, 5.3)
+- [x] P14-11 System columns (§11)
+- [x] P14-12 Column names exact, then aliases, CTEs, windows (§5.2, 5.3)
 - [ ] P14-13 Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7)
 - [x] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
 - [x] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
