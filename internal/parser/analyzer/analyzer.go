@@ -1753,6 +1753,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if x.Operator != nil {
 			return catalog.Type{Name: "unknown"}, nil // the planner looks it up
 		}
+		if cat := scopeCatalog(ctx); cat != nil && len(cat.UserAggregatesNamed(x.Name)) > 0 {
+			return catalog.Type{Name: "unknown"}, nil // likewise, by the argument types
+		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
 		case "count":

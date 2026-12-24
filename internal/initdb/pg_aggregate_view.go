@@ -66,14 +66,14 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 		OID:     catalog.AggregateRelationId,
 		Virtual: true,
 	}
-	tbl.SetRowsFor(cat, func(cat *catalog.InMemory, _ uint32) [][]string {
+	tbl.SetRowsFor(cat, func(cat *catalog.InMemory, dbOid uint32) [][]string {
 		// review/260831 IN-4: the 161 BKI rows are constant — they used to be
 		// rebuilt (and re-formatted into strings) on EVERY query against pg_aggregate. They are built once here
 		// and the live CREATE AGGREGATE rows appended per call.
 		bkiRows := pgAggregateBKIRows()
 		rows := make([][]string, 0, len(bkiRows)+16)
 		rows = append(rows, bkiRows...)
-		for _, agg := range cat.ListUserAggregates() {
+		for _, agg := range cat.ListUserAggregates(dbOid) {
 			text := func(s *string) string {
 				if s == nil {
 					return catalog.VirtualNull
