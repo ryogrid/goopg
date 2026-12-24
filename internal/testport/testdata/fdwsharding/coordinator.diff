@@ -866,14 +866,10 @@
    Remote SQL: SELECT v FROM public.tkey WHERE ((k = 'key 7'))
 #### 147 output,prune
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM ukey WHERE k = md5('7')::uuid;
--Foreign Scan on public.ukey_1 ukey
+ Foreign Scan on public.ukey_1 ukey
 -  Output: ukey.v
--  Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
-+Append
-+  Subplans Removed: 2
-+  ->  Foreign Scan on public.ukey_1
-+        Output: ukey_1.v
-+        Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
++  Output: v
+   Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
 #### 149 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM pair WHERE a = 3 AND b = 13;
  Foreign Scan on public.pair_1 pair
@@ -2138,65 +2134,53 @@
  s3 < COMMIT TRANSACTION
 #### 184 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), sum(v + w) FROM ra JOIN rc USING (a);
--Finalize Aggregate
-+Aggregate
+ Finalize Aggregate
    Output: count(*), sum((ra.v + rc.w))
--  ->  Append
--        ->  Partial Aggregate
--              Output: PARTIAL count(*), PARTIAL sum((ra.v + rc.w))
--              ->  Merge Join
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL count(*), PARTIAL sum((ra.v + rc.w))
+               ->  Merge Join
 -                    Output: ra.v, rc.w
--                    Merge Cond: (ra.a = rc.a)
--                    ->  Sort
++                    Output: ra.a, ra.v, rc.a, rc.w
+                     Merge Cond: (ra.a = rc.a)
+                     ->  Sort
 -                          Output: ra.v, ra.a
--                          Sort Key: ra.a
--                          ->  Foreign Scan on public.ra_1 ra
++                          Output: ra.a, ra.v
+                           Sort Key: ra.a
+                           ->  Foreign Scan on public.ra_1 ra
 -                                Output: ra.v, ra.a
--                                Remote SQL: SELECT a, v FROM public.ra_1
--                    ->  Sort
++                                Output: ra.a, ra.v
+                                 Remote SQL: SELECT a, v FROM public.ra_1
+                     ->  Sort
 -                          Output: rc.w, rc.a
--                          Sort Key: rc.a
--                          ->  Foreign Scan on public.rc_1 rc
++                          Output: rc.a, rc.w
+                           Sort Key: rc.a
+                           ->  Foreign Scan on public.rc_1 rc
 -                                Output: rc.w, rc.a
--                                Remote SQL: SELECT a, w FROM public.rc_1
--        ->  Partial Aggregate
--              Output: PARTIAL count(*), PARTIAL sum((ra_1.v + rc_1.w))
--              ->  Merge Join
++                                Output: rc.a, rc.w
+                                 Remote SQL: SELECT a, w FROM public.rc_1
+         ->  Partial Aggregate
+               Output: PARTIAL count(*), PARTIAL sum((ra_1.v + rc_1.w))
+               ->  Merge Join
 -                    Output: ra_1.v, rc_1.w
--                    Merge Cond: (ra_1.a = rc_1.a)
--                    ->  Sort
++                    Output: ra_1.a, ra_1.v, rc_1.a, rc_1.w
+                     Merge Cond: (ra_1.a = rc_1.a)
+                     ->  Sort
 -                          Output: ra_1.v, ra_1.a
--                          Sort Key: ra_1.a
--                          ->  Foreign Scan on public.ra_2 ra_1
++                          Output: ra_1.a, ra_1.v
+                           Sort Key: ra_1.a
+                           ->  Foreign Scan on public.ra_2 ra_1
 -                                Output: ra_1.v, ra_1.a
--                                Remote SQL: SELECT a, v FROM public.ra_2
--                    ->  Sort
++                                Output: ra_1.a, ra_1.v
+                                 Remote SQL: SELECT a, v FROM public.ra_2
+                     ->  Sort
 -                          Output: rc_1.w, rc_1.a
--                          Sort Key: rc_1.a
--                          ->  Foreign Scan on public.rc_2 rc_1
--                                Output: rc_1.w, rc_1.a
--                                Remote SQL: SELECT a, w FROM public.rc_2
-+  ->  Hash Join
-+        Output: ra.a, ra.v, ra.tableoid, rc.a, rc.w
-+        Hash Cond: (ra.a = rc.a)
-+        ->  Append
-+              ->  Foreign Scan on public.ra_1
-+                    Output: ra_1.a, ra_1.v
-+                    Remote SQL: SELECT a, v FROM public.ra_1
-+              ->  Foreign Scan on public.ra_2
-+                    Output: ra_2.a, ra_2.v
-+                    Remote SQL: SELECT a, v FROM public.ra_2
-+              ->  Foreign Scan on public.ra_3
-+                    Output: ra_3.a, ra_3.v
-+                    Remote SQL: SELECT a, v FROM public.ra_3
-+        ->  Hash
-+              ->  Append
-+                    ->  Foreign Scan on public.rc_1
 +                          Output: rc_1.a, rc_1.w
-+                          Remote SQL: SELECT a, w FROM public.rc_1
-+                    ->  Foreign Scan on public.rc_2
-+                          Output: rc_2.a, rc_2.w
-+                          Remote SQL: SELECT a, w FROM public.rc_2
+                           Sort Key: rc_1.a
+                           ->  Foreign Scan on public.rc_2 rc_1
+-                                Output: rc_1.w, rc_1.a
++                                Output: rc_1.a, rc_1.w
+                                 Remote SQL: SELECT a, w FROM public.rc_2
 #### 185 partitionwise
 # SELECT count(*), sum(v + w) FROM ra JOIN rc USING (a);
  200|39800
@@ -2204,46 +2188,28 @@
  s1 < prepare: DECLARE c1 CURSOR FOR SELECT a, v FROM public.ra_1
  s1 < bind: 
  s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT a, w FROM public.rc_1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_1
+ s1 < FETCH 100 FROM c1
+ s1 < prepare: DECLARE c2 CURSOR FOR SELECT a, w FROM public.rc_1
  s1 < bind: 
--s1 < FETCH 100 FROM c2
--s1 < FETCH 100 FROM c2
+ s1 < FETCH 100 FROM c2
+ s1 < FETCH 100 FROM c2
 -s1 < CLOSE c2
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
-+s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
++s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, w FROM public.rc_2
+ s2 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_2
  s2 < bind: 
--s2 < FETCH 100 FROM c3
--s2 < FETCH 100 FROM c3
--s2 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_2
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT a, v FROM public.ra_2
+ s2 < FETCH 100 FROM c3
+ s2 < FETCH 100 FROM c3
+ s2 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_2
  s2 < bind: 
--s2 < FETCH 100 FROM c4
--s2 < FETCH 100 FROM c4
+ s2 < FETCH 100 FROM c4
+ s2 < FETCH 100 FROM c4
 -s2 < CLOSE c4
--s2 < CLOSE c3
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
+ s2 < CLOSE c3
++s2 < CLOSE c4
  s2 < COMMIT TRANSACTION
-+s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_3
-+s3 < bind: 
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
-+s3 < COMMIT TRANSACTION
 #### 186 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), sum(v), sum(w) FROM ra LEFT JOIN rc USING (a);
  Aggregate
@@ -3331,14 +3297,10 @@
    Remote SQL: SELECT v FROM public.tkey WHERE ((k = 'key 7'))
 #### 255 output,prune
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM ukey WHERE k = md5('7')::uuid;
--Foreign Scan on public.ukey_1 ukey
+ Foreign Scan on public.ukey_1 ukey
 -  Output: ukey.v
--  Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
-+Append
-+  Subplans Removed: 2
-+  ->  Foreign Scan on public.ukey_1
-+        Output: ukey_1.v
-+        Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
++  Output: v
+   Remote SQL: SELECT v FROM public.ukey WHERE ((k = '8f14e45f-ceea-167a-5a36-dedd4bea2543'))
 #### 257 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT v FROM pair WHERE a = 3 AND b = 13;
  Foreign Scan on public.pair_1 pair
@@ -4312,57 +4274,41 @@
  s3 < COMMIT TRANSACTION
 #### 292 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), sum(v + w) FROM ra JOIN rc USING (a);
--Finalize Aggregate
-+Aggregate
+ Finalize Aggregate
    Output: count(*), sum((ra.v + rc.w))
--  ->  Append
--        ->  Partial Aggregate
--              Output: PARTIAL count(*), PARTIAL sum((ra.v + rc.w))
--              ->  Hash Join
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL count(*), PARTIAL sum((ra.v + rc.w))
+               ->  Hash Join
 -                    Output: ra.v, rc.w
--                    Hash Cond: (ra.a = rc.a)
--                    ->  Foreign Scan on public.ra_1 ra
++                    Output: ra.a, ra.v, tableoid, rc.a, rc.w
+                     Hash Cond: (ra.a = rc.a)
+                     ->  Foreign Scan on public.ra_1 ra
 -                          Output: ra.v, ra.a
--                          Remote SQL: SELECT a, v FROM public.ra_1
--                    ->  Hash
++                          Output: ra.a, ra.v
+                           Remote SQL: SELECT a, v FROM public.ra_1
+                     ->  Hash
 -                          Output: rc.w, rc.a
--                          ->  Foreign Scan on public.rc_1 rc
+                           ->  Foreign Scan on public.rc_1 rc
 -                                Output: rc.w, rc.a
--                                Remote SQL: SELECT a, w FROM public.rc_1
--        ->  Partial Aggregate
--              Output: PARTIAL count(*), PARTIAL sum((ra_1.v + rc_1.w))
--              ->  Hash Join
++                                Output: rc.a, rc.w
+                                 Remote SQL: SELECT a, w FROM public.rc_1
+         ->  Partial Aggregate
+               Output: PARTIAL count(*), PARTIAL sum((ra_1.v + rc_1.w))
+               ->  Hash Join
 -                    Output: ra_1.v, rc_1.w
--                    Hash Cond: (ra_1.a = rc_1.a)
--                    ->  Foreign Scan on public.ra_2 ra_1
++                    Output: ra_1.a, ra_1.v, tableoid, rc_1.a, rc_1.w
+                     Hash Cond: (ra_1.a = rc_1.a)
+                     ->  Foreign Scan on public.ra_2 ra_1
 -                          Output: ra_1.v, ra_1.a
--                          Remote SQL: SELECT a, v FROM public.ra_2
--                    ->  Hash
++                          Output: ra_1.a, ra_1.v
+                           Remote SQL: SELECT a, v FROM public.ra_2
+                     ->  Hash
 -                          Output: rc_1.w, rc_1.a
--                          ->  Foreign Scan on public.rc_2 rc_1
+                           ->  Foreign Scan on public.rc_2 rc_1
 -                                Output: rc_1.w, rc_1.a
--                                Remote SQL: SELECT a, w FROM public.rc_2
-+  ->  Hash Join
-+        Output: ra.a, ra.v, ra.tableoid, rc.a, rc.w
-+        Hash Cond: (ra.a = rc.a)
-+        ->  Append
-+              ->  Foreign Scan on public.ra_1
-+                    Output: ra_1.a, ra_1.v
-+                    Remote SQL: SELECT a, v FROM public.ra_1
-+              ->  Foreign Scan on public.ra_2
-+                    Output: ra_2.a, ra_2.v
-+                    Remote SQL: SELECT a, v FROM public.ra_2
-+              ->  Foreign Scan on public.ra_3
-+                    Output: ra_3.a, ra_3.v
-+                    Remote SQL: SELECT a, v FROM public.ra_3
-+        ->  Hash
-+              ->  Append
-+                    ->  Foreign Scan on public.rc_1
-+                          Output: rc_1.a, rc_1.w
-+                          Remote SQL: SELECT a, w FROM public.rc_1
-+                    ->  Foreign Scan on public.rc_2
-+                          Output: rc_2.a, rc_2.w
-+                          Remote SQL: SELECT a, w FROM public.rc_2
++                                Output: rc_1.a, rc_1.w
+                                 Remote SQL: SELECT a, w FROM public.rc_2
 #### 293 partitionwise
 # SELECT count(*), sum(v + w) FROM ra JOIN rc USING (a);
  200|39800
@@ -4370,45 +4316,28 @@
  s1 < prepare: DECLARE c1 CURSOR FOR SELECT a, v FROM public.ra_1
  s1 < bind: 
  s1 < FETCH 100 FROM c1
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT a, w FROM public.rc_1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_1
+ s1 < prepare: DECLARE c2 CURSOR FOR SELECT a, w FROM public.rc_1
  s1 < bind: 
--s1 < FETCH 100 FROM c2
--s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
+ s1 < FETCH 100 FROM c2
+ s1 < FETCH 100 FROM c2
++s1 < CLOSE c2
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
 -s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, w FROM public.rc_2
+ s2 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_2
  s2 < bind: 
--s2 < FETCH 100 FROM c3
--s2 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_2
-+s2 < FETCH 100 FROM c5
-+s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT a, v FROM public.ra_2
+ s2 < FETCH 100 FROM c3
+ s2 < prepare: DECLARE c4 CURSOR FOR SELECT a, w FROM public.rc_2
  s2 < bind: 
--s2 < FETCH 100 FROM c4
--s2 < FETCH 100 FROM c4
--s2 < FETCH 100 FROM c3
--s2 < CLOSE c3
+ s2 < FETCH 100 FROM c4
+ s2 < FETCH 100 FROM c4
++s2 < CLOSE c4
+ s2 < FETCH 100 FROM c3
+ s2 < CLOSE c3
 -s2 < CLOSE c4
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
-+s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT a, v FROM public.ra_3
-+s3 < bind: 
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
-+s3 < COMMIT TRANSACTION
 #### 294 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), sum(v), sum(w) FROM ra LEFT JOIN rc USING (a);
  Aggregate

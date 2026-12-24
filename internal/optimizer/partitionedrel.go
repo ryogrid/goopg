@@ -50,6 +50,7 @@ type relMember struct {
 type placeTable struct {
 	table *catalog.Table
 	rows  int64 // rel->tuples, guessed if the table was never analyzed
+	left  int64 // rel->rows
 	below map[int16]subproblemBaseVar
 }
 
@@ -264,7 +265,7 @@ func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 		if m == nil {
 			return nil
 		}
-		m.tables = map[int]placeTable{b.i: {table: tbl, rows: childScanRows(m.rel.baseLeaf, tbl)}}
+		m.tables = map[int]placeTable{b.i: {table: tbl, rows: childScanRows(m.rel.baseLeaf, tbl), left: int64(m.rel.Rows)}}
 		m.foreign = foreignPartOf(m.rel)
 		if m.foreign != nil && len(m.foreign.rel.foreign.rowCopies()) > 0 {
 			return nil // the row mark needs the whole row, see consider_partitionwise_join
@@ -302,7 +303,7 @@ func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 	}
 	s.addMemberAppends(&rel, part.parents, rels, fills)
 	setCheapest(&rel)
-	return &relMember{rel: &rel, tables: map[int]placeTable{b.i: {table: tbl, rows: tuples}}}
+	return &relMember{rel: &rel, tables: map[int]placeTable{b.i: {table: tbl, rows: tuples, left: int64(rows)}}}
 }
 
 // asItem is the partitioning of whole, which a join search of its own has made, for
@@ -646,7 +647,7 @@ func (s *searchCtx) forMembers(tables map[int]placeTable, clauses []*restrictInf
 		if len(t.table.PartitionKey) > 0 {
 			info.statsTable, info.appendrel = inheritedStats(t.table), true
 		}
-		info.baseRows = t.rows
+		info.baseRows, info.filteredRows = t.rows, t.left
 	}
 	own.builder = newJoinRelBuilder(&own, s.cat)
 	if s.memberClauses == nil {

@@ -1173,45 +1173,31 @@
 #### 757 output,columns
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10;  -- can't be pushed down, view owner not current user
--                              QUERY PLAN                              
------------------------------------------------------------------------
-+                                           QUERY PLAN                                            
-+-------------------------------------------------------------------------------------------------
+                               QUERY PLAN                              
+ ----------------------------------------------------------------------
   Limit
 -   Output: ft4.c1, t2.c2, t2.c1
--   ->  Sort
++   Output: c1, c2, t2.c1, t2.c2
+    ->  Sort
 -         Output: ft4.c1, t2.c2, t2.c1
-+   Output: c1, c2, c3, t2.c1, t2.c2, t2.c3
-+   ->  Incremental Sort
-+         Output: c1, c2, c3, t2.c1, t2.c2, t2.c3
++         Output: c1, c2, t2.c1, t2.c2
           Sort Key: ft4.c1, t2.c1
--         ->  Hash Left Join
+          ->  Hash Left Join
 -               Output: ft4.c1, t2.c2, t2.c1
--               Hash Cond: (ft4.c1 = t2.c1)
--               ->  Foreign Scan on public.ft4
--                     Output: ft4.c1, ft4.c2, ft4.c3
++               Output: c1, c2, c3, t2.c1, t2.c2
+                Hash Cond: (ft4.c1 = t2.c1)
+                ->  Foreign Scan on public.ft4
+                      Output: ft4.c1, ft4.c2, ft4.c3
 -                     Remote SQL: SELECT c1 FROM "S 1"."T 3"
--               ->  Hash
++                     Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+                ->  Hash
 -                     Output: t2.c2, t2.c1
-+         Presorted Key: ft4.c1
-+         ->  Merge Left Join
-+               Output: c1, c2, t2.c1, t2.c2
-+               Merge Cond: (ft4.c1 = t2.c1)
-+               ->  Sort
-+                     Output: c1, c2
-+                     Sort Key: ft4.c1
-+                     ->  Foreign Scan on public.ft4
-+                           Output: ft4.c1, ft4.c2, ft4.c3
-+                           Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
-+               ->  Materialize
-+                     Output: t2.c1, t2.c2, t2.c3
                       ->  Foreign Scan on public.ft5 t2
 -                           Output: t2.c2, t2.c1
--                           Remote SQL: SELECT c1, c2 FROM "S 1"."T 4"
--(16 rows)
 +                           Output: t2.c1, t2.c2
-+                           Remote SQL: SELECT c1, c2 FROM "S 1"."T 4" ORDER BY c1 ASC NULLS LAST
-+(20 rows)
+                            Remote SQL: SELECT c1, c2 FROM "S 1"."T 4"
+-(16 rows)
++(15 rows)
 #### 761 output,rtindex,columns
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10;  -- can be pushed down

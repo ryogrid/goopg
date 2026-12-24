@@ -186,6 +186,8 @@ type pruneState struct {
 	rels []*partitionedRel
 	// keep is what the planner found in a first pass.
 	keep map[prunedScan]partitionSet
+	// only has the tables that are scanned as their one partition, by its OID.
+	only map[uint32]*catalog.Table
 	// dropped is the number of range table entries of pruned partitions.
 	dropped int
 	// excluded is the number of tables that the second pass does not see, though
@@ -242,6 +244,11 @@ func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []
 	}
 	if len(leaves) > 1 {
 		st.prune.rels = append(st.prune.rels, rel)
+	} else if len(leaves) == 1 && len(tbl.PartitionKey) > 0 {
+		if st.prune.only == nil {
+			st.prune.only = map[uint32]*catalog.Table{}
+		}
+		st.prune.only[leaves[0].OID] = tbl
 	}
 	return leaves, rel
 }
@@ -431,24 +438,14 @@ func prunePlan(root Node, cat catalog.Catalog) Node {
 	return walk(root)
 }
 
-// onlyPartitionOf is the partitioned table of which pruning has left only the
-// partition leaf, nil if leaf is a table of the query itself.
+// onlyPartitionOf is the partitioned table that is scanned as leaf, its only
+// partition or the only one that pruning has left.
 func onlyPartitionOf(cat catalog.Catalog, leaf *catalog.Table) *catalog.Table {
 	st := planStateOf(cat)
 	if st == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil
 	}
-	for scan, left := range st.prune.keep {
-		if len(left) != 1 || !left[leaf.OID] {
-			continue
-		}
-		for t := leaf; t != nil; {
-			if t = partitionParentOf(cat, t); t != nil && t.OID == scan.table {
-				return t
-			}
-		}
-	}
-	return nil
+	return st.prune.only[leaf.OID]
 }
 
 // visiblePartitions are the direct partitions of parent, described by desc.
