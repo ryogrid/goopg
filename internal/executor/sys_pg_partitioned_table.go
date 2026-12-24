@@ -64,7 +64,7 @@ func partitionedTableRowOf(im *catalog.InMemory, tbl *catalog.Table) partitioned
 			continue
 		}
 		for _, c := range tbl.Columns {
-			if !c.Dropped && strings.EqualFold(c.Name, tbl.PartitionKey[i]) {
+			if !c.Dropped && c.Name == tbl.PartitionKey[i] {
 				r.attnums[i] = int16(c.Ordinal + 1)
 				break
 			}

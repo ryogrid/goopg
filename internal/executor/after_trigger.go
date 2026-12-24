@@ -105,7 +105,7 @@ func updateTargetColumns(cols []catalog.Column, sets ...[]optimizer.Expr) map[st
 	for _, set := range sets {
 		for i, e := range set {
 			if e != nil && i < len(cols) {
-				out[strings.ToLower(cols[i].Name)] = true
+				out[cols[i].Name] = true
 			}
 		}
 	}
@@ -120,7 +120,7 @@ func triggerColumnsMatch(trig *catalog.Trigger, event string, updCols map[string
 		return true
 	}
 	for _, c := range trig.UpdateColumns {
-		if updCols[strings.ToLower(c)] {
+		if updCols[c] {
 			return true
 		}
 	}

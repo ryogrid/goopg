@@ -64,7 +64,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// state). The M0107-0003 Phase C.3 mctx token-arena fast path was retired
 	// as fundamentally GC-unsafe — see docs/design/0107-0003d-token-pool-gc-safety.md
 	// — so we no longer acquire a throwaway KindExpr child just to pass it in.
-	stmts, isMove, err := parseWithMove(sql)
+	stmts, err := parser.Parse(sql)
 	if err != nil {
 		// M0054-0001: CREATE DATABASE / DROP DATABASE are intercepted
 		// here (the parser doesn't recognise CREATE DATABASE / ALTER
@@ -348,7 +348,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.PubSub = s.cfg.PubSub
+	ectx.PubSub = pubSubOf(s.cfg.PubSub, sess)
 	ectx.LockMgr = s.cfg.LockMgr
 	ectx.BackendID = backendID
 	ectx.LockEpoch = lockEpoch
@@ -476,6 +476,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// rejects it as well.
 	if own.open && len(stmts) == 1 {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmts[0])
 	}
 
 	// Update pg_stat_activity before dispatching.
@@ -667,7 +668,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
-							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
+							stmtCtx, _, cancel := statementContext(ctx, sess)
+							ectx.Ctx = stmtCtx
+							plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan)
+							ectx.Ctx = ctx
+							cancel()
+							if planErr != nil {
 								return s.writeQueryError(w, execErrCode(planErr), execErrMsg(planErr), execErrDetailFields(planErr)...)
 							}
 						}
@@ -758,30 +764,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				stmt = cs
 			}
 		}
-		// DECLARE ... CURSOR FOR select (M0097-0003).
-		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
-			if connTx != nil {
-				stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
-				ectx.Ctx = stmtCtx
-				err := s.declareCursor(ectx, connTx, dc, sql)
-				stmtCancel()
-				ectx.Ctx = commitCtx
-				if err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-				}
-			}
-			if err := w.WriteCommandComplete("DECLARE CURSOR"); err != nil {
-				return err
-			}
-			continue
-		}
 		// FETCH [ALL|n] [FROM|IN] cursor_name (M0097-0003 / M0097-0042).
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
 					stmtCtx, _, stmtCancel := statementContext(ctx, sess)
 					ectx.Ctx = stmtCtx
-					err := s.executeFetch(stmtCtx, w, ectx, cur, fs.Count, fs.Forward, isMove)
+					err := s.executeFetch(stmtCtx, w, ectx, cur, fs)
 					stmtCancel()
 					ectx.Ctx = ctx
 					if err != nil {
@@ -880,6 +869,22 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			stmtCtx = commitCtx
 		}
 		ectx.Ctx = stmtCtx
+
+		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
+			if connTx != nil {
+				err := s.declareCursor(ectx, connTx, dc, sql)
+				ectx.Ctx = commitCtx
+				if err != nil {
+					stmtCancel()
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+				}
+			}
+			stmtCancel()
+			if err := w.WriteCommandComplete("DECLARE CURSOR"); err != nil {
+				return err
+			}
+			continue
+		}
 
 		// COPY inside a multi-statement simple-query batch (psql `\;`).
 		// Intercept before the plan-cache / executeOneSimpleStmt path —
@@ -983,6 +988,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				next.SetOnCommitActions(bs.OnCommitActions())
 			}
 			ectx.Session = next
+			ectx.UseCommandIDs(next)
 			if err := own.beginNext(ectx); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
@@ -1441,14 +1447,10 @@ func partitionDetachPending(base catalog.Catalog) bool {
 	}
 }
 
-// inheritanceChangePending reports whether the base catalog currently has an
-// ALTER TABLE … {NO} INHERIT deferred to COMMIT by an in-progress explicit
-// transaction. When true the cross-session plan cache must be bypassed: a query
-// scanning the inheritance parent must re-plan against the current (pre-commit)
-// child set rather than reuse a plan cached across the inheritance change — the
-// same constraint partitionDetachPending imposes for concurrent detach. Returns
-// false for any catalog that does not expose the check. Design 0118-0080
-// (M0118-0008 alter-table-4).
+// inheritanceChangePending reports whether a transaction in progress has changed
+// what a table inherits from. A scan of the parent waits for its lock and must
+// then have a new plan, so the cross-session plan cache is not used meanwhile
+// (as for partitionDetachPending). Design 0118-0080 (alter-table-4).
 func inheritanceChangePending(base catalog.Catalog) bool {
 	type checker interface{ HasPendingInheritanceChange() bool }
 	type unwrapper interface{ Unwrap() catalog.Catalog }
@@ -1633,6 +1635,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_nestloop", &ps.EnableNestLoop)
 	readBool("enable_memoize", &ps.EnableMemoize)
 	readBool("enable_partitionwise_join", &ps.EnablePartitionwiseJoin)
+	readBool("enable_partitionwise_aggregate", &ps.EnablePartitionwiseAggregate)
 	readBool("enable_partition_pruning", &ps.EnablePartitionPruning)
 	if eff, ok := get("constraint_exclusion"); ok {
 		ps.ConstraintExclusion = optimizer.ConstraintExclusionNamed(eff)
@@ -1777,6 +1780,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		float(ps.GeqoSeed),
 		bit(ps.EnableMemoize),
 		bit(ps.EnablePartitionwiseJoin),
+		bit(ps.EnablePartitionwiseAggregate),
 		bit(ps.EnablePartitionPruning),
 		strconv.Itoa(int(ps.ConstraintExclusion)),
 		bit(ps.EnableAsyncAppend),
@@ -1857,6 +1861,14 @@ func catalogOf(cat catalog.Catalog, id interface{ UniqueID() uint64 }) catalog.C
 	return im.ForSession("s" + strconv.FormatUint(id.UniqueID(), 10))
 }
 
+// pubSubOf is catalogOf for the publications.
+func pubSubOf(ps *catalog.PubSub, sess *misc.SessionRegistry) *catalog.PubSub {
+	if sess == nil || sess.UniqueID() == 0 {
+		return ps
+	}
+	return ps.ForSession("s" + strconv.FormatUint(sess.UniqueID(), 10))
+}
+
 func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
 	if sess == nil {
 		return s.cfg.Catalog
@@ -1865,14 +1877,15 @@ func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
 }
 
 // tempFingerprint tells the cached plans of a session that has temporary
-// relations from those of others: the same name can mean another relation.
+// relations or uncommitted changes of the catalog from those of others: the
+// same name can mean another relation.
 func (s *Server) tempFingerprint(sess *misc.SessionRegistry) string {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok || sess == nil {
 		return ""
 	}
 	owner := "s" + strconv.FormatUint(sess.UniqueID(), 10)
-	if im.TempNamespaceOID(owner) == 0 {
+	if im.TempNamespaceOID(owner) == 0 && !im.ForSession(owner).HasUncommitted() {
 		return ""
 	}
 	return "\x02" + owner
@@ -2682,7 +2695,7 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 	colType := map[string]string{}
 	if tbl, ok := cat.LookupTable(tblName); ok {
 		for _, col := range tbl.Columns {
-			colType[strings.ToLower(col.Name)] = col.Type.Name
+			colType[col.Name] = col.Type.Name
 		}
 	}
 	if len(colType) == 0 {
@@ -2749,12 +2762,12 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 		var paramNum int
 		if cr, ok2 := bo.Left.(*parser.ColumnRef); ok2 {
 			if pr, ok3 := bo.Right.(*parser.ParamRef); ok3 {
-				colName = strings.ToLower(cr.Column)
+				colName = cr.Column
 				paramNum = pr.Number
 			}
 		} else if cr, ok2 := bo.Right.(*parser.ColumnRef); ok2 {
 			if pr, ok3 := bo.Left.(*parser.ParamRef); ok3 {
-				colName = strings.ToLower(cr.Column)
+				colName = cr.Column
 				paramNum = pr.Number
 			}
 		}
@@ -2773,7 +2786,7 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 		if pr, ok := a.Expr.(*parser.ParamRef); ok {
 			paramNum := pr.Number
 			if paramNum >= 1 && paramNum <= maxParam {
-				if ct, ok2 := colType[strings.ToLower(a.Column)]; ok2 && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
+				if ct, ok2 := colType[a.Column]; ok2 && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
 					types[paramNum-1] = normResultType(ct)
 				}
 			}
@@ -3110,10 +3123,18 @@ type databaseOidResolver interface {
 // extended-query executor paths. M0110-0003 (gap #7c).
 func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	ectx.CurrentDatabase = dbName
-	if el, ok := s.cfg.Catalog.(extensionLister); ok {
+	// As the session sees them, with the temporary objects of all.
+	cat, pubSub := s.cfg.Catalog, s.cfg.PubSub
+	if im, ok := ectx.Catalog.(*catalog.InMemory); ok {
+		cat = im.ForSession("")
+	}
+	if ectx.PubSub != nil {
+		pubSub = ectx.PubSub
+	}
+	if el, ok := cat.(extensionLister); ok {
 		ectx.ExtensionRows = func() [][]string { return el.ExtensionRowsForDB(dbName) }
 	}
-	if dr, ok := s.cfg.Catalog.(databaseOidResolver); ok {
+	if dr, ok := cat.(databaseOidResolver); ok {
 		if oid, ok := dr.ResolveDatabaseOid(dbName); ok {
 			ectx.CurrentDatabaseOid = oid
 		}
@@ -3124,7 +3145,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// this same call (ResolveDatabaseOid failing leaves it at its prior/zero
 	// value, which NamespaceDBOid maps back to DefaultDBOid — unchanged
 	// legacy behavior for embedded/test contexts with no real connection).
-	if pc, ok := s.cfg.Catalog.(pgClassRowLister); ok {
+	if pc, ok := cat.(pgClassRowLister); ok {
 		ectx.PgClassRows = func() [][]string {
 			return pc.PGClassRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3132,12 +3153,12 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_indexes / pg_tables must likewise reflect the connecting database's
 	// own indexes/tables, not always DefaultDBOid's. Mirrors the pg_class
 	// wiring above. M0122-0007 4e follow-up 24.
-	if pi, ok := s.cfg.Catalog.(pgIndexesRowLister); ok {
+	if pi, ok := cat.(pgIndexesRowLister); ok {
 		ectx.PgIndexesRows = func() [][]string {
 			return pi.PGIndexesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
-	if pt, ok := s.cfg.Catalog.(pgTablesRowLister); ok {
+	if pt, ok := cat.(pgTablesRowLister); ok {
 		ectx.PgTablesRows = func() [][]string {
 			return pt.PGTablesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3145,7 +3166,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_constraint must likewise reflect the connecting database's own
 	// tables'/indexes' constraints, not always DefaultDBOid's. Mirrors the
 	// pg_class wiring above. M0122-0007 4e follow-up 25.
-	if pc, ok := s.cfg.Catalog.(pgConstraintRowLister); ok {
+	if pc, ok := cat.(pgConstraintRowLister); ok {
 		ectx.PgConstraintRows = func() [][]string {
 			return pc.PGConstraintRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3153,7 +3174,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_index must likewise reflect the connecting database's own indexes,
 	// not always DefaultDBOid's. Mirrors the pg_constraint wiring above.
 	// M0122-0007 4e follow-up 26.
-	if pix, ok := s.cfg.Catalog.(pgIndexRowLister); ok {
+	if pix, ok := cat.(pgIndexRowLister); ok {
 		ectx.PgIndexRows = func() [][]string {
 			return pix.PGIndexRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3165,12 +3186,12 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// attrdef→sequence rows stay in oid-numbering lockstep with pg_attrdef's
 	// own rows (PGAttrdefRowsForDBOid's doc comment). M0122-0007 4e
 	// follow-up 27.
-	if pad, ok := s.cfg.Catalog.(pgAttrdefRowLister); ok {
+	if pad, ok := cat.(pgAttrdefRowLister); ok {
 		ectx.PgAttrdefRows = func() [][]string {
 			return pad.PGAttrdefRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
-	if pd, ok := s.cfg.Catalog.(pgDependRowLister); ok {
+	if pd, ok := cat.(pgDependRowLister); ok {
 		ectx.PgDependRows = func() [][]string {
 			return pd.PGDependRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3178,7 +3199,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_inherits must likewise reflect the connecting database's own
 	// inheritance/partition parent-child rows, not always DefaultDBOid's.
 	// Mirrors the pg_depend wiring above. M0122-0007 4e follow-up 28.
-	if pih, ok := s.cfg.Catalog.(pgInheritsRowLister); ok {
+	if pih, ok := cat.(pgInheritsRowLister); ok {
 		ectx.PgInheritsRows = func() [][]string {
 			return pih.PGInheritsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3186,7 +3207,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_policy must likewise reflect the connecting database's own tables'
 	// row-level-security policies, not always DefaultDBOid's. Mirrors the
 	// pg_inherits wiring above. M0122-0007 4e follow-up 29.
-	if pp, ok := s.cfg.Catalog.(pgPolicyRowLister); ok {
+	if pp, ok := cat.(pgPolicyRowLister); ok {
 		ectx.PgPolicyRows = func() [][]string {
 			return pp.PGPolicyRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3194,7 +3215,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_trigger must likewise reflect the connecting database's own tables'
 	// triggers, not always DefaultDBOid's. Mirrors the pg_policy wiring
 	// above. M0122-0007 4e follow-up 30.
-	if pt, ok := s.cfg.Catalog.(pgTriggerRowLister); ok {
+	if pt, ok := cat.(pgTriggerRowLister); ok {
 		ectx.PgTriggerRows = func() [][]string {
 			return pt.PGTriggerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3202,7 +3223,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_rewrite must likewise reflect the connecting database's own tables'
 	// CREATE RULE DO-NOTHING rules, not always DefaultDBOid's. Mirrors the
 	// pg_trigger wiring above. M0122-0007 4e follow-up 31.
-	if pr, ok := s.cfg.Catalog.(pgRewriteRowLister); ok {
+	if pr, ok := cat.(pgRewriteRowLister); ok {
 		ectx.PgRewriteRows = func() [][]string {
 			return pr.PGRewriteRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3210,7 +3231,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_foreign_table must likewise reflect the connecting database's own
 	// foreign tables, not always DefaultDBOid's. Mirrors the pg_rewrite
 	// wiring above. M0122-0007 4e follow-up 32.
-	if pf, ok := s.cfg.Catalog.(pgForeignTableRowLister); ok {
+	if pf, ok := cat.(pgForeignTableRowLister); ok {
 		ectx.PgForeignTableRows = func() [][]string {
 			return pf.PGForeignTableRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3218,7 +3239,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_sequence must likewise reflect the connecting database's own
 	// sequences, not always DefaultDBOid's. Mirrors the pg_foreign_table
 	// wiring above. M0122-0007 4e follow-up 34.
-	if ps, ok := s.cfg.Catalog.(pgSequenceRowLister); ok {
+	if ps, ok := cat.(pgSequenceRowLister); ok {
 		ectx.PgSequenceRows = func() [][]string {
 			return ps.PGSequenceRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3226,7 +3247,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_foreign_server must likewise reflect the connecting database's own
 	// CREATE SERVER'd servers, not always DefaultDBOid's. Mirrors the
 	// pg_sequence wiring above. M0122-0007 4e follow-up 36.
-	if pfs, ok := s.cfg.Catalog.(pgForeignServerRowLister); ok {
+	if pfs, ok := cat.(pgForeignServerRowLister); ok {
 		ectx.PgForeignServerRows = func() [][]string {
 			return pfs.PGForeignServerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3235,7 +3256,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE COLLATION'd collations, not always DefaultDBOid's. Mirrors the
 	// pg_foreign_server wiring above. M0122-0007 4e follow-up (DU-002
 	// round-trip probe unblock).
-	if pc, ok := s.cfg.Catalog.(pgCollationRowLister); ok {
+	if pc, ok := cat.(pgCollationRowLister); ok {
 		ectx.PgCollationRows = func() [][]string {
 			return pc.PGCollationRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3244,7 +3265,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE [DEFAULT] CONVERSION'd conversions, not always DefaultDBOid's.
 	// Mirrors the pg_collation wiring above. M0122-0007 4e follow-up
 	// (DU-002 round-trip probe unblock).
-	if pcv, ok := s.cfg.Catalog.(pgConversionRowLister); ok {
+	if pcv, ok := cat.(pgConversionRowLister); ok {
 		ectx.PgConversionRows = func() [][]string {
 			return pcv.PGConversionRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3253,7 +3274,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// TEXT SEARCH DICTIONARY'd dictionaries, not always DefaultDBOid's.
 	// Mirrors the pg_conversion wiring above. M0122-0007 4e follow-up
 	// (DU-002 round-trip probe unblock).
-	if ptd, ok := s.cfg.Catalog.(pgTSDictRowLister); ok {
+	if ptd, ok := cat.(pgTSDictRowLister); ok {
 		ectx.PgTSDictRows = func() [][]string {
 			return ptd.PGTSDictRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3262,7 +3283,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE TEXT SEARCH CONFIGURATION'd configurations, not always
 	// DefaultDBOid's. Mirrors the pg_ts_dict wiring above. M0122-0007
 	// 4e follow-up (DU-002 round-trip probe unblock).
-	if ptc, ok := s.cfg.Catalog.(pgTSConfigRowLister); ok {
+	if ptc, ok := cat.(pgTSConfigRowLister); ok {
 		ectx.PgTSConfigRows = func() [][]string {
 			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3270,20 +3291,20 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_publication must likewise reflect the connecting database's own
 	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
 	// Mirrors the pg_ts_config wiring above. PubSub is separate from
-	// catalog.InMemory, so we wire it directly through s.cfg.PubSub.
+	// catalog.InMemory, so we wire it directly through pubSub.
 	// M0119-0004 (DU-002 per-DB publication scoping).
-	if s.cfg.PubSub != nil {
+	if pubSub != nil {
 		ectx.PgPublicationRows = func() [][]string {
-			return publicationRowsForDBOid(s.cfg.PubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return publicationRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
 	// pg_subscription must likewise reflect the connecting database's own
 	// CREATE SUBSCRIPTION'd subscriptions, not always DefaultDBOid's.
 	// Mirrors the pg_publication wiring above. M0119-0004 (DU-002 per-DB
 	// subscription scoping).
-	if s.cfg.PubSub != nil {
+	if pubSub != nil {
 		ectx.PgSubscriptionRows = func() [][]string {
-			return subscriptionRowsForDBOid(s.cfg.PubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return subscriptionRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
 }
@@ -3946,117 +3967,14 @@ func typeOIDFor(t catalog.Type) uint32 {
 	return builtinWireTypeOID(strings.ToLower(t.Name))
 }
 
-// fetchCursorRows moves a cursor and returns the rows it passes, tracking the
-// position across FETCH FORWARD / FETCH BACKWARD calls. count < 0 means ALL.
-// M0097-0042 cursor position tracking.
-func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEntry, count int64, forward bool) ([]executor.Row, error) {
-	// PortalRunFetch: pull from the cursor's open portal only the rows this
-	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
-	// pulled; one that starts past the end (AtEnd) has drained the portal.
-	if forward && cur.portal != nil {
-		want := -1
-		if count >= 0 {
-			want = cur.Pos + int(count)
-		}
-		if ectx.Ctx != nil {
-			ctx = ectx.Ctx // with the timeouts of the statement
-		}
-		if err := fillCursor(ctx, ectx, cur, want); err != nil {
-			return nil, err
-		}
-	}
-
-	// Determine which rows to emit based on direction and position.
-	//
-	// Cursor position model (PostgreSQL semantics, M0097-0042; the BACKWARD
-	// side corrected 2026-09-18 — M0134-0056's "always exclude rows[pos-1]"
-	// formula was wrong, see the FETCH BACKWARD comment below for the fix):
-	//   cur.Pos     = PostgreSQL tuplestore's `current` (next array index to
-	//                 read forward)
-	//   cur.AtEnd   = PostgreSQL tuplestore's `eof_reached` (a forward fetch
-	//                 has run off the end; cleared by any BACKWARD fetch)
-	//
-	// FETCH FORWARD n from pos P: return rows[P..P+n-1] (0-indexed), new pos = min(P+n, N)
-	//   (where N = total rows; we use N not N+1 as EOF sentinel because len(cur.Rows) == N)
-	// FETCH BACKWARD [n|ALL]: see the tuplestore_gettuple port below.
-	// FETCH FORWARD ALL from pos P: return rows[P..N-1], new pos = N (EOF)
-	total := len(cur.Rows)
-	fetchAll := count < 0
-	var rowsToSend []executor.Row
-	if count == 0 {
-		// The current row again, without a move.
-		if cur.Pos > 0 && !cur.AtEnd {
-			rowsToSend = cur.Rows[cur.Pos-1 : cur.Pos]
-		}
-	} else if forward {
-		// FETCH [FORWARD] [n|ALL]
-		start := cur.Pos
-		if start >= total {
-			start = total
-		}
-		end := total // ALL
-		if !fetchAll {
-			end = start + int(count)
-			if end > total {
-				end = total
-			}
-		}
-		rowsToSend = cur.Rows[start:end]
-		if fetchAll {
-			cur.Pos = total // EOF
-			cur.AtEnd = true // FETCH ALL always ends at EOF (M0134-0074)
-		} else {
-			cur.Pos = end
-			// Too few rows leave the cursor behind the last one.
-			cur.AtEnd = len(rowsToSend) < int(count)
-		}
-	} else {
-		// FETCH BACKWARD [n|ALL]: a direct port of PostgreSQL's in-memory
-		// tuplestore_gettuple backward branch
-		// (postgres/src/backend/utils/sort/tuplestore.c), called once per
-		// row instead of goopg's previous closed-form (and incorrect)
-		// "exclude cur.Pos-1" formula (M0134-0056). The real algorithm's
-		// first call after AtEnd (PG's eof_reached) jumps current to total
-		// WITHOUT charging a decrement — every later call decrements first,
-		// then returns rows[current-1]. That one-decrement asymmetry is
-		// exactly what M0134-0056's uniform formula missed: it always
-		// excluded rows[cur.Pos-1], so the row returned right after
-		// reaching AtEnd (via FETCH ALL, or a finite fetch that ran off the
-		// end) was silently skipped. FETCH BACKWARD ALL must loop until BOF
-		// rather than stop after `total` iterations — capping at `total`
-		// under-runs by exactly one when the entry state is AtEnd, because
-		// its first iteration doesn't consume a decrement either.
-		current := cur.Pos
-		eofReached := cur.AtEnd
-		for i := 0; fetchAll || i < int(count); i++ {
-			if eofReached {
-				current = total
-				eofReached = false
-			} else {
-				if current <= 0 {
-					break
-				}
-				current--
-			}
-			if current <= 0 {
-				break
-			}
-			rowsToSend = append(rowsToSend, cur.Rows[current-1])
-		}
-		cur.Pos = current
-		cur.AtEnd = false // BACKWARD moves toward BOF, not EOF (M0134-0074)
-	}
-	return rowsToSend, nil
-}
-
 // executeFetch answers a FETCH, or a MOVE, on the simple protocol.
-func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, count int64, forward, move bool) error {
-	rows, err := fetchCursorRows(ctx, ectx, cur, count, forward)
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, fs *parser.FetchStmt) error {
+	rows, n, err := cur.fetch(ctx, ectx, fs)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
-	if move {
-		return w.WriteCommandComplete(fmt.Sprintf("MOVE %d", len(rows)))
+	if fs.Move {
+		return w.WriteCommandComplete(fmt.Sprintf("MOVE %d", n))
 	}
 	schema := cur.Schema
 	if schema != nil {
@@ -4066,7 +3984,6 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	}
 
 	out := schemaOutput(ectx, schema)
-	var rowCount int64
 	for _, row := range rows {
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
@@ -4095,37 +4012,15 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 				return err
 			}
 		}
-		rowCount++
 	}
-	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
+	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", n))
 }
 
 // openCursor plans the cursor's SELECT and opens the plan (PortalStart),
 // keeping it as the cursor's portal; FETCH pulls rows from it on demand and
 // the end of the transaction runs or drops it (preCommitPortals, dropPortals).
 // M0149-0031b.
-func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, sessMctx *mmgr.Context) error {
-	stmts, err := parser.Parse(cur.SQL)
-	if err != nil {
-		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor query parse error: %v", err)}
-	}
-	var selectStmt parser.Stmt
-	for _, st := range stmts {
-		if dc, ok := st.(*parser.DeclareCursorStmt); ok {
-			if strings.EqualFold(dc.Name, cursorName) {
-				selectStmt = dc.Query
-				break
-			}
-		}
-		if _, ok := st.(*parser.SelectStmt); ok {
-			selectStmt = st
-			break
-		}
-	}
-	if selectStmt == nil {
-		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor \"%s\" query not found", cursorName)}
-	}
-
+func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query parser.Stmt, sessMctx *mmgr.Context) error {
 	// A cursor's plan is not parallel: DECLARE plans without
 	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
 	// suspended between FETCHes.
@@ -4139,7 +4034,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 		}
 	}
 	planNow := func() (optimizer.Node, error) {
-		return optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
+		return optimizer.PlanWithSettings(query, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}
 	node, planErr := planNow()
 	if planErr == nil {
@@ -4156,6 +4051,13 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	op, buildErr := executor.BuildFastIterator(node)
 	if buildErr != nil {
 		return buildErr
+	}
+	if cur.options&(parser.CursorScroll|parser.CursorNoScroll) == 0 {
+		if sel, ok := query.(*parser.SelectStmt); ok && len(sel.Locking) == 0 && optimizer.SupportsBackwardScan(node) {
+			cur.options |= parser.CursorScroll
+		} else {
+			cur.options |= parser.CursorNoScroll
+		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)

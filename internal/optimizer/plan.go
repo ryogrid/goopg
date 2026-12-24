@@ -1915,6 +1915,9 @@ type AggregateCall struct {
 	// UserAgg is non-nil for user-defined aggregates registered via
 	// CREATE AGGREGATE. The executor uses it to call sfunc/finalfunc.
 	UserAgg *catalog.UserAggregate
+	// userTransOps and userFinalOps are the procost of its functions; 0 if they
+	// were not looked up.
+	userTransOps, userFinalOps float64
 	// SharedStateSlot is the index into aggregateOp.sharedUserStates for
 	// user-defined aggregates that share transition state (same sfunc/stype/args/distinct/filter).
 	// -1 means no sharing. When ≥ 0, applyAgg uses the shared slot instead of
@@ -2444,6 +2447,12 @@ type Project struct {
 	// place is set on the projection of a select list until evalPlace has put
 	// it where PostgreSQL evaluates it.
 	place *evalPlace
+	// late says that this is the select list and computes something.
+	late bool
+	// orderBy are the keys of the level's ORDER BY as they were over Child when
+	// the select list was made. For EXPLAIN only: later changes of the plan do
+	// not renumber them.
+	orderBy []Expr
 	// virtual is set on the projection of a child table until dropUnusedVirtual
 	// has seen it.
 	virtual *virtualMember
@@ -2540,6 +2549,8 @@ type SubqueryScan struct {
 	// pathtarget-regime scan tlist, so setrefs keeps the node there.
 	// M0146-0092.
 	resjunk bool
+	// kept is set if it is known that setrefs keeps the node.
+	kept bool
 	// appendRel marks a "*SELECT* n" wrapper over a UNION ALL member PG
 	// keeps as a subquery RTE under the appendrel; the label names the
 	// appendrel binding the parent references it by. M0146-0093.
@@ -2659,7 +2670,7 @@ func (n *CTEScan) DeclSeq() int {
 // (tests), which is the pre-M0125-0050 behaviour and unambiguous there: such a
 // plan has at most one declaration per name.
 func (n *CTEScan) DeclKey() string {
-	name := strings.ToLower(n.Name)
+	name := n.Name
 	if n.cte == nil {
 		return name
 	}
@@ -2784,6 +2795,9 @@ type Values struct {
 	schema          Schema
 	VirtualSource   *catalog.Table
 	VirtualRowCount int
+	// defaultsFrom is the first column that the VALUES of an INSERT do not
+	// have: from there on the rows have defaults. 0 if this is not such a list.
+	defaultsFrom int
 }
 
 // RowCount is the number of rows the node produces as planned: the literal
@@ -3281,6 +3295,14 @@ type Insert struct {
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames are the names that RETURNING has for them.
+	OldNewNames [2]string
+	// RTID and Alias are those of the target in the range table.
+	RTID  int32
+	Alias string
+	// omitted are the defaults, by column, of those that Source does not have.
+	// Only EXPLAIN (VERBOSE) has them; the executor evaluates its own.
+	omitted map[int]Expr
 
 	// ViewCheckNames are the views whose conditions ViewCheckQual joins with AND,
 	// the last operand being that of the last one.
@@ -3559,6 +3581,10 @@ type Update struct {
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames are the names that RETURNING has for the two.
+	OldNewNames [2]string
+	// Alias is the name of Table in the statement, if it has one.
+	Alias string
 	// UPDATE … FROM (M0097-0065): additional source tables.
 	// When non-empty the executor iterates all FROM tables as a nested
 	// loop cross-product against the target scan and applies FromPred
@@ -3599,6 +3625,9 @@ type Delete struct {
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames and Alias are as in Update.
+	OldNewNames [2]string
+	Alias       string
 	// DELETE … USING (M0097-0076): additional source tables.
 	// Same semantics as Update.FromScans: when non-empty the executor
 	// iterates all USING tables as a nested-loop cross-product against

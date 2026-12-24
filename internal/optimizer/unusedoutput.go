@@ -3,7 +3,6 @@ package optimizer
 import (
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -64,7 +63,7 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 				u = &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
 				u.walk(reflect.ValueOf(stmt), 0)
 			}
-			if !u.found || u.all || u.words[strings.ToLower(names[i])] {
+			if !u.found || u.all || u.words[names[i]] {
 				continue
 			}
 			if out == nil {
@@ -190,7 +189,7 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 	}
 	switch v.Kind() {
 	case reflect.String:
-		u.words[strings.ToLower(v.String())] = true
+		u.words[v.String()] = true
 	case reflect.Interface:
 		u.walk(v.Elem(), depth+1)
 	case reflect.Ptr:
@@ -206,7 +205,7 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			u.all = true
 			return
 		case columnRefType:
-			if strings.EqualFold(v.FieldByName("Column").String(), alias) {
+			if v.FieldByName("Column").String() == alias {
 				u.all = true
 				return
 			}
@@ -215,7 +214,7 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			if ref == "" {
 				ref = v.FieldByName("Name").String()
 			}
-			if v.FieldByName("pos").Int() == int64(u.rv.Pos()) && strings.EqualFold(ref, alias) {
+			if v.FieldByName("pos").Int() == int64(u.rv.Pos()) && ref == alias {
 				u.found = true
 				return // its column aliases are names
 			}

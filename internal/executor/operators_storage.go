@@ -19,6 +19,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
@@ -1006,7 +1007,7 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 			if child.Columns[i].Dropped {
 				continue
 			}
-			if strings.EqualFold(child.Columns[i].Name, pc.Name) {
+			if child.Columns[i].Name == pc.Name {
 				cc = &child.Columns[i]
 				break
 			}
@@ -1177,7 +1178,7 @@ func (o *seqScanOp) extractGinSearchKeys(colName string) ([]string, bool) {
 	}
 	// `col @> array[...]`: Left is the gin column, Right is the constant array.
 	lc, lok := bin.Left.(*optimizer.ColumnRef)
-	if !lok || !strings.EqualFold(lc.Name, colName) {
+	if !lok || lc.Name != colName {
 		return nil, false
 	}
 	d, err := evalExpr(bin.Right, nil, o.ctx)
@@ -2702,7 +2703,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
-	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -2791,35 +2791,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := o.route.flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 
-		// BEFORE INSERT triggers (M0096-0012).
-		if len(o.plan.Table.Triggers) > 0 {
+		// BEFORE INSERT triggers (M0096-0012). Those for a partition are its own,
+		// below.
+		if !isPartitioned && len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
-			}
-			row = newRow
-			if err := o.route.localStays(row); err != nil {
-				return nil, err
-			}
-		}
-
-		if parts != nil {
-			newRow, ok, err := parts.beforeRow(row, o.route.flush)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
 			}
 			row = newRow
 		}
@@ -2881,6 +2863,13 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			partRow, ok, err := beforeInsertInPartition(o.ctx, partTable, partRow, o.route.flush)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 			// The partition may have another generation expression.
 			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
@@ -2891,7 +2880,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
+			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return nil, cerr
 			}
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
@@ -2944,11 +2933,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 				return nil, err
-			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
-				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {
@@ -3081,12 +3065,12 @@ func remapRowForPartition(parentCols, childCols []catalog.Column, row Row) Row {
 	byName := make(map[string]Datum, len(parentCols))
 	for i, c := range parentCols {
 		if i < len(row) {
-			byName[strings.ToLower(c.Name)] = row[i]
+			byName[c.Name] = row[i]
 		}
 	}
 	out := make(Row, len(childCols))
 	for i, c := range childCols {
-		if v, ok := byName[strings.ToLower(c.Name)]; ok {
+		if v, ok := byName[c.Name]; ok {
 			out[i] = v
 		} else {
 			out[i] = NullDatum
@@ -3103,7 +3087,7 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 		return false
 	}
 	for i := range parentCols {
-		if !strings.EqualFold(parentCols[i].Name, childCols[i].Name) {
+		if parentCols[i].Name != childCols[i].Name {
 			return false
 		}
 	}
@@ -3169,7 +3153,7 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 	switch x := expr.(type) {
 	case *parser.ColumnRef:
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, x.Column) {
+			if col.Name == x.Column {
 				if i < len(row) {
 					return row[i], nil
 				}
@@ -4131,23 +4115,80 @@ func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) e
 // acquires and releases it internally.
 // hotUpdateLogsOldTuple reports whether a HOT update of rel must log its
 // old tuple: RelationIsLogicallyLogged at wal_level = logical with REPLICA
-// IDENTITY FULL (heap_update → ExtractReplicaIdentity, heapam.c).
-func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode) bool {
+// IDENTITY FULL, or with an out-of-line value that can belong to the identity
+// (heap_update → ExtractReplicaIdentity, heapam.c).
+func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, old *storage.HeapTuple) bool {
+	tbl := logicallyLoggedTable(ctx, rel)
+	return tbl != nil && (catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' || old.Header.Infomask&storage.HeapHasExternal != 0)
+}
+
+// logicallyLoggedTable returns the table of rel if its changes are decoded
+// (RelationIsLogicallyLogged).
+func logicallyLoggedTable(ctx *Context, rel storage.RelFileNode) *catalog.Table {
 	if ctx.GetSetting == nil || rel.RelOid < catalog.FirstNormalObjectId {
-		return false
+		return nil
 	}
 	if lvl, ok := ctx.GetSetting("wal_level"); !ok || !strings.EqualFold(lvl, "logical") {
-		return false
+		return nil
 	}
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return false
+		return nil
 	}
 	tbl, found := im.LookupTableByOID(ctx.relidOf(rel), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !found || tbl == nil || tbl.Temp || tbl.Unlogged {
-		return false
+		return nil
 	}
-	return catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f'
+	return tbl
+}
+
+// loggedOldTuple is the tuple that a change logs for its old row, with the
+// out-of-line values of the replica identity in it (ExtractReplicaIdentity): the
+// decoder cannot read the TOAST table.
+func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) ([]byte, error) {
+	if tup.Header.Infomask&storage.HeapHasExternal == 0 {
+		return tup.MarshalBinary()
+	}
+	tbl := logicallyLoggedTable(ctx, rel)
+	im, _ := underlyingInMemory(ctx.Catalog)
+	if tbl == nil || im == nil {
+		return tup.MarshalBinary()
+	}
+	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	if err != nil {
+		return nil, err
+	}
+	ident := xlog.IdentityColumns(im, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	flattened := false
+	for i, c := range cols {
+		if row[i].Kind != KindToastPointer || ident != nil && !ident[c.Name] {
+			continue
+		}
+		one, err := DetoastRow(ctx, rel, cols[i:i+1], Row{row[i]})
+		if err != nil {
+			return nil, err
+		}
+		row[i], flattened = one[0], true
+	}
+	if !flattened {
+		return tup.MarshalBinary()
+	}
+	body, err := EncodeRowPGCtx(cols, row, ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	flat := storage.NewHeapTuple(tup.Header.Xmin, tup.Header.Xmax, body)
+	if bitmap := NullBitmapPG(row); bitmap != nil {
+		flat = storage.NewHeapTupleWithNulls(tup.Header.Xmin, tup.Header.Xmax, bitmap, body)
+	}
+	flat.Header.SetNatts(len(cols))
+	if pgRowHasVarWidth(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasVarWidth
+	}
+	if pgRowHasExternal(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasExternal
+	}
+	return flat.MarshalBinary()
 }
 
 func tryApplyHOTUpdate(
@@ -4188,21 +4229,13 @@ func tryApplyHOTUpdateOut(
 	// raw value in place and fails with "tuple too large for line pointer"
 	// instead of externalizing it — surfaced by fixing the SET-eval
 	// detoast bug above (M0134-0129, indirect_toast.sql).
-	var toastErr error
-	newRow, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, newRow)
-	if toastErr != nil {
-		return false, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
+	//
 	// Always encode in PG-native physical format (M0111-0002): one on-disk
 	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
 	// by selecting the decoder from the tuple header (natts/bitmap).
-	body, encErr := EncodeRowPGCtx(cols, newRow, ctx, 0)
+	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow)
 	if encErr != nil {
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return false, ee
-		}
-		return false, &ExecError{Code: "XX000", Message: encErr.Error()}
+		return false, encErr
 	}
 	bitmap := NullBitmapPG(newRow)
 	// xmin = effective writer XID (sub-XID inside an open savepoint) so a HOT new
@@ -4315,8 +4348,13 @@ func tryApplyHOTUpdateOut(
 	// before the stamp below rewrites its xmax. A HOT update changes no key
 	// column, so DEFAULT / USING INDEX identities need none.
 	var oldImage []byte
-	if hotUpdateLogsOldTuple(ctx, rel) {
-		oldImage, _ = oldTuple.MarshalBinary()
+	if hotUpdateLogsOldTuple(ctx, rel, &oldTuple) {
+		var err error
+		if oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple); err != nil {
+			s.Unlock()
+			ctx.Pool.Unpin(s)
+			return false, err
+		}
 	}
 	stampErr := func() error {
 		// Carry the old tuple's non-conflicting lockers forward onto the new
@@ -4460,7 +4498,7 @@ func (o *updateOp) childFKsToRecheck() []catalog.ForeignKey {
 		for _, fc := range fk.Columns {
 			idx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, fc) {
+				if col.Name == fc {
 					idx = i
 					break
 				}
@@ -4620,7 +4658,7 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_database is only supported for the datconnlimit column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -4713,7 +4751,7 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_amproc is only supported for the amproc column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -4878,15 +4916,9 @@ func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
-// | oid = <n> }` as a transaction-deferred table drop (intra-grant-inplace perm
-// 10). PostgreSQL's heap_delete on the pg_class tuple stamps its delete xmax and
-// keeps the row visible until the deleting transaction commits; a concurrent
-// rowmark or in-place updater waits on that xmax, then finds the tuple gone once
-// the delete commits. goopg has no pg_class heap, so we record the deleting
-// transaction's writer XID as the pg_class delete xmax (a concurrent
-// SELECT … FOR UPDATE waits on it via waitTablePendingDrop) and defer the actual
-// catalog removal to COMMIT (the relation stays visible to other sessions until
-// then). Returns handled=true when the delete targeted pg_class and was applied
+// | oid = <n> }` as a drop of the table (intra-grant-inplace perm
+// 10). A concurrent SELECT … FOR UPDATE of the row waits for the transaction
+// (waitTablePendingDrop). Returns handled=true when the delete targeted pg_class and was applied
 // (or matched no live relation); false to fall through to the generic delete.
 // Design 0118-0117.
 func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
@@ -4897,9 +4929,8 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	// Deferral requires an explicit transaction block — outside one (autocommit)
-	// no spec exercises this, so fall through to the generic (no-op) path rather
-	// than dropping the relation out from under the virtual catalog.
+	// Outside a transaction block, fall through to the generic (no-op) path
+	// rather than dropping the relation out from under the virtual catalog.
 	bsess, isBasic := o.ctx.Session.(*BasicSession)
 	if !isBasic || !bsess.InExplicitTransaction() {
 		return false, nil
@@ -4915,17 +4946,14 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
+	done := recordCatalogChanges(o.ctx, false)
+	err := (&ddlOp{ctx: o.ctx}).dropTableByRef(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl)
+	if conflict := done(); err == nil {
+		err = conflict
+	}
+	if err != nil {
 		return false, err
 	}
-	// Record the pg_class delete xmax BEFORE deferring so a concurrent rowmark
-	// that records itself and then waits (waitTablePendingDrop) observes our XID.
-	im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-	bsess.AddPendingTableDrop(PendingTableDrop{
-		Name:           parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name},
-		Table:          tbl,
-		SavepointDepth: bsess.SavepointDepth(),
-	})
 	o.rowsAffected++
 	return true, nil
 }
@@ -5524,7 +5552,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		var col *catalog.Column
 		var colOrd int
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				col = &cols[i]
 				colOrd = i
 				break
@@ -5677,7 +5705,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			var col *catalog.Column
 			var colOrd int
 			for j := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[j].Name, colName) {
+				if tbl.Columns[j].Name == colName {
 					col = &tbl.Columns[j]
 					colOrd = j
 					break
@@ -5730,7 +5758,7 @@ func rowHasNullKeyColumn(idx *catalog.Index, cols []catalog.Column, row Row) boo
 			continue
 		}
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				if row[i].IsNull() {
 					return true
 				}
@@ -5756,7 +5784,7 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 		ord := -1
 		var col *catalog.Column
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				ord = i
 				col = &cols[i]
 				break
@@ -5800,7 +5828,7 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := "null"
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, idxCol) && i < len(row) {
+			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
 					val = detailValueText(ctx, col.Type, row[i])
 				}
@@ -5863,7 +5891,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 		var candVal Datum
 		foundCand := false
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				candVal = row[i]
 				foundCand = true
 				break
@@ -5890,7 +5918,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 // and *catalog.Column (case-insensitive), or (-1, nil) if absent.
 func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return j, &tbl.Columns[j]
 		}
 	}
@@ -6525,11 +6553,11 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 func buildInheritColMap(parentCols, childCols []catalog.Column) []int {
 	childByName := make(map[string]int, len(childCols))
 	for i, c := range childCols {
-		childByName[strings.ToLower(c.Name)] = i
+		childByName[c.Name] = i
 	}
 	m := make([]int, len(parentCols))
 	for i, pc := range parentCols {
-		if ci, ok := childByName[strings.ToLower(pc.Name)]; ok {
+		if ci, ok := childByName[pc.Name]; ok {
 			m[i] = ci
 		} else {
 			m[i] = -1
@@ -6558,11 +6586,11 @@ func remapChildRowToParent(childRow Row, colMap []int) Row {
 func remapParentRowToChild(parentRow Row, childRaw Row, parentCols, childCols []catalog.Column) Row {
 	parentByName := make(map[string]int, len(parentCols))
 	for i, pc := range parentCols {
-		parentByName[strings.ToLower(pc.Name)] = i
+		parentByName[pc.Name] = i
 	}
 	out := make(Row, len(childCols))
 	for ci, cc := range childCols {
-		if pi, ok := parentByName[strings.ToLower(cc.Name)]; ok {
+		if pi, ok := parentByName[cc.Name]; ok {
 			out[ci] = parentRow[pi]
 		} else if ci < len(childRaw) {
 			out[ci] = childRaw[ci]
@@ -6766,25 +6794,14 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	}
 
 	// TOAST oversized column values before encoding (M0046-0006).
-	var toastErr error
-	row, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
-	if toastErr != nil {
-		return none, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
-
+	//
 	// Always encode in PG-native physical format (M0111-0002): a single
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
-	body, encErr := EncodeRowPGCtx(cols, row, ctx, 0)
+	row, body, encErr := toastAndEncodeRow(ctx, rel, cols, row)
 	if encErr != nil {
-		// Preserve ExecError (e.g. 22P02 invalid input, 22003 out of range)
-		// so the SQLSTATE and message reach the client unchanged.
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return none, ee
-		}
-		return none, &ExecError{Code: "XX000", Message: encErr.Error()}
+		return none, encErr
 	}
 	bitmap := NullBitmapPG(row)
 	// xmin = the effective writer XID: inside an open savepoint this is the

@@ -20,8 +20,8 @@ import (
 // text, names the object oid.
 func expressionNames(oid uint32, expr any) bool {
 	if sql, ok := expr.(string); ok {
-		if strings.HasPrefix(sql, "{") || strings.HasPrefix(sql, "(") && strings.Contains(sql, ":funcid ") { // written by a PostgreSQL server
-			return strings.Contains(sql, fmt.Sprintf(":funcid %d ", oid))
+		if strings.HasPrefix(sql, "{") || strings.HasPrefix(sql, "(") && (strings.Contains(sql, ":funcid ") || strings.Contains(sql, ":opno ")) { // written by a PostgreSQL server
+			return strings.Contains(sql, fmt.Sprintf(":funcid %d ", oid)) || strings.Contains(sql, fmt.Sprintf(":opno %d ", oid))
 		}
 		if !strings.Contains(sql, storedNameText) {
 			return false
@@ -133,23 +133,28 @@ func SearchPathDependents(cat *catalog.InMemory, dbOid uint32) []string {
 }
 
 func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool) (out []*dropObject) {
+	defer func() {
+		for _, use := range out {
+			use.table = tbl
+		}
+	}()
 	of := func(what string) string { return what + relationDependencyDesc(shownTable(d.ctx, tbl)) }
 	for i, c := range tbl.Columns {
 		switch {
 		case c.Dropped:
 		case c.GeneratedExpr != "" && uses(c.GeneratedExpr):
-			out = append(out, &dropObject{class: depClassClass, oid: tbl.OID, sub: i + 1, desc: of("column " + c.Name + " of "),
+			out = append(out, &dropObject{class: depClassClass, oid: tbl.OID, sub: i + 1, table: tbl, desc: of("column " + c.Name + " of "),
 				drop: func() error {
 					return o.dropColumn(tbl, parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: c.Name, Behavior: parser.DropCascade}, false, true)
 				}})
 		case uses(&c.DefaultExpr) || uses(c.StoredExpr):
-			out = append(out, &dropObject{class: pgAttrdefRelOID, oid: tbl.OID, sub: -i - 1, desc: of("default value for column " + c.Name + " of "),
+			out = append(out, &dropObject{class: pgAttrdefRelOID, oid: tbl.OID, sub: -i - 1, table: tbl, desc: of("default value for column " + c.Name + " of "),
 				drop: func() error { return dropColumnDefault(d.ctx, tbl, c.Name) }})
 		}
 	}
 	for _, c := range tbl.NamedChecks {
 		if uses(c.Expr) || uses(c.StoredExpr) {
-			out = append(out, &dropObject{class: pgConstraintRelOID, oid: c.OID, desc: of("constraint " + c.Name + " on "),
+			out = append(out, &dropObject{class: pgConstraintRelOID, oid: c.OID, table: tbl, desc: of("constraint " + c.Name + " on "),
 				drop: func() error { return dropTableCheck(d.ctx, tbl, c.OID) }})
 		}
 	}
@@ -161,7 +166,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 		switch {
 		case !used:
 		case idx.IsExclusion:
-			out = append(out, &dropObject{class: pgConstraintRelOID, oid: idx.OID, desc: of("constraint " + idx.Name + " on "),
+			out = append(out, &dropObject{class: pgConstraintRelOID, oid: idx.OID, table: tbl, desc: of("constraint " + idx.Name + " on "),
 				drop: func() error {
 					if err := o.dropTableIndex(idx); err != nil {
 						return err
@@ -169,7 +174,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 					return o.syncConstraintCatalogRow(tbl)
 				}})
 		default:
-			out = append(out, &dropObject{class: depClassClass, oid: idx.OID,
+			out = append(out, &dropObject{class: depClassClass, oid: idx.OID, table: tbl,
 				desc: "index " + dropCascadeObjectName(parser.ObjectName{Schema: tbl.Schema, Name: idx.Name}, d.ctx),
 				drop: func() error { return o.dropTableIndex(idx) }})
 		}
@@ -190,7 +195,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 	}
 	for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
 		if uses(st.StoredExprs) || slices.ContainsFunc(st.Exprs, func(e string) bool { return uses(e) }) {
-			out = append(out, &dropObject{class: pgStatisticExtRelOID, oid: st.OID,
+			out = append(out, &dropObject{class: pgStatisticExtRelOID, oid: st.OID, table: tbl,
 				desc: "statistics object " + dropCascadeObjectName(parser.ObjectName{Schema: st.Schema, Name: st.Name}, d.ctx),
 				drop: func() error { return dropStatisticsObject(d.ctx, d.im, st) }})
 		}
@@ -206,7 +211,7 @@ func shownTable(ctx *Context, tbl *catalog.Table) *catalog.Table {
 }
 
 func (d *foreignDDL) dropPolicyObject(tbl *catalog.Table, p catalog.PolicyInfo) *dropObject {
-	return &dropObject{class: pgPolicyRelOID, oid: p.OID,
+	return &dropObject{class: pgPolicyRelOID, oid: p.OID, table: tbl,
 		desc: "policy " + p.Name + " on " + relationDependencyDesc(shownTable(d.ctx, tbl)),
 		drop: func() error { return dropPolicy(d.ctx, tbl, p.OID) }}
 }

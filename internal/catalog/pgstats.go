@@ -75,6 +75,9 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 			if col.StatTarget != nil && *col.StatTarget == 0 {
 				continue
 			}
+			if !cs.Collected() {
+				continue
+			}
 
 			nullFrac := strconv.FormatFloat(cs.NullFrac, 'g', -1, 32)
 			// Same sign convention as the pg_statistic write path: PG's
@@ -142,4 +145,10 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 		}
 	}
 	return out
+}
+
+// Collected reports whether ANALYZE has seen the column: one that a column list
+// left out has all fields zero.
+func (s *ColumnStats) Collected() bool {
+	return s.NDistinct != 0 || s.NDistinctFrac != 0 || s.NullFrac != 0 || s.AvgWidth != 0 || len(s.MCV) > 0 || len(s.Histogram) > 0
 }

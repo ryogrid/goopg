@@ -2,8 +2,11 @@ package executor
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -103,8 +106,8 @@ func ToastRelFor(mainRel storage.RelFileNode) storage.RelFileNode {
 	}
 }
 
-// isToastableType returns true when a column type may store arbitrarily-long
-// data and therefore benefits from out-of-line storage.
+// isToastableType reports whether the text or the bytes of a value are what is
+// stored. For other types see longValueText.
 func isToastableType(typeName string) bool {
 	switch typeName {
 	case "text", "varchar", "character varying",
@@ -159,27 +162,54 @@ func needsDetoastPrefix(row Row, n int) bool {
 	return false
 }
 
-// ToastLargeColumnsIfNeeded scans row for columns whose encoded length
-// exceeds ToastThreshold and stores them in the TOAST relation, replacing
-// the oversized datum with a KindToastPointer datum.
-//
-// Returns the (possibly modified) row. A new slice is only allocated when
-// at least one column is toasted; otherwise row is returned as-is.
+// ToastLargeColumnsIfNeeded stores the values of row that are longer than
+// ToastThreshold in the TOAST relation and puts a KindToastPointer datum in
+// their place. The result is row itself if there are none.
 func ToastLargeColumnsIfNeeded(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row) (Row, error) {
 	if ctx == nil || ctx.Pool == nil {
 		return row, nil
 	}
-	toastRel := ToastRelFor(rel)
-	var newRow Row
+	out := row
 	for i, col := range cols {
-		if !isToastableType(col.Type.Name) {
-			continue
+		d, _, err := toastDatum(ctx, rel, col, row[i], ToastThreshold)
+		if err != nil {
+			return nil, err
 		}
-		d := row[i]
-		if d.IsNull() || d.Kind == KindToastPointer {
-			continue
+		if d.Kind != row[i].Kind || d.Kind == KindString && len(d.StringValue()) != len(row[i].StringValue()) {
+			if &out[0] == &row[0] {
+				out = slices.Clone(row)
+			}
+			out[i] = d
 		}
-		var data []byte
+	}
+	return out, nil
+}
+
+// toastDatum stores a value that takes more than limit bytes in the TOAST
+// relation of rel and returns the pointer to it. A bpchar comes back padded.
+func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Datum, limit int) (Datum, bool, error) {
+	switch d.Kind {
+	case KindString, KindBytes:
+	case KindNumeric:
+		if !isBigNumeric(d) {
+			return d, false, nil
+		}
+	default:
+		return d, false, nil
+	}
+	if col.Type.Name == "bytea" && !col.Type.IsArray && d.Kind == KindString {
+		// COPY and the apply worker give the text.
+		if len(d.StringValue()) <= limit {
+			return d, false, nil
+		}
+		b, err := byteaIn(d.StringValue(), 0)
+		if err != nil {
+			return d, false, err
+		}
+		d = NewBytesDatum(b)
+	}
+	var data []byte
+	if isToastableType(col.Type.Name) && !col.Type.IsArray {
 		switch d.Kind {
 		case KindString:
 			// M0143-0007b slice 2: a width-carrying bpchar is stored
@@ -203,51 +233,173 @@ func ToastLargeColumnsIfNeeded(ctx *Context, rel storage.RelFileNode, cols []cat
 			// upstream would have externalised.
 			if padded := catalog.PadBpchar(col.Type, d.StringValue()); padded != d.StringValue() {
 				d = NewStringDatum(padded)
-				if newRow == nil {
-					newRow = append(Row(nil), row...)
-				}
-				newRow[i] = d
 			}
 			data = []byte(d.StringValue())
 		case KindBytes:
 			data = d.BytesValue()
 		default:
-			continue
+			return d, false, nil
 		}
-		if len(data) <= ToastThreshold {
-			continue
+		if len(data) <= limit {
+			return d, false, nil
 		}
-		// PG's toast_tuple_try_compression: before pushing an oversized
-		// value out-of-line, try to PGLZ-compress it, unless the column's
-		// STORAGE is EXTERNAL (which forbids compression). Keep the
-		// compressed form only when it is strictly smaller than the raw
-		// bytes, mirroring toast_compress_datum's "VARSIZE(tmp) <
-		// VARSIZE(value)" acceptance test — an incompressible value is
-		// stored raw exactly as before.
-		storeData, compressed := data, false
-		if col.Storage != "external" {
-			if comp := pglz.Compress(data); comp != nil {
-				blob := pglz.BuildCompressedVarlena(comp, len(data))
-				if len(blob) < len(data) {
-					storeData, compressed = blob, true
-				}
+		if d.Kind == KindString {
+			// COPY and the apply worker leave the check of the text to the codec,
+			// which a value stored out of line does not reach.
+			text, err := coerceTextLikeDatum(col.Type, d)
+			if err != nil {
+				return d, false, err
+			}
+			data = []byte(text)
+		}
+	} else {
+		text, ok, err := longValueText(ctx, col, d, limit)
+		if err != nil || !ok {
+			return d, false, err
+		}
+		data = []byte(text)
+	}
+	if effectiveAttStorage(col) == 'p' {
+		return d, false, nil
+	}
+	// PG's toast_tuple_try_compression: before pushing an oversized
+	// value out-of-line, try to PGLZ-compress it, unless the column's
+	// STORAGE is EXTERNAL (which forbids compression). Keep the
+	// compressed form only when it is strictly smaller than the raw
+	// bytes, mirroring toast_compress_datum's "VARSIZE(tmp) <
+	// VARSIZE(value)" acceptance test — an incompressible value is
+	// stored raw exactly as before.
+	storeData, compressed := data, false
+	if col.Storage != "external" {
+		if comp := pglz.Compress(data); comp != nil {
+			blob := pglz.BuildCompressedVarlena(comp, len(data))
+			if len(blob) < len(data) {
+				storeData, compressed = blob, true
 			}
 		}
-		// Need to toast this column — lazily allocate the output row.
-		if newRow == nil {
-			newRow = make(Row, len(row))
-			copy(newRow, row)
+	}
+	ptr, err := toastStore(ctx, ToastRelFor(rel), storeData, compressed)
+	if err != nil {
+		return d, false, fmt.Errorf("TOAST %s: %w", col.Name, err)
+	}
+	return NewToastPointerDatum(ptr), true, nil
+}
+
+// longValueText returns the text of an array, a numeric or another value whose
+// stored form is not its text, if that form takes more than limit bytes. The
+// value is encoded for it, which also checks it, and read back, so that the text
+// is the one that a scan gives. The chunks hold text because logical decoding
+// sends it as it is (toastValueText).
+func longValueText(ctx *Context, col catalog.Column, d Datum, limit int) (string, bool, error) {
+	name := strings.ToLower(col.Type.Name)
+	switch {
+	case !pgPhysicalTypeIsVarlena(col.Type):
+		return "", false, nil
+	case col.Type.IsArray:
+		if d.Kind != KindString || arrayStoredBound(name, len(d.StringValue())) <= limit {
+			return "", false, nil
 		}
-		ptr, err := toastStore(ctx, toastRel, storeData, compressed)
+	case name == "numeric" || name == "decimal":
+		if d.Kind == KindString && len(d.StringValue()) <= limit {
+			return "", false, nil
+		}
+	default:
+		// The fields of a row can take more bytes than their text.
+		if d.Kind != KindString || len(d.StringValue()) <= limit/32 {
+			return "", false, nil
+		}
+	}
+	enc, err := encodeValuePGCtx(col.Type, d, ctx, 0)
+	if err != nil {
+		return "", false, err
+	}
+	if len(enc) <= limit {
+		return "", false, nil
+	}
+	v, _, err := decodePhysicalPGValueMctx(col.Type, enc, nil)
+	if err != nil {
+		return "", false, err
+	}
+	if v.Kind != KindString && v.Kind != KindNumeric {
+		return "", false, nil
+	}
+	return v.Format(), true, nil
+}
+
+// arrayStoredBound is an upper bound of the size of a stored array whose text
+// has n bytes: an element takes a separator and a character at least.
+func arrayStoredBound(elem string, n int) int {
+	_, size, _, varlena, ok := arrayElemTypeInfo(elem)
+	if varlena || !ok {
+		return arrayHeaderSize + n + 8*(n/2+1)
+	}
+	return arrayHeaderSize + (size+8)*(n/2+1)
+}
+
+// toastWidest is the last resort of heap_toast_insert_or_update: a row that is
+// too long although none of its values is gets the widest one stored out of
+// line. ok is false if there is none left.
+func toastWidest(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row) (Row, bool, error) {
+	if ctx == nil || ctx.Pool == nil {
+		return row, false, nil
+	}
+	widest, size := -1, 13 // the size of a pointer
+	for i, col := range cols {
+		d := row[i]
+		if d.IsNull() || d.Kind == KindToastPointer || !pgPhysicalTypeIsVarlena(col.Type) || effectiveAttStorage(col) == 'p' {
+			continue
+		}
+		enc, err := encodeValuePGCtx(col.Type, d, ctx, 0)
 		if err != nil {
-			return nil, fmt.Errorf("TOAST %s: %w", col.Name, err)
+			return nil, false, err
 		}
-		newRow[i] = NewToastPointerDatum(ptr)
+		if len(enc) > size {
+			widest, size = i, len(enc)
+		}
 	}
-	if newRow != nil {
-		return newRow, nil
+	if widest < 0 {
+		return row, false, nil
 	}
-	return row, nil
+	d, ok, err := toastDatum(ctx, rel, cols[widest], row[widest], 0)
+	if err != nil || !ok {
+		return row, false, err
+	}
+	out := slices.Clone(row)
+	out[widest] = d
+	return out, true, nil
+}
+
+// toastAndEncodeRow gives the data area of the tuple that stores row, with long
+// values out of line, and the row with the pointers to them.
+func toastAndEncodeRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row) (Row, []byte, error) {
+	fail := func(err error) (Row, []byte, error) {
+		// Keep an ExecError (22P02 invalid input, 22003 out of range) as it is.
+		var ee *ExecError
+		if errors.As(err, &ee) {
+			return nil, nil, ee
+		}
+		return nil, nil, &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	row, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	if err != nil {
+		return fail(err)
+	}
+	for {
+		body, err := EncodeRowPGCtx(cols, row, ctx, 0)
+		if err != nil {
+			return fail(err)
+		}
+		size := (23+len(NullBitmapPG(row))+7)&^7 + len(body)
+		if size <= storage.MaxHeapTupleSize {
+			return row, body, nil
+		}
+		var ok bool
+		if row, ok, err = toastWidest(ctx, rel, cols, row); err != nil {
+			return fail(err)
+		} else if !ok {
+			return fail(&ExecError{Code: "54000", Message: fmt.Sprintf("row is too big: size %d, maximum size %d", (size+7)&^7, storage.MaxHeapTupleSize)})
+		}
+	}
 }
 
 // toastStore slices data into ToastMaxChunkSize chunks, writes each chunk
@@ -509,15 +661,31 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 	return result, nil
 }
 
-// detoastedDatumForType restores the datum kind for reassembled TOAST
-// bytes, mirroring the store path (ToastLargeColumnsIfNeeded accepts only
-// KindString/KindBytes payloads): bytea columns come back as KindBytes,
-// every other toastable type as KindString.
-func detoastedDatumForType(col catalog.Column, data []byte) Datum {
-	if col.Type.Name == "bytea" && !col.Type.IsArray {
-		return NewBytesDatum(data)
+// detoastedDatum makes the value of a column from the bytes that toastDatum
+// has stored.
+func detoastedDatum(ctx *Context, col catalog.Column, data []byte) (Datum, error) {
+	if !col.Type.IsArray {
+		switch strings.ToLower(col.Type.Name) {
+		case "bytea":
+			return NewBytesDatum(data), nil
+		case "numeric", "decimal":
+			enc, err := encodeValuePG(col.Type, NewStringDatum(string(data)))
+			if err != nil {
+				return Datum{}, err
+			}
+			d, _, err := decodePhysicalPGValueMctx(col.Type, enc, nil)
+			return d, err
+		}
+	} else if strings.HasPrefix(strings.ToLower(col.Type.Name), "reg") {
+		// The names of the objects are those of now.
+		enc, err := encodeArrayValuePG(col.Type, NewStringDatum(string(data)))
+		if err != nil {
+			return Datum{}, err
+		}
+		d, _, err := decodeArrayValuePGStyled(col.Type, enc, arrayOutputStyle(ctx))
+		return d, err
 	}
-	return NewStringDatum(string(data))
+	return NewStringDatum(string(data)), nil
 }
 
 // DetoastAttr resolves a single KindToastPointer attribute, replacing it
@@ -536,7 +704,7 @@ func DetoastAttr(ctx *Context, mainRel storage.RelFileNode, col catalog.Column, 
 	if err != nil {
 		return Datum{}, fmt.Errorf("detoast column %s: %w", col.Name, err)
 	}
-	return detoastedDatumForType(col, data), nil
+	return detoastedDatum(ctx, col, data)
 }
 
 // DetoastRow resolves any KindToastPointer datums in row, replacing them
@@ -585,12 +753,29 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 			return nil, fmt.Errorf("detoast column %s: %w", colName, err)
 		}
 		if i < len(cols) {
-			newRow[i] = detoastedDatumForType(cols[i], data)
+			if newRow[i], err = detoastedDatum(ctx, cols[i], data); err != nil {
+				return nil, fmt.Errorf("detoast column %s: %w", cols[i].Name, err)
+			}
 		} else {
 			newRow[i] = NewStringDatum(string(data))
 		}
 	}
 	return newRow, nil
+}
+
+// wholeHeapRow decodes all of a tuple of rel, with its out-of-line values.
+func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) (Row, error) {
+	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	if err != nil {
+		return nil, scanDecodeError(err)
+	}
+	if needsDetoast(row) {
+		if row, err = DetoastRow(ctx, rel, cols, row); err != nil {
+			return nil, err
+		}
+	}
+	applyEnumColumns(row, ctx.enumColumns(cols))
+	return row, nil
 }
 
 // updateSetRefCols collects the scanned-row column ordinals read by the

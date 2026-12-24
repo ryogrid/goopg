@@ -53,7 +53,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	var rels []optimizer.PlanRelation // of a cached plan
 	lockEpoch := executor.ExclusiveLockEpoch()
 	var stmt parser.Stmt // nil on a cache hit
-	isMove := false
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
@@ -63,8 +62,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	if node == nil {
-		stmts, move, err := parseWithMove(query)
-		isMove = move
+		stmts, err := parser.Parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
@@ -258,6 +256,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	defer sendQueued()
 	ectx.Catalog = s.sessionCatalog(sess)
+	ectx.PubSub = pubSubOf(s.cfg.PubSub, sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
@@ -275,6 +274,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// the simple path.
 	if own.open && !sess.InTransactionBlock() {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmt)
 	}
 	ectx.Snap = snap
 	own.wireStatementLocks(ectx, lockEpoch)
@@ -426,7 +426,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	} else if ectx.Session != nil {
 		own.advisoryOwner = ectx.Session
 	}
-	ectx.PubSub = s.cfg.PubSub
 	ectx.Activity = s.cfg.Activity // shows what the statement waits for
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
 	ectx.SyncRep = s.cfg.SyncRep
@@ -485,7 +484,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 
 	if cursor {
 		ectx.PlanCatalog = withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query, isMove)
+		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
 		}
@@ -541,7 +540,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	node, err = executor.LockPlan(ectx, node, rels, s.snapshotRefresher(ectx), func() (optimizer.Node, error) {
 		if stmt == nil { // the plan came from the cache
-			stmts, _, err := parseWithMove(query)
+			stmts, err := parser.Parse(query)
 			if err != nil {
 				return nil, err
 			}

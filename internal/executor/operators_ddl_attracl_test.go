@@ -25,9 +25,12 @@ func TestColumnAttNum(t *testing.T) {
 	if got := columnAttNum(tbl, "colb"); got != 2 {
 		t.Errorf("columnAttNum(colb) = %d, want 2", got)
 	}
-	// case-insensitive match
-	if got := columnAttNum(tbl, "colc"); got != 3 {
-		t.Errorf("columnAttNum(colc) = %d, want 3", got)
+	if got := columnAttNum(tbl, "ColC"); got != 3 {
+		t.Errorf("columnAttNum(ColC) = %d, want 3", got)
+	}
+	// a name that differs in case is another one
+	if got := columnAttNum(tbl, "colc"); got != 0 {
+		t.Errorf("columnAttNum(colc) = %d, want 0", got)
 	}
 	// missing column
 	if got := columnAttNum(tbl, "nope"); got != 0 {

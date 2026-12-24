@@ -1062,7 +1062,11 @@ func (r *resolver) collectVariadic(args []Node, cd *parsefunc.Candidate, p *pars
 // aggregate is ParseFuncOrColumn and transformAggregateCall for an aggregate.
 func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	var args []Node
-	for _, e := range append([]optimizer.Expr{x.Arg, x.Arg2}, x.ExtraArgs...) {
+	written := append([]optimizer.Expr{x.Arg, x.Arg2}, x.ExtraArgs...)
+	if x.WithinGroup && x.UserAgg == nil {
+		written = append([]optimizer.Expr{x.Arg}, x.ExtraArgs...) // Arg2 is the first of ExtraArgs
+	}
+	for _, e := range written {
 		if e != nil {
 			args = append(args, r.expr(e))
 		}
@@ -1073,7 +1077,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	direct := len(args)
 	order := x.OrderBy
 	if x.WithinGroup {
-		if direct > 1 || len(x.OrderBy) > 0 || x.Distinct {
+		if len(x.OrderBy) > 0 || x.Distinct {
 			parsefunc.Fail("ordered-set aggregate form")
 		}
 		order = x.WithinGroupOrderBy
@@ -1097,8 +1101,26 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	if !builtin {
 		info = parsefunc.AggInfo{Kind: 'n'}
 	}
-	if info.Kind == 'h' || (info.Kind == 'o') != x.WithinGroup || x.WithinGroup && info.Direct != direct {
+	if (info.Kind != 'n') != x.WithinGroup {
 		parsefunc.Fail("aggregate " + name)
+	}
+	if ordered := len(args) - direct; x.WithinGroup {
+		declared := len(args) - max(0, cd.NVArgs-1) // pronargs
+		var ok bool
+		switch {
+		case p.Variadic == 0 || info.Direct < declared:
+			ok = direct == info.Direct
+		case info.Kind == 'h':
+			ok = cd.NVArgs == 2*ordered
+		default:
+			ok = cd.NVArgs > ordered
+		}
+		if !ok {
+			parsefunc.Fail("aggregate " + name)
+		}
+		if info.Kind == 'h' {
+			r.unifyHypothetical(args, direct, cd.Args)
+		}
 	}
 	a := &Aggref{Func: p.OID, Kind: info.Kind, Star: x.Star}
 	a.TypeOID, a.TypeMod = r.functionArguments(args, cd.Args[:len(args)], p.RetType), -1
@@ -1135,6 +1157,31 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 		a.Filter = r.coerceToBoolean(r.expr(x.Filter))
 	}
 	return a
+}
+
+// unifyHypothetical is unify_hypothetical_args.
+func (r *resolver) unifyHypothetical(args []Node, direct int, declared []uint32) {
+	ordered := len(args) - direct
+	if ordered > direct {
+		parsefunc.Fail("hypothetical-set aggregate")
+	}
+	for h := direct - ordered; h < direct; h++ {
+		a := h + ordered
+		if declared[h] != declared[a] {
+			parsefunc.Fail("hypothetical-set aggregate")
+		}
+		if declared[h] != parsefunc.AnyOID {
+			continue
+		}
+		common := r.c.SelectCommonType([]uint32{args[a].Type(), args[h].Type()})
+		if common == 0 {
+			parsefunc.Fail("WITHIN GROUP types")
+		}
+		mod := commonTypmod(common, []Node{args[a], args[h]})
+		for _, at := range []int{h, a} {
+			args[at] = r.coerceType(args[at], common, mod, parsefunc.CoerceImplicit, ImplicitCast)
+		}
+	}
 }
 
 // sortTarget is findTargetlistEntrySQL99.

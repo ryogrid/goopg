@@ -67,12 +67,12 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 const neededMarkersKey = "\x00markers"
 
 // neededWholeRowKey marks a relation that is read as a whole row.
-func neededWholeRowKey(qual string) string { return "\x00w\x00" + strings.ToLower(qual) }
+func neededWholeRowKey(qual string) string { return "\x00w\x00" + qual }
 
-func neededUnqualKey(col string) string { return "\x00u\x00" + strings.ToLower(col) }
+func neededUnqualKey(col string) string { return "\x00u\x00" + col }
 
 func neededQualKey(qual, col string) string {
-	return "\x00q\x00" + strings.ToLower(qual) + "\x00" + strings.ToLower(col)
+	return "\x00q\x00" + qual + "\x00" + col
 }
 
 // neededColumnNamedFor reports whether column col of the relation read under
@@ -136,7 +136,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	}
 	pulledBodies := map[string]*parser.SelectStmt{}
 	for _, r := range ctx.pulledDerived {
-		pulledBodies[strings.ToLower(r.alias)] = r.body
+		pulledBodies[r.alias] = r.body
 	}
 	lookup := func(rv parser.RangeVar) *catalog.Table {
 		if rv.Subquery != nil || rv.TableFunc != nil || rv.Name == "" {
@@ -166,7 +166,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		// The names the FROM item gives its columns, `AS t (c1, c2)`
 		// included.
 		for _, b := range ctx.bindings {
-			if b.table != nil && strings.EqualFold(b.alias, qual) {
+			if b.table != nil && b.alias == qual {
 				add(b.table.Columns)
 			}
 		}
@@ -180,7 +180,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		if rv.Subquery == nil || depth > 16 {
 			return
 		}
-		body := pulledBodies[strings.ToLower(qual)]
+		body := pulledBodies[qual]
 		if body == nil {
 			body = rv.Subquery
 		}
@@ -194,7 +194,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	expandScope := func(stmt *parser.SelectStmt, pulled []*pulledDerivedRel) {
 		pulledNames := map[string][]string{}
 		for _, r := range pulled {
-			pulledNames[strings.ToLower(r.alias)] = r.names
+			pulledNames[r.alias] = r.names
 		}
 		written := make(map[string]bool, 16)
 		written[neededMarkersKey] = true
@@ -206,24 +206,24 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		visible := map[string]bool{}
 		for _, rv := range rels {
 			switch {
-			case rv.Subquery != nil && pulledNames[strings.ToLower(rv.Alias)] != nil:
+			case rv.Subquery != nil && pulledNames[rv.Alias] != nil:
 				// A pulled body's names already apply its alias list,
 				// leading columns renamed and the rest kept (M0146-0028g).
-				for _, n := range pulledNames[strings.ToLower(rv.Alias)] {
-					visible[strings.ToLower(n)] = true
+				for _, n := range pulledNames[rv.Alias] {
+					visible[n] = true
 				}
 			case len(rv.Columns) > 0:
 				for _, c := range rv.Columns {
-					visible[strings.ToLower(c)] = true
+					visible[c] = true
 				}
 			case rv.Subquery != nil:
-				for _, n := range pulledNames[strings.ToLower(rv.Alias)] {
-					visible[strings.ToLower(n)] = true
+				for _, n := range pulledNames[rv.Alias] {
+					visible[n] = true
 				}
 			default:
 				if t := lookup(rv); t != nil {
 					for _, c := range t.Columns {
-						visible[strings.ToLower(c.Name)] = true
+						visible[c.Name] = true
 					}
 				}
 			}
@@ -236,7 +236,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			if written != nil && !written[neededUnqualKey(qual)] {
 				continue
 			}
-			if visible[strings.ToLower(qual)] {
+			if visible[qual] {
 				continue
 			}
 			for _, set := range sets {
@@ -278,7 +278,7 @@ func addTableColumnNames(set map[string]bool, bindings []rangeBinding) {
 			qual = b.table.Name
 		}
 		for k, c := range b.table.Columns {
-			if neededColumnNamedFor(set, qual, c.Name) || neededColumnNamedFor(set, qual, strings.ToLower(c.Name)) {
+			if neededColumnNamedFor(set, qual, c.Name) || neededColumnNamedFor(set, qual, c.Name) {
 				added[b.base.Columns[k].Name] = true
 				added[neededQualKey(qual, b.base.Columns[k].Name)] = true
 			}
@@ -603,7 +603,7 @@ func addSublinkViews(set map[string]bool, cat catalog.Catalog) bool {
 			}
 			seen[k] = true
 			schema, rel, _ := strings.Cut(name, "\x00")
-			if _, cte := plannedCTEsOf(cat)[strings.ToLower(rel)]; cte && schema == "" {
+			if _, cte := plannedCTEsOf(cat)[rel]; cte && schema == "" {
 				continue
 			}
 			if t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}); ok && t != nil && t.View != nil && !t.IsMatView {
@@ -632,7 +632,7 @@ func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
 	for k := range set {
 		if strings.HasPrefix(k, neededAliasPrefix) {
 			f := strings.Split(k[len(neededAliasPrefix):], "\x00")
-			if _, cte := plannedCTEsOf(cat)[strings.ToLower(f[1])]; cte && f[0] == "" {
+			if _, cte := plannedCTEsOf(cat)[f[1]]; cte && f[0] == "" {
 				continue // its plan has the names of the query
 			}
 			if t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]}); ok {
@@ -645,7 +645,7 @@ func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
 	}
 	for _, r := range rows {
 		f := strings.Split(r, "\x00")
-		if _, cte := plannedCTEsOf(cat)[strings.ToLower(f[1])]; cte && f[0] == "" {
+		if _, cte := plannedCTEsOf(cat)[f[1]]; cte && f[0] == "" {
 			return false
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]})
@@ -810,13 +810,19 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 	}
 	switch x := e.(type) {
 	case *parser.ColumnRef:
-		dst[x.Column] = true
-		// M0146-0005bq-b: which relation the name was read FROM, as far as
-		// the text says — see neededQualKey.
-		if x.Table == "" {
-			dst[neededUnqualKey(x.Column)] = true
-		} else {
-			dst[neededQualKey(x.Table, x.Column)] = true
+		names := []string{x.Column}
+		if catalog.IsHeaderColumn(x.Column) {
+			names = append(names, "ctid", "tableoid") // what it is read by
+		}
+		for _, name := range names {
+			dst[name] = true
+			// M0146-0005bq-b: which relation the name was read FROM, as far as
+			// the text says — see neededQualKey.
+			if x.Table == "" {
+				dst[neededUnqualKey(name)] = true
+			} else {
+				dst[neededQualKey(x.Table, name)] = true
+			}
 		}
 		return true
 

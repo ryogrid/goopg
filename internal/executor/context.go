@@ -329,11 +329,11 @@ type Context struct {
 	// MultiAssignSubqCache caches the result row of a MultiAssignSubqRow
 	// evaluation (tuple SET subquery). Keyed by *planner.MultiAssignSubqRow
 	// pointer (as uintptr). Cleared by the update executor at the start of
-	// each row's SET evaluation so correlated subqueries are re-evaluated
-	// per row while non-correlated ones are evaluated once per row.
+	// each row's SET evaluation. Only for correlated subqueries.
+	MultiAssignSubqCache map[uintptr][]Datum
+
 	// directTargets are the scans below the statement that change a foreign table.
 	directTargets map[*optimizer.ForeignScan]*foreignChangeOp
-	MultiAssignSubqCache map[uintptr][]Datum
 
 	// StatsTarget is the effective `default_statistics_target`
 	// GUC value for the current statement. ANALYZE uses
@@ -673,6 +673,11 @@ type Context struct {
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
 	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
 
+	// CommitBetweenRelations commits and begins the next transaction, for a
+	// VACUUM or ANALYZE outside a transaction block, which handles each
+	// relation in a transaction of its own (vacuum.c). nil for others.
+	CommitBetweenRelations func(ctx *Context) error
+
 	// XactCallbacks is the session's transaction callbacks (RegisterXactCallback).
 	// Nil where there is no client session, and in parallel workers.
 	XactCallbacks *XactCallbacks
@@ -733,6 +738,9 @@ type Context struct {
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
+
+	// CursorRows returns the rows of pg_cursors.
+	CursorRows func() [][]string
 	LastSeqVal  int64
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)
@@ -2241,6 +2249,9 @@ func (c *Context) relLockTag(rel storage.RelFileNode) lmgr.LockTag {
 // ExclusiveLockEpoch moves whenever an AccessExclusiveLock on a relation is
 // granted or released; see lmgr.LockManager.ExclusiveEpoch.
 func ExclusiveLockEpoch() uint64 { return tableLockMgr.ExclusiveEpoch() }
+
+// PlansOutdated moves ExclusiveLockEpoch (catalog.InMemory.SetPlansOutdated).
+func PlansOutdated() { tableLockMgr.CatalogChanged() }
 
 // NewFastPathLocks returns the fast-path lock slots for one connection.
 func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }

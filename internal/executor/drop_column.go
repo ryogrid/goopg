@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -34,6 +33,14 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 
+	before := []int{drop}
+	for _, at := range tbl.DroppedBefore {
+		if at > drop {
+			at--
+		}
+		before = append(before, at)
+	}
+	tbl.DroppedBefore = before
 	oldCols := tbl.Columns
 	newCols := make([]catalog.Column, 0, len(oldCols)-1)
 	newCols = append(append(newCols, oldCols[:drop]...), oldCols[drop+1:]...)
@@ -74,19 +81,46 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	return nil
 }
 
-// dropColumnUsers is what DROP COLUMN does to the views, triggers and policies
-// that name the column: an error, or with CASCADE they go.
-func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.DropBehavior) error {
+// dropColumnUsers is what DROP COLUMN does to the views, triggers, policies
+// and foreign keys that name the column: an error, or with CASCADE they go.
+// With recurse the columns of the children go with it.
+func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, recurse bool, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil // such a catalog has none
 	}
-	var users []*dropObject
+	used := false
+	var columns []*dropObject
+	var add func(tbl *catalog.Table, at int)
+	add = func(tbl *catalog.Table, at int) {
+		if recurse {
+			for _, child := range append(d.im.PartitionChildren(tbl.OID, d.dbOid), d.im.InheritanceChildren(tbl.OID, d.dbOid)...) {
+				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) {
+					add(child, i)
+				}
+			}
+		}
+		users := d.columnUsers(o, tbl, at)
+		used = used || len(users) > 0
+		columns = append(columns, &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
+			desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
+			deps: func() []*dropObject { return users }})
+	}
+	add(tbl, at)
+	if !used {
+		return nil
+	}
+	return o.performDeletions(columns, behavior)
+}
+
+func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []*dropObject) {
+	users = d.keysToColumn(o, tbl, at)
 	for _, v := range viewsUsingColumn(o.ctx, d.im, tbl, at) {
 		users = append(users, d.dropTableObject(o, v))
 	}
 	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
+		// A copy goes with its original.
+		if t := &tbl.Triggers[i]; t.ParentOID == 0 && triggerUsesColumn(tbl, t, at) {
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
@@ -97,20 +131,14 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.Drop
 			}
 		}
 	}
-	if len(users) == 0 {
-		return nil
-	}
-	column := &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
-		desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
-		deps: func() []*dropObject { return users }}
-	return o.performDeletions([]*dropObject{column}, behavior)
+	return users
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column
 // besides the indexes. A CHECK left behind would refuse every row.
 func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 	ctx := o.ctx
-	is := func(c string) bool { return strings.EqualFold(c, column) }
+	is := func(c string) bool { return c == column }
 	checks, named, fks, notNull := tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints
 	recordCatalogUndo(ctx, func() {
 		tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints = checks, named, fks, notNull
@@ -201,12 +229,12 @@ func (o *ddlOp) dropOwnedSequenceRelation(seqName string) {
 // as a key, in INCLUDE, in an expression or in the predicate.
 func indexUsesColumn(idx *catalog.Index, column string) bool {
 	for _, c := range idx.Columns {
-		if strings.EqualFold(c, column) {
+		if c == column {
 			return true
 		}
 	}
 	for _, c := range idx.IncludeColumns {
-		if strings.EqualFold(c, column) {
+		if c == column {
 			return true
 		}
 	}
@@ -224,7 +252,7 @@ func indexUsesColumn(idx *catalog.Index, column string) bool {
 func exprUsesColumn(e parser.Expr, column string) bool {
 	used := false
 	optimizer.ParserColumnRefs(e, func(r *parser.ColumnRef) {
-		used = used || strings.EqualFold(r.Column, column)
+		used = used || r.Column == column
 	})
 	return used
 }
@@ -274,11 +302,22 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 
 // dropIndexConstraint is ALTER TABLE ... DROP CONSTRAINT for a constraint that
 // is an index.
-func (o *ddlOp) dropIndexConstraint(tbl *catalog.Table, idx *catalog.Index) error {
+func (o *ddlOp) dropIndexConstraint(tbl *catalog.Table, idx *catalog.Index, restrict bool) error {
 	if idx.PartitionParentOID != 0 {
 		return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot drop inherited constraint %q of relation %q", idx.Name, tbl.Name)}
 	}
-	return o.dropConstraintIndex(tbl, idx)
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	behavior := parser.DropCascade
+	if restrict {
+		behavior = parser.DropDefault
+	}
+	return o.performDeletions([]*dropObject{{class: pgConstraintRelOID, oid: idx.OID,
+		desc: "constraint " + pgQuoteIdent(idx.Name) + " on " + d.relationDesc(tbl),
+		deps: func() []*dropObject { return append(d.primaryKeyViews(o, tbl, idx), d.dropIndexObject(o, idx)) },
+		drop: func() error { return o.dropConstraintIndex(tbl, idx) }}}, behavior)
 }
 
 // dropConstraintIndex removes a constraint that is an index, and the indexes

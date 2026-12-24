@@ -2087,10 +2087,7 @@ call_stmt:
 
    Legacy is the parity target and is NARROWER than gram.y in several places,
    so the grammar is deliberately narrowed to match rather than widened to
-   upstream: a cursor may carry only [NO] SCROLL
-   before CURSOR (not BINARY / INSENSITIVE / ASENSITIVE), CLUSTER takes no
-   parenthesised option list, and MOVE is parsed-and-discarded as a
-   CompatNoopStmt with an empty body.
+   upstream: CLUSTER takes no parenthesised option list.
    ========================================================================= */
 
 savepoint_stmt:
@@ -2147,34 +2144,31 @@ close_stmt:
 		CLOSE ColId              { $$ = NewCloseStmt($<p>1, $2) }
 	| CLOSE ALL                  { $$ = NewCloseStmt($<p>1, "") }
 
-/* DECLARE name [NO] SCROLL CURSOR [WITH|WITHOUT HOLD] FOR <stmt>. gram.y also
-   accepts BINARY / INSENSITIVE / ASENSITIVE here; legacy rejects all three
-   ("expected CURSOR"), so they stay rejected. */
 /* The body is SelectStmt, not `stmt`: legacy's DECLARE calls parseSelect, and
    routing it through `stmt` would run intoWrap over it — turning
    `DECLARE c CURSOR FOR SELECT 1 INTO t` into a CREATE TABLE instead of the
    error legacy raises. */
 declare_stmt:
-		DECLARE ColId opt_cursor_scroll CURSOR opt_cursor_hold FOR SelectStmt
+		DECLARE ColId cursor_options CURSOR opt_cursor_hold FOR SelectStmt
 			{
 				sel, _ := $7.(*SelectStmt)
 				checkStrayInto(yylex, sel, "SELECT ... INTO is not allowed here", false)
-				$$ = NewDeclareCursorStmt($<p>1, $2, $7)
+				$$ = NewDeclareCursorStmt($<p>1, $2, CursorOptions($3|$5), $7)
 			}
 
-opt_cursor_scroll:
-		/* empty */   { }
-	| SCROLL          { }
-	| NO SCROLL       { }
+cursor_options:
+		/* empty */                  { $$ = 0 }
+	| cursor_options NO SCROLL       { $$ = $1 | int64(CursorNoScroll) }
+	| cursor_options SCROLL          { $$ = $1 | int64(CursorScroll) }
+	| cursor_options BINARY          { $$ = $1 | int64(CursorBinary) }
+	| cursor_options ASENSITIVE      { $$ = $1 | int64(CursorAsensitive) }
+	| cursor_options INSENSITIVE     { $$ = $1 | int64(CursorInsensitive) }
 
 opt_cursor_hold:
-		/* empty */       { }
-	| WITH HOLD           { }
-	| WITHOUT HOLD        { }
+		/* empty */       { $$ = 0 }
+	| WITH HOLD           { $$ = int64(CursorHold) }
+	| WITHOUT HOLD        { $$ = 0 }
 
-/* FETCH's direction and count collapse into (Count, Forward): ALL is -1, a
-   bare cursor is 1, and the backward directions only flip Forward — PRIOR and
-   LAST are Count=1 backward, exactly as parser.go records them. */
 fetch_stmt:
 		FETCH fetch_arg          { $$ = fetchStmt($<p>1, $2, false) }
 	| MOVE fetch_arg             { $$ = fetchStmt($<p>1, $2, true) }
@@ -2184,24 +2178,24 @@ fetch_arg:
 	   sharing the optional cursor_from used below: an EMPTY nonterminal here
 	   would reduce right after FETCH and decide before the direction word is
 	   visible — 16 extra shift/reduce conflicts. */
-		cursor_ref                                   { $$ = &fetchSpec{count: 1, forward: true, name: $1} }
-	| FROM cursor_ref                                { $$ = &fetchSpec{count: 1, forward: true, name: $2} }
-	| IN_P cursor_ref                                { $$ = &fetchSpec{count: 1, forward: true, name: $2} }
-	| ALL cursor_from cursor_ref                     { $$ = &fetchSpec{count: -1, forward: true, name: $3} }
-	| signed_iconst cursor_from cursor_ref           { $$ = &fetchSpec{count: $1, forward: true, name: $3} }
-	| NEXT cursor_from cursor_ref                    { $$ = &fetchSpec{count: 1, forward: true, name: $3} }
-	| PRIOR cursor_from cursor_ref                   { $$ = &fetchSpec{count: 1, forward: false, name: $3} }
-	| FIRST_P cursor_from cursor_ref                 { $$ = &fetchSpec{count: 1, forward: true, name: $3} }
-	| LAST_P cursor_from cursor_ref                  { $$ = &fetchSpec{count: 1, forward: false, name: $3} }
-	| ABSOLUTE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| RELATIVE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| FORWARD fetch_count cursor_from cursor_ref     { $$ = &fetchSpec{count: $2, forward: true, name: $4} }
-	| BACKWARD fetch_count cursor_from cursor_ref    { $$ = &fetchSpec{count: $2, forward: false, name: $4} }
+		cursor_ref                                   { $$ = &fetchSpec{FetchForward, 1, $1} }
+	| FROM cursor_ref                                { $$ = &fetchSpec{FetchForward, 1, $2} }
+	| IN_P cursor_ref                                { $$ = &fetchSpec{FetchForward, 1, $2} }
+	| ALL cursor_from cursor_ref                     { $$ = &fetchSpec{FetchForward, FetchAll, $3} }
+	| signed_iconst cursor_from cursor_ref           { $$ = &fetchSpec{FetchForward, $1, $3} }
+	| NEXT cursor_from cursor_ref                    { $$ = &fetchSpec{FetchForward, 1, $3} }
+	| PRIOR cursor_from cursor_ref                   { $$ = &fetchSpec{FetchBackward, 1, $3} }
+	| FIRST_P cursor_from cursor_ref                 { $$ = &fetchSpec{FetchAbsolute, 1, $3} }
+	| LAST_P cursor_from cursor_ref                  { $$ = &fetchSpec{FetchAbsolute, -1, $3} }
+	| ABSOLUTE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{FetchAbsolute, $2, $4} }
+	| RELATIVE_P signed_iconst cursor_from cursor_ref { $$ = &fetchSpec{FetchRelative, $2, $4} }
+	| FORWARD fetch_count cursor_from cursor_ref     { $$ = &fetchSpec{FetchForward, $2, $4} }
+	| BACKWARD fetch_count cursor_from cursor_ref    { $$ = &fetchSpec{FetchBackward, $2, $4} }
 
 fetch_count:
 		/* empty */      { $$ = int64(1) }
 	| signed_iconst      { $$ = $1 }
-	| ALL                { $$ = int64(-1) }
+	| ALL                { $$ = int64(FetchAll) }
 
 cursor_from:
 		/* empty */   { }
@@ -2483,7 +2477,7 @@ create_type_stmt:
 	| CREATE TYPE_P qualified_name '(' type_opt_list ')'
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
-				st.HasOptions = true
+				st.HasOptions, st.Options = true, $5
 				$$ = st
 			}
 	| CREATE TYPE_P qualified_name AS ENUM_P '(' enum_val_list ')'
@@ -2496,6 +2490,12 @@ create_type_stmt:
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
 				st.IsComposite, st.CompositeFields = true, $6
+				$$ = st
+			}
+	| CREATE TYPE_P qualified_name AS '(' ')'
+			{
+				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
+				st.IsComposite = true
 				$$ = st
 			}
 	| CREATE TYPE_P qualified_name AS RANGE '(' range_opt_list ')'
@@ -2522,7 +2522,7 @@ type_field_list:
    parseCreateType's inner scan does. */
 type_field:
 		ColId col_type_name opt_field_collate
-			{ $$ = NewTypeField(lowerIdent($1), rawTypeSpan(yylex, $<p>2), $3) }
+			{ $$ = NewTypeField($1, rawTypeSpan(yylex, $<p>2), $3) }
 
 opt_field_collate:
 		/* empty */          { $$ = "" }
@@ -2531,8 +2531,8 @@ opt_field_collate:
 /* The base-type option list reaches the AST only as HasOptions, so the values
    are accepted in the shapes gram.y allows and then dropped. */
 type_opt_list:
-		type_opt                        { }
-	| type_opt_list ',' type_opt        { }
+		type_opt                        { $$ = $1 }
+	| type_opt_list ',' type_opt        { $$ = append($1, $3...) }
 
 /* gram.y's def_elem takes a ColLabel, which upstream widens to EVERY keyword.
    This grammar's ColLabel already reaches type_func_name_keyword (so LIKE and
@@ -2540,22 +2540,27 @@ type_opt_list:
    fragments); only the RESERVED words need their own alternative, and DEFAULT
    is the one that shows up as a base-type option name. */
 type_opt:
-		type_opt_name                       { }
-	| type_opt_name '=' type_opt_value      { }
+		type_opt_name                       { $$ = []TypeOption{{Pos: $<p>1, Name: $1}} }
+	| type_opt_name '=' type_opt_value
+			{
+				o := $3[0]
+				o.Pos, o.Name = $<p>1, $1
+				$$ = []TypeOption{o}
+			}
 
 type_opt_name:
-		ColLabel     { }
-	| DEFAULT        { }
+		ColLabel     { $$ = lowerIdent($1) }
+	| DEFAULT        { $$ = "default" }
 
 type_opt_value:
-		ColId                           { }
-	| ColId '(' opt_func_args ')'       { }
-	| ColId '.' ColId                   { }
-	| SCONST                            { }
-	| signed_iconst                     { }
-	| FCONST                            { }
-	| TRUE_P                            { }
-	| FALSE_P                           { }
+		ColId                           { $$ = []TypeOption{{Kind: 'n', Value: lowerIdent($1)}} }
+	| ColId '(' opt_func_args ')'       { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
+	| ColId '.' ColId                   { $$ = []TypeOption{{Kind: 'n', Schema: lowerIdent($1), Value: lowerIdent($3)}} }
+	| SCONST                            { $$ = []TypeOption{{Kind: 's', Value: $1}} }
+	| signed_iconst                     { $$ = []TypeOption{{Kind: 'i', Value: strconv.FormatInt($1, 10)}} }
+	| FCONST                            { $$ = []TypeOption{{Kind: 'f', Value: $1}} }
+	| TRUE_P                            { $$ = []TypeOption{{Kind: 's', Value: "true"}} }
+	| FALSE_P                           { $$ = []TypeOption{{Kind: 's', Value: "false"}} }
 
 range_opt_list:
 		range_opt                       { $$ = appendRangeOpt(nil, $1.(*kvPair)) }
@@ -2698,12 +2703,26 @@ create_trigger_stmt:
 		opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $3, objectNameFromQn($7), false, $4, $5, nil, $8, $9, $10, objectNameFromQn($12), $14)) }
+	| CREATE OR REPLACE TRIGGER ColId trig_timing trig_events ON qualified_name
+		opt_trig_referencing opt_trig_foreach opt_trig_when
+		EXECUTE trig_func '(' opt_trig_args ')'
+			{
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $5, objectNameFromQn($9), false, $6, $7, nil, $10, $11, $12, objectNameFromQn($14), $16))
+				$$.(*CreateTriggerStmt).Replace = true
+			}
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
 		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, $6, $9, $10, $11, $12, objectNameFromQn($14), $16)) }
+	| CREATE OR REPLACE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
+		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		EXECUTE trig_func '(' opt_trig_args ')'
+			{
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, $8, $11, $12, $13, $14, objectNameFromQn($16), $18))
+				$$.(*CreateTriggerStmt).Replace = true
+			}
 
 trig_timing:
 		ColId              { $$ = trigTiming($1) }
@@ -2789,6 +2808,10 @@ trig_arg:
 drop_trigger_stmt:
 		DROP TRIGGER opt_if_exists_drop ColId ON qualified_name opt_drop_behavior
 			{ $$ = NewDropTriggerStmt($<p>1, $4, objectNameFromQn($6), $3) }
+
+alter_trigger_stmt:
+		ALTER TRIGGER ColId ON qualified_name RENAME TO ColId
+			{ $$ = NewAlterTriggerRenameStmt($<p>1, $3, objectNameFromQn($5), $8) }
 
 /* ---------------------------------------------------------------------------
    COMMENT ON <kind> <name> IS { 'text' | NULL }. The object-kind vocabulary is
@@ -3423,6 +3446,7 @@ alter_type_action:
 			{ $$ = altTypeRenameAttr($3, $5) }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
+	| SET SCHEMA ColId                     { $$ = altTypeSchema($3) }
 	/* The attribute subcommands are a COMMA-SEPARATED list, and AttrCmds[0] is
 	   mirrored into the legacy scalar fields (the executor reads those when
 	   there is at most one). The attribute type is stored as the RAW token
@@ -3443,6 +3467,7 @@ type_set_elem:
 
 type_set_arg:
 		ColId          { $$ = lowerIdent($1) }   /* NONE is a ColId */
+	| ColId '.' ColId  { $$ = lowerIdent($1) + "." + lowerIdent($3) }
 	| SCONST         { $$ = $1 }
 
 attr_cmd_list:
@@ -3451,11 +3476,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", lowerIdent($3), rawTypeSpan(yylex, $<p>4), $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", lowerIdent($4), "", "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", "", $3) }
 	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", lowerIdent($3), rawTypeSpan(yylex, $<p>6), $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $7, false) }
 
 /* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
    and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal
@@ -3496,6 +3521,7 @@ alter_domain_action:
 	| RENAME CONSTRAINT ColId TO ColId        { $$ = altDomRenameConstraint($3, $5) }
 	| RENAME TO ColId                         { $$ = altDomRenameTo($3) }
 	| OWNER TO alter_fn_owner                 { $$ = altDomOwner($3) }
+	| SET SCHEMA ColId                        { $$ = altDomSchema($3) }
 
 /* ============================================================================
    P5.11 — COPY (gram.y CopyStmt).
@@ -3740,13 +3766,37 @@ unlisten_stmt:
 		UNLISTEN ColId            { $$ = NewUnlistenStmt($<p>1, $2, false) }
 	| UNLISTEN '*'                { $$ = NewUnlistenStmt($<p>1, "", true) }
 
-/* Only SET SCHEMA has a real AST; legacy answers every other ALTER
-   MATERIALIZED VIEW form with a CompatNoopStmt, so the dispatcher gates on it. */
+/* gram.y has ALTER MATERIALIZED VIEW ... alter_table_cmds, too: the executor
+   refuses the actions that a materialized view does not take. */
 alter_matview_stmt:
-		ALTER MATERIALIZED VIEW qualified_name SET SCHEMA ColId
+		ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name alter_action_list
 			{
-				st := NewAlterIndexStmt($<p>1, objectNameFromQn($4), "ALTER MATERIALIZED VIEW")
-				st.SetSchema = $7
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.Actions = $6.([]AlterTableAction)
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name OWNER TO alter_fn_owner
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.OwnerTo = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET SCHEMA ColId
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.SetSchema = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET '(' str_pair_list ')'
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				a := NewATActionAt(AlterTableSetReloptions, $<p>6)
+				a.With = strPairMap($8)
+				st.Actions = []AlterTableAction{*a}
 				$$ = st
 			}
 

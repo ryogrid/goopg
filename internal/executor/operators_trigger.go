@@ -68,6 +68,16 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
+		if needsDetoast(oldRow) || needsDetoast(newRow) {
+			rel := ctx.Catalog.RelFileNode(tbl)
+			var err error
+			if oldRow, err = DetoastRow(ctx, rel, tbl.Columns, oldRow); err != nil {
+				return nil, false, err
+			}
+			if newRow, err = DetoastRow(ctx, rel, tbl.Columns, newRow); err != nil {
+				return nil, false, err
+			}
+		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, oldRow, newRow); err != nil {
 			return nil, false, err
 		} else if !pass {
@@ -111,6 +121,11 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 			if eventLow == "insert" || eventLow == "update" {
 				newRow = retRow
 			}
+			if eventLow == "insert" && trig.ParentOID != 0 {
+				if err := stillInPartition(ctx, trig.Name, tbl, newRow); err != nil {
+					return nil, false, err
+				}
+			}
 			// DELETE: if trigger returned OLD (non-nil), proceed.
 		}
 	}
@@ -144,17 +159,14 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
-		// goopg does not materialise transition tables (REFERENCING OLD /
-		// NEW TABLE), so a body reading one would fail and abort the DML.
-		// Such a trigger stays unfired, as every statement trigger was
-		// before M0146-0076 (deferral ledger 2026-10-06).
-		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
-			continue
-		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, nil, nil); err != nil {
 			return err
 		} else if !pass {
 			continue
+		}
+		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
+			return &ExecError{Code: "0A000", Message: "transition tables of a trigger are not supported",
+				Detail: fmt.Sprintf("Trigger \"%s\" on table \"%s\" has a REFERENCING clause.", trig.Name, tbl.Name)}
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
@@ -177,6 +189,27 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		}
 	}
 	return nil
+}
+
+// checkTriggerWhenSystemColumns refuses the system columns that WHEN cannot read:
+// those of NEW before the row is stored (CreateTriggerFiringOn), and here also
+// those of the tuple header, which the rows of a trigger do not carry.
+func checkTriggerWhenSystemColumns(s *parser.CreateTriggerStmt) error {
+	var refused error
+	rewriteParserExpr(s.WhenExpr, func(x parser.Expr) (parser.Expr, bool) {
+		ref, ok := x.(*parser.ColumnRef)
+		if !ok || refused != nil || !isSystemColumn(ref.Column) {
+			return nil, false
+		}
+		switch {
+		case ref.Table == "new" && s.Timing == parser.TriggerBefore:
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: "BEFORE trigger's WHEN condition cannot reference NEW system columns"}
+		case ref.Column != "tableoid":
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: fmt.Sprintf("system column \"%s\" in the WHEN condition of a trigger is not supported", ref.Column)}
+		}
+		return nil, false
+	})
+	return refused
 }
 
 // triggerWhenPasses evaluates trig's WHEN condition against the event's
@@ -246,11 +279,11 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			// PG also exposes ctid / xmin / … of OLD (and of NEW in an
 			// AFTER trigger), which goopg's rows do not carry; such a
 			// reference is left unbound and fails to plan (ledgered).
-			if strings.EqualFold(r.Column, "tableoid") {
+			if r.Column == "tableoid" {
 				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}), true
 			}
 			for i, col := range tbl.Columns {
-				if !col.Dropped && strings.EqualFold(col.Name, r.Column) {
+				if !col.Dropped && col.Name == r.Column {
 					d := NullDatum
 					if i < len(row) {
 						d = row[i]

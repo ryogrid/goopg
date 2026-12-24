@@ -151,7 +151,12 @@ func tableDependRows(ctx *Context, tbl *catalog.Table, defaults map[int16]uint32
 				add(trigger, dependObject{class: pgConstraintRelOID, oid: t.ConstraintOID}, 'i')
 				continue
 			}
-			add(trigger, self, 'a')
+			if t.ParentOID != 0 {
+				add(trigger, dependObject{class: pgTriggerRelOID, oid: t.ParentOID}, 'P')
+				add(trigger, self, 'S')
+			} else {
+				add(trigger, self, 'a')
+			}
 			for _, c := range t.UpdateColumns {
 				add(trigger, column(int16(columnNumber(tbl, c)+1)), 'n')
 			}

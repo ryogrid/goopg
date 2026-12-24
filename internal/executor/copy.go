@@ -242,7 +242,6 @@ type CopyFromExecutor struct {
 	stmtBegun       bool
 	stmtEnded       bool
 	after           afterTriggerQuery
-	parts           *partitionTriggers
 	// lineNo is the 1-based physical line counter PG's CONTEXT message
 	// reports ("COPY tbl, line N", copyfromparse.c CopyFromErrorCallback).
 	// Incremented once per PushLine call, matching cur_lineno's per-line
@@ -476,7 +475,6 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		cols:             cols,
 		defaults:         defaults,
 		hasRowBefore:     hasRowBefore,
-		parts:            newPartitionTriggers(ctx, plan.Table),
 		hasStmtTriggers:  hasStmtTriggers,
 		insteadOf:        insteadOf,
 		format:           format,
@@ -822,7 +820,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	}
 
 	if c.route != nil {
-		if routed, err := c.route.store(row, c.lineLen, c.hasRowBefore); routed || err != nil {
+		if routed, err := c.route.store(row, c.lineLen); routed || err != nil {
 			return err
 		}
 	}
@@ -831,30 +829,13 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// replace or suppress it; constraints check what they return (PG
 	// CopyFrom: ExecBRInsertTriggers precedes ExecConstraints). A
 	// suppressed row is not stored and not counted (M0146-0055).
-	if c.hasRowBefore {
+	if c.hasRowBefore && c.plan.Table.PartitionMethod == "" { // else storeRoutedRow
 		newRow, ok, err := fireTriggers(c.ctx, c.plan.Table, "before", "insert", nil, row)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return nil
-		}
-		row = newRow
-		if c.route != nil {
-			if err := c.route.localStays(row); err != nil {
-				return err
-			}
-		}
-	}
-	if c.parts != nil {
-		newRow, ok, err := c.parts.beforeRow(row, func() error {
-			if c.route == nil {
-				return nil
-			}
-			return c.route.queued(c.route.flush)
-		})
-		if err != nil || !ok {
-			return err
 		}
 		row = newRow
 	}
@@ -959,12 +940,6 @@ func (c *CopyFromExecutor) queueStored(tbl *catalog.Table, row, stored Row, ptr 
 	saved := c.ctx.afterTrigQuery
 	c.ctx.afterTrigQuery = &c.after
 	defer func() { c.ctx.afterTrigQuery = saved }()
-	if tbl != target {
-		// Until partitions have copies of their parent's triggers (P14-5).
-		if err := queueAfterRowTriggers(c.ctx, target, "insert", nil, row, nil); err != nil {
-			return err
-		}
-	}
 	return queueAfterRowEvent(c.ctx, tbl, "insert", nil, stored, nil, fkCheckOf(c.ctx, target, tbl, ptr, nil, row, target.ForeignKeys))
 }
 
@@ -991,11 +966,19 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := c.leaves.lock(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
-	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
+	leafRow, ok, err := beforeInsertInPartition(c.ctx, leaf, remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row), func() error {
+		if c.route == nil {
+			return nil
+		}
+		return c.route.queued(c.route.flush)
+	})
+	if err != nil || !ok {
+		return err
+	}
 	if err := computeStoredGenerated(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
 		return err
 	}
-	if err := checkPartitionConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Table); err != nil {
+	if err := checkRoutedRow(c.ctx, c.plan.Table, leaf, leafRow); err != nil {
 		return err
 	}
 	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {

@@ -47,7 +47,8 @@ func TestAlterView(t *testing.T) {
 		} {
 		assertParity(t, q)
 	}
-	// Outside these seven forms legacy falls through to a skip-to-semicolon
-	// no-op, so the rest stays on the legacy path.
-	assertNotRouted(t, "ALTER VIEW v DEPENDS ON EXTENSION e")
+	// Every other form is an error; it must not report success.
+	if _, err := Parse("ALTER VIEW v DEPENDS ON EXTENSION e"); err == nil {
+		t.Error("ALTER VIEW ... DEPENDS ON EXTENSION was accepted")
+	}
 }

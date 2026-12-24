@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -395,7 +394,7 @@ func (sc *sjiScope) addLeaf(rv parser.RangeVar, cat catalog.Catalog, leafIdx int
 			if i < len(rv.Columns) {
 				name = rv.Columns[i]
 			}
-			lf.cols = append(lf.cols, strings.ToLower(name))
+			lf.cols = append(lf.cols, name)
 		}
 		lf.colsKnown = true
 	}
@@ -440,7 +439,7 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 		}
 		for _, c := range cte.schema {
 			if !c.Resjunk {
-				names = append(names, strings.ToLower(c.Name))
+				names = append(names, c.Name)
 			}
 		}
 	default:
@@ -450,7 +449,7 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 		return nil, false
 	}
 	for i, a := range rv.Columns {
-		names[i] = strings.ToLower(a)
+		names[i] = a
 	}
 	return names, true
 }
@@ -459,19 +458,19 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 // of: an AS alias, a bare column reference and a plain function call.
 func certainTargetName(tg parser.ResTarget) (string, bool) {
 	if tg.Alias != "" {
-		return strings.ToLower(tg.Alias), true
+		return tg.Alias, true
 	}
 	switch e := tg.Expr.(type) {
 	case *parser.ColumnRef:
 		if e.Column == "" || e.Column == "*" {
 			return "", false
 		}
-		return strings.ToLower(e.Column), true
+		return e.Column, true
 	case *parser.FuncCall:
 		if e.Name.Name == "" {
 			return "", false
 		}
-		return strings.ToLower(e.Name.Name), true
+		return e.Name.Name, true
 	}
 	return "", false
 }
@@ -484,9 +483,9 @@ func sjiLeafMatchesQualifier(lf sjiLeaf, table, schema string) bool {
 		return false
 	}
 	if lf.alias != "" {
-		return strings.EqualFold(table, lf.alias)
+		return table == lf.alias
 	}
-	return strings.EqualFold(table, lf.name)
+	return table == lf.name
 }
 
 // resolveSjiColumn maps one ON-clause ColumnRef to its leaf bit, mirroring
@@ -553,7 +552,7 @@ func resolveSjiColumn(ref *parser.ColumnRef, sc *sjiScope, item int) (int, bool)
 		if name == "" {
 			name = sc.leaves[i].name
 		}
-		if strings.EqualFold(ref.Column, name) {
+		if ref.Column == name {
 			if match != -1 {
 				return 0, false
 			}
@@ -573,7 +572,7 @@ func sjiLeafHasColumn(sc *sjiScope, lf sjiLeaf, column string) bool {
 		_, ok := sc.cat.LookupColumn(lf.table, column)
 		return ok
 	}
-	col := strings.ToLower(column)
+	col := column
 	for _, c := range lf.cols {
 		if c == col {
 			return true
@@ -748,7 +747,7 @@ func sjiClauseRelids(qual parser.Expr, using *usingRelids, sc *sjiScope, item in
 			if key == "" {
 				key = lf.name
 			}
-			if strings.EqualFold(name, key) {
+			if name == key {
 				if match != -1 {
 					match = -2
 					break

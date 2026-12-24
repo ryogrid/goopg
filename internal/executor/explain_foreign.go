@@ -140,15 +140,20 @@ func lockedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bo
 // child, the plan of the UPDATE or DELETE n of an inheritance tree.
 func treeResultOutput(n, child optimizer.Node, reg *subPlanReg) ([]string, bool) {
 	t := treeOf(n)
-	if t == nil || !t.Recheck || reg.names() == nil {
+	if t == nil || reg.names() == nil {
 		return nil, false
 	}
-	lr := t.Locked(child)
-	proj, first := lr.Projection()
-	if proj == nil || !lr.NeedsResult(first, lr.PlanTargets(proj, nil)) {
+	proj, first := t.Result(child)
+	if proj == nil {
 		return nil, false
 	}
-	return lockRowsOutput(lr, first, reg, true)
+	if _, ok := reg.targetList(proj, true); ok {
+		return reg.listText(reg.targets[proj], first, true), true
+	}
+	if !t.Recheck {
+		return nil, false
+	}
+	return lockRowsOutput(t.Locked(child), first, reg, true)
 }
 
 // treeReturningOutput is the RETURNING list of n, whose target has members: they

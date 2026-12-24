@@ -117,7 +117,7 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 			col.Name = strings.TrimSpace(defaultExprToSQL(col.Expr))
 		} else {
 			col.AttNum = slices.IndexFunc(parent.Columns, func(c catalog.Column) bool {
-				return !c.Dropped && strings.EqualFold(c.Name, parent.PartitionKey[i])
+				return !c.Dropped && c.Name == parent.PartitionKey[i]
 			})
 			if col.AttNum < 0 {
 				return nil, partition.KeyError(parent)
@@ -344,6 +344,11 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 				d = c
 			}
 			return btree(ctx, d)
+		}
+	case "tid":
+		return func(ctx *Context, d Datum) ([]byte, error) {
+			tid, err := ParseTID(d.StringValue())
+			return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32(nil, uint32(tid.Block)), uint16(tid.Offset)), err
 		}
 	case "pg_lsn":
 		return func(ctx *Context, d Datum) ([]byte, error) {

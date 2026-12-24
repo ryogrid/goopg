@@ -392,8 +392,9 @@ var routedCreatePairs = map[string]map[string]bool{
 		"sequence": true, "type": true, "domain": true, // P5.10
 		"index": true, // P5.12
 		"view": true, // P5.13
-		"materialized": true, // P5.14 (SET SCHEMA only, see alterMatviewRouted)
+		"materialized": true, // P5.14
 		"event": true, // P7.2 — ALTER EVENT TRIGGER
+		"trigger": true,
 		"system": true, // M0122-0008 — ALTER SYSTEM
 		"large": true}, // M0149-0001h1a — ALTER LARGE OBJECT … OWNER TO (legacy rejected every form)
 	"drop": {"table": true, "index": true, "view": true, "materialized": true, // P5.1
@@ -472,12 +473,6 @@ func secondKeywordRouted(frag []Token, key string) bool {
 	}
 	if key == "alter" && second == "index" {
 		return alterIndexRouted(frag)
-	}
-	if key == "alter" && second == "view" {
-		return alterViewRouted(frag)
-	}
-	if key == "alter" && second == "materialized" {
-		return alterMatviewRouted(frag)
 	}
 	return true
 }
@@ -576,12 +571,8 @@ func alterDomainRouted(frag []Token) bool {
 			continue
 		}
 		if seen == 3 && act == "set" {
-			// SET has three spellings and the grammar covers only two.
-			// `SET SCHEMA` is a relation operation ddl.go answers with a
-			// CompatNoopStmt from a skip-to-semicolon scan, so routing it
-			// turned a working statement into a 42601.
 			switch strings.ToLower(tok.Value) {
-			case "not", "default":
+			case "not", "default", "schema":
 				return true
 			}
 			return false
@@ -643,61 +634,6 @@ func alterIndexRouted(frag []Token) bool {
 		}
 	}
 	return false
-}
-
-// alterViewActions names the ALTER VIEW actions the grammar covers; legacy
-// falls through to a skip-to-semicolon no-op for the rest. Unlike ALTER INDEX,
-// ALTER VIEW takes IF EXISTS, so the scan skips that pair first.
-var alterViewActions = map[string]bool{
-	"rename": true, "owner": true, "set": true, "reset": true, "alter": true,
-}
-
-func alterViewRouted(frag []Token) bool {
-	// frag is ALTER VIEW [IF EXISTS] <name> <action> ...; the name may be dotted.
-	rest := frag[2:]
-	if len(rest) >= 2 && strings.EqualFold(rest[0].Value, "if") && strings.EqualFold(rest[1].Value, "exists") {
-		rest = rest[2:]
-	}
-	seen := 0
-	for _, tok := range rest {
-		if tok.Kind == TokenSymbol && tok.Value == "." {
-			seen = 0 // a dot means the name continues
-			continue
-		}
-		if tok.Kind != TokenKeyword && tok.Kind != TokenIdent {
-			continue
-		}
-		seen++
-		if seen == 2 {
-			return alterViewActions[strings.ToLower(tok.Value)]
-		}
-	}
-	return false
-}
-
-// alterMatviewRouted — only `ALTER MATERIALIZED VIEW <name> SET SCHEMA <s>`
-// has a real AST; legacy answers every other form with a CompatNoopStmt built
-// by a skip-to-semicolon scan.
-func alterMatviewRouted(frag []Token) bool {
-	words := make([]string, 0, 4)
-	seen := 0
-	for _, tok := range frag[3:] { // past ALTER MATERIALIZED VIEW
-		if tok.Kind == TokenSymbol && tok.Value == "." {
-			seen = 0 // a dot means the name continues
-			continue
-		}
-		if tok.Kind != TokenKeyword && tok.Kind != TokenIdent {
-			continue
-		}
-		seen++
-		if seen >= 2 {
-			words = append(words, strings.ToLower(tok.Value))
-			if len(words) == 2 {
-				break
-			}
-		}
-	}
-	return len(words) == 2 && words[0] == "set" && words[1] == "schema"
 }
 
 // createRoutineRouted vetoes the two CREATE FUNCTION / PROCEDURE sub-forms the

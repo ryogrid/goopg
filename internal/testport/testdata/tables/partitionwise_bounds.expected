@@ -1,0 +1,451 @@
+-- Joins by partitions of tables whose bounds differ (partition_bounds_merge).
+SET enable_partitionwise_join = on;
+SET
+SET max_parallel_workers_per_gather = 0;
+SET
+CREATE TABLE r1 (a int, b int, t text) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE TABLE r1_1 PARTITION OF r1 FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE r1_2 PARTITION OF r1 FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+CREATE TABLE r1_3 PARTITION OF r1 FOR VALUES FROM (300) TO (400);
+CREATE TABLE
+CREATE TABLE r2 (t text, a int) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE TABLE r2_1 PARTITION OF r2 FOR VALUES FROM (20) TO (90);
+CREATE TABLE
+CREATE TABLE r2_2 PARTITION OF r2 FOR VALUES FROM (100) TO (250);
+CREATE TABLE
+CREATE TABLE r3 (a int, c int) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE TABLE r3_1 PARTITION OF r3 FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE r3_d PARTITION OF r3 DEFAULT;
+CREATE TABLE
+CREATE TABLE r4 (a int, d int) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE TABLE r4_1 PARTITION OF r4 FOR VALUES FROM (0) TO (150);
+CREATE TABLE
+CREATE TABLE r4_2 PARTITION OF r4 FOR VALUES FROM (150) TO (400);
+CREATE TABLE
+INSERT INTO r1 SELECT i, i % 7, 'a' || i % 13 FROM generate_series(0, 399) i WHERE i NOT BETWEEN 200 AND 299;
+INSERT 0 300
+INSERT INTO r2 SELECT 'b' || i % 11, i FROM generate_series(20, 249) i WHERE i NOT BETWEEN 90 AND 99;
+INSERT 0 220
+INSERT INTO r3 SELECT i, i % 5 FROM generate_series(0, 500, 2) i;
+INSERT 0 251
+INSERT INTO r3 VALUES (NULL, 1);
+INSERT 0 1
+INSERT INTO r4 SELECT i, i FROM generate_series(0, 399) i;
+INSERT 0 400
+ANALYZE r1; ANALYZE r2; ANALYZE r3; ANALYZE r4;
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT * FROM r1 JOIN r2 ON r1.a = r2.a;
+              QUERY PLAN              
+--------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (r1_1.a = r2_1.a)
+         ->  Seq Scan on r1_1
+         ->  Hash
+               ->  Seq Scan on r2_1
+   ->  Hash Join
+         Hash Cond: (r2_2.a = r1_2.a)
+         ->  Seq Scan on r2_2
+         ->  Hash
+               ->  Seq Scan on r1_2
+(11 rows)
+
+SELECT count(*), sum(b), min(r2.t) FROM r1 JOIN r2 ON r1.a = r2.a;
+ count | sum | min 
+-------+-----+-----
+   170 | 509 | b0
+(1 row)
+
+-- A partition of the outer side has no partner: no join by partitions.
+EXPLAIN (COSTS OFF) SELECT * FROM r1 LEFT JOIN r2 ON r1.a = r2.a;
+             QUERY PLAN             
+------------------------------------
+ Hash Left Join
+   Hash Cond: (r1.a = r2.a)
+   ->  Append
+         ->  Seq Scan on r1_1
+         ->  Seq Scan on r1_2
+         ->  Seq Scan on r1_3
+   ->  Hash
+         ->  Append
+               ->  Seq Scan on r2_1
+               ->  Seq Scan on r2_2
+(10 rows)
+
+SELECT count(*), sum(b), count(r2.t) FROM r1 LEFT JOIN r2 ON r1.a = r2.a;
+ count | sum | count 
+-------+-----+-------
+   300 | 894 |   170
+(1 row)
+
+-- This one has one, and so has the rest.
+EXPLAIN (COSTS OFF) SELECT * FROM r2 LEFT JOIN r1 ON r1.a = r2.a;
+              QUERY PLAN              
+--------------------------------------
+ Append
+   ->  Hash Right Join
+         Hash Cond: (r1_1.a = r2_1.a)
+         ->  Seq Scan on r1_1
+         ->  Hash
+               ->  Seq Scan on r2_1
+   ->  Hash Left Join
+         Hash Cond: (r2_2.a = r1_2.a)
+         ->  Seq Scan on r2_2
+         ->  Hash
+               ->  Seq Scan on r1_2
+(11 rows)
+
+SELECT count(*), count(b), min(r2.t) FROM r2 LEFT JOIN r1 ON r1.a = r2.a;
+ count | count | min 
+-------+-------+-----
+   220 |   170 | b0
+(1 row)
+
+SELECT count(*), count(b), count(r2.t) FROM r1 FULL JOIN r2 ON r1.a = r2.a;
+ count | count | count 
+-------+-------+-------
+   350 |   300 |   220
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM r1 WHERE EXISTS (SELECT 1 FROM r2 WHERE r1.a = r2.a);
+              QUERY PLAN              
+--------------------------------------
+ Append
+   ->  Hash Semi Join
+         Hash Cond: (r1_1.a = r2_1.a)
+         ->  Seq Scan on r1_1
+         ->  Hash
+               ->  Seq Scan on r2_1
+   ->  Hash Right Semi Join
+         Hash Cond: (r2_2.a = r1_2.a)
+         ->  Seq Scan on r2_2
+         ->  Hash
+               ->  Seq Scan on r1_2
+(11 rows)
+
+SELECT count(*), sum(b) FROM r1 WHERE EXISTS (SELECT 1 FROM r2 WHERE r1.a = r2.a);
+ count | sum 
+-------+-----
+   170 | 509
+(1 row)
+
+SELECT count(*), sum(b) FROM r1 WHERE NOT EXISTS (SELECT 1 FROM r2 WHERE r1.a = r2.a);
+ count | sum 
+-------+-----
+   130 | 385
+(1 row)
+
+-- The default partition is the partner of all partitions without one, but of one only.
+EXPLAIN (COSTS OFF) SELECT * FROM r1 JOIN r3 ON r1.a = r3.a;
+               QUERY PLAN                
+-----------------------------------------
+ Hash Join
+   Hash Cond: (r1.a = r3.a)
+   ->  Append
+         ->  Seq Scan on r1_1
+         ->  Seq Scan on r1_2
+         ->  Seq Scan on r1_3
+   ->  Hash
+         ->  Append
+               ->  Seq Scan on r3_1
+               ->  Seq Scan on r3_d r3_2
+(10 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM r1 JOIN r3 ON r1.a = r3.a WHERE r1.a < 300;
+              QUERY PLAN               
+---------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (r1_1.a = r3_1.a)
+         ->  Seq Scan on r1_1
+               Filter: (a < 300)
+         ->  Hash
+               ->  Seq Scan on r3_1
+   ->  Hash Join
+         Hash Cond: (r3_2.a = r1_2.a)
+         ->  Seq Scan on r3_d r3_2
+         ->  Hash
+               ->  Seq Scan on r1_2
+                     Filter: (a < 300)
+(13 rows)
+
+SELECT count(*), sum(b), sum(c) FROM r1 JOIN r3 ON r1.a = r3.a WHERE r1.a < 300;
+ count | sum | sum 
+-------+-----+-----
+   100 | 296 | 200
+(1 row)
+
+SELECT count(*), sum(b), sum(c) FROM r1 JOIN r3 ON r1.a = r3.a;
+ count | sum | sum 
+-------+-----+-----
+   150 | 449 | 300
+(1 row)
+
+SELECT count(*), sum(b), sum(c) FROM r3 LEFT JOIN r1 ON r1.a = r3.a AND r1.a < 200;
+ count | sum | sum 
+-------+-----+-----
+   252 | 296 | 501
+(1 row)
+
+-- One partition overlaps two.
+EXPLAIN (COSTS OFF) SELECT * FROM r1 JOIN r4 ON r1.a = r4.a;
+             QUERY PLAN             
+------------------------------------
+ Hash Join
+   Hash Cond: (r4.a = r1.a)
+   ->  Append
+         ->  Seq Scan on r4_1
+         ->  Seq Scan on r4_2
+   ->  Hash
+         ->  Append
+               ->  Seq Scan on r1_1
+               ->  Seq Scan on r1_2
+               ->  Seq Scan on r1_3
+(10 rows)
+
+SELECT count(*), sum(b), sum(d) FROM r1 JOIN r4 ON r1.a = r4.a;
+ count | sum |  sum  
+-------+-----+-------
+   300 | 894 | 54850
+(1 row)
+
+-- Joins of joins find the pairs again, in any order.
+EXPLAIN (COSTS OFF) SELECT * FROM r1 JOIN r2 ON r1.a = r2.a JOIN r3 ON r3.a = r2.a WHERE r1.b < 2;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (r3_1.a = r1_1.a)
+         ->  Seq Scan on r3_1
+         ->  Hash
+               ->  Hash Join
+                     Hash Cond: (r2_1.a = r1_1.a)
+                     ->  Seq Scan on r2_1
+                     ->  Hash
+                           ->  Seq Scan on r1_1
+                                 Filter: (b < 2)
+   ->  Hash Join
+         Hash Cond: (r3_2.a = r1_2.a)
+         ->  Seq Scan on r3_d r3_2
+         ->  Hash
+               ->  Hash Join
+                     Hash Cond: (r2_2.a = r1_2.a)
+                     ->  Seq Scan on r2_2
+                     ->  Hash
+                           ->  Seq Scan on r1_2
+                                 Filter: (b < 2)
+(21 rows)
+
+SELECT count(*), sum(b), sum(c) FROM r1 JOIN r2 ON r1.a = r2.a JOIN r3 ON r3.a = r2.a;
+ count | sum | sum 
+-------+-----+-----
+    85 | 254 | 170
+(1 row)
+
+SELECT count(*), sum(b), sum(c) FROM r2 JOIN r1 ON r1.a = r2.a LEFT JOIN r3 ON r3.a = r2.a;
+ count | sum | sum 
+-------+-----+-----
+   170 | 509 | 170
+(1 row)
+
+SET enable_partitionwise_aggregate = on;
+SET
+EXPLAIN (COSTS OFF) SELECT r1.a, count(*) FROM r1 JOIN r2 ON r1.a = r2.a GROUP BY r1.a;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Append
+   ->  HashAggregate
+         Group Key: r1.a
+         ->  Hash Join
+               Hash Cond: (r1.a = r2.a)
+               ->  Seq Scan on r1_1 r1
+               ->  Hash
+                     ->  Seq Scan on r2_1 r2
+   ->  HashAggregate
+         Group Key: r1_1.a
+         ->  Hash Join
+               Hash Cond: (r2_1.a = r1_1.a)
+               ->  Seq Scan on r2_2 r2_1
+               ->  Hash
+                     ->  Seq Scan on r1_2 r1_1
+(15 rows)
+
+SELECT r1.b, count(*), sum(r2.a) FROM r1 JOIN r2 ON r1.a = r2.a GROUP BY r1.b ORDER BY 1;
+ b | count | sum  
+---+-------+------
+ 0 |    24 | 2632
+ 1 |    24 | 2656
+ 2 |    25 | 2780
+ 3 |    25 | 2805
+ 4 |    24 | 2630
+ 5 |    24 | 2654
+ 6 |    24 | 2608
+(7 rows)
+
+CREATE TABLE p1 (k text, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES IN ('a', 'b', 'e');
+CREATE TABLE
+CREATE TABLE p1_2 PARTITION OF p1 FOR VALUES IN ('c', NULL);
+CREATE TABLE
+CREATE TABLE p1_3 PARTITION OF p1 FOR VALUES IN ('g');
+CREATE TABLE
+CREATE TABLE p2 (w int, k text) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p2_1 PARTITION OF p2 FOR VALUES IN ('c', 'd');
+CREATE TABLE
+CREATE TABLE p2_2 PARTITION OF p2 FOR VALUES IN ('b');
+CREATE TABLE
+CREATE TABLE p2_3 PARTITION OF p2 FOR VALUES IN (NULL, 'g');
+CREATE TABLE
+INSERT INTO p1 SELECT (ARRAY['a', 'b', 'c', 'e', 'g', NULL])[i % 6 + 1], i FROM generate_series(1, 60) i;
+INSERT 0 60
+INSERT INTO p2 SELECT i, (ARRAY['b', 'c', 'd', 'g', NULL])[i % 5 + 1] FROM generate_series(1, 20) i;
+INSERT 0 20
+ANALYZE p1; ANALYZE p2;
+ANALYZE
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 USING (k);
+               QUERY PLAN                
+-----------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (p1_1.k = p2_1.k)
+         ->  Seq Scan on p1_1
+         ->  Hash
+               ->  Seq Scan on p2_2 p2_1
+   ->  Hash Join
+         Hash Cond: (p1_2.k = p2_2.k)
+         ->  Seq Scan on p1_2
+         ->  Hash
+               ->  Seq Scan on p2_1 p2_2
+   ->  Hash Join
+         Hash Cond: (p1_3.k = p2_3.k)
+         ->  Seq Scan on p1_3
+         ->  Hash
+               ->  Seq Scan on p2_3
+(16 rows)
+
+SELECT k, count(*), sum(v), sum(w) FROM p1 JOIN p2 USING (k) GROUP BY k ORDER BY k;
+ k | count | sum  | sum 
+---+-------+------+-----
+ b |    40 | 1120 | 500
+ c |    40 | 1160 | 340
+ g |    40 | 1240 | 420
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p1 LEFT JOIN p2 USING (k);
+               QUERY PLAN                
+-----------------------------------------
+ Append
+   ->  Hash Left Join
+         Hash Cond: (p1_1.k = p2_1.k)
+         ->  Seq Scan on p1_1
+         ->  Hash
+               ->  Seq Scan on p2_2 p2_1
+   ->  Hash Left Join
+         Hash Cond: (p1_2.k = p2_2.k)
+         ->  Seq Scan on p1_2
+         ->  Hash
+               ->  Seq Scan on p2_1 p2_2
+   ->  Hash Left Join
+         Hash Cond: (p1_3.k = p2_3.k)
+         ->  Seq Scan on p1_3
+         ->  Hash
+               ->  Seq Scan on p2_3
+(16 rows)
+
+SELECT k, count(*), sum(v), sum(w) FROM p1 LEFT JOIN p2 USING (k) GROUP BY k ORDER BY k;
+ k | count | sum  | sum 
+---+-------+------+-----
+ a |    10 |  330 |    
+ b |    40 | 1120 | 500
+ c |    40 | 1160 | 340
+ e |    10 |  300 |    
+ g |    40 | 1240 | 420
+   |    10 |  320 |    
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p1 FULL JOIN p2 USING (k);
+               QUERY PLAN                
+-----------------------------------------
+ Append
+   ->  Hash Full Join
+         Hash Cond: (p1_1.k = p2_1.k)
+         ->  Seq Scan on p1_1
+         ->  Hash
+               ->  Seq Scan on p2_2 p2_1
+   ->  Hash Full Join
+         Hash Cond: (p1_2.k = p2_2.k)
+         ->  Seq Scan on p1_2
+         ->  Hash
+               ->  Seq Scan on p2_1 p2_2
+   ->  Hash Full Join
+         Hash Cond: (p1_3.k = p2_3.k)
+         ->  Seq Scan on p1_3
+         ->  Hash
+               ->  Seq Scan on p2_3
+(16 rows)
+
+SELECT k, count(*), sum(v), sum(w) FROM p1 FULL JOIN p2 USING (k) GROUP BY k ORDER BY k;
+ k | count | sum  | sum 
+---+-------+------+-----
+ a |    10 |  330 |    
+ b |    40 | 1120 | 500
+ c |    40 | 1160 | 340
+ d |     4 |      |  38
+ e |    10 |  300 |    
+ g |    40 | 1240 | 420
+   |    14 |  320 |  46
+(7 rows)
+
+SELECT k, count(*) FROM p1 WHERE NOT EXISTS (SELECT 1 FROM p2 WHERE p2.k = p1.k) GROUP BY k ORDER BY k;
+ k | count 
+---+-------
+ a |    10
+ e |    10
+   |    10
+(3 rows)
+
+CREATE TABLE p2_d PARTITION OF p2 DEFAULT;
+CREATE TABLE
+INSERT INTO p2 VALUES (100, 'a'), (101, 'zz');
+INSERT 0 2
+EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 USING (k);
+             QUERY PLAN             
+------------------------------------
+ Hash Join
+   Hash Cond: (p2.k = p1.k)
+   ->  Append
+         ->  Seq Scan on p2_2 p2_1
+         ->  Seq Scan on p2_1 p2_2
+         ->  Seq Scan on p2_3
+         ->  Seq Scan on p2_d p2_4
+   ->  Hash
+         ->  Append
+               ->  Seq Scan on p1_1
+               ->  Seq Scan on p1_2
+               ->  Seq Scan on p1_3
+(12 rows)
+
+SELECT k, count(*), sum(v), sum(w) FROM p1 JOIN p2 USING (k) GROUP BY k ORDER BY k;
+ k | count | sum  | sum  
+---+-------+------+------
+ a |    10 |  330 | 1000
+ b |    40 | 1120 |  500
+ c |    40 | 1160 |  340
+ g |    40 | 1240 |  420
+(4 rows)
+
+DROP TABLE r1, r2, r3, r4, p1, p2;
+DROP TABLE

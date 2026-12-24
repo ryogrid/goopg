@@ -1,6 +1,11 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/catalog"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // aggSplit is PG's AggSplit (nodes.h) as get_agg_clause_costs reads it.
 type aggSplit int
@@ -45,8 +50,8 @@ func legacyAggCosts(cp costParams, nAggs int) aggCosts {
 // arguments with compatible transitions (sum and avg of a numeric column)
 // share one AggTransInfo, as find_compatible_trans arranges.
 //
-// A call the table cannot resolve keeps the legacy one-unit-each pricing:
-// user-defined aggregates, and argument types it cannot name.
+// A call the table cannot resolve, because it cannot name an argument type,
+// keeps the legacy one-unit-each pricing.
 //
 // M0146-0228: per transition state, outside the combine step, the arguments'
 // and the FILTER's evaluation cost (cost_qual_eval_node, qualEvalOps) is added
@@ -79,8 +84,13 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 		calls = append(calls, c)
 		cost, ok := aggCallCost(c)
 		if !ok {
-			trans++
-			final++
+			if c.userTransOps > 0 {
+				trans += c.userTransOps
+				final += c.userFinalOps
+			} else {
+				trans++
+				final++
+			}
 			if split != aggSplitFinalDeserial {
 				trans += aggInputEvalOps(c)
 			}
@@ -110,6 +120,27 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 		}
 	}
 	return aggCosts{transPerTuple: trans * cp.cpuOperatorCost, finalPerGroup: final * cp.cpuOperatorCost}
+}
+
+// userAggOps is the procost of the transition function and of the final
+// function, which can be missing.
+func userAggOps(ua *catalog.UserAggregate, cat catalog.Catalog) (trans, final float64) {
+	cost := func(name string) float64 {
+		n := parser.ObjectName{Name: name}
+		if i := strings.LastIndexByte(name, '.'); i >= 0 {
+			n.Schema, n.Name = name[:i], name[i+1:]
+		}
+		if all := cat.Routines(); all != nil {
+			if rs := all.LookupByName(n); len(rs) > 0 {
+				return routineProCost(rs[0])
+			}
+		}
+		return 1 // a built-in one
+	}
+	if trans = cost(ua.SFunc); ua.FinalFunc != "" {
+		final = cost(ua.FinalFunc)
+	}
+	return max(trans, 1), final
 }
 
 // aggInputEvalOps is get_agg_clause_costs' input-expression charge for one
@@ -160,9 +191,9 @@ func aggArgTypeName(t catalog.Type) string {
 		return ""
 	}
 	if t.IsArray {
-		return t.Name + "[]"
+		return normalizePushTypeName(t.Name) + "[]"
 	}
-	return t.Name
+	return normalizePushTypeName(t.Name)
 }
 
 // sameAggArgs is the argument half of find_compatible_agg /

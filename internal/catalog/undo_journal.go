@@ -40,22 +40,66 @@ type catalogLock struct {
 	record   func(undo func())
 	version  *atomic.Uint64 // see InMemory.Version; nil for other stores
 
+	// See uncommitted.go: the handle that reads as its session, and the one that
+	// hides its changes.
+	reader stateReader
+	writer changeWriter
+
 	// pending belongs to the critical section the handle is in; rw guards it.
 	pending []undoCapture
 }
 
-// undoCapture is called at Unlock. It compares the state it captured with the
-// current one and returns the function reversing the difference, nil when
-// there is none. The returned function runs with the lock held.
-type undoCapture func() func()
+// stateReader is a sessionReader.
+type stateReader interface {
+	enter()
+	enterLive()
+	plain() bool
+}
 
-func (l *catalogLock) RLock()   { l.rw.RLock() }
+// changeWriter is a changeHider.
+type changeWriter interface {
+	hide(catalogChange)
+	track(p, was any) bool
+	settle(p any, changed, imaged bool)
+}
+
+// undoCapture is called at Unlock. It compares the state it captured with the
+// current one and returns the differences.
+type undoCapture func() []catalogChange
+
+// catalogChange is a changed entry of a registry or, with an object, its change
+// in place.
+type catalogChange struct {
+	undo func() // reverses it; runs with the lock held
+
+	key     entryKey
+	restore func(*viewBuilder)
+	object  any
+	was     any
+}
+
+func (l *catalogLock) RLock() {
+	l.rw.RLock()
+	if l.reader != nil {
+		l.reader.enter()
+	}
+}
+
 func (l *catalogLock) RUnlock() { l.rw.RUnlock() }
 
-func (l *catalogLock) TryRLock() bool { return l.rw.TryRLock() }
+func (l *catalogLock) TryRLock() bool {
+	ok := l.rw.TryRLock()
+	if ok && l.reader != nil {
+		l.reader.enter()
+	}
+	return ok
+}
 
 func (l *catalogLock) Lock() {
 	l.rw.Lock()
+	if l.reader != nil {
+		l.reader.enterLive()
+	}
 	if l.record != nil {
 		l.pending = l.captures()
 	}
@@ -68,9 +112,12 @@ func (l *catalogLock) Unlock() {
 		return
 	}
 	var undos []func()
-	for _, c := range l.pending {
-		if u := c(); u != nil {
-			undos = append(undos, u)
+	for _, capture := range l.pending {
+		for _, ch := range capture() {
+			undos = append(undos, ch.undo)
+			if l.writer != nil {
+				l.writer.hide(ch)
+			}
 		}
 	}
 	l.pending = nil
@@ -105,13 +152,14 @@ func (l *catalogLock) note(c undoCapture) {
 // WithUndo returns a handle on the same catalog whose changes are handed to
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
-	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}, tempOwner: c.tempOwner}
-	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.inMemoryState.version}
+	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: &objectTracker{seen: map[any]bool{}, imaged: map[any]bool{}}, tempOwner: c.tempOwner, viewer: c.viewer}
+	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.version}
+	v.mu.reader = c.reads(&v.inMemoryState, c.viewer)
 	return v
 }
 
 func (c *InMemory) captureRegistries() []undoCapture {
-	s := c.inMemoryState
+	s := c.live
 	caps := []undoCapture{
 		captureValues(&s.databases), captureValues(&s.databaseConnLimit), captureValues(&s.databaseEncoding),
 		captureValues(&s.databaseOwner), captureValues(&s.databaseOid),
@@ -132,7 +180,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.roles), captureObjects(&s.roleAttrs),
 		captureValues(&s.parameterACLs), captureValues(&s.defaultACLs),
 		captureValues(&s.compatObjects), captureObjects(&s.fdws), captureObjects(&s.accessMethods),
-		captureObjects(&s.eventTriggers), s.foreignRowUndo(captureObjects(&s.foreignServers)), s.foreignRowUndo(captureObjects(&s.userMappings)),
+		captureObjects(&s.eventTriggers), c.foreignRowUndo(captureObjects(&s.foreignServers)), c.foreignRowUndo(captureObjects(&s.userMappings)),
 		captureObjects(&s.casts), captureObjects(&s.transforms),
 		captureObjects(&s.userOperators), captureObjects(&s.userOperatorFamilies), captureObjects(&s.userOperatorClasses),
 		captureObjects(&s.statisticsObjs),
@@ -153,24 +201,19 @@ var undoJournalExempt = map[string]string{
 	"builtinProcOwners":  "noted per entry (SetBuiltinProcOwner)",
 	"catalogFileNodes":   "SetCatalogRelFileNode returns its own undo",
 	"typeHeapTIDs":       "noted per entry (SetTypeHeapTID)",
-	"pendingAttachXID":   "transaction-status marks of the deferred ATTACH PARTITION",
+	"attaches":           "marks of transactions in progress",
 	"predefinedRoles":    "constant",
 	"supersededIndexes":  "written at start only",
-	"tempLeftovers":      "written at start only",
 	"tempNamespaces":     "owned by the session, not by a transaction",
 	"objectACLs":         "noteEntry",
 	"roleACLDisplay":     "role spelling, not catalog state",
-	"tableACLChangeXID":  "transaction-status marks",
-	"aclWriterXID":       "transaction-status marks",
-	"tablePendingDropXID": "transaction-status marks",
-	"pgClassRowMarks":    "transaction-status marks",
 }
 
-// entryUndo reverses one map entry's change from (old, had) to (now, has),
-// unless the entry has changed again. The maps are passed by address: some are
-// made at their first entry.
-func entryUndo[K comparable, V any](m *map[K]V, k K, old, now V, had, has bool, same func(a, b V) bool) func() {
-	return func() {
+// entryChange is one map entry's change from (old, had) to (now, has). It is not
+// undone if the entry has changed again. The maps are passed by address: some
+// are made at their first entry.
+func entryChange[K comparable, V any](m *map[K]V, k K, old, now V, had, has bool, same func(a, b V) bool) catalogChange {
+	undo := func() {
 		cur, ok := (*m)[k]
 		if ok != has || ok && !same(cur, now) {
 			return
@@ -184,6 +227,13 @@ func entryUndo[K comparable, V any](m *map[K]V, k K, old, now V, had, has bool, 
 			delete(*m, k)
 		}
 	}
+	return catalogChange{undo: undo, key: entryKey{unsafe.Pointer(m), k}, restore: func(b *viewBuilder) {
+		if vm := viewMap(b, m); had {
+			vm[k] = old
+		} else {
+			delete(vm, k)
+		}
+	}}
 }
 
 func runAll(fns []func()) func() {
@@ -204,20 +254,19 @@ func captureValues[K comparable, V any](m *map[K]V) undoCapture {
 		before[k] = cloneValue(v)
 	}
 	same := func(a, b V) bool { return reflect.DeepEqual(a, b) }
-	return func() func() {
-		var undos []func()
+	return func() (changes []catalogChange) {
 		for k, v := range *m {
 			if old, had := before[k]; !had || !same(old, v) {
-				undos = append(undos, entryUndo(m, k, old, cloneValue(v), had, true, same))
+				changes = append(changes, entryChange(m, k, old, cloneValue(v), had, true, same))
 			}
 		}
 		for k, old := range before {
 			if _, has := (*m)[k]; !has {
 				var none V
-				undos = append(undos, entryUndo(m, k, old, none, true, false, same))
+				changes = append(changes, entryChange(m, k, old, none, true, false, same))
 			}
 		}
-		return runAll(undos)
+		return changes
 	}
 }
 
@@ -257,6 +306,17 @@ func (o objectCopy[T]) undo() func() {
 	return runAll(undos)
 }
 
+// change is undo as an element of an undoCapture's result.
+func (o objectCopy[T]) change() []catalogChange {
+	undo := o.undo()
+	if undo == nil {
+		return nil
+	}
+	return []catalogChange{{undo: undo, object: o.p, was: &o.data}}
+}
+
+func (o objectCopy[T]) object() (p, was any) { return o.p, &o.data }
+
 // isRuntimeField reports the fields an object carries that are not part of
 // its catalog definition: functions, and a table's statistics, which ANALYZE
 // and pg_class updates undo themselves (RelStatsUndoEntry).
@@ -270,22 +330,19 @@ func captureObjects[K comparable, T any](m *map[K]*T) undoCapture {
 	for k, p := range *m {
 		before[k] = copyObject(p)
 	}
-	return func() func() {
-		var undos []func()
+	return func() (changes []catalogChange) {
 		for k, o := range before {
-			if u := o.undo(); u != nil {
-				undos = append(undos, u)
-			}
+			changes = append(changes, o.change()...)
 			if now, has := (*m)[k]; now != o.p || !has {
-				undos = append(undos, entryUndo(m, k, o.p, now, true, has, samePointer[T]))
+				changes = append(changes, entryChange(m, k, o.p, now, true, has, samePointer[T]))
 			}
 		}
 		for k, now := range *m {
 			if _, had := before[k]; !had {
-				undos = append(undos, entryUndo(m, k, nil, now, false, true, samePointer[T]))
+				changes = append(changes, entryChange(m, k, nil, now, false, true, samePointer[T]))
 			}
 		}
-		return runAll(undos)
+		return changes
 	}
 }
 
@@ -297,32 +354,33 @@ func captureList[T any](list *[]*T) undoCapture {
 	for i, p := range *list {
 		before[i] = copyObject(p)
 	}
-	return func() func() {
-		var undos []func()
+	return func() (changes []catalogChange) {
 		had := make(map[*T]bool, len(before))
 		for _, o := range before {
 			had[o.p] = true
-			if u := o.undo(); u != nil {
-				undos = append(undos, u)
-			}
+			changes = append(changes, o.change()...)
+		}
+		remove := func(l *[]*T, p *T) {
+			*l = slices.DeleteFunc(slices.Clone(*l), func(q *T) bool { return q == p })
 		}
 		for _, p := range *list {
 			if !had[p] {
-				undos = append(undos, func() {
-					*list = slices.DeleteFunc(slices.Clone(*list), func(q *T) bool { return q == p })
-				})
+				changes = append(changes, catalogChange{undo: func() { remove(list, p) },
+					key: entryKey{unsafe.Pointer(list), p}, restore: func(b *viewBuilder) { remove(viewList(b, list), p) }})
+			}
+		}
+		insert := func(l *[]*T, i int, p *T) {
+			if !slices.Contains(*l, p) {
+				*l = slices.Insert(slices.Clone(*l), min(i, len(*l)), p)
 			}
 		}
 		for i, o := range before {
 			if !slices.Contains(*list, o.p) {
-				undos = append(undos, func() {
-					if !slices.Contains(*list, o.p) {
-						*list = slices.Insert(slices.Clone(*list), min(i, len(*list)), o.p)
-					}
-				})
+				changes = append(changes, catalogChange{undo: func() { insert(list, i, o.p) },
+					key: entryKey{unsafe.Pointer(list), o.p}, restore: func(b *viewBuilder) { insert(viewList(b, list), i, o.p) }})
 			}
 		}
-		return runAll(undos)
+		return changes
 	}
 }
 
@@ -334,12 +392,12 @@ func noteEntry[K comparable, V any](l *catalogLock, m *map[K]V, k K) {
 	old, had := (*m)[k]
 	old = cloneValue(old)
 	same := func(a, b V) bool { return reflect.DeepEqual(a, b) }
-	l.note(func() func() {
+	l.note(func() []catalogChange {
 		now, has := (*m)[k]
 		if had == has && same(old, now) {
 			return nil
 		}
-		return entryUndo(m, k, old, cloneValue(now), had, has, same)
+		return []catalogChange{entryChange(m, k, old, cloneValue(now), had, has, same)}
 	})
 }
 
@@ -357,12 +415,12 @@ func (c *InMemory) noteIndex(ns *tableNamespace, k string, tableOID uint32) {
 	}
 	noteObjectEntry(&c.mu, &ns.indexes, k)
 	old, had := ns.byTable[tableOID][k]
-	c.mu.note(func() func() {
+	c.mu.note(func() []catalogChange {
 		now, has := ns.byTable[tableOID][k]
 		if had == has && old == now {
 			return nil
 		}
-		return func() {
+		undo := func() {
 			if cur, ok := ns.byTable[tableOID][k]; ok != has || cur != now {
 				return
 			}
@@ -378,6 +436,13 @@ func (c *InMemory) noteIndex(ns *tableNamespace, k string, tableOID uint32) {
 			}
 			ns.byTable[tableOID][k] = old
 		}
+		return []catalogChange{{undo: undo, key: entryKey{unsafe.Pointer(&ns.byTable), k}, restore: func(b *viewBuilder) {
+			if inner := b.indexesOfTable(&ns.byTable, tableOID); had {
+				inner[k] = old
+			} else {
+				delete(inner, k)
+			}
+		}}}
 	})
 }
 
@@ -387,15 +452,12 @@ func noteObjectEntry[T any](l *catalogLock, m *map[string]*T, k string) {
 	}
 	old, had := (*m)[k]
 	o := copyObject(old)
-	l.note(func() func() {
-		var undos []func()
-		if u := o.undo(); u != nil {
-			undos = append(undos, u)
-		}
+	l.note(func() []catalogChange {
+		changes := o.change()
 		if now, has := (*m)[k]; had != has || old != now {
-			undos = append(undos, entryUndo(m, k, old, now, had, has, samePointer[T]))
+			changes = append(changes, entryChange(m, k, old, now, had, has, samePointer[T]))
 		}
-		return runAll(undos)
+		return changes
 	})
 }
 
@@ -403,6 +465,9 @@ func noteObjectEntry[T any](l *catalogLock, m *map[string]*T, k string) {
 type objectTracker struct {
 	lookups bool // capture what table and index lookups return
 	seen    map[any]bool
+	// conflict says that a transaction in progress has changed the same.
+	conflict bool
+	imaged   map[any]bool // those whose image other sessions see
 	objects []objectUndoer
 }
 
@@ -423,14 +488,22 @@ func Track[T any](c *InMemory, objects ...*T) {
 	if c.touched == nil {
 		return
 	}
-	c.rw.RLock()
-	defer c.rw.RUnlock()
+	if c.mu.writer != nil {
+		c.rw.Lock()
+		defer c.rw.Unlock()
+	} else {
+		c.rw.RLock()
+		defer c.rw.RUnlock()
+	}
 	for _, p := range objects {
 		if p != nil {
-			trackObject(c.touched, p)
+			trackObject(c, p)
 		}
 	}
 }
+
+// Tracks reports whether Track does something.
+func (c *InMemory) Tracks() bool { return c.touched != nil }
 
 // TrackedUndo returns the function reversing the in-place changes made to
 // the tracked objects, nil when there are none.
@@ -438,7 +511,21 @@ func (c *InMemory) TrackedUndo() func() {
 	if c.touched == nil {
 		return nil
 	}
-	return undoObjects(&c.rw, c.touched.objects)
+	undo := undoObjects(&c.rw, c.touched.objects)
+	if c.mu.writer != nil {
+		c.showUntouched()
+	}
+	return undo
+}
+
+// showUntouched forgets the images of tracked objects that have not changed.
+func (c *InMemory) showUntouched() {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	for _, o := range c.touched.objects {
+		p, _ := o.object()
+		c.mu.writer.settle(p, o.undo() != nil, c.touched.imaged[p])
+	}
 }
 
 func (c *InMemory) touch(tables ...*Table) {
@@ -458,15 +545,24 @@ func (c *InMemory) touchIndex(indexes ...*Index) {
 	}
 }
 
-func trackObject[T any](tr *objectTracker, p *T) {
-	if !tr.seen[p] {
-		tr.seen[p] = true
-		tr.objects = append(tr.objects, copyObject(p))
+func trackObject[T any](c *InMemory, p *T) {
+	tr := c.touched
+	if tr.seen[p] {
+		return
+	}
+	tr.seen[p] = true
+	o := copyObject(p)
+	tr.objects = append(tr.objects, o)
+	if c.mu.writer != nil && c.mu.writer.track(p, &o.data) {
+		tr.imaged[p] = true
 	}
 }
 
 // objectUndoer is an objectCopy of any type.
-type objectUndoer interface{ undo() func() }
+type objectUndoer interface {
+	undo() func()
+	object() (p, was any)
+}
 
 func undoObjects(rw *sync.RWMutex, objects []objectUndoer) func() {
 	rw.RLock()
@@ -575,17 +671,15 @@ func holdsReferences(t reflect.Type) bool {
 // undo.
 func (s *routineStore) captureRoutines() []undoCapture {
 	caps := []undoCapture{captureObjects(&s.byKey), captureValues(&s.byName), captureValues(&s.heapTIDs)}
-	return []undoCapture{func() func() {
-		var undos []func()
+	return []undoCapture{func() (changes []catalogChange) {
 		for _, c := range caps {
-			if u := c(); u != nil {
-				undos = append(undos, u)
-			}
+			changes = append(changes, c()...)
 		}
-		if undos == nil {
-			return nil
+		if len(changes) > 0 {
+			// The undo functions run newest first.
+			changes = append([]catalogChange{{undo: s.reindex}}, changes...)
 		}
-		return runAll(append(undos, s.reindex))
+		return changes
 	}}
 }
 
@@ -602,26 +696,28 @@ func (s *routineStore) reindex() {
 // withUndo returns the same registry handle with its changes handed to
 // record, as InMemory.WithUndo.
 func (rs *Routines) withUndo(record func(undo func())) *Routines {
-	v := &Routines{routineStore: rs.routineStore, db: rs.db}
-	v.mu = catalogLock{rw: &rs.rw, captures: rs.captureRoutines, record: record}
+	v := rs.handle()
+	v.mu.captures, v.mu.record = rs.live.captureRoutines, record
 	return v
 }
 
-
 // RoutineSnapshot is the content of routines at one moment.
 type RoutineSnapshot struct {
-	rw       *sync.RWMutex
+	rs       *Routines
 	routines []objectUndoer
+	imaged   []bool
 }
 
 // SnapshotRoutines captures routines for a statement that changes them in
 // place rather than through a mutator.
 func (rs *Routines) SnapshotRoutines(routines []*Routine) *RoutineSnapshot {
-	rs.rw.RLock()
-	defer rs.rw.RUnlock()
-	s := &RoutineSnapshot{rw: &rs.rw}
+	rs.rw.Lock()
+	defer rs.rw.Unlock()
+	s := &RoutineSnapshot{rs: rs}
 	for _, r := range routines {
-		s.routines = append(s.routines, copyObject(r))
+		o := copyObject(r)
+		s.routines = append(s.routines, o)
+		s.imaged = append(s.imaged, rs.mu.writer != nil && rs.mu.writer.track(r, &o.data))
 	}
 	return s
 }
@@ -629,5 +725,14 @@ func (rs *Routines) SnapshotRoutines(routines []*Routine) *RoutineSnapshot {
 // Undo returns the function reversing the in-place changes made since the
 // snapshot, nil when there are none.
 func (s *RoutineSnapshot) Undo() func() {
-	return undoObjects(s.rw, s.routines)
+	undo := undoObjects(&s.rs.rw, s.routines)
+	if w := s.rs.mu.writer; w != nil {
+		s.rs.rw.Lock()
+		defer s.rs.rw.Unlock()
+		for i, o := range s.routines {
+			p, _ := o.object()
+			w.settle(p, o.undo() != nil, s.imaged[i])
+		}
+	}
+	return undo
 }

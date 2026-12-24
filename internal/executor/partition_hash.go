@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/partition"
+	"github.com/goopg/goopg/internal/storage"
 	"golang.org/x/text/collate"
 )
 
@@ -224,6 +225,9 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 		encode, _ := pgBinaryForm(typ)
 		b, err := encode(d.StringValue())
 		return hashBytesExtended(b, seed), err
+	case "tid":
+		tid, err := ParseTID(d.StringValue())
+		return hashTID(tid, seed), err
 	case "pg_lsn":
 		v, err := parsePgLSN(d.StringValue())
 		return hashInt64Extended(int64(v), seed), err
@@ -281,6 +285,15 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 		return hashNumericExtended(b, seed), nil
 	}
 	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("could not identify an extended hash function for type %s", typ.Name)}
+}
+
+// hashTID is hashtidextended.
+func hashTID(tid storage.ItemPointer, seed uint64) uint64 {
+	var b [6]byte // ItemPointerData: the halves of the block number, the high one first
+	binary.LittleEndian.PutUint16(b[0:], uint16(tid.Block>>16))
+	binary.LittleEndian.PutUint16(b[2:], uint16(tid.Block))
+	binary.LittleEndian.PutUint16(b[4:], uint16(tid.Offset))
+	return hashBytesExtended(b[:], seed)
 }
 
 // hashRangeExtended is hash_range_extended (rangetypes.c).

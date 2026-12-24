@@ -92,6 +92,9 @@ func indexableJoinClausesFor(relids RelSet, clauses []*restrictInfo) []paramInde
 		if !isCol || col.Name == "" || outerKey == nil || outerRels == 0 {
 			continue
 		}
+		if !indexKeyTypeFits(col.Type, exprType(outerKey)) {
+			continue
+		}
 		out = append(out, paramIndexClause{
 			ri:        ri,
 			innerCol:  col.Name,

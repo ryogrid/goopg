@@ -1451,7 +1451,7 @@ func (s *Server) templateNumbers(src, dst uint32, objects *catalog.TemplateObjec
 	numbers := executor.StoredNumbers{}
 	if objects != nil {
 		for from, to := range objects.OIDs {
-			if from.Class == catalog.ProcedureRelationId {
+			if from.Class == catalog.ProcedureRelationId || from.Class == catalog.OperatorRelationId {
 				numbers[from.OID] = to
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -82,7 +83,7 @@ func (e *btreeSkipEnum) init(ctx *Context, idx *catalog.Index, skipPrefix int, k
 	}
 	e.rest = make([]indexProbeKeyPart, 0, len(keys))
 	for i, ke := range keys {
-		v, err := evalExprSlot(ke, outerSlot, ctx)
+		v, _, err := ctx.evalProbeBound(e.keyCols[skipPrefix+i], parser.OpEq, ke, outerSlot)
 		if err != nil {
 			return false, err
 		}

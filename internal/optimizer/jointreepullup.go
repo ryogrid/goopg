@@ -815,7 +815,10 @@ func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat
 // columns visible at level 1. pull allows the subqueries in it to be pulled up.
 func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings) (Node, *resolveContext, error) {
 	st := mustPlanState(cat)
-	defer func(prev *resolveContext, lock lockScope) { st.parent, st.lock = prev, lock }(st.parent, st.lock)
+	defer func(prev *resolveContext, lock lockScope, pulled bool) {
+		st.parent, st.lock, st.prune.pulled = prev, lock, pulled
+	}(st.parent, st.lock, st.prune.pulled)
+	st.prune.pulled = true
 	// The locking clauses of the query do not cover the tables of a sublink.
 	st.parent, st.lock = parent, lockScope{marks: len(st.lock.clauses) > 0 || st.lock.marks}
 	var node Node

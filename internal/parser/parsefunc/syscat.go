@@ -215,9 +215,6 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
-	// Dropped reports the functions that the statements about functions do not
-	// find any more; nil for none.
-	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -511,8 +508,20 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	if e, ok := mem.LookupEnum(name, c.db); ok && e != nil {
 		add(e.OID, e.ArrayOID, c.schemaName(e.NamespaceOID))
 	}
-	if d, ok := mem.LookupDomain(name, c.db); ok && d != nil {
-		add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
+	// Several schemas may have a domain of the name.
+	spellings := []string{schema + "." + name}
+	if schema == "" {
+		spellings = spellings[:0]
+		for _, in := range c.path {
+			spellings = append(spellings, in+"."+name)
+		}
+		spellings = append(spellings, name)
+	}
+	for _, s := range spellings {
+		if d, ok := mem.LookupDomain(s, c.db); ok && d != nil {
+			add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
+			break
+		}
 	}
 	if r := mem.LookupCompositeType(name, c.db); r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
@@ -972,18 +981,39 @@ func (c *Catalog) HasUserRoutine(schema, name string) bool {
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
 // certain.
 func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
-	if a.OID == 0 || a.Variadic {
+	if a.OID == 0 || a.Variadic && len(a.ArgTypes) == 0 {
 		return nil
+	}
+	typ := func(name string) uint32 {
+		if t := c.TypeOID(catalog.Type{Name: name}); t != 0 {
+			return t
+		}
+		return pseudoTypes[strings.ToLower(name)]
 	}
 	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
 	for _, n := range a.ArgTypes {
-		t := c.TypeOID(catalog.Type{Name: n})
+		t := typ(n)
 		if t == 0 {
 			return nil
 		}
 		p.ArgTypes = append(p.ArgTypes, t)
 	}
-	state := c.TypeOID(catalog.Type{Name: a.SType})
+	if a.Variadic {
+		last := p.ArgTypes[len(p.ArgTypes)-1]
+		switch at := c.Type(last); {
+		case last == AnyArrayOID:
+			p.Variadic = AnyElementOID
+		case last == AnyCompatibleArrayOID:
+			p.Variadic = AnyCompatibleOID
+		case last == AnyOID:
+			p.Variadic = AnyOID
+		case at != nil && at.Elem != 0:
+			p.Variadic = at.Elem
+		default:
+			return nil // the entry does not always say that it is an array
+		}
+	}
+	state := typ(a.SType)
 	if state == 0 {
 		return nil
 	}

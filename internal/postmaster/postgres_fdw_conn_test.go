@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -513,10 +514,17 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 			reply := ""
 			switch cmd, arg, _ := strings.Cut(step, " "); cmd {
 			case `\kill`:
-				if n := remotePG(remote, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'seq_"+arg+"'"); n != "1" {
-					t.Fatalf("%s: %s backends", step, n)
+				got := remotePG(remote, "SELECT pid FROM pg_stat_activity WHERE CASE WHEN application_name = 'seq_"+arg+"' THEN pg_terminate_backend(pid) END")
+				pid, err := strconv.Atoi(got)
+				if err != nil {
+					t.Fatalf("%s: backends %q", step, got)
 				}
-				waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'seq_"+arg+"'", "0")
+				// Its row in pg_stat_activity goes before its socket is closed.
+				for end := time.Now().Add(20 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatalf("%s: process %d stays", step, pid)
+					}
+				}
 			case `\truncate`:
 				remote.Exec(t, "TRUNCATE d")
 			case `\gone`:

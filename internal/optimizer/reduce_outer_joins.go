@@ -200,87 +200,110 @@ func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[strin
 	}
 }
 
-// collectNonNullableTableNames walks a parser WHERE expression and returns the
-// set of table names/aliases that are forced to be non-null if the expression
-// evaluates to TRUE. This is the goopg analogue of PG's find_nonnullable_rels
-// (clauses.c), simplified:
-//
-//   - Strict operators: ColumnRef operands' table names are collected.
-//     Operator strictness is determined by:
-//     a. Comparison operators (=, <>, <, <=, >, >=) are always strict (fast path).
-//     b. For other operators, we resolve the operator OID via the catalog
-//        operator index (LookupOperatorForNode) using the ColumnRef's column
-//        type, then check proisstrict via IsStrictProc. When types can't be
-//        resolved, we fall back conservatively (the operator is assumed not strict).
-//   - IS NOT NULL constrains the tested column's table.
-//   - Top-level AND: union of children.
-//   - OR / NOT / function calls: too complex; return empty (conservative).
+// collectNonNullableTableNames is find_nonnullable_rels (clauses.c): the names of
+// the relations of which a row of only NULLs makes the condition e not true.
 func collectNonNullableTableNames(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	return collectNonNullableWalk(e, true, tableMap, cat)
+	w := nonNullableWalk{tableMap: tableMap, cat: cat, sublinks: true}
+	w.keys = func(ref parser.Expr) []string { return collectColumnRefTableNames(ref, tableMap, cat) }
+	return w.of(e, true)
 }
 
-func collectNonNullableWalk(e parser.Expr, topLevel bool, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	if e == nil {
-		return nil
-	}
-	result := make(map[string]bool)
+// nonNullableWalk is the walker of find_nonnullable_rels and
+// find_nonnullable_vars, which differ in what they collect: keys has it for a
+// column reference.
+type nonNullableWalk struct {
+	tableMap map[string]*catalog.Table
+	cat      catalog.Catalog
+	keys     func(parser.Expr) []string
+	sublinks bool // also those that become semijoins
+}
 
+func (w nonNullableWalk) strict(out map[string]bool, operands ...parser.Expr) {
+	for _, e := range operands {
+		for _, ref := range strictOperandRefs(e, w.tableMap, w.cat) {
+			for _, k := range w.keys(ref) {
+				out[k] = true
+			}
+		}
+	}
+}
+
+// of returns what must not be NULL for e to be true, or if topLevel is false for
+// e not to be NULL.
+func (w nonNullableWalk) of(e parser.Expr, topLevel bool) map[string]bool {
+	out := map[string]bool{}
 	switch x := e.(type) {
 	case *parser.BinaryOp:
-		// Only the operands' own strict parts count: `coalesce(d.x, 3) = e.y`
-		// says nothing about d.
-		for _, ref := range strictOperandRefs(x, tableMap, cat) {
-			for _, name := range collectColumnRefTableNames(ref, tableMap, cat) {
-				result[name] = true
-			}
-		}
-		// Recurse into AND arms to collect nested strict quals.
-		if x.Op == parser.OpAnd {
-			left := collectNonNullableWalk(x.Left, topLevel, tableMap, cat)
-			right := collectNonNullableWalk(x.Right, topLevel, tableMap, cat)
-			for name := range left {
-				result[name] = true
-			}
-			for name := range right {
-				result[name] = true
-			}
-		}
-
-	case *parser.IsNullExpr:
-		// IS NOT NULL: the tested column must be non-null. The operand
-		// is walked at PG's top_level=false (find_nonnullable_vars,
-		// clauses.c): only refs whose own NULL forces the operand NULL
-		// count, so `coalesce(d.u1, e.u1) IS NOT NULL` marks neither
-		// side of a FULL JOIN — it can be non-NULL with either input
-		// NULL. M0146-0015j.
-		if x.Negated {
-			for _, ref := range strictOperandRefs(x.Operand, tableMap, cat) {
-				for _, name := range collectColumnRefTableNames(ref, tableMap, cat) {
-					result[name] = true
+		if x.Op != parser.OpAnd && x.Op != parser.OpOr {
+			// Only the operands' own strict parts count: `coalesce(d.x, 3) = e.y`
+			// says nothing about d.
+			if row, ok := x.Left.(*parser.RowExpr); ok && x.Op == parser.OpEq && topLevel {
+				w.strict(out, row.Elems...) // an AND of comparisons
+				if row, ok = x.Right.(*parser.RowExpr); ok {
+					w.strict(out, row.Elems...)
 				}
+				break
 			}
+			w.strict(out, x)
+			break
+		}
+		left, right := w.of(x.Left, topLevel), w.of(x.Right, topLevel)
+		if x.Op == parser.OpAnd && topLevel {
+			maps.Copy(left, right)
+		} else {
+			maps.DeleteFunc(left, func(k string, _ bool) bool { return !right[k] })
+		}
+		return left
+	case *parser.UnaryOp:
+		if x.Op == parser.OpNot {
+			return w.of(x.Operand, false)
+		}
+		w.strict(out, x)
+	case *parser.ColumnRef, *parser.FuncCall, *parser.CastExpr:
+		w.strict(out, x)
+	case *parser.IsNullExpr:
+		if row, ok := x.Operand.(*parser.RowExpr); ok && x.Negated && topLevel {
+			w.strict(out, row.Elems...)
+		} else if x.Negated && topLevel {
+			w.strict(out, x.Operand)
+		}
+	case *parser.IsBoolExpr:
+		if unknown := !x.TestTrue && !x.TestFalse; topLevel && x.Negated == unknown {
+			return w.of(x.Operand, false)
 		}
 
 	// The quals of a sublink that pull_up_sublinks makes a semijoin of are strict
 	// for the left side too (reduce_outer_joins_pass2 goes down with them).
 	case *parser.ExistsExpr:
-		if topLevel && !x.Negated {
-			for _, name := range nonNullableByExists(x.Subquery, tableMap, cat) {
-				result[name] = true
+		if w.sublinks && topLevel && !x.Negated {
+			for _, name := range nonNullableByExists(x.Subquery, w.tableMap, w.cat) {
+				out[name] = true
 			}
 		}
 	case *parser.InExpr:
-		if topLevel && x.Subquery != nil && !x.Negated && !x.NotEqualAny && !x.AllOp &&
-			(x.AnyOp == parser.OpUnknown || isStrictCompareOp(x.AnyOp)) {
-			for _, ref := range strictOperandRefs(x.Operand, tableMap, cat) {
-				for _, name := range collectColumnRefTableNames(ref, tableMap, cat) {
-					result[name] = true
+		if x.AnyOp != parser.OpUnknown && !isStrictOp(x.AnyOp, x.Operand, x.Operand, w.tableMap, w.cat) {
+			break
+		}
+		if x.Subquery != nil {
+			if w.sublinks && topLevel && !x.Negated && !x.NotEqualAny && !x.AllOp {
+				if row, ok := x.Operand.(*parser.RowExpr); ok {
+					w.strict(out, row.Elems...)
 				}
+				w.strict(out, x.Operand)
+			}
+			break
+		}
+		// is_strict_saop: ANY over an empty array is false and ALL is true. A
+		// written list is not empty.
+		all := x.Negated || x.AllOp
+		if written := !x.Quantified || x.SplicedArray; len(x.List) > 0 && (written || topLevel && !all) {
+			w.strict(out, x.Operand)
+			if row, ok := x.Operand.(*parser.RowExpr); ok && topLevel && !all && !x.NotEqualAny && x.AnyOp == parser.OpUnknown {
+				w.strict(out, row.Elems...)
 			}
 		}
 	}
-
-	return result
+	return out
 }
 
 // nonNullableByExists are the relations of the outer query that the WHERE clause
@@ -295,7 +318,7 @@ func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Tabl
 	for _, rv := range groupedFromItems(s.From) {
 		names := rangeVarNames(rv)
 		for _, name := range names {
-			own[strings.ToLower(name)] = true
+			own[name] = true
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 		if len(names) != 1 || rv.Subquery != nil || rv.TableFunc != nil || len(rv.Columns) > 0 || !ok ||
@@ -309,7 +332,7 @@ func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Tabl
 	}
 	var out []string
 	for name := range collectNonNullableTableNames(s.Where, merged, cat) {
-		if !own[strings.ToLower(name)] {
+		if !own[name] {
 			out = append(out, name)
 		}
 	}
@@ -325,8 +348,7 @@ func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Tabl
 // proname, so SQL special forms spelled as calls here — coalesce,
 // nullif, greatest, least — miss the pg_proc lookup exactly as their
 // dedicated non-strict node types miss PG's walker), casts, collations,
-// NOT/unary, and ROW elements (a ROW IS NOT NULL requires every element
-// non-NULL). CASE, non-strict functions, and everything else contribute
+// and NOT/unary. A ROW is not NULL if its elements are. CASE, non-strict functions, and everything else contribute
 // nothing — they can be non-NULL while any of their inputs are NULL.
 // M0146-0015j.
 func strictOperandRefs(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) []parser.Expr {
@@ -348,18 +370,39 @@ func strictOperandRefs(e parser.Expr, tableMap map[string]*catalog.Table, cat ca
 		out = strictOperandRefs(x.Operand, tableMap, cat)
 	case *parser.CollateExpr:
 		out = strictOperandRefs(x.Operand, tableMap, cat)
-	case *parser.RowExpr:
-		for _, el := range x.Elems {
-			out = append(out, strictOperandRefs(el, tableMap, cat)...)
-		}
 	case *parser.FuncCall:
-		if oid, ok := catalog.LookupBuiltinProcByProname(x.Name.Name); ok && catalog.IsStrictProc(oid) {
-			for _, arg := range x.Args {
+		args := x.Args
+		if strings.Contains(x.Name.Name, "_extract_path") {
+			args = args[:min(1, len(args))] // the others are VARIADIC, an array
+		}
+		if strictFunction(x, cat) {
+			for _, arg := range args {
 				out = append(out, strictOperandRefs(arg, tableMap, cat)...)
 			}
 		}
 	}
 	return out
+}
+
+// strictFunction reports whether every function that x can mean is strict. The
+// types of the arguments are not known here.
+func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
+	if x.Name.Name == "" || x.Over != nil {
+		return false
+	}
+	var user []*catalog.Routine
+	if cat != nil {
+		if rs := cat.Routines(); rs != nil {
+			user = rs.LookupByName(x.Name)
+		}
+	}
+	var builtin []uint32
+	if x.Name.Schema == "" || x.Name.Schema == "pg_catalog" {
+		builtin = catalog.BuiltinProcOIDsByName(strings.ToLower(x.Name.Name))
+	}
+	return len(user)+len(builtin) > 0 &&
+		!slices.ContainsFunc(user, func(r *catalog.Routine) bool { return !r.Strict || slices.Contains(r.ArgModes, "v") }) &&
+		!slices.ContainsFunc(builtin, func(oid uint32) bool { return !catalog.IsStrictProc(oid) })
 }
 
 // isStrictOp reports whether a binary operator is strict — that is, it returns
@@ -379,8 +422,10 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 		return true
 	}
 	switch op {
-	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
-		return true // so are PG's arithmetic operators, whatever the types
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
+		parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike,
+		parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
+		return true // so are PG's operators of these names, whatever the types
 	}
 
 	// For non-comparison operators, try to resolve operand types and check
@@ -780,42 +825,9 @@ func collectColumnRefColumnKeysWalk(e parser.Expr, dst map[string]bool, tableMap
 // granularity — goopg's find_nonnullable_vars. Same descent and same
 // strictness test; only the key is finer.
 func collectNonNullableColumnKeys(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	result := make(map[string]bool)
-	collectNonNullableColumnKeysWalk(e, result, tableMap, cat)
-	return result
-}
-
-func collectNonNullableColumnKeysWalk(e parser.Expr, dst map[string]bool, tableMap map[string]*catalog.Table, cat catalog.Catalog) {
-	if e == nil {
-		return
-	}
-	switch x := e.(type) {
-	case *parser.BinaryOp:
-		if isStrictOp(x.Op, x.Left, x.Right, tableMap, cat) {
-			for _, key := range collectColumnRefColumnKeys(x.Left, tableMap, cat) {
-				dst[key] = true
-			}
-			for _, key := range collectColumnRefColumnKeys(x.Right, tableMap, cat) {
-				dst[key] = true
-			}
-		}
-		if x.Op == parser.OpAnd {
-			collectNonNullableColumnKeysWalk(x.Left, dst, tableMap, cat)
-			collectNonNullableColumnKeysWalk(x.Right, dst, tableMap, cat)
-		}
-
-	case *parser.IsNullExpr:
-		// IS NOT NULL: same operand-level rule as the table-name walker —
-		// strict refs only, so `coalesce(d.u1, e.u1) IS NOT NULL` marks
-		// neither side. M0146-0015j.
-		if x.Negated {
-			for _, ref := range strictOperandRefs(x.Operand, tableMap, cat) {
-				for _, key := range collectColumnRefColumnKeys(ref, tableMap, cat) {
-					dst[key] = true
-				}
-			}
-		}
-	}
+	w := nonNullableWalk{tableMap: tableMap, cat: cat}
+	w.keys = func(ref parser.Expr) []string { return collectColumnRefColumnKeys(ref, tableMap, cat) }
+	return w.of(e, true)
 }
 
 // collectForcedNullColumnKeys is find_forced_null_vars (clauses.c): it descends

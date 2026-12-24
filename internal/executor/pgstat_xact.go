@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -22,10 +24,16 @@ func noteStatsDrop(ctx *Context, kind int32, dboid uint32, objid uint32) {
 	if ctx.MaterializeWriterXID() != nil {
 		return
 	}
-	ctx.TxnMgr.AddPendingStatsDrop(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID), transam.PendingStatsDrop{
-		Item: transam.XactStatsItem{Kind: kind, DBOid: dboid, ObjID: uint64(objid)},
-		Xid:  effectiveWriterXID(ctx),
-	})
+	tm, top := ctx.TxnMgr, ctx.TxnMgr.TopLevelXid(ctx.Tx.XID)
+	item := transam.XactStatsItem{Kind: kind, DBOid: dboid, ObjID: uint64(objid)}
+	tm.AddPendingStatsDrop(top, transam.PendingStatsDrop{Item: item, Xid: effectiveWriterXID(ctx)})
+	if kind != transam.PgStatKindDatabase {
+		tm.AtEnd(ctx.Tx.Handle, func(end transam.XactMarker) { // AtEOXact_PgStat_DroppedStats
+			if end == transam.XactCommit && slices.Contains(tm.PendingStatsDrops(top, true), item) {
+				ExecuteTransactionalStatsDrops([]transam.XactStatsItem{item})
+			}
+		})
+	}
 }
 
 // noteRelationStatsDrop is pgstat_drop_relation's transactional half for a

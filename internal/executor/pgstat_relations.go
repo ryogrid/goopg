@@ -518,7 +518,7 @@ func (m *relationStatsManager) reportVacuum(key relStatKey, live, dead int64, au
 // reportAnalyze is pgstat_report_analyze. The rows that the open transaction of
 // sessionID has changed are left out of live and dead: the transaction reports
 // them at its end. A partitioned table has none of its own.
-func (m *relationStatsManager) reportAnalyze(sessionID uint64, key relStatKey, live, dead int64, auto bool, start time.Time) {
+func (m *relationStatsManager) reportAnalyze(sessionID uint64, key relStatKey, live, dead int64, all, auto bool, start time.Time) {
 	if key.oid == 0 {
 		return
 	}
@@ -530,7 +530,9 @@ func (m *relationStatsManager) reportAnalyze(sessionID uint64, key relStatKey, l
 	}
 	s := m.sharedFor(key)
 	s.deltaLive, s.deltaDead = max(live, 0), max(dead, 0)
-	s.changedTuples = 0
+	if all { // not after ANALYZE of some columns
+		s.changedTuples = 0
+	}
 	now := time.Now()
 	if auto {
 		s.lastAutoanalyze = timestampTz(now)

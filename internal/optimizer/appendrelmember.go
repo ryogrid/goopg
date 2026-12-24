@@ -63,7 +63,7 @@ func splitAppendMember(member Node) (Node, *appendMember) {
 func (m *appendMember) toMember(e Expr, offset int) (Expr, bool) {
 	return replaceMemberColumns(e, func(c *ColumnRef) (Expr, bool) {
 		at := c.Index - offset
-		if at < 0 || at >= len(m.targets) || c.Name != "" && !strings.EqualFold(m.schema[at].Name, c.Name) {
+		if at < 0 || at >= len(m.targets) || c.Name != "" && m.schema[at].Name != c.Name {
 			return nil, false
 		}
 		return m.column(at)
@@ -281,7 +281,7 @@ func (s *searchCtx) memberNeeded(parent *RelOptInfo, base Node, m *appendMember,
 		if !r {
 			continue
 		}
-		at := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, out[i].Name) })
+		at := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == out[i].Name })
 		if at < 0 {
 			cols = append(cols, catalog.Column{Name: out[i].Name})
 		} else {
@@ -297,7 +297,7 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	c := newFdwRelContext(s.cat, scan, fs, quals)
 	c.Offset = scan.baseOffset
 	back := map[Expr]Expr{}
-	for _, pk := range s.queryPathkeys {
+	for _, pk := range s.queryPathkeysIn(parent) {
 		e, ok := m.toMember(pk.Expr, parent.baseOffset)
 		if !ok || s.queryPathkeysCut {
 			c.QueryPathkeys = nil

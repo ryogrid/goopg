@@ -36,6 +36,8 @@ type PlannerSettings struct {
 	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
 	// placeTargets looks at it, the costs do not.
 	FirstRows bool
+	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.
+	Verbose bool
 
 	SeqPageCost       float64
 	RandomPageCost    float64
@@ -175,6 +177,9 @@ type PlannerSettings struct {
 	// search builds partition-by-partition joins (try_partitionwise_join,
 	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
+
+	// EnablePartitionwiseAggregate is `enable_partitionwise_aggregate`.
+	EnablePartitionwiseAggregate bool
 
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
 	// that hold no row a condition is true for are left out.
@@ -377,6 +382,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,
+		enablePartitionwiseAggregate: ps.EnablePartitionwiseAggregate && !ps.KeepAppendRelsWhole,
 		keepAppendRelsWhole:     ps.KeepAppendRelsWhole,
 		enableMaterial:  ps.EnableMaterial,
 		geqo:            ps.Geqo,

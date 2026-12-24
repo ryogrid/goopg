@@ -198,7 +198,7 @@ func newUnionAllPushItem(rv parser.RangeVar, cat catalog.Catalog) *unionAllPushI
 	names := make([]string, width)
 	for i, t := range targets[0] {
 		if i < len(rv.Columns) && rv.Columns[i] != "" {
-			names[i] = strings.ToLower(rv.Columns[i])
+			names[i] = rv.Columns[i]
 			continue
 		}
 		n, ok := targetOutputName(t)
@@ -308,7 +308,7 @@ func expandMemberStarTargets(m *parser.SelectStmt, cat catalog.Catalog) ([]parse
 		}
 		matched := false
 		for _, ft := range tables {
-			if st.Table != "" && !strings.EqualFold(st.Table, ft.alias) {
+			if st.Table != "" && st.Table != ft.alias {
 				continue
 			}
 			matched = true
@@ -345,7 +345,7 @@ func pushUnionAllConjunct(c parser.Expr, items []*pushQualItem, unions map[int]*
 		return false
 	}
 	colOf := func(cr *parser.ColumnRef) (int, bool) {
-		name, at := strings.ToLower(cr.Column), -1
+		name, at := cr.Column, -1
 		for i, n := range u.names {
 			if n == name {
 				if at >= 0 {
@@ -447,7 +447,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 		found := ""
 		for _, rv := range m.From {
 			if rv.Subquery != nil || rv.TableFunc != nil || rv.Name == "" {
-				if x.Table == "" || strings.EqualFold(x.Table, rv.Alias) {
+				if x.Table == "" || x.Table == rv.Alias {
 					return ""
 				}
 				continue
@@ -456,7 +456,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 			if alias == "" {
 				alias = rv.Name
 			}
-			if x.Table != "" && !strings.EqualFold(x.Table, alias) {
+			if x.Table != "" && x.Table != alias {
 				continue
 			}
 			tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
@@ -464,7 +464,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 				return ""
 			}
 			for _, c := range aliasedTable(rv, tbl).Columns {
-				if !strings.EqualFold(c.Name, x.Column) {
+				if c.Name != x.Column {
 					continue
 				}
 				if found != "" || c.Type.IsArray {
@@ -502,7 +502,7 @@ func normalizePushTypeName(n string) string {
 	case "":
 		return ""
 	}
-	return strings.ToLower(n)
+	return n
 }
 
 // rebuild returns a copy of the union with the pushed conjuncts in each live

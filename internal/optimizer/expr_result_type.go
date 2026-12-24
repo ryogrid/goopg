@@ -44,6 +44,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{}, false
 		}
 		return x.Type, true
+	case *ParamRef:
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *CastExpr:
 		if x.TargetType == "" {
 			return catalog.Type{}, false
@@ -205,12 +207,27 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		}
 	case "concat", "concat_ws", "format":
 		return catalog.Type{Name: "text"}, true
+	// SQLValueFunction, which is not in pg_proc.
+	case "current_date":
+		return catalog.Type{Name: "date"}, true
+	case "current_time":
+		return catalog.Type{Name: "timetz"}, true
+	case "current_timestamp":
+		return catalog.Type{Name: "timestamptz"}, true
+	case "localtime":
+		return catalog.Type{Name: "time"}, true
+	case "localtimestamp":
+		return catalog.Type{Name: "timestamp"}, true
+	case "current_user", "current_role", "user", "session_user", "current_catalog":
+		if len(x.Args) == 0 {
+			return catalog.Type{Name: "name"}, true
+		}
 	case "array_construct":
-		// ARRAY[e1, ...]: an array of its first element's type (a nested
+		// ARRAY[e1, ...]: its elements have one type already (a nested
 		// constructor is already an array). `||` picks array_cat /
 		// array_append / array_prepend from it (M0146-0125).
 		if len(x.Args) > 0 {
-			et, ok := ExprResultType(x.Args[0])
+			et, ok := ExprResultType(typedElement(x.Args))
 			if !ok {
 				return catalog.Type{}, false
 			}
@@ -279,4 +296,14 @@ func exactTypeOID(t catalog.Type) (uint32, bool) {
 		return 0, false // the fallback fired, not a real resolution
 	}
 	return oid, true
+}
+
+// typedElement is the element of an array constructor that has the type of all.
+func typedElement(args []Expr) Expr {
+	for _, a := range args {
+		if n, ok := a.(*NullConst); !ok || n.Type.Name != "" && n.Type.Name != "unknown" {
+			return a
+		}
+	}
+	return args[0]
 }

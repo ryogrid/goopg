@@ -267,7 +267,7 @@ func copyWhere(e parser.Expr, tbl *catalog.Table, cat catalog.Catalog) (Expr, bo
 			_, isColumn := cat.LookupColumn(tbl, x.Column)
 			for _, c := range tbl.Columns {
 				if c.GeneratedExpr != "" && generated == "" &&
-					(strings.EqualFold(c.Name, x.Column) || !isColumn && strings.EqualFold(x.Column, tbl.Name)) {
+					(c.Name == x.Column || !isColumn && x.Column == tbl.Name) {
 					generated = c.Name
 				}
 			}

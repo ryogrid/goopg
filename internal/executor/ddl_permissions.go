@@ -77,6 +77,8 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 		changed = []parser.ObjectName{s.FromTable}
 	case *parser.CreateTriggerStmt:
 		changed = []parser.ObjectName{s.Table}
+	case *parser.AlterTriggerRenameStmt:
+		changed = []parser.ObjectName{s.Table}
 	case *parser.CreateRuleStmt:
 		changed = []parser.ObjectName{s.Table}
 	case *parser.CreatePolicyStmt:
@@ -471,6 +473,8 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		return p.dropTableObject(s.Table, func(t *catalog.Table) bool { return hasTrigger(t, s.Name) })
 	case *parser.CreateRuleStmt:
 		return p.owns(p.relation(s.Table))
+	case *parser.AlterTriggerRenameStmt:
+		return p.owns(p.relation(s.Table))
 	case *parser.AlterRuleRenameStmt:
 		return p.owns(p.relation(s.Table))
 	case *parser.DropRuleStmt:
@@ -553,6 +557,9 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		obj := p.named("domain", parser.ObjectName{Schema: s.Schema, Name: s.Name}, nil, "")
 		if s.Action == "owner" {
 			return p.changeOwner(obj, s.NewOwner)
+		}
+		if s.Action == "schema" && obj != nil {
+			return p.setTypeSchema(obj, s.NewName)
 		}
 		return p.owns(obj)
 	case *parser.DropTypeStmt:
@@ -876,6 +883,13 @@ func (p *ddlPermissions) alterTable(s *parser.AlterTableStmt) error {
 	return nil
 }
 
+func (p *ddlPermissions) setTypeSchema(obj *ownedObject, schema string) error {
+	if err := p.owns(obj); err != nil {
+		return err
+	}
+	return p.o.lookupCreationNamespace(p.d, schema)
+}
+
 func (p *ddlPermissions) alterType(s *parser.AlterTypeStmt) error {
 	obj := p.named("type", parser.ObjectName{Schema: s.Schema, Name: s.Name}, nil, "")
 	if obj == nil {
@@ -883,6 +897,9 @@ func (p *ddlPermissions) alterType(s *parser.AlterTypeStmt) error {
 	}
 	if s.NewOwner != "" {
 		return p.changeOwner(obj, s.NewOwner)
+	}
+	if s.NewSchema != "" {
+		return p.setTypeSchema(obj, s.NewSchema)
 	}
 	if s.AddAttrName != "" || s.RenameAttrOld != "" || s.DropAttrName != "" || s.AlterAttrName != "" || len(s.AttrCmds) > 0 {
 		// The attributes are columns of a relation.
