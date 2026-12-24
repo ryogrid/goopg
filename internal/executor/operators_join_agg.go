@@ -3400,7 +3400,7 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 	}
 	for i, ci := range set {
 		if i > 0 {
-			buf = append(buf, '|')
+			buf = append(buf, 0)
 		}
 		buf = o.appendGroupColKey(buf, ci, vals[ci])
 	}
@@ -3485,7 +3485,7 @@ func (o *aggregateOp) setGroupKey(si int, set []int, allKeys []string, multiSet 
 	}
 	for i, ci := range set {
 		if i > 0 {
-			b.WriteByte('|')
+			b.WriteByte(0)
 		}
 		b.WriteString(allKeys[ci])
 	}
@@ -6416,23 +6416,30 @@ func datumKey(d Datum) string {
 	case KindEnum: // as the label, which a row that no scan read has
 		return "s:" + string(d.Buf)
 	case KindBytes:
-		return "x:" + string(d.BytesValue())
+		b := d.BytesValue() // it can have the byte that separates keys
+		return "x:" + strconv.Itoa(len(b)) + ":" + string(b)
 	case KindTime:
 		var buf [20]byte
 		b := append(buf[:0], 't', ':')
 		b = strconv.AppendInt(b, d.Int, 10)
 		return string(b)
 	case KindInterval:
+		// interval_cmp_value: a month has 30 days and a day 24 hours.
+		const day = 24 * 3600 * 1000000
+		days := int64(d.IntervalMonthsValue())*30 + int64(d.IntervalDaysValue())
+		rest := d.IntervalMicrosValue() % day
+		days += d.IntervalMicrosValue() / day
+		if rest < 0 {
+			rest, days = rest+day, days-1
+		}
 		var buf [48]byte
 		b := append(buf[:0], 'v', ':')
-		b = strconv.AppendInt(b, int64(d.IntervalMonthsValue()), 10)
+		b = strconv.AppendInt(b, days, 10)
 		b = append(b, ':')
-		b = strconv.AppendInt(b, int64(d.IntervalDaysValue()), 10)
-		b = append(b, ':')
-		b = strconv.AppendInt(b, d.IntervalMicrosValue(), 10)
+		b = strconv.AppendInt(b, rest, 10)
 		return string(b)
 	}
-	return fmt.Sprintf("k:%d", d.Kind)
+	return "k:" + strconv.Itoa(int(d.Kind)) + ":" + d.Format()
 }
 
 // canonicalNumericKey produces a string identifier that's identical

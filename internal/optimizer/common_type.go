@@ -215,7 +215,9 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	switch strings.ToLower(fc.Name) {
 	case "nullif":
 		if len(fc.Args) == 2 {
-			fc.Args[0], fc.Args[1] = coerceTimestampOperands(fc.Args[0], fc.Args[1])
+			l, r := coerceTimestampOperands(fc.Args[0], fc.Args[1])
+			l, r = coerceDatetimeArrayOperands(l, r)
+			fc.Args[0], fc.Args[1] = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
 		}
 		return nil
 	case "coalesce":
@@ -382,6 +384,27 @@ func typedTimestampLiteral(e Expr, typeName string) Expr {
 		return &TypedStringLit{pos: lit.Pos(), Type: typeName, Value: lit.Value}
 	}
 	return e
+}
+
+// coerceLiteralOperand gives the bare literal e the type of the other operand of
+// `=`, where a value of the type is not a text as the literal is written.
+func coerceLiteralOperand(e, other Expr) Expr {
+	lit, ok := e.(*StringConst)
+	t := exprType(other)
+	if !ok || t.IsArray {
+		return e
+	}
+	name := strings.ToLower(t.Name)
+	switch name {
+	case "cidr":
+		name = "inet"
+	case "inet", "uuid", "macaddr", "macaddr8", "interval", "bytea", "bool", "money", "jsonb", "pg_lsn",
+		"int2", "int4", "int8", "numeric", "float4", "float8", "oid",
+		"int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+	default:
+		return e
+	}
+	return &CastExpr{pos: lit.Pos(), Operand: lit, TargetType: name, SourceType: "unknown"}
 }
 
 // coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
