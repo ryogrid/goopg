@@ -11570,6 +11570,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if x.Op == parser.OpConcat {
 			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -11868,6 +11869,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if x.Op == parser.OpConcat {
 			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -20616,6 +20618,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if x.Op == parser.OpConcat {
 			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,

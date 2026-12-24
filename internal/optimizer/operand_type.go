@@ -6,10 +6,11 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// The executor compares the values alone. Where these do not say what the types
-// do, the operand gets the cast that the operator of PostgreSQL makes inside
-// (timestamp_cmp_timestamptz_internal): a timestamp or date becomes the instant
-// it is in the session's zone.
+// The executor compares and calculates with the values alone. Where these do
+// not say what the types do, the operand gets the cast that the operator of
+// PostgreSQL makes inside (float48eq, timestamp_cmp_timestamptz_internal) or
+// that oper() adds: a float4 is widened, a timestamp or date becomes the
+// instant it is in the session's zone.
 
 // mixedOperandType is the type in which values of the types l and r are
 // compared, "" if they can be compared as they are.
@@ -17,9 +18,20 @@ func mixedOperandType(l, r string) string {
 	if l == r {
 		return ""
 	}
+	number := func(n string) bool {
+		switch n {
+		case "int2", "int4", "int8", "numeric", "float4", "float8":
+			return true
+		}
+		return false
+	}
 	switch {
 	case l == "timestamptz" && (r == "timestamp" || r == "date"), r == "timestamptz" && (l == "timestamp" || l == "date"):
 		return "timestamptz"
+	case (l == "float4" || r == "float4") && number(l) && number(r):
+		return "float8"
+	case l == "float8" && (r == "numeric" || r == "int8"), r == "float8" && (l == "numeric" || l == "int8"):
+		return "float8"
 	}
 	return ""
 }
@@ -45,15 +57,22 @@ func arrayElementTypeName(e Expr) string {
 	return commonTypeCanonical(strings.TrimSuffix(t.Name, "[]"))
 }
 
-// asOperandType casts e to the type to.
+// asOperandType casts e, unless its value is the same in the type to.
 func asOperandType(e Expr, from, to string) Expr {
 	if from == "" || from == to {
+		return e
+	}
+	if c, ok := e.(*IntegerConst); ok && c.Value > -1e15 && c.Value < 1e15 {
+		return e
+	}
+	if c, ok := e.(*NumericConst); ok && len(c.Value) <= 15 {
 		return e
 	}
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from}
 }
 
-// coerceMixedOperands casts the operands of a comparison where mixedOperandType asks for it.
+// coerceMixedOperands casts the operands of a comparison, or of a calculation
+// with floating-point numbers, where mixedOperandType asks for it.
 func coerceMixedOperands(l, r Expr) (Expr, Expr) {
 	lt, rt := scalarTypeName(l), scalarTypeName(r)
 	to := mixedOperandType(lt, rt)
@@ -61,6 +80,17 @@ func coerceMixedOperands(l, r Expr) (Expr, Expr) {
 		return l, r
 	}
 	return asOperandType(l, lt, to), asOperandType(r, rt, to)
+}
+
+// coerceArithmeticOperands is coerceMixedOperands for op if it is arithmetic.
+func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+		if lt, rt := scalarTypeName(l), scalarTypeName(r); mixedOperandType(lt, rt) == "float8" {
+			return asOperandType(l, lt, "float8"), asOperandType(r, rt, "float8")
+		}
+	}
+	return l, r
 }
 
 // coerceInList does it for x IN (...) and x op ANY|ALL (array). An item with a
@@ -127,7 +157,7 @@ func coerceInList(in *InExpr) Expr {
 		}
 	}
 	if !mixed {
-		if len(columns) == 0 {
+		if len(columns) == 0 && common != "float4" { // numeric constants keep the digits that a float4 prints
 			for i, e := range constants {
 				if mixedOperandType(types[i+1], common) != "" {
 					in.List[i] = asOperandType(e, types[i+1], common)
@@ -235,8 +265,9 @@ func MixedOperandType(l, r Expr) (to, lt, rt string) {
 	return mixedOperandType(lt, rt), lt, rt
 }
 
-// OperandsNeedCasts tells whether op compares values of two types that the
-// planner casts.
+// OperandsNeedCasts tells whether op compares or calculates with values of two
+// types that the planner casts.
 func OperandsNeedCasts(op parser.OpCode, l, r Expr) bool {
-	return isDateTimeComparison(op) && mixedOperandType(scalarTypeName(l), scalarTypeName(r)) != ""
+	to := mixedOperandType(scalarTypeName(l), scalarTypeName(r))
+	return to != "" && (isDateTimeComparison(op) || to == "float8")
 }

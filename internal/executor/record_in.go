@@ -213,7 +213,9 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 // castNeedsElementType tells whether the elements of an array have to be cast
 // from their type, because the text of one means another value in the type to.
 func castNeedsElementType(from, to string) bool {
-	switch strings.TrimSuffix(strings.ToLower(from), "[]") {
+	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
+	case "float4":
+		return canonicalNumberType(to) == "float8"
 	case "timestamptz", "timestamp with time zone":
 		switch to {
 		case "date", "timestamp", "timestamp without time zone":

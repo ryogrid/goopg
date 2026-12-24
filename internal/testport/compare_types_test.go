@@ -21,3 +21,6 @@ func runCompareScript(t *testing.T, name string) {
 
 // TestPort_CompareTimestamptz: timestamptz with timestamp and date.
 func TestPort_CompareTimestamptz(t *testing.T) { runCompareScript(t, "compare_timestamptz") }
+
+// TestPort_CompareFloat4: float4 with float8 and numeric.
+func TestPort_CompareFloat4(t *testing.T) { runCompareScript(t, "compare_float4") }
