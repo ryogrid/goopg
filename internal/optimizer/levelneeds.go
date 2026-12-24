@@ -107,6 +107,40 @@ func (c *needCollector) column(r *foreignRefs, x *parser.ColumnRef) {
 	r.at = append(r.at, foreignRefPos{x.Column, x.Pos()})
 }
 
+// addResolved adds the columns of e.
+func (r *foreignRefs) addResolved(e Expr) {
+	WalkExprHostScope(e, func(x Expr) {
+		if c, ok := x.(*ColumnRef); ok {
+			r.add(relationKey(c.SourceTableIdx), c.Name)
+			r.at = append(r.at, foreignRefPos{c.Name, c.Pos()})
+		}
+	})
+}
+
+// usingReads are the conditions of the joins with USING in the FROM list. A join
+// of which the relation of a column cannot be told is missing.
+func (c *needCollector) usingReads() []usingRead {
+	if c == nil || c.ctx == nil {
+		return nil
+	}
+	var out []usingRead
+	unknown := map[int]bool{}
+	for i := range c.ctx.bindings {
+		for _, u := range c.ctx.bindings[i].usingReads {
+			for _, e := range []Expr{u.left, u.right} {
+				walked := WalkExprHostScope(e, func(x Expr) {
+					if cr, ok := x.(*ColumnRef); ok && cr.SourceTableIdx == 0 {
+						unknown[u.pos] = true
+					}
+				})
+				unknown[u.pos] = unknown[u.pos] || !walked
+			}
+			out = append(out, u)
+		}
+	}
+	return slices.DeleteFunc(out, func(u usingRead) bool { return unknown[u.pos] })
+}
+
 // addElsewhere notes a reference to a column of another level.
 func (r *foreignRefs) addElsewhere(x *parser.ColumnRef) {
 	r.n++

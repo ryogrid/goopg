@@ -268,6 +268,8 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 		// column fell back to the default distinct count as soon as its
 		// relation was read through a bitmap.
 		return baseColumnOfTable(x, x.Table, nil, idx)
+	case *TidScan:
+		return baseColumnOfTable(x, x.Table, nil, idx)
 	// R63 (M1-display): unlike *IndexScan, the IOS leaf's output schema is
 	// the narrowed `Covered` projection (plan.go), not the table's column
 	// order, so `idx` must be remapped through `Covered[idx].Name` first —
@@ -691,6 +693,8 @@ func soleBaseScan(n Node) Node {
 		}
 		return x
 	case *IndexScan:
+		return x
+	case *TidScan:
 		return x
 	case *Filter:
 		return soleBaseScan(x.Child)

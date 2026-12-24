@@ -272,8 +272,10 @@ have it (`suppress_redundant_updates_trigger`, `tsvector_update_trigger`), firin
 as text in a tree that PostgreSQL can read and that raises an error with the text when it fires there; the text is the source text where goopg cannot deparse. ALTER TABLE renumbers `tgattr` and `tgqual`; DROP COLUMN (2BP01, or CASCADE) and ALTER COLUMN TYPE (0A000) look for triggers. A running standby
 reads pg_trigger again after DDL of the primary. Functions that PostgreSQL made are loaded at start too, not only by a standby; without that no trigger of such a cluster could fire. goopg writes no pg_depend rows for triggers.
 
-**Upgrade.** Clusters of 79d9d5008 have no pg_trigger rows and nothing to convert. But a cluster written between P14-4 and P14-5 has parent triggers without clones. P14-5 therefore creates missing clones at load: for each row trigger of a partitioned table that is not internal and each partition without a row with
-that `tgparentid`, in the first transaction after recovery (not on a standby, where they are added in memory only). A name that is taken on the partition gives a WARNING and no clone.
+Not done: copies for directories of an older version (no upgrade work).
+
+**As built (P14-5), row triggers.** `executor/row_trigger_clones.go`. CREATE OR REPLACE TRIGGER and ALTER TRIGGER ... RENAME exist. The WHEN condition is checked as `CreateTriggerFiringOn` does: PostgreSQL crashes on a stored condition that reads a row which the event does not have. ATTACH ... DEFAULT did not
+copy indexes and foreign keys; it does now. Firing a statement trigger with REFERENCING raises 0A000 until P14-17.
 **Risk.** Trigger order: by name among the leaf's triggers; the clone has the parent's name, so the order changes only where goopg fired parent triggers separately. Deferred triggers keep the leaf's OID. pg_dump must not dump clones (`tgparentid <> 0`).
 **Tests.** Matrix of operation × through parent or leaf × created before, after, attached, detached, two levels; regress `triggers`; upstream lines of foreign partitions unchanged.
 

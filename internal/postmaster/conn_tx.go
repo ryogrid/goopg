@@ -23,11 +23,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -41,24 +41,26 @@ import (
 // needs into Rows and advances/retreats Pos.
 // Pos is the *next* row index for a forward fetch; ranges [0, len(Rows)].
 type cursorEntry struct {
-	SQL          string         // raw SQL containing the DECLARE … FOR <select>
+	SQL          string         // the query string with the DECLARE
 	Rows         []executor.Row // rows pulled so far
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
-	// AtEnd distinguishes "positioned past the last row" from "at the last
-	// row" (Pos == len(Rows) is ambiguous today: a past-end forward fetch
-	// leaves Pos unchanged). M0134-0074.
+	// AtEnd is portal->atEnd: behind the last row, where Pos is the number of
+	// rows, as it is on the last row.
 	AtEnd bool
-	// TIDs holds the per-row self-tid captured at materialization, in
-	// lockstep with Rows: TIDs[i] is the ctid of Rows[i]. Used to resolve
-	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
-	TIDs []storage.ItemPointer
+	// madeOf has the table rows that each of Rows was made of, for WHERE
+	// CURRENT OF, and tables says where to look for them.
+	madeOf [][]executor.CursorRow
+	tables *executor.CursorTables
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
 	portal *cursorPortal
-	// hold is WITH HOLD (CURSOR_OPT_HOLD).
-	hold bool
+	// options has either CursorScroll or CursorNoScroll once the plan is open.
+	options  parser.CursorOptions
+	declared time.Time
+	// failed: a FETCH had an error, and there can be no other (PORTAL_FAILED).
+	failed bool
 	// held marks a cursor its creating transaction has committed (portal
 	// createSubid == InvalidSubTransactionId): it holds all its rows and no
 	// later transaction end touches it.
@@ -909,8 +911,8 @@ func (ps *preparedStatements) DeleteAll() {
 // cursorDeclare stores a named cursor's SELECT SQL text. A cursor declared in a
 // transaction block goes when the (sub)transaction is rolled back; one without
 // hold also goes when the transaction commits.
-func (c *connTxState) cursorDeclare(name, sql string, hold bool) {
-	entry := &cursorEntry{SQL: sql, hold: hold}
+func (c *connTxState) cursorDeclare(name, sql string, options parser.CursorOptions) {
+	entry := &cursorEntry{SQL: sql, options: options, declared: time.Now()}
 	c.mu.Lock()
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
@@ -971,7 +973,7 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 	for name, e := range c.Cursors {
 		switch {
 		case e.held:
-		case e.hold:
+		case e.options&parser.CursorHold != 0:
 			hold = append(hold, e)
 		default:
 			drop = append(drop, e)

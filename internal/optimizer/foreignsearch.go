@@ -90,6 +90,10 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	n := *c.Scan
 	n.Planned, n.ctx, n.path = true, c, best
 	n.Needed, n.Above = append([]bool(nil), c.Needed...), append([]bool(nil), c.Needed...)
+	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
+		// The copy is a whole row there, not its columns.
+		n.Above = c.Scan.need.columnsBut(c.Scan, c.Restrict, nil)
+	}
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
@@ -110,8 +114,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
 	}
-	// Those of a parameterized scan are also for partitionPruneFor.
-	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil) {
+	// partitionPruneFor reads those of a parameterized scan and those with an
+	// InitPlan, which lowering changes here.
+	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil || c.Scan.LockParentOID != 0 && slices.ContainsFunc(c.Restrict, exprHasSublinkPlan)) {
 		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
 			return nil, nil, err
 		}
@@ -458,6 +463,7 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 	for _, rv := range s.From {
 		item(rv)
 	}
+	using := by.usingReads()
 	var chain func(fe parser.FromExpr)
 	chain = func(fe parser.FromExpr) {
 		item(fe.Base)
@@ -467,17 +473,27 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 			} else {
 				item(j.Right)
 			}
-			if j.Natural {
+			if slices.ContainsFunc(using, func(u usingRead) bool { return u.pos == j.Pos() }) {
+				// added below
+			} else if j.Natural {
 				n.all = true
-			}
-			for _, u := range j.Using {
-				n.refs.add("", u)
+			} else {
+				for _, u := range j.Using {
+					n.refs.add("", u)
+				}
 			}
 			n.addQual(j.On, by)
 		}
 	}
 	for _, fe := range s.FromExprs {
 		chain(fe)
+	}
+	for _, u := range using {
+		c := foreignConjunct{pos: u.pos}
+		c.refs.addResolved(u.left)
+		c.refs.addResolved(u.right)
+		c.nrefs = c.refs.n
+		n.addConjunct(c)
 	}
 }
 
@@ -493,6 +509,10 @@ func (n *foreignNeed) addQual(e parser.Expr, by *needCollector) {
 	c := foreignConjunct{pos: e.Pos()}
 	c.sublink = by.collect(&c.refs, reflect.ValueOf(e))
 	c.nrefs = c.refs.n
+	n.addConjunct(c)
+}
+
+func (n *foreignNeed) addConjunct(c foreignConjunct) {
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
 		if o.pos == c.pos {
@@ -657,14 +677,19 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	}
 	leaves := unannotatedForeign(from)
 	need := statementNeed(s, ctx)
+	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.setNeed(need)
+			if l.setNeed(need); l.ownNeed != nil {
+				l.setNeed(l.ownNeed)
+			}
+			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
 		}
 	}
-	ctx.foreignNeed, ctx.foreignRTLen = need, numberForeignLeaves(own, s, ctx.pulledDerived)
+	ctx.foreignNeed = need
+	ctx.foreignRTLen, ctx.foreignBodies = numberForeignLeaves(own, s, ctx.pulledDerived)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.

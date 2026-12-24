@@ -117,6 +117,8 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
+	// Old says that it is old.tableoid, that of a row's partition before it moved.
+	Old bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -987,6 +989,8 @@ type SeqScan struct {
 	// parallel-scan claiming) keeps working unchanged. EXPLAIN renders
 	// "Sample Scan on t" instead of "Seq Scan on t" when it is set.
 	TableSample *TableSampleSpec
+	// CurrentOf is Update.CurrentOf, for EXPLAIN: the scan reads one row.
+	CurrentOf string
 	// EstRelRows is the relation-size fallback's row estimate for Table,
 	// stamped once at plan-build time and 0 when it did not apply (the
 	// relation is ANALYZEd, or no live block count was available).
@@ -1912,6 +1916,9 @@ type AggregateCall struct {
 	// UserAgg is non-nil for user-defined aggregates registered via
 	// CREATE AGGREGATE. The executor uses it to call sfunc/finalfunc.
 	UserAgg *catalog.UserAggregate
+	// userTransOps and userFinalOps are the procost of its functions; 0 if they
+	// were not looked up.
+	userTransOps, userFinalOps float64
 	// SharedStateSlot is the index into aggregateOp.sharedUserStates for
 	// user-defined aggregates that share transition state (same sfunc/stype/args/distinct/filter).
 	// -1 means no sharing. When ≥ 0, applyAgg uses the shared slot instead of
@@ -2441,6 +2448,12 @@ type Project struct {
 	// place is set on the projection of a select list until evalPlace has put
 	// it where PostgreSQL evaluates it.
 	place *evalPlace
+	// late says that this is the select list and computes something.
+	late bool
+	// orderBy are the keys of the level's ORDER BY as they were over Child when
+	// the select list was made. For EXPLAIN only: later changes of the plan do
+	// not renumber them.
+	orderBy []Expr
 	// virtual is set on the projection of a child table until dropUnusedVirtual
 	// has seen it.
 	virtual *virtualMember
@@ -2537,6 +2550,8 @@ type SubqueryScan struct {
 	// pathtarget-regime scan tlist, so setrefs keeps the node there.
 	// M0146-0092.
 	resjunk bool
+	// kept is set if it is known that setrefs keeps the node.
+	kept bool
 	// appendRel marks a "*SELECT* n" wrapper over a UNION ALL member PG
 	// keeps as a subquery RTE under the appendrel; the label names the
 	// appendrel binding the parent references it by. M0146-0093.
@@ -2781,6 +2796,9 @@ type Values struct {
 	schema          Schema
 	VirtualSource   *catalog.Table
 	VirtualRowCount int
+	// defaultsFrom is the first column that the VALUES of an INSERT do not
+	// have: from there on the rows have defaults. 0 if this is not such a list.
+	defaultsFrom int
 }
 
 // RowCount is the number of rows the node produces as planned: the literal
@@ -3278,6 +3296,14 @@ type Insert struct {
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames are the names that RETURNING has for them.
+	OldNewNames [2]string
+	// RTID and Alias are those of the target in the range table.
+	RTID  int32
+	Alias string
+	// omitted are the defaults, by column, of those that Source does not have.
+	// Only EXPLAIN (VERBOSE) has them; the executor evaluates its own.
+	omitted map[int]Expr
 
 	// ViewCheckNames are the views whose conditions ViewCheckQual joins with AND,
 	// the last operand being that of the last one.
@@ -3419,8 +3445,12 @@ type LockRows struct {
 	Recheck bool
 
 	// members has the RTID of the inheritance parent for those of the scans of
-	// its members, for EXPLAIN.
-	members map[int32]int32
+	// its members, for EXPLAIN. rowTypes has the name of the partitioned table for
+	// the scans of its partitions, tree the target of the UPDATE or DELETE that
+	// the plan is for.
+	members  map[int32]int32
+	rowTypes map[int32]string
+	tree     *ModifyTree
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -3545,12 +3575,17 @@ type Update struct {
 	Table           *catalog.Table
 	Child           Node
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames are the names that RETURNING has for the two.
+	OldNewNames [2]string
+	// Alias is the name of Table in the statement, if it has one.
+	Alias string
 	// UPDATE … FROM (M0097-0065): additional source tables.
 	// When non-empty the executor iterates all FROM tables as a nested
 	// loop cross-product against the target scan and applies FromPred
@@ -3569,10 +3604,9 @@ type Update struct {
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
 
-	// Tree is set if there are foreign tables below Table, and Members are the
-	// nodes that change them.
-	Tree    *ModifyTree
-	Members []Node
+	// Tree is set if there are foreign tables below Table. Child computes the new
+	// values then, and Set only says which columns have one.
+	Tree *ModifyTree
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3585,12 +3619,16 @@ type Delete struct {
 	pos             int
 	Table           *catalog.Table
 	Child           Node
-	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
+	Only            bool   // DELETE FROM ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Returning       []Expr
 	ReturningSchema Schema
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
+	// OldNewNames and Alias are as in Update.
+	OldNewNames [2]string
+	Alias       string
 	// DELETE … USING (M0097-0076): additional source tables.
 	// Same semantics as Update.FromScans: when non-empty the executor
 	// iterates all USING tables as a nested-loop cross-product against
@@ -3601,10 +3639,9 @@ type Delete struct {
 	UsingSchema Schema
 	UsingPred   Expr
 
-	// Foreign, Tree and Members are as in Update.
+	// Foreign and Tree are as in Update.
 	Foreign *ForeignTarget
 	Tree    *ModifyTree
-	Members []Node
 }
 
 func (n *Delete) Pos() int       { return n.pos }
@@ -3833,7 +3870,10 @@ type Copy struct {
 	Endpoint    CopyEndpoint
 	Filename    string
 	Options     []parser.CopyOption
-	schema      Schema
+	// Where is the WHERE of COPY FROM, over the columns of Table.
+	Where         Expr
+	WhereVolatile bool
+	schema        Schema
 }
 
 func (n *Copy) Pos() int       { return n.pos }

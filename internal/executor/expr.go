@@ -8594,6 +8594,12 @@ func fkActionClause(a parser.FKAction) string {
 // or REFERENCING transition-table clauses, so neither is emitted.
 // DU-002 slice 319.
 func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
+	return triggerDef(tbl, trig, nil, nil)
+}
+
+// triggerDef is buildTriggerDefString with a table or a function without its
+// schema if the schema is on the search path given for it.
+func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string) string {
 	var b strings.Builder
 	// A CONSTRAINT TRIGGER deparses as `CREATE CONSTRAINT TRIGGER` (ruleutils.c
 	// pg_get_triggerdef_worker, gated on a valid tgconstraint). DU-002 slice 327.
@@ -8656,8 +8662,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(pgQuoteIdent(schema))
-	b.WriteByte('.')
+	if !slices.Contains(tablePath, schema) {
+		b.WriteString(pgQuoteIdent(schema))
+		b.WriteByte('.')
+	}
 	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
@@ -8717,8 +8725,10 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		if fnSchema == "" {
 			fnSchema = "public"
 		}
-		b.WriteString(pgQuoteIdent(fnSchema))
-		b.WriteByte('.')
+		if !slices.Contains(functionPath, fnSchema) {
+			b.WriteString(pgQuoteIdent(fnSchema))
+			b.WriteByte('.')
+		}
 	}
 	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
@@ -11178,14 +11188,44 @@ func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
 // assignment and caches the full result row in ctx.MultiAssignSubqCache keyed
 // by the *MultiAssignSubqRow pointer. The cache is cleared per-row by the
-// update executor before evaluating SET expressions.
+// update executor before evaluating SET expressions; an uncorrelated subquery
+// is evaluated once.
 func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
+	if x.IsNonCorrelated {
+		// An initplan, as an uncorrelated ARRAY sublink.
+		stat := ctx.subPlanStat(x)
+		stat.Calls++
+		cacheKey := ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		if cached, ok := ctx.subqCacheGet(cacheKey, true); ok && len(cached) == x.NCols {
+			stat.CacheHits++
+			return cached, nil
+		}
+		stat.CacheMisses++
+		row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctx.subqCachePut(cacheKey, true, row)
+		return row, nil
+	}
 	key := uintptr(unsafe.Pointer(x))
 	if ctx.MultiAssignSubqCache != nil {
 		if cached, ok := ctx.MultiAssignSubqCache[key]; ok {
 			return cached, nil
 		}
 	}
+	row, err := evalMultiAssignSubqRowOnce(x, slot, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.MultiAssignSubqCache == nil {
+		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
+	}
+	ctx.MultiAssignSubqCache[key] = row
+	return row, nil
+}
+
+func evalMultiAssignSubqRowOnce(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
 	defer ctx.pushOuterRow(slot, 0)()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -11204,10 +11244,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		for i := range nulls {
 			nulls[i] = NullDatum
 		}
-		if ctx.MultiAssignSubqCache == nil {
-			ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-		}
-		ctx.MultiAssignSubqCache[key] = nulls
 		return nulls, nil
 	}
 	if err != nil {
@@ -11226,10 +11262,6 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 		}
 		return nil, err2
 	}
-	if ctx.MultiAssignSubqCache == nil {
-		ctx.MultiAssignSubqCache = make(map[uintptr][]Datum)
-	}
-	ctx.MultiAssignSubqCache[key] = result
 	return result, nil
 }
 
@@ -13770,6 +13802,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			v, _ := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32)
 			targetOID = uint32(v)
 		}
+		pretty := 0 // with it, the table has its schema only if it needs one
+		if len(x.Args) > 1 {
+			d, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || d.IsNull() {
+				return NullDatum, err
+			}
+			if d.BoolValue() {
+				pretty = 1
+			}
+		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
@@ -13779,7 +13821,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
 						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
-					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
+					path := searchPathSchemas(ctx)
+					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path))), nil
 				}
 			}
 		}

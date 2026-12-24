@@ -53,8 +53,9 @@ func (s *searchCtx) addBaseRelIndexPaths(cat catalog.Catalog) {
 	// the join producers do since P2-05 — a disabled method is a strong
 	// preference in add_path, not a missing candidate. The one generation
 	// gate that stays a gate is enable_indexonlyscan (check_index_only,
-	// indxpath.c), like enable_memoize in get_memoize_path; TID and
-	// incremental-sort have no producer to gate. The rule-based legacy scan
+	// indxpath.c), like enable_memoize in get_memoize_path and
+	// enable_tidscan in addTidScanPaths; incremental-sort has no producer to
+	// gate. The rule-based legacy scan
 	// choice (planIndexScanFromWhere, rewriteScanInputsWithSingleTable-
 	// Predicates) keeps its own declines: it has no cost competition to
 	// express a preference in, and retires with the legacy planner (P6).
@@ -67,6 +68,7 @@ func (s *searchCtx) addBaseRelIndexPaths(cat catalog.Catalog) {
 	// add_path for every usable index. They are always generated — PG's
 	// create_index_paths generates both indexscan and bitmap paths for every
 	// index, and add_path keeps the cheaper one in each cost regime.
+	s.addTidScanPaths(cat)
 	s.addBaseRelBitmapPaths(cat)
 	s.addParameterizedBitmapPaths(cat)
 	// M0146-0049: add_paths_to_append_rel's parameterised Appends over a

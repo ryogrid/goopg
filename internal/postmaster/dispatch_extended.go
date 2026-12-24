@@ -53,7 +53,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	var rels []optimizer.PlanRelation // of a cached plan
 	lockEpoch := executor.ExclusiveLockEpoch()
 	var stmt parser.Stmt // nil on a cache hit
-	isMove := false
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
@@ -63,8 +62,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	if node == nil {
-		stmts, move, err := parseWithMove(query)
-		isMove = move
+		stmts, err := parser.Parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
@@ -183,9 +181,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	cursor := isCursorStmt(stmt) && connTx != nil
-	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
-		return nil, newExtendedQueryError(err)
-	}
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
@@ -194,7 +189,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
+		} else if s.pc != nil && planCacheIsCacheable(node) {
 			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
 		}
 	}
@@ -489,7 +484,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 
 	if cursor {
 		ectx.PlanCatalog = withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query, isMove)
+		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
 		}
@@ -545,7 +540,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	node, err = executor.LockPlan(ectx, node, rels, s.snapshotRefresher(ectx), func() (optimizer.Node, error) {
 		if stmt == nil { // the plan came from the cache
-			stmts, _, err := parseWithMove(query)
+			stmts, err := parser.Parse(query)
 			if err != nil {
 				return nil, err
 			}

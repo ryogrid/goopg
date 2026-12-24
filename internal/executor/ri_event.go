@@ -546,7 +546,7 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 	}
 	// As the queries of ri_triggers.c, which say ONLY unless the table is
 	// partitioned.
-	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, nil, "")
+	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, "")
 	if err != nil {
 		return err
 	}

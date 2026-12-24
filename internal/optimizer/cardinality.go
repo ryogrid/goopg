@@ -297,6 +297,12 @@ func EstimateRows(n Node) int64 {
 			return r
 		}
 		return bitmapHeapScanRows(x)
+	case *TidScan:
+		if r, ok := stampedUpperRows(&x.PlanCost); ok {
+			return r
+		}
+		all := &SeqScan{Table: x.Table}
+		return scaleByFloat(seqScanRows(all), clauseSelectivity(x.TidQual(), all))
 	case *NestedLoopIndexJoin:
 		// M0146-0009k: as *Join — the searched size wins.
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
@@ -2443,7 +2449,7 @@ func groupVarSourceNode(idx int, child Node, depth int) Node {
 		return nil
 	}
 	switch x := child.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return nil
 	case *Filter:
 		return groupVarSourceNode(idx, x.Child, depth+1)
@@ -2540,6 +2546,8 @@ func setOpExpandsTableHierarchy(so *SetOp) bool {
 		case *IndexOnlyScan:
 			tbl = sc.Table
 		case *BitmapHeapScan:
+			tbl = sc.Table
+		case *TidScan:
 			tbl = sc.Table
 		case *ForeignScan:
 			tbl = sc.Table

@@ -19,9 +19,6 @@ var userOperatorsDiffer = differs(map[string][]string{
 		`select oprname, oprnamespace::regnamespace, oprleft::regtype, oprright::regtype, oprcode, oprrest, oprjoin, oprcanhash, oprcanmerge, oprkind, oprcom::regoperator from pg_operator where oid > 16000 and oprcode <> 0 order by 1,3`,
 	},
 	"a name built-in operators have too is printed with its schema": {`select pg_get_viewdef('v3'::regclass)`},
-	"with any operator: the schema of the function": {
-		`select pg_get_triggerdef(oid) from pg_trigger where tgrelid='t'::regclass`,
-	},
 })
 
 func TestUserOperators(t *testing.T) {

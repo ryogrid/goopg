@@ -498,6 +498,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execDropRule(s)
 	case *parser.AlterRuleRenameStmt:
 		return nil, o.execAlterRuleRename(s)
+	case *parser.AlterTriggerRenameStmt:
+		return nil, o.execRenameTrigger(s)
 	case *parser.DropTriggerStmt:
 		return nil, o.execDropTrigger(s)
 	case *parser.DropCompatStmt:
@@ -6395,6 +6397,15 @@ func ctasColumnTypmod(t catalog.Type) []int64 {
 	return append([]int64(nil), t.Args...)
 }
 
+// resultColumnType is the type of a column that is made from a result: an array
+// can be named "text[]" there, a name that the codec keeps for catalogs.
+func resultColumnType(t catalog.Type) catalog.Type {
+	if elem, ok := strings.CutSuffix(t.Name, "[]"); ok {
+		t.Name, t.IsArray = elem, true
+	}
+	return t
+}
+
 // checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
 // a query has given.
 func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
@@ -6476,6 +6487,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	cols := make([]catalog.Column, len(outSchema))
 	for i, sc := range outSchema {
+		sc.Type = resultColumnType(sc.Type)
 		typeName := sc.Type.Name
 		if typeName == "" || typeName == "unknown" {
 			typeName = "text"
@@ -6818,6 +6830,9 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		if err := o.clonePartitionIndex(s.Pos(), tbl, parentIdx); err != nil {
 			return err
 		}
+	}
+	if err := cloneRowTriggers(o.ctx, parent, tbl); err != nil {
+		return err
 	}
 	// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass. The
 	// partition-child parser arm captures the clause, and the child carries its
@@ -9962,6 +9977,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.lockDefaultPartitionForAttach(tbl); err != nil {
 				return err
 			}
+			if err := checkBecomesPartition(childTbl); err != nil {
+				return err
+			}
 			pb, err := o.addPartition(tbl, childTbl, childTbl.Name, poc)
 			if err != nil {
 				return err
@@ -10003,6 +10021,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 				if err := updateDefaultPartition(o.ctx, tbl); err != nil {
+					return err
+				}
+				if err := cloneAndValidateAttachPartitionFKs(o.ctx, tbl, childTbl); err != nil {
+					return err
+				}
+				if err := o.syncConstraintCatalogRow(childTbl); err != nil {
+					return err
+				}
+				if err := o.completePartition(act.Pos(), tbl, childTbl); err != nil {
 					return err
 				}
 				break
@@ -10078,20 +10105,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.resyncPartitionLink(childTbl); err != nil {
 				return err
 			}
-			// Propagate parent unique/PK indexes to the newly attached child
-			// partition. In PostgreSQL, ATTACH PARTITION requires the child to
-			// have matching indexes (created automatically when using CREATE TABLE
-			// … PARTITION OF, or by ATTACH PARTITION propagation). Without this,
-			// upsertOp's arbiter probe and insertOp's unique-constraint check both
-			// miss live duplicates. Only create when the child doesn't already
-			// have a matching index. M0097-0028.
-			for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-				if parentIdx.Method != "btree" || childTbl.ForeignServerName != "" {
-					continue
-				}
-				if err := o.ensurePartitionIndex(act.Pos(), childTbl, parentIdx); err != nil {
-					return err
-				}
+			if err := o.completePartition(act.Pos(), tbl, childTbl); err != nil {
+				return err
 			}
 		case parser.AlterTableDetachPartition:
 			// ALTER TABLE parent DETACH PARTITION child — remove child from parent's
@@ -10279,6 +10294,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := o.detachPartitionIndexes(childTbl); err != nil {
 					return err
 				}
+				if err := dropTriggerClones(o.ctx, childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -10341,6 +10359,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
 				if err := o.detachPartitionIndexes(childTbl); err != nil {
+					return err
+				}
+				if err := dropTriggerClones(o.ctx, childTbl); err != nil {
 					return err
 				}
 				if wasDefault {
@@ -19435,6 +19456,9 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkTriggerWhenSystemColumns(s); err != nil {
 		return err
 	}
+	if err := checkTriggerWhen(o.ctx, tbl, s); err != nil {
+		return err
+	}
 	rows := exprScope{construct: "WHEN", tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}
 	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, rows, "this trigger")
 	if err != nil {
@@ -19447,8 +19471,6 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	whenExpr, whenSQL = bindTreeNames(o.ctx, whenExpr, whenSQL, rows)
 	trig := catalog.Trigger{
 		Name:               s.Name,
-		OID:                o.ctx.Catalog.AllocOID(),
-		TableOID:           tbl.OID,
 		Timing:             catalog.TriggerTiming(s.Timing),
 		Events:             append([]string(nil), s.Events...),
 		UpdateColumns:      append([]string(nil), s.UpdateColumns...),
@@ -19485,9 +19507,6 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		}
 		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
 	}
-	if slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
-		return &ExecError{Code: "42710", Message: fmt.Sprintf("trigger \"%s\" for relation \"%s\" already exists", s.Name, tbl.Name)}
-	}
 	for i, c := range trig.UpdateColumns {
 		if columnNumber(tbl, c) < 0 {
 			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", c, tbl.Name)}
@@ -19496,32 +19515,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 			return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", c)}
 		}
 	}
-	// A CONSTRAINT TRIGGER carries an implicit pg_constraint row (contype 't');
-	// allocate its OID so pg_trigger.tgconstraint is non-zero and
-	// pg_get_triggerdef recognises the trigger as a constraint trigger. DU-002
-	// slice 327.
-	if s.IsConstraint {
-		trig.ConstraintOID = o.ctx.Catalog.AllocOID()
-	}
-	first := len(tbl.Triggers)+len(tbl.InternalTriggers) == 0
-	was := tbl.Triggers
-	recordCatalogUndo(o.ctx, func() { tbl.Triggers = was })
-	tbl.Triggers = append(slices.Clone(was), trig)
-	if !catalogHeapSyncAvailable(o.ctx) {
-		return nil
-	}
-	if first { // relhastriggers
-		if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
-			return err
-		}
-	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	if err := writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)]); err != nil {
-		return err
-	}
-	return syncTableDepend(o.ctx, tbl, nil)
+	return addTrigger(o.ctx, tbl, trig, s.Replace)
 }
 
 // enableDisableTrigger applies ALTER TABLE … ENABLE [ALWAYS | REPLICA] /
@@ -19537,32 +19531,24 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		return nil
 	}
 	mode := s.TriggerFireMode[0]
-	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
-	recordCatalogUndo(o.ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
-	tbl.Triggers, tbl.InternalTriggers = slices.Clone(was), slices.Clone(wasInternal)
-	switch s.TriggerTargetKind {
-	case "name":
-		for i := range tbl.Triggers {
-			if tbl.Triggers[i].Name == s.TriggerName {
-				tbl.Triggers[i].Enabled = mode
-				return replaceTriggerRows(o.ctx, tbl)
-			}
+	found, err := setTriggerMode(o.ctx, tbl, mode, s.Only, func(t *catalog.Trigger) bool {
+		switch s.TriggerTargetKind {
+		case "name":
+			return !t.Internal && t.Name == s.TriggerName
+		case "user":
+			return !t.Internal
 		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if !found && s.TriggerTargetKind == "name" {
 		return &ExecError{Code: "42704",
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.TriggerName, tbl.Name)}
-	case "user", "all":
-		for i := range tbl.Triggers {
-			tbl.Triggers[i].Enabled = mode
-		}
 	}
 	if s.TriggerTargetKind != "all" {
-		return replaceTriggerRows(o.ctx, tbl)
-	}
-	for i := range tbl.InternalTriggers {
-		tbl.InternalTriggers[i].Enabled = mode
-	}
-	if err := replaceTriggerRows(o.ctx, tbl); err != nil {
-		return err
+		return nil
 	}
 	for i := range tbl.ForeignKeys {
 		if !tbl.ForeignKeys[i].NotEnforced {
@@ -19800,13 +19786,17 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	if !slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
+	at := slices.IndexFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name })
+	if at < 0 {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("trigger %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 			return nil
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.Name, s.Table.Name)}
+	}
+	if err := checkTriggerDroppable(o.ctx, tbl, &tbl.Triggers[at]); err != nil {
+		return err
 	}
 	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
@@ -20362,7 +20352,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		if err := o.checkTypeFor(temp, sc.Type.Name); err != nil {
 			return err
 		}
-		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
@@ -26423,7 +26413,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
-	if err := o.dropColumnUsers(tbl, dropIdx, act.Behavior); err != nil {
+	if err := o.dropColumnUsers(tbl, dropIdx, !only && !fromDependency, act.Behavior); err != nil {
 		return err
 	}
 	return o.removeColumn(tbl, dropIdx)

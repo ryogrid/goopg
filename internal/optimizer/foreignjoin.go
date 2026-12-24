@@ -120,6 +120,9 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		j.Type = sj.Jointype
 		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
 			relsSubset(sj.MinLefthand, outer.Relids) && relsSubset(sj.MinRighthand, inner.Relids)
+		if j.Type == parser.JoinSemi && s.classReadAbove(inner.Relids, joinrel.Relids) {
+			usable = false
+		}
 	}
 	var plain, implied, onEqual []Expr
 	for _, ri := range clauses {
@@ -183,6 +186,37 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	return nil
 }
 
+// classReadAbove is what semijoin_target_ok finds for equivalence classes: a join
+// above joinrel can compare any member of a class, so a column of inner that is
+// in one with a relation outside joinrel is in the reltarget of joinrel
+// (generate_base_implied_equalities).
+func (s *searchCtx) classReadAbove(inner, joinrel RelSet) bool {
+	classes := map[int]RelSet{}
+	sides := func(yield func(id int, side RelSet)) {
+		for _, ri := range s.clauses.all {
+			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+				continue
+			}
+			yield(ri.ecID, ri.leftRelids)
+			yield(ri.ecID, ri.rightRelids)
+		}
+	}
+	sides(func(id int, side RelSet) {
+		if relsSubset(side, inner) {
+			classes[id] |= side
+		}
+	})
+	above := false
+	sides(func(id int, side RelSet) {
+		if in := classes[id]; in != 0 && !relsSubset(side, joinrel) {
+			// The clause of an outer join makes its sides no members of one class.
+			_, sameSide := s.nullableSidesOf(side | in)
+			above = above || sameSide
+		}
+	})
+	return above
+}
+
 // derivedEquality writes an equality of an equivalence class with the outer side
 // on the left, unless it was written already (derive).
 func (s *searchCtx) derivedEquality(ri *restrictInfo, outer RelSet) Expr {
@@ -208,7 +242,7 @@ func (s *searchCtx) derivedEquality(ri *restrictInfo, outer RelSet) Expr {
 func (c *FdwRelContext) joinable() bool {
 	seen := map[int]bool{}
 	for _, b := range c.BaseContexts() {
-		if b.Scan.target && (b.Scan.joinsHere || !c.joinsOfTargetOK()) {
+		if b.Scan.target && !c.joinsOfTargetOK() {
 			return false
 		}
 		if b.Scan.NeedCtid && !b.Scan.CtidColumn || b.Scan.SkipIfVanished || b.Scan.RTIndex <= 0 || seen[b.Scan.RTIndex] {
@@ -245,7 +279,7 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 	scan := &proto
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Alias, scan.RTIndex, scan.RTID, scan.RowMark = "", 0, 0, 0
-	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.need = false, false, false, nil
+	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.need = false, false, false, false, nil
 	scan.rowCopies, scan.recheck, scan.localJoin, scan.localCols = nil, nil, nil, nil
 	scan.LockParentOID, scan.InheritParentOID, scan.SkipIfVanished = 0, 0, false
 	scan.schema, scan.relCols, scan.Rels = nil, nil, nil

@@ -45,6 +45,24 @@ func foreignPartOf(rel *RelOptInfo) *foreignPart {
 	return f
 }
 
+// upperInput is the relation as the input of a grouping of it.
+func (f *foreignPart) upperInput() *upperInput {
+	c := f.rel.foreign
+	if c == nil || c.Private == nil {
+		return nil
+	}
+	in := &upperInput{ctx: c, cols: make([]Expr, slices.Max(slices.Collect(maps.Keys(f.columns)))+1)}
+	for at, e := range f.columns {
+		// What does not come from the server stays nil.
+		if col, ok := e.(*ColumnRef); ok {
+			if i := c.OutputColumn(col.Index); i >= 0 {
+				in.cols[at] = c.OutputRef(i)
+			}
+		}
+	}
+	return in
+}
+
 // joinForeignMembers asks the wrapper for paths of the join of m1 and m2, which
 // is member m. s and clauses are those of forMembers.
 func (s *searchCtx) joinForeignMembers(m, m1, m2 *relMember, clauses []*restrictInfo, sj *SpecialJoinInfo) error {

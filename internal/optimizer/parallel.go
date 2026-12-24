@@ -523,6 +523,11 @@ func subtreeHasUnsafeNode(n Node) bool {
 				unsafe = true
 				return
 			}
+		case *TidScan:
+			if tableIsUnsafeForParallel(x.Table) {
+				unsafe = true
+				return
+			}
 		}
 		for _, c := range parallelChildren(cur) {
 			walk(c)
@@ -1900,6 +1905,8 @@ func scanTable(n Node) *catalog.Table {
 		return x.Table
 	case *BitmapHeapScan:
 		return x.Table
+	case *TidScan:
+		return x.Table
 	case *IndexOnlyScan:
 		return x.Table
 	case *IndexScan:
@@ -2514,7 +2521,7 @@ func StripGather(n Node) Node {
 	case *Aggregate:
 		// The split shape, folded back before the generic single-child arm can
 		// see the Gather underneath it.
-		if x.Mode == AggModeFinal && x.PartialSource != nil {
+		if x.Mode == AggModeFinal && x.PartialSource != nil && !finalOverPartitions(x) {
 			src := x.PartialSource
 			c := *x
 			c.Mode = AggModeSimple
@@ -2745,7 +2752,7 @@ func unstampParallelScan(n Node) Node {
 // isBaseScanNode reports whether n scans one base relation directly.
 func isBaseScanNode(n Node) bool {
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return true
 	}
 	return false

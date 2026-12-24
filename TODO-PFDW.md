@@ -155,14 +155,16 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
 - [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
 - [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
-- [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
-- [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
-- [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
+- [x] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
+- [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
+- [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
-- [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
+  plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
 ## Order from 2026-12-24 on: postgres_fdw as the original first
 
@@ -214,7 +216,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [x] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
 - [x] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
-- [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
+- [x] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
 - [x] P14-25 `TestPort_Subscription013Partition` fails now and then ("update/delete target row is missing in tab2_1", 2 of 29 runs on a477e3910, 0 of 28 on c47eb4acd): the conflicts are detected and logged, but not yet in the log when the publisher already shows the position as replayed. Find out whether the apply worker reports a position before it has applied it. The test prints both logs when it fails Seen again on 835e24445: both conflicts are in the log file, but the test read nothing after its offset. `TestPort_Recovery002ArchivingFull` failed once in the same way ("recovery_end_command failure" not seen). The test now prints offset, size and read error. Also with a PG publisher (1 run). To be settled: does a subscriber ever report flush/replay beyond what it applied (lost transactions after a crash), or is only the log read too early. Settled: the harness copied the log through a pipe, late; the server writes it itself now (68870ffa7). A test holds the apply and kills the subscriber: nothing is confirmed early (c06e2216c, comes with P14-24b)
 - [x] P14-27 Concurrent `SELECT ... FOR UPDATE` + `UPDATE` of one row (5 clients or more, no restart): committed updates are lost, FOR UPDATE returns no row, the row is no longer found through its primary key and the same key can be inserted again. Also before wave 1. First of all. Found on the way: VACUUM cuts off tail pages without a second look; statements through a partitioned parent take no lock on the partition, so VACUUM or TRUNCATE run beside them (a row was lost)
@@ -330,8 +332,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
 - [x] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
 - [x] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
-- [ ] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
-- [ ] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
+- [x] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
+- [x] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
 - [ ] P18-8 Reltarget and order handed to the wrapper; repeated group key (§6)
 - [ ] P18-10 Range-table numbers when allocated (§8)
 - [ ] G-W3 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
@@ -340,11 +342,19 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
-- [ ] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
+- [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
+- [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
+- [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
+- [x] P14-89 `DROP SCHEMA` without `CASCADE` dropped a schema that still had members
+- [x] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
 - [ ] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
 - [x] P16-65 A bitmap scan gave the ctid of the old version after a HOT update: `SELECT ... FOR UPDATE` left the row out, and postgres_fdw's UPDATE on a goopg shard failed with 40001
+- [x] P16-68 A statement that changes a row of a large table (more than a quarter of the buffer pool) whose page an open scan of the same statement had latched waited for itself for ever; the scan latches the page for each row now
+- [ ] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
+- [x] P16-67 Cursors: FETCH ABSOLUTE, RELATIVE and LAST run as FORWARD n (wrong rows); no INSENSITIVE, ASENSITIVE, BINARY; NO SCROLL is ignored; pg_cursors is empty; FOR UPDATE returns a row that the transaction changed after DECLARE
+- [x] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` on a partitioned or inherited table changes the rows of all members that have the ctid of the cursor's row
 - [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
-- [ ] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
+- [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
 - [ ] P14-17 Transition tables for statement triggers (§9)
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
@@ -416,8 +426,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
-- [ ] P17-12 Partitionwise aggregation, full and partial (§9)
-- [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
+- [x] P17-12 Partitionwise aggregation, full and partial (§9)
+- [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
 - [ ] P18-12 Catalog scans, `CTE t`, Subquery Scan (§9)

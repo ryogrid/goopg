@@ -267,7 +267,7 @@ func (o *mergeOp) merge() error {
 	if tbl.View != nil {
 		return o.mergeView(source)
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), "")
 	if err != nil {
 		return err
 	}
@@ -279,8 +279,8 @@ func (o *mergeOp) merge() error {
 			m.inView = []optimizer.Expr{o.plan.TargetQual}
 		}
 		if m.tbl != tbl {
-			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID)
-			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID)
+			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID, m.tbl.OID)
+			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID, m.tbl.OID)
 		}
 	}
 
@@ -625,7 +625,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 
-	if err := checkPartitionConstraint(o.ctx, insertTbl, insertTbl.Columns, row, tbl); err != nil {
+	if err := checkRoutedRow(o.ctx, tbl, insertTbl, row); err != nil {
 		return err
 	}
 

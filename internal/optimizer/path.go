@@ -98,6 +98,8 @@ const (
 	PathBitmapHeapScan
 	PathBitmapAnd
 	PathBitmapOr
+	// PathTidScan reads the rows at given places (tidscan.go).
+	PathTidScan
 
 	// PathFinalizeAgg is C-19g's upper-rel-resident partial-aggregation
 	// candidate (partialaggupper.go): the whole
@@ -185,6 +187,8 @@ type Path struct {
 
 	// paramAppend is a PathParamAppend's member carrier (paramappend.go).
 	paramAppend *paramAppendInfo
+	// tidQuals are a PathTidScan's conditions.
+	tidQuals []Expr
 	// pwParents are a PathPartitionwiseAppend's parent appendrels
 	// (partitionwisejoin.go).
 	pwParents []*SetOp
@@ -196,11 +200,17 @@ type Path struct {
 	pwNumbers []int
 	// member is a PathAppendMember's translation.
 	member *appendMember
+	// pwLevel is the appendrel of a partition that is partitioned itself, of
+	// which this is the Append of its grouped partitions: it has a name.
+	pwLevel *SetOp
 	// pwMerge makes a PathPartitionwiseAppend a Merge Append over its
 	// children in Pathkeys order (M0148-0001c3a10 slice 5,
 	// addMergeAppendRelChildPaths); children that do not deliver the
 	// ordering are PathSort paths.
 	pwMerge bool
+	// mergeKeys are the keys of a pwMerge in the columns of its children, if
+	// Pathkeys are in others.
+	mergeKeys []PathKey
 	// paramSink is set, only while a nested loop lowers a parameterised join
 	// inner (createNestLoopParamJoinPlan, M0146-0049d3), on every
 	// parameterised path of that inner; createPlanNode records each
@@ -629,6 +639,9 @@ type RelOptInfo struct {
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext
+	// memberForeign is the foreign side of the partition that is the input of an
+	// aggregate (partitionwiseagg.go).
+	memberForeign *foreignPart
 	// part is the partitioning, once partKnown is set (partitionOf).
 	part      *relPartition
 	partKnown bool

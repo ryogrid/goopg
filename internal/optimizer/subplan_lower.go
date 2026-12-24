@@ -171,15 +171,9 @@ func walkPlanExprsIncludingDML(n Node, fn func(Expr)) {
 	switch x := n.(type) {
 	case *Update:
 		walkPlanExprsIncludingDML(x.Child, fn)
-		for _, m := range x.Members {
-			walkPlanExprsIncludingDML(m, fn)
-		}
 		return
 	case *Delete:
 		walkPlanExprsIncludingDML(x.Child, fn)
-		for _, m := range x.Members {
-			walkPlanExprsIncludingDML(m, fn)
-		}
 		return
 	case *Insert:
 		walkPlanExprsIncludingDML(x.Source, fn)

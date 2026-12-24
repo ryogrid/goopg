@@ -302,6 +302,8 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.Cond)
 		}
 		exprs = append(exprs, t.BitmapQual...)
+	case *TidScan:
+		exprs = append(exprs, t.TidQuals...)
 	case *BitmapIndexScan:
 		if t.Key != nil {
 			exprs = append(exprs, t.Key)

@@ -2,11 +2,13 @@ package optimizer
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // planCopy maps a parser.CopyStmt to a planner.Copy node.
@@ -134,6 +136,11 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		}
 	}
 
+	if tbl.PartitionMethod != "" && s.Direction == parser.CopyTo {
+		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from partitioned table \"%s\"", tbl.Name),
+			Hint: "Try the COPY (SELECT ...) TO variant."}
+	}
+
 	if tbl.IsMatView && s.Direction != parser.CopyTo {
 		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy to materialized view \"%s\"", tbl.Name)}
 	}
@@ -197,6 +204,11 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		return nil, err
 	}
 
+	where, volatile, err := copyWhere(s.Where, tbl, cat)
+	if err != nil {
+		return nil, err
+	}
+
 	dir := CopyFrom
 	if s.Direction == parser.CopyTo {
 		dir = CopyTo
@@ -209,15 +221,71 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	}
 
 	return &Copy{
-		pos:         s.Pos(),
-		Direction:   dir,
-		Table:       tbl,
-		ColumnIndex: colIndex,
-		Endpoint:    toPlannerEndpoint(s.Endpoint),
-		Filename:    s.Filename,
-		Options:     s.Options,
-		schema:      schema,
+		pos:           s.Pos(),
+		Direction:     dir,
+		Table:         tbl,
+		ColumnIndex:   colIndex,
+		Endpoint:      toPlannerEndpoint(s.Endpoint),
+		Filename:      s.Filename,
+		Options:       s.Options,
+		Where:         where,
+		WhereVolatile: volatile,
+		schema:        schema,
 	}, nil
+}
+
+// copyWhere resolves the WHERE of COPY FROM: EXPR_KIND_COPY_WHERE and what
+// DoCopy checks.
+func copyWhere(e parser.Expr, tbl *catalog.Table, cat catalog.Catalog) (Expr, bool, error) {
+	if e == nil {
+		return nil, false, nil
+	}
+	var refused *PlanError
+	refuse := func(x parser.Expr, code, message string) bool {
+		refused = &PlanError{Code: code, Pos: x.Pos(), Message: message}
+		return true
+	}
+	generated := ""
+	parserExprHasNode(reflect.ValueOf(&e), 0, func(x any) bool {
+		switch x := x.(type) {
+		case *parser.SelectStmt:
+			return refuse(e, "0A000", "cannot use subquery in COPY FROM WHERE condition")
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			return refuse(x.(parser.Expr), "0A000", "cannot use subquery in COPY FROM WHERE condition")
+		case *parser.GroupingCall:
+			return refuse(x, "42803", "grouping operations are not allowed in COPY FROM WHERE conditions")
+		case *parser.FuncCall:
+			switch {
+			case x.Over != nil:
+				return refuse(x, "42P20", "window functions are not allowed in COPY FROM WHERE conditions")
+			case isAggCall(x, cat):
+				return refuse(x, "42803", "aggregate functions are not allowed in COPY FROM WHERE conditions")
+			case analyzer.IsSRFCall(x, cat):
+				return refuse(x, "0A000", "set-returning functions are not allowed in COPY FROM WHERE conditions")
+			}
+		case *parser.ColumnRef:
+			_, isColumn := cat.LookupColumn(tbl, x.Column)
+			for _, c := range tbl.Columns {
+				if c.GeneratedExpr != "" && generated == "" &&
+					(c.Name == x.Column || !isColumn && x.Column == tbl.Name) {
+					generated = c.Name
+				}
+			}
+		}
+		return false
+	})
+	if refused != nil {
+		return nil, false, refused
+	}
+	where, err := ResolveExprOver(e, cat, "WHERE", []*catalog.Table{tbl}, []string{""})
+	if err != nil {
+		return nil, false, err
+	}
+	if generated != "" {
+		return nil, false, &PlanError{Code: "42P10", Message: "generated columns are not supported in COPY FROM WHERE conditions",
+			Detail: fmt.Sprintf("Column \"%s\" is a generated column.", generated)}
+	}
+	return where, exprListHasVolatileBuiltin([]Expr{where}, cat), nil
 }
 
 // returningSchemaOf returns the RETURNING output schema of a

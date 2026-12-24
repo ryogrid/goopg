@@ -77,6 +77,8 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 		changed = []parser.ObjectName{s.FromTable}
 	case *parser.CreateTriggerStmt:
 		changed = []parser.ObjectName{s.Table}
+	case *parser.AlterTriggerRenameStmt:
+		changed = []parser.ObjectName{s.Table}
 	case *parser.CreateRuleStmt:
 		changed = []parser.ObjectName{s.Table}
 	case *parser.CreatePolicyStmt:
@@ -470,6 +472,8 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 	case *parser.DropTriggerStmt:
 		return p.dropTableObject(s.Table, func(t *catalog.Table) bool { return hasTrigger(t, s.Name) })
 	case *parser.CreateRuleStmt:
+		return p.owns(p.relation(s.Table))
+	case *parser.AlterTriggerRenameStmt:
 		return p.owns(p.relation(s.Table))
 	case *parser.AlterRuleRenameStmt:
 		return p.owns(p.relation(s.Table))

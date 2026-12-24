@@ -311,6 +311,15 @@ func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName stri
 	if nm == nil {
 		return 0, false
 	}
+	if src == 0 {
+		// see columnIn
+		switch at.(type) {
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+			if rtid, _ := explainNodeRTID(at); nm.bySource[rtid] != "" && nm.cols[rtid][colName] {
+				return rtid, true
+			}
+		}
+	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
@@ -407,7 +416,7 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 		// A partitionwise / child-path Append stands for parent appendrels
 		// no plan node carries; they bind their sources in this scope as the
 		// parent SetOp would (M0148-0001c3a10).
-		if so, ok := x.(*optimizer.SetOp); ok {
+		if so, ok := x.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if rtid, ok := explainNodeRTID(par); ok {
 					if src := appendRelSourceIdx(par); src != 0 {
@@ -514,7 +523,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// A partitionwise join's Append names its parent appendrels
 		// (apprelids) before the child joins' members, as
 		// ExplainPreScanNode adds them to rels_used (M0148-0001c3a9).
-		if so, ok := node.(*optimizer.SetOp); ok {
+		if so, ok := node.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if base, ok := explainRelBaseName(par); ok {
 					if rtid, ok := explainNodeRTID(par); ok {
@@ -523,6 +532,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 					}
 				}
 			}
+		}
+		if t := treeOf(node); t != nil && len(t.List) == 1 {
+			// The Append that has the name of the target is not in the plan.
+			found = append(found, entry{rtid: -1, base: t.Alias, node: node})
 		}
 		if base, ok := explainRelBaseName(node); ok {
 			if rtid, ok := explainNodeRTID(node); ok {
@@ -569,6 +582,9 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	// resolves to the same name it did before the migration. Only suffix
 	// assignment (below) moves to allocation order.
 	for _, e := range found {
+		if _, target := e.node.(*optimizer.Insert); target {
+			continue // RETURNING names it by what it is (TargetColumn)
+		}
 		if e.src != 0 {
 			if _, claimed := nm.bySrc[e.src]; !claimed {
 				nm.bySrc[e.src] = e.rtid
@@ -686,6 +702,11 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 	}
 	nm.seen[rtid] = true
 	cols := map[string]bool{}
+	if in, ok := node.(*optimizer.Insert); ok {
+		for _, c := range in.Table.Columns {
+			cols[c.Name] = true
+		}
+	}
 	ios, _ := node.(*optimizer.IndexOnlyScan)
 	for i, c := range node.Output() {
 		cols[c.Name] = true
@@ -714,8 +735,24 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 // contributes to the range table — its FROM-clause alias when one was
 // written, else the relation's own name, matching what describePlan already
 // prints after `Seq Scan on` / `CTE Scan on`.
+func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) string {
+	if alias == "" && f != nil {
+		alias = f.Alias
+	}
+	if alias == "" {
+		alias = t.Name
+	}
+	return alias
+}
+
 func explainRelBaseName(n optimizer.Node) (string, bool) {
 	switch p := n.(type) {
+	case *optimizer.Insert:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Update:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Delete:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -727,7 +764,7 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Routine.Name), true
+		return p.Routine.Name, true
 	case *optimizer.ForeignScan:
 		if p.Rels != nil {
 			return "", false // its relations have the names
@@ -767,6 +804,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return p.Name, true
+	case *optimizer.TidScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.Table.Name, true
 	case *optimizer.BitmapHeapScan:
 		if p.Alias != "" {
 			return p.Alias, true
@@ -831,6 +873,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
 		rtid = p.RTID
+	case *optimizer.Insert:
+		rtid = p.RTID
 	case *optimizer.ForeignScan:
 		rtid = p.RTID
 	case *optimizer.IndexScan:
@@ -842,6 +886,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	case *optimizer.MaterializedCTEScan:
 		rtid = p.RTID
 	case *optimizer.BitmapHeapScan:
+		rtid = p.RTID
+	case *optimizer.TidScan:
 		rtid = p.RTID
 	case *optimizer.GenerateSeries:
 		rtid = p.RTID
@@ -1006,7 +1052,7 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 		return true
 	}
 	return false
@@ -1070,6 +1116,12 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 	for n != nil && idx >= 0 {
 		switch p := n.(type) {
 		case *optimizer.SetOp:
+			// get_variable names the column of the topmost parent, if that is
+			// one of this Append (appendparents), else that of the first child.
+			if p.SubpartitionMerge {
+				crossed, n = true, p.Left
+				continue
+			}
 			// A join residual stops here: an appendrel (inheritance or
 			// partition) Var deparses with the PARENT's alias
 			// (`tuplesest_parted.b`, regress inherit), which the
@@ -1204,6 +1256,13 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 		default:
 			if !crossed {
 				return ""
+			}
+			if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Rels != nil {
+				rel, col := scan.RelColumn(idx)
+				if rel == nil {
+					return ""
+				}
+				n, idx = rel, col
 			}
 			rtid, ok := explainNodeRTID(n)
 			if !ok {
