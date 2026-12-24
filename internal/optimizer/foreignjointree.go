@@ -679,11 +679,11 @@ func (b *foreignTreeBuilder) finish(t *foreignTree) (Node, error) {
 	if t.join == nil {
 		return t.node, nil
 	}
+	if t.inner {
+		return t.node, nil // planned, perhaps with an order that is needed
+	}
 	if t.cheaper() {
 		return t.pushed()
-	}
-	if t.inner {
-		return t.node, nil // planned on its own
 	}
 	left, err := b.finish(t.left)
 	if err != nil {

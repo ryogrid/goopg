@@ -22,7 +22,8 @@ package executor
 // (src/backend/utils/adt/arrayfuncs.c): compare element by element under the
 // element type's comparator; two NULLs are equal and NULL sorts AFTER
 // not-NULL; if one array is a prefix of the other, the shorter one is smaller;
-// remaining ties are broken by dimensionality, which goopg cannot reach (below).
+// remaining ties are broken by the number of dimensions, their lengths and their
+// lower bounds.
 //
 // Encoding: each element contributes a 1-byte presence tag followed by the
 // element's own scalar B-tree key bytes (nothing for a NULL element), and the
@@ -30,7 +31,8 @@ package executor
 //
 //	non-NULL element:  0x01 ++ encodeBTreeKeyForColumn(element)
 //	NULL element:      0xFF
-//	end of array:      0x00
+//	end of array:      0x00 ++ number of dimensions (1 byte) ++ their lengths
+//	                   ++ their lower bounds (EncodeInt4 each)
 //
 // Why that is exactly array_cmp's order:
 //
@@ -56,19 +58,16 @@ package executor
 // key is read as "no key" by encodeIndexKeyFromCols (nil slice), which silently
 // dropped the row from the index entirely.
 //
-// Out of scope, declined explicitly rather than mis-encoded (deferral ledger
-// 2026-08-10): multidimensional arrays and non-default lower bounds — goopg's
-// array codec only ever writes ndim=1/lbound=1 (encodeArrayValuePG), so
-// array_cmp's dimension tie-breaks are unreachable, and a multi-dim literal is
-// rejected here instead of being flattened into a wrong key. Element types
-// with no scalar key encoding (bool, enum, nested arrays) surface the scalar
-// arm's own 0A000.
+// Element types with no scalar key encoding (bool, enum) surface the scalar arm's
+// own 0A000.
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
@@ -95,14 +94,9 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 		return nil, &ExecError{Code: "42804", Pos: pos,
 			Message: fmt.Sprintf("column %q is not an array literal at runtime (kind %d)", col.Name, v.Kind)}
 	}
-	s := strings.TrimSpace(v.StringValue())
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed array literal: \"%s\"", v.StringValue())}
-	}
-	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
-		return nil, &ExecError{Code: "0A000", Pos: pos,
-			Message: fmt.Sprintf("btree v0 cannot index multidimensional array column %q", col.Name)}
+	val, perr := array.Parse(v.StringValue(), array.ElemDelim(strings.ToLower(col.Type.Name)))
+	if perr != nil {
+		return nil, &ExecError{Code: perr.Code, Pos: pos, Message: perr.Message, Detail: perr.Detail}
 	}
 
 	// The element column: same type name, minus the array-ness, so the scalar
@@ -114,20 +108,10 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 	elemCol := catalog.Column{Name: col.Name, Type: catalog.Type{Name: col.Type.Name}}
 
 	out := make([]byte, 0, 8)
-	for _, e := range parseTextArrayElems(s) {
-		// An unquoted NULL token is PG's array NULL (case-insensitive,
-		// array_in). goopg's heap codec rejects NULL elements outright
-		// (encodeArrayValuePG), so this arm is reachable only from a probe key
-		// built out of a query literal; encoding it correctly is still required
-		// so the probe lands where array_cmp says it belongs.
-		//
-		// QUOTED is the whole distinction: `{NULL}` is a NULL element,
-		// `{"NULL"}` is the four-character string, and array_cmp sorts them at
-		// opposite ends. Keying off the unquoted text alone gave both the same
-		// bytes, so a text[] index could not tell them apart — an equality
-		// probe crossed over and a unique index saw a false duplicate
-		// (review/260831-2 EC-2).
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+	for _, e := range val.Elems {
+		// Only an unquoted NULL is a NULL element: `{"NULL"}` is the four-character
+		// string, and array_cmp sorts them at opposite ends (review/260831-2 EC-2).
+		if e.Null {
 			out = append(out, arrayKeyElemNull)
 			continue
 		}
@@ -138,7 +122,14 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 		out = append(out, arrayKeyElemPresent)
 		out = append(out, eb...)
 	}
-	return append(out, arrayKeyEnd), nil
+	out = append(out, arrayKeyEnd, byte(len(val.Dims)))
+	for _, n := range val.Dims {
+		out = append(out, nbtree.EncodeInt4(int32(n))...)
+	}
+	for _, l := range val.Lower {
+		out = append(out, nbtree.EncodeInt4(int32(l))...)
+	}
+	return out, nil
 }
 
 // decodeArrayBTreeKey inverts encodeArrayBTreeKey: it rebuilds the array's
@@ -170,9 +161,8 @@ func decodeArrayBTreeKey(key []byte, col catalog.Column, st array.OutputStyle) (
 	// per-element decode resolves the ELEMENT type — the mirror of the elemCol
 	// the encoder builds.
 	elemCol := catalog.Column{Name: col.Name, Type: catalog.Type{Name: col.Type.Name}}
-	var sb strings.Builder
-	sb.WriteByte('{')
-	off, n := 0, 0
+	var elems []string
+	off := 0
 	for {
 		if off >= len(key) {
 			return NullDatum, 0, fmt.Errorf("btree: array key for column %q is not terminated", col.Name)
@@ -182,27 +172,57 @@ func decodeArrayBTreeKey(key []byte, col catalog.Column, st array.OutputStyle) (
 		if tag == arrayKeyEnd {
 			break
 		}
-		if n > 0 {
-			sb.WriteByte(',')
-		}
-		n++
 		switch tag {
 		case arrayKeyElemNull:
 			// The unquoted NULL token, as array_out writes a NULL element.
-			sb.WriteString("NULL")
+			elems = append(elems, "NULL")
 		case arrayKeyElemPresent:
 			text, w, err := decodeArrayKeyElemText(key[off:], elemCol, st)
 			if err != nil {
 				return NullDatum, 0, err
 			}
-			sb.WriteString(text)
+			elems = append(elems, text)
 			off += w
 		default:
 			return NullDatum, 0, fmt.Errorf("btree: invalid array key element tag 0x%02x for column %q", tag, col.Name)
 		}
 	}
-	sb.WriteByte('}')
-	return NewStringDatum(sb.String()), off, nil
+	val, w, err := decodeArrayKeyShape(key[off:], len(elems))
+	if err != nil {
+		return NullDatum, 0, fmt.Errorf("btree: array key for column %q: %w", col.Name, err)
+	}
+	text := val.Render(array.ElemDelim(strings.ToLower(col.Type.Name)), func(b *strings.Builder, i int) { b.WriteString(elems[i]) })
+	return NewStringDatum(text), off + w, nil
+}
+
+// decodeArrayKeyShape reads what follows the end marker, for an array of n elements.
+func decodeArrayKeyShape(key []byte, n int) (v array.Value, w int, err error) {
+	if len(key) == 0 || key[0] > array.MaxDim || len(key) < 1+8*int(key[0]) {
+		return v, 0, errors.New("invalid dimensions")
+	}
+	ndim, items := int(key[0]), 1
+	ints := make([]int, 2*ndim)
+	for i := range ints {
+		x, err := nbtree.DecodeInt4(key[1+4*i : 5+4*i])
+		if err != nil {
+			return v, 0, err
+		}
+		ints[i] = int(x)
+	}
+	v.Dims, v.Lower = ints[:ndim], ints[ndim:]
+	for _, d := range v.Dims {
+		if d < 1 || d > n {
+			return v, 0, errors.New("invalid dimensions")
+		}
+		items *= d
+	}
+	if ndim == 0 {
+		items = 0
+	}
+	if items != n {
+		return v, 0, errors.New("invalid dimensions")
+	}
+	return v, 1 + 8*ndim, nil
 }
 
 // decodeArrayKeyElemText decodes one element's key bytes and renders the element
@@ -364,28 +384,4 @@ func arrayKeyElemRendererPGImage(name string) func(Datum) (string, error) {
 // microseconds since the PG epoch) of a KindTime datum, which is its carrier.
 func pgTimestampMicrosOfDatum(d Datum) int64 {
 	return d.Int
-}
-
-// arrayLiteralHasNestedBrace reports whether the INNER text of an array
-// literal opens a nested array, i.e. contains a `{` outside quotes. The scan
-// has to respect quoting and backslash escapes exactly as
-// parseTextArrayElems does: a plain byte search rejected a perfectly ordinary
-// 1-D value whose quoted TEXT element merely contains a brace — `{"a{b"}`
-// probed as `0A000 cannot index multidimensional array column`, while PG
-// indexes and matches it (review/260831-2 EC-3).
-func arrayLiteralHasNestedBrace(inner string) bool {
-	inQuotes := false
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '\\':
-			i++ // escaped byte is data, whatever it is
-		case '"':
-			inQuotes = !inQuotes
-		case '{':
-			if !inQuotes {
-				return true
-			}
-		}
-	}
-	return false
 }

@@ -14,4 +14,14 @@ select x.k, y.k, y.v from v2 y full join t1 x on x.k = y.k where y.v < 3 and x.v
 select x.k, y.v, z.v from t1 x left join v2 y on x.k = y.k left join v2 z on z.k = y.k where z.v < 3 order by 1, 2;
 select x.k, y.k, y.v from t1 x left join vj y on x.k = y.k where y.v < 3 order by 1, 2;
 select x.k, y.k, y.v from t1 x left join (select * from v2) y on x.k = y.k where y.v < 3 order by 1, 2;
+-- a FULL join that becomes an ANTI join
+create table t3(k int, v int, w int); insert into t3 values (null,4,2),(1,1,1),(2,null,3),(3,2,2);
+create table t4(k int, v int, w int); insert into t4 values (1,1,2),(null,3,1),(2,2,2),(5,1,3);
+select x2.k, x3.k, x3.v from (select v as k, k as v, w from t4 where k is null) x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v and x3.k is null order by 1, 2, 3;
+select x2.k, x3.k, x3.v from (select v as k, k as v, w from t4 limit 10) x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v and x3.k is null order by 1, 2, 3;
+select x2.k, x3.k, x3.v from (select k, v, w from t4 offset 0) x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v and x3.k is null order by 1, 2, 3;
+create view v3 as select * from t4 where w > 0;
+select x2.k, x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v and x3.k is null order by 1, 2, 3;
+select x2.k, x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w > 1 and x3.k is null order by 1, 2, 3;
+select x1.k, x1.v, x4.w from (select x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v) x1 left join t4 x4 on x1.k = x4.k where x1.k is null order by 1, 2, 3;
 explain (costs off) select x.k, y.k, y.v from t1 x left join v2 y on x.k = y.k where y.v > 1;

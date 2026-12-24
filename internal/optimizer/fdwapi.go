@@ -202,14 +202,25 @@ func (c *FdwRelContext) NewPath(rows, startup, total float64, pathkeys []PathKey
 // Selectivity is clauselist_selectivity for conjuncts in the relation's
 // coordinates, or for a join in those of the join search.
 func (c *FdwRelContext) Selectivity(clauses []Expr) float64 {
-	if c.Join != nil {
-		moved, err := c.allToOutput(clauses)
-		if err != nil {
-			return 1
-		}
-		clauses = moved
+	if c.Join == nil {
+		return clauseSelectivity(combineAnd(clauses), c.Scan)
 	}
-	return clauseSelectivity(combineAnd(clauses), c.Scan)
+	sel := 1.0
+	var single []Expr
+	for _, e := range clauses {
+		if c.search != nil { // a join of UPDATE or DELETE has none
+			if joins := buildRestrictInfos([]Expr{e}, 0, c.search.itemSpans).all; len(joins) == 1 {
+				sel *= c.search.joinClauseSelectivity(joins[0])
+				continue
+			}
+		}
+		single = append(single, e)
+	}
+	moved, err := c.allToOutput(single)
+	if err != nil || len(moved) == 0 {
+		return sel
+	}
+	return sel * clauseSelectivity(combineAnd(moved), c.Scan)
 }
 
 // QualCost is cost_qual_eval.
