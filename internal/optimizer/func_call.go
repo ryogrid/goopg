@@ -120,8 +120,11 @@ func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(pa
 		return nil, false, nil
 	}
 	bc, err := bindRoutineCall(cat, funcCallAsWritten(x), resolve)
-	if bc == nil || err != nil {
+	if err != nil {
 		return nil, false, err
+	}
+	if bc == nil {
+		return columnProjection(cat, x, resolve)
 	}
 	if bc.builtinArgs != nil {
 		y := *x

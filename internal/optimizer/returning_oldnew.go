@@ -29,14 +29,17 @@ func resolveReturningOf(targets []parser.ResTarget, options []parser.ReturningOp
 		refs.collect(reflect.ValueOf(t.Expr), false)
 	}
 	bindings, schema := ctx.bindings, ctx.schema
-	ctx.bindings = bindings[:len(bindings):len(bindings)]
 	ctx.schema = schema[:len(schema):len(schema)]
 	defer func() { ctx.bindings, ctx.schema = bindings, schema }()
 
 	at := len(schema)
 	next := int16(0)
-	for _, b := range bindings {
+	ctx.bindings = slices.Clone(bindings)
+	for i, b := range bindings {
 		next = max(next, b.sourceIdx)
+		if b.table == target.table && b.offset == target.offset {
+			ctx.bindings[i].neverNull = true // a changed row exists, whatever is NULL in it
+		}
 	}
 	wanted := false
 	for i, name := range names {

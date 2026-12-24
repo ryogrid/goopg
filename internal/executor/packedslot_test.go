@@ -611,22 +611,13 @@ func TestPackedSlotArmExistsAtEveryTypeSwitchSite(t *testing.T) {
 			"site 1 — slotToRow: `default: return nil` makes the row silently nil"},
 		{"exprnode.go", "case *PackedSlot:", 1,
 			"site 2 — evalFastExpr ColumnRef: falls through to an unchecked Get"},
-		// expr.go arms TWO sites in two different SHAPES, so it needs two
-		// rows: site 3 is a type ASSERTION in the ColumnRef bounds hoist,
-		// site 7 is a `case` in the CTIDExpr switch. Counting only `case`
-		// here is what made the first version of this test pass while site 7
-		// was missing entirely.
 		{"expr.go", "slot.(*PackedSlot)", 1,
 			"site 3 — evalExprSlot ColumnRef hoist: without it the per-type " +
 				"bounds guards are skipped and a stale index panics raw"},
-		{"expr.go", "case *PackedSlot:", 1,
-			"site 7 — the CTIDExpr switch, which review found missing from " +
-				"both the implementation AND 04 §9.1's table: without it `ctid` " +
-				"reads NULL silently, after sites 4 and 5 propagated the tid there"},
 		{"opnode.go", "case *PackedSlot:", 1,
 			"site 4 — fillFromTupleSlot: `default: hasCTID = false` drops the tid"},
 		{"operators.go", "case *PackedSlot:", 1,
-			"site 5 — projectOp.Next: `default: hasCTID = false`"},
+			"sites 5 and 7 — slotCTID, for projectOp.Next and CTIDExpr: `default` drops the tid"},
 	}
 	for _, s := range sites {
 		b, err := os.ReadFile(s.file)

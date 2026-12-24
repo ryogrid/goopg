@@ -951,7 +951,7 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	}
 	// No outer join is above a pulled-up table, so its row is never NULL, though
 	// an outer join inside it can make every field NULL.
-	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1}
+	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, Whole: true}
 	if r.view != nil {
 		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
 	}
