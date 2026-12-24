@@ -175,24 +175,20 @@ func setPlanChildrenInPlace(n Node, fn func(Node) Node) {
 		return
 	}
 	e := v.Elem()
-	for i := 0; i < e.NumField(); i++ {
-		f := e.Field(i)
-		if !f.CanSet() {
-			continue
-		}
-		switch f.Type() {
-		case nodeIfaceType:
+	for _, c := range childFieldsOf(e.Type()) {
+		f := e.Field(c.at)
+		if !c.list {
 			if !f.IsNil() {
 				if out := fn(f.Interface().(Node)); out != nil {
 					f.Set(reflect.ValueOf(out))
 				}
 			}
-		case nodeSliceType:
-			for j := 0; j < f.Len(); j++ {
-				if el := f.Index(j); !el.IsNil() {
-					if out := fn(el.Interface().(Node)); out != nil {
-						el.Set(reflect.ValueOf(out))
-					}
+			continue
+		}
+		for j := 0; j < f.Len(); j++ {
+			if el := f.Index(j); !el.IsNil() {
+				if out := fn(el.Interface().(Node)); out != nil {
+					el.Set(reflect.ValueOf(out))
 				}
 			}
 		}

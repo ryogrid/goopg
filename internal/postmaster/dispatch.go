@@ -914,12 +914,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		var precached optimizer.Node
 		var cacheKey string
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
+			settings := sessionPlannerSettings(sess)
+			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, plannerFingerprint(sess, settings)+s.tempFingerprint(sess))
 			if cached, rels, ok := s.pc.Get(cacheKey); ok {
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), settings.WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
 					return s.writePlanError(w, perr)
@@ -1716,7 +1717,11 @@ const blockSizeBytesForPlanner = 8192
 // PostgreSQL's plancache replans for the same reason when
 // SearchPathMatchesCurrentEnvironment fails. M0146-0155.
 func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
-	ps := sessionPlannerSettings(sess)
+	return plannerFingerprint(sess, sessionPlannerSettings(sess))
+}
+
+// plannerFingerprint is sessionPlannerFingerprint for ps, the settings of sess.
+func plannerFingerprint(sess *misc.SessionRegistry, ps optimizer.PlannerSettings) string {
 	return plannerCacheFingerprint(ps,
 		sessionScanToggleOff(sess, "enable_seqscan"),
 		sessionScanToggleOff(sess, "enable_indexscan"),
