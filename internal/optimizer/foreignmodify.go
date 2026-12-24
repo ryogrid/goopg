@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"reflect"
@@ -83,7 +84,9 @@ type ForeignTarget struct {
 	// table, which is an error if there are any.
 	Captured bool
 
-	OldRow int   // -1 without one
+	OldRow int // -1 without one
+	// Of a join, the old row is one column, the text of a composite value.
+	OldRowCopied bool
 	Extras []int // coordinates in the FROM list of the last columns of Child
 	Width  int   // of the FROM list
 	// OldNewAt is as in Insert.
@@ -102,6 +105,20 @@ type ForeignTarget struct {
 
 // CtidColumn is the column of Child that has the ctid.
 func (t *ForeignTarget) CtidColumn() int { return len(t.SetColumns) }
+
+// extrasAt is the first of the columns of Child for Extras.
+func (t *ForeignTarget) extrasAt() int {
+	at := t.CtidColumn() + 1
+	if t.OldRow >= 0 && !t.OldRowCopied {
+		at += len(t.Table.Columns)
+	}
+	return at
+}
+
+// ExtraColumns are the columns of row, one of Child, for Extras.
+func (t *ForeignTarget) ExtraColumns() (from, to int) {
+	return t.extrasAt(), t.extrasAt() + len(t.Extras)
+}
 
 // HasRowTrigger reports a row-level trigger of tbl, enabled or not (trigdesc).
 func HasRowTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, event string) bool {
@@ -343,14 +360,15 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		// The members have the identity of their rows in junk columns, as the
 		// scans of tables whose rows are locked.
 		s.Locking = []*parser.LockingClause{{Strength: parser.LockStrengthForUpdate, Targets: []string{ch.scanAlias}}}
-	} else {
-		s.Targets = []parser.ResTarget{{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})}}
-		if t.Op == ForeignUpdate {
-			s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewStarExpr(in.pos, "", ch.scanAlias)})
-		}
 	}
 	for _, a := range in.set {
 		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
+	}
+	if t.tree == nil {
+		s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})})
+		if t.Op == ForeignUpdate {
+			s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewStarExpr(in.pos, "", ch.scanAlias)})
+		}
 	}
 	s.Targets = append(s.Targets, in.returning...)
 	ch.stmt = s
@@ -358,6 +376,8 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	st := mustPlanState(cat)
 	saved := st.change
 	st.change = ch
+	// The other relations have row marks.
+	st.passMarks = t.tree == nil && ch.joined()
 	defer func() { st.change = saved }()
 	ps.KeepAppendRelsWhole = false // the rows of this plan are identified like those of a SELECT
 	node, err := planSelectWithSettings(s, cat, ps, scope)
@@ -368,6 +388,11 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		return nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: "the statement on the foreign table could not be planned"}
 	}
 	return node, ch, nil
+}
+
+// joined says that the statement has relations besides the target.
+func (ch *foreignChange) joined() bool {
+	return len(ch.stmt.From) > 1 || whereHasPullableSublink(ch.stmt.Where)
 }
 
 // bind is called with the FROM list: it gives the first item the names the
@@ -399,13 +424,10 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	}
 	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
 		t.OldRow = len(ch.assigned()) + 1
+		t.OldRowCopied = ch.joined()
 	}
 	for _, scan := range foreignLeavesOf(from) {
-		if scan.RTIndex != t.RTIndex {
-			// A row mark carries the whole row (ROW_MARK_COPY).
-			if scan.need == nil {
-				scan.need = &foreignNeed{all: true, wholeRow: true}
-			}
+		if scan.RTID != b.rtid { // a subquery numbers its own
 			continue
 		}
 		scan.target = true
@@ -413,13 +435,18 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = !reads && ch.viewQual == nil
 		// What a sublink of the view's condition reads is not in the statement.
-		if t.OldRow >= 0 || len(ch.viewCols) > 0 || sublinks {
-			scan.need = &foreignNeed{all: true, wholeRow: true}
+		if t.OldRow >= 0 && !t.OldRowCopied || len(ch.viewCols) > 0 || sublinks {
+			scan.need = &foreignNeed{all: true, wholeRow: true, rowCopies: t.OldRowCopied}
 			continue
 		}
+		// By name, the ctid could be that of another table: a view has another name
+		// than its table.
 		s := *ch.stmt
-		s.Targets = s.Targets[:1]
+		s.Targets = s.Targets[:len(ch.set)]
 		need := statementNeed(&s, ctx)
+		scan.setNeed(need)
+		need.refs.add(cmp.Or(scan.needKey, scan.nameInQuery()), "ctid")
+		need.rowCopies = t.OldRowCopied
 		scan.setNeed(need)
 		if ch.proxy != nil {
 			need.renameColumns(ch, scan, t.Table.Columns)
@@ -427,6 +454,19 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	}
 	ch.bound = true
 	return nil
+}
+
+// needOfOthers is what the statement reads of the relations besides the target.
+func (ch *foreignChange) needOfOthers(ctx *resolveContext) *foreignNeed {
+	s := *ch.stmt
+	s.Targets = s.Targets[:len(ch.set)]
+	n := len(statementNeed(&s, ctx).refs.seq)
+	s.Targets = slices.Concat(s.Targets, ch.stmt.Targets[len(ch.stmt.Targets)-len(ch.returning):])
+	need := statementNeed(&s, ctx)
+	if len(ch.returning) > 0 {
+		need.returned = n + 1
+	}
+	return need
 }
 
 // assigned are the columns of the SET list, unresolved.
@@ -559,7 +599,7 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 	} else {
 		t.tree.TableoidColumn = n
 	}
-	if t.OldRow >= 0 {
+	if t.OldRow >= 0 && !t.OldRowCopied {
 		t.OldRow = len(exprs)
 		for i := 0; i < n; i++ {
 			column(i)
