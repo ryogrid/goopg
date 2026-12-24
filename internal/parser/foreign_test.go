@@ -146,7 +146,7 @@ func TestParseAlterForeignTable(t *testing.T) {
 }
 
 // TestParseForeignDDLErrors: what the statement parsers used to skip is a
-// syntax error now, and CREATE USER keeps failing here so that role DDL gets it.
+// syntax error now.
 func TestParseForeignDDLErrors(t *testing.T) {
 	for _, sql := range []string{
 		"CREATE FOREIGN DATA WRAPPER w VALIDATOR",
@@ -161,7 +161,6 @@ func TestParseForeignDDLErrors(t *testing.T) {
 		"DROP USER MAPPING r SERVER s",
 		"CREATE FOREIGN TABLE ft (a int)",
 		"IMPORT FOREIGN SCHEMA rs FROM SERVER s",
-		"CREATE USER alice",
 	} {
 		if stmts, err := Parse(sql); err == nil {
 			t.Errorf("%s: accepted as %T", sql, stmts[0])

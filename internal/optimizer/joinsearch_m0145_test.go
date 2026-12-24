@@ -7,18 +7,8 @@ import (
 // M0145-0005 slice 1 — the jointree arm stops peeling the top-level outer
 // spine and hands the search the whole node tree and unpeeled joinlist.
 //
-// The reachability argument the slice rests on: since C-04a/b relaxed LEFT
-// and RIGHT to collapse-dependent, `joinPinned` pins only FULL (plus a
-// LEFT/RIGHT stacked over a FULL pin via `pinnedOverAPinnedSide`), and
-// `spineLinkSearchable` never certifies FULL — so a certified non-empty
-// spine was already unreachable. Flat outer spines were therefore searched
-// whole on BOTH arms before this slice (`a LEFT b LEFT c` deconstructs to
-// flat leaf items + two SpecialJoinInfos, the walk's `outerChainLink`s feed
-// the clause pool, `joinIsLegal` orders the DP). Slice 1 makes the knob arm
-// stop running the peel/splice machinery at all: pinned-top statements —
-// FULL or outer-over-FULL — decline downstream at `extractSearchLeaves`'s
-// leaf-count check or `makeRelFromJoinlist`'s `pinnedUnsearchable` arm, the
-// same `used=false` syntactic fall-back the peel's refusal produced.
+// `a LEFT b LEFT c` deconstructs to flat leaf items + two SpecialJoinInfos, the
+// walk's `outerChainLink`s feed the clause pool, `joinIsLegal` orders the DP.
 //
 // The fixture is `a LEFT JOIN b LEFT JOIN c`, the smallest two-link outer
 // spine: both links must survive as outer joins (an INNER drops the

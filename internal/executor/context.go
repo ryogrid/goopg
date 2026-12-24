@@ -142,6 +142,8 @@ type Context struct {
 	// `OuterRows[len(OuterRows)-Level]` — Level 1 is the
 	// innermost outer scope.
 	OuterRows []Row
+	// outerTIDs are the ctids of those rows that have one (pushOuterRow).
+	outerTIDs []outerTID
 
 	// Sublink result caches (Stage 10, D4.4/D4.5). Two stores over one
 	// shared byte budget (subqBudget, capped at WorkMem/4 per ch.06
@@ -224,6 +226,9 @@ type Context struct {
 	generatedCols  map[*catalog.Column]generatedCols
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	columnDefaults map[parser.Expr]optimizer.Expr
+	// parentVirtual holds the virtual columns of a table for rows of another one
+	// that is below it, by their column lists.
+	parentVirtual map[[2]*catalog.Column][]optimizer.VirtualColumn
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
 	// domainColumns are the columns with such constraints.
@@ -853,6 +858,8 @@ type Context struct {
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
 
+	// RoleDDL runs CREATE / ALTER ROLE in the statement's transaction.
+	RoleDDL func(c *Context, s *parser.RoleStmt) error
 	// CompatDDL runs the statements the grammar does not have and the server
 	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
 	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is

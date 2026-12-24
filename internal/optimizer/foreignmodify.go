@@ -69,7 +69,7 @@ type ForeignTarget struct {
 
 	// PrivilegeCheckRole is as in SeqScan. View is the view the statement
 	// names instead of the table.
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	View                  *catalog.Table
 	// ReadsView says that the statement reads columns of View.
@@ -155,7 +155,7 @@ type ForeignInsertOptions struct {
 	Returned                   []bool
 	HasReturning, CheckOptions bool
 	DoNothing                  bool
-	PrivilegeCheckRole         string
+	PrivilegeCheckRole         uint32
 	PrivilegeCheckRoleSet      bool
 }
 
@@ -201,13 +201,13 @@ func (t *ForeignTarget) setViewChain(chain []*catalog.Table) {
 }
 
 // viewCheckRole is the role that the table below a chain of views is used as.
-func viewCheckRole(chain []*catalog.Table) (string, bool) {
+func viewCheckRole(chain []*catalog.Table) (uint32, bool) {
 	if len(chain) == 0 {
-		return "", false
+		return 0, false
 	}
 	last := chain[len(chain)-1]
 	if last.SecurityInvokerSet && last.SecurityInvoker {
-		return "", false
+		return 0, false
 	}
 	return last.Owner, true
 }
@@ -262,6 +262,12 @@ func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
 		return st.change
 	}
 	return nil
+}
+
+// isTarget says that rv is the item that planForeignChange made for the target,
+// whose description can be that of readThrough.
+func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
+	return rv.Only && rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
 }
 
 // foreignChangeInput is an UPDATE or DELETE statement on a foreign table.

@@ -64,6 +64,10 @@ func setTupleBound(op Operator, n int64) {
 		setTupleBound(o.inner, n)
 	case *projectOp:
 		setTupleBound(o.child, n)
+	case *resultOp:
+		if o.child != nil {
+			setTupleBound(o.child, n)
+		}
 	case *sortOp:
 		o.bound, o.hasBound = n, n >= 0
 	case *incrementalSortOp:

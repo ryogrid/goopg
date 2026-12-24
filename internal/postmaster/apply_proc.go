@@ -82,6 +82,7 @@ func (s *Server) workerSession(sub catalog.Subscription) *misc.SessionRegistry {
 	s.applyDbRoleSettings(sess, db, user)
 	_ = sess.SetStartup("session_replication_role", "replica")
 	_ = sess.SetStartup("search_path", "")
+	_ = sess.SetStartup("synchronous_commit", sub.SubSyncCommit())
 	return sess
 }
 

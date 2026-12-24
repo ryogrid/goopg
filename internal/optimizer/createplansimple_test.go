@@ -44,7 +44,7 @@ func TestCreateSeqScanPlanLosslessRebuild(t *testing.T) {
 		LockParentOID:         77,
 		SkipIfVanished:        true,
 		InheritParentOID:      78,
-		PrivilegeCheckRole:    "view_owner",
+		PrivilegeCheckRole:    16500,
 		PrivilegeCheckRoleSet: true,
 	}
 	got := createPlan(cpsSeqPath(leaf))
@@ -59,7 +59,7 @@ func TestCreateSeqScanPlanLosslessRebuild(t *testing.T) {
 	// search-built seq scan unnamed (M0146-0005t).
 	if ss.Table != tbl || ss.Alias != "o" || ss.RTID != 9 || ss.EstRelRows != 12345 || !ss.SmallDim ||
 		ss.LockParentOID != 77 || !ss.SkipIfVanished || ss.InheritParentOID != 78 ||
-		ss.PrivilegeCheckRole != "view_owner" || !ss.PrivilegeCheckRoleSet {
+		ss.PrivilegeCheckRole != 16500 || !ss.PrivilegeCheckRoleSet {
 		t.Fatalf("rebuild lost fields: %+v", ss)
 	}
 }
@@ -75,7 +75,7 @@ func TestCreateSeqScanPlanDemotesIndexLeaf(t *testing.T) {
 		Index:                 cpiIndex("l_orderkey"),
 		Key:                   &ColumnRef{Name: "probe"},
 		SmallDim:              true,
-		PrivilegeCheckRole:    "view_owner",
+		PrivilegeCheckRole:    16500,
 		PrivilegeCheckRoleSet: true,
 	}
 	ss, ok := createPlan(cpsSeqPath(leaf)).(*SeqScan)
@@ -83,7 +83,7 @@ func TestCreateSeqScanPlanDemotesIndexLeaf(t *testing.T) {
 		t.Fatalf("createPlan over an *IndexScan leaf = %T, want *SeqScan", createPlan(cpsSeqPath(leaf)))
 	}
 	if ss.Table != tbl || ss.Alias != "l" || !ss.SmallDim ||
-		ss.PrivilegeCheckRole != "view_owner" || !ss.PrivilegeCheckRoleSet {
+		ss.PrivilegeCheckRole != 16500 || !ss.PrivilegeCheckRoleSet {
 		t.Fatalf("demotion lost identity: %+v", ss)
 	}
 }

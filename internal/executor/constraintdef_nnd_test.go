@@ -82,7 +82,7 @@ func TestBuildConstraintDefExclusionWhere(t *testing.T) {
 		{
 			name: "partial exclusion where",
 			idx:  &catalog.Index{Columns: []string{"a"}, Method: "btree", IsExclusion: true, ExclusionOp: "=", PredicateString: "(b > 0)"},
-			want: "EXCLUDE USING btree (a WITH =) WHERE (b > 0)",
+			want: "EXCLUDE USING btree (a WITH =) WHERE ((b > 0))",
 		},
 		{
 			// WHERE trails INCLUDE and precedes DEFERRABLE, matching the
@@ -93,7 +93,7 @@ func TestBuildConstraintDefExclusionWhere(t *testing.T) {
 				IncludeColumns: []string{"c"}, PredicateString: "(b > 0)",
 				Deferrable: true, InitiallyDeferred: true,
 			},
-			want: "EXCLUDE USING btree (a WITH =) INCLUDE (c) WHERE (b > 0) DEFERRABLE INITIALLY DEFERRED",
+			want: "EXCLUDE USING btree (a WITH =) INCLUDE (c) WHERE ((b > 0)) DEFERRABLE INITIALLY DEFERRED",
 		},
 		{
 			name: "non-partial exclusion unchanged",

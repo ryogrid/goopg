@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -30,7 +31,7 @@ import (
 //     dependent column, an outer reference or a differently qualified
 //     spelling keeps the clause in HAVING.
 //   - Expression kinds outside havingClauseMovable's list keep the clause.
-func moveHavingToWhere(s *parser.SelectStmt, cat catalog.Catalog) *parser.SelectStmt {
+func moveHavingToWhere(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings) *parser.SelectStmt {
 	if s == nil || s.Having == nil || len(s.GroupBy) == 0 || s.GroupingSets != nil {
 		return s
 	}
@@ -40,12 +41,10 @@ func moveHavingToWhere(s *parser.SelectStmt, cat catalog.Catalog) *parser.Select
 			grouped[havingColumnKey(c)] = true
 		}
 	}
-	if len(grouped) == 0 {
-		return s
-	}
 	var keep, move []parser.Expr
 	for _, c := range splitParserAnd(s.Having) {
-		if havingClauseMovable(c, grouped, cat) {
+		var subs []*parser.SelectStmt
+		if havingClauseMovable(c, grouped, cat, &subs) && !slices.ContainsFunc(subs, func(sub *parser.SelectStmt) bool { return !standsAlone(sub, cat, ps) }) {
 			move = append(move, c)
 		} else {
 			keep = append(keep, c)
@@ -91,8 +90,9 @@ func havingColumnKey(c *parser.ColumnRef) string {
 // havingClauseMovable reports whether e may move from HAVING to WHERE:
 // every node is of a kind listed here, every column is a plain GROUP BY
 // column, and no call is an aggregate, a window function or volatile.
-// Anything unlisted (sublinks included — PG's contain_subplans) declines.
-func havingClauseMovable(e parser.Expr, grouped map[string]bool, cat catalog.Catalog) bool {
+// An EXISTS or a scalar sublink joins subs: it may move if it is an InitPlan,
+// which PG's contain_subplans does not count. Anything unlisted declines.
+func havingClauseMovable(e parser.Expr, grouped map[string]bool, cat catalog.Catalog, subs *[]*parser.SelectStmt) bool {
 	if e == nil {
 		return true
 	}
@@ -103,36 +103,42 @@ func havingClauseMovable(e parser.Expr, grouped map[string]bool, cat catalog.Cat
 		return true
 	case *parser.ColumnRef:
 		return grouped[havingColumnKey(x)]
+	case *parser.ExistsExpr:
+		*subs = append(*subs, x.Subquery)
+		return true
+	case *parser.SubqueryExpr:
+		*subs = append(*subs, x.Inner)
+		return true
 	case *parser.BinaryOp:
-		return havingClauseMovable(x.Left, grouped, cat) && havingClauseMovable(x.Right, grouped, cat)
+		return havingClauseMovable(x.Left, grouped, cat, subs) && havingClauseMovable(x.Right, grouped, cat, subs)
 	case *parser.UnaryOp:
-		return havingClauseMovable(x.Operand, grouped, cat)
+		return havingClauseMovable(x.Operand, grouped, cat, subs)
 	case *parser.CastExpr:
-		return havingClauseMovable(x.Operand, grouped, cat)
+		return havingClauseMovable(x.Operand, grouped, cat, subs)
 	case *parser.CollateExpr:
-		return havingClauseMovable(x.Operand, grouped, cat)
+		return havingClauseMovable(x.Operand, grouped, cat, subs)
 	case *parser.IsNullExpr:
-		return havingClauseMovable(x.Operand, grouped, cat)
+		return havingClauseMovable(x.Operand, grouped, cat, subs)
 	case *parser.IsBoolExpr:
-		return havingClauseMovable(x.Operand, grouped, cat)
+		return havingClauseMovable(x.Operand, grouped, cat, subs)
 	case *parser.IsDistinctFromExpr:
-		return havingClauseMovable(x.Left, grouped, cat) && havingClauseMovable(x.Right, grouped, cat)
+		return havingClauseMovable(x.Left, grouped, cat, subs) && havingClauseMovable(x.Right, grouped, cat, subs)
 	case *parser.InExpr:
-		if x.Subquery != nil || !havingClauseMovable(x.Operand, grouped, cat) {
+		if x.Subquery != nil || !havingClauseMovable(x.Operand, grouped, cat, subs) {
 			return false
 		}
 		for _, v := range x.List {
-			if !havingClauseMovable(v, grouped, cat) {
+			if !havingClauseMovable(v, grouped, cat, subs) {
 				return false
 			}
 		}
 		return true
 	case *parser.CaseExpr:
-		if !havingClauseMovable(x.Operand, grouped, cat) || !havingClauseMovable(x.Else, grouped, cat) {
+		if !havingClauseMovable(x.Operand, grouped, cat, subs) || !havingClauseMovable(x.Else, grouped, cat, subs) {
 			return false
 		}
 		for _, w := range x.Whens {
-			if !havingClauseMovable(w.When, grouped, cat) || !havingClauseMovable(w.Then, grouped, cat) {
+			if !havingClauseMovable(w.When, grouped, cat, subs) || !havingClauseMovable(w.Then, grouped, cat, subs) {
 				return false
 			}
 		}
@@ -145,13 +151,25 @@ func havingClauseMovable(e parser.Expr, grouped map[string]bool, cat catalog.Cat
 			return false
 		}
 		for _, a := range x.Args {
-			if !havingClauseMovable(a, grouped, cat) {
+			if !havingClauseMovable(a, grouped, cat, subs) {
 				return false
 			}
 		}
 		return true
 	}
 	return false
+}
+
+// standsAlone reports whether a sublink reads nothing of the queries around it:
+// it can be planned without them. A CTE of theirs is not found either, which
+// leaves the clause where it is.
+func standsAlone(sub *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings) bool {
+	cat = withPlanState(cat)
+	st := mustPlanState(cat)
+	defer func(parent *resolveContext) { st.parent = parent }(st.parent)
+	st.parent = nil
+	_, err := planSelectWithSettings(sub, cat, ps, newRtableScope())
+	return err == nil
 }
 
 // parserFuncVolatile is exprListHasVolatileBuiltin's per-call test over a

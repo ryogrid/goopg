@@ -90,27 +90,31 @@ func TestSeamPlansALeftLinkBelowAnInnerLink(t *testing.T) {
 	rfjAssertBindingOrder(t, out, names)
 }
 
-// TestSeamDeclinesAnInnerOnQualReachingALinkBelowItsNullableSide is the
-// obligation the shape above carries, and it is a WRONG-ANSWER guard.
+// TestSeamInnerOnQualReadsANullableSideBelow is a wrong-answer guard.
 //
-// `a LEFT JOIN b ON a.a0 = b.b0 JOIN c ON b.b0 = c.c0`: the INNER link's qual
-// reads the LEFT link's NULLABLE side from ABOVE it.
-// `partitionConjunctsForJoinPlanning` has no nullable-side guard, and the
-// search is free to place a spanning clause at a join inside the nullable
-// side, so the seam declines rather than half-proving the placement. The
-// decline is exactly the pre-C-04c behaviour for this shape (fall back to the
-// syntactic tree), so nothing regresses; upstream's fix is the
-// `required_relids` widening, ledgered as the resume point.
-func TestSeamDeclinesAnInnerOnQualReachingALinkBelowItsNullableSide(t *testing.T) {
+// `a LEFT JOIN b ON a.a0 = b.b0 JOIN c ON b.b0 = c.c0`: the condition of the inner
+// join reads the nullable side of the LEFT join from above it, so it is no
+// condition of that join and is checked above it (required_relids of PostgreSQL
+// has the outer join).
+func TestSeamInnerOnQualReadsANullableSideBelow(t *testing.T) {
 	names := []string{"a", "b", "c"}
 	node, ctx := c04cBelowInner(t, names, []int64{100_000, 50_000, 10}, rfjEq(names, 1, 2))
-	pred := seamLocal(names, 0)
-	out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-	if used {
-		t.Fatal("the seam searched an INNER ON qual reading the nullable side of a LEFT link below it")
+	out, residual, used := tryPGShapedJoinSearch(node, seamLocal(names, 0), ctx, nil)
+	if !used || residual != nil {
+		t.Fatalf("used = %v, residual = %v", used, residual)
 	}
-	if out != node || residual != pred {
-		t.Fatal("the seam altered its inputs while declining")
+	if n := rfjOuterPreserving(out); n != 1 {
+		t.Fatalf("%d outer joins, want 1", n)
+	}
+	for _, j := range rfjJoins(out) {
+		if j.Type == JoinTypeLeft || j.Type == JoinTypeRight {
+			if got := seamEqualities(j); got["b0=c0"] || !got["a0=b0"] {
+				t.Errorf("the outer join and below: %v, want a0=b0 only", got)
+			}
+		}
+	}
+	if got := seamEqualities(out); !got["b0=c0"] {
+		t.Errorf("nothing checks b0 = c0: %v", got)
 	}
 }
 

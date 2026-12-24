@@ -477,6 +477,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if idx < 0 || idx >= len(ctx.OuterRows) {
 			return Datum{}, &ExecError{Code: "XX000", Pos: x.Pos(), Message: fmt.Sprintf("outer column ref %s/level=%d out of range (depth=%d)", x.Name, x.Level, len(ctx.OuterRows))}
 		}
+		if x.Index == optimizer.CTIDIndex {
+			return ctx.outerCTID(idx), nil
+		}
 		outer := ctx.OuterRows[idx]
 		if x.Index < 0 || x.Index >= len(outer) {
 			return Datum{}, &ExecError{Code: "XX000", Pos: x.Pos(), Message: fmt.Sprintf("outer column ref %s/idx=%d out of range (width=%d)", x.Name, x.Index, len(outer))}
@@ -496,22 +499,22 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return ctx.ParamExec[x.ID], nil
 	case *optimizer.CaseExpr:
-		return evalCaseExpr(x, slotToRow(slot), ctx)
+		return evalCaseExpr(x, slot, ctx)
 	case *optimizer.SubqueryExpr:
-		return evalSubquery(x, slotToRow(slot), ctx)
+		return evalSubquery(x, slot, ctx)
 	case *optimizer.ArraySubqueryExpr:
-		return evalArraySubquery(x, slotToRow(slot), ctx)
+		return evalArraySubquery(x, slot, ctx)
 	case *optimizer.CollateExpr:
 		// Pass-through: evaluate operand and ignore collation at runtime. M0097-0127.
 		return evalExprSlot(x.Operand, slot, ctx)
 	case *optimizer.MultiAssignSubqElem:
-		return evalMultiAssignSubqElem(x, slotToRow(slot), ctx)
+		return evalMultiAssignSubqElem(x, slot, ctx)
 	case *optimizer.LikeEscapePattern:
 		return evalLikeEscapePattern(x, slot, ctx)
 	case *optimizer.InExpr:
 		return evalInExpr(x, slot, ctx)
 	case *optimizer.ExistsExpr:
-		return evalExistsExpr(x, slotToRow(slot), ctx)
+		return evalExistsExpr(x, slot, ctx)
 	case *optimizer.RowExpr:
 		return evalRowExpr(x, slot, ctx)
 	case *optimizer.TypedStringLit:
@@ -573,33 +576,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return NewStringDatum(recordOf(ctx, types, vals)), nil
 	case *optimizer.CTIDExpr:
-		// `ctid` system column: per-row TID injected by seqScanOp
-		// into MaterializedSlot.hasCTID. M0097-0038.
-		// M0097-0062: also handle opnode *Slot which propagates ctid
-		// from MaterializedSlot via fillFromTupleSlot.
-		switch s := slot.(type) {
-		case *MaterializedSlot:
-			if s.hasCTID {
-				return NewStringDatum(fmt.Sprintf("(%d,%d)", s.ctidBlock, s.ctidOff)), nil
-			}
-		case *Slot:
-			if s.hasCTID {
-				return NewStringDatum(fmt.Sprintf("(%d,%d)", s.ctidBlock, s.ctidOff)), nil
-			}
-		case *PackedSlot:
-			// R-0 SEVENTH site (D-03). 04 §9.1's table lists six; this one
-			// was missed there and found by review. It is the ONLY consumer
-			// of a slot's carried tid for `ctid` in an expression —
-			// `evalFastExpr` deliberately does not fold CTIDExpr
-			// (exprnode.go), and WHERE CURRENT OF goes through the `TID()`
-			// interface method instead, which PackedSlot implements.
-			//
-			// Without this arm a PackedSlot falls to the `return NullDatum`
-			// below and `ctid` reads NULL — silently, and after sites 4 and 5
-			// went to the trouble of propagating the tid this far.
-			if s.hasCTID {
-				return NewStringDatum(fmt.Sprintf("(%d,%d)", s.ctidBlock, s.ctidOff)), nil
-			}
+		if d, ok := ctidOf(slot); ok {
+			return d, nil
 		}
 		return NullDatum, nil
 	case *optimizer.NumericConst:
@@ -784,19 +762,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			if err := checkFloatRange(x.Op, lf, rf, fResult); err != nil {
 				return Datum{}, err
 			}
-			fs := PGFloatOut(fResult, bits)
-			if fs == "-0" {
-				return negativeZero, nil
-			}
-			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
-			// representation (no trailing ".0"). For scientific notation or fractional
-			// values, keep as string for float-format display.
-			if m, s, ok := parseNumericFast(fs); ok {
-				return Datum{Kind: KindNumeric, Int: m, Scale: s}, nil
-			}
-			// Scientific notation or fractional float: keep as string so dispatch
-			// can format it with strconv.FormatFloat rather than big.Int decimal expansion.
-			return NewStringDatum(fs), nil
+			return floatTextDatum(PGFloatOut(fResult, bits)), nil
 		}
 		// Two character-string operands compare as text, whatever their
 		// values look like (M0146-0053; the compiled twin reads the same
@@ -1305,7 +1271,14 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 		}
 	}
 
-	return libm.Pow(a, b), nil
+	result := libm.Pow(a, b)
+	if math.IsInf(result, 0) {
+		return 0, errFloatOverflow
+	}
+	if result == 0 && a != 0 {
+		return 0, errFloatUnderflow
+	}
+	return result, nil
 }
 
 // evalBinary handles arithmetic, comparison, and boolean operators.
@@ -1881,31 +1854,11 @@ func parsePointText(s string) ([2]float64, bool) {
 	return [2]float64{x, y}, true
 }
 
-// parseBoxText parses a PostgreSQL box literal "(x1,y1),(x2,y2)" into upper-right, lower-left.
+// parseBoxText gives the upper right and the lower left corner of a box, in
+// whatever order it was written.
 func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
-	s = strings.TrimSpace(s)
-	// Find the comma between the two coordinate pairs.
-	depth := 0
-	split := -1
-	for i, c := range s {
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			depth--
-		} else if c == ',' && depth == 0 {
-			split = i
-			break
-		}
-	}
-	if split < 0 {
-		return
-	}
-	p1, ok1 := parsePointText(s[:split])
-	p2, ok2 := parsePointText(s[split+1:])
-	if !ok1 || !ok2 {
-		return
-	}
-	return p1, p2, true
+	hx, hy, lx, ly, ok := parseBoxLiteral(s)
+	return [2]float64{hx, hy}, [2]float64{lx, ly}, ok
 }
 
 // parseBoxLiteral reproduces box_in's parsing (via path_decode/pair_decode,
@@ -1920,9 +1873,7 @@ func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
 // NOT simply "swap the two points" when the box is degenerate/crossed.
 // M0134-0094: this is the single chokepoint a box(n) column's assignment
 // coercion, a `box '...'` typed literal, and pg_input_is_valid('...','box')
-// all share; distinct from parseBoxText above, which parses an
-// already-canonical "(x,y),(x,y)" string for the exclusion-constraint path
-// and does not validate or reorder.
+// all share.
 func parseBoxLiteral(s string) (hx, hy, lx, ly float64, ok bool) {
 	skipWS := func(t string) string {
 		return strings.TrimLeft(t, " \t\n\r\v\f")
@@ -5509,6 +5460,17 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 					return floatTextDatum(PGFloatOut(f, 64)), nil
 				}
 			}
+		case "float4", "real":
+			if !isFloat4Source { // dtof
+				out, err := evalCast(d, targetType, pos, ctx)
+				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
+					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
+						return Datum{}, errFloatUnderflow
+					}
+					return Datum{}, errFloatOverflow
+				}
+				return out, err
+			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
 			if err != nil {
@@ -6067,6 +6029,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return NewStringDatum("false"), nil
 		case KindInt:
 			return NewStringDatum(strconv.FormatInt(d.Int, 10)), nil
+		case KindNumeric:
+			return NewStringDatum(numericText(d)), nil
 		case KindTime:
 			if isTimeOnlyValue(d.TimeValue()) {
 				return NewStringDatum(string(appendTimeOnlyValueText(nil, d.TimeValue()))), nil
@@ -6523,7 +6487,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// M0097-0056: prevents 'foo'::numeric from succeeding silently.
 		switch d.Kind {
 		case KindNumeric:
-			d.Flags &^= flagNegativeZero // numeric has no -0
+			d.Flags &^= flagNegativeZero | flagFloatExp // numeric has neither
 			return d, nil
 		case KindInt:
 			return numericFromInt(d.Int), nil
@@ -8457,11 +8421,9 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
 		// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
-		// DEFERRABLE clauses that the shared tail adds. PredicateString already
-		// carries the fully-parenthesized predicate (defaultExprToSQL), matching
-		// PG's `WHERE (pred)`. DU-002 slice 310.
+		// DEFERRABLE clauses that the shared tail adds. DU-002 slice 310.
 		if idx.PredicateString != "" {
-			def += " WHERE " + idx.PredicateString
+			def += " WHERE (" + idx.PredicateString + ")"
 		}
 		// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 		// deferrable EXCLUDE constraint (after the WHERE predicate, which goopg does
@@ -10043,7 +10005,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		rowCmp, all = x.AnyOp, x.AllOp
 	}
 
-	pop, err := bindSublinkRow(x, x.ParParam, x.Args, slotToRow(slot), ctx)
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10140,9 +10102,7 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 	}
 
 	// Push outer row for correlated subquery resolution.
-	outerRow := padOuterRow(slotToRow(slot), sqOp.OuterRowPad)
-	ctx.OuterRows = append(ctx.OuterRows, outerRow)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	defer ctx.pushOuterRow(slot, sqOp.OuterRowPad)()
 	defer enterSublinkCTEWindow(ctx, !sqOp.IsNonCorrelated)()
 
 	innerOp, err := buildNode(sqOp.Plan, deformBoundNone, ctx.explainScope)
@@ -10212,11 +10172,11 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 // two sublink sites can never collide (the key embeds the expr
 // pointer), which closes the correlated collectInValues collision
 // hazard (ch.04 §2) for every lowered sublink. D4.1/D4.4.
-func bindSubPlanParams(exprPtr any, parParam []int, args []optimizer.Expr, row Row, ctx *Context) (string, error) {
+func bindSubPlanParams(exprPtr any, parParam []int, args []optimizer.Expr, slot SlotView, ctx *Context) (string, error) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%p", exprPtr)
 	for i, a := range args {
-		v, err := evalExpr(a, row, ctx)
+		v, err := evalExprSlot(a, slot, ctx)
 		if err != nil {
 			return "", err
 		}
@@ -10230,13 +10190,12 @@ func bindSubPlanParams(exprPtr any, parParam []int, args []optimizer.Expr, row R
 // bindSublinkRow gives a sublink's plan the row it is evaluated for: through the
 // slots of its parameters, or, when it was not lowered, on ctx.OuterRows until
 // the returned function runs.
-func bindSublinkRow(exprPtr any, parParam []int, args []optimizer.Expr, row Row, ctx *Context) (func(), error) {
+func bindSublinkRow(exprPtr any, parParam []int, args []optimizer.Expr, slot SlotView, ctx *Context) (func(), error) {
 	if len(parParam) > 0 {
-		_, err := bindSubPlanParams(exprPtr, parParam, args, row, ctx)
+		_, err := bindSubPlanParams(exprPtr, parParam, args, slot, ctx)
 		return func() {}, err
 	}
-	ctx.OuterRows = append(ctx.OuterRows, row)
-	return func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }, nil
+	return ctx.pushOuterRow(slot, 0), nil
 }
 
 // inListConst is a literal value list's evaluated items, kept per statement
@@ -10267,7 +10226,7 @@ type inListConst struct {
 // from NewContext), and its values are detached from any arena.
 func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []int64, []bool, *inListConst, error) {
 	if x.Plan != nil || ctx == nil {
-		values, itemBP, itemLit, err := inListItemsEval(x, slotToRow(slot), ctx)
+		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
 		return values, itemBP, itemLit, nil, err
 	}
 	c := ctx.inListConsts[x]
@@ -10281,11 +10240,11 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 		}
 	}
 	if !c.literal {
-		values, itemBP, itemLit, err := inListItemsEval(x, slotToRow(slot), ctx)
+		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
 		return values, itemBP, itemLit, nil, err
 	}
 	if c.values == nil {
-		values, itemBP, itemLit, err := inListItemsEval(x, slotToRow(slot), ctx)
+		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
 		if err != nil {
 			return nil, nil, nil, nil, err // not cached: the next row raises it again
 		}
@@ -10329,8 +10288,8 @@ func inListIsLiteral(x *optimizer.InExpr) bool {
 }
 
 // inListItemsEval evaluates an IN's items against row.
-func inListItemsEval(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, []int64, []bool, error) {
-	values, err := collectInValues(x, row, ctx)
+func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []int64, []bool, error) {
+	values, err := collectInValues(x, slot, ctx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -10422,7 +10381,7 @@ func subqueryInListMeta(x *optimizer.InExpr, n int, ctx *Context) ([]int64, []bo
 	return m.itemBP[:n:n], m.itemLit[:n:n]
 }
 
-func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error) {
+func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, error) {
 	if x.Plan != nil {
 		// Check for query cancellation before each SubPlan evaluation.
 		// Each call may scan millions of rows; this single atomic read
@@ -10452,7 +10411,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 			// from the bound values, and the inner plan reads the
 			// slots instead of the OuterRows stack.
 			var err error
-			cacheKey, err = bindSubPlanParams(x, x.ParParam, x.Args, row, ctx)
+			cacheKey, err = bindSubPlanParams(x, x.ParParam, x.Args, slot, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -10461,7 +10420,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 		default:
 			// All sublinks of the statement share the store: the row alone
 			// is the key of another sublink too.
-			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
+			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 		}
 		// Correlated results may be cached only when the inner plan is
 		// free of volatile functions and LockRows (Stage 9 cacheability
@@ -10493,12 +10452,11 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 			// per outer row (the M0058-0001 pathology returning
 			// through the Stage-10 store split; caught by the
 			// Stage-11 hash tests).
-			ctx.OuterRows = append(ctx.OuterRows, row)
-			popped := false
+			popOuter, popped := ctx.pushOuterRow(slot, 0), false
 			pop := func() {
 				if !popped {
 					popped = true
-					ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1]
+					popOuter()
 				}
 			}
 			defer pop()
@@ -10562,7 +10520,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 	// correctly. M0097-enum-any.
 	rawOut := make([]Datum, 0, len(x.List))
 	for _, e := range x.List {
-		v, err := evalExpr(e, row, ctx)
+		v, err := evalExprSlot(e, slot, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -10596,7 +10554,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 // the inner plan, asks for one row, returns the bool. Works
 // regardless of column count — EXISTS only cares whether at
 // least one row exists.
-func evalExistsExpr(x *optimizer.ExistsExpr, row Row, ctx *Context) (Datum, error) {
+func evalExistsExpr(x *optimizer.ExistsExpr, slot SlotView, ctx *Context) (Datum, error) {
 	// Check for query cancellation before each EXISTS/NOT EXISTS evaluation.
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
@@ -10610,7 +10568,7 @@ func evalExistsExpr(x *optimizer.ExistsExpr, row Row, ctx *Context) (Datum, erro
 		// has NO result cache yet: caching it would collapse per-row
 		// re-execution of volatile inners (matrix M13) before the
 		// Stage-9 cacheability gate exists to forbid that.
-		if _, err := bindSubPlanParams(x, x.ParParam, x.Args, row, ctx); err != nil {
+		if _, err := bindSubPlanParams(x, x.ParParam, x.Args, slot, ctx); err != nil {
 			return Datum{}, err
 		}
 	} else {
@@ -10645,24 +10603,23 @@ func evalExistsExpr(x *optimizer.ExistsExpr, row Row, ctx *Context) (Datum, erro
 			return cached[0], nil
 		}
 		stat.CacheMisses++
-		val, err := existsWithScope(x, row, ctx, lowered)
+		val, err := existsWithScope(x, slot, ctx, lowered)
 		if err != nil {
 			return Datum{}, err
 		}
 		ctx.subqCachePut(cacheKey, true, []Datum{val})
 		return val, nil
 	}
-	return existsWithScope(x, row, ctx, lowered)
+	return existsWithScope(x, slot, ctx, lowered)
 }
 
 // existsWithScope runs existsImpl with the outer row pushed for the
 // unlowered path (correlated refs — or a mislabelled IsNonCorrelated —
 // resolve against it) and popped again before returning, so callers'
 // cache operations always run at the host depth.
-func existsWithScope(x *optimizer.ExistsExpr, row Row, ctx *Context, lowered bool) (Datum, error) {
+func existsWithScope(x *optimizer.ExistsExpr, slot SlotView, ctx *Context, lowered bool) (Datum, error) {
 	if !lowered {
-		ctx.OuterRows = append(ctx.OuterRows, padOuterRow(row, x.OuterRowPad))
-		defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+		defer ctx.pushOuterRow(slot, x.OuterRowPad)()
 	}
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	return existsImpl(x, ctx)
@@ -10697,7 +10654,7 @@ func existsImpl(x *optimizer.ExistsExpr, ctx *Context) (Datum, error) {
 // v0 is always uncorrelated — the inner plan never sees the
 // outer row. Correlated subqueries (parameter pull-up) are
 // deferred; see docs/design/0003-0008-subqueries.md.
-func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, error) {
+func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if v, ok := ctx.InitPlanValues[x]; ok {
 		return v, nil
 	}
@@ -10714,7 +10671,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 		// path runs — both the handle rescan below and a full rebuild
 		// read the slots via ExecParamRef.
 		var bindErr error
-		loweredKey, bindErr = bindSubPlanParams(x, x.ParParam, x.Args, row, ctx)
+		loweredKey, bindErr = bindSubPlanParams(x, x.ParParam, x.Args, slot, ctx)
 		if bindErr != nil {
 			return Datum{}, bindErr
 		}
@@ -10735,7 +10692,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 	// unnecessary. Rescanning caches nothing, so this path needs no
 	// volatility gate.
 	if !x.IsNonCorrelated && planIsIndexScanBased(x.Plan) {
-		return subqueryWithScope(x, row, ctx, lowered)
+		return subqueryWithScope(x, slot, ctx, lowered)
 	}
 
 	// Check cache for scalar subquery results. For non-correlated
@@ -10749,7 +10706,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 	case x.IsNonCorrelated:
 		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
 	default:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}
 	// Correlated results may be served from the cache only when the
 	// inner plan is volatility/LockRows-free (Stage 9 gate, ch.07 M13);
@@ -10768,7 +10725,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 		}
 	}
 	stat.CacheMisses++
-	val, err := subqueryWithScope(x, row, ctx, lowered)
+	val, err := subqueryWithScope(x, slot, ctx, lowered)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10782,10 +10739,9 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 // subqueryWithScope runs subqueryImpl with the outer row pushed for the
 // unlowered path and popped before returning, so callers' cache
 // operations always run at the host depth.
-func subqueryWithScope(x *optimizer.SubqueryExpr, row Row, ctx *Context, lowered bool) (Datum, error) {
+func subqueryWithScope(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context, lowered bool) (Datum, error) {
 	if !lowered {
-		ctx.OuterRows = append(ctx.OuterRows, padOuterRow(row, x.OuterRowPad))
-		defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+		defer ctx.pushOuterRow(slot, x.OuterRowPad)()
 	}
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	return subqueryImpl(x, ctx)
@@ -11099,7 +11055,7 @@ func moreThanOneRow(x *optimizer.SubqueryExpr) error {
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and
 // collects all result rows (must be single-column) into a PostgreSQL text-array
 // string like {v1,v2,...}. M0097-0127.
-func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
+func evalArraySubquery(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
 			return Datum{}, statementCanceled(err)
@@ -11118,19 +11074,19 @@ func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (D
 			return cached[0], nil
 		}
 		stat.CacheMisses++
-		val, err := evalArraySubqueryOnce(x, row, ctx)
+		val, err := evalArraySubqueryOnce(x, slot, ctx)
 		if err != nil {
 			return Datum{}, err
 		}
 		ctx.subqCachePut(cacheKey, true, []Datum{val})
 		return val, nil
 	}
-	return evalArraySubqueryOnce(x, row, ctx)
+	return evalArraySubqueryOnce(x, slot, ctx)
 }
 
 // evalArraySubqueryOnce runs the ARRAY sublink's plan for one outer row.
-func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
-	pop, err := bindSublinkRow(x, x.ParParam, x.Args, row, ctx)
+func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -11211,15 +11167,14 @@ func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 // assignment and caches the full result row in ctx.MultiAssignSubqCache keyed
 // by the *MultiAssignSubqRow pointer. The cache is cleared per-row by the
 // update executor before evaluating SET expressions.
-func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, row Row, ctx *Context) ([]Datum, error) {
+func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx *Context) ([]Datum, error) {
 	key := uintptr(unsafe.Pointer(x))
 	if ctx.MultiAssignSubqCache != nil {
 		if cached, ok := ctx.MultiAssignSubqCache[key]; ok {
 			return cached, nil
 		}
 	}
-	ctx.OuterRows = append(ctx.OuterRows, row)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	defer ctx.pushOuterRow(slot, 0)()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
 	if err != nil {
@@ -11230,7 +11185,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, row Row, ctx *Conte
 		return nil, err
 	}
 	defer func() { _ = op.Close() }()
-	slot, err := op.Next()
+	res, err := op.Next()
 	if err == EOF {
 		// No rows: return a slice of NullDatum values.
 		nulls := make([]Datum, x.NCols)
@@ -11246,7 +11201,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, row Row, ctx *Conte
 	if err != nil {
 		return nil, err
 	}
-	resultRow := slotRow(slot)
+	resultRow := slotRow(res)
 	if len(resultRow) != x.NCols {
 		return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("subquery returned %d columns, expected %d", len(resultRow), x.NCols)}
 	}
@@ -11267,8 +11222,8 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, row Row, ctx *Conte
 }
 
 // evalMultiAssignSubqElem evaluates one column of a multi-column SET subquery.
-func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, row Row, ctx *Context) (Datum, error) {
-	result, err := evalMultiAssignSubqRow(x.Row, row, ctx)
+func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, slot SlotView, ctx *Context) (Datum, error) {
+	result, err := evalMultiAssignSubqRow(x.Row, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -11285,11 +11240,11 @@ func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, row Row, ctx *Con
 //
 // First match wins; ELSE is the fallback. Per upstream, NULL
 // WHEN evaluates as "not matched" — never NULL-true.
-func evalCaseExpr(x *optimizer.CaseExpr, row Row, ctx *Context) (Datum, error) {
+func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
 	var operand Datum
 	hasOperand := x.Operand != nil
 	if hasOperand {
-		v, err := evalExpr(x.Operand, row, ctx)
+		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -11306,7 +11261,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, row Row, ctx *Context) (Datum, error) {
 		opLit = isBareStringLit(x.Operand)
 	}
 	for _, w := range x.Whens {
-		whenVal, err := evalExpr(w.When, row, ctx)
+		whenVal, err := evalExprSlot(w.When, slot, ctx)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -11323,11 +11278,11 @@ func evalCaseExpr(x *optimizer.CaseExpr, row Row, ctx *Context) (Datum, error) {
 			matched = whenVal.Kind == KindBool && whenVal.BoolValue()
 		}
 		if matched {
-			return evalExpr(w.Then, row, ctx)
+			return evalExprSlot(w.Then, slot, ctx)
 		}
 	}
 	if x.Else != nil {
-		return evalExpr(x.Else, row, ctx)
+		return evalExprSlot(x.Else, slot, ctx)
 	}
 	return NullDatum, nil
 }
@@ -15843,7 +15798,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				m, sc, perr := parseNumeric(sv)
 				if perr == nil {
-					return newNumeric(m, int(sc)), nil
+					r := newNumeric(m, int(sc))
+					r.Flags |= v.Flags & flagFloatExp
+					return r, nil
 				}
 			}
 			return v, nil
@@ -16149,7 +16106,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		sessionPRNGMu.Lock()
 		v := sessionPRNG.Float64()
 		sessionPRNGMu.Unlock()
-		return NewStringDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
 
 	case "setseed":
 		// setseed(double precision) — seed ∈ [-1, 1]. M0097-0071.
@@ -16198,7 +16155,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 		result := mean + stddev*z
-		return NewStringDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
 
 	// ── float8 aggregate state functions ─────────────────────────────────
 	// These back stddev, variance, regression aggregates in PostgreSQL.
@@ -20444,6 +20401,9 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 }
 
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	if x.Column != nil {
+		return assignTo(ctx, x.Column, v)
+	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
 		return Datum{}, err
@@ -22614,4 +22574,56 @@ func userTypeArrayOID(cat catalog.Catalog, oid uint32) uint32 {
 		return rt.ArrayOID
 	}
 	return 0
+}
+
+// ctidOf is the `ctid` that slot carries beside its columns.
+func ctidOf(slot SlotView) (Datum, bool) {
+	var block uint32
+	var off uint16
+	ok := false
+	switch s := slot.(type) {
+	case *MaterializedSlot:
+		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
+	case *Slot:
+		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
+	case *PackedSlot:
+		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
+	}
+	return tidDatum(storage.ItemPointer{Block: storage.BlockNumber(block), Offset: off}, ok), ok
+}
+
+// outerTID is the ctid of the row at a position of Context.OuterRows.
+type outerTID struct {
+	at  int
+	tid Datum
+}
+
+// pushOuterRow makes slot the outer row of the plans run until the returned
+// function is called, with pad columns before its own.
+func (c *Context) pushOuterRow(slot SlotView, pad int) func() {
+	n, tids := len(c.OuterRows), len(c.outerTIDs)
+	if tid, ok := ctidOf(slot); ok {
+		c.outerTIDs = append(c.outerTIDs, outerTID{n, tid})
+	}
+	c.OuterRows = append(c.OuterRows, padOuterRow(slotToRow(slot), pad))
+	return func() { c.OuterRows, c.outerTIDs = c.OuterRows[:n], c.outerTIDs[:tids] }
+}
+
+// outerCTID is the ctid of OuterRows[at], NULL if the row has none.
+func (c *Context) outerCTID(at int) Datum {
+	for i := len(c.outerTIDs) - 1; i >= 0; i-- {
+		if c.outerTIDs[i].at == at {
+			return c.outerTIDs[i].tid
+		}
+	}
+	return NullDatum
+}
+
+// outerRowKey is subqueryCacheKey for a row that may have a ctid.
+func outerRowKey(slot SlotView) string {
+	key := subqueryCacheKey(slotToRow(slot))
+	if tid, ok := ctidOf(slot); ok {
+		key += "|" + datumKey(tid)
+	}
+	return key
 }

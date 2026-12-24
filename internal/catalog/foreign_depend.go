@@ -90,10 +90,9 @@ func (c *InMemory) foreignShDepsLocked() []foreignShDep {
 		}
 		// updateAclDependencies: every role of the ACL but the owner.
 		roles := map[uint32]bool{owner: true}
-		grantors := c.tableACLGrantor[obj]
-		for grantee := range c.tableACLs[obj] {
-			for _, name := range []string{grantee, grantors[grantee]} {
-				if role, ok := c.roleOIDLocked(name); ok && role >= firstUnpinnedObjectID && !roles[role] {
+		for _, it := range c.objectACLs[ObjectACLKey(db, obj)] {
+			for _, role := range []uint32{it.Grantee, it.Grantor} {
+				if role >= firstUnpinnedObjectID && !roles[role] {
 					roles[role] = true
 					out = append(out, foreignShDep{db, class, obj, role, "a", desc})
 				}

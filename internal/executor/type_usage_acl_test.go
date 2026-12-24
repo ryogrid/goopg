@@ -35,7 +35,7 @@ func TestTypeUsagePrivilege(t *testing.T) {
 	allowCreateInPublic(t, ctx)
 	im := ctx.Catalog.(*catalog.InMemory)
 	ct := im.LookupCompositeType("pt")
-	if acl := im.TypeACLText(ct.OID); strings.Contains(acl, "{=U") || strings.Contains(acl, ",=U") {
+	if acl := im.ObjectACLText(catalog.ObjectACLKey(ct.DBOid, ct.OID)); strings.Contains(acl, "{=U") || strings.Contains(acl, ",=U") {
 		t.Errorf("typacl after REVOKE FROM PUBLIC + GRANT = %s; PUBLIC must stay revoked", acl)
 	}
 	var ee *ExecError

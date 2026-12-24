@@ -115,7 +115,7 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 
 // addSubproblemAltPaths files a searched sub-problem leaf's ordered runner-up
 // trees (RelOptInfo.altLeaves) as further prebuilt paths on its leaf rel,
-// each priced like the winner's leaf (costSubplanLeaf) and carrying its own
+// each priced like the winner's leaf (costSubproblemLeaf) and carrying its own
 // ordering (M0146-0148). PG's enclosing search reads the sub-problem's
 // RelOptInfo, so its sorted Gather Merge competes there beside the Gather; an
 // ordered path that costs a little more survives add_path on its pathkeys and
@@ -128,7 +128,7 @@ func (s *searchCtx) addSubproblemAltPaths(rel *RelOptInfo) {
 			continue
 		}
 		p := newPrebuiltPath(rel, alt)
-		p.Cost = costSubplanLeaf(s.cp, alt, rel.Rows)
+		p.Cost = costSubproblemLeaf(alt)
 		p.Pathkeys = keys
 		addPath(rel, p, "joinsearch.prebuilt.alt")
 		added = true

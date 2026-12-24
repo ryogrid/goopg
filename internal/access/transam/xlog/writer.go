@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -2710,15 +2711,27 @@ func ceilSegs(n, segmentSize int64) int {
 // why the zero-fill (absent from upstream's equivalent
 // InstallXLogFileSegment) is required here.
 func recycleSegmentFile(oldPath, newPath string, size int64) error {
-	if err := os.Rename(oldPath, newPath); err != nil {
-		return fmt.Errorf("wal: recycle rename %s -> %s: %w", oldPath, newPath, err)
+	// The old records must not be there under the new name, also after a crash.
+	tmpPath := tempSegmentPath(filepath.Dir(newPath))
+	if err := os.Rename(oldPath, tmpPath); err != nil {
+		return fmt.Errorf("wal: recycle rename %s -> %s: %w", oldPath, tmpPath, err)
 	}
-	f, err := os.OpenFile(newPath, os.O_RDWR, fileperm.File())
+	f, err := os.OpenFile(tmpPath, os.O_RDWR, fileperm.File())
 	if err != nil {
-		return fmt.Errorf("wal: recycle open %s: %w", newPath, err)
+		return fmt.Errorf("wal: recycle open %s: %w", tmpPath, err)
 	}
-	defer f.Close()
-	return preallocateSegment(f, size)
+	err = preallocateSegment(f, size)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, newPath); err != nil {
+		return fmt.Errorf("wal: recycle rename %s -> %s: %w", tmpPath, newPath, err)
+	}
+	return nil
 }
 
 func (s *state) writeAt(pos int64, buf []byte) error {
@@ -2779,48 +2792,26 @@ func (s *state) openSegment(segNo uint64) (*os.File, error) {
 	}
 	path := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(segNo, s.tli.Load()))
 
-	// Detect first-time creation so the preallocator only zero-fills
-	// new segments. Existing files (legacy lazy mode, or a re-open
-	// after server restart) are left alone — the EOS-sentinel rule
-	// in decodeRecord handles their trailing zeros if any.
-	wasNew := false
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		wasNew = true
-	} else if err != nil {
-		return nil, fmt.Errorf("wal: stat %s: %w", path, err)
+	f, err := os.OpenFile(path, os.O_RDWR, fileperm.File())
+	if errors.Is(err, os.ErrNotExist) {
+		// Another one may have made the file in the meantime.
+		if err := s.createSegment(path); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		f, err = os.OpenFile(path, os.O_RDWR, fileperm.File())
 	}
-
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileperm.File())
 	if err != nil {
 		return nil, fmt.Errorf("wal: open %s: %w", path, err)
 	}
-
-	if wasNew && !s.cfg.Preallocate {
-		// wal_init_zero = off: XLogFileInitInternal still makes the file
-		// full-size, writing a single byte at its end instead of
-		// zero-filling. A WAL segment file is always wal_segment_size bytes
-		// — archive recovery's "archive file has wrong size" check and
-		// external tools rely on it.
+	// Older versions filled a segment under its final name, so a crash could
+	// leave a short one; its missing end is zeros.
+	if fi, err := f.Stat(); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("wal: stat %s: %w", path, err)
+	} else if fi.Size() < s.cfg.SegmentSize {
 		if err := f.Truncate(s.cfg.SegmentSize); err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("wal: extend %s: %w", path, err)
-		}
-	}
-
-	if wasNew && s.cfg.Preallocate {
-		if err := preallocateSegment(f, s.cfg.SegmentSize); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if s.walBufferCounters != nil {
-			s.walBufferCounters.segmentsPreallocated.Add(1)
-			s.walBufferCounters.preallocatedBytes.Add(s.cfg.SegmentSize)
-		}
-		// Directory fsync makes the new dirent durable. Mirrors
-		// upstream's fsync_fname behaviour.
-		if dir, derr := os.Open(s.cfg.WALDir); derr == nil {
-			_ = dir.Sync()
-			_ = dir.Close()
 		}
 	}
 
@@ -2873,40 +2864,77 @@ func (s *state) eagerPreallocSegment(segNo uint64) {
 	})
 }
 
-// eagerPreallocWorker zero-fills a fresh temp file and durably links
-// it into finalPath — mirroring upstream XLogFileInit's
-// create-as-temp-then-link-no-clobber pattern (xlog.c) — so a
-// concurrent synchronous openSegment for the same segment number can
-// never observe (or race against) a partially zero-filled file at the
-// real segment path. os.Link failing with "already exists" means the
-// synchronous path (or another eager attempt) won the race; that is
-// the expected, harmless outcome, not an error.
-func (s *state) eagerPreallocWorker(finalPath string) {
-	tmpPath := fmt.Sprintf("%s.eager%d.tmp", finalPath, os.Getpid())
-	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, fileperm.File())
+// eagerPreallocWorker makes the segment finalPath. An error is harmless: the
+// segment exists already, or openSegment will make it and report the error.
+func (s *state) eagerPreallocWorker(finalPath string) { _ = s.createSegment(finalPath) }
+
+// tempSegmentPrefix is PostgreSQL's, so its RemoveTempXlogFiles finds the files.
+const tempSegmentPrefix = "xlogtemp."
+
+var tempSegmentSeq atomic.Uint64
+
+func tempSegmentPath(walDir string) string {
+	return filepath.Join(walDir, fmt.Sprintf("%s%d.%d", tempSegmentPrefix, os.Getpid(), tempSegmentSeq.Add(1)))
+}
+
+// createSegment is XLogFileInitInternal: the segment is filled and synced under
+// a temporary name first, so that it never exists with a wrong size, whenever the
+// server crashes. An existing finalPath is left alone: os.ErrExist.
+func (s *state) createSegment(finalPath string) (err error) {
+	tmpPath := tempSegmentPath(s.cfg.WALDir)
+	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, fileperm.File())
 	if err != nil {
-		return
+		return fmt.Errorf("wal: create %s: %w", tmpPath, err)
 	}
 	defer os.Remove(tmpPath)
-
-	if err := preallocateSegment(tf, s.cfg.SegmentSize); err != nil {
-		_ = tf.Close()
-		return
+	if s.cfg.Preallocate {
+		err = preallocateSegment(tf, s.cfg.SegmentSize)
+	} else if err = tf.Truncate(s.cfg.SegmentSize); err == nil { // wal_init_zero = off
+		err = tf.Sync()
 	}
-	_ = tf.Close()
-
+	if cerr := tf.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("wal: fill %s: %w", tmpPath, err)
+	}
 	if err := os.Link(tmpPath, finalPath); err != nil {
-		return
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		// A file system without hard links.
+		if _, serr := os.Lstat(finalPath); serr == nil {
+			return os.ErrExist
+		}
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			return fmt.Errorf("wal: install %s: %w", finalPath, err)
+		}
 	}
-
-	if s.walBufferCounters != nil {
+	if s.cfg.Preallocate && s.walBufferCounters != nil {
 		s.walBufferCounters.segmentsPreallocated.Add(1)
 		s.walBufferCounters.preallocatedBytes.Add(s.cfg.SegmentSize)
 	}
-	if dir, derr := os.Open(s.cfg.WALDir); derr == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
+	return syncDir(s.cfg.WALDir)
+}
+
+// RemoveTempSegments removes the segments that a crashed server had not finished
+// (RemoveTempXlogFiles), also those with the names of older versions. No writer
+// may be open.
+func RemoveTempSegments(walDir string) error {
+	entries, err := os.ReadDir(walDir)
+	if err != nil {
+		return err
 	}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasPrefix(n, tempSegmentPrefix) && !(strings.Contains(n, ".eager") && strings.HasSuffix(n, ".tmp")) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(walDir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // preallocateSegment zero-fills f to size and fsyncs it. Mirrors

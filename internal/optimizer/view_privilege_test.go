@@ -24,7 +24,7 @@ func TestPlanViewInliningTagsScanWithOwnerRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateView: %v", err)
 	}
-	vt.Owner = "bob"
+	vt.Owner = 16500
 
 	plan, err := Plan(parseOne(t, `SELECT aid FROM v_acc`).(*parser.SelectStmt), cat)
 	if err != nil {
@@ -34,8 +34,8 @@ func TestPlanViewInliningTagsScanWithOwnerRole(t *testing.T) {
 	if !scan.PrivilegeCheckRoleSet {
 		t.Fatalf("expected PrivilegeCheckRoleSet on the inlined view's SeqScan")
 	}
-	if scan.PrivilegeCheckRole != "bob" {
-		t.Fatalf("expected PrivilegeCheckRole == %q, got %q", "bob", scan.PrivilegeCheckRole)
+	if scan.PrivilegeCheckRole != 16500 {
+		t.Fatalf("expected PrivilegeCheckRole == %d, got %d", 16500, scan.PrivilegeCheckRole)
 	}
 }
 
@@ -52,7 +52,7 @@ func TestPlanViewInliningSecurityInvokerSkipsOwnerTag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateView: %v", err)
 	}
-	vt.Owner = "bob"
+	vt.Owner = 16500
 	vt.SecurityInvoker = true
 	vt.SecurityInvokerSet = true
 
@@ -62,7 +62,7 @@ func TestPlanViewInliningSecurityInvokerSkipsOwnerTag(t *testing.T) {
 	}
 	scan := findSeqScan(t, plan, "pgbench_accounts")
 	if scan.PrivilegeCheckRoleSet {
-		t.Fatalf("security_invoker view must NOT tag its scans with the owner role, got role %q", scan.PrivilegeCheckRole)
+		t.Fatalf("security_invoker view must NOT tag its scans with the owner role, got role %d", scan.PrivilegeCheckRole)
 	}
 }
 

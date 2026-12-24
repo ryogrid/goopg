@@ -1,0 +1,22 @@
+-- RETURNING, checks and triggers see the value, not how the literal was written.
+create table b(a int, f box, g box default '((0,0),(3,3))');
+insert into b values (1,'((0,0),(1,1))') returning *;
+insert into b values (2,'((0,0),(1,1))') on conflict do nothing returning *;
+insert into b select 3, '((0,0),(1,1))' returning *;
+insert into b select 4, '((0,0),(1,1))'::text::box returning *;
+prepare p(box) as insert into b values (5,$1) returning *;
+execute p('((0,0),(1,1))');
+update b set f='((0,0),(2,2))' where a=1 returning *;
+insert into b values (6,'garbage');
+create table c(a circle, l lseg, p point, y polygon, pa path);
+insert into c values ('((0,0),1)','((0,0),(1,1))','1,2','(0,0),(1,1)','((0,0),(1,1))') returning *;
+insert into c values ('((0,0),1)','((0,0),(1,1))','1,2','(0,0),(1,1)','((0,0),(1,1))') on conflict do nothing returning *;
+create table n(i inet, c cidr, m macaddr, m8 macaddr8, u uuid, b bit(3), vb varbit, ch char(5), v varchar(3), j jsonb, mo money);
+insert into n values ('10.0.0.1/32','10.0.0.0/8','08-00-2b-01-02-03','08-00-2b-01-02-03','A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11','101','1','ab','abc','{"a":1,"b":2}','12.5') returning *;
+create function show() returns trigger language plpgsql as $$ begin raise notice '% % %', new.f, new.u, new.j; return new; end $$;
+create table tr(f box, u uuid, j jsonb, check (f::text = '(1,1),(0,0)'));
+create trigger tr before insert or update on tr for each row execute function show();
+insert into tr values ('((0,0),(1,1))', '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}', '{"b":1,"a":2}') returning *;
+update tr set j = '{"b":1,"a":3}' returning *;
+insert into tr values ('((0,0),(1,1))', 'x', null);
+insert into tr values ('((0,0),(1,1))', null, '{');

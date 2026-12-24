@@ -71,6 +71,11 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 		root = &SetOp{Left: root, Right: n, All: true, MergeKeys: mergeKeys}
 	}
 	if so, ok := root.(*SetOp); ok {
+		so.ordered = !p.pwMerge && len(p.Pathkeys) > 0
+	}
+	if len(p.pwParents) == 1 && !isInheritanceAppendRel(p.pwParents[0]) {
+		labelUnionAll(root, p.pwParents[0], p.pwNumbers)
+	} else if so, ok := root.(*SetOp); ok {
 		so.PartitionwiseParents = p.pwParents
 		if len(p.pwParents) == 1 {
 			so.partitioned = p.pwParents[0].partitioned

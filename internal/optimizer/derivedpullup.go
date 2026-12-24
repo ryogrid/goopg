@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -59,6 +60,10 @@ import (
 // column it stands for (parent coordinates).
 type pulledDerivedRel struct {
 	alias string
+	// view is the view that the item referred to, if any: it gives the rows
+	// their type. schema can qualify the name if the item had no alias.
+	view   *catalog.Table
+	schema string
 	names []string
 	// cols is each output's resolved body expression, parent coordinates.
 	// A reference receives its own deep copy (pulledDerivedRef).
@@ -95,9 +100,10 @@ type derivedPullupCandidate struct {
 	// cte is set when the item was a reference to an inlinable CTE,
 	// presented as its body (M0146-0007e, ctepullup.go).
 	cte *plannedCTE
-	// view is set when the item was a reference to a view over foreign
-	// tables, presented as its body (foreignViewAsDerivedItem).
-	view *catalog.Table
+	// view is set when the item was a reference to a view, presented as its
+	// body (viewAsDerivedItem), and viewSchema if it had no alias.
+	view       *catalog.Table
+	viewSchema string
 	// parent is the pulled body whose FROM list held this item (nil for an
 	// item of the statement's own FROM list), and depth its nesting level.
 	// pull_up_simple_subquery flattens the subquery's own simple subqueries
@@ -115,6 +121,16 @@ func (c *derivedPullupCandidate) inView() bool {
 		}
 	}
 	return false
+}
+
+// catalog is cat for the relations that the body of c names (ViewCatalog).
+func (c *derivedPullupCandidate) catalog(cat catalog.Catalog) catalog.Catalog {
+	for ; c != nil; c = c.parent {
+		if c.view != nil {
+			cat = ViewCatalog(cat, c.view)
+		}
+	}
+	return cat
 }
 
 // derivedPullupDisabled is the per-call fallback switch: planFromClause
@@ -570,6 +586,10 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 	// way, so a simple subquery or inlinable CTE inside it is flattened too.
 	var expand func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int)
 	expand = func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int) {
+		cat := cat
+		if parent != nil {
+			cat = parent.catalog(cat)
+		}
 		for _, it := range items {
 			src := it
 			var cteEntry *plannedCTE
@@ -577,7 +597,7 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 				src, cteEntry = conv, e
 			}
 			var view *catalog.Table
-			if conv, v, ok := foreignViewAsDerivedItem(it, cat); ok {
+			if conv, v, ok := viewAsDerivedItem(it, cat); ok {
 				src, view = conv, v
 			}
 			lateral := depth == 0 && src.Base.Lateral && cteEntry == nil
@@ -605,6 +625,11 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 			}
 			c := &derivedPullupCandidate{alias: src.Base.Alias, columns: src.Base.Columns, lateral: lateral, body: body,
 				itemLo: len(out), cte: cteEntry, view: view, parent: parent, depth: depth}
+			if view != nil && it.Base.Alias == "" {
+				if c.viewSchema = view.Schema; c.viewSchema == "" {
+					c.viewSchema = "public"
+				}
+			}
 			cands = append(cands, c)
 			expand(body.FromExprs, c, depth+1)
 			c.itemHi = len(out)
@@ -662,7 +687,7 @@ func splitInnerJoinChainForPullup(it parser.FromExpr, cat catalog.Catalog) ([]pa
 		// converts it the same way.
 		if conv, _, ok := cteAsDerivedItem(item, cat); ok {
 			item = conv
-		} else if conv, _, ok := foreignViewAsDerivedItem(item, cat); ok {
+		} else if conv, _, ok := viewAsDerivedItem(item, cat); ok {
 			item = conv
 		}
 		if _, ok := simpleDerivedPullupBody(item, cat); ok {
@@ -717,7 +742,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			bodyBindings = append(bodyBindings, b)
 		}
 		bodyCtx := newResolveContext(bodyBindings, schema, ps)
-		bodyCtx.cat = cat
+		bodyCtx.cat = c.catalog(cat)
 		bodyCtx.rtScope = scope
 		// The body of a view was parsed alone.
 		if !c.inView() {
@@ -751,7 +776,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 				bodyCtx.pulledDerived = append(bodyCtx.pulledDerived, relOf[child])
 			}
 		}
-		rel := &pulledDerivedRel{alias: c.alias, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived, scope: bodyCtx}
+		rel := &pulledDerivedRel{alias: c.alias, view: c.view, schema: c.viewSchema, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived, scope: bodyCtx}
 		if c.lateral {
 			rel.left = bodyCtx.parent
 		}
@@ -849,10 +874,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level int) []Expr {
 	var out []Expr
 	for _, r := range ctx.pulledDerived {
-		if x.Schema != "" {
-			continue
-		}
-		if x.Table != "" && !strings.EqualFold(x.Table, r.alias) {
+		if x.Table != "" && !r.named(x.Table, x.Schema) {
 			continue
 		}
 		for i, n := range r.names {
@@ -864,14 +886,15 @@ func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level 
 	return out
 }
 
+func (r *pulledDerivedRel) named(table, schema string) bool {
+	return strings.EqualFold(table, r.alias) && (schema == "" || schema == r.schema)
+}
+
 // pulledDerivedAliasMatches reports whether a qualifier names a pulled-up
 // derived table at this level.
 func pulledDerivedAliasMatches(ctx *resolveContext, table, schema string) *pulledDerivedRel {
-	if schema != "" {
-		return nil
-	}
 	for _, r := range ctx.pulledDerived {
-		if strings.EqualFold(table, r.alias) {
+		if r.named(table, schema) {
 			return r
 		}
 	}
@@ -928,7 +951,11 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	}
 	// No outer join is above a pulled-up table, so its row is never NULL, though
 	// an outer join inside it can make every field NULL.
-	return &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1}
+	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1}
+	if r.view != nil {
+		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
+	}
+	return row
 }
 
 // pulledDerivedTable is the derived table as a catalog-shaped relation, for
@@ -938,7 +965,11 @@ func pulledDerivedTable(r *pulledDerivedRel) *catalog.Table {
 	for i, n := range r.names {
 		cols[i] = catalog.Column{Name: n, Type: exprType(r.cols[i])}
 	}
-	return &catalog.Table{Name: r.alias, Columns: cols}
+	t := &catalog.Table{Schema: r.schema, Name: r.alias, Columns: cols}
+	if r.view != nil {
+		t.RowTypeOID = r.view.RowTypeOID
+	}
+	return t
 }
 
 // addPulledBodyColumnNames widens the name-based needed/output column sets
@@ -951,16 +982,59 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 			ctx.neededColsKnown = false
 		}
 		if ctx.outputColsKnown {
-			for _, e := range r.cols {
-				walkExprTree(e, func(x Expr) {
-					if cr, ok := x.(*ColumnRef); ok {
-						ctx.outputCols[cr.Name] = true
-						ctx.outputCols[neededUnqualKey(cr.Name)] = true
-					}
-				})
+			addPulledOutputNames(r, ctx.outputCols)
+			if !collectPulledSublinkNames(r, ctx.outputCols) {
+				ctx.outputColsKnown = false
 			}
 		}
 	}
+}
+
+// addPulledOutputNames adds the names of the columns that r's outputs read.
+func addPulledOutputNames(r *pulledDerivedRel, dst map[string]bool) {
+	for _, e := range r.cols {
+		walkExprTree(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				dst[cr.Name] = true
+				dst[neededUnqualKey(cr.Name)] = true
+			}
+		})
+	}
+}
+
+// collectPulledSublinkNames adds the names in the sublinks of r's body and of the
+// bodies pulled up into it, which are read above the joins like those of the
+// statement (outputColumnNames).
+func collectPulledSublinkNames(r *pulledDerivedRel, dst map[string]bool) bool {
+	if r.body == nil {
+		return true
+	}
+	names := map[string]bool{}
+	if !collectSublinkOuterNames(r.body.Where, names) {
+		return false
+	}
+	for _, t := range r.body.Targets {
+		if !collectSublinkOuterNames(t.Expr, names) {
+			return false
+		}
+	}
+	for _, it := range r.body.FromExprs {
+		for _, jn := range it.Joins {
+			if !collectSublinkOuterNames(jn.On, names) {
+				return false
+			}
+		}
+	}
+	maps.Copy(dst, names)
+	for _, in := range r.inner {
+		if len(names) > 0 {
+			addPulledOutputNames(in, dst)
+		}
+		if !collectPulledSublinkNames(in, dst) {
+			return false
+		}
+	}
+	return true
 }
 
 // collectPulledColumnNames collects the names of r's body and of the bodies

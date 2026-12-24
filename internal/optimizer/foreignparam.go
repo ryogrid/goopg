@@ -332,7 +332,7 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 	}
 	in := joinInputsFor(p, kind, outerPath, innerPath)
 	outerLay := in.lay[:len(in.outer.Output())]
-	bindForeignParams(in.inner, innerPath.Rel, outerLay)
+	bindForeignParams(in.inner, innerPath.Rel, outerLay, 1)
 	return &Join{
 		pos:       in.outer.Pos(),
 		Type:      jt,
@@ -349,13 +349,14 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 // bindForeignParams rewrites the expressions of a parameterized scan that
 // createForeignScanPlan just built. In them the columns of the join search are
 // still the original ones, and those of the relation in LocalQuals are the
-// scan's.
-func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
+// scan's. level is 1, or nestLoopParamLevel for a scan that moveBelowParamLoop
+// still has to see.
+func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout, level int) {
 	scan, ok := n.(*ForeignScan)
 	if f, isFilter := n.(*Filter); isFilter {
 		scan, ok = f.Child.(*ForeignScan)
 		if ok {
-			f.Predicate = bindOuterRow(f.Predicate, len(scan.schema), outerLay)
+			f.Predicate = bindOuterRow(f.Predicate, len(scan.schema), outerLay, level)
 		}
 	}
 	if !ok {
@@ -364,12 +365,12 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 	// FdwExprs are values for the remote server: no column of the relation.
 	exprs := make([]Expr, len(scan.FdwExprs))
 	for i, e := range scan.FdwExprs {
-		exprs[i] = bindOuterRow(e, 0, outerLay)
+		exprs[i] = bindOuterRow(e, 0, outerLay, level)
 	}
 	scan.FdwExprs = exprs
 	recheck := make([]Expr, len(scan.recheck))
 	for i, e := range scan.recheck {
-		recheck[i] = bindOuterRow(e, len(scan.schema), outerLay)
+		recheck[i] = bindOuterRow(e, len(scan.schema), outerLay, level)
 	}
 	scan.recheck = recheck
 }
@@ -377,9 +378,12 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 // bindOuterRow makes the columns from index own on, which are own more than
 // their coordinate in the join search, references to the outer row, and moves
 // the outer references that are there already one level out.
-func bindOuterRow(e Expr, own int, outerLay outputLayout) Expr {
+func bindOuterRow(e Expr, own int, outerLay outputLayout, level int) Expr {
 	index := outerLay.bindingIndex()
-	out, ok := raiseOuterRefs(e)
+	out, ok := e, true
+	if level == 1 {
+		out, ok = raiseOuterRefs(e)
+	}
 	if ok {
 		out, ok = cloneExprRefs(out, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			cr, isCol := n.(*ColumnRef)
@@ -390,7 +394,7 @@ func bindOuterRow(e Expr, own int, outerLay outputLayout) Expr {
 			if !found {
 				panic(fmt.Sprintf("createPlan: column %s is not in the outer row of a foreign scan", cr.Name))
 			}
-			return &OuterColumnRef{pos: cr.Pos(), Level: 1, Index: at,
+			return &OuterColumnRef{pos: cr.Pos(), Level: level, Index: at,
 				Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 		}})
 	}

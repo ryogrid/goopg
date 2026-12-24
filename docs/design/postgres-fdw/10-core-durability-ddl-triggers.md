@@ -507,6 +507,39 @@ does not wait. If the table is locked, it is tried again after
 `wal_retrieve_retry_interval`; the retry waits for the lock, visibly, before it stops the
 apply worker. `lock_timeout` does not apply to that wait.
 
+## 20. Roles by OID
+
+Owners, privileges, default privileges, policies, user mappings and memberships have the
+OID of the role in memory, as the catalogs on disk do; a name is looked up when a
+statement has one and printed when it is asked for. ALTER ROLE ... RENAME therefore
+changes nothing but the role. An open session keeps names, which are what its settings
+hold, together with the OIDs they stood for (`connTxState.roleOIDs`), and follows a rename
+before its next message: it never becomes a new role of the old name.
+
+Privileges are kept by database, object and column (`catalog.ACLKey`). Each database has
+its own for the built-in functions and the schema public; older versions had one for all
+databases, and after the upgrade each database has what is in its own pg_proc and
+pg_namespace.
+
+CREATE, ALTER and DROP ROLE run in the transaction of the statement, and so does the
+password in the login store.
+
+**Older directories.** In older versions the tables of a renamed role went to the
+bootstrap superuser at the next change of their pg_class row or at a restart, and GRANT
+and REVOKE after the rename dropped the entries of the role from the object. What the
+files no longer have cannot be found again. Where a role was ever renamed: look for
+relations that `postgres` should not own and give them back with ALTER TABLE ... OWNER TO,
+
+    SELECT oid::regclass, relkind FROM pg_class WHERE relowner = 10 AND oid >= 16384;
+
+and for entries without a grantor or with a number for a name,
+
+    SELECT oid::regclass, relacl FROM pg_class
+      WHERE relacl::text ~ '/[,}]' OR relacl::text ~ '[{,/"][0-9]+[=,}"/]';
+
+there REVOKE ALL and GRANT again; then repeat the grants to the role itself. The ACLs of
+functions and types are right.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

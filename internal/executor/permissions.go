@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -159,25 +160,45 @@ func checkLockTable(ctx *Context, tbl *catalog.Table, mode lmgr.Mode) error {
 
 // relPermitted is ExecCheckOneRelPerms.
 func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
-	role := ctx.NonSuperuserRole
-	if p.RoleSet {
-		role = p.Role
-	}
 	im, ok := underlyingInMemory(ctx.Catalog)
-	if role == "" || !ok {
+	if !ok || !p.RoleSet && ctx.NonSuperuserRole == "" {
 		return true
 	}
-	oid, known := im.RoleOID(role)
-	if known && im.IsSuperuser(oid) {
+	oid := selectPrivilegeCheckRole(ctx, p.RoleSet, p.Role)
+	const letters = "arwd"
+	compute := func() uint64 {
+		if im.IsSuperuser(oid) {
+			return ^uint64(0)
+		}
+		held, obj := uint64(0), relationACLObject(im, p.Table, p.Table.OID)
+		for i := range len(letters) {
+			if aclAnyHeld(im, oid, obj, []privWant{{letter: letters[i]}}) {
+				held |= 1 << i
+			}
+		}
+		return held
+	}
+	var rights uint64
+	if p.Table.OID == 0 {
+		rights = compute()
+	} else {
+		rights = im.Rights(catalog.RightsKey{Role: oid, Rel: p.Table.OID, DB: p.Table.DBOid, Owner: p.Table.OwnerOID()}, compute)
+	}
+	if rights == ^uint64(0) {
 		return true
 	}
 	if p.Table.Virtual && p.Table.View == nil && !p.Table.IsSequence && !p.Insert && !p.Update && !p.Delete && !isPublicRevokedCatalog(p.Table) {
 		return true // a system view, which initdb lets everyone read
 	}
-	obj := relationACLObject(im, p.Table, p.Table.OID)
-	column := func(want []privWant, i int) bool {
-		return known && aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table.OID, int16(p.Table.Columns[i].Ordinal+1)), want)
+	var obj aclObject
+	known := false
+	attribute := func(want []privWant, attNum int16) bool {
+		if !known {
+			obj, known = relationACLObject(im, p.Table, p.Table.OID), true
+		}
+		return aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, attNum), want)
 	}
+	column := func(want []privWant, i int) bool { return attribute(want, int16(p.Table.Columns[i].Ordinal+1)) }
 	// all of cols, or any column at all if the statement names none
 	columns := func(want []privWant, cols []int, every bool) bool {
 		if len(cols) == 0 || every {
@@ -195,13 +216,20 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 		}
 		return true
 	}
-	relation := func(letter byte) bool { return known && aclAnyHeld(im, oid, obj, []privWant{{letter: letter}}) }
+	relation := func(letter byte) bool { return rights>>strings.IndexByte(letters, letter)&1 != 0 }
 	if p.Delete && !relation('d') {
 		return false
 	}
-	if p.Select && !relation('r') &&
-		(p.SystemColumn || !columns([]privWant{{letter: 'r'}}, p.Selected, p.AllColumns)) {
-		return false
+	if p.Select && !relation('r') {
+		sel := []privWant{{letter: 'r'}}
+		for _, name := range p.SystemColumns {
+			if !attribute(sel, systemAttNums[strings.ToLower(name)]) {
+				return false
+			}
+		}
+		if (len(p.Selected) > 0 || p.AllColumns || len(p.SystemColumns) == 0) && !columns(sel, p.Selected, p.AllColumns) {
+			return false
+		}
 	}
 	if p.Insert && !relation('a') && !columns([]privWant{{letter: 'a'}}, p.Inserted, false) {
 		return false

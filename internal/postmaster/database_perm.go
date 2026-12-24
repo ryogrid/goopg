@@ -57,8 +57,12 @@ func (s *Server) checkDatabaseOwner(name, actingRole string) error {
 
 // mayCreateDatabases is have_createdb_privilege.
 func (s *Server) mayCreateDatabases(actingRole string) bool {
-	r := s.rights(roleActor{acting: actingRole})
-	return r == nil || r.super || r.attrs.CreateDB
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return true
+	}
+	r := rightsOf(im, roleActor{acting: actingRole})
+	return r.super || r.attrs.CreateDB
 }
 
 // databaseOwnerRole is get_rolespec_oid for a role token as written.

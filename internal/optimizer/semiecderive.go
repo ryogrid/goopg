@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // M0146-0127 — a semijoin's equalities join the equivalence classes.
 //
@@ -116,6 +120,81 @@ func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*
 		return nil, nil
 	}
 	return derived, out
+}
+
+// semiConstantClasses runs constantClasses again, now with semi, the conditions
+// of semijoins. Those of ANTI joins, and what an outer join can make NULL,
+// belong to no class. inner holds the conjuncts that were taken the first time.
+// It returns all three lists as they are afterwards.
+func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet, scans []Node, outerRefs bool) (all, newInner, newSemi []Expr) {
+	outside := nullable
+	for _, sj := range joinInfo {
+		switch sj.Jointype {
+		case parser.JoinSemi:
+		case parser.JoinFull:
+			outside |= sj.SynLefthand | sj.SynRighthand
+		default:
+			outside |= sj.SynRighthand
+		}
+	}
+	list := slices.Clone(inner)
+	for _, c := range semi {
+		if rs, ok := relidsOfExpr(c, spans); ok && !relsOverlap(rs, outside) {
+			list = append(list, c)
+		} else {
+			newSemi = append(newSemi, c)
+		}
+	}
+	if len(list) == len(inner) || !slices.ContainsFunc(list, func(c Expr) bool { m, _, _ := memberIsFixed(c, outerRefs); return m != nil }) {
+		return conjuncts, inner, semi
+	}
+	for _, c := range constantClasses(list, scans, outerRefs) {
+		all = append(all, c)
+		if slices.Contains(inner, c) {
+			newInner = append(newInner, c)
+		} else {
+			newSemi = append(newSemi, c)
+		}
+	}
+	for _, c := range conjuncts {
+		if !slices.Contains(list, c) {
+			all = append(all, c)
+		}
+	}
+	return all, newInner, newSemi
+}
+
+// reducedPulledEqualities are the equalities, also with constants, that the
+// equivalence classes give for relations of pulled-up sublinks that
+// reduce_unique_semijoins made inner joins of. They are relations as those in
+// FROM, but their conditions come after the closure over WHERE. pulled are the
+// relations of all sublinks; the other arguments are as for
+// semiRHSImpliedEqualities.
+func reducedPulledEqualities(inner, tail []Expr, spans []leafSpan, pulled RelSet, joinInfo []*SpecialJoinInfo, nullable RelSet) []Expr {
+	special := nullable
+	for _, sj := range joinInfo {
+		if sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti {
+			special |= sj.SynRighthand
+		}
+	}
+	reduced := pulled &^ special
+	if reduced == 0 {
+		return nil
+	}
+	plain := func(c Expr) bool {
+		rs, ok := relidsOfExpr(c, spans)
+		return ok && relsOverlap(rs, reduced) && !relsOverlap(rs, special)
+	}
+	all := slices.Clone(inner)
+	for _, c := range tail {
+		if plain(c) {
+			all = append(all, c)
+		}
+	}
+	if len(all) == len(inner) {
+		return nil
+	}
+	return slices.DeleteFunc(inferTransitiveEqualities(all), func(c Expr) bool { return !plain(c) })
 }
 
 // pathKeepsRels reports whether p's output still carries the columns of rels:

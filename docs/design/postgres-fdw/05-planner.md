@@ -87,8 +87,8 @@ leaf used for local tables is not used.
 - Parameterised paths only with `use_remote_estimate`, as upstream. They are executed by the existing
   `Join{NestedLoop, Lateral}` contract, since `nliInner` accepts index scans only (`createNestLoopForeignPlan`). There is no Memoize above them,
   and none is built for a relation whose own restrictions contain a subquery.
-- goopg plans the body of a view by itself, so conditions on the view would not reach the server. A view that reads only foreign tables is therefore pulled up like a
-  derived table (`foreignViewAsDerivedItem`), its tables being read as the view's owner. Views with `security_barrier`, a subquery or grouping, below an outer join or mixed with local tables stay apart.
+- A view is pulled up like a derived table (`viewAsDerivedItem`), its tables being read as the view's owner, so that conditions on it reach the server, the partitions and
+  the indexes. Views with `security_barrier`, a subquery or grouping, or below an outer join stay apart, planned by themselves.
 
 Rows and layout: base and join `ForeignScan`s return goopg's **full-width binding layout** with
 unfetched columns NULL. Nothing above a pushed join has to be rewritten.
@@ -139,7 +139,7 @@ As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/joi
 In a statement with a locking clause a foreign join carries copies of its relations' rows and a local plan of the same join (06 §7). The latter is `GetExistingLocalJoinPath`: the first
 local path without parameters (`localJoinPath`, `epqplan.go`); without one the join is not pushed down. Locking is handled remotely (§6).
 
-`foreignConstantClasses` treats an equivalence class with a constant as `generate_base_implied_equalities_const` does, for statements with foreign tables: every member is compared with the
+`constantClasses` treats an equivalence class with a constant as `generate_base_implied_equalities_const` does: every member is compared with the
 constant and the join clause goes away. A column of an outer query is such a constant.
 
 ## 5. Upper relations

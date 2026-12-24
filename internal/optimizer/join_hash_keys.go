@@ -51,11 +51,14 @@ type JoinKeyPair struct {
 // extracted core of `splitEqualityForHash` (which keeps its exact former
 // behaviour by stopping at the first pair) so that the single-pair and
 // full-list views can never disagree about what counts as a hash key.
-func forEachEqualityForHash(pred Expr, leftWidth int, cat catalog.Catalog, fn func(l, r Expr) bool) {
+func forEachEqualityForHash(pred Expr, leftWidth int, algo JoinAlgo, cat catalog.Catalog, fn func(l, r Expr) bool) {
 	for _, conjunct := range splitAnd(pred) {
 		bin, ok := conjunct.(*BinaryOp)
 		if !ok || bin.Op != parser.OpEq || exprListHasVolatileBuiltin([]Expr{bin}, cat) {
 			continue // volatile: see dropVolatileKeys
+		}
+		if unusableKey(bin, algo == JoinAlgoHash) {
+			continue
 		}
 		lSide := hashKeyExprSide(bin.Left, leftWidth)
 		rSide := hashKeyExprSide(bin.Right, leftWidth)
@@ -89,7 +92,7 @@ func hashKeyExprSide(e Expr, leftWidth int) joinSide {
 // conjunct order. `splitEqualityForHash` returns only the first.
 func splitAllEqualitiesForHash(pred Expr, leftWidth int, cat catalog.Catalog) []JoinKeyPair {
 	var pairs []JoinKeyPair
-	forEachEqualityForHash(pred, leftWidth, cat, func(l, r Expr) bool {
+	forEachEqualityForHash(pred, leftWidth, JoinAlgoHash, cat, func(l, r Expr) bool {
 		pairs = append(pairs, JoinKeyPair{Left: l, Right: r})
 		return true
 	})
@@ -219,7 +222,7 @@ func fillOneJoinHashKeys(j *Join, cat catalog.Catalog) {
 	}
 	pairs := []JoinKeyPair{{Left: j.LeftKey, Right: j.RightKey}}
 	leftWidth := len(j.Left.Output())
-	forEachEqualityForHash(j.Predicate, leftWidth, cat, func(l, r Expr) bool {
+	forEachEqualityForHash(j.Predicate, leftWidth, j.Algo, cat, func(l, r Expr) bool {
 		for _, have := range pairs {
 			if exprEqual(have.Left, l) && exprEqual(have.Right, r) {
 				return true

@@ -183,7 +183,7 @@ func applyDefaultACL(ctx *Context, t aclTarget, objType byte, nsp uint32) error 
 	if err != nil || !ok {
 		return err
 	}
-	t.store(ctx, im, items)
+	im.SetObjectACL(t.key(ctx), items)
 	return nil
 }
 

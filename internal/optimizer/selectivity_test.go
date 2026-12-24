@@ -374,14 +374,25 @@ func TestVarEqNonConstSplitsByNDistinct(t *testing.T) {
 	})
 	ca := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
 	cb := &ColumnRef{Index: 1, Name: "b", Type: catalog.Type{Name: "int4"}}
-	// (1 - 0.1) / 100 = 0.009, resolved against the LEFT column.
-	got := clauseSelectivity(&BinaryOp{Op: parser.OpEq, Left: ca, Right: cb}, &SeqScan{Table: tbl})
+	// (1 - 0.1) / 100 = 0.009.
+	param := &BinaryOp{Op: parser.OpEq, Left: ca, Right: &ParamRef{Number: 1}}
+	got := clauseSelectivity(param, &SeqScan{Table: tbl})
 	if math.Abs(got-0.009) > 1e-9 {
-		t.Errorf("col=col selectivity = %v, want 0.009", got)
+		t.Errorf("col=param selectivity = %v, want 0.009", got)
 	}
-	est := clauseSelectivityWithSource(&BinaryOp{Op: parser.OpEq, Left: ca, Right: cb}, &SeqScan{Table: tbl})
+	est := clauseSelectivityWithSource(param, &SeqScan{Table: tbl})
 	if !est.reliable || math.Abs(est.value-0.009) > 1e-9 {
-		t.Errorf("WithSource col=col = %+v, want {0.009 true}", est)
+		t.Errorf("WithSource col=param = %+v, want {0.009 true}", est)
+	}
+	// Between columns of one relation eqsel knows nothing.
+	for _, right := range []Expr{cb, &BinaryOp{Op: parser.OpAdd, Left: cb, Right: &IntegerConst{Value: 1}}} {
+		own := &BinaryOp{Op: parser.OpEq, Left: ca, Right: right}
+		if got := clauseSelectivity(own, &SeqScan{Table: tbl}); got != defaultEqSelectivity {
+			t.Errorf("selectivity within a relation = %v, want %v", got, defaultEqSelectivity)
+		}
+		if est := clauseSelectivityWithSource(own, &SeqScan{Table: tbl}); est.reliable || est.value != defaultEqSelectivity {
+			t.Errorf("WithSource within a relation = %+v", est)
+		}
 	}
 }
 
@@ -396,9 +407,8 @@ func TestVarEqNonConstCappedByMCV(t *testing.T) {
 		},
 	}, []catalog.Column{{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0}})
 	ca := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
-	cb := &ColumnRef{Index: 0, Name: "a", Type: catalog.Type{Name: "int4"}}
-	if got := clauseSelectivity(&BinaryOp{Op: parser.OpEq, Left: ca, Right: cb}, &SeqScan{Table: tbl}); math.Abs(got-0.4) > 1e-9 {
-		t.Errorf("MCV-capped col=col = %v, want 0.4", got)
+	if got := clauseSelectivity(&BinaryOp{Op: parser.OpEq, Left: ca, Right: &ParamRef{Number: 1}}, &SeqScan{Table: tbl}); math.Abs(got-0.4) > 1e-9 {
+		t.Errorf("MCV-capped col=param = %v, want 0.4", got)
 	}
 }
 

@@ -54,7 +54,7 @@ type ForeignScan struct {
 	LockParentOID         uint32
 	SkipIfVanished        bool
 	InheritParentOID      uint32
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
 	// none of its columns.
@@ -217,7 +217,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	restoreUsage := ignoreSchemaUsage(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
-		st.viewOwner, st.viewOwnerSet = "", false
+		st.viewOwner, st.viewOwnerSet = 0, false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
@@ -261,11 +261,11 @@ func (b *rangeBinding) storedColumn(i int) *catalog.Column {
 	return &b.relation().Columns[i]
 }
 
-// foreignViewAsDerivedItem returns `it` as the subquery the rewriter makes of a
-// view reference, if the view only reads foreign tables and can be pulled up.
-// The statement's conditions then reach the remote query, and it fetches only
-// the columns that are used. Other views are planned on their own.
-func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
+// viewAsDerivedItem returns `it` as the subquery the rewriter makes of a view
+// reference, if the view can be pulled up. The statement's conditions then reach
+// the scans, the partitions and the remote queries of its tables, and a foreign
+// scan fetches only the columns that are used.
+func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
 	rv := it.Base
 	if cat == nil || !pullupPlainRelation(parser.RangeVar{Name: rv.Name, Subquery: rv.Subquery, TableFunc: rv.TableFunc,
 		TableSample: rv.TableSample, Lateral: rv.Lateral, GroupedJoinUnaliased: rv.GroupedJoinUnaliased}) || len(it.Joins) > 0 {
@@ -277,22 +277,23 @@ func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.F
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	// The conditions of a security barrier come first, whatever their cost.
 	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
-		len(rv.Columns) > len(view.Columns) {
+		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
-	foreign := func(b parser.RangeVar) bool {
+	cat = ViewCatalog(cat, view)
+	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
 			return false
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: b.Schema, Name: b.Name})
-		return ok && t != nil && t.ForeignServerName != ""
+		return ok && t != nil && (!t.Virtual || t.View != nil) && t.UnreadableRule == ""
 	}
 	for _, f := range view.View.FromExprs {
-		if !foreign(f.Base) {
+		if !known(f.Base) {
 			return it, nil, false
 		}
 		for _, j := range f.Joins {
-			if !foreign(j.Right) {
+			if !known(j.Right) {
 				return it, nil, false
 			}
 		}

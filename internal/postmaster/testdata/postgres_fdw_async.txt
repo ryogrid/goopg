@@ -487,13 +487,13 @@ INSERT INTO result_tbl SELECT * FROM async_pt WHERE leq(b, 505)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
   s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -517,8 +517,8 @@ INSERT INTO result_tbl SELECT a, b, 'AAA' || c FROM async_pt WHERE leq(b, 505)
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -535,13 +535,12 @@ SELECT count(*), sum(a), min(c) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
+  (3 times)
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -551,9 +550,9 @@ SELECT count(*), sum(a) FROM async_pt WHERE b % 7 < 3 AND leq(b % 2, 1)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.base_tbl1 WHERE (((b % 7) < 3))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b FROM public.base_tbl2 WHERE (((b % 7) < 3))
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -568,8 +567,8 @@ SELECT * FROM async_pt
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -583,8 +582,8 @@ SELECT count(*) FROM async_pt
   s1: DECLARE c1 CURSOR FOR SELECT NULL FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT NULL FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -861,11 +860,11 @@ INSERT INTO result_tbl SELECT * FROM async_pt WHERE leq(b, 505)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl3
@@ -888,10 +887,10 @@ SELECT count(*), sum(a) FROM async_pt
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s2: DECLARE c3 CURSOR FOR SELECT a FROM public.base_tbl3
   s2: FETCH 100 FROM c3
@@ -989,8 +988,8 @@ SELECT count(*), sum(a) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -1058,8 +1057,8 @@ INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
@@ -1096,12 +1095,82 @@ INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AN
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE (((b % 100) = 0))
   s1: FETCH 100 FROM c1
   s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
   s1: FETCH 100 FROM c2
   s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
   s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c3
+  s1: CLOSE c2
+  s2: CLOSE c3
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c2
+  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
+  s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
   s2: FETCH 100 FROM c3
   s1: CLOSE c2
   s2: CLOSE c3
@@ -1110,89 +1179,19 @@ INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AN
   s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
   s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c3
   s2: FETCH 100 FROM c3
   s1: CLOSE c2
   s2: CLOSE c3
   s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
   s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
   s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
-  s2: FETCH 100 FROM c3
-  s1: CLOSE c2
-  s2: CLOSE c3
-  s1: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c2
-  s2: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c3
   s1: FETCH 100 FROM c2
   s2: FETCH 100 FROM c3
   s2: FETCH 100 FROM c3
-  s1: FETCH 100 FROM c2
   s1: CLOSE c1
   s1: CLOSE c2
   s2: CLOSE c3
@@ -1210,6 +1209,224 @@ SELECT * FROM join_tbl ORDER BY a1
   = 1800|800|0800|1800|800|0800
   = 1900|900|0900|1900|900|0900
 DELETE FROM join_tbl
+# the inner side is read again for each outer row
+SET enable_mergejoin TO false
+SET enable_material TO false
+CREATE SEQUENCE sq
+CREATE TABLE outer_tbl (x int)
+INSERT INTO outer_tbl VALUES (1), (2), (3)
+SELECT x, count(n), count(DISTINCT n), sum(b), max(c) FROM outer_tbl LEFT JOIN (SELECT a, b, c, nextval('sq') n FROM async_pt WHERE b < 10) s ON a > x GROUP BY x ORDER BY x
+  = 1|6|6|15|0005
+  = 2|6|6|15|0005
+  = 3|6|6|15|0005
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((b < 10))
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+SELECT last_value FROM sq
+  = 18
+\plan SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7
+  = Nested Loop Left Join
+  =   Join Filter: ((async_pt.b + outer_tbl.x) = 7)
+  =   ->  Seq Scan on public.outer_tbl
+  =   ->  Append
+  =         ->  Async Foreign Scan on public.async_p1 async_pt_1
+  =               Remote SQL: SELECT a, b, c FROM public.base_tbl1
+  =         ->  Async Foreign Scan on public.async_p2 async_pt_2
+  =               Remote SQL: SELECT a, b, c FROM public.base_tbl2
+  =         ->  Seq Scan on public.async_p3 async_pt_3
+SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7 ORDER BY x, a
+  = 1|NULL|NULL|NULL
+  = 2|1005|5|0005
+  = 2|2005|5|0005
+  = 2|3005|5|0005
+  = 3|NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+\plan SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+  = Nested Loop Left Join
+  =   Join Filter: ((async_p1.b + outer_tbl.x) = 7)
+  =   ->  Seq Scan on public.outer_tbl
+  =   ->  Foreign Scan on public.async_p1
+  =         Remote SQL: SELECT a, b, c FROM public.base_tbl1
+SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7 ORDER BY x, a
+  = 1|NULL|NULL|NULL
+  = 2|1005|5|0005
+  = 3|NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x FROM outer_tbl WHERE NOT EXISTS (SELECT 1 FROM async_p1 WHERE a + b < x + 1000 AND b < 900)
+  = Nested Loop Anti Join
+  =   Join Filter: ((async_p1.a + async_p1.b) < (outer_tbl.x + 1000))
+  =   ->  Seq Scan on public.outer_tbl
+  =   ->  Foreign Scan on public.async_p1
+  =         Remote SQL: SELECT a, b FROM public.base_tbl1 WHERE ((b < 900))
+SELECT x FROM outer_tbl WHERE NOT EXISTS (SELECT 1 FROM async_p1 WHERE a + b < x + 1000 AND b < 900)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.base_tbl1 WHERE ((b < 900))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM async_pt RIGHT JOIN outer_tbl ON b + x = 7 WHERE x < 3 ORDER BY x, a
+  = NULL|NULL|NULL|1
+  = 1005|5|0005|2
+  = 2005|5|0005|2
+  = 3005|5|0005|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7
+  = Nested Loop Left Join (actual rows=5.00 loops=1)
+  =   Join Filter: ((async_pt.b + outer_tbl.x) = 7)
+  =   Rows Removed by Join Filter: 1797
+  =   ->  Seq Scan on outer_tbl (actual rows=3.00 loops=1)
+  =   ->  Append (actual rows=600.00 loops=3)
+  =         ->  Async Foreign Scan on async_p1 async_pt_1 (actual rows=200.00 loops=3)
+  =         ->  Async Foreign Scan on async_p2 async_pt_2 (actual rows=200.00 loops=3)
+  =         ->  Seq Scan on async_p3 async_pt_3 (actual rows=200.00 loops=3)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+  = Nested Loop Left Join (actual rows=3.00 loops=1)
+  =   Join Filter: ((async_p1.b + outer_tbl.x) = 7)
+  =   Rows Removed by Join Filter: 599
+  =   ->  Seq Scan on outer_tbl (actual rows=3.00 loops=1)
+  =   ->  Foreign Scan on async_p1 (actual rows=200.00 loops=3)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET enable_material
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+  = Nested Loop Left Join (actual rows=3.00 loops=1)
+  =   Join Filter: ((async_p1.b + outer_tbl.x) = 7)
+  =   Rows Removed by Join Filter: 599
+  =   ->  Seq Scan on outer_tbl (actual rows=3.00 loops=1)
+  =   ->  Materialize (actual rows=200.00 loops=3)
+  =         Storage: Memory  Maximum Storage: 26kB
+  =         ->  Foreign Scan on async_p1 (actual rows=200.00 loops=1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TABLE outer_tbl
+DROP SEQUENCE sq
+RESET enable_mergejoin
 RESET enable_hashjoin
 # pruning
 \plan SELECT * FROM async_pt WHERE a < 3000
@@ -1237,13 +1454,13 @@ EXECUTE async_pt_query (3000, 505)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((a < $1::integer)) [$1 = '3000']
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2 WHERE ((a < $1::integer)) [$1 = '3000']
+  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -1358,9 +1575,9 @@ INSERT INTO result_tbl (SELECT a, b, 'AAA' || c FROM async_p1 ORDER BY a LIMIT 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 ORDER BY a ASC NULLS LAST LIMIT 10::bigint
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -1636,17 +1853,18 @@ SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.
   s1: DECLARE c1 CURSOR FOR SELECT b FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT b FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: DECLARE c3 CURSOR FOR SELECT b FROM public.base_tbl1 ORDER BY b ASC NULLS LAST
   s1: FETCH 100 FROM c3
-  (3 times)
+  s1: FETCH 100 FROM c3
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c3
   s2: DECLARE c4 CURSOR FOR SELECT b FROM public.base_tbl2 ORDER BY b ASC NULLS LAST
   s2: FETCH 100 FROM c4
   (3 times)
-  s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s2: CLOSE c2
   s1: CLOSE c3
@@ -1717,8 +1935,8 @@ SELECT count(*), sum(a) FROM inh_ft
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -1759,8 +1977,8 @@ SELECT * FROM async_pt t1, async_p2 t2 WHERE t1.a = t2.a AND leq(t1.b, 505)
   (3 times)
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
   s2: CLOSE c3
@@ -1790,10 +2008,10 @@ SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt W
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 3000))
-  s1: FETCH 100 FROM c3
   s2: DECLARE c4 CURSOR FOR SELECT a, b, c FROM public.base_tbl2 WHERE ((a < 3000))
-  s2: FETCH 100 FROM c4
+  s1: FETCH 100 FROM c3
   s1: DECLARE c1 CURSOR FOR SELECT NULL FROM public.base_tbl1 WHERE ((a < 3000))
+  s2: FETCH 100 FROM c4
   s1: FETCH 100 FROM c1
   (3 times)
   s2: DECLARE c2 CURSOR FOR SELECT NULL FROM public.base_tbl2 WHERE ((a < 3000))
@@ -1827,8 +2045,8 @@ SELECT count(*) FROM (SELECT * FROM async_pt t1 WHERE leq(t1.b, 505) LIMIT 1) x
   s1: DECLARE c1 CURSOR FOR SELECT b FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT b FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
   s1: CLOSE c1
+  s2: FETCH 100 FROM c2
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
   s1: COMMIT TRANSACTION
@@ -1970,9 +2188,9 @@ INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * F
   s1: DECLARE c3 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 1010))
   s1: FETCH 100 FROM c3
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
-  s2: FETCH 100 FROM c2
   s1: INSERT INTO public.base_tbl4(a, b, c) VALUES ($1, $2, $3) [$1 = '3000', $2 = '0', $3 = '0000']
   s1: INSERT INTO public.base_tbl4(a, b, c) VALUES ($1, $2, $3) [$1 = '3005', $2 = '5', $3 = '0005']
+  s2: FETCH 100 FROM c2
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((b < 10))
   s1: FETCH 100 FROM c1
   s1: INSERT INTO public.base_tbl4(a, b, c) VALUES ($1, $2, $3) [$1 = '2000', $2 = '0', $3 = '0000']
@@ -2016,12 +2234,12 @@ WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *) INSERT INTO join_tbl SE
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
-  s1: UPDATE public.base_tbl3 SET c = (c || c) RETURNING a, b, c
   s1: FETCH 100 FROM c1
+  s1: UPDATE public.base_tbl3 SET c = (c || c) RETURNING a, b, c
   s2: FETCH 100 FROM c2
+  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
@@ -2063,13 +2281,11 @@ SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.laterr
-  s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  (3 times)
   s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s2: ABORT TRANSACTION
   s1: ABORT TRANSACTION
 \ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x
@@ -2078,14 +2294,11 @@ SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.laterr
   s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s2: ABORT TRANSACTION
+  s1: FETCH 100 FROM c1
   s1: ABORT TRANSACTION
 SELECT a FROM (SELECT a FROM laterr UNION ALL SELECT a FROM laterr WHERE b > 400) x LIMIT 101
   = 0
@@ -2121,11 +2334,10 @@ SELECT count(*), sum(a) FROM async_pt
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -2166,11 +2378,10 @@ SELECT count(*) FROM async_pt
   s1: DECLARE c5 CURSOR FOR SELECT NULL FROM public.base_tbl1
   s1: FETCH 100 FROM c5
   s2: DECLARE c6 CURSOR FOR SELECT NULL FROM public.base_tbl2
-  s2: FETCH 100 FROM c6
+  s1: FETCH 100 FROM c5
   s1: FETCH 100 FROM c5
   s2: FETCH 100 FROM c6
-  s1: FETCH 100 FROM c5
-  s2: FETCH 100 FROM c6
+  (3 times)
   s1: CLOSE c5
   s2: CLOSE c6
 COMMIT
@@ -2305,9 +2516,9 @@ DO $$ BEGIN PERFORM 1 / (b - 5) FROM async_pt; EXCEPTION WHEN division_by_zero T
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: SAVEPOINT s2
   s1: DECLARE c1 CURSOR FOR SELECT b FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT b FROM public.base_tbl2
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s2: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
   s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
   s2: COMMIT TRANSACTION
@@ -2317,13 +2528,11 @@ SELECT count(*), sum(a) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
   s2: FETCH 100 FROM c2
+  (3 times)
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -2333,8 +2542,8 @@ SELECT count(*), sum(a) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1 WHERE ((a < 2100))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2 WHERE ((a < 2100))
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
@@ -2348,9 +2557,9 @@ CREATE FOREIGN TABLE sleeper (a int, b int, c text) SERVER s2 OPTIONS (table_nam
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 0))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.sleeper
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s2: ABORT TRANSACTION
   s1: ABORT TRANSACTION
 SET statement_timeout TO '300ms'
@@ -2359,8 +2568,8 @@ SELECT * FROM async_p1 WHERE a < 0 UNION ALL SELECT * FROM sleeper
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 0))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.sleeper
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s2: ABORT TRANSACTION
   s1: ABORT TRANSACTION
@@ -2370,8 +2579,8 @@ SELECT count(*), sum(a) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
@@ -2398,11 +2607,10 @@ SELECT count(*), sum(a) FROM async_pt
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
-  s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -2415,8 +2623,8 @@ SELECT a FROM async_p1 UNION ALL SELECT a FROM nap LIMIT 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
@@ -2442,8 +2650,8 @@ SELECT a FROM async_p1 UNION ALL SELECT a FROM naperr LIMIT 1
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
   s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.naperr
-  s2: FETCH 100 FROM c2
   s1: CLOSE c1
+  s2: FETCH 100 FROM c2
   s2: ABORT TRANSACTION
   s1: ABORT TRANSACTION
 \ext SELECT a FROM async_p1 UNION ALL SELECT a FROM naperr LIMIT 1
@@ -2452,9 +2660,9 @@ SELECT a FROM async_p1 UNION ALL SELECT a FROM naperr LIMIT 1
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.naperr
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s2: ABORT TRANSACTION
   s1: ABORT TRANSACTION
@@ -2464,16 +2672,16 @@ SELECT l.x, (SELECT f.a + l.x FROM (SELECT a FROM async_p1 WHERE b >= l.x UNION 
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1 WHERE ((b >= $1::integer)) [$1 = '5']
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap WHERE ((b < $1::integer)) [$1 = '5']
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1 WHERE ((b >= $1::integer)) [$1 = '10']
   s1: FETCH 100 FROM c1
   s2: CLOSE c2
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap WHERE ((b < $1::integer)) [$1 = '10']
-  s2: FETCH 100 FROM c2
   s1: CLOSE c1
+  s2: FETCH 100 FROM c2
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
   s1: COMMIT TRANSACTION
@@ -2483,8 +2691,8 @@ SELECT l.x, (SELECT f.a + l.x FROM (SELECT a FROM async_p1 UNION ALL SELECT a FR
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap
   s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2
@@ -2583,8 +2791,8 @@ DECLARE c CURSOR FOR SELECT a FROM async_p1 WHERE b < 10 UNION ALL SELECT a FROM
 \fetch FETCH 1 FROM c
   = 1000
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1 WHERE ((b < 10))
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.nap
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
 ROLLBACK
   s2: ABORT TRANSACTION
@@ -2676,13 +2884,11 @@ SELECT count(*), sum(a) FROM async_pt
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a FROM public.base_tbl2
   s2: FETCH 100 FROM c2
+  (3 times)
   s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
-  s1: FETCH 100 FROM c1
-  s2: FETCH 100 FROM c2
+  (3 times)
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -2752,15 +2958,15 @@ UPDATE async_pt SET c = 'x' WHERE leq(b, 505)
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c, ctid FROM public.base_tbl1 FOR UPDATE
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c, ctid FROM public.base_tbl2 FOR UPDATE
   s2: FETCH 100 FROM c2
   s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
-  s1: UPDATE public.base_tbl1 SET c = $2 WHERE ctid = $1 [$1 = '(0,102)', $2 = 'x']
   s2: UPDATE public.base_tbl2 SET c = $2 WHERE ctid = $1 [$1 = '(0,102)', $2 = 'x']
-  s1: DEALLOCATE pgsql_fdw_prep_9
-  s2: DEALLOCATE pgsql_fdw_prep_10
+  s1: UPDATE public.base_tbl1 SET c = $2 WHERE ctid = $1 [$1 = '(0,102)', $2 = 'x']
+  s1: DEALLOCATE pgsql_fdw_prep_10
+  s2: DEALLOCATE pgsql_fdw_prep_9
   s1: CLOSE c1
   s2: CLOSE c2
   s2: COMMIT TRANSACTION
@@ -2794,9 +3000,9 @@ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
   s2: FETCH 100 FROM c2
+  s1: FETCH 100 FROM c1
   s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
@@ -2820,8 +3026,8 @@ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM public.base_tbl1
-  s1: FETCH 100 FROM c1
   s2: DECLARE c2 CURSOR FOR SELECT a, b, c FROM public.base_tbl2
+  s1: FETCH 100 FROM c1
   s2: FETCH 100 FROM c2
   s1: CLOSE c1
   s2: CLOSE c2

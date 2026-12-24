@@ -447,6 +447,8 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 			return baseColumnRef{}, false
 		}
 		return resolveBaseColumn(idx, x.Child)
+	case *SetOp:
+		return inheritedColumn(x, idx)
 	}
 	return baseColumnRef{}, false
 }

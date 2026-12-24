@@ -33,12 +33,9 @@ import (
 // outer join must stay where it is.
 //
 // Admission is a fail-closed whitelist (isPseudoconstantConjunct): at least one
-// uncorrelated sublink or non-volatile function call, and otherwise only
-// constants and pure operators.
-// References to an enclosing query level are excluded as well. PG treats them
-// as Params and re-evaluates the gate on rescan, and goopg's Result evaluates
-// its one-time filter at Open, so excluding them is the conservative choice
-// (ledgered with M0145-0008o).
+// uncorrelated sublink, non-volatile function call or reference to an enclosing
+// query level, and otherwise only constants and pure operators. A subquery that
+// reads the outer row is opened again for the next one, and with it the gate.
 func gatePseudoconstantQuals(node Node, cat catalog.Catalog) Node {
 	if node == nil {
 		return node
@@ -110,12 +107,11 @@ func liftPseudoconstantConjuncts(n Node, cat catalog.Catalog, gates *[]Expr) Nod
 
 // isPseudoconstantConjunct reports whether c is PG's pseudoconstant
 // (is_pseudo_constant_clause: no Vars of the current level, no volatile
-// functions) in the shape this pass admits: it contains at least one sublink
-// or function call, every sublink is uncorrelated (sublinkIsUncorrelated,
+// functions) in the shape this pass admits: it contains at least one sublink,
+// function call or outer reference, every sublink is uncorrelated (sublinkIsUncorrelated,
 // binder-aware), no function is volatile (exprListHasVolatileBuiltin), and
 // every other node is a constant or a pure operator from a known set. Any
-// other node kind (a column, an outer-level reference, CTID, a whole-row
-// reference, an unrecognised expression) makes it not pseudoconstant.
+// other node kind (a column, CTID, a whole-row reference, an unrecognised expression) makes it not pseudoconstant.
 //
 // A conjunct of constants and operators alone is left alone: PG's
 // eval_const_expressions folds it, and a constant FALSE/NULL WHERE makes the
@@ -124,7 +120,7 @@ func liftPseudoconstantConjuncts(n Node, cat catalog.Catalog, gates *[]Expr) Nod
 // now()` (the 0007f pull-up's substituted join clause), `CURRENT_USER = …`
 // and the like gate the scope as PG's do.
 func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
-	sublinks, funcs := 0, 0
+	parts := 0
 	ok := true
 	// scopeIgnore visits every same-scope slot, a sublink's operand included,
 	// and does not descend into the sublink bodies, whose correlation is
@@ -133,17 +129,17 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 	walked := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(e Expr) bool {
 		switch x := e.(type) {
 		case *ExistsExpr:
-			sublinks++
+			parts++
 			if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
 		case *SubqueryExpr:
-			sublinks++
+			parts++
 			if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
 		case *InExpr:
-			sublinks++
+			parts++
 			if x.Plan == nil || !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
@@ -151,7 +147,9 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 			if x.Star {
 				ok = false
 			}
-			funcs++
+			parts++
+		case *OuterColumnRef:
+			parts++
 		case *BinaryOp, *UnaryOp, *BooleanConst, *IntegerConst, *NumericConst,
 			*StringConst, *NullConst, *TypedStringLit, *IntervalLit, *CastExpr, *IsNullExpr, *IsBoolExpr:
 		default:
@@ -159,7 +157,7 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 		}
 		return ok
 	}})
-	if !walked || !ok || sublinks+funcs == 0 {
+	if !walked || !ok || parts == 0 {
 		return false
 	}
 	return !exprListHasVolatileBuiltin([]Expr{c}, cat)
@@ -213,5 +211,70 @@ func hasConstantFalseConjunct(n Node) bool {
 			}
 		}
 		n = f.Child
+	}
+}
+
+// gateAppendMembers puts the one-time filter of an Append into its members: the
+// condition belongs to the relation, and every child has a copy of it
+// (apply_child_basequals, create_gating_plan). A subquery that was not pulled up
+// keeps it above. This comes last, so that few passes have to look through the
+// Results.
+func gateAppendMembers(root Node) Node {
+	seen := map[Node]bool{}
+	var walk func(Node) Node
+	walk = func(n Node) Node {
+		if n == nil || seen[n] {
+			return n
+		}
+		seen[n] = true
+		if gate, ok := n.(*Result); ok && gate.OneTimeFilter != nil && passesColumnsThrough(gate) {
+			below := gate.Child
+			var over *Filter
+			for f, ok := below.(*Filter); ok; f, ok = below.(*Filter) {
+				if b, isConst := f.Predicate.(*BooleanConst); over == nil && !(isConst && b.Value) {
+					over = f
+				}
+				below = f.Child
+			}
+			if so, ok := below.(*SetOp); ok && (isInheritanceAppendRel(so) || so.IsUnionAllAppendRel() || len(so.PartitionwiseParents) > 0) {
+				gateMembers(so, gate.OneTimeFilter)
+				// What the top of a query level carries goes on.
+				if over != nil {
+					n, over.InitPlanCharge = over, mergeCharge(over.InitPlanCharge, gate.InitPlanCharge)
+				} else {
+					n, so.InitPlanCharge = so, mergeCharge(so.InitPlanCharge, gate.InitPlanCharge)
+				}
+				seen[n] = true
+			}
+		}
+		for _, sp := range NodeSubplans(n) {
+			walk(sp)
+		}
+		setPlanChildrenInPlace(n, walk)
+		return n
+	}
+	return walk(root)
+}
+
+func passesColumnsThrough(r *Result) bool {
+	if r.Child == nil || len(r.Targets) != len(r.Child.Output()) {
+		return false
+	}
+	for i, t := range r.Targets {
+		if c, ok := t.(*ColumnRef); !ok || c.Index != i {
+			return false
+		}
+	}
+	return true
+}
+
+func gateMembers(so *SetOp, filter Expr) {
+	for _, side := range []*Node{&so.Left, &so.Right} {
+		if l, ok := (*side).(*SetOp); ok && l.All && l.Op == so.Op {
+			gateMembers(l, filter)
+			continue
+		}
+		out := (*side).Output()
+		*side = &Result{pos: so.pos, Targets: identityResultTargets(out), OneTimeFilter: filter, Child: *side, schema: out}
 	}
 }

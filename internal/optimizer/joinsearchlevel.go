@@ -248,12 +248,8 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = true
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids && !readsNullableSide(sj, s.joinInfoList) &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids &&
 			createUniquePath(rel2, rel2.CheapestTotal, sj, s.cp) != nil {
-			// Not if its clauses read the nullable side of an outer join: that
-			// join could come later, and would take them for ON conditions
-			// where PG has a filter (RINFO_IS_PUSHED_DOWN).
-			//
 			// M0142-0008c-2: for a semijoin, the RHS can be joined to
 			// anything else by unique-ifying it first, then treating the
 			// result as a plain inner join (joinrels.c:445-467). Only
@@ -265,7 +261,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = false
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids && !readsNullableSide(sj, s.joinInfoList) &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids &&
 			createUniquePath(rel1, rel1.CheapestTotal, sj, s.cp) != nil {
 			// Reversed semijoin case (joinrels.c:469-489).
 			if matchSJInfo != nil {
@@ -337,6 +333,9 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 		for _, rel := range s.levelRels(lev) {
 			if len(rel.Pathlist) == 0 {
 				err := fmt.Errorf("join search: joinrel %#08x has no paths", uint32(rel.Relids))
+				if s.isFullJoin(rel) {
+					err = noteFdwError(s.cat, errFullJoinConditions)
+				}
 				s.traceFailed(err)
 				return nil, err
 			}
@@ -363,6 +362,19 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 		s.trace.top = top.Relids
 	}
 	return top, nil
+}
+
+// errFullJoinConditions is raised in the JOIN_FULL case of
+// populate_joinrel_with_paths.
+var errFullJoinConditions = &PlanError{Code: "0A000", Message: "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"}
+
+func (s *searchCtx) isFullJoin(rel *RelOptInfo) bool {
+	for _, sj := range s.joinInfoList {
+		if sj.Jointype == parser.JoinFull && sj.MinLefthand|sj.MinRighthand == rel.Relids {
+			return true
+		}
+	}
+	return false
 }
 
 // traceFailed records why the search gave up, so the emitted block says whether
@@ -573,6 +585,7 @@ func (s *searchCtx) makeRelsByClauselessJoins(old *RelOptInfo, others []*RelOptI
 // Each becomes real work when the pin relaxes; none of them can fire while it
 // holds.
 func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
+	checkInterrupts(s.cp.ctx)
 	if rel1 == nil || rel2 == nil {
 		return nil, fmt.Errorf("join search: nil input rel")
 	}
@@ -611,15 +624,6 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	// nullable side. 03 §3's coverage rule, which is a different predicate
 	// from the connectivity gate above.
 	clauses := s.clauses.buildJoinRelRestrictList(rel1.Relids, rel2.Relids, sjinfo)
-	// M0146-0224: the joinrel that completes every outer join a delayed
-	// WHERE conjunct reads carries it as a pushed-down restriction
-	// (build_joinrel_restrictlist keeps such a clause in the joinrel's
-	// restrictlist; RINFO_IS_PUSHED_DOWN marks it).
-	pushed := len(s.pushedDown) > 0 && joinrelids == s.pushedDownRelids
-	if pushed {
-		clauses = append(append(make([]*restrictInfo, 0, len(clauses)+len(s.pushedDown)), clauses...), s.pushedDown...)
-	}
-
 	joinrel := s.findRel(joinrelids)
 	// Recorded BEFORE the find-or-create branch, so the `created` bit says
 	// which pair of the several spanning this relset was the first to reach it
@@ -638,7 +642,6 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 			rows = 1
 		}
 		joinrel = newRelOptInfo(joinrelids, rows, width)
-		joinrel.pricedPushedDown = pushed
 		joinrel.usefulKeys = s.pathkeyUsefulnessFor(joinrelids)
 		// M0146-0185: canonical pathkeys, only where no special join can
 		// null-extend a class member (the same gate as ecReduce).

@@ -217,7 +217,7 @@ func TestSeamSearchesAnOuterLinkOnANullableSide(t *testing.T) {
 		if !used {
 			t.Fatalf("%q: declined", from)
 		}
-		if f, ok := out.(*Filter); !ok || f.Predicate != pred || residual != nil {
+		if residual != nil || !heldAboveOuterJoin(out, pred) {
 			t.Errorf("%q: %T, residual %v, want a Filter with the WHERE condition above the joins", from, out, residual)
 		}
 		joins := rfjJoins(out)

@@ -50,7 +50,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 	renumberStoredExprs(ctx, tbl, drop+1)
 	im, isIM := underlyingInMemory(ctx.Catalog)
 	if isIM {
-		recordCatalogUndo(ctx, im.RemoveColumnACL(tbl.OID, gone, last))
+		im.RemoveColumnACL(tbl.DBOid, tbl.OID, gone, last)
 		var comments []string
 		for n := gone; n <= last; n++ {
 			c, _ := im.GetComment(catalog.RelationRelationId, tbl.OID, int32(n), dbOid)

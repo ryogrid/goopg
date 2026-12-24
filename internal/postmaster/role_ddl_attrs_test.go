@@ -17,11 +17,11 @@ import (
 
 func TestCreateRoleAttributeOptionsRecorded(t *testing.T) {
 	s := newTestRoleServer()
-	handled, err := s.tryHandleRoleDDL(
+	err := s.runRoleDDL(
 		"CREATE ROLE bob LOGIN CREATEDB CREATEROLE REPLICATION BYPASSRLS CONNECTION LIMIT 5 VALID UNTIL '2030-01-01 00:00:00+00'",
 		"postgres", nil)
-	if !handled || err != nil {
-		t.Fatalf("CREATE ROLE bob: handled=%v err=%v", handled, err)
+	if err != nil {
+		t.Fatalf("CREATE ROLE bob: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	a, ok := im.LookupRoleAttrs("bob")
@@ -41,9 +41,9 @@ func TestCreateRoleAttributeOptionsRecorded(t *testing.T) {
 
 func TestCreateRoleAttributeOptionsDefaultToUnset(t *testing.T) {
 	s := newTestRoleServer()
-	handled, err := s.tryHandleRoleDDL("CREATE ROLE carol LOGIN", "postgres", nil)
-	if !handled || err != nil {
-		t.Fatalf("CREATE ROLE carol: handled=%v err=%v", handled, err)
+	err := s.runRoleDDL("CREATE ROLE carol LOGIN", "postgres", nil)
+	if err != nil {
+		t.Fatalf("CREATE ROLE carol: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	a, ok := im.LookupRoleAttrs("carol")
@@ -65,12 +65,12 @@ func TestCreateRoleAttributeOptionsDefaultToUnset(t *testing.T) {
 
 func TestAlterRoleAttributeOptionsNegateAndOverride(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE dave LOGIN CREATEDB CONNECTION LIMIT 3", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE dave: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE dave LOGIN CREATEDB CONNECTION LIMIT 3", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE dave: %v", err)
 	}
-	handled, err := s.tryHandleRoleDDL("ALTER ROLE dave NOCREATEDB CREATEROLE CONNECTION LIMIT 10 VALID UNTIL 'infinity'", "postgres", nil)
-	if !handled || err != nil {
-		t.Fatalf("ALTER ROLE dave: handled=%v err=%v", handled, err)
+	err := s.runRoleDDL("ALTER ROLE dave NOCREATEDB CREATEROLE CONNECTION LIMIT 10 VALID UNTIL 'infinity'", "postgres", nil)
+	if err != nil {
+		t.Fatalf("ALTER ROLE dave: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	a, ok := im.LookupRoleAttrs("dave")
@@ -103,10 +103,10 @@ func TestAlterRoleAttributeOptionsNegateAndOverride(t *testing.T) {
 // 'f'/'f'/'f'/'f'/'-1'/NULL placeholders.
 func TestPgAuthidVirtualRowsSurfacesNewAttrs(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL(
+	if err := s.runRoleDDL(
 		"CREATE ROLE erin LOGIN CREATEDB REPLICATION CONNECTION LIMIT 7 VALID UNTIL '2031-06-01 00:00:00+00'",
-		"postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE erin: handled=%v err=%v", handled, err)
+		"postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE erin: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	authid, ok := im.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_authid"})

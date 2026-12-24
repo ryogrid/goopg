@@ -49,7 +49,7 @@ type SharedDependency struct {
 
 // SharedDependencies returns the rows of all databases by database, class and
 // object. Aggregates, which goopg does not tell apart by database, count as
-// objects of dbOid, and so do the privileges on schema public.
+// objects of dbOid.
 func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 	routines := c.Routines().List()
 	aggregates := c.ListUserAggregates()
@@ -71,64 +71,44 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 			}
 		}
 	}
-	named := func(privs map[string]map[string]bool, grantors map[string]string) (members []uint32) {
-		for grantee, granted := range privs {
-			if len(granted) == 0 {
-				continue
-			}
-			for _, name := range []string{grantee, grantors[grantee]} {
-				if oid, ok := c.roleOIDLocked(name); ok {
-					members = append(members, oid)
-				}
-			}
-		}
-		return members
-	}
-	object := func(oid uint32) (members []uint32) {
-		exact, ok := c.aclItems[oid]
-		if !ok {
-			return named(c.tableACLs[oid], c.tableACLGrantor[oid])
-		}
-		for _, it := range exact {
-			for _, name := range []string{it.grantee, it.grantor} {
-				if role, found := c.roleOIDLocked(name); found && name != "" {
-					members = append(members, role)
-				}
-			}
-		}
-		return members
-	}
-	owned := func(d SharedDependency, owner uint32) {
-		owner = cmp.Or(owner, BootstrapSuperuserOID)
-		d.Role, d.Type = owner, 'o'
-		add(d)
-		acl(d, owner, object(d.Obj))
-	}
 	items := func(list []ACLItem) (members []uint32) {
 		for _, it := range list {
 			members = append(members, it.Grantee, it.Grantor)
 		}
 		return members
 	}
-
-	columns := map[uint32][]attrACLKey{}
-	for k := range c.attrACLs {
-		columns[k.relOID] = append(columns[k.relOID], k)
+	held := func(d SharedDependency) []uint32 {
+		return items(c.objectACLs[ACLKey{d.DB, d.Obj, int16(d.Sub)}])
 	}
+	owned := func(d SharedDependency, owner uint32) {
+		owner = cmp.Or(owner, BootstrapSuperuserOID)
+		d.Role, d.Type = owner, 'o'
+		add(d)
+		acl(d, owner, held(d))
+	}
+
+	columns := map[ACLKey][]int16{}
+	for k := range c.objectACLs {
+		if k.Col != 0 {
+			columns[ACLKey{DB: k.DB, OID: k.OID}] = append(columns[ACLKey{DB: k.DB, OID: k.OID}], k.Col)
+		}
+	}
+	relations := map[uint32]bool{}
 	for db, n := range c.namespaces {
 		if n == nil {
 			continue
 		}
 		for _, t := range n.tables {
-			if t == nil || t.OID < FirstUserOID {
+			if t == nil {
 				continue
 			}
-			owner, _ := c.roleOIDLocked(t.Owner)
+			relations[t.OID] = true
+			owner := t.OwnerOID()
 			d := SharedDependency{DB: db, Class: shdepClassPgClass, Obj: t.OID}
 			owned(d, owner)
-			for _, k := range columns[t.OID] {
-				d.Sub = int32(k.attNum)
-				acl(d, owner, named(c.attrACLs[k], c.attrACLGrantor[k]))
+			for _, k := range columns[ACLKey{DB: db, OID: t.OID}] {
+				d.Sub = int32(k)
+				acl(d, owner, held(d))
 			}
 			for _, pol := range t.Policies {
 				for _, role := range pol.Roles {
@@ -145,9 +125,7 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 				continue
 			}
 			add(d)
-			if db == dbOid { // the databases share one ACL of it
-				acl(d, d.Role, object(oid))
-			}
+			acl(d, d.Role, held(d))
 		}
 	}
 	inDB := func(class, db, oid, owner uint32) {
@@ -159,9 +137,9 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 	for _, a := range aggregates {
 		inDB(shdepClassPgProc, dbOid, a.OID, a.Owner)
 	}
-	for oid := range c.tableACLs {
-		if BuiltinProcHasInitACL(oid) {
-			inDB(shdepClassPgProc, DefaultDBOid, oid, 0)
+	for k := range c.objectACLs { // of the functions that every database has
+		if _, isSchema := initdbACLs()[k.OID]; k.OID < FirstUserOID && k.DB != 0 && !relations[k.OID] && (!isSchema || BuiltinProcHasInitACL(k.OID)) {
+			inDB(shdepClassPgProc, k.DB, k.OID, 0)
 		}
 	}
 	for _, t := range c.enumTypes {

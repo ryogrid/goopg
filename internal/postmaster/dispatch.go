@@ -56,7 +56,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -73,59 +73,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if qerr := checkAlterSettingName(sess, sql); qerr != nil {
-			var extra []libpq.ErrorField
-			if qerr.Detail != "" {
-				extra = append(extra, libpq.ErrorField{Code: libpq.FieldDetail, Value: qerr.Detail})
-			}
-			return s.writeQueryError(w, qerr.Code, qerr.Message, extra...)
-		}
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
-		}
-		// A multi-statement batch whose FIRST statement is CREATE/DROP ROLE
-		// (which the parser does not recognise, so the whole batch lands here)
-		// must not be swallowed wholesale by the single-statement role-DDL
-		// intercept below — that would drop the trailing statements (e.g. the
-		// CREATE TABLE in a "CREATE ROLE x; CREATE TABLE y" isolation setup).
-		// Peel the leading role statement off, handle it, then recurse on the
-		// remainder so every statement runs. M0118-0008.
-		if first, rest, ok := splitLeadingRoleDDL(sql); ok {
-			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
-				if herr != nil {
-					return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
-				}
-				normFirst := normalizeCompatSQL(first)
-				tag := "CREATE ROLE"
-				if !strings.HasPrefix(normFirst, "create ") {
-					tag = "DROP ROLE"
-				}
-				if err := w.WriteCommandComplete(tag); err != nil {
-					return err
-				}
-				return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, rest, connTx, prepStmts)
-			}
-		}
-		// Role DDL (CREATE/DROP ROLE/USER) is not yet in the parser but needs
-		// actual role tracking so DROP ROLE fails on nonexistent roles.
-		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
-			if herr != nil {
-				return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
-			}
-			norm := normalizeCompatSQL(sql)
-			var tag string
-			switch {
-			case strings.HasPrefix(norm, "create "):
-				tag = "CREATE ROLE"
-			case strings.HasPrefix(norm, "alter "):
-				tag = "ALTER ROLE"
-			default:
-				tag = "DROP ROLE"
-			}
-			if err := w.WriteCommandComplete(tag); err != nil {
-				return err
-			}
-			return w.ReadyForQuery()
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
 			if tag == "CREATE SCHEMA" {
@@ -477,16 +426,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
 	ectx.DataDir = s.cfg.DataDir
-	// Keep the connection-time role set + auth UserStore in sync when the
-	// executor's execDropCompat role arm drops a role (DROP ROLE parses as a
-	// generic DropStmt, bypassing tryHandleRoleDDL). root-0021.
-	ectx.OnRoleDropped = func(name string) {
-		_ = s.unregisterRole(name, true)
-		s.removeRoleCredential(name)
-	}
-	ectx.CompatDDL = func(c *executor.Context, sql string) (bool, error) {
-		return s.compatDDLInFunction(c, sql, sess)
-	}
+	s.wireServerDDL(ectx, sess)
 	// ON COMMIT DROP at transaction COMMIT changes the catalog with no DDL
 	// statement to trip the per-statement invalidation below; runOnCommit
 	// calls this hook so a plan cached before the commit (referencing the
@@ -549,6 +489,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		reg.UpdateState(connTx.ProcNum, "active", q)
 	}
 
+	planPrepared := func(stmt parser.Stmt, declared []catalog.Type) (optimizer.Node, error) {
+		stmtCtx, _, cancel := statementContext(ctx, sess)
+		defer cancel()
+		cat := withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx)
+		return planForSchema(stmt, withParamTypes(cat, declared), sessionPlannerSettings(sess).WithContext(stmtCtx))
+	}
 	for i, stmt := range stmts {
 		if i == len(stmts)-1 {
 			w.HoldCommandComplete() // until the message's transaction has committed
@@ -664,7 +610,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := planForSchema(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) {
+						prepStmts.Delete(ps.Name)
+						return s.writePlanError(w, planErr)
+					} else if planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -711,9 +660,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
 						replan := func() (optimizer.Node, error) {
-							return planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess))
+							return planPrepared(prepDef.stmt, prepDef.declared)
 						}
 						plan, planErr := replan()
+						if interruptedPlanning(planErr) {
+							return s.writePlanError(w, planErr)
+						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
 							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
@@ -963,11 +915,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
-					code, msg := planErrorFields(perr)
-					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
+					return s.writePlanError(w, perr)
 				}
 				if planCacheIsCacheable(freshNode) {
 					s.pc.Put(cacheKey, freshNode, ectx.LockEpoch)
@@ -1596,7 +1547,7 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	if ctx == nil || ctx.GetSetting == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	ps := plannerSettingsFrom(ctx.GetSetting)
+	ps := plannerSettingsFrom(ctx.GetSetting).WithContext(ctx.Ctx)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
 	}
@@ -1691,6 +1642,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_indexscan", &ps.EnableIndexScan)
 	readBool("enable_bitmapscan", &ps.EnableBitmapScan)
 	readBool("enable_sort", &ps.EnableSort)
+	readBool("enable_material", &ps.EnableMaterial)
 	readBool("enable_incremental_sort", &ps.EnableIncrementalSort)
 	readBool("enable_hashjoin", &ps.EnableHashJoin)
 	readBool("enable_parallel_hash", &ps.EnableParallelHash)
@@ -1824,6 +1776,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableMergeJoin),
 		bit(ps.EnableNestLoop),
 		bit(ps.EnableSort),
+		bit(ps.EnableMaterial),
+		bit(ps.EnableIncrementalSort),
 		bit(ps.EnableSeqScan),
 		bit(ps.EnableIndexScan),
 		bit(ps.EnableBitmapScan),
@@ -1876,6 +1830,20 @@ func sessionPushFunctionConfig(sess *misc.SessionRegistry) func(config []string)
 		}
 		return func() { sess.PopSaveLevel(level) }, nil
 	}
+}
+
+// interruptedPlanning reports planning that a cancel or statement_timeout ended.
+func interruptedPlanning(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, _ := planErrorFields(err)
+	return code == "57014"
+}
+
+func (s *Server) writePlanError(w *libpq.FrameWriter, err error) error {
+	code, msg := planErrorFields(err)
+	return s.writeQueryError(w, code, msg, planErrorHintFields(err)...)
 }
 
 // planForSchema plans stmt for its result columns only. Nothing runs, so where
@@ -2123,8 +2091,6 @@ func compatNoopCommandTag(sql string) (string, bool) {
 	switch {
 	case isUserMappingDDL(norm):
 		return "", false
-	case strings.HasPrefix(norm, "create user "), strings.HasPrefix(norm, "create role "):
-		return "CREATE ROLE", true
 	case strings.HasPrefix(norm, "create schema "), norm == "create schema":
 		return "CREATE SCHEMA", true // name extraction done separately in registerCompatNoopSchema
 	case strings.HasPrefix(norm, "grant "), norm == "grant":
@@ -2135,12 +2101,8 @@ func compatNoopCommandTag(sql string) (string, bool) {
 		return "CREATE DATABASE", true
 	case strings.HasPrefix(norm, "alter database "):
 		return "ALTER DATABASE", true
-	case strings.HasPrefix(norm, "alter user "), strings.HasPrefix(norm, "alter role "):
-		return "ALTER ROLE", true
 	case strings.HasPrefix(norm, "drop database "):
 		return "DROP DATABASE", true
-	case strings.HasPrefix(norm, "drop user "), strings.HasPrefix(norm, "drop role "):
-		return "DROP ROLE", true
 	case strings.HasPrefix(norm, "comment on "):
 		return "COMMENT", true
 	case strings.HasPrefix(norm, "security label "):
@@ -2265,7 +2227,7 @@ func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser
 			}
 			owner = oid
 		}
-		if err := executor.CheckCreateSchema(im, s.rights(who).oid, owner, database); err != nil {
+		if err := executor.CheckCreateSchema(im, rightsOf(im, who).oid, owner, database); err != nil {
 			return roleErrFrom(err)
 		}
 	}

@@ -607,7 +607,7 @@ type seqScanOp struct {
 	// grant is checked against tbl: set when this scan sits inside an inlined,
 	// non-security_invoker view (planner.SeqScan.PrivilegeCheckRole/Set).
 	// M0122-0008 (view-owner privilege gap).
-	privilegeCheckRole    string
+	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
 	// inheritParentOID is the inheritance parent this child scan was expanded
@@ -2365,40 +2365,12 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 }
 
 // dmlPrivilegePermitted reports whether the session's effective role may run
-// an INSERT/UPDATE/DELETE against tbl. Mirrors PostgreSQL's ExecCheckRTPerms:
-// the bootstrap superuser — a session that has NOT done SET ROLE/SET SESSION
-// AUTHORIZATION to a non-superuser — always passes; a non-superuser role must
-// own tbl (Table.Owner, case-insensitive) or hold the named privilege via
-// GRANT (internal/catalog's tableACLs, the same store TRUNCATE/MAINTAIN
-// already consult). Checked before any lock is acquired, matching
-// PostgreSQL's pre-lock ACL check (M0118-0008 truncate-conflict precedent).
-// M0097-0040.
+// a command that needs priv on tbl (ExecCheckOneRelPerms); a superuser always
+// may. Checked before any lock is acquired, as in PostgreSQL.
 func dmlPrivilegePermitted(ctx *Context, tbl *catalog.Table, priv string) bool {
-	return dmlPrivilegePermittedAs(ctx, tbl, priv, ctx.NonSuperuserRole)
+	return dmlPrivilegePermittedAs(ctx, tbl, priv, privilegeRole(ctx))
 }
 
-// dmlPrivilegePermittedAs is dmlPrivilegePermitted with an explicit
-// checkRole: the three SELECT-gated scan operators (seqScanOp, indexScanOp,
-// indexOnlyScanOp) pass the *view owner* here instead of ctx.NonSuperuserRole
-// when the scan sits inside an inlined, non-security_invoker view —
-// PostgreSQL runs a view's underlying-table reads as the view owner, not the
-// querying role (planner.tagViewOwnerScans stamps the override at plan
-// time), so `GRANT SELECT ON view TO role` alone (no matching base-table
-// grant) still lets role query through it. The querying session's own
-// superuser bypass always wins regardless of checkRole — a superuser
-// session runs everything as itself, view-owner semantics or not.
-// M0122-0008 (view-owner privilege gap).
-//
-// The owner bypass below is conditional, not unconditional: PostgreSQL's
-// object-owner privilege is a revocable implicit aclitem materialized by
-// acldefault() at creation time, not a hard-coded bypass in aclcheck
-// (postgres/src/backend/utils/adt/acl.c pg_class_aclcheck never
-// special-cases "is this role the owner" — only the *_ownercheck functions
-// used for DDL like ALTER/DROP hard-code an owner bypass, and those are
-// untouched here). So once an explicit REVOKE has touched the owner's
-// implicit default ACL (IsOwnerACLRevoked), the owner's remaining rights
-// come from the materialized owner ACL entry instead of an automatic true.
-// M0134-0069 bucket 7.
 // publicRevokedCatalogs are the system tables PG's initdb strips PUBLIC's
 // SELECT from: pg_authid (initdb.c setup_auth), pg_largeobject
 // (setup_privileges), and system_views.sql's REVOKE ALL ... FROM public on
@@ -2490,84 +2462,31 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 	if !ok {
 		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: procACLText(im, procOID, ""),
-		letters: "X", defaultOwner: "X"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, procOID), aclObject{owner: catalog.BootstrapSuperuserOID, defaultOwner: "X"})
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
 	}
 	return nil
 }
 
-// roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.
-const roleOIDPgReadAllData = 6181
 const roleOIDPgReadAllStats = 3375
 
-func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole string) bool {
+// dmlPrivilegePermittedAs is dmlPrivilegePermitted for another role: the
+// owner of the view that the scan belongs to. The owner of tbl has no bypass,
+// only an entry in its privileges, which can be revoked.
+func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv string, role uint32) bool {
 	if ctx.NonSuperuserRole == "" {
 		return true // bootstrap superuser session: full privileges
 	}
-	if checkRole == "" {
-		return true // effective role is the bootstrap superuser (e.g. a superuser-owned view)
-	}
-	if checkRole != ctx.NonSuperuserRole {
-		// A view owned by a superuser other than the bootstrap one.
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if oid, found := im.RoleOID(checkRole); found && im.IsSuperuser(oid) {
-				return true
-			}
-		}
-	}
-	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
-		return false
-	}
-	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
-		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
-		// catalogs (pg_authid's password hashes, pg_largeobject's data,
-		// pg_statistic's sampled values, ...). Only an explicit grant, the
-		// owner (the bootstrap superuser) or pg_read_all_data
-		// (pg_class_aclmask_ext) reads them.
-		if ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv) {
-			return true
-		}
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if m, ok := im.RoleOID(checkRole); ok {
-				return im.HasPrivsOfRole(m, roleOIDPgReadAllData) ||
-					statsReadableViews[tbl.Name] && im.HasPrivsOfRole(m, roleOIDPgReadAllStats)
-			}
-		}
-		return false
-	}
-	if priv == "SELECT" && tbl != nil && catalog.IsSystemRelation(tbl.OID) {
-		// PostgreSQL seeds every system catalog/view with an implicit PUBLIC
-		// SELECT grant at initdb time (pg_init_privs) so any role can read
-		// pg_catalog/information_schema for introspection (psql \d, pg_dump,
-		// driver metadata queries). goopg has no per-catalog default-ACL
-		// seeding, so mirror that outcome by always permitting SELECT on
-		// relations below FirstNormalObjectId. M0097-0040 SELECT follow-up.
-		return true
-	}
-	if tbl.Owner != "" && (strings.EqualFold(tbl.Owner, checkRole) || roleHasPrivsOfOwner(ctx, checkRole, tbl.Owner)) {
-		if !ctx.Catalog.IsOwnerACLRevoked(tbl.OID) {
-			return true
-		}
-		// The owner's remaining aclitem, or a privilege the owner's own role
-		// reaches through PUBLIC / its memberships (aclmask over relacl).
-		return ctx.Catalog.HasOwnerPrivilege(tbl.OID, priv) || ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-}
-
-// roleHasPrivsOfOwner is pg_class_aclmask's owner test for a non-owner:
-// has_privs_of_role(role, owner) — a member through INHERIT memberships holds
-// the owner's implicit privileges (M0149-0058a, 033_run_as_table_owner).
-func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return false
 	}
-	r, ok1 := im.RoleOID(role)
-	o, ok2 := im.RoleOID(owner)
-	return ok1 && ok2 && r != o && !im.IsSuperuser(r) && im.HasPrivsOfRole(r, o)
+	letter := tablePrivNames[priv]
+	if priv == "USAGE" {
+		letter = 'U' // of a sequence
+	}
+	return aclAnyHeld(im, role, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: letter}})
 }
 
 // dmlPrivilegePermittedAsAny is dmlPrivilegePermittedAs but ORs the check
@@ -2576,7 +2495,7 @@ func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 // lastval's ACL_SELECT | ACL_USAGE). Delegates to dmlPrivilegePermittedAs for
 // each privilege so the owner/bootstrap-superuser-bypass/HasTablePrivilege
 // core logic is never duplicated. M0134-0069 bucket 5.
-func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole string, privs ...string) bool {
+func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole uint32, privs ...string) bool {
 	for _, priv := range privs {
 		if dmlPrivilegePermittedAs(ctx, tbl, priv, checkRole) {
 			return true
@@ -2589,11 +2508,22 @@ func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole stri
 // operator should check: the view owner when the scan was tagged by
 // planner.tagViewOwnerScans (roleSet), otherwise the querying session's own
 // role. M0122-0008 (view-owner privilege gap).
-func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
+func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role uint32) uint32 {
 	if roleSet {
-		return role
+		return aclOwnerOrBootstrap(role)
 	}
-	return ctx.NonSuperuserRole
+	return privilegeRole(ctx)
+}
+
+// privilegeRole is the current user. Without a privilege check to make, for a
+// superuser, nobody asks for the role.
+func privilegeRole(ctx *Context) uint32 {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.NonSuperuserRole == "" {
+		return catalog.BootstrapSuperuserOID
+	}
+	oid, _ := im.RoleOID(ctx.NonSuperuserRole)
+	return oid // aclPublicRole if it was dropped under the session
 }
 
 // storedForeign takes a row that was routed to foreign table leaf.
@@ -2836,6 +2766,20 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// regcollationin), not the numeric parse encodeValuePG's oid arm would
 			// otherwise run on it. (67th slice: regrole/regcollation joined.)
 			coerced, cerr = regIdentifierInput(row[i], col.Type.Name, ctx, pos)
+		case "point", "lseg", "box", "line", "circle", "path", "polygon", "inet", "cidr", "macaddr", "macaddr8":
+			// RETURNING, triggers and constraints see what the output function
+			// prints, not the spelling of the input.
+			if row[i].Kind != KindString {
+				continue
+			}
+			var text string
+			text, cerr = coerceTextLikeDatum(col.Type, row[i])
+			coerced = NewStringDatum(text)
+		case "uuid", "jsonb":
+			if row[i].Kind != KindString {
+				continue
+			}
+			coerced, cerr = evalCast(row[i], strings.ToLower(col.Type.Name), pos, ctx)
 		default:
 			continue
 		}
@@ -3103,16 +3047,15 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
 			}
-			row = remapRowForPartition(partTable.Columns, cols, partRow)
+			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
+				return nil, err
+			}
 			if o.plan.ViewCheckQual != nil {
 				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
 					return nil, withFailingRow(o.ctx, err, cols, row)
 				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
-				return nil, uerr
-			}
-			if uerr := checkExclusionConstraintsForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return nil, uerr
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
@@ -3173,9 +3116,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			return nil, cerr
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
-			return nil, uerr
-		}
-		if uerr := checkExclusionConstraintsForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return nil, uerr
 		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
@@ -5777,6 +5717,14 @@ func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointe
 // its key. The key is nil when the row has no entry: a NULL key in an index
 // that does not store them.
 func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
+	if idx.IsExclusion && idx.ExclusionOp == "&&" {
+		// There is no entry: the others find the row in the heap.
+		if p := takeUniqueProbe(ctx, row, idx); p != nil {
+			*p.own = ptr
+			return nil, insertUnique(p.stripe, p, func() error { return nil })
+		}
+		return nil, nil
+	}
 	tree, err := openIndexForInsert(ctx, idx, ptr)
 	if tree == nil || err != nil {
 		return nil, err
@@ -6125,7 +6073,7 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary || exceptOID != 0 && idx.OID == exceptOID {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
 		// A row outside a partial unique index's predicate is not in the
@@ -6206,7 +6154,7 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion {
 			continue
 		}
 		// A partial unique index constrains only the rows its predicate
@@ -6245,6 +6193,9 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
 	if idx.Order.Wrong() {
 		return misorderedIndexError(idx)
+	}
+	if idx.IsExclusion {
+		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
 	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
@@ -6313,55 +6264,38 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	return nil
 }
 
-// checkExclusionConstraintsForInsert enforces exclusion-constraint violations at
-// INSERT time. For btree EXCLUDE ... WITH = constraints (equality exclusion),
-// this is equivalent to a uniqueness check. Returns 23P01 (exclusion_violation)
-// if a live tuple with the same exclusion-column values already exists.
-func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
-	if ctx.Catalog == nil || ctx.Pool == nil {
+// checkExclusionConstraint is checkUniqueIndex for the index of an EXCLUDE
+// constraint: 23P01 if a live row conflicts with row. For EXCLUDE ... WITH = on
+// a btree this is a uniqueness check.
+func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
+	// candidate for a COMMIT-time re-probe instead of raising now, so a
+	// transient conflict resolved before COMMIT is allowed. 0119-0004.
+	if excludeCheckDeferred(ctx, idx) {
+		queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
 		return nil
 	}
-	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.IsExclusion {
-			continue
+	switch idx.ExclusionOp {
+	case "=":
+		tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+		if err != nil {
+			return nil
 		}
-		if idx.Order.Wrong() {
-			return misorderedIndexError(idx)
+		key, err := ctx.indexRowProbeKey(idx, cols, row)
+		if err != nil || key == nil {
+			return nil
 		}
-		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
-		// candidate for a COMMIT-time re-probe instead of raising now, so a
-		// transient conflict resolved before COMMIT is allowed. 0119-0004.
-		if excludeCheckDeferred(ctx, idx) {
-			queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
-			continue
+		detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
+		p := beginUniqueProbe(ctx, idx, cols, key)
+		once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
+		p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+		if err := p.check(); err != nil {
+			return err
 		}
-		switch idx.ExclusionOp {
-		case "=":
-			idxRel := ctx.Catalog.IndexRelFileNode(idx)
-			tree, err := openIndexBTree(ctx, idx, idxRel)
-			if err != nil {
-				continue
-			}
-			key, err := ctx.indexRowProbeKey(idx, cols, row)
-			if err != nil || key == nil {
-				continue
-			}
-			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
-			p := beginUniqueProbe(ctx, idx, cols, key)
-			once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
-			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
-			if raiseErr := p.check(); raiseErr != nil {
-				return raiseErr
-			}
-			p.free = func() bool { return once() == nil }
-			keepUniqueProbe(ctx, row, p)
-		case "&&":
-			// GiST overlap exclusion: seqscan heap and check box overlap.
-			if raiseErr := checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos); raiseErr != nil {
-				return raiseErr
-			}
-		}
+		p.free = func() bool { return once() == nil }
+		keepUniqueProbe(ctx, row, p)
+	case "&&":
+		return checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos)
 	}
 	return nil
 }
@@ -6405,23 +6339,42 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 		return nil
 	}
 	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
-	return scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, old Row) (bool, error) {
-		existBoxStr, ok := datumAsString(old[excColIdx])
-		if !ok {
-			return false, nil
-		}
-		exUR, exLL, ok := parseBoxText(existBoxStr)
-		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
-			return false, nil
-		}
-		return true, (&ExecError{
-			Code:    "23P01",
-			Pos:     pos,
-			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
-		}).aboutConstraint(tbl, idx.Name)
-	})
+	var own storage.ItemPointer
+	once := func() error {
+		return scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tup storage.HeapTuple, old Row) (bool, error) {
+			if own.Offset != 0 && ptr == own {
+				return false, nil
+			}
+			existBoxStr, ok := datumAsString(old[excColIdx])
+			if !ok {
+				return false, nil
+			}
+			exUR, exLL, ok := parseBoxText(existBoxStr)
+			if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+				return false, nil
+			}
+			if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
+				return false, err
+			}
+			noteKeyHolder(ctx, tup.Header)
+			return true, (&ExecError{
+				Code:    "23P01",
+				Pos:     pos,
+				Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+				Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
+			}).aboutConstraint(tbl, idx.Name)
+		})
+	}
+	// Boxes that overlap are not equal, so the whole index is one stripe.
+	p := beginUniqueProbe(ctx, idx, cols, nil)
+	p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+	if err := p.check(); err != nil {
+		return err
+	}
+	p.free, p.own = func() bool { return once() == nil }, &own
+	keepUniqueProbe(ctx, row, p)
+	return nil
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.

@@ -50,7 +50,7 @@ func TestIndexScanLeafForBareScans(t *testing.T) {
 		Table:                 tbl,
 		Alias:                 "o",
 		SmallDim:              true,
-		PrivilegeCheckRole:    "view_owner",
+		PrivilegeCheckRole:    16500,
 		PrivilegeCheckRoleSet: true,
 	}
 	id, rewrap, ok := scanLeafFor(seq)
@@ -58,7 +58,7 @@ func TestIndexScanLeafForBareScans(t *testing.T) {
 		t.Fatal("a bare *SeqScan must be rebuildable")
 	}
 	if id.table != tbl || id.alias != "o" || !id.smallDim ||
-		id.privilegeCheckRole != "view_owner" || !id.privilegeCheckRoleSet {
+		id.privilegeCheckRole != 16500 || !id.privilegeCheckRoleSet {
 		t.Fatalf("identity lost fields: %+v", id)
 	}
 	is := &IndexScan{Table: tbl}

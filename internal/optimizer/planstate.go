@@ -66,7 +66,7 @@ type planState struct {
 	// viewOwner is the role whose privileges apply to the tables of the view
 	// body being planned (checkAsUser); viewOwnerSet is false outside a view
 	// and in a security_invoker view.
-	viewOwner    string
+	viewOwner    uint32
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.
 	viewBarrier bool
@@ -74,6 +74,8 @@ type planState struct {
 	// the first error of a wrapper: the join search cannot return it, its
 	// caller falls back to another plan on any error.
 	foreignLeaves bool
+	// virtualMembers says that a projection has virtualMember.
+	virtualMembers bool
 	fdwErr        error
 	fdwMemo       map[any]any
 	// change is the UPDATE or DELETE of a foreign table whose subplan is being

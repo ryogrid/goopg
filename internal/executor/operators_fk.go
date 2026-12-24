@@ -384,7 +384,7 @@ func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
 	}
 	for _, name := range cols {
 		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
-		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref.OID, int16(ref.Columns[i].Ordinal+1)), want) {
+		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref, int16(ref.Columns[i].Ordinal+1)), want) {
 			return permissionDeniedFor("table", ref.Name)
 		}
 	}
@@ -1328,8 +1328,8 @@ func datumEquals(a, b Datum) bool {
 	if a.IsNull() || b.IsNull() {
 		return false
 	}
-	a.Flags &^= flagNegativeZero
-	b.Flags &^= flagNegativeZero
+	a.Flags &^= flagNegativeZero | flagFloatExp
+	b.Flags &^= flagNegativeZero | flagFloatExp
 	return a.Format() == b.Format()
 }
 
@@ -1344,6 +1344,21 @@ func rowValueTypeName(t catalog.Type) string {
 		name += "[]"
 	}
 	return name
+}
+
+// checksByName lists the CHECK constraints of tbl in the order they are tested
+// in, which is that of their names (CheckConstraintCmp).
+func checksByName(tbl *catalog.Table) []int {
+	order := make([]int, len(tbl.CheckConstraints))
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 && len(tbl.NamedChecks) == len(order) {
+		slices.SortStableFunc(order, func(a, b int) int {
+			return strings.Compare(tbl.NamedChecks[a].Name, tbl.NamedChecks[b].Name)
+		})
+	}
+	return order
 }
 
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
@@ -1370,7 +1385,8 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	colNames = append(colNames, "tableoid")
 	colNamesJoined := strings.Join(colNames, ", ")
 
-	for ci, exprSQL := range tbl.CheckConstraints {
+	for _, ci := range checksByName(tbl) {
+		exprSQL := tbl.CheckConstraints[ci]
 		if exprSQL == "" {
 			continue
 		}

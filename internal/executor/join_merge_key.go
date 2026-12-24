@@ -62,7 +62,8 @@ func (o *joinOp) initMergeKeys() {
 	o.mergeKeys = plan.Keys
 	o.mergeKeyDesc = plan.Desc
 	o.mergeResidual = plan.Residual
-	if len(o.mergeKeys) == 0 {
+	o.mergeConstFalse = o.plan.NeverMatches()
+	if len(o.mergeKeys) == 0 && !(o.plan.Type == optimizer.JoinTypeFull && o.plan.LeftKey == nil) {
 		// No key plan at all (a Join with no LeftKey). Keep the single-pair
 		// slot populated with whatever the plan has, nil included, so
 		// buildMergeSide raises the same "merge join key is nil" error it

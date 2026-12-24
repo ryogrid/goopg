@@ -95,12 +95,9 @@ type joinlistProblem struct {
 	// coordinates. Every problem filters it for itself; see the file header.
 	conjuncts []Expr
 
-	// pushedDownQuals are WHERE conjuncts, in binding coordinates, that
-	// reach the nullable sides of outer joins and can only be evaluated once
-	// every FROM item has been joined (M0146-0224). The root problem's full
-	// joinrel carries them as pushed-down restrictions; the plan still
-	// applies them in the Filter above the searched tree.
-	pushedDownQuals []Expr
+	// delayedQuals are the conditions above outer joins that read their
+	// nullable sides, in binding coordinates.
+	delayedQuals []delayedQual
 
 	// ojHeldQuals are outer-join ON conjuncts that reference only the join's
 	// preserved side (M0147-0053), each with the outer join's scope. They
@@ -273,13 +270,13 @@ func planJoinlistSearch(jl joinlist, prob *joinlistProblem) (Node, *RelOptInfo, 
 	// nobody, taggable by nothing, and running the one-relation protocol on it
 	// panicked at plan time. Declining leaves it exactly as the short-circuit
 	// always left it.
-	// M0148-0001c3a10: a partitioned table's appendrel is searched too —
-	// set_append_rel_pathlist plans its partitions as child rels, and the
+	// M0148-0001c3a10: an appendrel is searched too —
+	// set_append_rel_pathlist plans its members as child rels, and the
 	// Append over their cheapest paths (index and bitmap included) must be
 	// able to win. SetOp embeds the searched-tree tag.
 	_, _, rebuildable := scanLeafFor(r.node)
 	if !rebuildable {
-		if so, _ := appendRelLeafNode(r.node); so != nil && so.partScheme != nil {
+		if so, _ := appendRelLeafNode(r.node); so != nil && (so.partScheme != nil || isInheritanceAppendRel(so) || r.info.appendrel) {
 			rebuildable = true
 		}
 	}
@@ -377,27 +374,6 @@ func makeRelFromJoinlist(jl joinlist, prob *joinlistProblem, tupleFraction float
 		switch {
 		case it.isLeaf():
 			r, err = prob.leafRel(it.rel)
-		case it.pinnedUnsearchable():
-			// M0127-P5.9-s: the search builds INNER joins for the types it has
-			// no jointype-aware producer for, so planning such a pinned outer
-			// subproblem would emit an inner join where the statement wrote an
-			// outer one and drop its unmatched rows. C-04a took LEFT out of
-			// that set — see `pinnedUnsearchable`. Upstream cannot reach
-			// this: its joinlist member IS the `JoinExpr`, and
-			// `make_rel_from_joinlist` hands a pinned one to
-			// `make_join_rel`/`join_is_legal`, which honour `jointype`.
-			//
-			// Refusing here is a decline of the whole statement, not of this
-			// item — `planJoinlistSearch`'s error makes the seam fall back to
-			// the syntactic tree (03 §4.2), which still carries the outer join
-			// on its own node. C-04c admitted the last positional shapes the
-			// peel could not lift out (below an inner link, non-first comma
-			// item), so what reaches this arm is a join type the search has no
-			// producer for — FULL — rather than a LEFT/RIGHT link in an
-			// awkward place.
-			return joinlistRel{}, fmt.Errorf(
-				"join search: joinlist item %d is a pinned %s join, which the search cannot rebuild",
-				i, joinTypeName(it.jointype))
 		default:
 			// C-04b, and it closes a hole C-04a opened: a pinned LEFT/RIGHT
 			// item — a link over a FULL pin; before take3 C-06 retired
@@ -670,6 +646,12 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	if err != nil {
 		return joinlistRel{}, err
 	}
+	for i, it := range items {
+		// The joins above can still be offered to the wrapper of this one.
+		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
+			s.findRel(RelSet(1) << uint(i)).foreign = it.rel.foreign
+		}
+	}
 	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
 	if err != nil {
 		return joinlistRel{}, err
@@ -681,7 +663,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i, info := range infos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && info.sourceIdx >= 0 && info.table != nil {
 			baseRows[info.sourceIdx] = rel.Rows
-			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.table, tuples: float64(info.baseRows), rows: rel.Rows}
+			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.statistics(), tuples: float64(info.baseRows), rows: rel.Rows}
 		}
 		for k, v := range info.subproblemBaseRows {
 			baseRows[k] = v
@@ -708,25 +690,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s.clauses.dropVolatileKeys(prob.cat)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
-	// M0146-0224: the delayed WHERE conjuncts, on the root problem only —
-	// the joinrel of every FROM item is where check_outerjoin_delay places
-	// them. One that does not resolve to this problem's items is left to
-	// the Filter above, unpriced, as before.
-	if lo == 0 && hi == len(prob.bindings) && len(prob.pushedDownQuals) > 0 {
-		full := RelSet(1)<<uint(len(items)) - 1
-		var pushed []*restrictInfo
-		for _, q := range prob.pushedDownQuals {
-			relids, ok := relidsOfExpr(q, itemSpans)
-			if !ok || !relsSubset(relids, full) {
-				pushed = nil
-				break
-			}
-			pushed = append(pushed, &restrictInfo{clause: q, relids: full, ecID: noEquivClass, pushedDown: true})
-		}
-		if len(pushed) > 0 {
-			s.pushedDown, s.pushedDownRelids = pushed, full
-		}
-	}
+	s.clauses.appendDelayed(prob.delayedQuals, items, itemSpans)
 	// M0146-0022: one clause per equivalence class at an inner join, only
 	// where no special join can null-extend a class member. M0146-0128: a
 	// SEMI join null-extends nothing (PG's distribute_qual_to_rels makes its
@@ -909,10 +873,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				}
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
-				if neededColumnNamedFor(prob.outputCols, qual, col.Name) {
-					return SchemaColumn{}, false
+				// Either set can hold a name for the sake of another relation,
+				// so the column is read only if both have it.
+				if !neededColumnNamedFor(prob.outputCols, qual, col.Name) {
+					return col, true
 				}
-				return col, true
 			}
 			if neededColumnNamedFor(prob.neededCols, qual, col.Name) {
 				return SchemaColumn{}, false

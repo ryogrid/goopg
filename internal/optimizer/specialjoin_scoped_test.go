@@ -122,12 +122,12 @@ func TestScopedSemiAntiFlags(t *testing.T) {
 	left := joinlist{leafItem(0)}
 	right := joinlist{leafItem(1)}
 
-	semi := makeSpecialJoinInfoScoped(parser.JoinSemi, left, right, 0, qual, nil, 0, nil)
+	semi := makeSpecialJoinInfoScoped(parser.JoinSemi, left, right, 0, qual, nil, nil, 0, nil)
 	if !semi.SemiCanBtree || !semi.SemiCanHash {
 		t.Errorf("SEMI with equality qual: got btree=%v hash=%v, want true/true",
 			semi.SemiCanBtree, semi.SemiCanHash)
 	}
-	anti := makeSpecialJoinInfoScoped(parser.JoinAnti, left, right, 0, qual, nil, 0, nil)
+	anti := makeSpecialJoinInfoScoped(parser.JoinAnti, left, right, 0, qual, nil, nil, 0, nil)
 	if anti.SemiCanBtree || anti.SemiCanHash {
 		t.Errorf("ANTI must match upstream (false/false): got btree=%v hash=%v",
 			anti.SemiCanBtree, anti.SemiCanHash)
@@ -141,12 +141,12 @@ func TestScopedFullBarrierExpandsMin(t *testing.T) {
 	fromExprs := parseFrom(t, "a CROSS JOIN b CROSS JOIN c")
 	sc := newSjiScope(fromExprs, cat)
 	lowerFull := makeSpecialJoinInfoScoped(parser.JoinFull,
-		joinlist{leafItem(0)}, joinlist{leafItem(1)}, 0, nil, sc, 0, nil)
+		joinlist{leafItem(0)}, joinlist{leafItem(1)}, 0, nil, nil, sc, 0, nil)
 	qual := &parser.BinaryOp{Op: parser.OpEq,
 		Left:  &parser.ColumnRef{Table: "a", Column: "x"},
 		Right: &parser.ColumnRef{Table: "c", Column: "x"}}
 	sj := makeSpecialJoinInfoScoped(parser.JoinLeft,
-		joinlist{leafItem(0)}, joinlist{leafItem(2)}, 0, qual, sc, 0, []*SpecialJoinInfo{lowerFull})
+		joinlist{leafItem(0)}, joinlist{leafItem(2)}, 0, qual, nil, sc, 0, []*SpecialJoinInfo{lowerFull})
 	if sj.MinLefthand != 0b011 {
 		t.Errorf("FULL barrier: minL = %b, want 011 (absorbed the FULL's rels)", sj.MinLefthand)
 	}

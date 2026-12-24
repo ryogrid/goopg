@@ -21,7 +21,7 @@ type ModifyTree struct {
 	List []ModifyMember
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows moved to foreign
 	// partitions.
-	CheckRole    string
+	CheckRole    uint32
 	CheckRoleSet bool
 
 	root *catalog.Table
@@ -250,6 +250,8 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 			tree.List = append(tree.List, m)
 			continue
 		}
+		leaf = readThrough(root, leaf)
+		m.Table = leaf
 		t, err := newForeignTarget(cat, leaf, true, op)
 		if err != nil {
 			return nil, nil, err

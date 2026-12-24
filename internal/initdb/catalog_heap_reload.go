@@ -1180,7 +1180,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 // catalog.Index.IsExclusion had no reload path at all, so every EXCLUDE
 // constraint (btree-equality or GiST-stub) silently reverted to looking like
 // a bare/no-op index after a restart — losing not just pg_constraint/pg_dump
-// visibility but runtime ENFORCEMENT (checkExclusionConstraintsForInsert and
+// visibility but runtime ENFORCEMENT (checkExclusionConstraint and
 // deferred_exclusion.go both gate on idx.IsExclusion).
 func loadExclusionConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {
@@ -1798,18 +1798,13 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 		if !r.set {
 			continue
 		}
-		// The ACL store is keyed by the namespace oid every runtime reader
-		// resolves; the heap row by the pg_database oid (template1: 2 vs 1).
-		r.oid = catalog.NamespaceOidForPgDatabaseRow(r.oid)
-		entries, derr := executor.DecodeACLItemArray(r.acl, cat.RoleNameForOID)
+		items, derr := executor.DecodeACLItems(r.acl)
 		if derr != nil {
 			return fmt.Errorf("pg_database datacl for oid %d: %w", r.oid, derr)
 		}
-		acl := make([]catalog.ACLEntry, len(entries))
-		for i, e := range entries {
-			acl[i] = catalog.ACLEntry{Grantee: e.Grantee, Grantor: e.Grantor, Privileges: e.Privileges}
-		}
-		cat.RestoreObjectACL(r.oid, catalog.ACLKindDatabase, cat.DatabaseOwnerName(r.oid), acl)
+		// The store has the oid every runtime reader resolves; the heap row
+		// has the pg_database oid (template1: 2 vs 1).
+		cat.SetObjectACL(catalog.ACLKey{OID: catalog.NamespaceOidForPgDatabaseRow(r.oid)}, items)
 	}
 	return nil
 }
@@ -3690,7 +3685,7 @@ func reloadAmOpMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	}
 	for _, raw := range rows {
 		m := raw.(catalog.AmOpMember)
-		m.ClassOID = classByMember[[2]uint32{2602, m.OID}]
+		m.ClassOID, m.DBOid = classByMember[[2]uint32{2602, m.OID}], catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterAmOpMemberDuringRecovery(&m)
 	}
 	return nil
@@ -3726,10 +3721,8 @@ func reloadAmProcMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	// amForcesSoftFunctionDependency) re-derives from the owning family.
 	for _, raw := range rows {
 		m := raw.(catalog.AmProcMember)
-		m.ClassOID = classByMember[[2]uint32{2603, m.OID}]
-		if fam := cat.LookupUserOperatorFamilyByOID(m.FamilyOID); fam != nil {
-			m.Method = fam.Method
-		}
+		m.ClassOID, m.DBOid = classByMember[[2]uint32{2603, m.OID}], catalog.NamespaceDBOid(heapDBOid)
+		m.Method = cat.OperatorFamilyMethod(m.FamilyOID)
 		cat.RegisterAmProcMemberDuringRecovery(&m)
 	}
 	return nil

@@ -695,11 +695,11 @@ func TestCompatWindowPercentRankAndCumeDist(t *testing.T) {
 		t.Fatalf("rows=%d want %d", len(rows), len(want))
 	}
 	for i, w := range want {
-		pr, err := strconv.ParseFloat(rows[i][1].StringValue(), 64)
+		pr, err := strconv.ParseFloat(rows[i][1].Format(), 64)
 		if err != nil {
 			t.Fatalf("row[%d] pr parse: %v (%+v)", i, err, rows[i][1])
 		}
-		cd, err := strconv.ParseFloat(rows[i][2].StringValue(), 64)
+		cd, err := strconv.ParseFloat(rows[i][2].Format(), 64)
 		if err != nil {
 			t.Fatalf("row[%d] cd parse: %v (%+v)", i, err, rows[i][2])
 		}
@@ -731,7 +731,7 @@ func TestCompatWindowPercentRankSingleRow(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("rows=%d want 1", len(rows))
 	}
-	pr, err := strconv.ParseFloat(rows[0][0].StringValue(), 64)
+	pr, err := strconv.ParseFloat(rows[0][0].Format(), 64)
 	if err != nil {
 		t.Fatalf("pr parse: %v", err)
 	}
