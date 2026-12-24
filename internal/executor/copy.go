@@ -263,6 +263,7 @@ type CopyFromExecutor struct {
 	// binary path state
 	binaryBuf        []byte
 	binaryHeaderSeen bool
+	binaryDone       bool // the trailer was there
 
 	// srcEnc is the resolved PG encoding ID that incoming raw lines must be
 	// converted FROM (into the UTF8 server encoding) before decoding, or -1
@@ -621,6 +622,11 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 func (c *CopyFromExecutor) Finish() error {
 	if err := checkInterrupts(c.ctx); err != nil {
 		return err
+	}
+	if c.IsBinary() {
+		if err := c.binaryAtEnd(); err != nil {
+			return err
+		}
 	}
 	if len(c.csvPartial) > 0 {
 		c.csvPartial = c.csvPartial[:0]
@@ -1093,20 +1099,20 @@ func (c *CopyFromExecutor) flushBatch() error {
 }
 
 // PushBinaryData accepts a chunk of binary COPY data, accumulates it,
-// and inserts all complete rows it contains. The header (19 bytes) must
-// be present at the start of the first chunk; subsequent chunks continue
-// the stream. Returns (done, error) where done=true means the trailer
-// was found and no more rows should be expected.
+// and inserts all complete rows it contains. The stream can be cut into chunks
+// anywhere. Returns (done, error) where done=true means the trailer was found;
+// the COPY ends with Finish all the same, as more data after it is an error and
+// the client can still send CopyFail.
 func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 	c.binaryBuf = append(c.binaryBuf, chunk...)
+	if c.binaryDone {
+		return true, c.binaryAfterTrailer()
+	}
 
 	if !c.binaryHeaderSeen {
 		n, parseErr := ParseCopyBinaryHeader(c.binaryBuf)
-		if parseErr != nil {
-			if len(c.binaryBuf) < 19 {
-				return false, nil // need more data
-			}
-			return false, &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY BINARY: %v", parseErr)}
+		if parseErr != nil || n == 0 {
+			return false, parseErr
 		}
 		c.binaryBuf = c.binaryBuf[n:]
 		c.binaryHeaderSeen = true
@@ -1138,16 +1144,37 @@ func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 		}
 	}
 	if trailerFound {
-		if err := c.flushBatch(); err != nil {
-			return false, err
-		}
-		// The binary trailer ends the statement: the wire layers do not
-		// call Finish on this path (M0146-0055).
-		if err := c.endStatement(); err != nil {
-			return false, err
-		}
+		c.binaryDone = true
+		return true, c.binaryAfterTrailer()
 	}
-	return trailerFound, nil
+	return false, nil
+}
+
+func (c *CopyFromExecutor) binaryAfterTrailer() error {
+	if len(c.binaryBuf) == 0 {
+		return nil
+	}
+	c.lineNo++
+	return c.atRow(&ExecError{Code: "22P04", Message: "received copy data after EOF marker"})
+}
+
+// binaryAtEnd refuses a stream that ends inside the header or a row. The
+// trailer may be missing.
+func (c *CopyFromExecutor) binaryAtEnd() error {
+	switch {
+	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature):
+		return &ExecError{Code: "22P04", Message: "COPY file signature not recognized"}
+	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature)+4:
+		return &ExecError{Code: "22P04", Message: "invalid COPY file header (missing flags)"}
+	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature)+8:
+		return &ExecError{Code: "22P04", Message: "invalid COPY file header (missing length)"}
+	case !c.binaryHeaderSeen:
+		return &ExecError{Code: "22P04", Message: "invalid COPY file header (wrong length)"}
+	case len(c.binaryBuf) >= 2: // of the number of fields, one byte counts as none
+		c.lineNo++
+		return c.atRow(&ExecError{Code: "22P04", Message: "unexpected EOF in COPY data"})
+	}
+	return nil
 }
 
 // IsBinary reports whether this executor is in binary mode.
