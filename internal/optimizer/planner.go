@@ -7165,6 +7165,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// on a genuine ambiguity. A copy, because the planned root can be
 		// shared.
 		inner = projectWithSchema(p, schema)
+		if !appendrelSubquery {
+			markForeignLeavesOf(p, sourceIdx, schema)
+		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
 	}
@@ -10565,7 +10568,11 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	var groupByMergedByName map[string]bool // populated only when USING-join cols appear in GROUP BY
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
-	for _, g := range s.GroupBy {
+	var items []GroupItem
+	// groupOrigIdx[k] is the s.GroupBy index GroupExprs[k] came from, so that
+	// buildGroupClause can match each key against ORDER BY by its written form.
+	var groupOrigIdx []int
+	for at, g := range s.GroupBy {
 		written := g
 		// GROUP BY accepts target-list aliases and positional
 		// indices (PG extension; TPC-H Q7 leans on it). Run the
@@ -10610,7 +10617,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
 			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
+		// A key that is there already groups nothing more (pathkey_is_redundant).
 		idx := len(outputSchema)
+		if s.GroupingSets == nil && !targetIsVolatile(r, cat) {
+			if same := slices.IndexFunc(groupExprs, func(e Expr) bool { return exprEqual(e, r) }); same >= 0 {
+				idx = same
+			}
+		}
 		key := parserExprKey(g)
 		// M0125-0044: two GROUP BY items can collide on one qualifier-blind key
 		// — d1.d_year and d2.d_year over a self-joined date_dim both hash to
@@ -10654,7 +10667,19 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err := checkEqualityType(r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
 		}
+		item := GroupItem{Key: idx, Input: -1, Target: targetNumber(g, s.Targets)}
+		if slices.ContainsFunc(s.Targets[:max(item.Target, 0)], func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
+			item.Target = -1
+		}
+		if c, ok := r.(*ColumnRef); ok {
+			item.Input = c.Index
+		}
+		items = append(items, item)
+		if idx < len(groupExprs) {
+			continue
+		}
 		groupExprs = append(groupExprs, r)
+		groupOrigIdx = append(groupOrigIdx, at)
 		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r)})
 	}
 
@@ -10673,16 +10698,6 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	// (src/backend/parser/parse_agg.c) validates the target list before this
 	// pruning runs — a key column that pruning dropped still proves the
 	// dependency.
-	// M0145-0008d: groupOrigIdx[k] is the s.GroupBy index GroupExprs[k] came
-	// from, carried through the pruning below so buildGroupClause can match
-	// each surviving key against ORDER BY by its written form.
-	var groupOrigIdx []int
-	if len(groupExprs) == len(s.GroupBy) {
-		groupOrigIdx = make([]int, len(groupExprs))
-		for i := range groupOrigIdx {
-			groupOrigIdx[i] = i
-		}
-	}
 	originalGroupInputCols := map[int]bool{}
 	for inputIdx := range groupByInputCol {
 		originalGroupInputCols[inputIdx] = true
@@ -10759,6 +10774,11 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				}
 				for k := range pruned {
 					prunedInputCols[k] = true
+				}
+				for i := range items {
+					if items[i].Key >= 0 {
+						items[i].Key = oldToNew[items[i].Key]
+					}
 				}
 			}
 		}
@@ -10964,6 +10984,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		GroupingMasks: groupingMasks,
 		// EXPLAIN-only: the GROUPING(...) arguments' group slots.
 		GroupingMaskSlots: groupingMaskSlots,
+	}
+	if gsSets == nil {
+		aggNode.Written = items
 	}
 	// M0146-0102: every GROUP BY key was constant-pinned and pruned — PG's
 	// keyless grouped aggregate, which emits no row over empty input.

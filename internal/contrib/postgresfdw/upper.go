@@ -81,11 +81,12 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 	for i := range u.ColumnAt {
 		u.ColumnAt[i] = -1
 	}
-	// add puts n on the target list unless it is there.
-	add := func(n rexpr.Node, e optimizer.Expr) int {
-		at := slices.IndexFunc(r.GroupedTlist, func(t rexpr.TargetEntry) bool { return rexpr.Equal(t.Expr, n) })
-		if at >= 0 {
-			return at
+	// add puts n on the target list, if it is not there or an item of GROUP BY.
+	add := func(n rexpr.Node, e optimizer.Expr, item bool) int {
+		if !item {
+			if at := p.tlistAt(n); at >= 0 {
+				return at
+			}
 		}
 		out := optimizer.FdwUpperColumn{Name: "?column?", Type: optimizer.ExprType(e), Expr: e}
 		if cr, ok := e.(*optimizer.ColumnRef); ok {
@@ -117,7 +118,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		optimizer.AddColumns([]optimizer.Expr{e}, used)
 		for i := range used {
 			if used[i] && !isKey(i) {
-				if add(columns[i], c.UpperColumn(i)) < 0 {
+				if add(columns[i], c.UpperColumn(i), false) < 0 {
 					return false
 				}
 			}
@@ -129,7 +130,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		u.TargetAt[i] = -1
 		n, reason := scope.Resolve(e)
 		if reason == "" && IsForeignExpr(p.cat, r, n) && !IsForeignParam(r, n) {
-			u.TargetAt[i] = add(n, e)
+			u.TargetAt[i] = add(n, e, slices.ContainsFunc(u.Clause, func(g optimizer.FdwGroupItem) bool { return g.Target == i }))
 		}
 		if u.TargetAt[i] < 0 && !parts(e) {
 			return nil
@@ -148,11 +149,14 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		}
 	}
 	// All keys are sent, whether the query shows them or not.
-	for i, n := range columns {
-		if !isKey(i) {
-			continue
+	for i, g := range u.Clause {
+		n, at := columns[g.Column], -1
+		if g.Target >= 0 {
+			at = u.TargetAt[g.Target]
 		}
-		at := add(n, c.UpperColumn(i))
+		if at < 0 {
+			at = add(n, c.UpperColumn(g.Column), false)
+		}
 		if at < 0 {
 			return nil
 		}
@@ -167,7 +171,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		}
 	}
 	for i, n := range columns {
-		u.ColumnAt[i] = slices.IndexFunc(r.GroupedTlist, func(t rexpr.TargetEntry) bool { return rexpr.Equal(t.Expr, n) })
+		u.ColumnAt[i] = p.tlistAt(n)
 	}
 	return p
 }

@@ -191,30 +191,41 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 // in one with a relation outside joinrel is in the reltarget of joinrel
 // (generate_base_implied_equalities).
 func (s *searchCtx) classReadAbove(inner, joinrel RelSet) bool {
-	classes := map[int]RelSet{}
-	sides := func(yield func(id int, side RelSet)) {
+	return len(s.classColumnsAbove(inner, joinrel)) > 0
+}
+
+// classColumnsAbove are the members of classes that have relations outside joinrel
+// too, as far as they are columns of rels.
+func (s *searchCtx) classColumnsAbove(rels, joinrel RelSet) []Expr {
+	sides := func(yield func(id int, side RelSet, e Expr)) {
 		for _, ri := range s.clauses.all {
 			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
 				continue
 			}
-			yield(ri.ecID, ri.leftRelids)
-			yield(ri.ecID, ri.rightRelids)
+			yield(ri.ecID, ri.leftRelids, ri.leftKey)
+			yield(ri.ecID, ri.rightRelids, ri.rightKey)
 		}
 	}
-	sides(func(id int, side RelSet) {
-		if relsSubset(side, inner) {
+	classes, above := map[int]RelSet{}, map[int]bool{}
+	sides(func(id int, side RelSet, _ Expr) {
+		if relsSubset(side, rels) {
 			classes[id] |= side
 		}
 	})
-	above := false
-	sides(func(id int, side RelSet) {
+	sides(func(id int, side RelSet, _ Expr) {
 		if in := classes[id]; in != 0 && !relsSubset(side, joinrel) {
 			// The clause of an outer join makes its sides no members of one class.
 			_, sameSide := s.nullableSidesOf(side | in)
-			above = above || sameSide
+			above[id] = above[id] || sameSide
 		}
 	})
-	return above
+	var out []Expr
+	sides(func(id int, side RelSet, e Expr) {
+		if above[id] && relsSubset(side, rels) {
+			out = append(out, e)
+		}
+	})
+	return out
 }
 
 // derivedEquality writes an equality of an equivalence class with the outer side
@@ -352,6 +363,7 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 	for _, list := range done {
 		quals = append(quals, list...)
 	}
+	open = append(open, s.classColumnsAbove(relids, relids)...)
 	return foreignNeedAbove(c, func(*foreignNeed) []Expr { return quals }, open)
 }
 

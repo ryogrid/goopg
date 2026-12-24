@@ -353,6 +353,8 @@ type foreignNeed struct {
 	// implied are conditions that restrictions of the tables stand for
 	// (constantClasses).
 	implied []Expr
+	// withoutList is the need of the same query without its select list.
+	withoutList func() *foreignNeed
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// rows says that the row of a pulled-up subquery is read, whose columns can
@@ -368,6 +370,9 @@ type foreignConjunct struct {
 	refs       foreignRefs
 	sublink    bool
 	opaque     bool // shares its position with another
+	// twins is the number of others with the same position and references: the
+	// halves of a BETWEEN.
+	twins int
 	// ambiguous says that the same column is at the same position elsewhere.
 	ambiguous bool
 }
@@ -532,7 +537,12 @@ func (n *foreignNeed) addConjunct(c foreignConjunct) {
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
 		if o.pos == c.pos {
-			o.opaque, c.opaque = true, true
+			if !o.sublink && !c.sublink && len(c.refs.seq) > 0 && slices.Equal(o.refs.seq, c.refs.seq) && slices.Equal(o.refs.at, c.refs.at) {
+				o.twins++
+				c.twins++
+			} else {
+				o.opaque, c.opaque = true, true
+			}
 		}
 		// The text of a view has positions of its own.
 		for _, r := range c.refs.at {
@@ -629,7 +639,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		return false
 	}
-	restricts := make(map[int]int, len(quals))
+	restricts, number := make(map[int]int, len(quals)), make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
 	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
@@ -643,6 +653,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		// A subquery that became a join is not in the restriction.
 		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
+		number[q.Pos()]++
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
@@ -652,7 +663,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 				continue
 			}
 			refs, isRestriction := restricts[c.pos]
-			if !c.opaque && isRestriction && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
+			if !c.opaque && isRestriction && number[c.pos] > c.twins && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
 				continue
 			}
 			out[i] = reads(&c.refs, i)
@@ -704,6 +715,14 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			own = append(own, l)
 		}
 	}
+	for _, l := range foreignLeavesOf(from) {
+		if l.outputs != nil {
+			if err := l.narrow(need, cat); err != nil {
+				_ = noteFdwError(cat, err)
+				break
+			}
+		}
+	}
 	ctx.foreignNeed = need
 	ctx.foreignRTLen, ctx.foreignBodies = numberForeignLeaves(own, s, ctx.pulledDerived)
 }
@@ -743,6 +762,13 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
 	}
 	need.resolvePulled(ctx.pulledDerived)
+	if len(s.Targets) > 0 {
+		need.withoutList = func() *foreignNeed {
+			c := *s
+			c.Targets = nil
+			return statementNeed(&c, ctx)
+		}
+	}
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
 	}

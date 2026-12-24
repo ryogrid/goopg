@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -166,4 +167,135 @@ func namesOutput(e parser.Expr, targets []parser.ResTarget) bool {
 		c, ok := t.Expr.(*parser.ColumnRef)
 		return ok && c.Column == name.Column
 	})
+}
+
+// subqueryOutputs are the columns of a subquery in FROM over the scans of its FROM
+// list, and the number of the subquery there.
+type subqueryOutputs struct {
+	sourceIdx int16
+	names     []string
+	exprs     []Expr
+}
+
+// markForeignLeavesOf notes for the foreign scans below p, the select list of a
+// simple subquery, how the query around it names their columns.
+func markForeignLeavesOf(p *Project, sourceIdx int16, schema Schema) {
+	if sourceIdx == 0 || len(schema) != len(p.Targets) {
+		return
+	}
+	for _, l := range foreignLeavesOf(p.Child) {
+		if l.need != nil && l.Operation == ForeignSelect {
+			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, names: outputNames(schema), exprs: p.Targets}
+		}
+	}
+}
+
+// narrow applies outer, the need of the query around the subquery of n. The search
+// of the subquery has planned the scan already when that is known.
+func (n *ForeignScan) narrow(outer *foreignNeed, cat catalog.Catalog) error {
+	c := n.ctx
+	if n.Planned && (c == nil || c.Join != nil || c.Upper != nil || n.limited || n.path == nil || n.path.RequiredOuter != 0) {
+		return nil
+	}
+	need := n.need.readBy(outer, n)
+	n.outputs = nil
+	if need == n.need {
+		return nil
+	}
+	if !n.Planned {
+		n.need = need
+		return nil
+	}
+	scan := *c.Scan
+	scan.need, scan.outputs = need, nil
+	rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
+	rel.NCols, rel.baseLeaf = len(scan.schema), c.Rel.baseLeaf
+	again := newFdwRelContext(cat, rel, &scan, c.Restrict)
+	if err := again.setForeignSize(); err != nil {
+		return err
+	}
+	if err := again.setForeignPathlist(); err != nil {
+		return err
+	}
+	// The conditions checked here are those of the first plan, in the filter above.
+	planned, _, err := again.plan(rel.CheapestTotal)
+	if err != nil {
+		return err
+	}
+	stampPlanCost(planned, rel.CheapestTotal)
+	*n = *planned
+	return nil
+}
+
+// readBy is the need of a subquery's scan when outer is that of the query around
+// it. A column of the select list that outer does not read is not needed
+// (remove_unused_subquery_outputs, or the pull-up of the subquery).
+func (n *foreignNeed) readBy(outer *foreignNeed, scan *ForeignScan) *foreignNeed {
+	if n.all || n.rows || n.wholeRow || n.rowCopies || len(n.implied) > 0 || n.withoutList == nil ||
+		outer.all || outer.rows || outer.wholeRow || outer.rowCopies {
+		return n
+	}
+	o := scan.outputs
+	known := true
+	through := func(refs *foreignRefs) (out foreignRefs) {
+		for _, r := range refs.seq {
+			mine := r.qual == "" || r.qual == relationKey(o.sourceIdx)
+			switch {
+			case mine && (r.col == "*" || r.col == foreignRowRef):
+				known = false
+			case !mine || !slices.Contains(o.names, r.col):
+				// A name that is not one of the select list can be that of the
+				// subquery, whose row is read then.
+				known = known && r.qual != ""
+				out.n++
+			default:
+				for i, name := range o.names {
+					if name != r.col {
+						continue
+					}
+					known = WalkExprHostScope(o.exprs[i], func(e Expr) {
+						if c, ok := e.(*ColumnRef); ok {
+							key := ""
+							if c.SourceTableIdx != 0 {
+								key = relationKey(c.SourceTableIdx)
+							}
+							out.add(key, c.Name)
+						}
+					}) && known && !exprHasSublinkPlan(o.exprs[i])
+				}
+			}
+		}
+		out.n += refs.n - len(refs.seq) // those of other levels
+		out.at = refs.at
+		return out
+	}
+	list := through(&outer.refs)
+	conjuncts := slices.Clone(outer.conjuncts)
+	for i := range conjuncts {
+		c := &conjuncts[i]
+		c.refs, c.opaque, c.ambiguous, c.twins = through(&c.refs), false, false, 0
+		c.nrefs = c.refs.n
+	}
+	if !known {
+		return n
+	}
+	need := n.withoutList()
+	for name, by := range list.cols {
+		for key := range by {
+			if need.refs.cols[name] == nil {
+				if need.refs.cols == nil {
+					need.refs.cols = map[string]map[string]bool{}
+				}
+				need.refs.cols[name] = map[string]bool{}
+			}
+			need.refs.cols[name][key] = true
+		}
+	}
+	need.refs.seq = append(list.seq, need.refs.seq...)
+	need.refs.n += list.n
+	need.refs.at = append(slices.Clone(list.at), need.refs.at...)
+	for _, c := range conjuncts {
+		need.addConjunct(c)
+	}
+	return need
 }

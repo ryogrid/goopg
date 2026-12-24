@@ -1949,6 +1949,11 @@ type AggregateCall struct {
 
 func (a AggregateCall) Pos() int { return a.pos }
 
+// GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
+// its input column Input. Target is the entry of the select list that it stands
+// for, or -1.
+type GroupItem struct{ Key, Input, Target int }
+
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
 // Passthrough holds expressions for columns that are functionally determined
@@ -2086,6 +2091,10 @@ type Aggregate struct {
 	// carry it (PG forces the rollup order there).
 	GroupClause []GroupClauseKey
 
+	// Written is GROUP BY as written (parse->groupClause), which has the keys
+	// that are left out of GroupExprs and those that are there twice. It is nil
+	// for grouping sets.
+	Written []GroupItem
 	// PrunedGroupInputs are the input-column indices of the GROUP BY items
 	// that remove_useless_groupby_columns and the redundant-pathkey filter
 	// (groupkeyconst.go) dropped from GroupExprs, ascending. The aggregate

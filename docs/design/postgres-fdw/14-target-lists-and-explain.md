@@ -250,6 +250,20 @@ are found one by one too (`AddColumns`). Names remain only for what does not res
 Still all columns: the common columns' relations of a NATURAL join, partitions under a column alias list, sources of UPDATE, DELETE and MERGE (row marks). Not
 done of the plan below: the `attrs` order with RTIDs and clause sets, which P18-6 and P18-8 need, and `narrowcostinputs.go`.
 
+### Done (P18-8), differently
+
+The core keeps the reltarget (`FdwRelContext.Target`), and `build_tlist_to_deparse` is `joinTarget` and `foreignGroupingOK` of the wrapper, so there is no
+`levelNeeds`; the needs of P18-4 were completed instead:
+
+- A subquery or view in a JOIN is planned by itself, before the need of the query around it is known. `ForeignScan.narrow` then
+  translates that need through the select list (`foreignNeed.readBy`) and plans the scan again.
+- The members of an equivalence class with a relation outside a join are needed above it (`classColumnsAbove`, `ec_relids`).
+- GROUP BY goes to the wrapper as written (`Aggregate.Written`, `FdwUpper.Clause`): in its order, with the keys that a constant makes redundant and
+  with repeated ones. The aggregation here groups by each key once (`processed_groupClause`).
+
+Open: the columns of the window clause in the target of the grouping (`make_window_input_target`); a condition of the query around a subquery in a JOIN is
+checked here, not by the server; EXPLAIN of a local join does not show the class members (`PlanTargets`).
+
 ### Plan
 
 One structure per query level, filled from **resolved** expressions, `optimizer/levelneeds.go`:
@@ -440,7 +454,7 @@ UPDATE/DELETE and RETURNING 44, whole row 20, source of INSERT 19, order or name
 | P18-6 (done) | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
 | P18-7a (lists done; the writer for JSON is open) | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |
 | P18-7b (done for one table; a tree with foreign members keeps the lists of `lockedoutput.go`; with FROM or partitions of local tables after P16-11) | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |
-| P18-8 | Reltarget and order handed to the wrapper; repeated group key (§6) | P18-4 | M | `foreignjoin.go`, `foreignupper.go`, `contrib/postgresfdw` | "the columns are in another order" (join, upper), "a repeated grouping key ...", "the columns that only ORDER BY needs ..." |
+| P18-8 (done but for the points in §6) | Reltarget and order handed to the wrapper; repeated group key (§6) | P18-4 | M | `foreignjoin.go`, `foreignupper.go`, `contrib/postgresfdw` | "the columns are in another order" (join, upper), "a repeated grouping key ...", "the columns that only ORDER BY needs ..." |
 | P18-9 | Whole row fetched as a row (§6) | P18-8, P15-12 | M | `contrib/postgresfdw`, `foreignjoin.go`, `executor` foreign scan | `wholerow`; "the columns of a row are fetched, not the row" (join, modify, dmljoin) |
 | P18-10 | Range-table numbers when allocated (§8) | P16-7 | M | `foreignrtable.go`, `rtid_flat_order.go`, `planstate.go` | `rtindex`; "a view's table has another number" (modify, dmljoin) |
 | P18-11 | Names by origin, typed constants, collations (§9) | P18-6; casts: document 11 | M | `explain_names.go`, `operators_explain.go` | `names` (18); scan "EXPLAIN writes the filter or the join differently ..." |

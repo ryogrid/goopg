@@ -3889,7 +3889,7 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		// qualified stays (TPC-DS Q97's FULL join keys print right by name,
 		// and the positional walk misreads that join's merged columns).
 		bareKey := func(e optimizer.Expr, txt string) string {
-			if _, isCol := e.(*optimizer.ColumnRef); !isCol || !qualify || strings.Contains(txt, ".") {
+			if !qualify {
 				return txt
 			}
 			out := txt

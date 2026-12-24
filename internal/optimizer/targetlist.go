@@ -1119,7 +1119,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	for _, at := range up.TargetAt {
 		switch {
 		case at >= 0:
-			out = addEntries(out, w.source(x, at))
+			out = append(out, w.source(x, at)) // a column can be selected twice
 		case len(here) > 0:
 			out, here = append(out, here[0]), here[1:]
 		}
