@@ -16475,14 +16475,14 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// FromPred also carries the view's own qual (viewQual) when the
 		// target is a view, restricting the cross-product to rows the view
 		// itself would expose (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		upd := &Update{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf, Set: set,
 			FromScans: scans, FromSchema: joined,
 			FromPred:      andExpr(s.Pos(), viewQual, pred),
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
@@ -16507,7 +16507,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: SET / WHERE sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16559,7 +16559,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, err
 		}
 	}
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
@@ -16656,14 +16656,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// cross-product and applies UsingPred against the combined row.
 		// UsingPred also carries the view's own qual (viewQual) when the
 		// target is a view (root-0025 deferred item 3).
-		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), CurrentOf: s.CurrentOf, RTID: targetRTID}
 		if tbl.View != nil {
 			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 				return nil, err
 			}
 		}
 		del := &Delete{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, CurrentOf: s.CurrentOf,
 			UsingScans: scans, UsingSchema: joined,
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
@@ -16692,7 +16692,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ctx.cat = cat
 	// A-01(ii) cut 2: WHERE / RETURNING sublinks allocate from the statement scope.
 	ctx.rtScope = scope
-	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
+	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, CurrentOf: s.CurrentOf, RTID: targetRTID}
 	if tbl.View != nil {
 		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
 			return nil, err
@@ -16731,7 +16731,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	} else if viewQual != nil {
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
-	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only}
+	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, CurrentOf: s.CurrentOf}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
