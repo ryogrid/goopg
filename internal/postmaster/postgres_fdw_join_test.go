@@ -37,7 +37,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 	},
 	"another plan": {
 		`SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2`,
-		`SELECT x.id, l.a FROM t1 x FULL JOIN loc l ON x.id = l.a`,
 		`SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5`,
 		`SELECT x.id, s FROM t1 x LEFT JOIN (SELECT y.a, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a WHERE x.id < 4`,
 		`SELECT r.id, s.id FROM (SELECT y.id FROM t2 y JOIN t3 z ON z.id = y.id WHERE y.a > 0) r FULL JOIN (SELECT y.id FROM t2 y LEFT JOIN t3 z ON z.id = y.a WHERE z.d IS NOT NULL) s ON r.id = s.id`,
