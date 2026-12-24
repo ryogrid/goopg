@@ -426,13 +426,13 @@ func (d *foreignDDL) expressionsOfType(o *ddlOp, t userType) (out []*dropObject)
 		return nil
 	}
 	schema := cmpSchema(d.im.SchemaNameForOID(t.namespace))
-	r := typeRenamer{old: strings.ToLower(t.name), byName: true}
+	r := typeRenamer{old: t.name, byName: true}
 	names := func(name string, row uint32) bool {
 		if row != 0 {
 			return row == t.oid
 		}
 		written, _, qualified := strings.Cut(name, ".")
-		return r.is(name) && (!qualified || strings.EqualFold(strings.Trim(written, `"`), schema))
+		return r.is(name) && (!qualified || strings.Trim(written, `"`) == schema)
 	}
 	uses := func(expr any) bool {
 		sql, ok := expr.(string)

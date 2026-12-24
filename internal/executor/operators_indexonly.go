@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -961,7 +960,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 		}
 		return numericDatumFromBig(m, scale), n, nil
 	case isVarcharType(typeName), isCharType(typeName), isTextType(typeName), isNameType(typeName),
-		strings.ToLower(typeName) == "uuid":
+		typeName == "uuid":
 		raw, n, err := nbtree.DecodeVarcharLen(key)
 		return NewStringDatum(string(raw)), n, err
 	default:
@@ -1165,7 +1164,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		return numericDatumFromBig(m, scale), nil
 
 	case isVarcharType(typeName), isCharType(typeName), isTextType(typeName), isNameType(typeName),
-		strings.EqualFold(typeName, "uuid"):
+		typeName == "uuid":
 		// uuid rides EncodeVarchar (its canonical lowercase-hex text compares as
 		// uuid_cmp's memcmp does), and its sibling decodeIndexKeyColumn has
 		// always listed it here. Without this arm uuid reached the `default:`

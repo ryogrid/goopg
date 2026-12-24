@@ -12,7 +12,6 @@ import (
 func geoConvert(s, from, to string) (out Datum, ok bool, err error) {
 	var pts [][2]float64
 	closed := true
-	from, to = strings.ToLower(from), strings.ToLower(to)
 	var perr *ExecError
 	switch from + " " + to {
 	case "point box":
@@ -128,7 +127,7 @@ func finiteGeo(text string, vs ...float64) (Datum, error) {
 }
 
 func isGeoTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "point", "box", "lseg", "path", "polygon", "circle":
 		return true
 	}

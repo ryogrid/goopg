@@ -322,7 +322,7 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 		}
 		m := p.d.findMember(kind, name.Schema, name.Name, am)
 		if m == nil {
-			for _, c := range p.d.matchingMembers(kind, func(n string, _, _ uint32) bool { return strings.EqualFold(n, name.Name) }) {
+			for _, c := range p.d.matchingMembers(kind, func(n string, _, _ uint32) bool { return n == name.Name }) {
 				m = c
 			}
 		}
@@ -333,13 +333,13 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 		return obj
 	case "collation":
 		for _, c := range p.d.im.ListUserCollationsForDBOid(p.d.dbOid) {
-			if schema, ok := inSchema(c.NamespaceOID); ok && strings.EqualFold(c.Name, name.Name) {
+			if schema, ok := inSchema(c.NamespaceOID); ok && c.Name == name.Name {
 				return &ownedObject{kind: kind, name: c.Name, written: written, schema: schema, owner: c.Owner}
 			}
 		}
 	case "conversion":
 		for _, c := range p.d.im.ListUserConversionsForDBOid(p.d.dbOid) {
-			if schema, ok := inSchema(c.NamespaceOID); ok && strings.EqualFold(c.Name, name.Name) {
+			if schema, ok := inSchema(c.NamespaceOID); ok && c.Name == name.Name {
 				return &ownedObject{kind: kind, name: c.Name, written: written, schema: schema, owner: c.Owner}
 			}
 		}

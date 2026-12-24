@@ -126,7 +126,7 @@ func pgProcArgOIDs(cat catalog.Catalog, r *catalog.Routine) []uint32 {
 // consulted first and the text fallback is kept only when they know nothing
 // either.
 func PGProcTypeOID(cat catalog.Catalog, spelling string, routineDB uint32) uint32 {
-	if oid, ok := pgProcPseudoTypeOIDs[strings.ToLower(strings.TrimSpace(spelling))]; ok {
+	if oid, ok := pgProcPseudoTypeOIDs[strings.TrimSpace(spelling)]; ok {
 		return oid
 	}
 	builtin := catalog.TypeNameToOID(spelling)

@@ -434,7 +434,7 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 
 // isBtreeUnsupportedType returns true for types without a default btree opclass.
 func isBtreeUnsupportedType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "point", "line", "lseg", "box", "path", "polygon", "circle",
 		"json", "jsonpath", "xml", "xid", "cid", "aclitem", "refcursor", "pg_snapshot", "txid_snapshot", "gtsvector":
 		return true
@@ -444,7 +444,7 @@ func isBtreeUnsupportedType(typeName string) bool {
 
 // isHashUnsupportedType is isBtreeUnsupportedType for hash.
 func isHashUnsupportedType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "xid", "cid", "aclitem":
 		return false
 	case "money", "bit", "varbit", "bit varying", "tsvector", "tsquery":
@@ -527,7 +527,7 @@ func partKeyHasIntegerType(parent *catalog.Table) bool {
 	keyCol := parent.PartitionKey[0]
 	for _, col := range parent.Columns {
 		if col.Name == keyCol {
-			switch strings.ToLower(col.Type.Name) {
+			switch col.Type.Name {
 			case "int", "int2", "int4", "int8", "integer", "bigint", "smallint":
 				return true
 			}
@@ -544,7 +544,7 @@ func partKeyFirstTypeName(parent *catalog.Table) string {
 	keyCol := parent.PartitionKey[0]
 	for _, col := range parent.Columns {
 		if col.Name == keyCol {
-			switch strings.ToLower(col.Type.Name) {
+			switch col.Type.Name {
 			case "int", "int4":
 				return "integer"
 			case "int2":

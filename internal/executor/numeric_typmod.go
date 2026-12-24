@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -29,7 +28,7 @@ func isTypmodNumericColumn(c catalog.Column) bool {
 	if c.Type.IsArray {
 		return false
 	}
-	n := strings.ToLower(c.Type.Name)
+	n := c.Type.Name
 	return (n == "numeric" || n == "decimal") && len(c.Type.Args) > 0
 }
 

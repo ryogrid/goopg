@@ -960,9 +960,8 @@ func TestUserPGTypeRowForComposite(t *testing.T) {
 	if ct2.OID != ct.OID || ct2.ArrayOID != ct.ArrayOID || ct2.RelOID != ct.RelOID {
 		t.Fatalf("re-register changed OIDs: %+v vs %+v", ct2, ct)
 	}
-	// LookupCompositeType is case-insensitive.
-	if got := cat.LookupCompositeType("ADDR"); got == nil || got.OID != ct.OID {
-		t.Fatalf("LookupCompositeType(ADDR)=%+v want OID %d", got, ct.OID)
+	if got := cat.LookupCompositeType("ADDR"); got != nil {
+		t.Fatalf("LookupCompositeType(ADDR)=%+v, which is another type", got)
 	}
 
 	row := buildUserPGTypeRowForComposite(ct)

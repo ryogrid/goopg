@@ -1838,7 +1838,7 @@ func decodeTextArray(blob []byte) []string {
 // resolution (M0030-0005). Returns OIDText as a safe fallback for unknown
 // types.
 func TypeNameToOID(typName string) uint32 {
-	switch strings.ToLower(typName) {
+	switch typName {
 	case "int4", "int", "integer":
 		return OIDInt4
 	case "int8", "bigint":
@@ -2018,7 +2018,7 @@ func TypeNameToOID(typName string) uint32 {
 		// `foo[]`) keep the OIDText(25) fallback — no OID is fabricated.
 		return 2287
 	default:
-		if o, ok := rangeTypeOID(strings.ToLower(typName)); ok {
+		if o, ok := rangeTypeOID(typName); ok {
 			return o // M0149-0099
 		}
 		return OIDText // safe fallback

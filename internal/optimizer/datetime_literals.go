@@ -134,6 +134,9 @@ func unifiedArgs(e Expr) [][]Expr {
 
 // commonType is the name of the type that es get together, "" if it is not known.
 func (a argTyper) commonType(es []Expr) (name string) {
+	if len(es) == 0 { // array[]
+		return ""
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			if _, ok := p.(parsefunc.Unresolved); !ok {
@@ -156,7 +159,7 @@ func (a argTyper) commonType(es []Expr) (name string) {
 }
 
 func isDateTimeType(name string) bool {
-	typ := commonTypeCanonical(strings.ToLower(name))
+	typ := commonTypeCanonical(name)
 	return typ == "interval" || castTargetTakesStringLiteral(typ)
 }
 
@@ -189,7 +192,7 @@ func literalFixer(settings PlannerSettings) func(Expr) {
 		}
 		if c, ok := e.(*CastExpr); ok && isUntypedSource(c.SourceType) {
 			if sc, ok := c.Operand.(*StringConst); ok {
-				fix(strings.ToLower(c.TargetType), &sc.Value)
+				fix(c.TargetType, &sc.Value)
 			}
 		}
 	}
@@ -360,7 +363,6 @@ func CurrentTimeLiterals(n Node) []CurrentTimeLiteral {
 	var out []CurrentTimeLiteral
 	seen := map[Expr]bool{}
 	add := func(lit Expr, typ, value string) {
-		typ = strings.ToLower(typ)
 		if seen[lit] || !castTargetTakesStringLiteral(typ) || !namesCurrentTime(value) {
 			return
 		}

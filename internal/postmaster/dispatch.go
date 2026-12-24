@@ -18,6 +18,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -642,7 +643,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					} else if code, msg := planErrorFields(planErr); strings.HasPrefix(string(code), "42") && analyzableStmt(ps.Query) != nil {
+					} else if code, msg := planErrorFields(planErr); analysisErrorCode(string(code)) && analyzableStmt(ps.Query) != nil {
 						prepStmts.Delete(ps.Name)
 						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
@@ -2724,16 +2725,17 @@ func formatTypeName(t catalog.Type) string {
 	if oid := c.TypeOID(t); oid != 0 {
 		return c.FormatTypeBE(oid)
 	}
-	if t.IsArray {
-		return t.Name + "[]"
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if name = sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
+		return name + "[]"
 	}
-	return t.Name
+	return name
 }
 
 // isValidSQLTypeName reports whether t is a known built-in SQL type name.
 // Used to validate PREPARE parameter type declarations (SQLSTATE 42704).
 func isValidSQLTypeName(t string) bool {
-	s := strings.ToLower(strings.TrimSpace(t))
+	s := strings.TrimSpace(t)
 	if s == "" {
 		return false
 	}
@@ -2863,7 +2865,7 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 		if !ok {
 			return nil, &executor.ExecError{Code: "42804", Pos: optimizer.ExprLocation(p),
 				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
-					from.Name, strings.Trim(normPrepParamType(target), `"`)),
+					from.Name, formatTypeName(catalog.Type{Name: target})),
 				Hint: "You will need to rewrite or cast the expression."}
 		}
 		params[i] = d
@@ -3694,7 +3696,7 @@ func (s *Server) maybeConvertCellsForClientEncoding(cells [][]byte, getSetting f
 // protocol advertises. A name no built-in type carries falls back to text
 // (25); wireTypeOID resolves those against the user-defined types first.
 func typeOIDFor(t catalog.Type) uint32 {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int2", "smallint", "smallserial":
 		return 21
 	case "int4", "integer", "int", "serial":
@@ -3754,7 +3756,7 @@ func typeOIDFor(t catalog.Type) uint32 {
 		// `<name>::regtype` casts. M0122-0005 pg_typeof()::oid follow-up.
 		return catalog.OIDRegtype
 	}
-	return builtinWireTypeOID(strings.ToLower(t.Name))
+	return builtinWireTypeOID(t.Name)
 }
 
 // executeFetch answers a FETCH, or a MOVE, on the simple protocol.

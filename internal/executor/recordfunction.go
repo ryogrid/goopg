@@ -163,7 +163,7 @@ func isRowType(ctx *Context, t catalog.Type) bool {
 // makesRecord reports that the columns of the last statement of r make up the
 // record that r returns. A function with one output column returns its value.
 func makesRecord(ctx *Context, r *catalog.Routine, out optimizer.Schema) bool {
-	return routineOutParamCount(r) == 0 && strings.EqualFold(r.ReturnType.Name, "record") && !r.ReturnType.IsArray && !isOneRecord(ctx, columnsOfSchema(out))
+	return routineOutParamCount(r) == 0 && r.ReturnType.Name == "record" && !r.ReturnType.IsArray && !isOneRecord(ctx, columnsOfSchema(out))
 }
 
 func (rec *recordResult) addQueryRow(row Row) error {
@@ -175,7 +175,7 @@ func (rec *recordResult) addQueryRow(row Row) error {
 				continue
 			}
 			round := roundFloatToInt
-			switch catalog.TypeNameToOID(strings.ToLower(rec.from[i].Type.Name)) {
+			switch catalog.TypeNameToOID(rec.from[i].Type.Name) {
 			case catalog.OIDFloat4:
 				round = roundFloat4ToInt
 			case catalog.OIDFloat8:
@@ -280,7 +280,7 @@ func (f *plpgsqlFrame) elementTypes(elems []parser.Expr) []catalog.Column {
 
 // typeFromSpelling reads a type name with its modifier and brackets.
 func typeFromSpelling(s string) catalog.Type {
-	t := catalog.Type{Name: strings.ToLower(strings.TrimSpace(s))}
+	t := catalog.Type{Name: strings.TrimSpace(s)}
 	t.Name, t.IsArray = strings.CutSuffix(t.Name, "[]")
 	if i, j := strings.IndexByte(t.Name, '('), strings.IndexByte(t.Name, ')'); i > 0 && j > i {
 		for _, a := range strings.Split(t.Name[i+1:j], ",") {
@@ -311,7 +311,6 @@ type columnType struct {
 
 func columnTypeOf(ctx *Context, c catalog.Column) columnType {
 	im, _ := underlyingInMemory(ctx.Catalog)
-	c.Type.Name = strings.ToLower(c.Type.Name)
 	if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
 		c.Type.Name, c.Type.IsArray = elem, true
 	}
@@ -377,7 +376,7 @@ func (t columnType) assignable(ctx *Context, to columnType) bool {
 // resolveColumnDefinition is the type and the collation of a column definition
 // (typenameTypeIdAndMod, GetColumnDefCollation).
 func resolveColumnDefinition(cat catalog.Catalog, d parser.ColumnDefinition) (catalog.Column, error) {
-	c := catalog.Column{Name: d.Name, Type: catalog.Type{Name: strings.ToLower(d.Type.Name), Args: d.Type.Args, IsArray: d.Type.IsArray}}
+	c := catalog.Column{Name: d.Name, Type: catalog.Type{Name: d.Type.Name, Args: d.Type.Args, IsArray: d.Type.IsArray}}
 	im, sp := sessionTypeScope(cat)
 	if im == nil {
 		return c, nil
@@ -580,7 +579,7 @@ func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 			return []byte(rowToCompositeText(ctx, fields, row)), nil
 		}
 	}
-	if name := strings.ToLower(typ.Name); !typ.IsArray && (name == "json" || name == "jsonb") {
+	if name := typ.Name; !typ.IsArray && (name == "json" || name == "jsonb") {
 		return []byte(v.raw), nil
 	}
 	return []byte(v.text()), nil

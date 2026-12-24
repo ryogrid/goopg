@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -112,7 +111,7 @@ func (o *ddlOp) languageSupportFunc(name parser.ObjectName, argType, wantRet str
 	if err != nil {
 		return 0, err
 	}
-	if wantRet != "" && !strings.EqualFold(r.ReturnType.Name, wantRet) {
+	if wantRet != "" && r.ReturnType.Name != wantRet {
 		return 0, &ExecError{Code: "42809", Pos: pos, Message: fmt.Sprintf("function %s must return type %s", name.String(), wantRet)}
 	}
 	return r.OID, nil

@@ -291,7 +291,7 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 // is the one that a scan gives. The chunks hold text because logical decoding
 // sends it as it is (toastValueText).
 func longValueText(ctx *Context, col catalog.Column, d Datum, limit int) (string, bool, error) {
-	name := strings.ToLower(col.Type.Name)
+	name := col.Type.Name
 	switch {
 	case !pgPhysicalTypeIsVarlena(col.Type):
 		return "", false, nil
@@ -665,7 +665,7 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 // has stored.
 func detoastedDatum(ctx *Context, col catalog.Column, data []byte) (Datum, error) {
 	if !col.Type.IsArray {
-		switch strings.ToLower(col.Type.Name) {
+		switch col.Type.Name {
 		case "bytea":
 			return NewBytesDatum(data), nil
 		case "numeric", "decimal":
@@ -676,7 +676,7 @@ func detoastedDatum(ctx *Context, col catalog.Column, data []byte) (Datum, error
 			d, _, err := decodePhysicalPGValueMctx(col.Type, enc, nil)
 			return d, err
 		}
-	} else if strings.HasPrefix(strings.ToLower(col.Type.Name), "reg") {
+	} else if strings.HasPrefix(col.Type.Name, "reg") {
 		// The names of the objects are those of now.
 		enc, err := encodeArrayValuePG(col.Type, NewStringDatum(string(data)))
 		if err != nil {

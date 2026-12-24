@@ -39,7 +39,7 @@ func declaredParamType(spelled string) catalog.Type {
 		}
 		s = strings.TrimSpace(s[:i]) + rest
 	}
-	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	s = strings.Join(strings.Fields(s), " ")
 	if s == "char" || s == "character" {
 		s = "bpchar"
 	}

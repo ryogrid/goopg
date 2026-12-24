@@ -209,7 +209,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		return "", fmt.Errorf("kind %d cannot encode as %s", d.Kind, t.Name)
 	}
 
-	tname := strings.ToLower(t.Name)
+	tname := t.Name
 
 	// jsonb is canonicalised at the input boundary (M0119-0006, 64th slice):
 	// PG stores a parsed tree and re-emits jsonb_out's canonical form on every
@@ -537,7 +537,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	if t.IsArray {
 		return encodeArrayValuePGCtx(t, d, ctx, pos)
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "bool", "boolean":
 		var b bool
 		switch d.Kind {
@@ -662,7 +662,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		binary.LittleEndian.PutUint64(buf[:], u)
 		return buf[:], nil
 	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "cid":
-		v, err := regIdentifierOIDFromDatum(d, strings.ToLower(t.Name))
+		v, err := regIdentifierOIDFromDatum(d, t.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -1186,7 +1186,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 			return nil, err
 		}
 		if catalog.FixedLengthGeoTid() {
-			return fixedgeo.Encode(strings.ToLower(t.Name), s)
+			return fixedgeo.Encode(t.Name, s)
 		}
 		return varlenaTextBytes(s), nil
 	default:
@@ -1555,7 +1555,7 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 		if info != nil {
 			align, tname, isVarlena = info[i].align, info[i].lower, info[i].isVarlena
 		} else {
-			tname = strings.ToLower(c.Type.Name)
+			tname = c.Type.Name
 			align = physicalPGTypeAlignLowered(c.Type, tname)
 			isVarlena = pgPhysicalTypeIsVarlena(c.Type)
 		}
@@ -1685,7 +1685,7 @@ func alignPhysicalPGOffset(off, align int) int {
 }
 
 func physicalPGTypeAlign(t catalog.Type) int {
-	return physicalPGTypeAlignLowered(t, strings.ToLower(t.Name))
+	return physicalPGTypeAlignLowered(t, t.Name)
 }
 
 // physicalPGTypeAlignLowered is physicalPGTypeAlign with the lowercased type
@@ -1766,7 +1766,7 @@ func decodePhysicalPGValueMctxStyled(t catalog.Type, data []byte, sctx *mmgr.Con
 	// M0118-0002. The session DateStyle/TimeZone rides along because goopg
 	// renders the element text here, where upstream's array_out would render it
 	// at output time (M0119-0006).
-	return decodePhysicalPGValueLowered(&t, strings.ToLower(t.Name), data, sctx, st)
+	return decodePhysicalPGValueLowered(&t, t.Name, data, sctx, st)
 }
 
 // decodePhysicalPGValueLowered is decodePhysicalPGValueMctxStyled with the

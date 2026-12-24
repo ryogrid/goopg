@@ -13,7 +13,7 @@ import (
 // The input and output of regconfig and regdictionary.
 
 func isTextSearchRegType(name string) bool {
-	return strings.EqualFold(name, "regconfig") || strings.EqualFold(name, "regdictionary")
+	return name == "regconfig" || name == "regdictionary"
 }
 
 type textSearchObject struct {
@@ -22,7 +22,7 @@ type textSearchObject struct {
 }
 
 func textSearchObjects(im *catalog.InMemory, typeName string, dbOid uint32) (out []textSearchObject) {
-	if strings.EqualFold(typeName, "regconfig") {
+	if typeName == "regconfig" {
 		for _, c := range im.TSConfigs(dbOid) {
 			out = append(out, textSearchObject{c.OID, c.NamespaceOID, c.Name})
 		}
@@ -84,7 +84,7 @@ func lookupTextSearch(ctx *Context, typeName string, names []string, pos int, in
 		}
 	}
 	kind := "configuration"
-	if strings.EqualFold(typeName, "regdictionary") {
+	if typeName == "regdictionary" {
 		kind = "dictionary"
 	}
 	return 0, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("text search %s \"%s\" does not exist", kind, full)}
@@ -132,7 +132,7 @@ func textSearchName(im *catalog.InMemory, typeName string, oid uint32, qualify f
 // regCast casts to t, a reg* type. The value keeps the OID; its name appears when it is
 // written.
 func regCast(ctx *Context, x *optimizer.CastExpr, t string, v Datum) (Datum, error) {
-	source := strings.ToLower(x.SourceType)
+	source := x.SourceType
 	if v.Kind == KindInt && t != "regtype[]" {
 		switch source {
 		case "int2", "smallint", "int4", "integer", "int":

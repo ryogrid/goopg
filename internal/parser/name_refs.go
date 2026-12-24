@@ -98,7 +98,7 @@ func (w *nameRefWalk) node(v reflect.Value) {
 			w.add(NameRef{Kind: ColumnRelRef, Pos: x.pos, Schema: x.Schema, Name: x.Table})
 		}
 	case CastExpr:
-		if strings.EqualFold(x.Type.Name, "regclass") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
+		if x.Type.Name == "regclass" && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			w.regclass(x.Operand)
 		}
 	}

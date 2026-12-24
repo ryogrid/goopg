@@ -589,9 +589,8 @@
  Append
    ->  Hash Join
 -        Output: ev_2.v, ev2_2.w
--        Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
+         Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
                      Output: ev2_2.w, ev2_2.tenant, ev2_2.day
@@ -611,9 +610,8 @@
                            Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
    ->  Hash Join
 -        Output: ev_5.v, ev2_5.w
--        Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_5.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
+         Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
                      Output: ev2_5.w, ev2_5.tenant, ev2_5.day
@@ -633,9 +631,8 @@
                            Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
    ->  Hash Join
 -        Output: ev_8.v, ev2_8.w
--        Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_8.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
+         Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
                      Output: ev2_8.w, ev2_8.tenant, ev2_8.day
@@ -1454,9 +1451,8 @@
  Append
    ->  Hash Join
 -        Output: ev_2.v, ev2_2.w
--        Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
+         Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
                      Output: ev2_2.w, ev2_2.tenant, ev2_2.day
@@ -1476,9 +1472,8 @@
                            Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
    ->  Hash Join
 -        Output: ev_5.v, ev2_5.w
--        Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_5.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
+         Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
                      Output: ev2_5.w, ev2_5.tenant, ev2_5.day
@@ -1498,9 +1493,8 @@
                            Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
    ->  Hash Join
 -        Output: ev_8.v, ev2_8.w
--        Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2_8.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
+         Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
                      Output: ev2_8.w, ev2_8.tenant, ev2_8.day

@@ -77,7 +77,7 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 		return nil
 	}
 	var cols []catalog.Column
-	if strings.EqualFold(f.types[idx].Name, "record") {
+	if f.types[idx].Name == "record" {
 		cols = f.recordTypes(e) // before the fields of the old value go, as e may name the variable
 	} else {
 		for _, c := range fieldsOfType(ctx, f.types[idx]) {
@@ -111,7 +111,7 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 
 // noField is the error for a field that the record variable name does not have.
 func (f *plpgsqlFrame) noField(name, field string) error {
-	if idx, ok := f.lookup(name); ok && f.compositeVarFields[name] == nil && f.values[idx].IsNull() && strings.EqualFold(f.types[idx].Name, "record") {
+	if idx, ok := f.lookup(name); ok && f.compositeVarFields[name] == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
 		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
 			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
 	}

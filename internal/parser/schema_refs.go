@@ -100,7 +100,7 @@ func (c *schemaRefs) constant(typ ObjectName, e Expr) {
 	if !ok || typ.Schema != "" && typ.Schema != "pg_catalog" {
 		return
 	}
-	switch strings.ToLower(typ.Name) {
+	switch typ.Name {
 	case "regclass", "regtype", "regproc", "regprocedure", "regoper", "regoperator", "regcollation", "regconfig", "regdictionary":
 	default:
 		return

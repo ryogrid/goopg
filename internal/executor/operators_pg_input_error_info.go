@@ -60,7 +60,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 	}
 
 	v := strings.TrimSpace(valDatum.StringValue())
-	t := strings.ToLower(strings.TrimSpace(typDatum.StringValue()))
+	t := inputTypeName(typDatum.StringValue())
 
 	// Validate the input against the type.
 	var message, sqlCode string

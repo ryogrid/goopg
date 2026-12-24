@@ -26,7 +26,6 @@
 package xlog
 
 import (
-	"strings"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -290,7 +289,7 @@ func relationDefMatches(def *RelationDef, t *catalog.Table) bool {
 	for i, col := range t.Columns {
 		dc := def.Columns[i]
 		if dc.Name != col.Name || dc.Dropped != col.Dropped || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
-			!strings.EqualFold(dc.Type.Name, col.Type.Name) {
+			dc.Type.Name != col.Type.Name {
 			return false
 		}
 	}

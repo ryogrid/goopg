@@ -105,7 +105,7 @@ func depTypeRef(spelling string) (string, bool) {
 		s = strings.TrimSpace(s[:i])
 	}
 	s = strings.TrimSpace(depTypeBaseName(s))
-	return strings.ToLower(strings.Trim(s, `"`)), isArray
+	return strings.Trim(s, `"`), isArray
 }
 
 // columnTypeRef is a column's declared type: the domain name when it was
@@ -131,7 +131,7 @@ func columnDomain(im *catalog.InMemory, dbOid uint32, col catalog.Column) *catal
 	if i := strings.IndexAny(ref, "[("); i >= 0 {
 		ref = strings.TrimSpace(ref[:i])
 	}
-	if d, ok := im.LookupDomain(strings.ToLower(strings.ReplaceAll(ref, `"`, "")), dbOid); ok {
+	if d, ok := im.LookupDomain(strings.ReplaceAll(ref, `"`, ""), dbOid); ok {
 		return d
 	}
 	return nil
@@ -204,14 +204,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		name, isArray := depTypeBaseName(t.Name), t.IsArray
 		if strings.HasSuffix(name, "[]") {
 			name, isArray = strings.TrimSuffix(name, "[]"), true
-		} else if strings.HasPrefix(name, "_") && base.tname != "" && strings.EqualFold(name[1:], base.tname) {
+		} else if strings.HasPrefix(name, "_") && base.tname != "" && name[1:] == base.tname {
 			name, isArray = name[1:], true
 		}
-		return base.tname != "" && isArray == wantArray && strings.EqualFold(name, base.tname)
+		return base.tname != "" && isArray == wantArray && name == base.tname
 	}
 	matchesName := func(base *typeDepNode, spelling string, wantArray bool) bool {
 		name, isArray := depTypeRef(spelling)
-		return base.tname != "" && isArray == wantArray && name == strings.ToLower(base.tname)
+		return base.tname != "" && isArray == wantArray && name == base.tname
 	}
 	routineUses := func(base *typeDepNode, r *catalog.Routine, wantArray bool) bool {
 		for i, t := range r.ArgTypes {
@@ -313,7 +313,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			}
 			// Columns of the type (AddNewAttributeTuples records each
 			// attribute's dependency on atttypid).
-			lname := strings.ToLower(base.tname)
+			lname := base.tname
 			for _, tbl := range tables {
 				if tbl.IsSequence {
 					continue
@@ -458,13 +458,13 @@ func aggregateDependencyDesc(a *catalog.UserAggregate) string {
 	for _, t := range a.ArgTypes {
 		parts = append(parts, dependencyTypeName(strings.TrimSuffix(t, "[]"), strings.HasSuffix(t, "[]")))
 	}
-	return strings.ToLower(a.Name) + "(" + strings.Join(parts, ",") + ")"
+	return a.Name + "(" + strings.Join(parts, ",") + ")"
 }
 
 func dependencyTypeName(name string, isArray bool) string {
 	canon := dropCompatCanonicalType(name)
 	if canon == "" {
-		canon = strings.ToLower(depTypeBaseName(name))
+		canon = depTypeBaseName(name)
 	}
 	if isArray {
 		canon += "[]"
@@ -477,7 +477,7 @@ func dependencyTypeName(name string, isArray bool) string {
 func (o *ddlOp) dropCompositeAttribute(cat *catalog.InMemory, ct *catalog.CompositeType, name string) error {
 	fields := make([]catalog.CompositeField, 0, len(ct.Fields))
 	for _, f := range ct.Fields {
-		if !strings.EqualFold(f.Name, name) {
+		if f.Name != name {
 			fields = append(fields, f)
 		}
 	}

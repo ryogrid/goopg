@@ -108,8 +108,8 @@ func samePartitionScheme(a, b *partScheme) bool {
 		if normalizePushTypeName(ta.Name) != normalizePushTypeName(tb.Name) || ta.IsArray != tb.IsArray {
 			return false
 		}
-		if !strings.EqualFold(sliceAt(pa.PartitionKeyOpClasses, i), sliceAt(pb.PartitionKeyOpClasses, i)) ||
-			!strings.EqualFold(sliceAt(pa.PartitionKeyCollations, i), sliceAt(pb.PartitionKeyCollations, i)) {
+		if sliceAt(pa.PartitionKeyOpClasses, i) != sliceAt(pb.PartitionKeyOpClasses, i) ||
+			sliceAt(pa.PartitionKeyCollations, i) != sliceAt(pb.PartitionKeyCollations, i) {
 			return false
 		}
 	}

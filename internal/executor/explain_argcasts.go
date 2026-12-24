@@ -55,7 +55,7 @@ func (reg *subPlanReg) coercedText(x optimizer.Expr, typ string, text func(optim
 	}
 	label := builtinTypeLabel(typ)
 	if lit, ok := coercibleLiteral(x); ok {
-		if s, ok := castLiteralConstText(lit, strings.ToLower(typ), 0, label); ok {
+		if s, ok := castLiteralConstText(lit, typ, 0, label); ok {
 			return s
 		}
 	}

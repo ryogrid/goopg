@@ -177,7 +177,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		}
 		return hstoreSend(s)
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":
 		// point_send / lseg_send / box_send / line_send / circle_send /
 		// tidsend (geo_ops.c, tid.c): the struct fields big-endian. Before
@@ -186,7 +186,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return fixedgeo.Send(strings.ToLower(t.Name), s)
+		return fixedgeo.Send(t.Name, s)
 	case "money":
 		// cash_send (cash.c): pq_sendint64 of the Cash count. M0149-0001k4.
 		c, err := moneyCents(d)
@@ -271,7 +271,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		// upstream — pq_sendint32 over the 4-byte OID — the same pairing the heap
 		// codec already uses (Hard-won Rule #2). M0119-0006 (reg* family + cid
 		// 4-byte storage, 67th slice regrole/regcollation).
-		v, err := regIdentifierOIDFromDatum(d, strings.ToLower(t.Name))
+		v, err := regIdentifierOIDFromDatum(d, t.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -530,11 +530,11 @@ func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 		s, err := hstoreRecv(payload)
 		return NewStringDatum(s), err
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":
 		// Twin of the send arm: point_recv … tidrecv, with box_recv's corner
 		// reordering and circle_recv / line_recv's rejections. M0149-0001k4.
-		s, err := fixedgeo.Recv(strings.ToLower(t.Name), payload)
+		s, err := fixedgeo.Recv(t.Name, payload)
 		if err != nil {
 			var re *fixedgeo.RecvError
 			if errors.As(err, &re) {

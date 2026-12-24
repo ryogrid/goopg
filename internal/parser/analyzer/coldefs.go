@@ -30,7 +30,7 @@ func DefinedColumns(cat catalog.Catalog, defs []parser.ColumnDefinition) ([]cata
 		if d.SetOf {
 			return nil, analyzeError(d.Pos(), "42P16", fmt.Sprintf("column \"%s\" cannot be declared SETOF", d.Name))
 		}
-		cols[i] = catalog.Column{Name: d.Name, Type: catalog.Type{Name: strings.ToLower(d.Type.Name), Args: d.Type.Args, IsArray: d.Type.IsArray}}
+		cols[i] = catalog.Column{Name: d.Name, Type: catalog.Type{Name: d.Type.Name, Args: d.Type.Args, IsArray: d.Type.IsArray}}
 		if ResolveColumnDefinition != nil {
 			c, err := ResolveColumnDefinition(cat, d)
 			if err != nil {
@@ -79,7 +79,7 @@ func functionResultClass(cat catalog.Catalog, schema string, tf *parser.TableFun
 		switch {
 		case outs > 1:
 			return resultOutColumns
-		case strings.EqualFold(r.ReturnType.Name, "record") && !r.ReturnType.IsArray && outs == 0:
+		case r.ReturnType.Name == "record" && !r.ReturnType.IsArray && outs == 0:
 			return resultRecord
 		case composite:
 			return resultNamedRecord

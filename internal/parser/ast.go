@@ -3327,7 +3327,6 @@ type AlterDomainStmt struct {
 	ConstraintName    string // for Action == "renameconstraint": the existing constraint name; also the (optional) explicit name for "addconstraint", and the target name for "dropconstraint"
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
 	CheckExpr         string   // for Action == "addconstraint": raw CHECK predicate text (e.g. "VALUE > 0"), mirrors DomainCheckClause.Expr
-	CheckInValues     []string // for Action == "addconstraint": VALUE IN (...) shortcut form, mirrors DomainCheckClause.InValues
 	NotValid          bool     // for Action == "addconstraint": existing rows are not checked
 	IfExists          bool     // for Action == "dropconstraint": IF EXISTS
 	DefaultExpr       Expr     // for Action == "setdefault": the new DEFAULT expression AST, mirrors CreateDomainStmt.Default
@@ -4673,7 +4672,7 @@ type CreateDomainStmt struct {
 	// Checks holds every CHECK constraint clause in declaration order. PG records
 	// each as a separate pg_constraint row (contype='c') and pg_dump re-emits them
 	// `ORDER BY conname`. A domain may carry several CHECKs, so this replaced the
-	// former single CheckExpr/CheckName/CheckInValues fields. DU-002 slice 385
+	// former single CheckExpr/CheckName fields. DU-002 slice 385
 	// (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheckClause
 
@@ -4706,13 +4705,11 @@ func (s *CreateDomainStmt) stmtNode() {}
 
 // DomainCheckClause is one CHECK constraint parsed from a CREATE DOMAIN. Each
 // becomes a separate pg_constraint row. Name is the explicit CONSTRAINT name
-// ("" → auto-generated `<domain>_check`[N]). Exactly one of Expr / InValues is
-// set: Expr is the raw generic predicate text (e.g. `VALUE > 0`); InValues holds
-// the allowed values from the `CHECK (VALUE IN (...))` form. DU-002 slice 385.
+// ("" → auto-generated `<domain>_check`[N]). Expr is the
+// raw predicate text (e.g. `VALUE > 0`). DU-002 slice 385.
 type DomainCheckClause struct {
-	Name     string
-	Expr     string
-	InValues []string
+	Name string
+	Expr string
 }
 
 // DropDomainStmt — DROP DOMAIN [IF EXISTS] name [CASCADE|RESTRICT]. M0097-0017.

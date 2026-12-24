@@ -132,7 +132,7 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 // costs no catalog lookup.
 func domainOfType(ctx *Context, name string) (*domainChecker, error) {
 	if ctx == nil || ctx.Catalog == nil || name == "" || name == "text" ||
-		catalog.TypeNameToOID(name) != catalog.OIDText || strings.EqualFold(name, "text") || strings.HasSuffix(name, "[]") {
+		catalog.TypeNameToOID(name) != catalog.OIDText || name == "text" || strings.HasSuffix(name, "[]") {
 		return nil, nil
 	}
 	im, ok := underlyingInMemory(ctx.Catalog)
@@ -184,7 +184,7 @@ func usesDomain(ctx *Context, t catalog.Type) (bool, error) { return usesDomainD
 
 func usesDomainDepth(ctx *Context, t catalog.Type, depth int) (bool, error) {
 	name := strings.TrimSuffix(t.Name, "[]")
-	if ctx == nil || catalog.TypeNameToOID(name) != catalog.OIDText || strings.EqualFold(name, "text") || depth > 16 {
+	if ctx == nil || catalog.TypeNameToOID(name) != catalog.OIDText || name == "text" || depth > 16 {
 		return false, nil
 	}
 	if c, err := domainOfType(ctx, name); c != nil || err != nil {

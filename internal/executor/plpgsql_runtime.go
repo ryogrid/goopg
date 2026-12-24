@@ -99,9 +99,9 @@ func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
 			se.Code, se.Message = "42601", "RETURN cannot have a parameter in a procedure"
 		case r.IsProcedure:
 			continue
-		case strings.EqualFold(r.ReturnType.Name, "void") && ret.HasValue:
+		case r.ReturnType.Name == "void" && ret.HasValue:
 			se.Message = "RETURN cannot have a parameter in function returning void"
-		case !strings.EqualFold(r.ReturnType.Name, "void") && !ret.HasValue:
+		case r.ReturnType.Name != "void" && !ret.HasValue:
 			se.Code, se.Message = "42601", "missing expression at or near \";\""
 		default:
 			continue
@@ -303,7 +303,7 @@ func setPlpgsqlFrameVar(f *plpgsqlFrame, name string, value Datum) {
 func (f *plpgsqlFrame) isRecordVar(name string) bool {
 	key := strings.TrimSpace(name)
 	if idx, ok := f.indexByName[key]; ok &&
-		(strings.EqualFold(f.types[idx].Name, "record") || f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[idx])) > 0) {
+		(f.types[idx].Name == "record" || f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[idx])) > 0) {
 		return true
 	}
 	return len(f.compositeVarFields[key]) > 0
@@ -877,7 +877,7 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 		// A function of a library that is not built in is a stub. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
 		// NULL for everything else.
-		switch strings.ToLower(r.ReturnType.Name) {
+		switch r.ReturnType.Name {
 		case "bool", "boolean":
 			return NewBoolDatum(true), nil
 		case "int2", "smallint":
@@ -1076,7 +1076,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	if err != nil {
 		return Datum{}, sqlBodyError(ctx, r, err, pos)
 	}
-	retTypeName := strings.ToLower(r.ReturnType.Name)
+	retTypeName := r.ReturnType.Name
 	if len(stmts) == 0 {
 		// Empty body with non-void return type → "final statement must be SELECT"
 		if retTypeName != "" && retTypeName != "void" {
@@ -1122,7 +1122,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		}
 	}()
 	// VOID functions: run all statements for side-effects, return NULL.
-	if strings.EqualFold(r.ReturnType.Name, "void") {
+	if r.ReturnType.Name == "void" {
 		for si, stmt := range stmts {
 			level.query = si + 1
 			// Advance command counter before each statement so later
@@ -1281,7 +1281,7 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 			return false
 		}
 	}
-	return n > 1 || !strings.EqualFold(sch[0].Type.Name, r.ReturnType.Name)
+	return n > 1 || sch[0].Type.Name != r.ReturnType.Name
 }
 
 // castSQLResult casts the columns of the last statement of an SQL function to the
@@ -1458,7 +1458,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		return nil, nil
 	}
 	// SETOF VOID returns an empty set (no columns, no rows).
-	retTypeName := strings.ToLower(r.ReturnType.Name)
+	retTypeName := r.ReturnType.Name
 	if retTypeName == "void" {
 		return nil, nil
 	}
@@ -1882,7 +1882,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		return plpgsqlOutParamResult(ctx, r, frame), nil
 	}
 	// VOID functions may fall off the end without an explicit RETURN. M0097-0025.
-	if strings.EqualFold(r.ReturnType.Name, "void") {
+	if r.ReturnType.Name == "void" {
 		return NullDatum, nil
 	}
 	frame.errState.stmt = nil
@@ -3168,10 +3168,10 @@ func mayNeedSourceType(v Datum, typ catalog.Type) bool {
 		return !typ.IsArray
 	case typ.IsArray:
 		return v.Kind == KindString
-	case isTextTypeName(typ.Name) || strings.EqualFold(typ.Name, "name"):
+	case isTextTypeName(typ.Name) || typ.Name == "name":
 		return v.Kind != KindString
 	}
-	return (v.Kind == KindNumeric || v.Kind == KindString) && isNumberBelowFloat(strings.ToLower(typ.Name))
+	return (v.Kind == KindNumeric || v.Kind == KindString) && isNumberBelowFloat(typ.Name)
 }
 
 // assignTyped is the part of the assignment cast from the type from to the type
@@ -3180,7 +3180,7 @@ func assignTyped(ctx *Context, v Datum, from, typ catalog.Type) (_ Datum, done b
 	if v.IsNull() || !mayNeedSourceType(v, typ) {
 		return v, false, nil
 	}
-	fromName, to := strings.ToLower(from.Name), strings.ToLower(typ.Name)
+	fromName, to := from.Name, typ.Name
 	fromElem, isArray := strings.CutSuffix(fromName, "[]")
 	switch {
 	case typ.IsArray:
@@ -3211,7 +3211,7 @@ func assignTyped(ctx *Context, v Datum, from, typ catalog.Type) (_ Datum, done b
 // parts change: a literal or an anonymous record that becomes a value of typ has the
 // spelling of the session, and a record variable or a text gets it.
 func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (Datum, error) {
-	toRecord := strings.EqualFold(typ.Name, "record") && !typ.IsArray
+	toRecord := typ.Name == "record" && !typ.IsArray
 	toText := isTextTypeName(typ.Name) && !typ.IsArray
 	if toText && !looksNested(v.StringValue()) {
 		if strings.HasSuffix(v.StringValue(), " ") && !bpcharCatalogType(typ) {
@@ -3862,13 +3862,13 @@ func catalogTypeFromColumnType(t parser.ColumnType) catalog.Type {
 	// IsArray carries `int[]`: without it an array variable was typed as its
 	// element type, so `a || 3` resolved to text concatenation ({1,2}3)
 	// and assignment coerced it as a scalar (M0146-0080).
-	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
+	return catalog.Type{Name: t.Name, Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
 }
 
 func normalizeCatalogType(t catalog.Type) catalog.Type {
 	// IsArray survives (M0146-0080): dropping it typed every array variable
 	// as its element type.
-	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray, RowTypeOID: t.RowTypeOID}
+	return catalog.Type{Name: t.Name, Args: append([]int64(nil), t.Args...), IsArray: t.IsArray, RowTypeOID: t.RowTypeOID}
 }
 
 // parameterType is the type of a routine's argument or result, which has no
@@ -3933,7 +3933,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	// (cast_invoker in regress plpgsql), so pos would point into the wrong
 	// text.
 	if v.Kind == KindString && !typ.IsArray {
-		tn := strings.ToLower(typ.Name)
+		tn := typ.Name
 		// time / timetz keep the string: their cast (and coerceDatumToType's
 		// time arm) yields a timestamp-shaped Datum that prints with a
 		// 1970-01-01 date wherever the type is not carried, as in RAISE
@@ -3965,7 +3965,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	if terr != nil {
 		return Datum{}, err
 	}
-	if isTextTypeName(strings.ToLower(typ.Name)) && !typ.IsArray {
+	if isTextTypeName(typ.Name) && !typ.IsArray {
 		return asText, nil
 	}
 	target := typ.Name
@@ -4002,7 +4002,7 @@ func coerceDatumToType(ctx *Context, v Datum, typ catalog.Type, pos int, subject
 	if typ.IsArray {
 		return v, nil
 	}
-	tn := strings.ToLower(typ.Name)
+	tn := typ.Name
 	switch {
 	case tn == "" || tn == "unknown":
 		return v, nil
@@ -4090,7 +4090,7 @@ func canonicalReturnType(name string) string {
 	if elem, ok := strings.CutSuffix(name, "[]"); ok {
 		return canonicalReturnType(elem) + "[]"
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "int", "int4":
 		return "integer"
 	case "int2":
@@ -4106,7 +4106,7 @@ func canonicalReturnType(name string) string {
 	case "varchar":
 		return "character varying"
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 func datumKindName(v Datum) string {
@@ -4133,7 +4133,7 @@ func datumKindName(v Datum) string {
 }
 
 func isIntegerTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int", "integer", "int2", "smallint", "int4", "int8", "bigint":
 		return true
 	default:
@@ -4142,7 +4142,7 @@ func isIntegerTypeName(name string) bool {
 }
 
 func isTextTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character":
 		return true
 	default:
@@ -4151,7 +4151,7 @@ func isTextTypeName(name string) bool {
 }
 
 func isBoolTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "bool", "boolean":
 		return true
 	default:
@@ -4160,7 +4160,7 @@ func isBoolTypeName(name string) bool {
 }
 
 func isTimeTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamp", "timestamptz", "date", "time", "timetz":
 		return true
 	default:
@@ -4489,7 +4489,7 @@ func resultColumnCount(ctx *Context, r *catalog.Routine) int {
 	// Not a composite type, which record and the rows of catalogs are too. What
 	// has no type of its own counts as text there.
 	composite := t.oid == 0 || t.oid >= catalog.FirstNormalObjectId || t.oid == 2249 ||
-		t.oid == 25 && !strings.EqualFold(r.ReturnType.Name, "text")
+		t.oid == 25 && r.ReturnType.Name != "text"
 	if _, isTable := ctx.Catalog.LookupTable(parser.ObjectName{Name: r.ReturnType.Name}); composite || isTable {
 		return 0
 	}

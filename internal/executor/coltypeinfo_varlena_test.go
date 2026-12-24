@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -54,10 +53,10 @@ func TestColTypeInfoVarlenaMatchesLive(t *testing.T) {
 			t.Errorf("%s (args=%v array=%v): memo isVarlena=%v, live=%v",
 				ty.Name, ty.Args, ty.IsArray, info[i].isVarlena, want)
 		}
-		// The memo's own `lower` must also still agree, since the decoder
-		// indexes both positionally off the same entry.
-		if info[i].lower != strings.ToLower(ty.Name) {
-			t.Errorf("%s: memo lower=%q want %q", ty.Name, info[i].lower, strings.ToLower(ty.Name))
+		// The decoder indexes both positionally off the same entry. The name is
+		// exact: "INT4" is a type of a user.
+		if info[i].lower != ty.Name {
+			t.Errorf("%s: memo lower=%q", ty.Name, info[i].lower)
 		}
 	}
 }

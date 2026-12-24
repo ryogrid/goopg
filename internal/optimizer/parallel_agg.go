@@ -48,7 +48,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 		if ua.CombineFunc == "" || ua.Parallel != "safe" {
 			return false
 		}
-		if strings.EqualFold(ua.SType, "internal") && ua.SerialFunc == "" {
+		if ua.SType == "internal" && ua.SerialFunc == "" {
 			return false
 		}
 		return true
@@ -69,7 +69,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 		// agg_args_support_sendreceive: record_recv needs the anonymous
 		// record's typmod) — so an anonymous-record argument keeps the
 		// aggregate whole (aggregates.sql: array_agg over a subquery row).
-		if strings.EqualFold(call.InputType.Name, "record") {
+		if call.InputType.Name == "record" {
 			return false
 		}
 		return true

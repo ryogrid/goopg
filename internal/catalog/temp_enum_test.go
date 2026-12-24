@@ -14,7 +14,7 @@ func TestTempEnumPerSession(t *testing.T) {
 	if _, err := c.RegisterTempEnum("e", []string{"b"}, "s2", 901); err != nil {
 		t.Fatalf("a second session's pg_temp.e must not collide: %v", err)
 	}
-	if _, err := c.RegisterTempEnum("E", []string{"c"}, "s1", 900); err == nil {
+	if _, err := c.RegisterTempEnum("e", []string{"c"}, "s1", 900); err == nil {
 		t.Fatal("the same session registering pg_temp.e twice must fail")
 	}
 	if _, err := c.RegisterEnum("e", []string{"p"}); err != nil {

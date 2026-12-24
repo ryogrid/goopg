@@ -121,7 +121,7 @@ func (n *frameNames) param(x *parser.ColumnRef) parser.Expr {
 	}
 	if table == "" {
 		if fi, ok := n.f.lookup(x.Column); ok && !strings.HasPrefix(x.Column, "_old_") && !strings.HasPrefix(x.Column, "_new_") {
-			if strings.EqualFold(n.f.types[fi].Name, "record") && !n.f.values[fi].IsNull() {
+			if n.f.types[fi].Name == "record" && !n.f.values[fi].IsNull() {
 				return n.star(parser.NewStarExpr(x.Pos(), "", x.Column))
 			}
 			return n.literal(x.Pos(), fi)
@@ -193,7 +193,7 @@ func (n *frameNames) star(x *parser.StarExpr) parser.Expr {
 	if fields == nil {
 		return nil
 	}
-	if fi, ok := n.f.lookup(x.Table); ok && !strings.EqualFold(n.f.types[fi].Name, "record") {
+	if fi, ok := n.f.lookup(x.Table); ok && n.f.types[fi].Name != "record" {
 		return n.literal(x.Pos(), fi)
 	}
 	row := make([]parser.Expr, len(fields))

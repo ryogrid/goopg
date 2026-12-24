@@ -517,7 +517,7 @@ func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
 }
 
 func isIntegerType(t catalog.Type) bool {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
 		return !t.IsArray
 	}

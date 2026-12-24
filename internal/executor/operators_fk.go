@@ -565,7 +565,7 @@ func checkFKColumnTypeCompatibility(ctx *Context, childTbl *catalog.Table, fk ca
 		return nil
 	}
 	// Both sides must be the same enum type.
-	if strings.EqualFold(refColTypeName, referencedTypeName) {
+	if refColTypeName == referencedTypeName {
 		return nil
 	}
 	constraintName := fkConstraintName(childTbl, fk)
