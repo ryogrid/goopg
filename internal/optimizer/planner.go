@@ -2203,6 +2203,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			// R44/K83 step A: see the sibling call in the single-relation
 			// arm above.
+			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
+				return nil, err
+			}
 			if pred, err = foldQualConstants(pred); err != nil {
 				return nil, err
 			}
@@ -5006,7 +5009,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			return nil, nil, nil, err
 		}
 
-		pred, err := planJoinPredicate(j, leftCtx, rightCtx, mergedCtx, onParent, cat)
+		pred, err := planJoinPredicate(j, item, ji, leftCtx, rightCtx, mergedCtx, onParent, cat)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -9128,7 +9131,7 @@ func planVerifyHeapam(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveCo
 	return node, b, nil
 }
 
-func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, parent *resolveContext, cat catalog.Catalog) (Expr, error) {
+func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCtx, rightCtx, mergedCtx, parent *resolveContext, cat catalog.Catalog) (Expr, error) {
 	if join.Type == parser.JoinCross {
 		return nil, nil
 	}
@@ -9168,6 +9171,9 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, paren
 		// expression contexts) keeps its SubPlan in PG too, so ON is where a
 		// real gap could hide.
 		noteOnQualSublinks(join.Type, onPred)
+		if onPred, onErr = expandVirtualOn(onPred, onCtx.bindings, item, k, join.Right, cat); onErr != nil {
+			return nil, onErr
+		}
 		return foldQualConstants(onPred)
 	}
 	if join.Natural || len(join.Using) > 0 {
@@ -16467,6 +16473,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
+				return nil, err
+			}
 		}
 		set := make([]Expr, len(tbl.Columns))
 		for _, a := range s.Set {
@@ -16544,6 +16553,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+				return nil, err
+			}
+			if pred, err = expandVirtual(pred, ctx.bindings, nil, cat); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16649,6 +16661,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
+				return nil, err
+			}
 		}
 		// The target scan has NO filter; the executor does the nested-loop
 		// cross-product and applies UsingPred against the combined row.
@@ -16719,6 +16734,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+				return nil, err
+			}
+			if pred, err = expandVirtual(pred, ctx.bindings, nil, cat); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}

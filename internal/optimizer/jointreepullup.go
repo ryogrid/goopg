@@ -663,6 +663,9 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 		// eval_const_expressions over the sublink before pull-up — so a
 		// `d_moy BETWEEN 3 AND 3+3` bound costs one operator in
 		// order_qual_clauses' sort, as PG's `(d_moy <= 6)` does.
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
+			return nil, "where-not-resolvable", false
+		}
 		if where, err = foldQualConstants(where); err != nil {
 			return nil, "where-not-resolvable", false
 		}
@@ -2002,6 +2005,9 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 			return nil, "any-where-not-resolvable", false
 		}
 		// M0146-0042: constant folding, as the EXISTS arm above.
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
+			return nil, "any-where-not-resolvable", false
+		}
 		if where, err = foldQualConstants(where); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
