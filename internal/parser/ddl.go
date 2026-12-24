@@ -931,6 +931,7 @@ func (p *parser) parseCreateCastTail(pos int) (Stmt, error) {
 				ns.CastFuncName = fn
 			}
 			if p.acceptSymbol("(") {
+				ns.CastFuncArgs = []string{}
 				for !(p.cur().Kind == TokenSymbol && p.cur().Value == ")") && p.cur().Kind != TokenEOF {
 					at := p.parseCastTypeName()
 					if at != "" {
@@ -1025,6 +1026,7 @@ elements:
 		}
 		var args []string
 		if p.acceptSymbol("(") {
+			args = []string{}
 			for !(p.cur().Kind == TokenSymbol && p.cur().Value == ")") && p.cur().Kind != TokenEOF {
 				if at := p.parseCastTypeName(); at != "" {
 					args = append(args, at)

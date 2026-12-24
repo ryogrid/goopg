@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // The permission checks of DDL statements. They run before the statement
@@ -355,10 +356,6 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 func (p *ddlPermissions) routine(kind string, name parser.ObjectName, args []parser.FunctionArg) *ownedObject {
 	m, err := p.o.namedRoutine(p.d, "routine", name, args, false)
 	if err != nil || m == nil {
-		if a := p.named("aggregate", name, nil, ""); a != nil {
-			a.kind = kind
-			return a
-		}
 		return nil
 	}
 	return &ownedObject{kind: kind, name: m.name, written: name.String(), schema: m.schema, owner: m.owner}
@@ -508,16 +505,11 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 			}
 		}
 	case *parser.DropProcedureStmt:
-		for i, n := range append([]parser.ObjectName{s.Name}, s.Names...) {
-			args := s.Args
-			if i > 0 {
-				args = nil
-			}
-			if err := p.dropRoutine(cmp.Or(s.ObjKind, "procedure"), n, args); err != nil {
+		for _, t := range append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...) {
+			if err := p.dropRoutine(cmp.Or(s.ObjKind, "procedure"), t.Name, t.Args); err != nil {
 				return err
 			}
 		}
-
 	case *parser.CreateTypeStmt:
 		return p.createIn(role, orPublic(s.Schema))
 	case *parser.CreateDomainStmt:
@@ -1045,7 +1037,6 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 		if s.CastMethod == "b" {
 			return mustBeSuperuser("must be superuser to create a cast WITHOUT FUNCTION")
 		}
-		return checkSupportFunctionExecute(p.o.ctx, s.CastFuncName)
 	case "transform":
 		if ok, name := p.ownsType(s.TransformType); !ok {
 			return notOwner("type", name)
@@ -1057,7 +1048,7 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 			if f.name.Name == "" {
 				continue
 			}
-			obj := p.routine("function", f.name, nil)
+			obj := p.routine("function", f.name, parsefunc.FunctionArgs(f.args))
 			if obj == nil || !p.d.owns(obj.owner) {
 				return notOwner("function", f.name.String())
 			}

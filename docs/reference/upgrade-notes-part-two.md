@@ -702,3 +702,29 @@ left. A view with `SELECT *` also has fixed columns now, as in PostgreSQL, and d
 get those that its table gets later.
 
 An older version cannot use a directory in which this version has created such objects.
+
+## Functions outside of search_path
+
+Up to now a function could be called, altered or dropped by its name alone when its schema
+was not in `search_path`. PostgreSQL does not find it, and neither does this version:
+
+```
+ERROR:  function g(integer) does not exist
+```
+
+Write the schema in the call, or set `search_path`, for the role, the database or in the
+function that makes the call (`ALTER FUNCTION ... SET search_path = ...`). Views, defaults and
+the other stored expressions keep working.
+
+These are the functions that are in neither `public` nor `pg_catalog`; look for calls of them
+in the application and in function bodies:
+
+```sql
+SELECT oid::regprocedure FROM pg_proc
+WHERE oid >= 16384 AND pronamespace NOT IN ('public'::regnamespace, 'pg_catalog'::regnamespace);
+```
+
+`ALTER FUNCTION f ...` without an argument list changed all functions of the name; it is now an
+error if there are several. Statements that name a function took the first one of the name from
+any schema, whatever `search_path` says: check the owner and the privileges of functions whose
+name exists in several schemas.

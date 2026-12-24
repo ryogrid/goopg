@@ -215,6 +215,9 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
+	// Dropped reports the functions that the statements about functions do not
+	// find any more; nil for none.
+	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -520,6 +523,23 @@ func (c *Catalog) Proc(oid uint32) *ProcInfo {
 	return nil
 }
 
+// paramType is the type of parameter i, or of the result, of a function; 0 when it
+// is not certain.
+func (c *Catalog) paramType(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
+	if i < len(oids) && oids[i] != 0 {
+		return oids[i]
+	}
+	if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
+		if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
+			return o
+		}
+	}
+	if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+		return o
+	}
+	return c.TypeOID(t)
+}
+
 // routine converts a CREATE FUNCTION entry; nil when one of its types is not
 // certain or it has features resolution does not model.
 func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
@@ -544,20 +564,7 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 	if p.Schema == "" {
 		p.Schema = "public"
 	}
-	typ := func(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
-		if i < len(oids) && oids[i] != 0 {
-			return oids[i]
-		}
-		if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
-			if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
-				return o
-			}
-		}
-		if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
-			return o
-		}
-		return c.TypeOID(t)
-	}
+	typ := c.paramType
 	for i, t := range r.ArgTypes {
 		mode := "i"
 		if i < len(r.ArgModes) && r.ArgModes[i] != "" {
@@ -836,9 +843,8 @@ func (c *Catalog) SortOperators(typeOID uint32) (lt, eq, gt uint32, ok bool) {
 }
 
 // userRoutines returns the routines of this name in schema, or in those of the
-// search path for "". A name that is nowhere on the path finds the routines of
-// other schemas: goopg keeps defaults, constraints and views as text, which
-// does not say where the names in it were found.
+// search path for "". In a stored text a name that is nowhere on the path finds the
+// routines of other schemas (FindsAnywhere).
 func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	if c.cat == nil {
 		return nil
@@ -868,7 +874,7 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 			add(s)
 		}
 	}
-	if out == nil && !IsBuiltinFunction(name) {
+	if out == nil && !IsBuiltinFunction(name) && (c.session == nil || c.session.FindsAnywhere()) {
 		add("")
 	}
 	return out
