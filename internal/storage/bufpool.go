@@ -89,10 +89,25 @@ func (s *Slot) Page() Page { return s.page }
 func (s *Slot) Tag() BufferTag { return s.tag }
 
 // Lock acquires the page's exclusive content lock.
-func (s *Slot) Lock()    { s.contentMu.Lock() }
-func (s *Slot) Unlock()  { s.contentMu.Unlock() }
-func (s *Slot) RLock()   { s.contentMu.RLock() }
-func (s *Slot) RUnlock() { s.contentMu.RUnlock() }
+func (s *Slot) Lock() {
+	latchTake(s)
+	s.contentMu.Lock()
+}
+
+func (s *Slot) Unlock() {
+	latchDrop(s)
+	s.contentMu.Unlock()
+}
+
+func (s *Slot) RLock() {
+	latchTake(s)
+	s.contentMu.RLock()
+}
+
+func (s *Slot) RUnlock() {
+	latchDrop(s)
+	s.contentMu.RUnlock()
+}
 
 // TryRLock attempts the shared content lock without blocking, reporting
 // whether it was taken (the caller must RUnlock on true). It exists so a
@@ -100,7 +115,22 @@ func (s *Slot) RUnlock() { s.contentMu.RUnlock() }
 // latch — the b-tree page-deletion protocol (M0130-S11.5d-3b) is only correct
 // if the pages named by an unlink record are still latched when the record is
 // emitted, and that is otherwise unobservable.
-func (s *Slot) TryRLock() bool { return s.contentMu.TryRLock() }
+func (s *Slot) TryRLock() bool {
+	if !s.contentMu.TryRLock() {
+		return false
+	}
+	latchTook(s)
+	return true
+}
+
+// TryLock is Lock if that does not have to wait.
+func (s *Slot) TryLock() bool {
+	if !s.contentMu.TryLock() {
+		return false
+	}
+	latchTook(s)
+	return true
+}
 
 // valid is a read helper for tests/internal callers.
 func (s *Slot) isValid() bool { return stateValid(s.state.Load()) }
@@ -2646,6 +2676,7 @@ func (p *Pool) ConditionalLockForCleanup(s *Slot) bool {
 		return false
 	}
 	if p.IsCleanupOK(s) {
+		latchTook(s)
 		return true
 	}
 	s.contentMu.Unlock()
@@ -2666,6 +2697,7 @@ func (p *Pool) LockForCleanup(s *Slot) {
 	for {
 		s.contentMu.Lock()
 		if p.IsCleanupOK(s) {
+			latchTook(s)
 			return
 		}
 		s.contentMu.Unlock()
