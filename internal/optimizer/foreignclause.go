@@ -6,23 +6,21 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// foreignConstantClasses does what generate_base_implied_equalities_const does
-// with an equivalence class that has a constant: each of its columns is compared
-// with the constant, and no two columns with each other. The value of an outer
-// query's column is a constant too. inferTransitiveEqualities added some of the
-// restrictions, but has kept the join clauses. Plans without foreign tables are
-// left as they are for now.
-func foreignConstantClasses(conjuncts []Expr, scans []Node) []Expr {
+// constantClasses does what generate_base_implied_equalities_const does
+// with an equivalence class that has a constant: each of its members is compared
+// with the constant, and no two members with each other. The value of an outer
+// query's column is a constant too, except in the body of an EXISTS (outerRefs is
+// false): copies of it would keep existsToAny from hashing the body.
+// inferTransitiveEqualities added some of the
+// restrictions, but has kept the join clauses.
+func constantClasses(conjuncts []Expr, scans []Node, outerRefs bool) []Expr {
 	var foreign []*ForeignScan
 	for _, s := range scans {
 		foreign = append(foreign, foreignLeavesOf(s)...)
 	}
-	if len(foreign) == 0 {
-		return conjuncts
-	}
-	parent := map[int]int{}
-	var find func(int) int
-	find = func(x int) int {
+	parent := map[columnIdent]columnIdent{}
+	var find func(columnIdent) columnIdent
+	find = func(x columnIdent) columnIdent {
 		if p, ok := parent[x]; ok && p != x {
 			parent[x] = find(p)
 			return parent[x]
@@ -30,27 +28,30 @@ func foreignConstantClasses(conjuncts []Expr, scans []Node) []Expr {
 		parent[x] = x
 		return x
 	}
-	columns := map[int]*ColumnRef{} // those equated with another column
-	var order []int                 // all, by first use
-	for _, c := range conjuncts {
-		l, r, ok := isColumnRefEquality(c)
-		if ok {
-			columns[l.Index], columns[r.Index] = l, r
-			parent[find(l.Index)] = find(r.Index)
-		} else if l, _ = columnIsFixed(c); l == nil {
-			continue
-		}
-		for _, cr := range []*ColumnRef{l, r} {
-			if cr != nil && !slices.Contains(order, cr.Index) {
-				order = append(order, cr.Index)
-			}
+	members := map[columnIdent]Expr{} // those equated with another member
+	var order []columnIdent           // all, by first use
+	use := func(id columnIdent) {
+		if !slices.Contains(order, id) {
+			order = append(order, id)
 		}
 	}
-	constants := map[int]Expr{}
+	for _, c := range conjuncts {
+		if l, r, ok := ecEquality(c); ok {
+			li, _ := memberKey(l)
+			ri, _ := memberKey(r)
+			members[li], members[ri] = l, r
+			parent[find(li)] = find(ri)
+			use(li)
+			use(ri)
+		} else if m, _, id := memberIsFixed(c, outerRefs); m != nil {
+			use(id)
+		}
+	}
+	constants := map[columnIdent]Expr{}
 	for _, literal := range []bool{true, false} {
 		for _, c := range conjuncts {
-			if cr, k := columnIsFixed(c); cr != nil && columns[cr.Index] != nil && isConstExpr(k) == literal {
-				if class := find(cr.Index); constants[class] == nil {
+			if m, k, id := memberIsFixed(c, outerRefs); m != nil && members[id] != nil && isConstExpr(k) == literal {
+				if class := find(id); constants[class] == nil {
 					constants[class] = k
 				}
 			}
@@ -60,31 +61,32 @@ func foreignConstantClasses(conjuncts []Expr, scans []Node) []Expr {
 		return conjuncts
 	}
 	// A restriction as written has its position, by which the need knows it.
-	written := map[int]Expr{}
-	classOf := func(c Expr) (int, bool) {
-		if l, _, ok := isColumnRefEquality(c); ok {
-			return find(l.Index), constants[find(l.Index)] != nil
+	written := map[columnIdent]Expr{}
+	classOf := func(c Expr) (columnIdent, bool) {
+		if l, _, ok := ecEquality(c); ok {
+			id, _ := memberKey(l)
+			return find(id), constants[find(id)] != nil
 		}
-		if cr, k := columnIsFixed(c); cr != nil && columns[cr.Index] != nil && exprEqual(k, constants[find(cr.Index)]) {
-			if written[cr.Index] == nil {
-				written[cr.Index] = &BinaryOp{pos: c.Pos(), Op: parser.OpEq, Left: cr, Right: k}
+		if m, k, id := memberIsFixed(c, outerRefs); m != nil && members[id] != nil && exprEqual(k, constants[find(id)]) {
+			if written[id] == nil {
+				written[id] = &BinaryOp{pos: c.Pos(), Op: parser.OpEq, Left: m, Right: k}
 			}
-			return find(cr.Index), true
+			return find(id), true
 		}
-		return 0, false
+		return columnIdent{}, false
 	}
 	for _, c := range conjuncts {
 		classOf(c)
 	}
 	var out, implied []Expr
-	stated := map[int]bool{}
+	stated := map[columnIdent]bool{}
 	for _, c := range conjuncts {
 		class, ok := classOf(c)
 		if !ok {
 			out = append(out, c)
 			continue
 		}
-		if _, _, isJoin := isColumnRefEquality(c); isJoin {
+		if _, _, isJoin := ecEquality(c); isJoin {
 			implied = append(implied, c)
 		}
 		if stated[class] {
@@ -98,7 +100,7 @@ func foreignConstantClasses(conjuncts []Expr, scans []Node) []Expr {
 			if written[i] != nil {
 				out = append(out, written[i])
 			} else {
-				out = append(out, &BinaryOp{Op: parser.OpEq, Left: columns[i], Right: constants[class]})
+				out = append(out, &BinaryOp{Op: parser.OpEq, Left: members[i], Right: constants[class]})
 			}
 		}
 	}
@@ -112,24 +114,37 @@ func foreignConstantClasses(conjuncts []Expr, scans []Node) []Expr {
 	return out
 }
 
-// columnIsFixed takes an equality of a column and a value apart that does not
-// change while the query runs.
-func columnIsFixed(e Expr) (*ColumnRef, Expr) {
-	if cr, k, ok := isColumnRefConstEquality(e); ok {
-		return cr, k
+// memberKey is ecMemberIdent, but for a column its place alone: a subquery that
+// was flattened gives it other names.
+func memberKey(e Expr) (columnIdent, bool) {
+	if cr, ok := e.(*ColumnRef); ok {
+		return columnIdent{schemaIndex: cr.Index}, true
 	}
+	return ecMemberIdent(e)
+}
+
+// memberIsFixed takes an equality of a member of an equivalence class and a value
+// apart that does not change while the query runs. A reference to an outer query
+// is such a value if outerRefs is set.
+func memberIsFixed(e Expr, outerRefs bool) (Expr, Expr, columnIdent) {
 	eq, ok := e.(*BinaryOp)
 	if !ok || eq.Op != parser.OpEq {
-		return nil, nil
+		return nil, nil, columnIdent{}
 	}
 	for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
-		cr, isCol := side[0].(*ColumnRef)
+		id, isMember := memberKey(side[0])
+		if !isMember {
+			continue
+		}
+		if isConstExpr(side[1]) {
+			return side[0], side[1], id
+		}
 		o, isOuter := side[1].(*OuterColumnRef)
-		if isCol && isOuter && cr.Type.Name == o.Type.Name && cr.Type.IsArray == o.Type.IsArray {
-			return cr, o
+		if cr, isCol := side[0].(*ColumnRef); isCol && isOuter && outerRefs && cr.Type.Name == o.Type.Name && cr.Type.IsArray == o.Type.IsArray {
+			return cr, o, id
 		}
 	}
-	return nil, nil
+	return nil, nil, columnIdent{}
 }
 
 // foreignOrientation adds the order in which the wrapper's paths first wrote

@@ -33,12 +33,9 @@ import (
 // outer join must stay where it is.
 //
 // Admission is a fail-closed whitelist (isPseudoconstantConjunct): at least one
-// uncorrelated sublink or non-volatile function call, and otherwise only
-// constants and pure operators.
-// References to an enclosing query level are excluded as well. PG treats them
-// as Params and re-evaluates the gate on rescan, and goopg's Result evaluates
-// its one-time filter at Open, so excluding them is the conservative choice
-// (ledgered with M0145-0008o).
+// uncorrelated sublink, non-volatile function call or reference to an enclosing
+// query level, and otherwise only constants and pure operators. A subquery that
+// reads the outer row is opened again for the next one, and with it the gate.
 func gatePseudoconstantQuals(node Node, cat catalog.Catalog) Node {
 	if node == nil {
 		return node
@@ -110,12 +107,11 @@ func liftPseudoconstantConjuncts(n Node, cat catalog.Catalog, gates *[]Expr) Nod
 
 // isPseudoconstantConjunct reports whether c is PG's pseudoconstant
 // (is_pseudo_constant_clause: no Vars of the current level, no volatile
-// functions) in the shape this pass admits: it contains at least one sublink
-// or function call, every sublink is uncorrelated (sublinkIsUncorrelated,
+// functions) in the shape this pass admits: it contains at least one sublink,
+// function call or outer reference, every sublink is uncorrelated (sublinkIsUncorrelated,
 // binder-aware), no function is volatile (exprListHasVolatileBuiltin), and
 // every other node is a constant or a pure operator from a known set. Any
-// other node kind (a column, an outer-level reference, CTID, a whole-row
-// reference, an unrecognised expression) makes it not pseudoconstant.
+// other node kind (a column, CTID, a whole-row reference, an unrecognised expression) makes it not pseudoconstant.
 //
 // A conjunct of constants and operators alone is left alone: PG's
 // eval_const_expressions folds it, and a constant FALSE/NULL WHERE makes the
@@ -124,7 +120,7 @@ func liftPseudoconstantConjuncts(n Node, cat catalog.Catalog, gates *[]Expr) Nod
 // now()` (the 0007f pull-up's substituted join clause), `CURRENT_USER = …`
 // and the like gate the scope as PG's do.
 func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
-	sublinks, funcs := 0, 0
+	parts := 0
 	ok := true
 	// scopeIgnore visits every same-scope slot, a sublink's operand included,
 	// and does not descend into the sublink bodies, whose correlation is
@@ -133,17 +129,17 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 	walked := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(e Expr) bool {
 		switch x := e.(type) {
 		case *ExistsExpr:
-			sublinks++
+			parts++
 			if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
 		case *SubqueryExpr:
-			sublinks++
+			parts++
 			if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
 		case *InExpr:
-			sublinks++
+			parts++
 			if x.Plan == nil || !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
 				ok = false
 			}
@@ -151,7 +147,9 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 			if x.Star {
 				ok = false
 			}
-			funcs++
+			parts++
+		case *OuterColumnRef:
+			parts++
 		case *BinaryOp, *UnaryOp, *BooleanConst, *IntegerConst, *NumericConst,
 			*StringConst, *NullConst, *TypedStringLit, *IntervalLit, *CastExpr, *IsNullExpr, *IsBoolExpr:
 		default:
@@ -159,7 +157,7 @@ func isPseudoconstantConjunct(c Expr, cat catalog.Catalog) bool {
 		}
 		return ok
 	}})
-	if !walked || !ok || sublinks+funcs == 0 {
+	if !walked || !ok || parts == 0 {
 		return false
 	}
 	return !exprListHasVolatileBuiltin([]Expr{c}, cat)

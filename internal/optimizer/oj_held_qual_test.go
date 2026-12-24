@@ -16,8 +16,8 @@ func ojHeldGt(idx int) Expr {
 
 // TestOuterOnQualsOKAdmitsPreservedSideConjunct: `t LEFT JOIN p ON t.k = p.k
 // AND t.x > 0` used to decline (`outer-on-qual`); the preserved-side conjunct
-// is now admitted, a constant conjunct still declines, and so does a scope
-// with a zero-width leaf (its scope columns could not name every leaf).
+// is now admitted, and so is a constant one. A scope with a zero-width leaf
+// still declines (its scope columns could not name every leaf).
 func TestOuterOnQualsOKAdmitsPreservedSideConjunct(t *testing.T) {
 	spans := []leafSpan{{0, 2}, {2, 4}}
 	eq := &BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Index: 0, Name: "k"}, Right: &ColumnRef{Index: 2, Name: "k"}}
@@ -28,8 +28,8 @@ func TestOuterOnQualsOKAdmitsPreservedSideConjunct(t *testing.T) {
 		t.Fatal("a preserved-side ON conjunct must be admitted (held at the join), not declined")
 	}
 	constant := &BinaryOp{Op: parser.OpGt, Left: &IntegerConst{Value: 1}, Right: &IntegerConst{Value: 0}}
-	if outerOnQualsOK(link(&BinaryOp{Op: parser.OpAnd, Left: eq, Right: constant}), spans) {
-		t.Fatal("a constant ON conjunct has no relids to scope and must still decline")
+	if !outerOnQualsOK(link(&BinaryOp{Op: parser.OpAnd, Left: eq, Right: constant}), spans) {
+		t.Fatal("a constant ON conjunct must be admitted (held at the join), not declined")
 	}
 	zeroWidth := []leafSpan{{0, 2}, {2, 2}}
 	if outerOnQualsOK(link(ojHeldGt(1)), zeroWidth) {
