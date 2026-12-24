@@ -46,6 +46,10 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 				return err
 			}
 		}
+		if v.Over != nil {
+			return &ExecError{Code: "42P20", Pos: v.Pos(),
+				Message: "window functions are not allowed in DEFAULT expressions"}
+		}
 		if isKnownAggregate(name) || isUserDefinedAggregate(name, ctx) {
 			return &ExecError{Code: "42803", Pos: v.Pos(),
 				Message: "aggregate functions are not allowed in DEFAULT expressions"}

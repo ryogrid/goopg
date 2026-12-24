@@ -135,6 +135,18 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	return r, err
 }
 
+// CheckExprOver analyzes the expression as a statement would be: it finds the errors
+// about types that ResolveExprOver leaves to the analyzer.
+func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, aliases []string) error {
+	rels := make([]analyzer.OuterRelation, len(tables))
+	for i, t := range tables {
+		if rels[i] = (analyzer.OuterRelation{Table: t, Alias: aliases[i]}); aliases[i] == "" {
+			rels[i].Alias = t.Name
+		}
+	}
+	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -6706,6 +6718,11 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 			return &NullConst{pos: pos}
 		}
 		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: "timestamptz", SourceType: "text"}
+	case "pg_lsn", "interval", "inet":
+		if value == "" {
+			return &NullConst{pos: pos}
+		}
+		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: strings.ToLower(colType), SourceType: "text"}
 	case "pg_node_tree":
 		// Decompiled-expression catalog columns (relpartbound, pg_attrdef.adbin,
 		// pg_constraint.conbin, pg_index.indexprs/indpred, …). PostgreSQL stores
@@ -11645,7 +11662,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, agg.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
@@ -12107,7 +12125,8 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, win.input.cat)
 	case *parser.CaseExpr:
 		out := &CaseExpr{pos: x.Pos()}
 		if x.Operand != nil {
@@ -12932,6 +12951,12 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				return AggregateCall{}, err
 			}
 			withinGroupKeys = append(withinGroupKeys, k)
+		}
+		if (name == "percentile_cont" || name == "percentile_disc") && argExpr != nil && argExpr2 == nil && len(withinGroupKeys) == 1 {
+			call := &FuncCall{pos: fc.Pos(), Args: []Expr{argExpr, withinGroupKeys[0].Expr}}
+			if err := checkBuiltinCall(call, fc.Name, cat); err != nil {
+				return AggregateCall{}, err
+			}
 		}
 		// Validate: collation mismatch between direct arg and WITHIN GROUP ORDER BY key.
 		// PostgreSQL rejects "rank('adam'::text collate "C") within group (order by x collate "POSIX")".
@@ -21057,7 +21082,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, ctx.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:

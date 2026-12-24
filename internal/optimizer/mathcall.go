@@ -38,9 +38,11 @@ func IsMathFunctionName(name string) bool {
 // the overload that they select, which FuncCall.Math tells the executor. A call
 // with an argument whose type goopg does not know is left alone.
 func resolveMathCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog) (err error) {
-	if !mathFunctionNames[called.Name] || called.Schema != "" && called.Schema != "pg_catalog" ||
-		fc.ReturnType != "" || fc.Op != nil || fc.Star || fc.Variadic {
+	if called.Schema != "" && called.Schema != "pg_catalog" || fc.ReturnType != "" || fc.Op != nil || fc.Star || fc.Variadic {
 		return nil
+	}
+	if !mathFunctionNames[called.Name] {
+		return checkBuiltinCall(fc, called, cat)
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -103,4 +105,35 @@ func mathCastOps(exprs []Expr) (ops float64) {
 		}})
 	}
 	return ops
+}
+
+// checkBuiltinCall refuses a call of a built-in function with types that none of its
+// overloads takes. The functions of the executor look at the values only.
+func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog) (err error) {
+	if cat == nil || len(catalog.BuiltinProcSignatures(called.Name)) == 0 {
+		return nil
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			err = nil
+		}
+	}()
+	c := parsefunc.NewCatalog(cat)
+	_, err = c.ResolveFunction(parsefunc.FuncName{Schema: called.Schema, Name: called.Name}, argTyper{c}.args(fc.Args))
+	var e *parsefunc.Error
+	if errors.As(err, &e) && e.Code != "42883" && (e.Code != "42725" || called.Name != "extract") {
+		return nil // the types of goopg are not certain enough for these
+	}
+	if err != nil {
+		return analysisError(fc.Pos(), err)
+	}
+	return nil
+}
+
+func checkExtract(e *ExtractExpr, cat catalog.Catalog) error {
+	field := &StringConst{Value: e.Field, Type: catalog.Type{Name: UnknownTypeName}}
+	return checkBuiltinCall(&FuncCall{pos: e.pos, Args: []Expr{field, e.Source}}, parser.ObjectName{Schema: "pg_catalog", Name: "extract"}, cat)
 }

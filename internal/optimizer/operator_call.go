@@ -302,6 +302,8 @@ func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) erro
 	switch x.Op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 		check = check || isArray(l) || isArray(r)
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		check = check || isArray(l) || isArray(r) || hasNoArithmetic(l) || hasNoArithmetic(r)
 	}
 	if cat == nil || !check {
 		return nil
@@ -311,6 +313,18 @@ func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) erro
 		return err
 	}
 	return nil
+}
+
+// hasNoArithmetic: + - * / % take an operand of this type only through a cast.
+func hasNoArithmetic(e Expr) bool {
+	if isUntypedLiteral(e) {
+		return false
+	}
+	switch t := exprType(e); t.Name {
+	case "text", "varchar", "bpchar", "char", "name", "bool", "boolean", "bytea", "uuid", "json", "jsonb":
+		return !t.IsArray
+	}
+	return false
 }
 
 func noteUserOperator(cat catalog.Catalog, pos int, oid uint32) {

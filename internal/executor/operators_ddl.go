@@ -362,7 +362,9 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 	}
 	defer forgetDomains(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	slot, err = o.execute()
+	if slot, err = o.execute(); err != nil {
+		err = planErrorAsExec(err)
+	}
 	if err == nil {
 		err = o.deleteCommentsOfDropped()
 	}
@@ -11192,13 +11194,13 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
-				var typ catalog.Type
+				var col catalog.Column
 				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
-					typ = tbl.Columns[n].Type
+					col = tbl.Columns[n]
 				}
-				def, err := bindDefault(o.ctx, act.DefaultExpr, typ)
+				def, err := bindDefault(o.ctx, act.DefaultExpr, col)
 				if err != nil {
-					return err
+					return withoutPosition(err)
 				}
 				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
 					def = typedDefault(tbl.Columns[n].Type, def)
@@ -19645,11 +19647,11 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	policy.aliases[0] = tbl.Name
 	usingExpr, err := bindTreeOperators(o.ctx, s.Using, policy, "this policy")
 	if err != nil {
-		return err
+		return withoutPosition(err)
 	}
 	withCheck, err := bindTreeOperators(o.ctx, s.WithCheck, policy, "this policy")
 	if err != nil {
-		return err
+		return withoutPosition(err)
 	}
 	usingSQL, withCheckSQL := boundSource(s.Using, usingExpr, s.UsingSQL), boundSource(s.WithCheck, withCheck, s.WithCheckSQL)
 	usingExpr, usingSQL = bindTreeNames(o.ctx, usingExpr, usingSQL, policy)
@@ -25077,7 +25079,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			checks[i].Expr = expr
 		}
 	}
-	def, err := bindDefault(o.ctx, s.Default, baseType)
+	def, err := bindDefault(o.ctx, s.Default, catalog.Column{Name: s.Name, Type: baseType})
 	if err != nil {
 		return err
 	}
@@ -25322,7 +25324,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if d, ok := cat.LookupDomain(name, dbOid); ok {
 			base = d.Base
 		}
-		def, err := bindDefault(o.ctx, s.DefaultExpr, base)
+		def, err := bindDefault(o.ctx, s.DefaultExpr, catalog.Column{Name: name, Type: base})
 		if err != nil {
 			return err
 		}

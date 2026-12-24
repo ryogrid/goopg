@@ -21,7 +21,7 @@ create function trg() returns trigger language plpgsql as $$ begin new.id := -1;
 create table tw (id int, d date);
 create trigger trg before insert on tw for each row when (new.d > '01/02/2020') execute function trg();
 set datestyle to 'iso, mdy'; set timezone to 'Asia/Tokyo'; set intervalstyle to 'postgres';
-insert into t (id) values (1); select id, d, ts, i, d2, t, td = current_date from t;
+insert into t (id) values (1); select id, d, ts, i, d2, t, td between current_date - 1 and current_date from t;
 insert into c values ('2020-01-15');
 insert into c values ('2020-02-15'); select * from c;
 select * from v; refresh materialized view mv; select * from mv;

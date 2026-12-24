@@ -228,6 +228,12 @@ func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterSco
 	return &OuterScope{inner: c}, out, err
 }
 
+// CheckExpr analyzes an expression that stands alone, over the relations of o.
+func (o *OuterScope) CheckExpr(e parser.Expr) error {
+	_, err := analyzeExpr(e, o.inner)
+	return err
+}
+
 // SetOuterScope wires the lexical-scope parent for the next Analyze call
 // over cat, on cat's per-statement OuterScopeCarrier slot. Returns a
 // restorer; defer it to guarantee cleanup. A cat without a carrier has no
@@ -1460,7 +1466,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// (interval_um, unimplemented_feat #5(d-iv)); PG has no unary
 			// `+ interval` operator, so OpUnaryPos below stays numeric-only.
 			if !isNumericLike(opTyp) && !strings.EqualFold(opTyp.Name, "interval") {
-				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+				if err := noUnaryOperator(scopeCatalog(ctx), x, opTyp); err != nil {
 					return catalog.Type{}, err
 				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
@@ -1468,7 +1474,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			return opTyp, nil
 		case parser.OpUnaryPos:
 			if !isNumericLike(opTyp) {
-				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+				if err := noUnaryOperator(scopeCatalog(ctx), x, opTyp); err != nil {
 					return catalog.Type{}, err
 				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
@@ -1554,11 +1560,10 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 					}
 					return catalog.Type{Name: "interval"}, nil
 				}
-				// Addition of two temporal values is not defined in PG:
-				// "operator is not unique" (42725) — multiple candidates.
-				ae := analyzeError(x.Pos(), "42725",
-					fmt.Sprintf("operator is not unique: %s %s %s", lname, x.Op, rname))
-				ae.Hint = "Could not choose a best candidate operator. You might need to add explicit type casts."
+				// What has several candidates (time + time) was refused before.
+				ae := analyzeError(x.Pos(), "42883",
+					fmt.Sprintf("operator does not exist: %s %s %s", lname, x.Op, rname))
+				ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
 				return catalog.Type{}, ae
 			}
 			// pg_lsn arithmetic: pg_lsn - pg_lsn → int8;
@@ -1626,8 +1631,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				// An interval operand no arm above accepted (interval + int,
 				// interval - timestamp): PG finds no operator for the pair
 				// (42883, oper_select_candidate), M0149-0001h1a43.
-				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
-					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray ||
+				if !isUnknownType(leftTyp) && !isUnknownType(rightTyp) ||
 					isUserType(scopeCatalog(ctx), leftTyp) || isUserType(scopeCatalog(ctx), rightTyp) {
 					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
 						operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)))
@@ -1756,14 +1760,14 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				return catalog.Type{Name: "int8"}, nil
 			}
 			if len(x.Args) != 1 {
-				return catalog.Type{}, analyzeError(x.Pos(), "42601", "count() requires exactly one argument")
+				return catalog.Type{}, wrongArgCount(x, ctx)
 			}
 			return catalog.Type{Name: "int8"}, nil
 		case "sum":
 			// Skip argument count check when WITHIN GROUP is present;
 			// the planner validates ordered-set aggregate usage. M0097-0035.
 			if (x.Star || len(x.Args) != 1) && len(x.WithinGroup) == 0 {
-				return catalog.Type{}, analyzeError(x.Pos(), "42601", "sum() requires exactly one argument")
+				return catalog.Type{}, wrongArgCount(x, ctx)
 			}
 			if len(x.WithinGroup) > 0 {
 				return catalog.Type{Name: "unknown"}, nil
@@ -1773,7 +1777,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				return catalog.Type{}, err
 			}
 			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
+				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
 				return catalog.Type{Name: "int8"}, nil
@@ -1987,7 +1991,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 			break
 		}
 		if len(x.Args) != 1 {
-			return catalog.Type{}, analyzeError(x.Pos(), "42601", fmt.Sprintf("%s() requires exactly one argument", name))
+			return catalog.Type{}, wrongArgCount(x, ctx)
 		}
 		argTyp, err := analyzeExpr(x.Args[0], ctx)
 		if err != nil {
@@ -1998,7 +2002,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 			retType = catalog.Type{Name: "int8"}
 		case "sum":
 			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
+				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
 				retType = catalog.Type{Name: "int8"}
@@ -2007,7 +2011,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 			}
 		case "avg":
 			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", "avg() argument must be numeric")
+				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			switch strings.ToLower(argTyp.Name) {
 			case "interval":
@@ -4294,6 +4298,36 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	return catalog.Type{}, true, ae
 }
 
+// wrongArgCount is the error for an aggregate of one argument that has none or several.
+func wrongArgCount(x *parser.FuncCall, ctx *scope) error {
+	if len(x.Args) == 0 && strings.EqualFold(x.Name.Name, "count") {
+		return analyzeError(x.Pos(), "42809", "count(*) must be used to call a parameterless aggregate function")
+	}
+	types := make([]catalog.Type, len(x.Args))
+	for i, a := range x.Args {
+		var err error
+		if types[i], err = analyzeExpr(a, ctx); err != nil {
+			return err
+		}
+	}
+	return noFunction(x, scopeCatalog(ctx), types...)
+}
+
+// noFunction is ParseFuncOrColumn's error for a call that no function takes.
+func noFunction(x *parser.FuncCall, cat catalog.Catalog, types ...catalog.Type) error {
+	names := make([]string, len(types))
+	for i, t := range types {
+		names[i] = operandTypeDisplayName(cat, x.Args[i], t)
+	}
+	name := x.Name.Name
+	if x.Name.Schema != "" {
+		name = x.Name.Schema + "." + name
+	}
+	ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("function %s(%s) does not exist", name, strings.Join(names, ", ")))
+	ae.Hint = "No function matches the given name and argument types. You might need to add explicit type casts."
+	return ae
+}
+
 // pgTypeDisplayName is format_type's spelling for the modelled types.
 // operandTypeDisplayName is an operand's type as PG's operator errors print
 // it. An integer literal that fits in int4 is integer (make_const), though the
@@ -4326,10 +4360,10 @@ func isUserType(cat catalog.Catalog, t catalog.Type) bool {
 		parsefunc.NewCatalog(cat).TypeOID(t) >= parsefunc.FirstGenbkiObjectID
 }
 
-// noUserOperator is op_error for an operator that has no candidate for a type
-// of a user, nil for other operands.
-func noUserOperator(cat catalog.Catalog, x *parser.UnaryOp, t catalog.Type) error {
-	if !isUserType(cat, t) {
+// noUnaryOperator is op_error for an operator that has no candidate for t, nil if t is
+// not known.
+func noUnaryOperator(cat catalog.Catalog, x *parser.UnaryOp, t catalog.Type) error {
+	if isUnknownType(t) {
 		return nil
 	}
 	return analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s", x.Op, operandTypeDisplayName(cat, x.Operand, t)),

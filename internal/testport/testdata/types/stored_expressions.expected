@@ -1,0 +1,145 @@
+-- The expressions that DDL stores are analyzed when they are stored. The errors of CHECK
+-- and generated columns are shown without position, which goopg does not have for them.
+create function try(statement text) returns void language plpgsql as $$
+begin
+  execute statement;
+  raise notice 'ok';
+exception when others then
+  raise notice '%: %', sqlstate, sqlerrm;
+end $$;
+CREATE FUNCTION
+\pset tuples_only on
+create table g1(a int, b int);
+CREATE TABLE
+select try('create table b1(a int check (nosuch(a)))');
+NOTICE:  42883: function nosuch(integer) does not exist
+ 
+
+create table b2(a int default nosuch());
+ERROR:  function nosuch() does not exist
+LINE 1: create table b2(a int default nosuch());
+                                      ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select try('create table b3(a int, check (lower(a) = ''x''))');
+NOTICE:  42883: function lower(integer) does not exist
+ 
+
+select try('create table b4(a int check (a + ''x''::text > 1))');
+NOTICE:  42883: operator does not exist: integer + text
+ 
+
+create table b5(a int default 'x'::text || 1);
+ERROR:  column "a" is of type integer but default expression is of type text
+HINT:  You will need to rewrite or cast the expression.
+create table b6(a int default true);
+ERROR:  column "a" is of type integer but default expression is of type boolean
+HINT:  You will need to rewrite or cast the expression.
+select try('create table b7(a int check (a))');
+NOTICE:  42804: argument of CHECK must be type boolean, not type integer
+ 
+
+select try('create table b8(a int check (nocol > 1))');
+NOTICE:  42703: column "nocol" does not exist
+ 
+
+create table b9(a int default a);
+ERROR:  cannot use column reference in DEFAULT expression
+LINE 1: create table b9(a int default a);
+                                      ^
+alter table g1 add check (nosuch(a) > 1);
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+alter table g1 alter b set default nosuch(1);
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+alter table g1 alter b set default 'x'::text;
+ERROR:  column "b" is of type integer but default expression is of type text
+HINT:  You will need to rewrite or cast the expression.
+alter table g1 add c int default nosuch(1);
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select try('create table b10(a int, b int generated always as (nosuch(a)) stored)');
+NOTICE:  42883: function nosuch(integer) does not exist
+ 
+
+create index on g1 (nosuch(a));
+ERROR:  function nosuch(integer) does not exist
+LINE 1: create index on g1 (nosuch(a));
+                            ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create index on g1(a) where nosuch(a);
+ERROR:  function nosuch(integer) does not exist
+LINE 1: create index on g1(a) where nosuch(a);
+                                    ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create domain dd as int check (nosuch(value));
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create domain de as int default nosuch();
+ERROR:  function nosuch() does not exist
+LINE 1: create domain de as int default nosuch();
+                                        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create domain de as int default true;
+ERROR:  column "de" is of type integer but default expression is of type boolean
+HINT:  You will need to rewrite or cast the expression.
+select try('create table b11(a int check (a in (select 1)))');
+NOTICE:  0A000: cannot use subquery in check constraint
+ 
+
+select try('create table b12(a int check (sum(a) > 1))');
+NOTICE:  42803: aggregate functions are not allowed in check constraints
+ 
+
+select try('create table b12(a int check (row_number() over () > 1))');
+NOTICE:  42P20: window functions are not allowed in check constraints
+ 
+
+select try('create table b12(a int check (generate_series(1, a) > 1))');
+NOTICE:  0A000: set-returning functions are not allowed in check constraints
+ 
+
+create table b13(a int default (select 1));
+ERROR:  cannot use subquery in DEFAULT expression
+LINE 1: create table b13(a int default (select 1));
+                                       ^
+create table b14(a int default sum(1));
+ERROR:  aggregate functions are not allowed in DEFAULT expressions
+LINE 1: create table b14(a int default sum(1));
+                                       ^
+create table b15(a int default row_number() over ());
+ERROR:  window functions are not allowed in DEFAULT expressions
+LINE 1: create table b15(a int default row_number() over ());
+                                       ^
+create policy p1 on g1 using (nosuch(a));
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create trigger t1 before insert on g1 for each row when (nosuch(new.a)) execute function nosuch();
+ERROR:  function nosuch(integer) does not exist
+LINE 1: ...trigger t1 before insert on g1 for each row when (nosuch(new...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create statistics s1 on (nosuch(a)), b from g1;
+ERROR:  function nosuch(integer) does not exist
+LINE 1: create statistics s1 on (nosuch(a)), b from g1;
+                                 ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create table pt(a int) partition by range (nosuch(a));
+ERROR:  function nosuch(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create table pt2(a int) partition by range (a);
+CREATE TABLE
+create table pt21 partition of pt2 for values from (nosuch()) to (5);
+ERROR:  function nosuch() does not exist
+LINE 1: ...eate table pt21 partition of pt2 for values from (nosuch()) ...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+-- Assignment casts of defaults.
+create table ok(a int default 2.6, b text default 5, c varchar(3) default 'ab', d date default now(), e int8 default 1::int2,
+  f int[] default '{1}', g numeric(4,1) default 1.25, h int check (h is null or h > 0));
+CREATE TABLE
+insert into ok default values;
+INSERT 0 1
+select a, b, c, d = current_date, e, f, g, h from ok;
+ 3 | 5 | ab | t        | 1 | {1} | 1.3 |  
+

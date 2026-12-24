@@ -527,7 +527,7 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 	}
 	c := implicitUserCasts(cat, in...)
 	if c == nil {
-		return nil
+		return checkBuiltinCall(&FuncCall{pos: pos, Args: in}, name, cat)
 	}
 	out, err := castArguments(cat, c, pos, parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, in)
 	if out == nil || err != nil {
