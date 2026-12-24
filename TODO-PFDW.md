@@ -336,6 +336,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
 - [x] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
+- [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
+- [ ] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
+- [ ] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
