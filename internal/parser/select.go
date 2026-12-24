@@ -2600,7 +2600,7 @@ func (p *parser) parseAnyTail(left Expr, pos int) (Expr, error) {
 // schema-qualified name counts as quoted: only the bare keyword is bpchar
 // (M0149-0001h1a37).
 func synthesizeBareCharTypmod(quoted bool, name string, typmods []int64) []int64 {
-	if !quoted && len(typmods) == 0 && strings.EqualFold(name, "char") {
+	if !quoted && len(typmods) == 0 && hasLengthOne(name) {
 		return []int64{1}
 	}
 	return typmods
@@ -3712,7 +3712,7 @@ func (p *parser) parseIntervalColumnQualifier() (typmod int64, matched bool, err
 }
 
 // DecodeIntervalCastTypmod unpacks a typmod produced by packIntervalCastTypmod
-// back into the executor-facing (lowField, hasPrec, prec). A typmod of 0 (a
+// or packIntervalColumnTypmod back into the executor-facing (lowField, hasPrec, prec). A typmod of 0 (a
 // bare interval with no qualifier) yields ("", false, 0).
 func DecodeIntervalCastTypmod(typmod int64) (lowField string, hasPrec bool, prec int) {
 	if typmod == 0 {
@@ -3724,8 +3724,8 @@ func DecodeIntervalCastTypmod(typmod int64) (lowField string, hasPrec bool, prec
 		hasPrec, prec = true, p
 	}
 	if rangeMask != intervalFullRange {
-		for f, bit := range intervalFieldTypmodBit {
-			if rangeMask == 1<<bit {
+		for _, f := range []string{"second", "minute", "hour", "day", "month", "year"} {
+			if rangeMask&(1<<intervalFieldTypmodBit[f]) != 0 {
 				lowField = f
 				break
 			}

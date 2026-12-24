@@ -2798,14 +2798,63 @@ func chainCarriesLateral(n Node) bool {
 // `buildInitialRels`). Resolving the clauses early instead is not a free
 // reordering: `resolveExpr` on a `LIMIT (SELECT …)` plans a subquery, and doing
 // that twice would plan it twice. So the clause is read at the PARSE level and
-// only constants are treated as known (limitParseConst).
-func searchTupleFraction(limit, offset parser.Expr) float64 {
-	l, o := limitParseConst(limit), limitParseConst(offset)
+// only what limitParseConst can compute is treated as known.
+func searchTupleFraction(limit, offset parser.Expr, cat catalog.Catalog) float64 {
+	l, o := limitParseConst(limit, cat), limitParseConst(offset, cat)
 	if l == nil && o == nil {
 		return 0
 	}
 	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, 0)
 	return tf
+}
+
+// limitParseConst renders an unresolved LIMIT/OFFSET clause as the resolved
+// node `limitClauseEstimate` reads: nil for an absent clause, the literal for a
+// constant one, and a `*ParamRef` — which `constInt` declines — for anything
+// else, so a present-but-unknown clause takes the 10 % punt rather than reading
+// as absent.
+func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
+	if p == nil {
+		return nil
+	}
+	if _, isNull := p.(*parser.NullConst); isNull {
+		return &NullConst{}
+	}
+	if ic, isInt := p.(*parser.IntegerConst); isInt {
+		return &IntegerConst{Value: ic.Value}
+	}
+	if isPlainArithmetic(p) {
+		// estimate_expression_value; an error is raised when the clause is resolved.
+		e, err := resolveLimit(p, &resolveContext{cat: cat}, cat, "LIMIT")
+		if err == nil && cat != nil {
+			e, err = foldValue(&CastExpr{pos: e.Pos(), Operand: e, TargetType: "int8", SourceType: exprType(e).Name}, cat)
+		}
+		if err == nil {
+			if isNull, _ := isConstForm(e); isNull {
+				return &NullConst{}
+			}
+			if _, _, ok := limitConstant(e); ok {
+				return e
+			}
+		}
+	}
+	return &ParamRef{}
+}
+
+// isPlainArithmetic reports an expression of literals, parameters, operators and casts:
+// one that resolves without planning a subquery.
+func isPlainArithmetic(e parser.Expr) bool {
+	switch x := e.(type) {
+	case *parser.IntegerConst, *parser.NullConst, *parser.NumericConst, *parser.StringConst, *parser.ParamRef:
+		return true
+	case *parser.CastExpr:
+		return isPlainArithmetic(x.Operand)
+	case *parser.UnaryOp:
+		return isPlainArithmetic(x.Operand)
+	case *parser.BinaryOp:
+		return isPlainArithmetic(x.Left) && isPlainArithmetic(x.Right)
+	}
+	return false
 }
 
 // seamLeafBinding builds the `rangeBinding` for a seam leaf that the pull-up

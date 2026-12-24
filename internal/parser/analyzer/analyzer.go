@@ -431,7 +431,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if err != nil {
 			return err
 		}
-		if !isBooleanLike(typ) {
+		if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
 			return analyzeError(s.Having.Pos(), "42804", "HAVING condition must be type boolean")
 		}
 	}
@@ -464,7 +464,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return err
 		}
 		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
-			return analyzeError(s.Limit.Pos(), "42804", "argument of LIMIT must be type bigint, not type "+operandTypeDisplayName(s.Limit, typ))
+			return analyzeError(s.Limit.Pos(), "42804", "argument of LIMIT must be type bigint, not type "+operandTypeDisplayName(scopeCatalog(ctx), s.Limit, typ))
 		}
 	}
 	if s.Offset != nil {
@@ -476,7 +476,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return err
 		}
 		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
-			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(s.Offset, typ))
+			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(scopeCatalog(ctx), s.Offset, typ))
 		}
 	}
 	if len(s.Locking) > 0 {
@@ -561,6 +561,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 			return analyzeSelectWithParent(s.Select, cat, cteCtx)
 		}
 	} else {
+		if err := checkInsertRowLength(s, tbl, cat); err != nil {
+			return err
+		}
 		for _, row := range s.Rows {
 			if len(row) != len(s.Rows[0]) && len(row) > 0 {
 				return analyzeError(row[0].Pos(), "42601", "VALUES lists must all be the same length")
@@ -573,27 +576,18 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	}
 
-	targetCols, err := resolveInsertTargetColumns(tbl, cat, s)
-	if err != nil {
+	if err := checkInsertRowLength(s, tbl, cat); err != nil {
 		return err
 	}
-	if n := len(s.Rows[0]); len(s.Columns) == 0 && n < len(targetCols) {
-		targetCols = targetCols[:n]
-	}
 	for _, row := range s.Rows {
-		if len(row) != len(targetCols) {
-			return analyzeError(s.Pos(), "42601", fmt.Sprintf("INSERT row has %d values, target expects %d", len(row), len(targetCols)))
-		}
-		for i, e := range row {
-			typ, err := analyzeExpr(e, nil)
-			if err != nil {
+		for _, e := range row {
+			if _, err := analyzeExpr(e, nil); err != nil {
+				if cr, ok := e.(*parser.ColumnRef); ok && cr.Table == "" {
+					if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42703" && ae.Detail == "" {
+						ae.Detail, ae.Hint = hiddenColumn(cr.Column, &scope{hidden: []hiddenRel{{scopeRel: scopeRel{table: tbl, alias: s.Target.Alias}}}})
+					}
+				}
 				return err
-			}
-			if err := castAssignmentError(e, targetCols[i].Name, targetCols[i].Type); err != nil {
-				return err
-			}
-			if !isAssignable(typ, targetCols[i].Type) {
-				return analyzeError(e.Pos(), "42804", fmt.Sprintf("column %q has type %q but expression has type %q", targetCols[i].Name, targetCols[i].Type.Name, typ.Name))
 			}
 		}
 	}
@@ -601,6 +595,27 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkInsertRowLength is the part of transformInsertRow about the number of values,
+// for the first row. The others have as many.
+func checkInsertRowLength(s *parser.InsertStmt, tbl *catalog.Table, cat catalog.Catalog) error {
+	targetCols, err := resolveInsertTargetColumns(tbl, cat, s)
+	if err != nil {
+		return err
+	}
+	row := s.Rows[0]
+	if len(row) > len(targetCols) {
+		return analyzeError(row[len(targetCols)].Pos(), "42601", "INSERT has more expressions than target columns")
+	}
+	if len(row) < len(targetCols) && len(s.Columns) > 0 {
+		pos := s.Pos()
+		if len(row) < len(s.ColumnPos) {
+			pos = s.ColumnPos[len(row)]
+		}
+		return analyzeError(pos, "42601", "INSERT has more target columns than expressions")
 	}
 	return nil
 }
@@ -712,40 +727,40 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		},
 	}
 	for _, assign := range oc.UpdateSet {
+		if err := checkAssigned(&assign, tbl, primaryAlias); err != nil {
+			return err
+		}
 		if len(assign.Columns) > 0 {
-			// Multi-column tuple form: validate each target column name.
 			// RHS expression analysis is deferred to the planner because
 			// the RHS may reference CTEs from an outer WITH clause that
 			// are not visible in this analyzer scope (they live in the
 			// planner's global planCTEs map). The planner validates the
 			// RHS via planSelectWithParent / resolveExpr.
-			for _, colName := range assign.Columns {
-				if _, ok := lookupColumn(tbl, colName); !ok {
-					return unknownTargetColumn(assign.Pos(), colName, tbl)
-				}
-			}
 			continue
 		}
-		col, ok := lookupColumn(tbl, assign.Column)
-		if !ok {
-			return unknownTargetColumn(assign.Pos(), assign.Column, tbl)
-		}
-		typ, err := analyzeExpr(assign.Expr, ctx)
-		if err != nil {
+		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err
-		}
-		if err := castAssignmentError(assign.Expr, col.Name, col.Type); err != nil {
-			return err
-		}
-		if !isAssignable(typ, col.Type) {
-			return analyzeError(assign.Expr.Pos(), "42804",
-				fmt.Sprintf("column %q has type %q but expression has type %q", col.Name, col.Type.Name, typ.Name))
 		}
 	}
 	if oc.UpdateWhere != nil {
 		if err := analyzeWhere(oc.UpdateWhere, ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkAssigned refuses a SET clause for a column that tbl, known as alias, does not have.
+func checkAssigned(a *parser.UpdateAssign, tbl *catalog.Table, alias string) error {
+	for _, t := range a.Targets() {
+		if _, ok := lookupColumn(tbl, t.Column); ok {
+			continue
+		}
+		hint := ""
+		if len(t.Path) > 0 && t.Column == alias {
+			hint = "SET target columns cannot be qualified with the relation name."
+		}
+		return analyzeErrorWithHint(t.Pos, "42703", fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, tbl.Name), hint)
 	}
 	return nil
 }
@@ -773,33 +788,16 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
+	alias := s.Target.Alias
+	if alias == "" {
+		alias = tbl.Name
+	}
 	for _, assign := range s.Set {
-		if len(assign.Columns) > 0 {
-			// Multi-column tuple form: (c1, c2, …) = (e1, e2, …).
-			// Validate each target column and analyse the RHS expression.
-			for _, colName := range assign.Columns {
-				if _, ok := lookupColumn(tbl, colName); !ok {
-					return unknownTargetColumn(assign.Pos(), colName, tbl)
-				}
-			}
-			if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
-				return err
-			}
-			continue
-		}
-		col, ok := lookupColumn(tbl, assign.Column)
-		if !ok {
-			return unknownTargetColumn(assign.Pos(), assign.Column, tbl)
-		}
-		typ, err := analyzeExpr(assign.Expr, ctx)
-		if err != nil {
+		if err := checkAssigned(&assign, tbl, alias); err != nil {
 			return err
 		}
-		if err := castAssignmentError(assign.Expr, col.Name, col.Type); err != nil {
+		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err
-		}
-		if !isAssignable(typ, col.Type) {
-			return analyzeError(assign.Expr.Pos(), "42804", fmt.Sprintf("column %q has type %q but expression has type %q", col.Name, col.Type.Name, typ.Name))
 		}
 	}
 	return nil
@@ -898,7 +896,7 @@ func analyzeCondition(e parser.Expr, ctx *scope, clause, what string) error {
 	if err != nil {
 		return err
 	}
-	if !isBooleanLike(typ) {
+	if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
 		if c, ok := e.(*parser.IntegerConst); ok && c.Value == int64(int32(c.Value)) {
 			typ.Name = "int4"
 		}
@@ -1450,7 +1448,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
-		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) || userCastFrom(scopeCatalog(ctx), opTyp) {
 			return catalog.Type{Name: "unknown"}, nil
 		}
 		switch x.Op {
@@ -1459,11 +1457,17 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// (interval_um, unimplemented_feat #5(d-iv)); PG has no unary
 			// `+ interval` operator, so OpUnaryPos below stays numeric-only.
 			if !isNumericLike(opTyp) && !strings.EqualFold(opTyp.Name, "interval") {
+				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+					return catalog.Type{}, err
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
 			}
 			return opTyp, nil
 		case parser.OpUnaryPos:
 			if !isNumericLike(opTyp) {
+				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+					return catalog.Type{}, err
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
 			}
 			return opTyp, nil
@@ -1484,7 +1488,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
-		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) || userCastFrom(scopeCatalog(ctx), leftTyp, rightTyp) {
 			return catalog.Type{Name: "unknown"}, nil // the planner selects one
 		}
 		switch x.Op {
@@ -1494,9 +1498,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
+			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) && !(isRowType(scopeCatalog(ctx), leftTyp) && isRowType(scopeCatalog(ctx), rightTyp)) {
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
+					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
@@ -1617,9 +1621,10 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				// interval - timestamp): PG finds no operator for the pair
 				// (42883, oper_select_candidate), M0149-0001h1a43.
 				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
-					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray {
+					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray ||
+					isUserType(scopeCatalog(ctx), leftTyp) || isUserType(scopeCatalog(ctx), rightTyp) {
 					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-						operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)))
+						operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)))
 					ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
 					return catalog.Type{}, ae
 				}
@@ -1686,9 +1691,15 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			leftStr := isStringLike(leftTyp) || isUnknownType(leftTyp)
 			rightStr := isStringLike(rightTyp) || isUnknownType(rightTyp)
 			if !leftStr && !rightStr {
-				return catalog.Type{}, analyzeError(x.Pos(), "42883",
-					fmt.Sprintf("operator does not exist: %s || %s",
-						pgDisplayTypeName(leftTyp.Name), pgDisplayTypeName(rightTyp.Name)))
+				name := func(e parser.Expr, t catalog.Type) string {
+					if isUserType(scopeCatalog(ctx), t) {
+						return operandTypeDisplayName(scopeCatalog(ctx), e, t)
+					}
+					return pgDisplayTypeName(t.Name)
+				}
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883",
+					fmt.Sprintf("operator does not exist: %s || %s", name(x.Left, leftTyp), name(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "text"}, nil
 		case parser.OpLike, parser.OpNotLike:
@@ -1705,7 +1716,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 					op = "!~~"
 				}
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(x.Left, leftTyp), op, operandTypeDisplayName(x.Right, rightTyp)),
+					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
@@ -1755,7 +1766,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
 			}
 			if argTyp.Name == "unknown" {
@@ -1980,7 +1991,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		case "count":
 			retType = catalog.Type{Name: "int8"}
 		case "sum":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "sum() argument must be numeric")
 			}
 			if argTyp.Name == "unknown" {
@@ -1989,7 +2000,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 				retType = argTyp
 			}
 		case "avg":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", "avg() argument must be numeric")
 			}
 			switch strings.ToLower(argTyp.Name) {
@@ -3635,10 +3646,14 @@ func resolveInsertTargetColumns(tbl *catalog.Table, cat catalog.Catalog, s *pars
 		return append([]catalog.Column(nil), tbl.Columns...), nil
 	}
 	out := make([]catalog.Column, 0, len(s.Columns))
-	for _, name := range s.Columns {
+	for i, name := range s.Columns {
 		col, ok := cat.LookupColumn(tbl, name)
 		if !ok {
-			return nil, analyzeError(s.Target.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
+			pos := s.Target.Pos()
+			if i < len(s.ColumnPos) {
+				pos = s.ColumnPos[i]
+			}
+			return nil, analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 		}
 		out = append(out, *col)
 	}
@@ -3678,6 +3693,20 @@ func userOperatorNamed(cat catalog.Catalog, op parser.OpCode) bool {
 		return false
 	}
 	return catalog.UserOperatorNamed(cat, op.String())
+}
+
+// userCastFrom reports whether CREATE CAST made a cast from one of the types.
+func userCastFrom(cat catalog.Catalog, types ...catalog.Type) bool {
+	if im := catalog.BaseInMemory(cat); im == nil || !im.HasCasts() {
+		return false
+	}
+	c := parsefunc.NewCatalog(cat)
+	for _, t := range types {
+		if !isUnknownType(t) && c.HasUserCastFrom(c.TypeOID(t)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isBooleanLike(t catalog.Type) bool {
@@ -3805,6 +3834,10 @@ func isComparable(left, right catalog.Type) bool {
 	if isUnknownType(left) || isUnknownType(right) {
 		return true
 	}
+	isArray := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if isArray(left) || isArray(right) {
+		return true // the planner resolves the operator
+	}
 	if left.Name == right.Name {
 		return true
 	}
@@ -3902,7 +3935,7 @@ func analyzeCaseExpr(x *parser.CaseExpr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isBooleanLike(whenType) {
+			if !isBooleanLike(whenType) && !userCastFrom(scopeCatalog(ctx), whenType) {
 				return catalog.Type{}, analyzeError(w.When.Pos(), "42804", "CASE WHEN clause must be boolean")
 			}
 		} else {
@@ -3949,85 +3982,6 @@ func sameOrCompatible(a, b catalog.Type) bool {
 		return true
 	}
 	if isStringTypeName(a.Name) && isStringTypeName(b.Name) {
-		return true
-	}
-	return false
-}
-
-func isAssignable(src, dst catalog.Type) bool {
-	if isUnknownType(src) {
-		return true
-	}
-	// An array column (e.g. `p int4[]`, dst.IsArray) accepts any array-typed
-	// source: the ARRAY[...] constructor (analyzed as "text[]") or another
-	// array column/expression. Element-type validation happens at runtime in
-	// the array codec, mirroring PG's reliance on array_in to reject bad
-	// element text. M0118-0002.
-	if dst.IsArray && (src.IsArray || strings.HasSuffix(src.Name, "[]")) {
-		return true
-	}
-	if src.Name == dst.Name {
-		return true
-	}
-	// pg_cast date / timestamp / timestamptz inter-convert (implicit or
-	// assignment), and timestamp(tz) → time is an assignment cast. The
-	// analyzer types a `::date` cast as date, so date → timestamp needs this.
-	// M0149-0001k5a.
-	if sf, df := castFamily(src.Name), castFamily(dst.Name); sf == "datetime" && (df == "datetime" ||
-		(df == "time" && !strings.EqualFold(src.Name, "date"))) {
-		return true
-	}
-	// pg_cast assignment casts into money: numeric_cash, int4_cash and
-	// int8_cash (castcontext 'a'). int2 has no direct cast. M0149-0001k5.
-	if strings.EqualFold(dst.Name, "money") && !dst.IsArray {
-		switch strings.ToLower(src.Name) {
-		case "numeric", "decimal", "int4", "int", "integer", "int8", "bigint":
-			return true
-		}
-	}
-	if isNumericTypeName(src.Name) && isNumericTypeName(dst.Name) {
-		return true
-	}
-	if isStringTypeName(src.Name) && isStringTypeName(dst.Name) {
-		return true
-	}
-	if isBooleanTypeName(src.Name) && isBooleanTypeName(dst.Name) {
-		return true
-	}
-	// Upstream PG accepts bare string literals ('123') for any column type
-	// because literals are typed `unknown` until inferred at the assignment
-	// site. goopg types them as `text` and recovers compatibility by
-	// allowing text → numeric, integer, and float column types. The executor
-	// validates and converts the value at runtime, giving a proper
-	// "invalid input syntax" (22P02) error for malformed inputs.
-	//
-	// This enables test_setup.sql INSERTs like:
-	//   INSERT INTO INT2_TBL(f1) VALUES ('1234'), ('-1234');
-	// to populate the shared tables needed by int2/int4/int8/float tests.
-	// M0097-0003.
-	if isStringTypeName(src.Name) && isNumericOrIntegerTarget(dst.Name) {
-		return true
-	}
-	// String literals are assignable to oid and uuid columns; the
-	// executor validates the value at runtime and gives a proper
-	// "invalid input syntax" error for malformed inputs. M0097-0003.
-	if isStringTypeName(src.Name) && isOidOrUUIDTarget(dst.Name) {
-		return true
-	}
-	// String literals assignable to date/time column types; encodeValue
-	// parses and validates the string at runtime. M0097-0004.
-	if isStringTypeName(src.Name) && isDateTimeTarget(dst.Name) {
-		return true
-	}
-	// PostgreSQL allows integer/numeric values to be inserted into text/varchar
-	// columns via implicit cast. M0097-0003.
-	if isNumericTypeName(src.Name) && isStringTypeName(dst.Name) {
-		return true
-	}
-	// User-defined types (enums, domains, composites) are stored as text.
-	// Allow string → user-defined type assignment; the executor validates
-	// the enum label at runtime via the ::enum cast path. M0097-enum.
-	if isStringTypeName(src.Name) && !isKnownBuiltinType(dst.Name) {
 		return true
 	}
 	return false
@@ -4343,36 +4297,38 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	return catalog.Type{}, true, ae
 }
 
-// castFamily classifies a built-in type for castAssignmentError. "" means
-// the type is outside the modelled set, which never rejects.
-func castFamily(name string) string {
-	switch strings.ToLower(name) {
-	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint",
-		"float4", "real", "float8", "double precision", "float", "numeric", "decimal":
-		return "number"
-	case "money":
-		return "money"
-	case "bool", "boolean":
-		return "bool"
-	case "date", "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
-		return "datetime"
-	case "time", "time without time zone", "timetz", "time with time zone":
-		return "time"
-	case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
-		return "string"
-	}
-	return ""
-}
-
 // pgTypeDisplayName is format_type's spelling for the modelled types.
 // operandTypeDisplayName is an operand's type as PG's operator errors print
 // it. An integer literal that fits in int4 is integer (make_const), though the
 // analyzer types every integer literal int8.
-func operandTypeDisplayName(e parser.Expr, t catalog.Type) string {
+func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) string {
 	if c, ok := e.(*parser.IntegerConst); ok && c.Value >= math.MinInt32 && c.Value <= math.MaxInt32 {
 		return "integer"
 	}
+	if t.IsArray || strings.HasSuffix(t.Name, "[]") || isUserType(cat, t) {
+		c := parsefunc.NewCatalog(cat)
+		if oid := c.TypeOID(t); oid != 0 {
+			return c.FormatTypeBE(oid) // with the schema, if search_path does not have it
+		}
+	}
 	return pgTypeDisplayName(t.Name)
+}
+
+// isUserType reports whether CREATE TYPE or CREATE DOMAIN made t.
+func isUserType(cat catalog.Catalog, t catalog.Type) bool {
+	name := strings.ToLower(strings.TrimSuffix(t.Name, "[]"))
+	return cat != nil && name != "" && !isUnknownType(t) && name != "record" && !parsefunc.IsBuiltinType(name) && pgTypeDisplayName(name) == name &&
+		parsefunc.NewCatalog(cat).TypeOID(t) >= parsefunc.FirstGenbkiObjectID
+}
+
+// noUserOperator is op_error for an operator that has no candidate for a type
+// of a user, nil for other operands.
+func noUserOperator(cat catalog.Catalog, x *parser.UnaryOp, t catalog.Type) error {
+	if !isUserType(cat, t) {
+		return nil
+	}
+	return analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s", x.Op, operandTypeDisplayName(cat, x.Operand, t)),
+		"No operator matches the given name and argument type. You might need to add an explicit type cast.")
 }
 
 func pgTypeDisplayName(name string) string {
@@ -4405,49 +4361,6 @@ func pgTypeDisplayName(name string) string {
 		return "character"
 	}
 	return name
-}
-
-// castAssignmentError rejects an explicit cast written as an INSERT / UPDATE
-// value when PG has no assignment coercion from the cast's type to the
-// column's (parse_target.c transformAssignedExpr → coerce_to_target_type
-// fails: 42804 "column … is of type … but expression is of type …" with
-// HINT "You will need to rewrite or cast the expression."). The analyzer
-// types every cast as unknown (see analyzeExpr), so without this an
-// `x::float8` reached a money / date / bool column and either stored or
-// failed later with a non-PG error. Only pairs inside castFamily are judged,
-// per pg_cast's assignment entries:
-//   - numbers inter-convert; numeric / int4 / int8 → money (not float or
-//     int2);
-//   - date ↔ timestamp(tz), timestamp(tz) → time;
-//   - anything → a string type (automatic I/O cast);
-//   - nothing else crosses families.
-//
-// M0149-0001k5a.
-func castAssignmentError(e parser.Expr, colName string, colType catalog.Type) error {
-	ce, ok := e.(*parser.CastExpr)
-	if !ok || colType.IsArray || strings.HasSuffix(ce.Type.Name, "[]") {
-		return nil
-	}
-	if ce.Type.Schema != "" && ce.Type.Schema != "pg_catalog" {
-		return nil
-	}
-	src, dst := strings.ToLower(ce.Type.Name), strings.ToLower(colType.Name)
-	sf, df := castFamily(src), castFamily(dst)
-	if sf == "" || df == "" || sf == df || df == "string" {
-		return nil
-	}
-	switch {
-	case df == "money" && sf == "number":
-		switch src {
-		case "numeric", "decimal", "int4", "int", "integer", "int8", "bigint":
-			return nil
-		}
-	case df == "time" && sf == "datetime" && src != "date":
-		return nil
-	}
-	return &AnalyzeError{Pos: ce.Operand.Pos(), Code: "42804",
-		Message: fmt.Sprintf("column \"%s\" is of type %s but expression is of type %s", colName, pgTypeDisplayName(dst), pgTypeDisplayName(src)),
-		Hint:    "You will need to rewrite or cast the expression."}
 }
 
 func scopeCatalog(ctx *scope) catalog.Catalog {
@@ -4679,4 +4592,9 @@ func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column
 		return nil, false
 	}
 	return catalog.CompositeColumns(cat, t)
+}
+
+// isRowType is type_is_rowtype: all such types are compared as records.
+func isRowType(cat catalog.Catalog, t catalog.Type) bool {
+	return !t.IsArray && (strings.EqualFold(t.Name, "record") || cat != nil && catalog.RowTypeColumns(cat, t) != nil)
 }

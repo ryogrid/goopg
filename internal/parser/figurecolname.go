@@ -86,6 +86,10 @@ func figureColnameInternal(e Expr) (string, int) {
 		return name, strength
 	case *RowExpr:
 		return "row", 2
+	case *StarExpr:
+		if x.Table != "" { // `t.*` as a value
+			return x.Table, 2
+		}
 	}
 	return "", 0
 }

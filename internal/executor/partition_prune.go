@@ -33,6 +33,8 @@ func pruneEnv(im *catalog.InMemory, s optimizer.PlannerSettings) partition.Env {
 			v = s.DateStyle
 		case "timezone_abbreviations":
 			v = s.TimezoneAbbreviations
+		case "intervalstyle":
+			v = s.IntervalStyle
 		}
 		return v, v != ""
 	}

@@ -166,6 +166,8 @@ type searchCtx struct {
 	// FROM order — the same correspondence `buildInitialRels` established when
 	// it derived relid `1<<i` from position i.
 	relInfos []baseRelInfo
+	// sizedMembers has the members that sizeForeignAppendRels made.
+	sizedMembers map[*RelOptInfo]*sizedAppend
 
 	// clauses is the join-clause bookkeeping the enumerator gates on — PG's
 	// per-rel `joininfo` lists, flattened (joinrestrict.go:91). nil is legal

@@ -88,7 +88,7 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		Fail("its operand types or function")
 	}
 	if oid < FirstGenbkiObjectID {
-		return &Operator{Builtin: true}, nil
+		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
 	p := c.Proc(o.Code)
@@ -132,6 +132,15 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	return res, nil
 }
 
+// OperatorOfFunction is the name of a built-in operator that calls the built-in
+// function, or "".
+func (c *Catalog) OperatorOfFunction(oid uint32) string {
+	for _, o := range c.operByCode[oid] {
+		return o.Name
+	}
+	return ""
+}
+
 // OperatorOf is ResolveOperator for a caller that wants only the operator and
 // recovers Unresolved: a prefix operator if left is 0.
 func (c *Catalog) OperatorOf(name string, left, right uint32) *OperInfo {
@@ -145,6 +154,16 @@ func (c *Catalog) OperatorOf(name string, left, right uint32) *OperInfo {
 		Fail("no operator " + name)
 	}
 	return o
+}
+
+// InputTypes are the types that the operands of `left name right` are converted to.
+func (c *Catalog) InputTypes(name string, left, right uint32) (l, r uint32, ok bool) {
+	oid, _ := c.selectOperator(parser.OperatorName{Name: name}, []uint32{left, right})
+	o := c.Oper(oid)
+	if o == nil || IsPolymorphic(o.Left) || IsPolymorphic(o.Right) {
+		return 0, 0, false
+	}
+	return o.Left, o.Right, true
 }
 
 // selectOperator returns the operator's OID, or 0 and whether several fit
@@ -161,6 +180,11 @@ func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid ui
 		kind = 'l'
 	}
 	in := c
+	if op.Schema == "" && len(input) == 2 {
+		if oid := c.builtinOper(op.Name, input[0], input[1]); oid != 0 {
+			return oid, false
+		}
+	}
 	if op.Schema != "" {
 		only := *c
 		only.path = []string{c.realSchema(op.Schema)}

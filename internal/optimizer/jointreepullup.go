@@ -666,7 +666,7 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where); err != nil {
+		if where, err = foldQualConstants(where, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
 	}
@@ -2014,7 +2014,7 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where); err != nil {
+		if where, err = foldQualConstants(where, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
 	}

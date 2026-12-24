@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
@@ -22,7 +23,8 @@ type dropObject struct {
 	table      *catalog.Table // the relation, or the one the object belongs to
 	cols       []int          // columns of table, each of which takes the object along
 	desc       string         // getObjectDescription
-	auto       bool   // goes with what it depends on, unreported (a partition)
+	auto       bool           // goes with what it depends on, unreported (a partition)
+	ofType     uint32         // the composite type an attribute belongs to
 	deps       func() []*dropObject
 	drop       func() error
 }
@@ -80,6 +82,7 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 	return slices.DeleteFunc(list, func(t dropTarget) bool {
 		ofTable := t.obj.table != nil && (t.obj.sub != 0 || t.obj.oid != t.obj.table.OID)
 		return ofTable && seen[address{depClassClass, t.obj.table.OID, 0}] != nil ||
+			t.obj.ofType != 0 && seen[address{depClassType, t.obj.ofType, 0}] != nil ||
 			slices.ContainsFunc(t.obj.cols, func(c int) bool { return seen[address{depClassClass, t.obj.table.OID, c}] != nil })
 	}), failure
 }
@@ -294,23 +297,25 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range deps {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
+			views := viewsUsing(d.ctx, d.im, d.dbOid, func(v *catalog.Table, u optimizer.Uses) bool { return slices.Contains(u.Routines, r.OID) },
+				func(def string) bool { return mayCall(d.im, d.dbOid, def, r) })
+			for _, v := range views {
+				out = append(out, d.dropTableObject(o, v))
+			}
 			for _, op := range d.im.ListUserOperators(d.dbOid) {
 				if op.FuncOID == r.OID {
 					out = append(out, d.dropOperatorObject(o, op))
 				}
 			}
 			for _, a := range d.aggregates() {
-				if slices.ContainsFunc([]string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc}, func(f string) bool {
-					return f != "" && strings.EqualFold(depTypeBaseName(f), r.Name)
-				}) {
+				if slices.Contains(a.FunctionOIDs(), r.OID) {
 					out = append(out, d.dropAggregateObject(a))
 				}
 			}
 			out = append(out, d.baseTypesUsing(o, r.OID)...)
 			for _, c := range d.im.ListCasts(d.dbOid) {
 				if c.FuncOID == r.OID {
-					out = append(out, &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
-						drop: func() error { return dropCast(d.ctx, d.im, c) }})
+					out = append(out, d.dropCastObject(c))
 				}
 			}
 			for _, v := range d.im.UserRelations(d.dbOid) {
@@ -330,6 +335,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 		}}
 }
 
+func (d *foreignDDL) dropCastObject(c *catalog.Cast) *dropObject {
+	return &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
+		drop: func() error { return dropCast(d.ctx, d.im, c) }}
+}
+
 // viewCalls reports whether the query of v calls the function or operator oid.
 func viewCalls(v *catalog.Table, oid uint32) bool {
 	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
@@ -339,7 +349,7 @@ func viewCalls(v *catalog.Table, oid uint32) bool {
 }
 
 // dropRoutineDependents is the part of DROP FUNCTION for what needs the
-// function: wrappers, triggers, views, stored expressions and other functions.
+// function: wrappers, triggers, casts, views, stored expressions and other functions.
 // The function itself is left to the caller.
 func (o *ddlOp) dropRoutineDependents(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()

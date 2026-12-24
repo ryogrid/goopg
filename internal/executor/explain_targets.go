@@ -116,6 +116,9 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 		return formatKeyExprQual(e.Expr, reg, qualify)
 	}
 	if e.Home == at && !e.Remote || at == nil {
+		if c, ok := e.Expr.(*optimizer.FuncCall); ok && c.Cast != nil && !c.Cast.Explicit {
+			e.Expr = c.Args[0] // deparse_expression without showimplicit
+		}
 		return reg.computedText(e, at, qualify)
 	}
 	queued := len(reg.pending)
@@ -161,6 +164,9 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 	oid := columnTypeOID(im, &catalog.Table{}, t)
 	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
 	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)
+	if typmod < 0 {
+		label = "::" + functionCatalog(ctx).FormatTypeWithTypemod(oid)
+	}
 	d, err := evalExpr(e, nil, ctx)
 	if err == nil && !d.IsNull() {
 		d, err = assignTo(ctx, &catalog.Column{Type: t}, d)
@@ -191,6 +197,19 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 		}
 	}
 	return quoteLiteral(v) + label, true
+}
+
+// assignTo gives a constant the type of a column with its length or precision.
+func assignTo(ctx *Context, col *catalog.Column, d Datum) (Datum, error) {
+	row := Row{d}
+	if err := coerceRowForConstraintChecks([]catalog.Column{*col}, row, func(int) bool { return true }, ctx, 0); err != nil {
+		return Datum{}, err
+	}
+	if d = row[0]; d.Kind == KindString && !col.Type.IsArray {
+		s, err := coerceTextLikeDatum(col.Type, d)
+		return NewStringDatum(s), err
+	}
+	return d, nil
 }
 
 // regclassText prints the sequence that is the argument of a call.

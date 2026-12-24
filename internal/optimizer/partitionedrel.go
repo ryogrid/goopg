@@ -136,7 +136,7 @@ func (s *searchCtx) sameConstantKeys(a, b []Expr) bool {
 	}
 	left := constants(a)
 	return len(left) > 0 && slices.ContainsFunc(constants(b), func(e Expr) bool {
-		return slices.ContainsFunc(left, func(o Expr) bool { return exprEqual(o, e) })
+		return slices.ContainsFunc(left, func(o Expr) bool { return exprEqual(o, e) || sameInitPlan(o, e) })
 	})
 }
 
@@ -265,7 +265,7 @@ func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 		if m == nil {
 			return nil
 		}
-		m.tables = map[int]placeTable{b.i: {table: tbl, rows: childScanRows(m.rel.baseLeaf, tbl), left: int64(m.rel.Rows)}}
+		m.tables = map[int]placeTable{b.i: {table: tbl, rows: m.rel.memberTuples(m.rel.baseLeaf, tbl), left: int64(m.rel.Rows)}}
 		m.foreign = foreignPartOf(m.rel)
 		if m.foreign != nil && len(m.foreign.rel.foreign.rowCopies()) > 0 {
 			return nil // the row mark needs the whole row, see consider_partitionwise_join

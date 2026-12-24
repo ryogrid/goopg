@@ -37,12 +37,13 @@ func userAggCatalog(t *testing.T) catalog.Catalog {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	zero := "0"
 	c.RegisterUserAggregate(&catalog.UserAggregate{
 		Name:     "ua_sum",
 		ArgTypes: []string{"int8"},
 		SType:    "int8",
 		SFunc:    "int8pl",
-		InitCond: "0",
+		InitCond: &zero,
 	})
 	return c
 }

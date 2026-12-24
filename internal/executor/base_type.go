@@ -619,16 +619,3 @@ func (d *foreignDDL) baseTypesUsing(o *ddlOp, fn uint32) (out []*dropObject) {
 	}
 	return out
 }
-
-func (o *ddlOp) dropBaseType(ct *catalog.CompositeType, cascade bool) error {
-	d, err := o.foreignDDL()
-	if err != nil {
-		return err
-	}
-	behavior := parser.DropDefault
-	if cascade {
-		behavior = parser.DropCascade
-	}
-	t := userType{oid: ct.OID, arrayOID: ct.ArrayOID, namespace: ct.NamespaceOID, name: ct.Name, base: ct.Base}
-	return o.performDeletions([]*dropObject{d.dropTypeObject(o, t)}, behavior)
-}

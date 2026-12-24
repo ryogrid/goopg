@@ -360,10 +360,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
 - [x] P16-65 A bitmap scan gave the ctid of the old version after a HOT update: `SELECT ... FOR UPDATE` left the row out, and postgres_fdw's UPDATE on a goopg shard failed with 40001
 - [x] P16-68 A statement that changes a row of a large table (more than a quarter of the buffer pool) whose page an open scan of the same statement had latched waited for itself for ever; the scan latches the page for each row now
-- [ ] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
+- [x] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
 - [x] P16-67 Cursors: FETCH ABSOLUTE, RELATIVE and LAST run as FORWARD n (wrong rows); no INSENSITIVE, ASENSITIVE, BINARY; NO SCROLL is ignored; pg_cursors is empty; FOR UPDATE returns a row that the transaction changed after DECLARE
 - [x] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` on a partitioned or inherited table changes the rows of all members that have the ctid of the cursor's row
-- [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
+- [x] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
 - [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
 - [ ] P14-17 Transition tables for statement triggers (§9)

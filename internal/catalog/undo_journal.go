@@ -319,7 +319,7 @@ func (o objectCopy[T]) object() (p, was any) { return o.p, &o.data }
 
 // isRuntimeField reports the fields an object carries that are not part of
 // its catalog definition: functions, and a table's statistics, which ANALYZE
-// and pg_class updates undo themselves (RelStatsUndoEntry).
+// and pg_class updates undo themselves.
 func isRuntimeField(f reflect.StructField) bool {
 	return f.Type.Kind() == reflect.Func || f.Type == reflect.TypeFor[*TableStats]()
 }

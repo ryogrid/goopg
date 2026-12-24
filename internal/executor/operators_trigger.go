@@ -305,7 +305,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 		}
 		return nil, false
 	})
-	d, err := evalExprWithCatalog(bound, ctx, storedPlanCatalog(ctx))
+	d, _, err := evalExprWithCatalog(bound, ctx, storedPlanCatalog(ctx))
 	if err != nil {
 		return false, err
 	}

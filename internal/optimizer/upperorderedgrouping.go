@@ -559,6 +559,7 @@ func seeThroughChainTo(top Node, target *Aggregate) ([]Expr, bool) {
 // evaluate over the groups the aggregate emits, and they reduce the row count
 // by their selectivity.
 //
+//	startup_cost += qual_cost.startup;
 //	total_cost += qual_cost.startup + output_tuples * qual_cost.per_tuple;
 //	output_tuples = clamp_row_est(output_tuples * clauselist_selectivity(...));
 //
@@ -579,9 +580,11 @@ func applyHavingQualsToOffer(offer *Path, quals []Expr, aggNode *Aggregate, cp c
 	if offer == nil || len(quals) == 0 || aggNode == nil {
 		return
 	}
-	offer.Cost.Total += qualEvalCost(cp, len(quals), offer.Rows)
 	sel := 1.0
 	for _, q := range quals {
+		startup, perTuple := qualEvalOps(q)
+		offer.Cost.Startup += startup * cp.cpuOperatorCost
+		offer.Cost.Total += (startup + perTuple*offer.Rows) * cp.cpuOperatorCost
 		sel *= clauseSelectivity(q, aggNode)
 	}
 	offer.Rows = clampRowEst(offer.Rows * sel)

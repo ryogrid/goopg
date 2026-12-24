@@ -67,6 +67,9 @@ type upsertOp struct {
 	ctx          *Context
 	child        Operator
 	rowsAffected int64
+	done         bool
+	// uncheckedInserted is uncheckedColumns for rows that are inserted.
+	uncheckedInserted func(*catalog.Column) bool
 	returned
 	// arbiterTree is opened lazily on first conflict probe (or
 	// first row insert when ArbiterIndex != nil) and kept across
@@ -266,6 +269,9 @@ func (o *upsertOp) insertRows() error {
 		}
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
+		}
+		if o.uncheckedInserted == nil {
+			o.uncheckedInserted = uncheckedColumns(parentCols, o.plan.Uncertain, upsertMissing)
 		}
 		if err := fillMissingDefaults(o.ctx, o.plan.Table, inserted, upsertMissing); err != nil {
 			return err
@@ -1133,7 +1139,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// NOT NULL / CHECK / domain constraint enforcement on the finalized
 	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
 	// INSERT arm of ON CONFLICT previously enforced none of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf, o.uncheckedInserted); cerr != nil {
 		return none, nil, cerr
 	}
 	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
@@ -1395,7 +1401,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// updated row, mirroring the plain-UPDATE write paths (M0122-0005
 	// follow-up — the DO UPDATE arm of ON CONFLICT previously enforced none
 	// of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
 		return cerr
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed

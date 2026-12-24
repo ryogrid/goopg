@@ -315,6 +315,11 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		}
 		out.StartupCost = childStartup
 		out.TotalCost = childTotal + perRow
+	case *Insert, *Update, *Delete, *Merge:
+		// create_modifytable_path: the costs of the subplan; the changes
+		// themselves are not charged.
+		out.StartupCost = childStartup
+		out.TotalCost = childTotal
 	case *Limit:
 		// create_limit_path (M0146-0005bm): the input's costs and rows put
 		// through adjust_limit_rows_costs; a Limit charges no CPU of its own.
@@ -423,6 +428,17 @@ func legacyDisplayChildren(n Node) []Node {
 		return []Node{p.Anchor, p.Recursive}
 	case *SetOp:
 		return []Node{p.Left, p.Right}
+	case *Insert:
+		return []Node{p.Source}
+	case *Update:
+		return append([]Node{p.Child}, p.FromScans...)
+	case *Delete:
+		return append([]Node{p.Child}, p.UsingScans...)
+	case *Merge:
+		if p.TargetRows == nil {
+			return []Node{p.Source}
+		}
+		return []Node{p.Source, p.TargetRows}
 	case *SubqueryScan:
 		// M0146-0005w: the subplan must be priced beneath the label.
 		return []Node{p.Child}

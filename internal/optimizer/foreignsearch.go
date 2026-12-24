@@ -69,6 +69,7 @@ func (c *FdwRelContext) setForeignSize() error {
 	}
 	c.Rel.Rows = clampRowEst(c.Rel.Rows)
 	c.Tuples = math.Max(c.Tuples, c.Rel.Rows)
+	c.Scan.sized = c
 	return nil
 }
 

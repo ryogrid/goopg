@@ -97,14 +97,14 @@ type typeDepTarget struct {
 func depTypeRef(spelling string) (string, bool) {
 	s := strings.TrimSpace(spelling)
 	isArray := false
-	// CREATE TYPE ... AS keeps the parser's spaces: "st [ ]".
+	// CREATE TYPE ... AS keeps the parser's spaces: "os . st [ ]".
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		s, isArray = strings.TrimSpace(s[:i]), true
 	}
 	if i := strings.IndexByte(s, '('); i >= 0 {
 		s = strings.TrimSpace(s[:i])
 	}
-	s = depTypeBaseName(s)
+	s = strings.TrimSpace(depTypeBaseName(s))
 	return strings.ToLower(strings.Trim(s, `"`)), isArray
 }
 
@@ -225,28 +225,13 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		}
 		return matches(base, r.ReturnType, r.ReturnTypeOID, wantArray)
 	}
-	aggResultType := func(a *catalog.UserAggregate) string {
-		if a.FinalFunc != "" {
-			for _, r := range routines {
-				if strings.EqualFold(r.Name, a.FinalFunc) {
-					rt := r.ReturnType.Name
-					if r.ReturnType.IsArray {
-						rt += "[]"
-					}
-					return rt
-				}
-			}
-			return ""
-		}
-		return a.SType
-	}
 	aggUses := func(base *typeDepNode, a *catalog.UserAggregate, wantArray bool) bool {
 		for _, t := range a.ArgTypes {
 			if matchesName(base, t, wantArray) {
 				return true
 			}
 		}
-		return matchesName(base, aggResultType(a), wantArray)
+		return matchesName(base, a.ResultType, wantArray)
 	}
 
 	nodes := map[string]*typeDepNode{}
@@ -398,18 +383,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 				}))
 			}
 		case "function":
-			name := n.routine.Name
 			for _, c := range casts {
 				if c.FuncOID == n.routine.OID {
 					out = append(out, castNode(c))
 				}
 			}
 			for _, a := range aggs {
-				for _, f := range []string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc} {
-					if f != "" && strings.EqualFold(depTypeBaseName(f), name) {
-						out = append(out, aggNode(a))
-						break
-					}
+				if slices.Contains(a.FunctionOIDs(), n.routine.OID) {
+					out = append(out, aggNode(a))
 				}
 			}
 		}
@@ -456,14 +437,18 @@ func depTypeBaseName(name string) string {
 // routineDependencyDesc is getObjectDescription's `name(argtypes)` for a
 // function: format_type names, `[]` for arrays, OUT arguments omitted.
 func routineDependencyDesc(r *catalog.Routine) string {
+	return routineDescription(r, func(i int) string { return dependencyTypeName(r.ArgTypes[i].Name, r.ArgTypes[i].IsArray) })
+}
+
+func routineDescription(r *catalog.Routine, argType func(i int) string) string {
 	parts := make([]string, 0, len(r.ArgTypes))
-	for i, t := range r.ArgTypes {
+	for i := range r.ArgTypes {
 		if i < len(r.ArgModes) && r.ArgModes[i] == "o" {
 			continue
 		}
-		parts = append(parts, dependencyTypeName(t.Name, t.IsArray))
+		parts = append(parts, argType(i))
 	}
-	return strings.ToLower(r.Name) + "(" + strings.Join(parts, ",") + ")"
+	return pgQuoteIdent(r.Name) + "(" + strings.Join(parts, ",") + ")"
 }
 
 // aggregateDependencyDesc is the same description for an aggregate's
@@ -485,115 +470,6 @@ func dependencyTypeName(name string, isArray bool) string {
 		canon += "[]"
 	}
 	return canon
-}
-
-// dropTypeDependents applies reportDependentObjects to DROP TYPE: RESTRICT
-// with a reportable dependent is 2BP01; CASCADE reports them (one NOTICE, or
-// a count with a DETAIL list) and drops them in deletion order.
-func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascade bool, pos int) error {
-	targets := typeDependentObjects(o.ctx, typeName, oid, arrayOID)
-	var reported []typeDepTarget
-	for i := len(targets) - 1; i >= 0; i-- {
-		if !targets[i].node.internal {
-			reported = append(reported, targets[i])
-		}
-	}
-	if len(reported) == 0 {
-		return nil
-	}
-	if !cascade {
-		lines := make([]string, len(reported))
-		for i, t := range reported {
-			lines[i] = t.node.desc + " depends on " + t.dependee.desc
-		}
-		return &ExecError{Code: "2BP01", Pos: pos,
-			Message: fmt.Sprintf("cannot drop type %s because other objects depend on it", typeName),
-			Detail:  strings.Join(lines, "\n"),
-			Hint:    "Use DROP ... CASCADE to drop the dependent objects too."}
-	}
-	if len(reported) == 1 {
-		o.ctx.AddNotice("drop cascades to " + reported[0].node.desc)
-	} else {
-		lines := make([]string, len(reported))
-		for i, t := range reported {
-			lines[i] = "drop cascades to " + t.node.desc
-		}
-		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", len(reported)), strings.Join(lines, "\n"))
-	}
-	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	for _, t := range targets {
-		if err := o.dropTypeDependent(im, t.node); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (o *ddlOp) dropTypeDependent(im *catalog.InMemory, n *typeDepNode) error {
-	rs := routineRegistry(o.ctx)
-	switch n.kind {
-	case "aggregate":
-		if im != nil && im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: im.SchemaNameForOID(n.agg.NamespaceOID), Name: n.agg.Name})) && n.agg.OID != 0 {
-			deleteAggregateCatalogRows(o.ctx, n.agg.OID)
-		}
-	case "table":
-		name := parser.ObjectName{Schema: n.table.Schema, Name: n.table.Name}
-		if err := o.dropTableByRef(name, n.table); err != nil {
-			return err
-		}
-	case "column":
-		// The column, not its table (ATExecDropColumn via
-		// doDeletion's RemoveAttributeById). A table dropped earlier
-		// in this walk takes its columns with it.
-		tbl := n.table
-		if im == nil || !tableStillRegistered(im, o.ctx.CurrentDatabaseOid, tbl) {
-			return nil
-		}
-		act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: n.column, Behavior: parser.DropCascade}
-		if err := o.dropColumn(tbl, act, false, true); err != nil {
-			return err
-		}
-	case "attribute":
-		if im == nil {
-			return nil
-		}
-		if err := o.dropCompositeAttribute(im, n.comp, n.column); err != nil {
-			return err
-		}
-	case "domain":
-		if im == nil {
-			return nil
-		}
-		o.dropDomainObject(im, n.domain)
-	case "cast":
-		if im == nil {
-			return nil
-		}
-		if err := dropCast(o.ctx, im, n.cast); err != nil {
-			return err
-		}
-	case "function":
-		if rs == nil {
-			return nil
-		}
-		if err := rs.DropRoutine(n.routine); err == nil {
-			if werr := o.walLogDropRoutine(n.routine.OID); werr != nil {
-				return werr
-			}
-		}
-	}
-	return nil
-}
-
-// tableStillRegistered reports whether tbl is still a live relation of the
-// database (a cascade may have dropped it before reaching its column).
-func tableStillRegistered(im *catalog.InMemory, dbOid uint32, tbl *catalog.Table) bool {
-	for _, t := range im.UserTableHandles(catalog.NamespaceDBOid(dbOid)) {
-		if t == tbl {
-			return true
-		}
-	}
-	return false
 }
 
 // dropCompositeAttribute removes attribute name from composite type ct, as

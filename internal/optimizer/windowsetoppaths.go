@@ -124,7 +124,11 @@ func createWindowPaths(u *upperRels, windows []*WindowAgg, input Node, ps Planne
 	narrowWindowRelWidth(winRel, top, relKeep)
 
 	seed := seedPathForNode(winRel, input)
+	if sr := searchedRelOf(input); sr != nil && sr.CheapestTotal != nil {
+		seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+	}
 	addWindowPaths(winRel, seed, windows, input, cp, chainKeep)
+	addPresortedWindowPaths(winRel, seed.Rows, windows, input, cp, chainKeep)
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer
 	// files partial paths on the WINDOW rel), wired so a future one does
 	// not repeat 0006b's "producer with no reader" trap.
@@ -352,6 +356,34 @@ func addWindowPaths(winRel *RelOptInfo, seed *Path, windows []*WindowAgg, input 
 		top = p
 	}
 	addPath(winRel, top, windowProducer)
+}
+
+// addPresortedWindowPaths adds the chain of windows over each path of the input that
+// comes in the order of the first of them, or in a part of it (create_window_paths).
+func addPresortedWindowPaths(winRel *RelOptInfo, inputRows float64, windows []*WindowAgg, child Node, cp costParams, chainKeep [][]int) {
+	input := searchedJoinInputRelOf(child)
+	want := pathkeysForSortKeys(windowSortKeys(windows[0]))
+	if input == nil || len(want) == 0 {
+		return
+	}
+	have := validatedSearchCandidateKeys(input.Pathlist, child.Output())
+	for i, p := range input.Pathlist {
+		if p == nil || p.RequiredOuter != 0 {
+			continue
+		}
+		contained, common := pathkeysCountContainedIn(have[i], want)
+		if !contained && (common == 0 || !cp.enableIncrementalSort) {
+			continue
+		}
+		n := searchedCandidateInput(child, p)
+		if n == nil {
+			continue
+		}
+		in := newPrebuiltPath(winRel, n)
+		in.Rows, in.Cost, in.Pathkeys = inputRows, p.Cost, have[i]
+		in.DisabledNodes, in.disabledBelow = p.DisabledNodes, true
+		addWindowPaths(winRel, in, windows, n, cp, chainKeep)
+	}
 }
 
 // narrowedWindowCols returns the columns of cols at the positions named by
@@ -810,18 +842,54 @@ func setOpArmSortedAllCols(n Node) bool {
 	default:
 		return false
 	}
+	if len(child.Output()) != ncols {
+		return false
+	}
+	// The columns of the arm in those of child, which may be a projection of
+	// the sorted rows.
+	cols := make([]Expr, ncols)
+	for i, c := range child.Output() {
+		cols[i] = &ColumnRef{Index: i, Name: c.Name, Type: c.Type}
+	}
+	for {
+		proj, ok := child.(*Project)
+		if !ok {
+			break
+		}
+		for i := range cols {
+			if cols[i], ok = substituteProjectTargets(cols[i], proj.Targets); !ok {
+				return false
+			}
+		}
+		child = proj.Child
+	}
 	// M0146-0005bg: a parallel DISTINCT's leader Unique reads a Gather
 	// Merge of the workers' sorted dedups, merged on every output column
 	// (create_partial_distinct_paths' `Unique -> Gather Merge`), which is
 	// as sorted as a Sort on those columns.
-	if gm, ok := child.(*GatherMerge); ok {
-		return len(gm.Output()) == ncols && sortKeysAllColsAsc(gm.Keys, ncols)
+	switch x := child.(type) {
+	case *GatherMerge:
+		return sortKeysAre(x.Keys, cols)
+	case *Sort:
+		return sortKeysAre(x.Keys, cols)
 	}
-	srt, ok := child.(*Sort)
-	if !ok || len(srt.Output()) != ncols {
+	return false
+}
+
+// sortKeysAre reports whether keys begin with the columns cols, each ascending
+// with NULLS LAST.
+func sortKeysAre(keys []SortKey, cols []Expr) bool {
+	if len(keys) < len(cols) {
 		return false
 	}
-	return sortKeysAllColsAsc(srt.Keys, ncols)
+	for i, c := range cols {
+		cr, isCol := keys[i].Expr.(*ColumnRef)
+		want, ok := c.(*ColumnRef)
+		if !isCol || !ok || cr.Index != want.Index || keys[i].Desc || keys[i].NullsFirst {
+			return false
+		}
+	}
+	return true
 }
 
 // sortKeysAllColsAsc reports whether keys begin with output columns

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 
@@ -222,6 +223,11 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 					out = append(out, d.dropFunctionObject(o, r))
 				}
 			}
+			for _, a := range d.aggregates() {
+				if a.SortOp == op.OID {
+					out = append(out, d.dropAggregateObject(a))
+				}
+			}
 			return append(out, d.storedUses(o, op.OID)...)
 		},
 		drop: func() error {
@@ -294,7 +300,7 @@ func (d *foreignDDL) aggregates() []*catalog.UserAggregate {
 }
 
 func (d *foreignDDL) dropAggregateObject(a *catalog.UserAggregate) *dropObject {
-	desc := aggregateDependencyDesc(a)
+	desc := d.aggregateSignature(a)
 	args := desc[strings.LastIndexByte(desc, '('):]
 	return &dropObject{class: depClassProc, oid: a.OID,
 		desc: "function " + d.qualified(cmpSchema(d.im.SchemaNameForOID(a.NamespaceOID)), a.Name) + args,
@@ -341,9 +347,17 @@ func (d *foreignDDL) userTypes() (out []userType) {
 }
 
 func (d *foreignDDL) dropTypeObject(o *ddlOp, t userType) *dropObject {
-	desc := "type " + d.qualified(cmpSchema(d.im.SchemaNameForOID(t.namespace)), t.name)
+	desc := "type " + formatTypeWithTypmod(d.ctx, t.oid, -1)
 	return &dropObject{class: depClassType, oid: t.oid, desc: desc,
-		deps: func() []*dropObject { return d.typeDependents(o, t, desc) },
+		deps: func() []*dropObject {
+			out := d.typeDependents(o, t, desc)
+			if t.domain != nil {
+				for _, c := range t.domain.Checks {
+					out = append(out, &dropObject{class: pgConstraintRelOID, oid: c.OID, desc: "constraint " + c.Name, auto: true})
+				}
+			}
+			return out
+		},
 		drop: func() error {
 			if t.domain != nil {
 				o.dropDomainObject(d.im, t.domain)
@@ -373,6 +387,7 @@ func (d *foreignDDL) typeDependents(o *ddlOp, t userType, desc string) (out []*d
 			ofArray = append(ofArray, obj)
 		}
 	}
+	out = append(out, d.expressionsOfType(o, t)...)
 	if len(ofArray) > 0 {
 		array.deps = func() []*dropObject { return ofArray }
 		out = append(out, array)
@@ -389,16 +404,14 @@ func (d *foreignDDL) typeDependent(o *ddlOp, n *typeDepNode) *dropObject {
 	case "table":
 		return d.dropTableObject(o, n.table)
 	case "domain":
-		return d.dropTypeObject(o, userType{oid: n.domain.OID, arrayOID: n.domain.ArrayOID,
-			namespace: n.domain.EffectiveTypeNamespace(), name: n.domain.Name, domain: n.domain})
+		return d.dropTypeObject(o, domainType(n.domain))
+	case "cast":
+		return d.dropCastObject(n.cast)
 	case "column":
-		return &dropObject{class: depClassClass, oid: n.oid, sub: n.subID, desc: n.desc, table: n.table,
-			drop: func() error {
-				act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: n.column, Behavior: parser.DropCascade}
-				return o.dropColumn(n.table, act, false, true)
-			}}
+		return d.dropColumnObject(o, n.table, n.subID-1)
 	case "attribute":
-		return &dropObject{class: depClassClass, oid: n.oid, sub: n.subID, desc: n.desc,
+		return &dropObject{class: depClassClass, oid: n.oid, sub: n.subID, ofType: n.comp.OID,
+			desc: "column " + n.column + " of composite type " + d.qualified(cmpSchema(d.im.SchemaNameForOID(n.comp.NamespaceOID)), n.comp.Name),
 			drop: func() error {
 				if d.im.LookupCompositeType(n.comp.Name, d.dbOid) != n.comp {
 					return nil // went with its type
@@ -407,6 +420,69 @@ func (d *foreignDDL) typeDependent(o *ddlOp, n *typeDepNode) *dropObject {
 			}}
 	}
 	return nil
+}
+
+func domainType(d *catalog.Domain) userType {
+	return userType{oid: d.OID, arrayOID: d.ArrayOID, namespace: d.EffectiveTypeNamespace(), name: d.Name, domain: d}
+}
+
+// expressionsOfType are the objects with a stored expression that names the
+// type, such as 'a'::mood.
+func (d *foreignDDL) expressionsOfType(o *ddlOp, t userType) (out []*dropObject) {
+	if t.name == "" {
+		return nil
+	}
+	schema := cmpSchema(d.im.SchemaNameForOID(t.namespace))
+	r := typeRenamer{old: strings.ToLower(t.name), byName: true}
+	names := func(name string, row uint32) bool {
+		if row != 0 {
+			return row == t.oid
+		}
+		written, _, qualified := strings.Cut(name, ".")
+		return r.is(name) && (!qualified || strings.EqualFold(strings.Trim(written, `"`), schema))
+	}
+	uses := func(expr any) bool {
+		sql, ok := expr.(string)
+		if !ok {
+			return anyTypeName(reflect.ValueOf(expr), names)
+		}
+		if !r.mayName(strings.ToLower(sql)) {
+			return false
+		}
+		e, err := parser.ParseExpr(sql)
+		return err == nil && anyTypeName(reflect.ValueOf(&e), names)
+	}
+	for _, v := range d.im.UserRelations(d.dbOid) {
+		if v.View != nil && uses(v.View) {
+			out = append(out, d.dropTableObject(o, v))
+		}
+	}
+	for _, f := range d.im.Routines().List() {
+		if f.DBOid == d.dbOid && slices.ContainsFunc(f.ArgDefaults, func(e string) bool { return uses(e) }) {
+			out = append(out, d.dropFunctionObject(o, f))
+		}
+	}
+	return append(out, d.expressionUses(o, 0, uses)...)
+}
+
+// dropColumnObject is column at of tbl with what uses it. A table partitioned
+// by the column goes as a whole.
+func (d *foreignDDL) dropColumnObject(o *ddlOp, tbl *catalog.Table, at int) *dropObject {
+	name := tbl.Columns[at].Name
+	if o.partitionKeyUsesColumn(tbl, name) {
+		return d.dropTableObject(o, tbl)
+	}
+	if tbl.View != nil || tbl.IsMatView {
+		// The rule of the view needs the type too, or something that does.
+		view := d.dropTableObject(o, tbl)
+		return &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1, table: tbl, desc: view.desc, drop: view.drop, deps: view.deps}
+	}
+	return &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1, table: tbl,
+		desc: "column " + name + " of " + relationDependencyDesc(shownTable(d.ctx, tbl)),
+		deps: func() []*dropObject { return d.columnUsers(o, tbl, at) },
+		drop: func() error {
+			return o.dropColumn(tbl, parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: name, Behavior: parser.DropCascade}, false, true)
+		}}
 }
 
 // dropSequenceObject is a sequence with the defaults and functions that use it.

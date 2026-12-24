@@ -1,0 +1,158 @@
+-- rights: the tables of an inlined body are read as the caller, and the plan is not shared
+create table sec (id int, v text); insert into sec values (1, 'secret');
+CREATE TABLE
+INSERT 0 1
+create function fs1() returns setof sec language sql stable as 'select * from sec';
+CREATE FUNCTION
+create function fs2() returns setof sec language sql stable security definer as 'select * from sec';
+CREATE FUNCTION
+create function fs3() returns setof int language sql stable as 'select 1';
+CREATE FUNCTION
+revoke execute on function fs3() from public;
+REVOKE
+create view vs as select * from fs1();
+CREATE VIEW
+create role r7b_reader; grant select on vs to r7b_reader;
+CREATE ROLE
+GRANT
+select * from fs1(); select * from fs1(); select * from fs1(); select * from fs3(); select * from fs3(); select * from fs3();
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+ fs3 
+-----
+   1
+(1 row)
+
+ fs3 
+-----
+   1
+(1 row)
+
+ fs3 
+-----
+   1
+(1 row)
+
+set role r7b_reader;
+SET
+select * from fs1(); select * from fs2(); select * from fs3();
+ERROR:  permission denied for table sec
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+ERROR:  permission denied for function fs3
+-- a function in a view stays a call here, whose error has a CONTEXT
+\set SHOW_CONTEXT never
+select * from vs;
+ERROR:  permission denied for table sec
+\set SHOW_CONTEXT errors
+prepare p1 as select * from fs1(); execute p1;
+PREPARE
+ERROR:  permission denied for table sec
+do $$ declare r record; begin select * into r from fs1(); exception when insufficient_privilege then raise notice '%', sqlerrm; end $$;
+NOTICE:  permission denied for table sec
+DO
+reset role;
+RESET
+grant select (id) on sec to r7b_reader; set role r7b_reader; select id from fs1(); reset role;
+GRANT
+SET
+ERROR:  permission denied for table sec
+RESET
+grant select on sec to r7b_reader; set role r7b_reader; select * from fs1(); select * from vs; reset role;
+GRANT
+SET
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+ id |   v    
+----+--------
+  1 | secret
+(1 row)
+
+RESET
+revoke select on sec from r7b_reader; set role r7b_reader; select * from fs1(); reset role;
+REVOKE
+SET
+ERROR:  permission denied for table sec
+RESET
+grant execute on function fs3() to r7b_reader; set role r7b_reader; select * from fs3(); reset role;
+GRANT
+SET
+ fs3 
+-----
+   1
+(1 row)
+
+RESET
+revoke execute on function fs3() from r7b_reader; set role r7b_reader; select * from fs3(); reset role; select * from fs3();
+REVOKE
+SET
+ERROR:  permission denied for function fs3
+RESET
+ fs3 
+-----
+   1
+(1 row)
+
+create schema hid; create table hid.t (id int); insert into hid.t values (5); create function fh() returns setof int language sql stable as 'select id from hid.t'; grant select on hid.t to r7b_reader;
+CREATE SCHEMA
+CREATE TABLE
+INSERT 0 1
+CREATE FUNCTION
+GRANT
+select * from fh(); set role r7b_reader; select * from fh(); reset role;
+ fh 
+----
+  5
+(1 row)
+
+SET
+ERROR:  permission denied for schema hid
+LINE 1: select id from hid.t
+                       ^
+QUERY:  select id from hid.t
+CONTEXT:  SQL function "fh" during inlining
+RESET
+insert into sec select id + 10, v from fs1(); update sec set v = f.v || 'x' from fs1() f where sec.id = f.id + 10; select * from sec order by id;
+INSERT 0 1
+UPDATE 1
+ id |    v    
+----+---------
+  1 | secret
+ 11 | secretx
+(2 rows)
+
+drop owned by r7b_reader; drop role r7b_reader;
+DROP OWNED
+DROP ROLE
+create or replace function fs1() returns setof sec language sql stable as 'select * from sec where id = 2'; select * from fs1();
+CREATE FUNCTION
+ id | v 
+----+---
+(0 rows)
+
+drop view vs; drop function fs1(); select * from fs1();
+DROP VIEW
+DROP FUNCTION
+ERROR:  function fs1() does not exist
+LINE 1: select * from fs1();
+                      ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.

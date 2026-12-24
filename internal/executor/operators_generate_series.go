@@ -378,8 +378,20 @@ func (o *generateSubscriptsOp) Next() (TupleSlot, error) {
 			o.done = true
 			return nil, EOF
 		}
-		elems := parseTextArray(arrDatum.StringValue())
-		n := int64(len(elems))
+		dim := NewIntDatum(1)
+		if o.plan.Dim != nil {
+			if dim, err = evalExpr(o.plan.Dim, nil, o.ctx); err != nil {
+				return nil, err
+			}
+		}
+		if dim.IsNull() {
+			o.done = true
+			return nil, EOF
+		}
+		lower, n, err := arrayDimension(arrDatum.StringValue(), dim.Int)
+		if err != nil {
+			return nil, err
+		}
 		reversed := false
 		if o.plan.Reversed != nil {
 			rv, rerr := evalExpr(o.plan.Reversed, nil, o.ctx)
@@ -393,12 +405,12 @@ func (o *generateSubscriptsOp) Next() (TupleSlot, error) {
 			reversed = rv.Kind == KindBool && rv.BoolValue()
 		}
 		if reversed {
-			o.current = n
-			o.stop = 1
+			o.current = lower + n - 1
+			o.stop = lower
 			o.step = -1
 		} else {
-			o.current = 1
-			o.stop = n
+			o.current = lower
+			o.stop = lower + n - 1
 			o.step = 1
 		}
 		o.started = true

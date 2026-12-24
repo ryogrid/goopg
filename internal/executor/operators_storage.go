@@ -2687,6 +2687,7 @@ func (o *insertOp) insertRows() error {
 			insertMissing[tgtIdx] = false
 		}
 	}
+	unchecked := uncheckedColumns(cols, o.plan.Uncertain, insertMissing)
 	if isPartitioned {
 		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.OldNewAt, o.plan.ViewCheckQual)
 		if o.route != nil {
@@ -2806,7 +2807,7 @@ func (o *insertOp) insertRows() error {
 		}
 
 		if !isPartitioned {
-			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row, unchecked); err != nil {
 				return err
 			}
 		}
@@ -2873,7 +2874,7 @@ func (o *insertOp) insertRows() error {
 			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return cerr
 			}
-			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow, unchecked); err != nil {
 				return err
 			}
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
@@ -4429,6 +4430,7 @@ type updateOp struct {
 
 	// What prepare finds out.
 	hot, keysChanged bool
+	unchecked        func(*catalog.Column) bool // uncheckedColumns
 	fks              []catalog.ForeignKey // those whose check may be needed
 	isPartition      bool                 // the target is a partition
 

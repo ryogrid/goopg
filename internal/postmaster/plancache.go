@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -44,11 +45,18 @@ const (
 
 // planCache is the server-level cross-session plan cache. M0098-0005.
 type planCache struct {
-	params paramTypeCache
+	params statementCache[paramTypes]
+	// results has the columns of statements whose plan is not cached
+	// (resultDesc of CachedPlanSource), for Describe.
+	results statementCache[resultFields]
 	shards [planCacheNumShards]planCacheShard
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
 	doorkeeper [planCacheDoorkeeperSize]atomic.Uint64
+	// valueFree has the statements with parameters whose plan the values cannot
+	// change (optimizer.PlanIgnoresValues). As in doorkeeper, a lost mark costs a
+	// plan and a wrong one is found when the generic plan is made.
+	valueFree [planCacheDoorkeeperSize]atomic.Uint64
 }
 
 // cachedPlan is a plan with the relations it uses and the lock epoch it was
@@ -57,6 +65,13 @@ type cachedPlan struct {
 	node  optimizer.Node
 	rels  []optimizer.PlanRelation
 	epoch uint64
+	// valueFree is optimizer.PlanIgnoresValues(node).
+	valueFree bool
+}
+
+type resultFields struct {
+	fields []libpq.FieldDescription
+	epoch  uint64 // executor.ExclusiveLockEpoch before planning
 }
 
 type planCacheShard struct {
@@ -134,14 +149,29 @@ func (pc *planCache) admit(key string) bool {
 // or a table may have been altered since it was made: an entry can be stored
 // after the Invalidate of a statement whose change it does not have yet.
 func (pc *planCache) Get(key string) (optimizer.Node, []optimizer.PlanRelation, bool) {
+	e, ok := pc.lookup(key)
+	return e.node, e.rels, ok
+}
+
+func (pc *planCache) lookup(key string) (cachedPlan, bool) {
 	s := &pc.shards[shardIndex(key)]
 	s.mu.RLock()
 	e, ok := s.entries[key]
 	s.mu.RUnlock()
 	if !ok || e.epoch != executor.ExclusiveLockEpoch() {
-		return nil, nil, false
+		return cachedPlan{}, false
 	}
-	return e.node, e.rels, true
+	return e, true
+}
+
+func (pc *planCache) markValueFree(key string) {
+	h := hashKey64(key)
+	pc.valueFree[h&planCacheDoorkeeperMask].Store(h)
+}
+
+func (pc *planCache) isValueFree(key string) bool {
+	h := hashKey64(key)
+	return h != 0 && pc.valueFree[h&planCacheDoorkeeperMask].Load() == h
 }
 
 // Put stores node, planned after the lock epoch was epoch, under key. If the
@@ -154,7 +184,12 @@ func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 	if !pc.admit(key) {
 		return
 	}
-	e := cachedPlan{node, optimizer.PlanRelations(node), epoch}
+	pc.store(key, node, epoch)
+}
+
+// store is Put for a key that is known to come again.
+func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
+	e := cachedPlan{node, optimizer.PlanRelations(node), epoch, optimizer.PlanIgnoresValues(node)}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -174,6 +209,7 @@ func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 // prevent stale schema references. M0098-0005.
 func (pc *planCache) Invalidate() {
 	pc.params.clear()
+	pc.results.clear()
 	for i := range pc.shards {
 		s := &pc.shards[i]
 		s.mu.Lock()
@@ -192,5 +228,5 @@ func planCacheIsCacheable(node optimizer.Node) bool {
 	case *optimizer.DDL, *optimizer.Transaction, *optimizer.Copy:
 		return false
 	}
-	return !optimizer.HasForeignScan(node)
+	return !optimizer.HasForeignScan(node) && !optimizer.PlanIsPrivate(node)
 }

@@ -54,23 +54,23 @@ func probeLayout() bool {
 		}()
 		const probeID = 1234567
 		SetBackendID(probeID)
-		v, got := readLabelID()
+		v, got := readLabel(labelKey)
 		ok = got && v == probeID
 	}()
 	return <-done
 }
 
-// readLabelID reads the backend id from the calling goroutine's pprof
+// readLabel reads an id from the calling goroutine's pprof
 // labels via the mirrored layout. Kept separate from BackendID so the
 // probe can exercise it before glsUsable is trusted.
-func readLabelID() (int32, bool) {
+func readLabel(key string) (int32, bool) {
 	p := runtime_getProfLabel()
 	if p == nil {
 		return 0, false
 	}
 	lm := (*labelMapMirror)(p)
 	for i := range lm.list {
-		if lm.list[i].key == labelKey {
+		if lm.list[i].key == key {
 			n, err := strconv.Atoi(lm.list[i].value)
 			if err != nil {
 				return 0, false
@@ -88,7 +88,15 @@ func BackendID() (int32, bool) {
 	if !glsUsable {
 		return 0, false
 	}
-	return readLabelID()
+	return readLabel(labelKey)
+}
+
+// WorkerID returns what SetWorkerID stamped, as BackendID does.
+func WorkerID() (int32, bool) {
+	if !glsUsable {
+		return 0, false
+	}
+	return readLabel(workerKey)
 }
 
 // usableForTest reports whether the linkname read is active on this

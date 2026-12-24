@@ -15,14 +15,6 @@ import (
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
 	"trim(t) = 'foo'":       "goopg's grammar",
-	"ia = ARRAY[1, 2]":      "goopg rejects the comparison",
-	"ia = ARRAY[c1, 2]":     "goopg rejects the comparison",
-	"c1 = '0x1F'":           "non-decimal integer literals",
-	"ia = '{{1,2},{3,4}}'":  "multidimensional array literals",
-	"iv = interval '1' day": "interval literals with fields",
-	"m = '12.34'":           "money literals",
-	"r && int4range(1, 5)":  "constant call not in foldable.tsv",
-	"pi() > f8":             "constant call not in foldable.tsv",
 	"f_ext(1) = c1":         "constant call of a user function",
 	"f_over_ext('a') = c1":  "constant call of a user function",
 }
@@ -124,17 +116,6 @@ func TestParamsMatchPostgresFdw(t *testing.T) {
 	// The remote EXPLAIN has no values to pass.
 	if got, _, _ := f.remoteWhere(t, &scope, "c1 = $2", nil); got != "((c1 = ((SELECT null::integer)::integer)))" {
 		t.Error(got)
-	}
-	// A custom plan has them.
-	scope.Bound = func(id int) (rexpr.ParamValue, bool) {
-		return rexpr.ParamValue{Text: map[int]string{1: "2020-1-2", 2: "7"}[id]}, true
-	}
-	if got, _, _ := f.remoteWhere(t, &scope, "d = $1 AND c1 = $2", &Params{}); got != "((d = '2020-01-02')) AND ((c1 = 7))" {
-		t.Error(got)
-	}
-	scope.Bound = func(int) (rexpr.ParamValue, bool) { return rexpr.ParamValue{IsNull: true}, true }
-	if conds, _ := f.where(t, &scope, "ft", "c1 = $2"); len(conds) != 1 || !conds[0].(*rexpr.Const).IsNull {
-		t.Error(conds)
 	}
 }
 
