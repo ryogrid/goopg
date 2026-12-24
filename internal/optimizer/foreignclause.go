@@ -114,6 +114,61 @@ func constantClasses(conjuncts []Expr, scans []Node, outerRefs bool) []Expr {
 	return out
 }
 
+// noteClassColumns tells the foreign scans which of their columns are in an
+// equivalence class with another relation. A join can compare any member, so all
+// of them are fetched, also those that only a restriction of the scan reads
+// (generate_base_implied_equalities_no_const).
+func noteClassColumns(conjuncts []Expr, spans []leafSpan, scans []Node, need *foreignNeed) {
+	parent, members := map[columnIdent]columnIdent{}, map[columnIdent]Expr{}
+	find := func(x columnIdent) columnIdent {
+		for parent[x] != x {
+			x = parent[x]
+		}
+		return x
+	}
+	for _, c := range conjuncts {
+		l, r, ok := ecEquality(c)
+		if !ok {
+			continue
+		}
+		var ids [2]columnIdent
+		for i, e := range []Expr{l, r} {
+			ids[i], _ = memberKey(e)
+			if members[ids[i]] == nil {
+				members[ids[i]], parent[ids[i]] = e, ids[i]
+			}
+		}
+		parent[find(ids[0])] = find(ids[1])
+	}
+	rels := map[columnIdent]RelSet{}
+	for id, e := range members {
+		rs, _ := relidsOfExpr(e, spans)
+		rels[find(id)] |= rs
+	}
+	for id, e := range members {
+		if relLevel(rels[find(id)]) < 2 {
+			continue
+		}
+		walkForeignExpr(e, func(x Expr) {
+			cr, ok := x.(*ColumnRef)
+			if !ok {
+				return
+			}
+			for i := range scans {
+				if cr.Index < spans[i].lo || cr.Index >= spans[i].hi {
+					continue
+				}
+				name := scans[i].Output()[cr.Index-spans[i].lo].Name
+				for _, l := range foreignLeavesOf(scans[i]) {
+					if l.need == need {
+						l.classColumns = append(l.classColumns, name)
+					}
+				}
+			}
+		})
+	}
+}
+
 // memberKey is ecMemberIdent, but for a column its place alone: a subquery that
 // was flattened gives it other names.
 func memberKey(e Expr) (columnIdent, bool) {

@@ -55,6 +55,9 @@ type ForeignScan struct {
 	// UPDATE or DELETE of its table as one remote statement.
 	Operation ForeignOp
 
+	// classColumns are the columns that joins may read (noteClassColumns).
+	classColumns []string
+
 	// Same as in SeqScan.
 	LockParentOID         uint32
 	SkipIfVanished        bool

@@ -127,24 +127,8 @@ func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*
 // belong to no class. inner holds the conjuncts that were taken the first time.
 // It returns all three lists as they are afterwards.
 func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet, scans []Node, outerRefs bool) (all, newInner, newSemi []Expr) {
-	outside := nullable
-	for _, sj := range joinInfo {
-		switch sj.Jointype {
-		case parser.JoinSemi:
-		case parser.JoinFull:
-			outside |= sj.SynLefthand | sj.SynRighthand
-		default:
-			outside |= sj.SynRighthand
-		}
-	}
-	list := slices.Clone(inner)
-	for _, c := range semi {
-		if rs, ok := relidsOfExpr(c, spans); ok && !relsOverlap(rs, outside) {
-			list = append(list, c)
-		} else {
-			newSemi = append(newSemi, c)
-		}
-	}
+	members, newSemi := semiMembers(semi, spans, joinInfo, nullable)
+	list := append(slices.Clone(inner), members...)
 	if len(list) == len(inner) || !slices.ContainsFunc(list, func(c Expr) bool { m, _, _ := memberIsFixed(c, outerRefs); return m != nil }) {
 		return conjuncts, inner, semi
 	}
@@ -162,6 +146,29 @@ func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinIn
 		}
 	}
 	return all, newInner, newSemi
+}
+
+// semiMembers are the conditions of semijoins that belong to equivalence classes,
+// and the other ones of semi.
+func semiMembers(semi []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet) (members, others []Expr) {
+	outside := nullable
+	for _, sj := range joinInfo {
+		switch sj.Jointype {
+		case parser.JoinSemi:
+		case parser.JoinFull:
+			outside |= sj.SynLefthand | sj.SynRighthand
+		default:
+			outside |= sj.SynRighthand
+		}
+	}
+	for _, c := range semi {
+		if rs, ok := relidsOfExpr(c, spans); ok && !relsOverlap(rs, outside) {
+			members = append(members, c)
+		} else {
+			others = append(others, c)
+		}
+	}
+	return members, others
 }
 
 // reducedPulledEqualities are the equalities, also with constants, that the
