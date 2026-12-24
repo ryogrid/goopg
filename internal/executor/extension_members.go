@@ -419,7 +419,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			m = d.languageMember(n.Name)
 		case "aggregate":
 			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := d.im.LookupUserAggregateByName(n.Name); ok {
+			if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(n)); ok {
 				m = d.aggregateMember(a)
 			}
 		case "operator":

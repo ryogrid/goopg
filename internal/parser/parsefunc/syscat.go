@@ -229,7 +229,8 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 		case *catalog.SearchPathCatalog:
 			c.db, c.session = catalog.NamespaceDBOid(x.DBOid), x
 			if x.OperatorSchemas != nil || x.GetSchemas != nil {
-				c.path = x.OperatorPath()
+				// Functions and operators are not looked for in a temporary schema.
+				c.path = slices.DeleteFunc(slices.Clone(x.OperatorPath()), catalog.IsTempSchemaName)
 			}
 		}
 		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
@@ -473,7 +474,11 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	}
 	schema := ""
 	if i := strings.IndexByte(name, '.'); i >= 0 {
-		schema, name = name[:i], name[i+1:]
+		schema, name = c.realSchema(name[:i]), name[i+1:]
+	}
+	mem := c.mem
+	if schema != "" && !catalog.IsTempSchemaName(schema) {
+		mem = mem.ForSession("") // a temporary type of the name hides the one asked for
 	}
 	found, pos, ambiguous := uint32(0), 0, false
 	add := func(oid, array uint32, in string) {
@@ -488,6 +493,8 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 			if p = 1; in != schema {
 				return
 			}
+		} else if catalog.IsTempSchemaName(in) {
+			p = -1
 		} else if p < 0 {
 			p = len(c.path) + 1
 		}
@@ -498,19 +505,19 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 			ambiguous = true
 		}
 	}
-	if e, ok := c.mem.LookupEnum(name, c.db); ok && e != nil {
+	if e, ok := mem.LookupEnum(name, c.db); ok && e != nil {
 		add(e.OID, e.ArrayOID, c.schemaName(e.NamespaceOID))
 	}
-	if d, ok := c.mem.LookupDomain(name, c.db); ok && d != nil {
+	if d, ok := mem.LookupDomain(name, c.db); ok && d != nil {
 		add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
 	}
-	if r := c.mem.LookupCompositeType(name, c.db); r != nil {
+	if r := mem.LookupCompositeType(name, c.db); r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if r, ok := c.mem.LookupRangeType(name, c.db); ok && r != nil {
+	if r, ok := mem.LookupRangeType(name, c.db); ok && r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if r, ok := c.mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
+	if r, ok := mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
 		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && (!t.Virtual || t.OID >= catalog.FirstUserOID) {
@@ -710,6 +717,14 @@ func (c *Catalog) CollByGoopgName(name string) uint32 {
 		}
 	}
 	return oid
+}
+
+// realSchema is schema, or for pg_temp the session's temporary schema.
+func (c *Catalog) realSchema(schema string) string {
+	if schema == "pg_temp" && c.mem != nil {
+		return c.mem.RealSchemaName(schema)
+	}
+	return schema
 }
 
 // schemaPosition is the search path position of schema, -1 when it is not on

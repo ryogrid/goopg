@@ -219,6 +219,13 @@ func (c *InMemory) extensionMembersLocked(dbOid, ext uint32) []ObjectAddress {
 	return out
 }
 
+// DatabaseNameForOID is the name of the database whose catalogs dbOid means.
+func (c *InMemory) DatabaseNameForOID(dbOid uint32) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.databaseNameLocked(dbOid)
+}
+
 // databaseNameLocked names a database by namespace OID.
 func (c *InMemory) databaseNameLocked(dbOid uint32) string {
 	if ns := NamespaceDBOid(dbOid); ns != DefaultDBOid {

@@ -67,7 +67,7 @@ func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string)
 	c.copyInitdbACLs(src, dst)
 
 	for _, r := range c.routines.List() {
-		if r.DBOid != src {
+		if r.DBOid != src || IsTempSchemaName(r.Schema) {
 			continue
 		}
 		n := *r
@@ -129,7 +129,7 @@ func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string)
 // copyOperators copies the operators, whose links among each other need every
 // new OID first.
 func (c *InMemory) copyOperators(t *TemplateObjects, dst uint32) {
-	olds := c.ListUserOperators(t.src)
+	olds := slices.DeleteFunc(c.ListUserOperators(t.src), func(op *UserOperator) bool { return c.IsTempNamespace(op.NamespaceOID) })
 	c.mu.Lock()
 	for _, op := range olds {
 		n := *op
