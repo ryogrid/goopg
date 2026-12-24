@@ -32,6 +32,36 @@ func userCasts(cat catalog.Catalog) *parsefunc.Catalog {
 	return nil
 }
 
+// enterCatalogScope notes that the relations in scope are those of ctx, until the function
+// it returns is called.
+func enterCatalogScope(ctx *resolveContext) func() {
+	st := planStateOf(ctx.cat)
+	if st == nil {
+		return func() {}
+	}
+	over := false
+	for c := ctx; c != nil && !over; c = c.parent {
+		over = slices.ContainsFunc(c.bindings, func(b rangeBinding) bool {
+			return b.table != nil && (b.table.OID != 0 && b.table.OID < parsefunc.FirstGenbkiObjectID || b.table.Schema == "pg_catalog")
+		})
+	}
+	was := st.overCatalog
+	st.overCatalog = over
+	return func() { st.overCatalog = was }
+}
+
+// doesNotExist reports whether err says that no function or operator takes the types.
+// Some columns of the catalogs have another type than in PostgreSQL, such as text for name
+// or oid, so there it is no error; without user casts nobody minds either.
+func doesNotExist(cat catalog.Catalog, err error) bool {
+	e, ok := err.(*parsefunc.Error)
+	if !ok || e.Code != "42883" {
+		return false
+	}
+	st := planStateOf(cat)
+	return st == nil || !st.overCatalog
+}
+
 // HasUserCasts reports whether the database of cat has a cast made with CREATE CAST.
 func HasUserCasts(cat catalog.Catalog) bool { return userCasts(cat) != nil }
 
@@ -306,7 +336,7 @@ func castOperands(cat catalog.Catalog, pos int, name string, args ...Expr) (out 
 			return args, false, nil
 		}
 		if _, err = c.ResolveOperator(parser.OperatorName{Name: name}, argTyper{c}.args(args)); err != nil {
-			if e, ok := err.(*parsefunc.Error); ok && e.Code == "42883" {
+			if doesNotExist(cat, err) {
 				return nil, false, analysisError(pos, err)
 			}
 		}
@@ -314,7 +344,7 @@ func castOperands(cat catalog.Catalog, pos int, name string, args ...Expr) (out 
 	}
 	o, err := c.ResolveOperator(parser.OperatorName{Name: name}, argTyper{c}.args(args))
 	if err != nil {
-		if e, ok := err.(*parsefunc.Error); ok && e.Code != "0A000" {
+		if e, ok := err.(*parsefunc.Error); ok && e.Code != "0A000" && (e.Code != "42883" || doesNotExist(cat, err)) {
 			return nil, false, analysisError(pos, err)
 		}
 		return args, false, nil
@@ -436,7 +466,7 @@ func castArguments(cat catalog.Catalog, c *parsefunc.Catalog, pos int, name pars
 	given := argTyper{c}.args(args)
 	fn, err := c.ResolveFunction(name, given)
 	if err != nil {
-		if e, ok := err.(*parsefunc.Error); ok && (e.Code == "42883" || e.Code == "42725") {
+		if e, ok := err.(*parsefunc.Error); ok && (e.Code == "42725" || doesNotExist(cat, err)) {
 			return nil, analysisError(pos, err)
 		}
 		return nil, nil
@@ -547,23 +577,31 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	if x.Operand != nil {
 		// Every WHEN has its own operator, so the operand can have to be converted to
 		// several types.
-		tests := make([]Expr, len(x.Whens))
-		cast := false
+		operands, whens := make([]Expr, len(x.Whens)), make([]Expr, len(x.Whens))
+		cast, same := false, true
 		for i, w := range x.Whens {
 			in, ok, err := castOperands(cat, w.When.Pos(), "=", x.Operand, w.When)
 			if err != nil {
 				return nil, err
 			}
 			cast = cast || ok
-			tests[i] = &BinaryOp{pos: w.When.Pos(), Op: parser.OpEq, Left: in[0], Right: in[1]}
+			operands[i], whens[i] = in[0], in[1]
+			same = same && (in[0] == operands[0] || exprEqual(in[0], operands[0]))
 		}
-		if cast {
+		switch {
+		case cast && same:
+			changed = true
+			c.Operand = operands[0]
+			for i := range c.Whens {
+				c.Whens[i].When = whens[i]
+			}
+		case cast:
 			if exprListHasVolatileBuiltin([]Expr{x.Operand}, cat) {
 				return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "CASE with a volatile operand that needs a user-defined cast is not supported"}
 			}
 			c.Operand, changed = nil, true
 			for i := range c.Whens {
-				c.Whens[i].When = tests[i]
+				c.Whens[i].When = &BinaryOp{pos: whens[i].Pos(), Op: parser.OpEq, Left: operands[i], Right: whens[i]}
 			}
 		}
 	}
@@ -866,7 +904,7 @@ func castCallArgs(cat catalog.Catalog, pos int, name parser.ObjectName, args []p
 	given := argTyper{c}.args(in)
 	fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, given)
 	if err != nil {
-		if e, ok := err.(*parsefunc.Error); ok && (e.Code == "42883" || e.Code == "42725") {
+		if e, ok := err.(*parsefunc.Error); ok && (e.Code == "42725" || doesNotExist(cat, err)) {
 			return nil, analysisError(pos, err)
 		}
 		return args, nil

@@ -1,0 +1,86 @@
+-- A user's implicit cast from text concerns every text: the queries of psql and
+-- pg_dump over the catalogs still work.
+create type ct as (a text);
+CREATE TYPE
+create function to_ct(text) returns ct language sql as 'select row($1)::ct';
+CREATE FUNCTION
+create cast (text as ct) with function to_ct(text) as implicit;
+CREATE CAST
+create table dd (a int default 5, b text collate "C" not null);
+CREATE TABLE
+create view dv as select a from dd;
+CREATE VIEW
+create table de (a int);
+CREATE TABLE
+create index di on de (a) where a > 0;
+CREATE INDEX
+\d dd
+                 Table "public.dd"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 5
+ b      | text    | C         | not null | 
+
+\d+ dv
+                             View "public.dv"
+ Column |  Type   | Collation | Nullable | Default | Storage | Description 
+--------+---------+-----------+----------+---------+---------+-------------
+ a      | integer |           |          |         | plain   | 
+View definition:
+ SELECT a
+   FROM dd;
+
+\d di
+          Index "public.di"
+ Column |  Type   | Key? | Definition 
+--------+---------+------+------------
+ a      | integer | yes  | a
+btree, for table "public.de", predicate (a > 0)
+
+select pg_get_expr(indpred, indrelid) from pg_index where indexrelid = 'di'::regclass;
+ pg_get_expr 
+-------------
+ (a > 0)
+(1 row)
+
+select a.attnum, (select pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) from pg_catalog.pg_attrdef d
+  where d.adrelid = a.attrelid and d.adnum = a.attnum and a.atthasdef) from pg_attribute a where a.attrelid = 'dd'::regclass and attnum > 0 order by 1;
+ attnum | pg_get_expr 
+--------+-------------
+      1 | 5
+      2 | 
+(2 rows)
+
+select count(*) from pg_publication p join pg_publication_namespace n on p.oid = n.pnpubid;
+ count 
+-------
+     0
+(1 row)
+
+select array_to_string(attoptions, ', ') from pg_attribute where attrelid = 'dd'::regclass and attnum = 1;
+ array_to_string 
+-----------------
+ 
+(1 row)
+
+select 'a'::text = 1::oid;
+ERROR:  operator does not exist: text = oid
+LINE 1: select 'a'::text = 1::oid;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select lower(b), abs(b) from dd;
+ERROR:  function abs(text) does not exist
+LINE 1: select lower(b), abs(b) from dd;
+                         ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+-- The operand of CASE is computed once.
+create sequence s;
+CREATE SEQUENCE
+create function vol(text) returns text language plpgsql as $$ begin perform nextval('s'); return $1; end $$;
+CREATE FUNCTION
+select case vol('bar') when 'foo' then 1 when 'zoo' then 2 when 'bar' then 3 end, currval('s');
+ case | currval 
+------+---------
+    3 |       1
+(1 row)
+

@@ -20460,6 +20460,9 @@ func castTargetTakesStringLiteral(typeName string) bool {
 }
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	if HasUserCasts(ctx.cat) {
+		defer enterCatalogScope(ctx)()
+	}
 	n, err := resolveExprNode(e, ctx)
 	if err == nil {
 		n, err = castNode(ctx.cat, n)

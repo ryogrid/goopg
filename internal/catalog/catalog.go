@@ -11678,7 +11678,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "oid", Type: Type{Name: "oid"}, Ordinal: 0},
 			{Name: "adrelid", Type: Type{Name: "oid"}, Ordinal: 1},
 			{Name: "adnum", Type: Type{Name: "int2"}, Ordinal: 2},
-			{Name: "adbin", Type: Type{Name: "text"}, Ordinal: 3},
+			{Name: "adbin", Type: Type{Name: "pg_node_tree"}, Ordinal: 3},
 		},
 		OID: 2604,
 	}
@@ -11723,7 +11723,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "conpfeqop", Type: Type{Name: "oid[]"}, Ordinal: 21},
 			{Name: "conppeqop", Type: Type{Name: "oid[]"}, Ordinal: 22},
 			{Name: "confdelsetcols", Type: Type{Name: "int2[]"}, Ordinal: 23},
-			{Name: "conbin", Type: Type{Name: "text"}, Ordinal: 24},
+			{Name: "conbin", Type: Type{Name: "pg_node_tree"}, Ordinal: 24},
 			// conenforced: PG18 column; true = constraint is enforced (default),
 			// false = NOT ENFORCED. goopg v0 always enforces. M0097-0026.
 			{Name: "conenforced", Type: Type{Name: "bool"}, Ordinal: 25},
@@ -11778,8 +11778,8 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "indcollation", Type: Type{Name: "oid[]"}, Ordinal: 16},
 			{Name: "indclass", Type: Type{Name: "oid[]"}, Ordinal: 17},
 			{Name: "indoption", Type: Type{Name: "int2[]"}, Ordinal: 18},
-			{Name: "indexprs", Type: Type{Name: "text"}, Ordinal: 19},
-			{Name: "indpred", Type: Type{Name: "text"}, Ordinal: 20},
+			{Name: "indexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 19},
+			{Name: "indpred", Type: Type{Name: "pg_node_tree"}, Ordinal: 20},
 			{Name: "indcoloptions", Type: Type{Name: "int2[]"}, Ordinal: 21},
 		},
 		OID: 2610,
@@ -11802,7 +11802,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "stxowner", Type: Type{Name: "oid"}, Ordinal: 4},
 			{Name: "stxstattarget", Type: Type{Name: "int4"}, Ordinal: 5},
 			{Name: "stxkeys", Type: Type{Name: "int2[]"}, Ordinal: 6},
-			{Name: "stxexprs", Type: Type{Name: "text"}, Ordinal: 7},
+			{Name: "stxexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 			// PG's stxkind is "char"[] (pg_statistic_ext.h), as the
 			// executor's PGStatisticExtColumnsPG18 and pg_attribute already
 			// say. Typed `text` here, the planner rejected psql's
