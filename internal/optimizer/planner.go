@@ -11649,7 +11649,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			args[i] = r
 		}
-		return &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}, nil
+		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
+		return fc, coerceCommonTypeArgs(fc)
 	case *parser.StarExpr:
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
@@ -18845,7 +18846,7 @@ func exprType(e Expr) catalog.Type {
 			// count in their type (transformArrayExpr's multidims case).
 			// M0149-0001h1a41.
 			if len(x.Args) > 0 {
-				et := exprType(x.Args[0])
+				et := exprType(typedElement(x.Args))
 				if et.IsArray || strings.HasSuffix(et.Name, "[]") {
 					return et
 				}
@@ -18873,7 +18874,7 @@ func exprType(e Expr) catalog.Type {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
 					// The element of a multidimensional constructor is the
 					// scalar, however many subscripts (refrestype).
-					et := exprType(fc.Args[0])
+					et := exprType(typedElement(fc.Args))
 					if et.IsArray {
 						et.IsArray = false
 						return et
@@ -20798,7 +20799,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 			args[i] = r
 		}
-		return &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}, nil
+		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
+		return fc, coerceCommonTypeArgs(fc)
 	case *parser.GroupingCall:
 		if r, err := resolveOuterAgg(x, ctx); r != nil || err != nil {
 			return r, err
