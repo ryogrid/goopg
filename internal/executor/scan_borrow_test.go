@@ -396,7 +396,7 @@ func TestScanBorrowThroughNestedLoopOuter(t *testing.T) {
 	for _, q := range []string{
 		"SELECT max(no.s), sum(no.n), count(*), sum(ni.v) FROM no JOIN ni ON ni.k = no.k WHERE no.i % 200 = 7",
 		"SELECT no.k, max(no.s), count(*) FROM no JOIN ni ON ni.k = no.k WHERE no.i % 200 = 7 GROUP BY no.k",
-		"SELECT max(no.s), count(*) FROM no LEFT JOIN ni ON ni.k = no.k AND ni.v < 3000 WHERE no.i % 200 = 7",
+		"SELECT max(no.s), count(*) FROM no LEFT JOIN ni ON ni.k = no.k AND ni.v > 3000 WHERE no.i % 200 = 7",
 		// Streaming nested loops (joinOp, slice 28): a non-equi join cannot
 		// hash, and a LATERAL subquery re-opens its inner per outer row.
 		"SELECT max(no.s), sum(no.n), count(*) FROM no JOIN ni ON ni.v BETWEEN no.i AND no.i + 2 WHERE no.i % 200 = 7",
