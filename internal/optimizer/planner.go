@@ -16830,6 +16830,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			if err != nil {
 				return nil, err
 			}
+			if at := readsCtid(cond, condCtx); at != nil {
+				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: "cannot use system column \"ctid\" in MERGE WHEN condition"}
+			}
 			pc.Condition = cond
 		}
 		switch wc.Action {
