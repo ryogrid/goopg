@@ -352,6 +352,9 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 // scan's. level is 1, or nestLoopParamLevel for a scan that moveBelowParamLoop
 // still has to see.
 func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout, level int) {
+	if pr, isProject := n.(*Project); isProject { // createAppendMemberPlan
+		n = pr.Child
+	}
 	scan, ok := n.(*ForeignScan)
 	if f, isFilter := n.(*Filter); isFilter {
 		scan, ok = f.Child.(*ForeignScan)

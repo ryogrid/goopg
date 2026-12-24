@@ -848,8 +848,10 @@ func bindingOfColumn(bs []rangeBinding, idx int) (rangeBinding, bool) {
 func opaqueLeaves(leaves []Node) []bool {
 	out := make([]bool, len(leaves))
 	for i, l := range leaves {
-		switch l.(type) {
+		switch x := l.(type) {
 		case *SeqScan, *ForeignScan, *CTEScan:
+		case *SetOp:
+			out[i] = !setOpExpandsTableHierarchy(x)
 		default:
 			out[i] = true
 		}

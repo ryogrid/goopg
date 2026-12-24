@@ -416,8 +416,13 @@ relations, so that joins of joins, and grouping above, find children. Change:
 8. FOR UPDATE: done with P14-7b. The rows have `tableoid` and `ctid` as junk columns (`preprocess_rowmarks`, `expand_single_inheritance_child`), so LockRows takes the
    same plans as other queries. `KeepAppendRelsWhole` remains for UPDATE, DELETE and MERGE.
 
-`EnablePartitionwiseJoin` defaults to true (`plannersettings.go:299`), although PostgreSQL's default is off and `SHOW` says off. Statements of the
-server read the setting, so this matters only for planning without a session. Set it to false with P17-11.
+Built in P17-11 (`partitionedrel.go`, `partitionedforeign.go`): `relPartition` with the members, key expressions and nullable key expressions of a relation or join; inner, outer, semi
+and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`); children that are joined on their server. Two things follow PostgreSQL that are easily missed: an
+Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
+is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
+
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
+conditions are not sent; different bounds (5); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
 ## 9. Partitionwise aggregation
 

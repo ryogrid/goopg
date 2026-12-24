@@ -625,6 +625,7 @@ func mergeClump(s *searchCtx, clumps []*clump, newClump *clump, numGene int, for
 				if s.queryTopRelids == 0 || joinrel.Relids != s.queryTopRelids {
 					s.generateUsefulGatherPaths(joinrel, false)
 				}
+				s.addPartitionwiseJoinPaths(joinrel)
 				setCheapest(joinrel)
 				if s.geqoProbe {
 					geqoProbeJoin(joinrel)
