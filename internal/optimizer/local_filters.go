@@ -183,6 +183,9 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 	member := map[string]*eqClass{}
 	clauseEC := map[Expr]*eqClass{}
 	itemKey := func(e, other Expr) (string, bool) {
+		if isInitPlanValue(e) {
+			return fmt.Sprintf("initplan %p", e), true // each is its own Param
+		}
 		k, ok := exprIdentityKey(e, scopeVeto)
 		if !ok {
 			return "", false
@@ -239,10 +242,10 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 		}
 		member[k1], member[k2] = ec, ec
 		ec.members[k1], ec.members[k2] = true, true
-		if isPlainConstantBound(b.Left) {
+		if isECConstant(b.Left) {
 			ec.consts[k1] = true
 		}
-		if isPlainConstantBound(b.Right) {
+		if isECConstant(b.Right) {
 			ec.consts[k2] = true
 		}
 		ec.sources++
@@ -293,7 +296,7 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	}
 	sort.SliceStable(ec, func(i, j int) bool { return rank(ec[i]) < rank(ec[j]) })
 	for i, c := range ec {
-		if b := c.(*BinaryOp); places[c].regenerated && isPlainConstantBound(b.Left) {
+		if b := c.(*BinaryOp); places[c].regenerated && isECConstant(b.Left) {
 			flipped := *b
 			flipped.Left, flipped.Right = b.Right, b.Left
 			ec[i] = &flipped
@@ -317,10 +320,19 @@ func isEquivalenceClause(c Expr) bool {
 	if !ok || b.Op != parser.OpEq {
 		return false
 	}
-	lc, rc := isPlainConstantBound(b.Left), isPlainConstantBound(b.Right)
+	lc, rc := isECConstant(b.Left), isECConstant(b.Right)
 	_, lcol := b.Left.(*ColumnRef)
 	_, rcol := b.Right.(*ColumnRef)
 	return (lcol && (rc || rcol)) || (rcol && lc)
+}
+
+// isECConstant is em_is_const: a constant, or the Param of an InitPlan.
+func isECConstant(e Expr) bool { return isPlainConstantBound(e) || isInitPlanValue(e) }
+
+// isInitPlanValue reports a scalar subquery that reads no outer row.
+func isInitPlanValue(e Expr) bool {
+	x, ok := e.(*SubqueryExpr)
+	return ok && !x.RowCompare && sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam)
 }
 
 // conjunctIsLocalEligible reports whether the expression
