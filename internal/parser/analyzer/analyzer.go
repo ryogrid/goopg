@@ -1496,7 +1496,10 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
+			// The type of an array is exact only in the planner, which looks its
+			// operator up (checkArrayOperator).
+			isArr := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+			if !isArr(leftTyp) && !isArr(rightTyp) && !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
 					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")

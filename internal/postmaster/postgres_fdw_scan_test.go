@@ -96,7 +96,7 @@ var fdwScanDiffers = differs(map[string][]string{
 
 var fdwQualsDiffer = differs(map[string][]string{
 	"goopg does not accept the expression, on local tables either": {
-		`\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
+		`\where trim(t) = 'foo'`,
 		`\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
 		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
 	},

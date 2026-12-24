@@ -240,14 +240,53 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
-// type the analyzer does not know.
-func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
-	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	if cat == nil || !isSublink(l) && !isSublink(r) {
+// checkArrayOperator looks up the operator of two operands of which one is an
+// array, whose exact type the analyzer does not know. An operand of a type that
+// is not known for certain here raises no error.
+func checkArrayOperator(cat catalog.Catalog, pos int, op string, l, r Expr) error {
+	isArray := func(e Expr) bool { _, sublink := e.(*ArraySubqueryExpr); return sublink || exprIsArrayTyped(e) }
+	if !isArray(l) && !isArray(r) {
 		return nil
 	}
-	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op}, l, r)
+}
+
+// checkArrayList is checkArrayOperator for a list, or ANY and ALL, with an array
+// on the left.
+func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
+	if !exprIsArrayTyped(l) {
+		return nil
+	}
+	op := parser.OperatorName{Name: "="}
+	switch {
+	case x.AnyOp != 0:
+		op.Name = x.AnyOp.String()
+	case x.Negated || x.NotEqualAny:
+		op.Name = "<>"
+	}
+	if x.Quantified {
+		op.Quantifier = "ANY"
+		if x.AllOp {
+			op.Quantifier = "ALL"
+		}
+		if x.SplicedArray {
+			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
+		}
+	}
+	for _, e := range list {
+		if err := arrayOperatorError(cat, x.Pos(), op, l, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l, r Expr) error {
+	if cat == nil {
+		return nil
+	}
+	res, err := ResolveOperator(cat, pos, op, []Expr{l, r})
+	if pe, ok := err.(*PlanError); ok && res != nil && res.Builtin && pe.Code != "0A000" {
 		return err
 	}
 	return nil
