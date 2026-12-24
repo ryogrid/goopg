@@ -11857,7 +11857,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12171,7 +12171,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -18247,6 +18247,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// TypedStringLit `int2 'value'`: column name is the type name.
 	// Matches PostgreSQL's FigureColname() for `type 'string'` syntax. M0097-0003.
 	if tsl, ok := e.(*TypedStringLit); ok {
+		if strings.EqualFold(tsl.Type, "decimal") {
+			return "numeric", exprType(e)
+		}
 		return tsl.Type, exprType(e)
 	}
 	// IntervalLit `interval '1 day'` (SQL-standard `interval 'N' unit` syntax,
@@ -21217,7 +21220,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {

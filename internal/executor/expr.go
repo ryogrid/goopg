@@ -17305,7 +17305,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if ctx != nil {
 					cat = ctx.Catalog
 				}
-				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+				return NewIntDatum(int64(pgTypeofOID(ctx, cat, sc.Value))), nil
 			}
 		}
 		if len(x.Args) == 1 {
@@ -17327,7 +17327,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// holding the pre-computed type name — resolve it without
 			// evaluating. M0097-0035.
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
-				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+				return NewIntDatum(int64(pgTypeofOID(ctx, cat, sc.Value))), nil
 			}
 			// foldPgTypeof of a whole-row reference: the relation rowtype's
 			// OID. M0149-0001h1a36.

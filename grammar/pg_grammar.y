@@ -121,10 +121,10 @@
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
 %type <qn>	trig_func
-%type <strs>	enum_val_list
+%type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	opt_field_collate range_opt_value
+%type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
 %type <node>	range_opt seq_opt domain_constraint
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
@@ -137,7 +137,7 @@
 %type <expr>	opt_merge_and
 %type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target vacuum_relation
 %type <str>	vacuum_opt_name opt_opt_value
-%type <strs>	opt_prep_types prep_type_list lock_mode_words
+%type <strs>	opt_prep_types prep_type_list lock_mode_words column_type_ref
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
 %type <i64>	fetch_count cursor_options opt_cursor_hold
 %type <node>	opt_reindex_opts reindex_opt_list reindex_opt
@@ -267,7 +267,7 @@
 %type <ct>	cast_target cast_typename
 %type <ivq>	interval_qual
 %type <str>	iv_field
-%type <ival>	opt_array_tail
+%type <ival>	opt_array_tail opt_array_bounds
 %type <exprs>	expr_list
 %type <expr>
 %type <node>	opt_select_limit select_limit limit_clause offset_clause
@@ -3931,9 +3931,14 @@ cast_typename:
 			}
 
 opt_array_tail:
+		opt_array_bounds
+	| ARRAY %prec UMINUS       { $$ = 1 } /* '[' is of the type */
+	| ARRAY '[' ICONST ']'     { $$ = 1 }
+
+opt_array_bounds:
 		/* empty */          { $$ = 0 }
-	| '[' ']' opt_array_tail { $$ = $3 + 1 }
-	| '[' ICONST ']' opt_array_tail { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
+	| '[' ']' opt_array_bounds { $$ = $3 + 1 }
+	| '[' ICONST ']' opt_array_bounds { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
 
 character_word:
 		CHARACTER  { $$ = "character" }
@@ -3966,6 +3971,7 @@ cast_ident:
 	| REAL          { $$ = "real" }
 	| NUMERIC       { $$ = "numeric" }
 	| DECIMAL_P     { $$ = "decimal" }
+	| DEC           { $$ = "decimal" }
 	| BOOLEAN_P     { $$ = "boolean" }
 	| INTERVAL      { $$ = "interval" }
 	| UNKNOWN       { $$ = "unknown" }
