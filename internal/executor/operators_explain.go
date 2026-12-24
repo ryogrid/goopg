@@ -5985,12 +5985,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return "ARRAY[" + strings.Join(parts, ", ") + "]"
 		}
-		if len(x.Args) == 0 {
-			switch x.Name { // SQLValueFunction
-			case "current_user", "session_user", "current_role", "current_catalog",
-				"current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
+		switch x.Name { // SQLValueFunction
+		case "current_user", "session_user", "current_role", "current_catalog", "user":
+			if len(x.Args) == 0 {
 				return strings.ToUpper(x.Name)
 			}
+		case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
+			if len(x.Args) == 0 {
+				return strings.ToUpper(x.Name)
+			}
+			return strings.ToUpper(x.Name) + "(" + formatExprQual(x.Args[0], reg, qualify) + ")"
 		}
 		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
 			switch x.Name {

@@ -159,7 +159,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
-- [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
+- [x] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
@@ -342,6 +342,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [ ] P16-72 An index condition with a value outside the type of the column fails (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 finds 7
 - [ ] P14-91 Logical replication with REPLICA IDENTITY FULL: rows with numeric, float, date, time or bytea columns are not found (UPDATE and DELETE skipped with a log line), and a NULL in the old row matches any value, so another row is changed
 - [ ] P14-92 A publisher sends `timestamptz` without a zone; a subscriber in another time zone stores another instant
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones

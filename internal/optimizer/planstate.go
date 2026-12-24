@@ -92,6 +92,9 @@ type planState struct {
 	passGroup []*parser.LockingClause
 
 	prune pruneState
+	// subqueryChecks are the conditions that a subquery in FROM has got from the
+	// query above it, which still has them (pushWhereQualsIntoSubqueries).
+	subqueryChecks map[*parser.SelectStmt][]pushedQual
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for

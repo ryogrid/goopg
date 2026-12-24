@@ -271,7 +271,18 @@ func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
 // isTarget says that rv is the item that planForeignChange made for the target,
 // whose description can be that of readThrough.
 func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
-	return c.target.tree == nil && rv.Only && rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
+	return c.target.tree == nil && rv.Only && c.names(rv, tbl)
+}
+
+// changesTree says that rv, which is tbl, is a table with foreign members that is
+// changed. The changes are made with the columns that each member has.
+func changesTree(cat catalog.Catalog, rv *parser.RangeVar, tbl *catalog.Table) bool {
+	st := planStateOf(cat)
+	return st != nil && st.change != nil && st.change.target.tree != nil && st.change.names(rv, tbl)
+}
+
+func (c *foreignChange) names(rv *parser.RangeVar, tbl *catalog.Table) bool {
+	return rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
 }
 
 // foreignChangeInput is an UPDATE or DELETE statement on a foreign table.
