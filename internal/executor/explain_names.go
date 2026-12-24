@@ -407,7 +407,7 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 		// A partitionwise / child-path Append stands for parent appendrels
 		// no plan node carries; they bind their sources in this scope as the
 		// parent SetOp would (M0148-0001c3a10).
-		if so, ok := x.(*optimizer.SetOp); ok {
+		if so, ok := x.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if rtid, ok := explainNodeRTID(par); ok {
 					if src := appendRelSourceIdx(par); src != 0 {
@@ -514,7 +514,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// A partitionwise join's Append names its parent appendrels
 		// (apprelids) before the child joins' members, as
 		// ExplainPreScanNode adds them to rels_used (M0148-0001c3a9).
-		if so, ok := node.(*optimizer.SetOp); ok {
+		if so, ok := node.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if base, ok := explainRelBaseName(par); ok {
 					if rtid, ok := explainNodeRTID(par); ok {
@@ -1070,6 +1070,12 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 	for n != nil && idx >= 0 {
 		switch p := n.(type) {
 		case *optimizer.SetOp:
+			// get_variable names the column of the topmost parent, if that is
+			// one of this Append (appendparents), else that of the first child.
+			if p.SubpartitionMerge {
+				crossed, n = true, p.Left
+				continue
+			}
 			// A join residual stops here: an appendrel (inheritance or
 			// partition) Var deparses with the PARENT's alias
 			// (`tuplesest_parted.b`, regress inherit), which the
