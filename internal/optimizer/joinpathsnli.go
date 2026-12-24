@@ -419,13 +419,13 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 				cost := nliNestLoopCost(cp, o, in, residual, semi)
 				filed = true
 				addPath(joinrel, &Path{
-					Kind:     PathNestLoop,
+					Kind:        PathNestLoop,
 					InnerUnique: cp.innerUnique,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     joinrel.Rows,
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        joinrel.Rows,
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -635,13 +635,13 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 				// here and undone by `computeGatherRows` — not two.
 				divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 				addPartialPath(joinrel, &Path{
-					Kind:     PathNestLoop,
+					Kind:        PathNestLoop,
 					InnerUnique: cp.innerUnique,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     clampRowEst(joinrel.Rows / divisor),
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        clampRowEst(joinrel.Rows / divisor),
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -692,7 +692,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 			addPartialPath(joinrel, &Path{
 				Kind:            PathNestLoop,
-				InnerUnique: cp.innerUnique,
+				InnerUnique:     cp.innerUnique,
 				Jointype:        jt,
 				Rel:             joinrel,
 				Rows:            clampRowEst(joinrel.Rows / divisor),

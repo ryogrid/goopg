@@ -547,15 +547,15 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		bindParamProbe("param-append", probes[i], idxPath, outerLay, outerIndex)
 	}
 	j := &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     moveBelowParamLoop(kind, in.inner),
-		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       moveBelowParamLoop(kind, in.inner),
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
-		schema:    in.publishedSchema(jt),
+		schema:      in.publishedSchema(jt),
 	}
 	return j, in.publishedLayout(jt)
 }

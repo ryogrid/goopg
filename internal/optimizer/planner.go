@@ -5070,6 +5070,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 					// already-correct local index 8 got remapped to
 					// 0, resolving to o_orderdate instead).
 					LeafLocal: true,
+					onQual:    true,
 				}
 			}
 			pred = combineAnd(keep)

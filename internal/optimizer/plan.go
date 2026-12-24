@@ -2341,6 +2341,9 @@ type Filter struct {
 	// (applyJoinTreePosMap, remapPosMapAfterRewrite), which
 	// assume cumulative coordinates.
 	LeafLocal bool
+	// onQual marks the ON conditions of an outer join that planFromItem has put on
+	// the scan of the nullable relation.
+	onQual bool
 	// PushedBelow lists the conjuncts of Predicate that a qual-placement
 	// pass DUPLICATED onto a descendant node — `pushInnerJoinInputQuals`
 	// and `pushResidualQualsIntoMHJTables` both copy a single-relation

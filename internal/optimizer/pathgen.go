@@ -317,14 +317,14 @@ func addNestLoopPathFor(joinRel, outer, inner *RelOptInfo, o, i *Path, cp costPa
 	}
 	addPath(joinRel, &Path{
 		Kind:          PathNestLoop,
-		InnerUnique: cp.innerUnique,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		SJInfo:        sjinfo,
 		DisabledNodes: disabledNodesFor(!cp.enableNestLoop, o, i),
 		Rel:           joinRel,
-		Rows:     joinRel.Rows,
-		Cost:     cost,
-		Children: []*Path{o, i},
+		Rows:          joinRel.Rows,
+		Cost:          cost,
+		Children:      []*Path{o, i},
 		// R53 slice 1: the partition, in Children order.
 		OuterRelids: outer.Relids,
 		InnerRelids: inner.Relids,

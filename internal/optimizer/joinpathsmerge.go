@@ -479,13 +479,13 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 
 	addPath(joinrel, &Path{
 		Kind:          PathMergeJoin,
-		InnerUnique: cp.innerUnique,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		DisabledNodes: disabledNodesFor(!cp.enableMergeJoin, op, ip),
-		Rel:      joinrel,
-		Rows:     joinrel.Rows,
-		Cost:     cost,
-		Pathkeys: buildJoinPathkeysFor(joinrel, jt, resultKeys),
+		Rel:           joinrel,
+		Rows:          joinrel.Rows,
+		Cost:          cost,
+		Pathkeys:      buildJoinPathkeysFor(joinrel, jt, resultKeys),
 		// Children[0] is the outer (streaming left) side, Children[1] the
 		// inner — the same convention the hash and nested-loop arms use, so
 		// P5.5's createPlan reads one layout for every join kind. When a side

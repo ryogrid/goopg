@@ -931,6 +931,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
+	// planFromItem has put the ON conditions that read only the nullable relation
+	// on its scan. They are in its baserestrictinfo: they count for its size and
+	// for its index paths.
+	for i := range nReal {
+		if f, ok := scans[i].(*Filter); ok && f.onQual {
+			scans[i] = f.Child
+			on := splitAnd(shiftColumnRefsBy(f.Predicate, spans[i].lo))
+			locals.byBinding[i] = append(on, locals.byBinding[i]...)
+		}
+	}
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
