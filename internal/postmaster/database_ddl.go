@@ -1357,19 +1357,16 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		payload.DBOid = newOid
 		executor.RestoreSequenceFromWAL(payload)
 		executor.CreateSequenceCatalogRelation(im, seqObjName, name, newOid)
-		// As CREATE SEQUENCE stores it: the pg_class row, by which a restart
-		// finds the sequence, then its definition.
+		// The pg_class row, by which a restart finds the sequence. For its
+		// definition see storeTemplateSequences.
 		if err := s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
 			if seqTbl, ok := im.LookupTable(seqObjName, newOid); ok {
 				if srcTbl, ok := im.LookupTable(seqObjName, srcOid); ok {
 					seqTbl.Unlogged = srcTbl.Unlogged
 					copyRelationOwner(im, srcTbl, seqTbl)
 				}
-				if err := executor.SyncTableToCatalogHeap(ectx, seqTbl); err != nil {
-					return err
-				}
+				return executor.SyncTableToCatalogHeap(ectx, seqTbl)
 			}
-			executor.WALLogSequenceState(ectx, name)
 			return nil
 		}); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1377,6 +1374,21 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		}
 	}
 	return nil
+}
+
+// storeTemplateSequences writes the definitions of the copied sequences, and
+// which column owns them: the tables must be there.
+func (s *Server) storeTemplateSequences(newOid uint32, sequences []executor.SeqInfo) error {
+	return s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+		for _, si := range sequences {
+			name := si.Name
+			if si.Schema != "" && si.Schema != "public" {
+				name = si.Schema + "." + si.Name
+			}
+			executor.WALLogSequenceState(ectx, name)
+		}
+		return nil
+	})
 }
 
 // copyTemplateViews clones each of the template's plain (non-materialized)
@@ -2174,6 +2186,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// artifact-before-commit ordering as createDatabasePhysicalDirectory.
 		if cerr == nil {
 			cerr = s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects, numbers)
+		}
+		if cerr == nil && len(tmplSequences) > 0 {
+			cerr = s.storeTemplateSequences(oid, tmplSequences)
 		}
 		if cerr == nil {
 			cerr = s.storeTemplateViews(oid, tmplViews, numbers)

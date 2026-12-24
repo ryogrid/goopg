@@ -90,9 +90,11 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.Drop
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
-	for _, p := range tbl.Policies {
-		if policyUsesColumn(o.ctx, tbl, p, at) {
-			users = append(users, d.dropPolicyObject(tbl, p))
+	for _, t := range d.im.UserRelations(d.dbOid) {
+		for _, p := range t.Policies {
+			if t.OID == tbl.OID && policyUsesColumn(o.ctx, tbl, p, at) || policySubqueryUsesColumn(o.ctx, t, p, tbl, at) {
+				users = append(users, d.dropPolicyObject(t, p))
+			}
 		}
 	}
 	if len(users) == 0 {

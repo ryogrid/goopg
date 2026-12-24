@@ -100,9 +100,10 @@ select * from m; select x, aid, id, y, z from m; select p, q, r, s, t from r; se
 					}
 				}
 			}
-			// PostgreSQL reads the rules of relations with relhasrules only.
+			// PostgreSQL reads the rules of relations with relhasrules only. That of
+			// vv, whose query has one relation, is a query tree.
 			if kind.name == "goopg" {
-				if got := n.SafePSQL("postgres", "select count(*) from pg_class where relname in ('v', 'vv', 'm', 'r', 'n') and relhasrules"); got != "0" {
+				if got := n.SafePSQL("postgres", "select count(*) from pg_class where relname in ('v', 'm', 'r', 'n') and relhasrules"); got != "0" {
 					t.Errorf("%s views with a rule for PostgreSQL to read, stored as text", got)
 				}
 			}
