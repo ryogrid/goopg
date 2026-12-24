@@ -639,6 +639,16 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		if err := writeMovedConstraints(o.ctx, constraints, oldOID, idx.OID); err != nil {
 			return err
 		}
+		for _, class := range []uint32{catalog.RelationRelationId, 2606} {
+			if text, ok := im.GetComment(class, idx.OID, 0, commentDBOid(o.ctx)); ok {
+				if err := storeCommentRow(o.ctx, class, oldOID, 0, ""); err != nil {
+					return err
+				}
+				if err := storeCommentRow(o.ctx, class, idx.OID, 0, text); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if o.ctx.TxnMgr != nil {
 		o.ctx.TxnMgr.SetRelcacheInvalPending()

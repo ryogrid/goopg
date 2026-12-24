@@ -27,7 +27,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,21 +40,10 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/testutil/freeport"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
 	"github.com/goopg/goopg/internal/testutil/pubsubcluster"
 )
-
-// freeTCPPort returns an OS-assigned ephemeral port. Race-safe enough
-// for tests: the listener is closed immediately, so a subsequent bind
-// to the same port is the standard pattern across this codebase.
-func freeTCPPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
-}
 
 func TestPort_PgoutputInteropPGToGoopg(t *testing.T) {
 	if testing.Short() {
@@ -2632,9 +2620,9 @@ func newInteropPG(t *testing.T) *interopPG {
 			return nil
 		}
 	}
-	port, err := freeTCPPort()
+	port, err := freeport.Reserve()
 	if err != nil {
-		t.Fatalf("freeTCPPort: %v", err)
+		t.Fatalf("no port: %v", err)
 	}
 	user := os.Getenv("USER")
 	if user == "" {

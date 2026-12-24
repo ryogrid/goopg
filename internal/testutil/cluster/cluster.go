@@ -20,6 +20,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/testutil/freeport"
 	"github.com/goopg/goopg/internal/testutil/util"
 )
 
@@ -109,7 +110,7 @@ func New(name string, opts Options) (*Cluster, error) {
 	}
 	listen := opts.ListenAddr
 	if strings.TrimSpace(listen) == "" {
-		p, err := freePort()
+		p, err := freeport.Reserve()
 		if err != nil {
 			return nil, err
 		}
@@ -955,23 +956,6 @@ func (c *Cluster) runGoopgTimeout(timeout time.Duration, args ...string) (util.C
 		Dir:     c.repoRoot,
 		Timeout: timeout,
 	})
-}
-
-func freePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	_, p, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return 0, err
-	}
-	port, err := strconv.Atoi(p)
-	if err != nil {
-		return 0, err
-	}
-	return port, nil
 }
 
 func splitHostPort(addr string) (string, string, error) {

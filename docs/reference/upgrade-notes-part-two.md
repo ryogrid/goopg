@@ -398,6 +398,14 @@ WHERE c.oid >= 16384 AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
   A trigger whose function does not exist, or is one that goopg does not have
   (`tsvector_update_trigger`, `suppress_redundant_updates_trigger`), now raises an
   error when it fires; before, it did nothing.
+- **Comments**, **rules** and languages made with `CREATE LANGUAGE` were not stored
+  either. Give them again. goopg stores and dumps rules, but does not apply them to
+  queries.
+- **Casts** from or to composite types and enums were stored as casts from or to
+  `text`. `SELECT oid, castsource::regtype, casttarget::regtype, castfunc::regprocedure
+  FROM pg_cast WHERE oid >= 16384;` shows them; drop each as it is listed, for example
+  `DROP CAST (text AS text);`, and create it again. A cast with a function is stored
+  and dumped, but the function is not called.
 - `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
   `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
 - Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read
@@ -559,6 +567,17 @@ its own `SET search_path`.
 
 **`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
 standby reports only when the other side asks. Before, 0 was 10 seconds.
+
+**Subscribers no longer flush at each commit.** Apply workers now run with the subscription's
+`synchronous_commit`, which is `off` unless you set it, as in PostgreSQL. Nothing is lost when
+the subscriber crashes: it reports a commit to the publisher only after the flush, and the
+publisher sends the rest again. But a publisher that names the subscription in
+`synchronous_standby_names` waits for that flush, up to about `wal_writer_delay` (200 ms) for
+each commit. If it does, set on the subscriber:
+
+```sql
+ALTER SUBSCRIPTION s SET (synchronous_commit = on);
+```
 
 ## Directories that PostgreSQL uses too
 

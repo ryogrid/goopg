@@ -361,7 +361,7 @@ func (t columnType) assignable(ctx *Context, to columnType) bool {
 		return true // through the output and input functions
 	}
 	if im != nil {
-		if c := im.CastByTypes(formatTypeWithTypmod(ctx, from, -1), formatTypeWithTypmod(ctx, dst, -1)); c != nil {
+		if c := im.CastByTypes(formatTypeWithTypmod(ctx, from, -1), formatTypeWithTypmod(ctx, dst, -1), ctx.CurrentDatabaseOid); c != nil {
 			return c.Context == "i" || c.Context == "a"
 		}
 	}

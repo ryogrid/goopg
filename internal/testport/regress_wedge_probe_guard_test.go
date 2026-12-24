@@ -41,7 +41,7 @@ func TestPort_RegressWedgeProbeNamesTheStuckStatement(t *testing.T) {
 	c := newCluster(t, "regress_wedge_probe")
 	// Reserved after the cluster has its listen port, and never that port
 	// (AI-20261112-000028-001): GOOPG_PPROF_ADDR is read at server start.
-	pprofAddr := reserveLoopbackPortExcept(t, c.ListenAddr())
+	pprofAddr := reserveLoopbackPort(t)
 	t.Setenv("GOOPG_PPROF_ADDR", pprofAddr)
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
