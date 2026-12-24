@@ -1143,6 +1143,94 @@ SELECT id, count(*) FROM t1 GROUP BY id ORDER BY id LIMIT 2
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION
+# DISTINCT over an expression that the server computes
+\plan SELECT DISTINCT sum(id) / 1000 AS s FROM t1 GROUP BY a ORDER BY 1
+  = Unique
+  =   ->  Sort
+  =         Sort Key: ((sum(t1.id) / 1000))
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT (sum(id) / 1000), a FROM public.t1 GROUP BY 2
+SELECT DISTINCT sum(id) / 1000 AS s FROM t1 GROUP BY a ORDER BY 1
+  = 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (sum(id) / 1000), a FROM public.t1 GROUP BY 2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT sum(id) + 1, a FROM t1 GROUP BY a HAVING count(*) > 0 ORDER BY 2 DESC, 1
+  = Unique
+  =   ->  Sort
+  =         Sort Key: t1.a DESC, ((sum(t1.id) + 1))
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT (sum(id) + 1), a FROM public.t1 GROUP BY 2 HAVING ((count(*) > 0))
+SELECT DISTINCT sum(id) + 1, a FROM t1 GROUP BY a HAVING count(*) > 0 ORDER BY 2 DESC, 1
+  = 14|NULL
+  = 12|3
+  = 22|2
+  = 19|1
+  = 16|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (sum(id) + 1), a FROM public.t1 GROUP BY 2 HAVING ((count(*) > 0))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT ON (a % 3) a % 3, sum(id) + 1 AS s, a FROM t1 GROUP BY a ORDER BY a % 3, sum(id) DESC
+  = Unique
+  =   ->  Sort
+  =         Sort Key: ((t1.a % 3)), (sum(t1.id)) DESC
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT (a % 3), (sum(id) + 1), a, sum(id) FROM public.t1 GROUP BY 3
+SELECT DISTINCT ON (a % 3) a % 3, sum(id) + 1 AS s, a FROM t1 GROUP BY a ORDER BY a % 3, sum(id) DESC
+  = 0|16|0
+  = 1|19|1
+  = 2|22|2
+  = NULL|14|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (a % 3), (sum(id) + 1), a, sum(id) FROM public.t1 GROUP BY 3
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT a + 1, (SELECT 5) + count(*) FROM t1 GROUP BY a ORDER BY 1 LIMIT 3
+  = Limit
+  =   InitPlan 1
+  =     ->  Result
+  =   ->  Sort
+  =         Sort Key: ((t1.a + 1))
+  =         ->  HashAggregate
+  =               Group Key: ((t1.a + 1)), (((InitPlan 1).col1 + count(*)))
+  =               ->  Foreign Scan
+  =                     Relations: Aggregate on (public.t1)
+  =                     Remote SQL: SELECT (a + 1), ($1::integer + count(*)), a FROM public.t1 GROUP BY 3
+SELECT DISTINCT a + 1, (SELECT 5) + count(*) FROM t1 GROUP BY a ORDER BY 1 LIMIT 3
+  = 1|7
+  = 2|8
+  = 3|8
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (a + 1), ($1::integer + count(*)), a FROM public.t1 GROUP BY 3 [$1 = '5']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT a, a - a, random() < 2 FROM t1 GROUP BY a ORDER BY a
+  = Unique
+  =   ->  Sort
+  =         Sort Key: t1.a, ((t1.a - t1.a)), ((random() < '2'::double precision))
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT a, (a - a) FROM public.t1 GROUP BY 1
+SELECT DISTINCT a, a - a, random() < 2 FROM t1 GROUP BY a ORDER BY a
+  = 0|0|t
+  = 1|0|t
+  = 2|0|t
+  = 3|0|t
+  = NULL|NULL|t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, (a - a) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
 # remote estimates
 ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
 \plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2

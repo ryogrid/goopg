@@ -25,7 +25,10 @@ type TidScan struct {
 	// TidQuals are the conditions that give the places, of which one has to
 	// hold: TidScan.tidquals.
 	TidQuals []Expr
-	schema   Schema
+	// CurrentOf is a cursor: the scan reads the row that it is on. TidQuals is
+	// empty then.
+	CurrentOf string
+	schema    Schema
 	// PrivilegeCheckRole and PrivilegeCheckRoleSet are as in SeqScan.
 	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
@@ -64,7 +67,8 @@ func isArrayOperand(e *InExpr) bool {
 }
 
 // addTidScanPaths is create_tidscan_paths without the paths for join clauses and
-// for ranges, and without CURRENT OF, which UPDATE and DELETE look up themselves.
+// for ranges. CURRENT OF needs none, as nothing else can read its row: see
+// currentRowScans.
 func (s *searchCtx) addTidScanPaths(cat catalog.Catalog) {
 	for i, rel := range s.levelRels(1) {
 		if i < len(s.relInfos) && s.relInfos[i].table != nil {
@@ -285,4 +289,17 @@ func ctidArraySelectivity(e *InExpr, child Node) (float64, bool) {
 	}
 	one, ok := ctidSelectivity(child)
 	return clampProbability(one * float64(estimateArrayLength(e.List[0]))), ok
+}
+
+// currentRowScans puts the scan that WHERE CURRENT OF forces in the place of the
+// scans of the relation rtid and its members.
+func currentRowScans(n Node, rtid int32, scope *rtableScope, cursor string) Node {
+	if scan, ok := n.(*SeqScan); ok {
+		if scope.markedRel(scan.RTID) != rtid || scan.Table.PartitionMethod != "" { // ONLY of a partitioned table has no rows
+			return n
+		}
+		return &TidScan{pos: scan.pos, Table: scan.Table, Alias: scan.Alias, RTID: scan.RTID, LockParentOID: scan.LockParentOID, CurrentOf: cursor, schema: scan.schema,
+			PrivilegeCheckRole: scan.PrivilegeCheckRole, PrivilegeCheckRoleSet: scan.PrivilegeCheckRoleSet}
+	}
+	return mapPlanChildren(n, func(k Node) Node { return currentRowScans(k, rtid, scope, cursor) })
 }

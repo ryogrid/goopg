@@ -86,15 +86,13 @@ func TestRelNarrowedWidthsDeclines(t *testing.T) {
 	}
 }
 
-// Case coordinates: neededKeepSet matches names case-SENSITIVELY while
-// ColVarBytes is lowercase-keyed, so the ToLower conversion is required. A
-// mixed-case column must still be attributed, not declined.
-func TestRelNarrowedWidthsLowercasesColVarLookup(t *testing.T) {
-	rel := ncRel([]string{"MixedCase", "b"}, ncNeeded("MixedCase"), true,
-		map[string]float64{"mixedcase": 42, "b": 100})
+// Columns whose names differ only in case are two columns, each with its width.
+func TestRelNarrowedWidthsKeepsCaseApart(t *testing.T) {
+	rel := ncRel([]string{"MixedCase", "mixedcase"}, ncNeeded("MixedCase"), true,
+		map[string]float64{"MixedCase": 42, "mixedcase": 100})
 	got := relNarrowedWidths(rel)
 	if !got.ok {
-		t.Fatal("mixed-case column must be attributed via ToLower, not declined")
+		t.Fatal("mixed-case column must be attributed, not declined")
 	}
 	if math.Abs(got.avgVarBytes-42) > 1e-9 {
 		t.Errorf("avgVarBytes = %v, want 42", got.avgVarBytes)

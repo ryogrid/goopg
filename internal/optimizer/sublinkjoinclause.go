@@ -1,6 +1,5 @@
 package optimizer
 
-import "strings"
 
 // sublinkjoinclause.go: the correlated sublinks in the clauses of a join search.
 //
@@ -139,7 +138,7 @@ func sublinkArgsMatchLeaves(e Expr, scans []Node, spans []leafSpan, ctx *resolve
 			good = leaf >= 0 && leaf < len(scans) && leaf < len(ctx.bindings) && ctx.bindings[leaf].offset == spans[leaf].lo
 			if good {
 				out, at := scans[leaf].Output(), cr.Index-spans[leaf].lo
-				good = at < len(out) && strings.EqualFold(out[at].Name, cr.Name)
+				good = at < len(out) && out[at].Name == cr.Name
 			}
 		}
 		return good

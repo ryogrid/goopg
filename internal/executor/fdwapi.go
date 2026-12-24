@@ -101,7 +101,7 @@ func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool, nm *exp
 
 // foreignModifyLabel completes the first line of an INSERT, UPDATE or DELETE.
 func foreignModifyLabel(t *optimizer.ForeignTarget, label string) string {
-	if t == nil || t.Alias == "" || strings.EqualFold(t.Alias, t.Table.Name) {
+	if t == nil || t.Alias == "" || t.Alias == t.Table.Name {
 		return label
 	}
 	return label + " " + sqlkeywords.QuoteIdentifier(t.Alias)
@@ -151,8 +151,8 @@ func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) 
 	if dname := nm.disambiguatedName(p); dname != "" {
 		return node + scanTargetRef(rel, dname)
 	}
-	if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-		return node + rel + " " + p.Alias
+	if p.Alias != "" && p.Alias != p.Table.Name {
+		return node + rel + " " + explainIdent(p.Alias)
 	}
 	return node + rel
 }
@@ -186,7 +186,7 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
-	} else if t := treeOf(n); t != nil {
+	} else if t := treeOf(n); t != nil && t.Expanded {
 		op := "Update"
 		if _, ok := n.(*optimizer.Delete); ok {
 			op = "Delete"
@@ -222,7 +222,10 @@ func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
 	if name := nm.disambiguatedName(m.Scan); name != "" {
 		return name
 	}
-	return strings.ToLower(m.Table.Name)
+	if name, ok := explainRelBaseName(m.Scan); ok {
+		return name
+	}
+	return m.Table.Name
 }
 
 // foreignExplainObject adds a foreign scan's properties to a node of the other
@@ -234,7 +237,7 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm
 			for _, p := range foreignModifyProperties(t, verbose) {
 				obj[p.label] = p.value
 			}
-		} else if t := treeOf(n); t != nil {
+		} else if t := treeOf(n); t != nil && t.Expanded {
 			var targets []any
 			for _, m := range t.List {
 				o := map[string]any{"Relation Name": m.Table.Name, "Alias": treeMemberName(m, nm)}
@@ -312,7 +315,7 @@ type foreignScanOp struct {
 	ncols int
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
-	// member is set if that is a member of a foreignTree. The scan then does the
+	// member is set if that is a member of a changeTree. The scan then does the
 	// work when its first row is asked for, and returns none.
 	member  *foreignChangeOp
 	counted bool // by EXPLAIN ANALYZE

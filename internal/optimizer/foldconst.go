@@ -1212,7 +1212,7 @@ var EvalConstFunc func(fc *FuncCall, resultType string) (string, bool)
 // NULL argument to a NULL Const).
 func tryFoldFuncCall(x *FuncCall) Expr {
 	if EvalConstFunc == nil || x.Op != nil || x.Star || x.Variadic || x.Distinct || x.ReturnType != "" ||
-		strings.Contains(x.Name, ".") || x.Name == FieldSelectFuncName {
+		strings.Contains(x.Name, ".") || x.Name == FieldSelectFuncName || x.Name == TupleHeaderFuncName {
 		return nil
 	}
 	argOIDs := make([]uint32, 0, len(x.Args))

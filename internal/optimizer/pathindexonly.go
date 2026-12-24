@@ -713,7 +713,7 @@ func coveredAvgVarBytes(tbl *catalog.Table, covered []catalog.Column) float64 {
 	var sum float64
 	for _, c := range covered {
 		for i := range tbl.Columns {
-			if !strings.EqualFold(tbl.Columns[i].Name, c.Name) {
+			if tbl.Columns[i].Name != c.Name {
 				continue
 			}
 			if i < len(tbl.Stats.Columns) {

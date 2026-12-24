@@ -2,7 +2,6 @@ package testport
 
 import (
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
@@ -51,11 +50,9 @@ func TestPort_SubscriptionIdentityFull(t *testing.T) {
 			sql += "INSERT INTO " + name + " VALUES ('" + c.a + "', 1), ('" + c.b + "', 1); UPDATE " + name + " SET w = 2 WHERE v = '" + c.a + "'::" + c.typ +
 				"; DELETE FROM " + name + " WHERE v = '" + c.b + "'::" + c.typ + ";"
 		}
-		if strings.HasSuffix(t.Name(), "/pg_to_goopg") { // goopg does not log out-of-line values of old rows
-			tables, types = append(tables, "long"), append(types, keys[0])
-			sql += "INSERT INTO long SELECT string_agg(md5((g*i)::text), ''), i FROM generate_series(1, 300) g, generate_series(1, 2) i GROUP BY i;" +
-				"UPDATE long SET w = 3 WHERE w = 2; DELETE FROM long WHERE w = 1;"
-		}
+		tables, types = append(tables, "long"), append(types, keys[0])
+		sql += "INSERT INTO long SELECT string_agg(md5((g*i)::text), ''), i FROM generate_series(1, 300) g, generate_series(1, 2) i GROUP BY i;" +
+			"UPDATE long SET w = 3 WHERE w = 2; DELETE FROM long WHERE w = 1;"
 		pub.SafePSQL("postgres", sql)
 		waitForSubCatchup(t, pub, "s")
 		for i, c := range types {

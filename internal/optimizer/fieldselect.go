@@ -34,7 +34,7 @@ const FieldSelectFuncName = "__goopg_field_select"
 // The resolver's own precedence decides what a bare `(b)` names: a column
 // first, then a relation (transformColumnRef), as for any other reference.
 func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error) {
-	field := strings.ToLower(x.Field)
+	field := x.Field
 	arg, err := resolveExpr(x.Arg, ctx)
 	if err != nil {
 		return nil, err
@@ -51,7 +51,7 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 				} else if pulled != nil {
 					name = pulled.names[i]
 				}
-				if strings.EqualFold(name, field) {
+				if name == field {
 					return el, nil
 				}
 			}
@@ -71,7 +71,7 @@ func resolveFieldSelectAfterAggregate(x *parser.FieldSelect, agg *aggregateSurfa
 	if _, _, ok := fieldSelectRelationName(x.Arg, agg.input); ok {
 		if row, err := resolveExpr(x.Arg, agg.input); err == nil {
 			if _, isRow := row.(*RowExpr); isRow {
-				parts := []string{fieldSelectRelationRef(x.Arg), strings.ToLower(x.Field)}
+				parts := []string{fieldSelectRelationRef(x.Arg), x.Field}
 				if sx, ok := x.Arg.(*parser.StarExpr); ok && sx.Schema != "" {
 					parts = append([]string{sx.Schema}, parts...)
 				}
@@ -101,7 +101,7 @@ func fieldSelectRelationRef(arg parser.Expr) string {
 // fieldSelectOnArg selects the field from an already-resolved operand that is
 // not a relation's whole-row reference.
 func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Expr, error) {
-	field := strings.ToLower(x.Field)
+	field := x.Field
 	// Anonymous row constructor: fields f1..fN.
 	if elems, ok := anonymousRowElems(arg); ok {
 		if n, ok := anonymousRecordFieldOrdinal(field); ok && n <= len(elems) {
@@ -146,7 +146,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	}
 	idx := -1
 	for i, f := range fields {
-		if strings.EqualFold(f.name, field) {
+		if f.name == field {
 			idx = i
 			break
 		}
@@ -197,7 +197,7 @@ func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, *pul
 	}
 	for cur := ctx; cur != nil; cur = cur.parent {
 		if r := pulledDerivedAliasMatches(cur, name, ""); r != nil {
-			return strings.ToLower(r.alias), r, true
+			return r.alias, r, true
 		}
 		for _, b := range cur.bindings {
 			if b.pulledHidden {
@@ -207,10 +207,10 @@ func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, *pul
 			if alias == "" && b.table != nil {
 				alias = b.table.Name
 			}
-			if !strings.EqualFold(alias, name) {
+			if alias != name {
 				continue
 			}
-			return strings.ToLower(name), nil, true
+			return name, nil, true
 		}
 	}
 	return "", nil, false
@@ -273,7 +273,7 @@ func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool
 		}
 		fname := ""
 		if i < len(r.ArgNames) {
-			fname = strings.ToLower(r.ArgNames[i])
+			fname = r.ArgNames[i]
 		}
 		fields = append(fields, compositeField{name: fname, typ: t})
 	}
@@ -291,11 +291,10 @@ func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeFiel
 	cols, ok := catalog.CompositeColumns(cat, typ)
 	out := make([]compositeField, len(cols))
 	for i, c := range cols {
-		out[i] = compositeField{name: strings.ToLower(c.Name), typ: c.Type}
+		out[i] = compositeField{name: c.Name, typ: c.Type}
 	}
 	return out, ok
 }
-
 
 // typeNameWithArray spells t as a cast target name.
 func typeNameWithArray(t catalog.Type) string {

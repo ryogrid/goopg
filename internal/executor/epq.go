@@ -119,11 +119,10 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, nil
 	}
-	row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+	row, err := wholeHeapRow(ctx, ctx.Catalog.RelFileNode(tbl), tbl.Columns, tup)
 	if err != nil {
 		return nil, err
 	}
-	applyEnumColumns(row, ctx.enumColumns(tbl.Columns))
 	return cloneRowOwned(row), nil
 }
 
@@ -275,8 +274,8 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		return r.bitmapScan(x, nil)
 	case *optimizer.TidScan:
 		row, ok := r.leaf(x.Table, x.Output())
-		if !ok {
-			return nil, false, nil
+		if !ok || x.CurrentOf != "" { // TidRecheck
+			return row, ok, nil
 		}
 		ok, err := r.holds(x.TidQual(), row)
 		return row, ok, err

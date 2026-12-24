@@ -60,12 +60,16 @@ func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	d.Base.Name = name
 	switch {
 	case isArray:
+		if elem, ok := im.LookupDomainByArrayOID(baseOID); ok {
+			d.Base.Name = im.DomainReference(elem)
+		}
 		d.Base.Name += "[]"
 		d.StorageTypType = 'A'
 	case kind == 'e':
 		d.BaseIsEnum = true
 	case kind == 'd':
 		if base, ok := im.LookupDomainByOID(baseOID); ok {
+			d.Base.Name = im.DomainReference(base)
 			d.BaseIsEnum, d.StorageTypType = base.BaseIsEnum, base.StorageTypType
 			if d.StorageOID = base.StorageOID; d.StorageOID == 0 {
 				if d.StorageOID = base.BaseOID; d.StorageOID == 0 {

@@ -181,7 +181,7 @@ func renameInConstraints(ctx *Context, tbl *catalog.Table, old, newName string) 
 	}
 	tbl.NotNullConstraints = slices.Clone(notNull)
 	for i := range tbl.NotNullConstraints {
-		if strings.EqualFold(tbl.NotNullConstraints[i].ColName, old) {
+		if tbl.NotNullConstraints[i].ColName == old {
 			tbl.NotNullConstraints[i].ColName = newName
 		}
 	}
@@ -302,7 +302,7 @@ func renamePartitionKeyColumn(tbl *catalog.Table, old, newName string) {
 func renameInList(names []string, old, newName string) []string {
 	var out []string
 	for i, n := range names {
-		if strings.EqualFold(n, old) {
+		if n == old {
 			if out == nil {
 				out = append([]string(nil), names...)
 			}

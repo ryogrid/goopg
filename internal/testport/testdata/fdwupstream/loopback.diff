@@ -1154,24 +1154,18 @@
 #### 1147 aggregate,output
 # explain (verbose, costs off)
 # select distinct sum(c1)/1000 s from ft2 where c2 < 6 group by c2 order by 1;
--                                              QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
-+                                          QUERY PLAN                                          
-+----------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+ -------------------------------------------------------------------------------------------------------
   Unique
--   Output: ((sum(c1) / 1000)), c2
-+   Output: c2, (sum(c1)), (((sum(c1)) / 1000))
+    Output: ((sum(c1) / 1000)), c2
     ->  Sort
--         Output: ((sum(c1) / 1000)), c2
+          Output: ((sum(c1) / 1000)), c2
 -         Sort Key: ((sum(ft2.c1) / 1000))
-+         Output: c2, (sum(c1)), (((sum(c1)) / 1000))
 +         Sort Key: s
           ->  Foreign Scan
--               Output: ((sum(c1) / 1000)), c2
-+               Output: c2, (sum(c1)), ((sum(c1)) / 1000)
+                Output: ((sum(c1) / 1000)), c2
                 Relations: Aggregate on (public.ft2)
--               Remote SQL: SELECT (sum("C 1") / 1000), c2 FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 2
-+               Remote SQL: SELECT c2, sum("C 1") FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 1
+                Remote SQL: SELECT (sum("C 1") / 1000), c2 FROM "S 1"."T 1" WHERE ((c2 < 6)) GROUP BY 2
  (9 rows)
 #### 1152 output,columns,names
 # explain (verbose, costs off)
@@ -2013,22 +2007,22 @@
                       Output: "*VALUES*".*, "*VALUES*".column1
 -(18 rows)
 +(17 rows)
-#### 3199 ddl
+#### 3199 typecase
 # IMPORT FOREIGN SCHEMA import_source LIMIT TO (t5)
 #   FROM SERVER loopback INTO import_dest5;  -- ERROR
 -ERROR:  type "public.Colors" does not exist
 -LINE 4:   "Col" public."Colors" OPTIONS (column_name 'Col')
-+ERROR:  syntax error at or near "???"
-+LINE 4:   "Col" ??? OPTIONS (column_name 'Col')
++ERROR:  type "public.colors" does not exist
++LINE 4:   "Col" public.colors OPTIONS (column_name 'Col')
                  ^
  QUERY:  CREATE FOREIGN TABLE t5 (
    c1 integer OPTIONS (column_name 'c1'),
    c2 text OPTIONS (column_name 'c2') COLLATE pg_catalog."C",
 -  "Col" public."Colors" OPTIONS (column_name 'Col')
-+  "Col" ??? OPTIONS (column_name 'Col')
++  "Col" public.colors OPTIONS (column_name 'Col')
  ) SERVER loopback
  OPTIONS (schema_name 'import_source', table_name 't5');
--CONTEXT:  importing foreign table "t5"
+ CONTEXT:  importing foreign table "t5"
 #### 3289 subquery,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.a,t2.b,t2.c FROM fprt1 t1 LEFT JOIN (SELECT * FROM fprt2 WHERE a < 10) t2 ON (t1.a = t2.b and t1.b = t2.a) WHERE t1.a < 10 ORDER BY 1,2,3;

@@ -177,7 +177,7 @@ func (s *searchCtx) childNeededColumns(rel *RelOptInfo, tbl *catalog.Table) []ca
 	for _, sc := range scan.Output() {
 		found := false
 		for _, c := range tbl.Columns {
-			if strings.EqualFold(c.Name, sc.Name) {
+			if c.Name == sc.Name {
 				out = append(out, c)
 				found = true
 				break
@@ -471,7 +471,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	// (slice 10).
 	for len(qk) > 1 {
 		c, ok := qk[0].Expr.(*ColumnRef)
-		if !ok || !pinned[strings.ToLower(c.Name)] {
+		if !ok || !pinned[c.Name] {
 			break
 		}
 		qk = qk[1:]
@@ -585,10 +585,10 @@ func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]
 	// column. All key columns pinned leaves no partition pathkey, which
 	// partitions_are_ordered then matches trivially (slice 10).
 	k := 0
-	for k < len(ps.keyPos) && pinned[strings.ToLower(ps.parent.Columns[ps.keyPos[k]].Name)] {
+	for k < len(ps.keyPos) && pinned[ps.parent.Columns[ps.keyPos[k]].Name] {
 		k++
 	}
-	if k < len(ps.keyPos) && !strings.EqualFold(col.Name, ps.parent.Columns[ps.keyPos[k]].Name) {
+	if k < len(ps.keyPos) && col.Name != ps.parent.Columns[ps.keyPos[k]].Name {
 		return false
 	}
 	// partitions_are_ordered: a default partition, or a LIST partition with a
@@ -611,7 +611,7 @@ func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]
 func stripPinnedPathkeys(keys []PathKey, pinned map[string]bool) []PathKey {
 	for len(keys) > 0 {
 		c, ok := keys[0].Expr.(*ColumnRef)
-		if !ok || !pinned[strings.ToLower(c.Name)] {
+		if !ok || !pinned[c.Name] {
 			break
 		}
 		keys = keys[1:]
@@ -630,7 +630,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 	out := map[string]bool{}
 	for _, conj := range flattenExprAnd(restriction) {
 		if name, _, ok := booleanIndexQual(conj); ok {
-			out[strings.ToLower(name)] = true
+			out[name] = true
 			continue
 		}
 		bin, ok := conj.(*BinaryOp)
@@ -639,7 +639,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 		}
 		cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
 		if ok && cr.Name != "" && isConstExpr(val) {
-			out[strings.ToLower(cr.Name)] = true
+			out[cr.Name] = true
 		}
 	}
 	return out

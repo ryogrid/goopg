@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -203,8 +202,8 @@ func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *r
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
-		if fs.parentName = strings.ToLower(rv.Alias); fs.parentName == "" {
-			fs.parentName = strings.ToLower(rv.Name)
+		if fs.parentName = rv.Alias; fs.parentName == "" {
+			fs.parentName = rv.Name
 		}
 		if st := planStateOf(cat); st != nil && len(st.lock.clauses) > 0 {
 			name := rv.Alias
@@ -284,7 +283,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		TableSample: rv.TableSample, Lateral: rv.Lateral, GroupedJoinUnaliased: rv.GroupedJoinUnaliased}) || len(it.Joins) > 0 {
 		return it, nil, false
 	}
-	if rv.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(rv.Name)] != nil {
+	if rv.Schema == "" && plannedCTEsOf(cat)[rv.Name] != nil {
 		return it, nil, false
 	}
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
@@ -295,7 +294,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 	}
 	cat = ViewCatalog(cat, view)
 	known := func(b parser.RangeVar) bool {
-		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
+		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[b.Name] != nil {
 			return false
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: b.Schema, Name: b.Name})
@@ -318,7 +317,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 	out := it
 	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: view.View}
 	if out.Base.Alias == "" {
-		out.Base.Alias = strings.ToLower(view.Name)
+		out.Base.Alias = view.Name
 	}
 	for i, c := range view.Columns {
 		name := c.Name

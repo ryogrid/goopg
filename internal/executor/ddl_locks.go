@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -97,6 +98,9 @@ func (l *ddlLocks) named(name parser.ObjectName, mode lmgr.Mode) *catalog.Table 
 }
 
 func (l *ddlLocks) byOID(oid uint32) *catalog.Table {
+	if oid == 0 {
+		return nil
+	}
 	t, _ := l.im.LookupTableByOID(oid, l.dbOid)
 	return t
 }
@@ -150,14 +154,24 @@ func (l *ddlLocks) drop(t *catalog.Table, cascade bool) {
 		for _, child := range l.im.InheritanceChildren(t.OID, catalog.NamespaceDBOid(t.DBOid)) {
 			visit(child)
 		}
-		for _, ref := range l.im.FindFKsReferencingTable(t) {
-			l.add(ref.Child, lmgr.AccessExclusiveLock)
-		}
-		name := parser.ObjectName{Schema: t.Schema, Name: t.Name}
-		for _, dep := range append(viewsDependingOnTable(l.im, name, l.dbOid), matViewsDependingOnRelation(l.im, name, l.dbOid)...) {
-			if v, ok := l.im.LookupTable(dep, l.dbOid); ok {
-				visit(v)
+		for ref := t; ref != nil; ref = l.byOID(ref.PartitionParentOID) {
+			for _, fk := range l.im.FindFKsReferencingTable(ref) {
+				l.add(fk.Child, lmgr.AccessExclusiveLock)
 			}
+		}
+		if t.IsSequence {
+			for _, d := range append(sequenceDefaults(l.o.ctx, t), serialDefaults(l.o.ctx, t)...) {
+				l.add(d.table, lmgr.AccessExclusiveLock)
+			}
+			uses := &foreignDDL{ctx: l.o.ctx, im: l.im, dbOid: l.dbOid}
+			for _, use := range uses.storedUses(l.o, t.OID) {
+				if use.table != nil {
+					l.add(use.table, lmgr.AccessExclusiveLock)
+				}
+			}
+		}
+		for _, v := range viewsReading(l.im, t, l.dbOid) {
+			visit(v)
 		}
 	}
 	visit(t)
@@ -175,7 +189,7 @@ func (l *ddlLocks) collect(stmt parser.Stmt) {
 	case *parser.DropIndexStmt:
 		if s.Concurrent {
 			for _, name := range s.Names {
-				if idx, ok := l.o.ctx.Catalog.LookupIndex(name, l.dbOid); ok && idx.Table != nil {
+				if idx, ok := l.o.lookupIndexWithSearch(name); ok && idx.Table != nil {
 					l.add(idx.Table, lmgr.ShareUpdateExclusiveLock)
 					l.index(idx, lmgr.ShareUpdateExclusiveLock)
 				}
@@ -190,13 +204,8 @@ func (l *ddlLocks) collect(stmt parser.Stmt) {
 		case "sequence", "materialized view", "foreign table":
 			l.dropNamed(s.Names, s.Behavior)
 		case "schema":
-			if s.Behavior != parser.DropCascade {
-				return
-			}
-			for _, name := range s.Names {
-				tables := l.im.TablesInSchema(name.Name, l.dbOid)
-				slices.SortFunc(tables, func(a, b parser.ObjectName) int { return strings.Compare(a.Name, b.Name) })
-				l.dropNamed(tables, s.Behavior)
+			if s.Behavior == parser.DropCascade {
+				l.dropSchemas(s)
 			}
 		}
 	case *parser.AlterTableStmt:
@@ -254,6 +263,31 @@ func (l *ddlLocks) collect(stmt parser.Stmt) {
 		for _, name := range s.Tables {
 			l.named(name, lmgr.ShareUpdateExclusiveLock)
 		}
+	}
+}
+
+// dropSchemas locks the relations that go with the schemas or lose something.
+func (l *ddlLocks) dropSchemas(s *parser.DropCompatStmt) {
+	d, err := l.o.foreignDDL()
+	if err != nil {
+		return
+	}
+	var roots []*dropObject
+	for _, n := range s.Names {
+		if d.im.SchemaExists(n.String(), d.dbOid) {
+			roots = append(roots, d.dropSchemaObject(l.o, n.String(), s.Behavior))
+		}
+	}
+	list, _ := planDrop(roots, func(*dropObject) *dropObject { return nil })
+	var tables []*catalog.Table
+	for _, t := range list {
+		if t.obj.table != nil {
+			tables = append(tables, t.obj.table)
+		}
+	}
+	slices.SortFunc(tables, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+	for _, t := range slices.Compact(tables) {
+		l.drop(t, false)
 	}
 }
 
@@ -379,7 +413,7 @@ func (l *ddlLocks) finalizes(act parser.AlterTableAction) *catalog.Table {
 
 func (l *ddlLocks) constraintIndex(t *catalog.Table, name string) *catalog.Index {
 	for _, idx := range l.o.ctx.Catalog.IndexesOnTable(t, l.dbOid) {
-		if (idx.IsConstraint || idx.Primary || idx.IsExclusion) && strings.EqualFold(idx.Name, name) {
+		if (idx.IsConstraint || idx.Primary || idx.IsExclusion) && idx.Name == name {
 			return idx
 		}
 	}
@@ -390,7 +424,7 @@ func (l *ddlLocks) constraintIndex(t *catalog.Table, name string) *catalog.Index
 // triggers there go too.
 func (l *ddlLocks) dropConstraint(t *catalog.Table, act parser.AlterTableAction) {
 	for i := range t.ForeignKeys {
-		if strings.EqualFold(t.ForeignKeys[i].Name, act.ConstraintName) {
+		if t.ForeignKeys[i].Name == act.ConstraintName {
 			ref := l.im.ReferencedTable(&t.ForeignKeys[i], l.dbOid)
 			l.tree(ref, ref != nil && ref.PartitionMethod != "", lmgr.AccessExclusiveLock)
 		}

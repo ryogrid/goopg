@@ -3,7 +3,6 @@ package optimizer
 import (
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -129,7 +128,7 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 				}
 			}
 			for _, name := range j.Using {
-				right := slices.Index(items[at].names, strings.ToLower(name))
+				right := slices.Index(items[at].names, name)
 				left, ok := resolveQualColumn(parser.NewColumnRef(0, []string{name}), items[first:at])
 				if ok && right >= 0 {
 					left.item += first
@@ -254,7 +253,7 @@ func mayHaveBody(rv parser.RangeVar, cat catalog.Catalog) bool {
 	if rv.Subquery != nil || rv.Name == "" || cat == nil {
 		return rv.Subquery != nil
 	}
-	if rv.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(rv.Name)] != nil {
+	if rv.Schema == "" && plannedCTEsOf(cat)[rv.Name] != nil {
 		return true
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
@@ -318,7 +317,7 @@ func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catal
 				if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
 					return nil, false // the merged column is not that of the left item
 				}
-				x.hidden = append(x.hidden, strings.ToLower(name))
+				x.hidden = append(x.hidden, name)
 			}
 			items = append(items, x)
 		}
@@ -341,9 +340,9 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 	case rv.Name == "" || cat == nil:
 		return x
 	default:
-		if e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; rv.Schema == "" && e != nil {
+		if e := plannedCTEsOf(cat)[rv.Name]; rv.Schema == "" && e != nil {
 			for _, c := range e.schema {
-				x.names = append(x.names, strings.ToLower(c.Name))
+				x.names = append(x.names, c.Name)
 			}
 			once := e.astRefs == 1 && e.inlineEligible && e.selectOwned &&
 				e.materialized != "materialized" && !e.volatile && !e.isDML
@@ -359,7 +358,7 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 		}
 		x.table = aliasedTable(rv, tbl)
 		for _, c := range x.table.Columns {
-			name := strings.ToLower(c.Name)
+			name := c.Name
 			if c.Dropped {
 				name = ""
 			}
@@ -394,7 +393,7 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 	}
 	for i, name := range rv.Columns {
 		if i < len(x.names) {
-			x.names[i] = strings.ToLower(name)
+			x.names[i] = name
 		}
 	}
 	return x
@@ -472,8 +471,8 @@ func (a *qualArm) column(i int) (*parser.ColumnRef, bool) {
 		return slices.ContainsFunc(list, func(e parser.Expr) bool {
 			switch g := e.(type) {
 			case *parser.ColumnRef:
-				return strings.EqualFold(g.Column, col.Column) && g.Schema == col.Schema &&
-					(strings.EqualFold(g.Table, col.Table) || oneTable && (g.Table == "" || col.Table == ""))
+				return g.Column == col.Column && g.Schema == col.Schema &&
+					(g.Table == col.Table || oneTable && (g.Table == "" || col.Table == ""))
 			case *parser.IntegerConst:
 				return ordinals && int(g.Value) == i+1
 			}
@@ -501,7 +500,7 @@ func (a *qualArm) column(i int) (*parser.ColumnRef, bool) {
 func (a *qualArm) typeOf(i int) string {
 	ctes := plannedCTEsOf(a.cat)
 	for _, rv := range a.stmt.From {
-		if rv.Schema == "" && rv.Subquery == nil && (ctes[strings.ToLower(rv.Name)] != nil || a.stmt.With != nil) {
+		if rv.Schema == "" && rv.Subquery == nil && (ctes[rv.Name] != nil || a.stmt.With != nil) {
 			return ""
 		}
 	}
@@ -561,7 +560,7 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 			conds := splitParserConjuncts(s.Where, nil)
 			for _, q := range x.pushed {
 				c, done := substituteParserColumns(q.cond, func(r *parser.ColumnRef) (parser.Expr, bool) {
-					at := slices.Index(x.names, strings.ToLower(r.Column))
+					at := slices.Index(x.names, r.Column)
 					if at < 0 {
 						return nil, false
 					}
@@ -612,9 +611,9 @@ func resolveQualColumn(r *parser.ColumnRef, items []*qualItem) (itemColumn, bool
 	if r.Schema != "" || r.Column == "" || r.Column == "*" {
 		return found, false
 	}
-	name := strings.ToLower(r.Column)
+	name := r.Column
 	for i, x := range items {
-		if r.Table != "" && !strings.EqualFold(x.alias, r.Table) || r.Table == "" && slices.Contains(x.hidden, name) {
+		if r.Table != "" && x.alias != r.Table || r.Table == "" && slices.Contains(x.hidden, name) {
 			continue
 		}
 		if x.names == nil {

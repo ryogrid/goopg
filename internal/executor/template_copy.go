@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -38,6 +39,7 @@ func StoreTemplateObjects(ctx *Context, t *catalog.TemplateObjects) error {
 		return nil
 	}
 	for _, r := range t.Routines {
+		copyRowTypes(ctx, im, r)
 		if err := syncRoutineToCatalogHeap(ctx, r); err != nil {
 			return err
 		}
@@ -68,6 +70,32 @@ func StoreTemplateObjects(ctx *Context, t *catalog.TemplateObjects) error {
 		}
 	}
 	return StoreCommentRows(ctx)
+}
+
+// copyRowTypes gives a copied routine the row types of the copied relations.
+func copyRowTypes(ctx *Context, im *catalog.InMemory, r *catalog.Routine) {
+	copied := func(oid uint32) uint32 {
+		old, array, ok := im.LookupTableByRowTypeOID(oid)
+		if !ok {
+			return oid
+		}
+		tbl, ok := im.LookupTable(parser.ObjectName{Schema: old.Schema, Name: old.Name}, ctxSeqDBOid(ctx))
+		switch {
+		case !ok:
+			return 0
+		case array:
+			return tbl.RowTypeOID - 1
+		}
+		return tbl.RowTypeOID
+	}
+	r.ArgTypes, r.ArgTypeOIDs = slices.Clone(r.ArgTypes), slices.Clone(r.ArgTypeOIDs)
+	for i := range r.ArgTypeOIDs {
+		r.ArgTypeOIDs[i] = copied(r.ArgTypeOIDs[i])
+	}
+	for i := range r.ArgTypes {
+		r.ArgTypes[i].RowTypeOID = copied(r.ArgTypes[i].RowTypeOID)
+	}
+	r.ReturnTypeOID, r.ReturnType.RowTypeOID = copied(r.ReturnTypeOID), copied(r.ReturnType.RowTypeOID)
 }
 
 // CheckTemplateTypes refuses the copied routines and operators that use a type

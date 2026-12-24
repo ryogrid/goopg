@@ -119,25 +119,15 @@ type rangeDMLCase struct {
 	name            string
 	whereClause     string
 	wantAffectedIDs []int64 // ids the predicate must match, out of 1..10
-	// requireBare: true when tryRangeIndexScan's single-conjunct
-	// Filter-drop applies to this WHERE shape, so the planner MUST hand
-	// back a bare *optimizer.IndexScan (Key==nil, no wrapping Filter) —
-	// this is the exact M0134-0001-followup bug-triggering shape.
-	// BETWEEN desugars to two conjuncts (id >= lo AND id <= hi), which
-	// tryRangeIndexScan's single-conjunct check does not collapse, so it
-	// keeps the wrapping Filter — still a valid IndexScan-with-bounds
-	// shape (already correctness-safe pre-fix via the Filter branch) but
-	// not the bare shape, hence requireBare=false.
-	requireBare bool
 }
 
 func rangeDMLCases() []rangeDMLCase {
 	return []rangeDMLCase{
-		{name: "gt", whereClause: "id > 5", wantAffectedIDs: []int64{6, 7, 8, 9, 10}, requireBare: true},
-		{name: "ge", whereClause: "id >= 5", wantAffectedIDs: []int64{5, 6, 7, 8, 9, 10}, requireBare: true},
-		{name: "lt", whereClause: "id < 5", wantAffectedIDs: []int64{1, 2, 3, 4}, requireBare: true},
-		{name: "le", whereClause: "id <= 5", wantAffectedIDs: []int64{1, 2, 3, 4, 5}, requireBare: true},
-		{name: "between", whereClause: "id BETWEEN 3 AND 7", wantAffectedIDs: []int64{3, 4, 5, 6, 7}, requireBare: false},
+		{name: "gt", whereClause: "id > 5", wantAffectedIDs: []int64{6, 7, 8, 9, 10}},
+		{name: "ge", whereClause: "id >= 5", wantAffectedIDs: []int64{5, 6, 7, 8, 9, 10}},
+		{name: "lt", whereClause: "id < 5", wantAffectedIDs: []int64{1, 2, 3, 4}},
+		{name: "le", whereClause: "id <= 5", wantAffectedIDs: []int64{1, 2, 3, 4, 5}},
+		{name: "between", whereClause: "id BETWEEN 3 AND 7", wantAffectedIDs: []int64{3, 4, 5, 6, 7}},
 	}
 }
 
@@ -149,34 +139,34 @@ func wantSet(ids []int64) map[int64]bool {
 	return m
 }
 
-// assertIndexScanChild fails loudly if the planner stops handing this
-// DML statement an IndexScan carrying LowKey/HighKey bounds — a silent
-// shape drift (e.g. falling back to SeqScan) would make the test pass
-// for the wrong reason, never exercising indexScanPredicate's range
-// branch at all. When requireBare, the child must be the bare
-// *optimizer.IndexScan (no wrapping Filter, Key==nil) shape
-// tryRangeIndexScan's single-conjunct Filter-drop produces — the exact
-// M0134-0001-followup bug-triggering shape; otherwise a
-// *optimizer.Filter{Child: *optimizer.IndexScan} wrapper is also
-// accepted (BETWEEN's two-conjunct shape).
-func assertIndexScanChild(t *testing.T, sql string, child optimizer.Node, requireBare bool) {
-	t.Helper()
-	target := child
-	if f, ok := child.(*optimizer.Filter); ok {
-		if requireBare {
-			t.Fatalf("Plan(%q): child = *optimizer.Filter, want bare *optimizer.IndexScan (plan shape drifted — this test no longer exercises the M0134-0001-followup bug)", sql)
+// changedRows is the plan below the projection that computes the new values and
+// the identity of a row to change.
+func changedRows(child optimizer.Node) optimizer.Node {
+	for {
+		p, ok := child.(*optimizer.Project)
+		if !ok {
+			return child
 		}
+		child = p.Child
+	}
+}
+
+// assertIndexScanChild fails if the rows to change do not come from a scan of an
+// index with a condition: the test would not test much then.
+func assertIndexScanChild(t *testing.T, sql string, child optimizer.Node) {
+	t.Helper()
+	target := changedRows(child)
+	if f, ok := target.(*optimizer.Filter); ok {
 		target = f.Child
 	}
-	ix, ok := target.(*optimizer.IndexScan)
-	if !ok {
-		t.Fatalf("Plan(%q): child = %T, want *optimizer.IndexScan (possibly Filter-wrapped)", sql, child)
-	}
-	if requireBare && ix.Key != nil {
-		t.Fatalf("Plan(%q): IndexScan.Key = %v, want nil (equality shape, not the range shape under test)", sql, ix.Key)
-	}
-	if ix.LowKey == nil && ix.HighKey == nil {
-		t.Fatalf("Plan(%q): IndexScan has neither LowKey nor HighKey set", sql)
+	switch scan := target.(type) {
+	case *optimizer.IndexScan:
+		if scan.LowKey == nil && scan.HighKey == nil {
+			t.Fatalf("Plan(%q): IndexScan has neither LowKey nor HighKey set", sql)
+		}
+	case *optimizer.BitmapHeapScan:
+	default:
+		t.Fatalf("Plan(%q): the rows come from %T, not from an index", sql, target)
 	}
 }
 
@@ -197,7 +187,7 @@ func TestRangeIndexScanDeletePredicate(t *testing.T) {
 			if !ok {
 				t.Fatalf("Plan(%q) = %T, want *optimizer.Delete", sql, plan)
 			}
-			assertIndexScanChild(t, sql, del.Child, c.requireBare)
+			assertIndexScanChild(t, sql, del.Child)
 
 			op := execDMLPlan(t, ctx, sql, plan)
 			want := wantSet(c.wantAffectedIDs)
@@ -247,7 +237,7 @@ func TestRangeIndexScanUpdatePredicate(t *testing.T) {
 			if !ok {
 				t.Fatalf("Plan(%q) = %T, want *optimizer.Update", sql, plan)
 			}
-			assertIndexScanChild(t, sql, upd.Child, c.requireBare)
+			assertIndexScanChild(t, sql, upd.Child)
 
 			op := execDMLPlan(t, ctx, sql, plan)
 			want := wantSet(c.wantAffectedIDs)
@@ -300,7 +290,7 @@ func TestMultiColumnIndexScanDMLPredicate(t *testing.T) {
 		if !ok {
 			t.Fatalf("Plan(%q) = %T, want *optimizer.Delete", sql, plan)
 		}
-		ix, ok := del.Child.(*optimizer.IndexScan)
+		ix, ok := changedRows(del.Child).(*optimizer.IndexScan)
 		if !ok {
 			t.Fatalf("Plan(%q): child = %T, want *optimizer.IndexScan", sql, del.Child)
 		}

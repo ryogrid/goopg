@@ -176,6 +176,17 @@ ALTER SERVER s1 OPTIONS (ADD fdw_startup_cost '1')
 SELECT count(*) FROM t1 x, t2 y
 \plan SELECT id, count(*) FROM t1 GROUP BY id ORDER BY id LIMIT 2
 SELECT id, count(*) FROM t1 GROUP BY id ORDER BY id LIMIT 2
+# DISTINCT over an expression that the server computes
+\plan SELECT DISTINCT sum(id) / 1000 AS s FROM t1 GROUP BY a ORDER BY 1
+SELECT DISTINCT sum(id) / 1000 AS s FROM t1 GROUP BY a ORDER BY 1
+\plan SELECT DISTINCT sum(id) + 1, a FROM t1 GROUP BY a HAVING count(*) > 0 ORDER BY 2 DESC, 1
+SELECT DISTINCT sum(id) + 1, a FROM t1 GROUP BY a HAVING count(*) > 0 ORDER BY 2 DESC, 1
+\plan SELECT DISTINCT ON (a % 3) a % 3, sum(id) + 1 AS s, a FROM t1 GROUP BY a ORDER BY a % 3, sum(id) DESC
+SELECT DISTINCT ON (a % 3) a % 3, sum(id) + 1 AS s, a FROM t1 GROUP BY a ORDER BY a % 3, sum(id) DESC
+\plan SELECT DISTINCT a + 1, (SELECT 5) + count(*) FROM t1 GROUP BY a ORDER BY 1 LIMIT 3
+SELECT DISTINCT a + 1, (SELECT 5) + count(*) FROM t1 GROUP BY a ORDER BY 1 LIMIT 3
+\plan SELECT DISTINCT a, a - a, random() < 2 FROM t1 GROUP BY a ORDER BY a
+SELECT DISTINCT a, a - a, random() < 2 FROM t1 GROUP BY a ORDER BY a
 # remote estimates
 ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
 \plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2

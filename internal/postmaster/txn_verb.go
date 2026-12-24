@@ -351,6 +351,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			// Promote the current auto-commit transaction to explicit.
 			*autoCommitPtr = false
 			connTx.setAbortXact(nil)
+			commandIDs := ctx.CommandIDs()
 			connTx.Begin(ctx.Tx)
 			// connTx.Begin lazily creates the BasicSession; when BEGIN is the
 			// first statement of a multi-statement simple-query message the
@@ -360,6 +361,10 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			// the now-live session for the remainder of the batch. M0118-0009.
 			if sess := connTx.Session(); sess != nil {
 				ctx.Session = sess
+				// The rest of the message and the next ones go on counting where
+				// the statements before BEGIN stopped.
+				sess.SetCommandIDs(commandIDs)
+				ctx.UseCommandIDs(sess)
 				for _, e := range priorDDLCreates {
 					sess.RecordDDLCreate(e)
 				}
@@ -457,27 +462,6 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 						Fields: ssiFields,
 					}}
 				}
-			}
-			// M0118-0008: apply DROP INDEX removals deferred to COMMIT (the
-			// simple-query path bypasses execCommit). Must run BEFORE
-			// TxnMgr.Commit so the drop WAL precedes the commit record.
-			if sess := connTx.Session(); sess != nil {
-				executor.ApplyPendingIndexDrops(ctx, sess)
-				// M0118-0008: register ATTACH PARTITION deferred to COMMIT (the
-				// simple-query path bypasses execCommit).
-				executor.ApplyPendingPartitionAttaches(ctx, sess)
-				// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT
-				// (the simple-query path bypasses execCommit).
-				if err := executor.ApplyPendingInheritanceChanges(ctx, sess); err != nil {
-					s.abortFailedCommit(ctx, connTx)
-					return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
-				}
-				// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals
-				// deferred to COMMIT (the simple-query path bypasses execCommit).
-				executor.ApplyPendingTableDrops(ctx, sess)
-				// M0118-0009 (`stats`): apply DROP FUNCTION removals deferred to
-				// COMMIT (the simple-query path bypasses execCommit).
-				executor.ApplyDeferredRoutineDrops(ctx, sess)
 			}
 			if err := ctx.CommitTransaction(explicitTx); err != nil {
 				s.abortFailedCommit(ctx, connTx)
