@@ -13389,7 +13389,13 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 		if err != nil {
 			return nil, false, nil
 		}
-		if _, isParam := rk.(*ParamRef); !isSAOPProbeElement(rk) || isParam && ix.Quantified && !ix.SplicedArray {
+		if runtimeArrayOperand(&InExpr{Quantified: ix.Quantified, SplicedArray: ix.SplicedArray, List: []Expr{rk}}) && len(ix.List) == 1 {
+			if keys, ok = saopArrayKey(catalog.Column{Type: col.Type}, rk); !ok {
+				return nil, false, nil
+			}
+			break
+		}
+		if !isSAOPProbeElement(rk) {
 			return nil, false, nil
 		}
 		if _, isStr := rk.(*StringConst); isStr {
