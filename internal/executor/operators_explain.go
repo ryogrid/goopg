@@ -2156,7 +2156,12 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 	keyExpr := p.GroupExprs[gi]
 	if p.Mode == optimizer.AggModeFinal {
 		if partial := partialAggregateBelow(p.Child); finalizeGroupPairs(p, partial, gi) {
-			return aggGroupKeyText(partial, gi, reg, qualify)
+			s := aggGroupKeyText(partial, gi, reg, qualify)
+			_, column := partial.GroupExprs[gi].(*optimizer.ColumnRef)
+			if !column && keyChildPassesThrough(p.Child) && !keyChildPassesThrough(partial.Child) {
+				s = forceParen(s) // the Partial computes it
+			}
+			return s
 		}
 	}
 	if _, ok := keyExpr.(*optimizer.ColumnRef); ok {
@@ -2214,6 +2219,8 @@ func partialAggregateBelow(n optimizer.Node) *optimizer.Aggregate {
 			n = x.Child
 		case *optimizer.IncrementalSort:
 			n = x.Child
+		case *optimizer.SetOp: // the partitions, grouped partially
+			n = x.Left
 		default:
 			return nil
 		}
@@ -3374,7 +3381,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 		})
 		if attachedFilter != nil {
-			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + wrapParen(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + parenUnlessCall(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
 		}
 	case *optimizer.NestedLoopIndexJoin:
 		// The NLI's residual predicate (conjuncts the index probe does not
@@ -4702,18 +4709,25 @@ func isLiteralOneTimeFilterConst(e optimizer.Expr) bool {
 	return false
 }
 
-// wrapParen wraps s in parentheses unless it already is parenthesised.
 // qualText renders a plan qual as show_qual prints it: a bare column (a
-// boolean Var qual, `Filter: a`) carries no parentheses; any other
-// expression is wrapped (wrapParen). M0148-0001c3a5 (d).
+// boolean Var qual, `Filter: a`), a function call, a CASE and a cast carry no
+// parentheses; any other expression is wrapped (wrapParen). M0148-0001c3a5 (d).
 func qualText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	switch e.(type) {
-	case *optimizer.ColumnRef, *optimizer.CaseExpr:
+	case *optimizer.ColumnRef, *optimizer.CaseExpr, *optimizer.CastExpr:
 		return formatExprQual(e, reg, qualify)
 	}
-	return wrapParen(formatExprQual(e, reg, qualify))
+	return parenUnlessCall(formatExprQual(e, reg, qualify))
 }
 
+func parenUnlessCall(text string) string {
+	if i := strings.IndexByte(text, '('); i > 0 && !strings.ContainsAny(text[:i], " :") && parenBalancedInside(text[i:]) {
+		return text // a function call
+	}
+	return wrapParen(text)
+}
+
+// wrapParen wraps s in parentheses unless it already is parenthesised.
 func wrapParen(s string) string {
 	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
 		// Heuristic: avoid double-wrap when the whole expression
@@ -9544,11 +9558,13 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 	if len(p.PartitionwiseParents) == 1 {
 		rtid = p.PartitionwiseParents[0].RTID
 	}
-	if rtid == 0 || p.SubpartitionMerge {
+	joined := len(p.PartitionwiseParents) > 1
+	if rtid == 0 && !joined || p.SubpartitionMerge {
 		return nil, false
 	}
 	name := ""
-	if nm := reg.names(); nm != nil {
+	nm := reg.names()
+	if nm != nil {
 		name = nm.bySource[rtid]
 	}
 	full := make([]string, 0, len(p.MergeKeys))
@@ -9556,6 +9572,14 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 		col, ok := k.Expr.(*optimizer.ColumnRef)
 		if !ok {
 			return nil, false
+		}
+		if joined { // each column is one of a parent
+			s := nm.resolvedColumn(p, col.Index, false)
+			if s == "" {
+				return nil, false
+			}
+			full = append(full, s+sortOrderSuffix(k))
+			continue
 		}
 		s := col.Name
 		if qualify && name != "" {
