@@ -158,6 +158,9 @@ statements at 79d9d5008, 232 on wave 3, 223 with the work on types. In this orde
 4. Later: rights (P14-59, P14-60, P14-79, P16-34 to P16-36, P16-21), autovacuum (P14-67),
    TOAST (P14-66), rules (P14-72, P16-26), standby (P14-73), DDL cost (P14-74), and all else.
 
+Data that is loaded now can be made again: no upgrade notes, recovery tools or code for
+data directories of older versions (P14-22 and the like come last).
+
 ## Wave 1 — damaged data, wrong rows
 
 - [x] P15-0 First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
