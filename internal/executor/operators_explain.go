@@ -9818,6 +9818,9 @@ func scanTargetRef(rel, ref string) string {
 	if rel == "" || strings.EqualFold(rel, ref) {
 		return ref
 	}
+	if strings.HasSuffix(rel, "."+ref) { // VERBOSE shows the schema too
+		return rel
+	}
 	return rel + " " + ref
 }
 

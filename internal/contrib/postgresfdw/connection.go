@@ -1,10 +1,12 @@
 package postgresfdw
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -103,7 +105,8 @@ type connCache struct {
 	xact *executor.XactCallbacks
 	im   *catalog.InMemory
 
-	entries           []*connEntry // in order of creation
+	entries           []*connEntry // in the order of hash_seq_search
+	maxBucket         uint32       // of the hash table that ConnectionHash is
 	cursorNumber      uint32
 	prepStmtNumber    uint32
 	xactGotConnection bool   // the callbacks have something to do
@@ -215,12 +218,7 @@ func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepS
 	cc.xactGotConnection = true
 	cc.processInvalidations()
 
-	i := slices.IndexFunc(cc.entries, func(e *connEntry) bool { return e.umid == user.OID })
-	if i < 0 {
-		i = len(cc.entries)
-		cc.entries = append(cc.entries, &connEntry{umid: user.OID})
-	}
-	e := cc.entries[i]
+	e := cc.enterEntry(user.OID)
 
 	if err := cc.rejectIncompleteXactStateChange(e); err != nil {
 		return nil, err
@@ -259,6 +257,51 @@ func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepS
 	}
 	e.havePrepStmt = e.havePrepStmt || willPrepStmt
 	return e.conn, nil
+}
+
+// enterEntry finds or makes the entry of a user mapping. The entries are kept in
+// the order in which PostgreSQL walks through its hash table (dynahash.c), since
+// that is the order of the remote COMMITs: which servers have committed when one
+// of them fails is visible to users.
+func (cc *connCache) enterEntry(umid uint32) *connEntry {
+	cc.maxBucket = max(cc.maxBucket, 7) // made for 8 entries
+	if len(cc.entries) > int(cc.maxBucket) {
+		cc.maxBucket++ // expand_table; also when the entry exists
+	}
+	i := slices.IndexFunc(cc.entries, func(e *connEntry) bool { return e.umid == umid })
+	var e *connEntry
+	if i < 0 {
+		e = &connEntry{umid: umid}
+		cc.entries = append(cc.entries, e)
+	} else {
+		e = cc.entries[i]
+	}
+	// A bucket is a list in order of creation, and a split keeps that order.
+	slices.SortStableFunc(cc.entries, func(a, b *connEntry) int {
+		return cmp.Compare(hashBucket(a.umid, cc.maxBucket), hashBucket(b.umid, cc.maxBucket))
+	})
+	return e
+}
+
+// hashBucket is calc_bucket for a key hashed with hash_bytes_uint32.
+func hashBucket(key, maxBucket uint32) uint32 {
+	a := uint32(0x9e3779b9) + 4 + 3923095
+	b, c := a, a
+	a += key
+	rot := bits.RotateLeft32
+	c = (c ^ b) - rot(b, 14)
+	a = (a ^ c) - rot(c, 11)
+	b = (b ^ a) - rot(a, 25)
+	c = (c ^ b) - rot(b, 16)
+	a = (a ^ c) - rot(c, 4)
+	b = (b ^ a) - rot(a, 14)
+	c = (c ^ b) - rot(b, 24)
+
+	highMask := uint32(1)<<bits.Len32(maxBucket) - 1
+	if bucket := c & highMask; bucket <= maxBucket {
+		return bucket
+	}
+	return c & (highMask >> 1)
 }
 
 func (cc *connCache) makeNewConnection(ctx *executor.Context, e *connEntry, user *optimizer.UserMapping) error {
