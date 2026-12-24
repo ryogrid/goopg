@@ -384,15 +384,9 @@ func groupedLeafDistinctFor(leaf Node, innerRel int, pairs []joinKeyPair) bool {
 			equated = next
 			n = x.Child
 		case *Aggregate:
-			if x.GroupingSets != nil || x.Mode == AggModePartial {
-				return false
-			}
-			for i := range x.GroupExprs {
-				if !equated[i] {
-					return false
-				}
-			}
-			return prunedGroupKeysEquated(x, equated)
+			return groupsEquated(x, equated)
+		case *SetOp:
+			return x.grouping != nil && groupsEquated(x.grouping, equated)
 		case *Distinct:
 			for i := range x.Output() {
 				if !equated[i] {
@@ -407,6 +401,18 @@ func groupedLeafDistinctFor(leaf Node, innerRel int, pairs []joinKeyPair) bool {
 		}
 	}
 	return false
+}
+
+func groupsEquated(agg *Aggregate, equated map[int]bool) bool {
+	if agg.GroupingSets != nil || agg.Mode == AggModePartial {
+		return false
+	}
+	for i := range agg.GroupExprs {
+		if !equated[i] {
+			return false
+		}
+	}
+	return prunedGroupKeysEquated(agg, equated)
 }
 
 // foreignGroupsEquated is the test of an Aggregate for a grouping that a foreign

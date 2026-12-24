@@ -458,11 +458,10 @@ func TestCTEBodyPushEndToEndDeclinesAggOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	scan := cipFindCTEScan(plan)
-	if scan == nil {
-		t.Fatalf("no CTE reference in plan:\n%s", plan)
+	if findFilterOnAgg(plan) == nil {
+		t.Errorf("the condition is not in HAVING:\n%s", plan)
 	}
-	if lf := cipBodyLeafFilters(scan.Child); len(lf) != 0 {
+	if lf := cipBodyLeafFilters(plan); len(lf) != 0 {
 		t.Errorf("aggregate-output qual crossed below the aggregate (%d body Filter(s)):\n%s", len(lf), plan)
 	}
 }

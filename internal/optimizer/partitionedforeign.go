@@ -92,6 +92,7 @@ func (s *searchCtx) joinForeignMembers(m, m1, m2 *relMember, clauses []*restrict
 	back := map[Expr]Expr{}
 	move := func(ri, original *restrictInfo) bool {
 		cp := *ri
+		cp.normSelecValid = false
 		s.joinClauseSelectivity(&cp) // with the statistics of the partitions
 		for _, e := range []*Expr{&cp.clause, &cp.leftKey, &cp.rightKey} {
 			if *e == nil {

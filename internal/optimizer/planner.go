@@ -3608,6 +3608,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if orderSort != nil {
 		stampSortInputTarget(orderSort, out)
 	}
+	if agg != nil {
+		noteGrouping(out, agg.node)
+	}
 	if minmax != nil && legacyDisplayCostOf(minmax).TotalCost <= legacyDisplayCostOf(out).TotalCost {
 		out = minmax
 	}

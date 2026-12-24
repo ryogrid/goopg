@@ -4053,6 +4053,7 @@ type SetOp struct {
 	// pulledUp says of each side that it is a member of the appendrel without a
 	// query level of its own.
 	pulledUp [2]bool
+	grouping *Aggregate // see noteGrouping
 	// ordered says that the rows of the members one after the other are in an
 	// order that the plan relies on, so that no member can run ahead.
 	ordered bool
