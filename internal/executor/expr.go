@@ -10337,6 +10337,13 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemBP[i] = declaredBpcharTypmod(e)
 			itemLit[i] = isBareStringLit(e)
 		}
+		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
+			clear(itemLit)
+		} else if len(x.SplicedCasts) > 0 {
+			for i := range itemBP {
+				itemBP[i] = 1
+			}
+		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
 		lit := isBareStringLit(x.List[0])
@@ -10346,6 +10353,16 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 	}
 	return values, itemBP, itemLit, nil
+}
+
+// splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
+// literals alone is a text[], whatever it is compared with.
+func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
+	if len(x.SplicedCasts) > 0 {
+		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
+		return bpcharCatalogType(catalog.Type{Name: name})
+	}
+	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
 // collectInValues returns the inner set for `IN (...)`. When
@@ -11658,6 +11675,11 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		if len(n.Type.Args) > 0 {
 			typmod = n.Type.Args[0]
 		}
+	case *optimizer.ParamRef:
+		if n.Type.IsArray {
+			return 0
+		}
+		name = n.Type.Name
 	case *optimizer.CastExpr:
 		name = n.TargetType
 		typmod = n.Typmod
@@ -14903,7 +14925,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// change is trimmed on disk and still needs the pad. Contrast
 			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
 			// deliberately different. M0119-0006 (65th slice).
-			if tm := declaredBpcharTypmod(x.Args[0]); tm > 0 {
+			_, isParam := x.Args[0].(*optimizer.ParamRef) // of any length
+			if tm := declaredBpcharTypmod(x.Args[0]); tm > 0 && !isParam {
 				t := catalog.Type{Name: "char", Args: []int64{tm}}
 				return Datum{Kind: KindInt, Int: int64(len(catalog.PadBpchar(t, s.StringValue())))}, nil
 			}
@@ -17451,7 +17474,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e2 != nil {
 				return Datum{}, e2
 			}
-			l, r := comparisonOperandsAsBpchar(parser.OpEq, a, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
+			if a.IsNull() || b.IsNull() {
+				return a, nil
+			}
+			ca := a
+			if to, at, bt := optimizer.MixedOperandType(x.Args[0], x.Args[1]); to != "" {
+				if ca, e1 = evalCastTyped(a, to, at, x.Pos(), ctx); e1 != nil {
+					return Datum{}, e1
+				}
+				if b, e2 = evalCastTyped(b, to, bt, x.Pos(), ctx); e2 != nil {
+					return Datum{}, e2
+				}
+			}
+			l, r := comparisonOperandsAsBpchar(parser.OpEq, ca, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
 				isBareStringLit(x.Args[0]), isBareStringLit(x.Args[1]))
 			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
 			if err != nil {
@@ -20644,6 +20679,10 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			}
 			v = result
 		}
+	}
+	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
+		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
+		return NewStringDatum(text), err
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if err != nil {

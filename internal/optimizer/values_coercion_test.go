@@ -95,21 +95,21 @@ func TestCoerceTimestampOperands(t *testing.T) {
 		}
 		return ""
 	}
-	if _, r := coerceTimestampOperands(col("timestamptz"), lit()); typeOf(r) != "timestamptz" {
+	if _, r := coerceComparisonOperands(col("timestamptz"), lit()); typeOf(r) != "timestamptz" {
 		t.Errorf("right literal: %T", r)
 	}
-	if l, _ := coerceTimestampOperands(lit(), col("timestamp with time zone")); typeOf(l) != "timestamptz" {
+	if l, _ := coerceComparisonOperands(lit(), col("timestamp with time zone")); typeOf(l) != "timestamptz" {
 		t.Errorf("left literal: %T", l)
 	}
-	if _, r := coerceTimestampOperands(col("timestamp"), lit()); typeOf(r) != "timestamp" {
+	if _, r := coerceComparisonOperands(col("timestamp"), lit()); typeOf(r) != "timestamp" {
 		t.Errorf("timestamp column: %T", r)
 	}
-	if _, r := coerceTimestampOperands(col("date"), lit()); typeOf(r) != "" {
+	if _, r := coerceComparisonOperands(col("date"), lit()); typeOf(r) != "" {
 		t.Errorf("date column must keep the literal: %T", r)
 	}
 	left := &RowExpr{Elems: []Expr{col("timestamptz"), col("int4")}, Types: make([]catalog.Type, 2)}
 	right := &RowExpr{Elems: []Expr{lit(), lit()}, Types: make([]catalog.Type, 2)}
-	coerceTimestampOperands(left, right)
+	coerceComparisonOperands(left, right)
 	if typeOf(right.Elems[0]) != "timestamptz" || typeOf(right.Elems[1]) != "" {
 		t.Errorf("row elements: %T, %T", right.Elems[0], right.Elems[1])
 	}

@@ -215,7 +215,9 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	switch strings.ToLower(fc.Name) {
 	case "nullif":
 		if len(fc.Args) == 2 {
-			l, r := coerceTimestampOperands(fc.Args[0], fc.Args[1])
+			// The result has the type of the first argument, so the executor
+			// casts for the comparison only.
+			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
 			l, r = coerceDatetimeArrayOperands(l, r)
 			fc.Args[0], fc.Args[1] = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
 		}
@@ -432,17 +434,22 @@ func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
-// coerceTimestampOperands types a bare literal opposite a timestamp or timestamptz.
-func coerceTimestampOperands(l, r Expr) (Expr, Expr) {
+// coerceComparisonOperands types a bare literal opposite a timestamp or timestamptz, and
+// casts operands of two types that have to be compared in one.
+func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
 	if lr, ok := RowConstructor(l); ok {
 		if rr, ok := RowConstructor(r); ok && len(lr.Elems) == len(rr.Elems) {
 			for i := range lr.Elems {
-				lr.Elems[i], rr.Elems[i] = coerceTimestampOperands(lr.Elems[i], rr.Elems[i])
+				lr.Elems[i], rr.Elems[i] = coerceComparisonOperands(lr.Elems[i], rr.Elems[i])
 				lr.Types[i], rr.Types[i] = exprType(lr.Elems[i]), exprType(rr.Elems[i])
 			}
 		}
 		return l, r
 	}
+	return coerceMixedOperands(typedTimestampLiterals(l, r))
+}
+
+func typedTimestampLiterals(l, r Expr) (Expr, Expr) {
 	if t := timestampLiteralType(l); t != "" {
 		return l, typedTimestampLiteral(r, t)
 	}

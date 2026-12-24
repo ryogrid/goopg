@@ -340,6 +340,13 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [x] P15-36 `timestamptz` compared with `timestamp` or `date` ignored the time zone of the session
+- [x] P15-37 float4 compared with float8 or a numeric constant was equal where PostgreSQL's is not
+- [x] P15-38 A bpchar parameter with trailing blanks found nothing
+- [ ] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
+- [ ] P15-40 NULLIF of an array and a literal does not find equal arrays written differently
+- [x] P16-72 An index condition with a value outside the type of the column failed (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 found 7
+- [x] P16-74 DISTINCT, UNION, EXCEPT, IN and NULLIF compared the texts of values: 'v1.10' and 'v1.1' were one row, the intervals '1 day' and '24:00' two
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
