@@ -640,7 +640,7 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
-Two more gave wrong rows whenever a statement had a certain form:
+Three more gave wrong rows whenever a statement had a certain form:
 
 - `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
   the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
@@ -648,6 +648,9 @@ Two more gave wrong rows whenever a statement had a certain form:
 - A list of column aliases that uses the name of another column of the table, as in
   `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
   an `UPDATE` through a view of this form could change the wrong column.
+- `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
+  ignored, and the values went into the first columns of the table in their order. With
+  `ON CONFLICT` the wrong row could be updated, or a new one inserted.
 
 Look for such statements in applications and views, and check what they have written.
 
