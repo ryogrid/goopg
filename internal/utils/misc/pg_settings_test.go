@@ -145,10 +145,15 @@ func TestPGSettingsSessionValues(t *testing.T) {
 	check("DateStyle", 16, "f")
 }
 
-// TestPGSettingsOwnerHeldBoot: enable_partitionwise_join boots on in goopg
-// (owner-held) but pg_settings keeps showing PostgreSQL's off until a SET.
-func TestPGSettingsOwnerHeldBoot(t *testing.T) {
+// TestPGSettingsPartitionwiseOff: the partitionwise parameters are off, as in
+// PostgreSQL, and pg_settings shows what the session has.
+func TestPGSettingsPartitionwiseOff(t *testing.T) {
 	sess := NewSessionRegistry(BuildDefaultRegistry())
+	for _, name := range []string{"enable_partitionwise_join", "enable_partitionwise_aggregate"} {
+		if _, v, _ := sess.Get(name); v != "off" {
+			t.Fatalf("%s = %q", name, v)
+		}
+	}
 	by := pgSettingsByName(sess.PGSettingsRows(testNull))
 	if r := by["enable_partitionwise_join"]; r[1] != "off" || r[12] != "off" || r[13] != "off" {
 		t.Fatalf("boot row %v", r)
