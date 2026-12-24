@@ -347,6 +347,7 @@ func (g *pruneGen) boolArg(i int, v bool) partition.Arg {
 
 // isKey reports whether e is column i of the key.
 func (g *pruneGen) isKey(e Expr, i int) bool {
+	e = BelowComparedCast(e)
 	if at := g.key.Cols[i].AttNum; at >= 0 {
 		c, ok := e.(*ColumnRef)
 		return ok && c.Index == at
@@ -484,6 +485,7 @@ func (g *pruneGen) matchComparison(left, right Expr, op partition.Cmp, ne bool, 
 		}
 		arg, op = left, commuted(op)
 	}
+	arg = BelowComparedCast(arg)
 	if lcoll == "" {
 		lcoll = rcoll
 	}
@@ -604,6 +606,12 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 		if _, _, _, ok := pruneArgType(g.key, i, e); !ok {
 			// The list has another type than the key.
 			return pruneMatchResult{kind: pruneNoMatch}
+		}
+		if t := commonTypeCanonical(g.key.Cols[i].Type.Name); t == "float4" && BelowComparedCast(x.Operand) == x.Operand {
+			// The numbers of the list have been converted to float4.
+			if from := scalarTypeName(e); from != "" && from != t {
+				e = &CastExpr{pos: e.Pos(), Operand: e, TargetType: t, SourceType: from}
+			}
 		}
 		var c Expr = &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e}
 		switch {

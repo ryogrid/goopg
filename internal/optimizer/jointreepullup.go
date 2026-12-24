@@ -2088,7 +2088,8 @@ func anyLinkQuals(in *InExpr, targets []Expr) ([]Expr, string, bool) {
 		if !ok {
 			return nil, "any-operand-not-outer-columns", false
 		}
-		links[i] = &BinaryOp{Op: op, Left: outer, Right: targets[i]}
+		l, r := coerceMixedOperands(outer, targets[i])
+		links[i] = &BinaryOp{Op: op, Left: l, Right: r}
 	}
 	return links, "", true
 }

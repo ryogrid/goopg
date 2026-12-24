@@ -88,7 +88,7 @@ func indexableJoinClausesFor(relids RelSet, clauses []*restrictInfo) []paramInde
 		default:
 			continue
 		}
-		col, isCol := innerKey.(*ColumnRef)
+		col, _, isCol := comparedColumn(innerKey)
 		if !isCol || col.Name == "" || outerKey == nil || outerRels == 0 {
 			continue
 		}

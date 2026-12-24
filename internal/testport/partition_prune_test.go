@@ -196,3 +196,6 @@ func TestPort_PartitionConstraintExclusion(t *testing.T) {
 		}
 	}
 }
+
+// TestPort_PartitionPruned: a table with one partition is pruned like others.
+func TestPort_PartitionPruned(t *testing.T) { runCompareScript(t, "partition_pruned") }

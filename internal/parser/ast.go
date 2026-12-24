@@ -1946,7 +1946,7 @@ type PartitionByClause struct {
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int
+	pos    int // of a HASH bound
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -1963,6 +1963,9 @@ type PartitionOfClause struct {
 	// the CreateTableStmt.
 	ColumnOptions []ColumnDef
 }
+
+// Pos is the position of a HASH bound.
+func (c *PartitionOfClause) Pos() int { return c.pos }
 
 // PartitionCheckConstraint is one CHECK constraint. M0097-0023.
 type PartitionCheckConstraint struct {
