@@ -720,9 +720,9 @@ func hasForeignTarget(n Node) bool {
 	case *Insert:
 		return x.Foreign != nil
 	case *Update:
-		return x.Foreign != nil || x.Tree != nil
+		return x.Foreign != nil || x.Tree != nil && x.Tree.foreign
 	case *Delete:
-		return x.Foreign != nil || x.Tree != nil
+		return x.Foreign != nil || x.Tree != nil && x.Tree.foreign
 	}
 	return false
 }
