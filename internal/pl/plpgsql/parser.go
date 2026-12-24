@@ -42,6 +42,11 @@ func Parse(src string) (*Block, error) {
 		}
 		return nil, &SyntaxError{Pos: 0, Message: err.Error()}
 	}
+	for i := range toks { // isPLVarNameToken knows them by their source
+		if toks[i].Kind == parser.TokenQuotedIdent {
+			toks[i].Kind = parser.TokenIdent
+		}
+	}
 	p := &bodyParser{src: src, tokens: toks}
 	return p.parseTopBlock()
 }
@@ -309,6 +314,8 @@ Loop:
 func (p *bodyParser) parseStmt() (Stmt, error) {
 	t := p.cur()
 	switch {
+	case p.isQuoted(t):
+		return p.parseAssign()
 	// A keyword-named variable being assigned (`exists := ...`, and the
 	// PL/pgSQL unreserved keywords: `return := return + 1`). pl_scanner.c
 	// turns a declared name into T_DATUM and, for an unreserved keyword,
@@ -921,6 +928,12 @@ var plReservedKeywords = map[string]bool{
 	"to": true, "using": true, "when": true, "while": true,
 }
 
+// isQuoted reports whether tok is a quoted name, which is never a keyword.
+func (p *bodyParser) isQuoted(tok parser.Token) bool {
+	return tok.Kind == parser.TokenIdent && tok.Pos >= 0 && tok.Pos < len(p.src) &&
+		(p.src[tok.Pos] == '"' || strings.HasPrefix(p.src[tok.Pos:], `U&"`) || strings.HasPrefix(p.src[tok.Pos:], `u&"`))
+}
+
 // isPLVarNameToken reports whether tok can name a PL/pgSQL variable
 // (decl_varname): a quoted identifier, or any unquoted word that is not
 // PL/pgSQL-reserved. goopg's SQL lexer leaves some reserved PL/pgSQL words
@@ -929,10 +942,7 @@ func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
 	if tok.Kind != parser.TokenIdent && tok.Kind != parser.TokenKeyword {
 		return false
 	}
-	if tok.Kind == parser.TokenIdent && tok.Pos >= 0 && tok.Pos < len(p.src) && p.src[tok.Pos] == '"' {
-		return true
-	}
-	return !plReservedKeywords[strings.ToLower(tok.Value)]
+	return p.isQuoted(tok) || !plReservedKeywords[strings.ToLower(tok.Value)]
 }
 
 // parseDeclaration parses a single `varname type [ DEFAULT expr |
@@ -1028,7 +1038,7 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 // supported in v0). M0096-0012; NEW-write path added M0100-0005p.
 func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, error) {
 	pos := nameTok.Pos
-	prefix := strings.ToLower(nameTok.Value)
+	prefix := nameTok.Value
 	// Consume the '.' then the field identifier.
 	p.advance() // '.'
 	if p.cur().Kind != parser.TokenIdent {
@@ -1064,7 +1074,7 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, err
 		if !p.acceptSymbol(";") {
 			return nil, p.errAtCur("expected ';' to terminate assignment")
 		}
-		return &AssignStmt{pos: pos, Target: "_" + prefix + "_" + strings.ToLower(field), Value: expr}, nil
+		return &AssignStmt{pos: pos, Target: "_" + prefix + "_" + field, Value: expr}, nil
 	}
 	// Composite type field assignment: varName.fieldName := expr
 	// Emit as AssignStmt with target "varname\x00fieldname" so the runtime
@@ -1078,7 +1088,7 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, err
 		if !p.acceptSymbol(";") {
 			return nil, p.errAtCur("expected ';' to terminate assignment")
 		}
-		return &AssignStmt{pos: pos, Target: prefix + "\x00" + strings.ToLower(field), Value: expr}, nil
+		return &AssignStmt{pos: pos, Target: prefix + "\x00" + field, Value: expr}, nil
 	}
 	// Unrelated dotted refs / non-assign expressions: swallow to ';' and
 	// emit the noop sentinel — preserves the M0096-0012 behaviour.
@@ -1096,10 +1106,11 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, err
 func (p *bodyParser) parseArraySubscriptAssign(nameTok parser.Token) (*ArraySubscriptAssignStmt, error) {
 	pos := nameTok.Pos
 	p.advance() // consume '['
-	subscriptToks, err := p.scanToMatchingBracket()
-	if err != nil {
+	start := p.cur().Pos
+	if err := p.scanToMatchingBracket(); err != nil {
 		return nil, err
 	}
+	subscript := strings.TrimSpace(p.src[start:p.cur().Pos])
 	p.advance() // consume ']'
 	isAssign := false
 	if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
@@ -1118,27 +1129,26 @@ func (p *bodyParser) parseArraySubscriptAssign(nameTok parser.Token) (*ArraySubs
 	if !p.acceptSymbol(";") {
 		return nil, p.errAtCur("expected ';' to terminate array subscript assignment")
 	}
-	subscriptExpr, perr := parseExprFromTokens(subscriptToks)
+	subscriptExpr, perr := parser.ParseExpr(subscript)
 	if perr != nil {
 		return nil, p.errAt(pos, "invalid array subscript: %v", perr)
 	}
 	return &ArraySubscriptAssignStmt{
 		pos:       pos,
-		VarName:   strings.ToLower(nameTok.Value),
+		VarName:   nameTok.Value,
 		Subscript: subscriptExpr,
 		Value:     valueExpr,
 	}, nil
 }
 
 // scanToMatchingBracket scans tokens until the matching ']' (handling nesting).
-// Returns tokens between '[' and ']' exclusive; caller has already consumed '['.
-func (p *bodyParser) scanToMatchingBracket() ([]parser.Token, error) {
-	var toks []parser.Token
+// It stops at that ']'; the caller has already consumed '['.
+func (p *bodyParser) scanToMatchingBracket() error {
 	depth := 1
 	for {
 		t := p.cur()
 		if t.Kind == parser.TokenEOF {
-			return nil, p.errAtCur("unexpected EOF inside array subscript")
+			return p.errAtCur("unexpected EOF inside array subscript")
 		}
 		if t.Kind == parser.TokenSymbol {
 			if t.Value == "[" {
@@ -1146,28 +1156,12 @@ func (p *bodyParser) scanToMatchingBracket() ([]parser.Token, error) {
 			} else if t.Value == "]" {
 				depth--
 				if depth == 0 {
-					return toks, nil
+					return nil
 				}
 			}
 		}
-		toks = append(toks, t)
 		p.advance()
 	}
-}
-
-// parseExprFromTokens parses a single SQL expression from a token slice.
-// Reconstructs the source text from tokens and delegates to parser.ParseExpr.
-func parseExprFromTokens(toks []parser.Token) (parser.Expr, error) {
-	if len(toks) == 0 {
-		return nil, fmt.Errorf("empty subscript")
-	}
-	// Reconstruct the source from token values and parse as a SQL expression.
-	src := ""
-	for _, t := range toks {
-		src += t.Value + " "
-	}
-	src = strings.TrimSpace(src)
-	return parser.ParseExpr(src)
 }
 
 // parseSQLStmt captures an embedded SQL statement (INSERT / UPDATE / DELETE /
@@ -1500,7 +1494,9 @@ func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
 	endPos := startPos
 	consume := func() {
 		t := p.advance()
-		endPos = t.Pos + len(t.Value)
+		if endPos = t.Pos + len(t.Value); p.isQuoted(t) {
+			endPos = t.Pos + len(strings.TrimRight(p.src[t.Pos:min(p.cur().Pos, len(p.src))], " \t\r\n"))
+		}
 	}
 	consume() // first ident
 	// Handle `varname%TYPE` — consume and use text as stand-in type.

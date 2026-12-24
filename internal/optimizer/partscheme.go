@@ -75,7 +75,7 @@ func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves, all []*c
 			continue
 		}
 		for j, c := range parent.Columns {
-			if strings.EqualFold(c.Name, k) {
+			if c.Name == k {
 				keyPos[i] = j
 				break
 			}

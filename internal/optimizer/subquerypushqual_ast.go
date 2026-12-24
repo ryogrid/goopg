@@ -3,7 +3,6 @@ package optimizer
 import (
 	"reflect"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -140,7 +139,7 @@ func pushWhereQualsIntoGroupedItems(s *parser.SelectStmt, cat catalog.Catalog) *
 		ap, aok := resolvePushQualColumn(e.a, items)
 		bp, bok := resolvePushQualColumn(e.b, items)
 		e.apos, e.bpos, e.ok = ap, bp, aok && bok
-		e.acol, e.bcol = strings.ToLower(e.a.Column), strings.ToLower(e.b.Column)
+		e.acol, e.bcol = e.a.Column, e.b.Column
 	}
 
 	var keep []parser.Expr
@@ -265,7 +264,7 @@ func pushGroupedItemConjunct(c parser.Expr, items []*pushQualItem, eqs []pushQua
 	seen := map[string]bool{pushQualKey(start, col.Column): true}
 	for i := 0; i < len(members); i++ {
 		m := members[i]
-		mcol := strings.ToLower(m.col.Column)
+		mcol := m.col.Column
 		for ei, e := range eqs {
 			var other *parser.ColumnRef
 			var opos int
@@ -333,7 +332,7 @@ func pushGroupedItemConjunct(c parser.Expr, items []*pushQualItem, eqs []pushQua
 }
 
 func pushQualKey(pos int, col string) string {
-	return strconv.Itoa(pos) + "\x00" + strings.ToLower(col)
+	return strconv.Itoa(pos) + "\x00" + col
 }
 
 func newPushQualItem(rv parser.RangeVar, chain, pos int, nullable bool, cat catalog.Catalog) *pushQualItem {
@@ -351,10 +350,10 @@ func newPushQualItem(rv parser.RangeVar, chain, pos int, nullable bool, cat cata
 	case rv.TableFunc != nil || rv.Name == "":
 	default:
 		if rv.Schema == "" {
-			if e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; e != nil {
+			if e := plannedCTEsOf(cat)[rv.Name]; e != nil {
 				x.names = map[string]int{}
 				for _, c := range e.schema {
-					x.names[strings.ToLower(c.Name)]++
+					x.names[c.Name]++
 				}
 				x.namesOK = true
 				// inline_cte's single reference, or (M0146-0007f) every
@@ -373,7 +372,7 @@ func newPushQualItem(rv parser.RangeVar, chain, pos int, nullable bool, cat cata
 			if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok && tbl != nil {
 				x.names = map[string]int{}
 				for _, c := range tbl.Columns {
-					x.names[strings.ToLower(c.Name)]++
+					x.names[c.Name]++
 				}
 				x.namesOK = true
 			}
@@ -421,18 +420,18 @@ func targetOutputNames(b *parser.SelectStmt) (map[string]int, bool) {
 
 func targetOutputName(t parser.ResTarget) (string, bool) {
 	if t.Alias != "" {
-		return strings.ToLower(t.Alias), true
+		return t.Alias, true
 	}
 	switch e := t.Expr.(type) {
 	case *parser.ColumnRef:
 		if e.Column == "" || e.Column == "*" {
 			return "", false
 		}
-		return strings.ToLower(e.Column), true
+		return e.Column, true
 	case *parser.StarExpr:
 		return "", false
 	case *parser.FuncCall:
-		return strings.ToLower(e.Name.Name), true
+		return e.Name.Name, true
 	}
 	return "?column?", true
 }
@@ -442,11 +441,11 @@ func resolvePushQualColumn(cr *parser.ColumnRef, items []*pushQualItem) (int, bo
 	if cr == nil || cr.Schema != "" || cr.Column == "" || cr.Column == "*" {
 		return 0, false
 	}
-	name := strings.ToLower(cr.Column)
+	name := cr.Column
 	found := -1
 	for i, x := range items {
 		if cr.Table != "" {
-			if !strings.EqualFold(x.alias, cr.Table) {
+			if x.alias != cr.Table {
 				continue
 			}
 			if found >= 0 || !x.namesOK || x.names[name] != 1 {
@@ -480,7 +479,7 @@ func groupedBodyColumn(x *pushQualItem, cr *parser.ColumnRef) (parser.Expr, bool
 	if x.body == nil {
 		return nil, false
 	}
-	name := strings.ToLower(cr.Column)
+	name := cr.Column
 	idx := -1
 	for i, t := range x.body.Targets {
 		n, ok := targetOutputName(t)
@@ -518,7 +517,7 @@ func groupedBodyColumn(x *pushQualItem, cr *parser.ColumnRef) (parser.Expr, bool
 
 func sameColumnRef(a, b *parser.ColumnRef) bool {
 	return a != nil && b != nil && a.Schema == b.Schema &&
-		strings.EqualFold(a.Table, b.Table) && strings.EqualFold(a.Column, b.Column)
+		a.Table == b.Table && a.Column == b.Column
 }
 
 // columnEquality reports `a = b` over two column references.

@@ -132,15 +132,12 @@ var seqRegistry sync.Map // map[string]*seqState
 
 // seqKey normalises a sequence name and dbOid to a registry key.
 func seqKey(name string, dbOid uint32) string {
-	return fmt.Sprintf("%d:%s", dbOid, foldSeqName(name))
+	return fmt.Sprintf("%d:%s", dbOid, localSeqName(name))
 }
 
-// foldSeqName lowers the name of a sequence, but not of its schema. The schema
-// public is left out.
-func foldSeqName(name string) string {
-	name = strings.TrimPrefix(strings.TrimSpace(name), "public.")
-	i := strings.Index(name, ".") + 1
-	return name[:i] + strings.ToLower(name[i:])
+// localSeqName is the name of a sequence without the schema public.
+func localSeqName(name string) string {
+	return strings.TrimPrefix(strings.TrimSpace(name), "public.")
 }
 
 // resolveSeqDBOid returns the target dbOid for a seqRegistry entry point: the
@@ -159,7 +156,7 @@ func resolveSeqDBOid(dbOid []uint32) uint32 {
 // Called by CREATE SEQUENCE and by SERIAL column initialisation.
 func RegisterSequence(name string, start, increment, min, max int64, cycle bool, dbOid ...uint32) {
 	oid := resolveSeqDBOid(dbOid)
-	schema, bare := splitSeqName(foldSeqName(name))
+	schema, bare := splitSeqName(localSeqName(name))
 	s := &seqState{
 		start:     start,
 		increment: increment,
@@ -265,7 +262,7 @@ func RenameSequence(oldName, newName string, dbOid ...uint32) bool {
 	}
 	s := v.(*seqState)
 	s.mu.Lock()
-	schema, bare := splitSeqName(foldSeqName(newName))
+	schema, bare := splitSeqName(localSeqName(newName))
 	s.schema = schema
 	s.seqName = bare
 	s.mu.Unlock()

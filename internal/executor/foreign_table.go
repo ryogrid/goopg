@@ -246,7 +246,7 @@ func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error
 		c := &child.Columns[i]
 		named := func(t *catalog.Table) bool {
 			return slices.ContainsFunc(t.NotNullConstraints, func(n catalog.NamedNotNullConstraint) bool {
-				return strings.EqualFold(n.ColName, p.Name) && !(t == parent && n.NoInherit)
+				return n.ColName == p.Name && !(t == parent && n.NoInherit)
 			})
 		}
 		if named(parent) && !c.NotNull && !named(child) {

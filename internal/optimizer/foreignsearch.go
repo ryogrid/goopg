@@ -4,7 +4,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -294,7 +293,7 @@ func conditionsAboveLeaves(root Node) checkedColumns {
 	note := func(e Expr) {
 		walkForeignExpr(e, func(x Expr) {
 			if cr, ok := x.(*ColumnRef); ok {
-				out[foreignRefPos{strings.ToLower(cr.Name), cr.Pos()}] = true
+				out[foreignRefPos{cr.Name, cr.Pos()}] = true
 			}
 		})
 	}
@@ -314,7 +313,7 @@ func conditionsAboveLeaves(root Node) checkedColumns {
 func (c checkedColumns) checks(e Expr) bool {
 	found := false
 	walkForeignExpr(e, func(x Expr) {
-		if cr, ok := x.(*ColumnRef); ok && c[foreignRefPos{strings.ToLower(cr.Name), cr.Pos()}] {
+		if cr, ok := x.(*ColumnRef); ok && c[foreignRefPos{cr.Name, cr.Pos()}] {
 			found = true
 		}
 	})
@@ -378,7 +377,6 @@ func (r *foreignRefs) add(qual, col string) {
 	if r.cols == nil {
 		r.cols = map[string]map[string]bool{}
 	}
-	qual, col = strings.ToLower(qual), strings.ToLower(col)
 	if r.cols[col] == nil {
 		r.cols[col] = map[string]bool{}
 	}
@@ -398,7 +396,7 @@ func (r *foreignRefs) collect(v reflect.Value, nested bool) (sublink bool) {
 		switch x := v.Interface().(type) {
 		case *parser.ColumnRef:
 			r.add(x.Table, x.Column)
-			r.at = append(r.at, foreignRefPos{strings.ToLower(x.Column), x.Pos()})
+			r.at = append(r.at, foreignRefPos{x.Column, x.Pos()})
 			return false
 		case *parser.StarExpr:
 			if x.Table != "" || !nested {
@@ -517,7 +515,7 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 		// A subquery can read another pulled-up one.
 		for range pulled {
 			for _, r := range pulled {
-				alias := strings.ToLower(r.alias)
+				alias := r.alias
 				whole := refs.whole[""] || refs.whole[alias] || refs.cols[alias][""]
 				for _, ref := range refs.seq {
 					if ref.col == foreignRowRef && (ref.qual == "" || ref.qual == alias) || ref.qual == "" && ref.col == alias {
@@ -525,7 +523,7 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					}
 				}
 				for i, name := range r.names {
-					by := refs.cols[strings.ToLower(name)]
+					by := refs.cols[name]
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
@@ -574,7 +572,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		return qual == "" || qual == alias || qual == key || anyName
 	}
 	reads := func(r *foreignRefs, i int) bool {
-		for q := range r.cols[strings.ToLower(scan.schema[i].Name)] {
+		for q := range r.cols[scan.schema[i].Name] {
 			if mine(q) {
 				return true
 			}
@@ -633,14 +631,14 @@ func (n *ForeignScan) nameInQuery() string {
 	case n.member && n.parentName != "":
 		return n.parentName
 	case n.Alias != "":
-		return strings.ToLower(n.Alias)
+		return n.Alias
 	}
-	return strings.ToLower(n.Table.Name)
+	return n.Table.Name
 }
 
 func schemaHasColumn(s Schema, name string) bool {
 	for _, c := range s {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			return true
 		}
 	}

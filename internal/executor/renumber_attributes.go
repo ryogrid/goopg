@@ -3,7 +3,6 @@ package executor
 import (
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -90,7 +89,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 	}
 	moved := func(columns []string) bool {
 		return slices.ContainsFunc(tbl.Columns[drop:], func(c catalog.Column) bool {
-			return slices.ContainsFunc(columns, func(name string) bool { return strings.EqualFold(name, c.Name) })
+			return slices.ContainsFunc(columns, func(name string) bool { return name == c.Name })
 		})
 	}
 	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {

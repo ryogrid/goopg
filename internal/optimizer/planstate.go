@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -128,7 +127,7 @@ func (l lockScope) passTo(name string) inheritedLock {
 	for _, lc := range l.clauses {
 		covers := len(lc.Targets) == 0
 		for _, t := range lc.Targets {
-			covers = covers || strings.EqualFold(t, name)
+			covers = covers || t == name
 		}
 		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best.strength) {
 			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}

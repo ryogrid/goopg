@@ -996,7 +996,7 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 			if child.Columns[i].Dropped {
 				continue
 			}
-			if strings.EqualFold(child.Columns[i].Name, pc.Name) {
+			if child.Columns[i].Name == pc.Name {
 				cc = &child.Columns[i]
 				break
 			}
@@ -1167,7 +1167,7 @@ func (o *seqScanOp) extractGinSearchKeys(colName string) ([]string, bool) {
 	}
 	// `col @> array[...]`: Left is the gin column, Right is the constant array.
 	lc, lok := bin.Left.(*optimizer.ColumnRef)
-	if !lok || !strings.EqualFold(lc.Name, colName) {
+	if !lok || lc.Name != colName {
 		return nil, false
 	}
 	d, err := evalExpr(bin.Right, nil, o.ctx)
@@ -3281,12 +3281,12 @@ func remapRowForPartition(parentCols, childCols []catalog.Column, row Row) Row {
 	byName := make(map[string]Datum, len(parentCols))
 	for i, c := range parentCols {
 		if i < len(row) {
-			byName[strings.ToLower(c.Name)] = row[i]
+			byName[c.Name] = row[i]
 		}
 	}
 	out := make(Row, len(childCols))
 	for i, c := range childCols {
-		if v, ok := byName[strings.ToLower(c.Name)]; ok {
+		if v, ok := byName[c.Name]; ok {
 			out[i] = v
 		} else {
 			out[i] = NullDatum
@@ -3303,7 +3303,7 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 		return false
 	}
 	for i := range parentCols {
-		if !strings.EqualFold(parentCols[i].Name, childCols[i].Name) {
+		if parentCols[i].Name != childCols[i].Name {
 			return false
 		}
 	}
@@ -3369,7 +3369,7 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 	switch x := expr.(type) {
 	case *parser.ColumnRef:
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, x.Column) {
+			if col.Name == x.Column {
 				if i < len(row) {
 					return row[i], nil
 				}
@@ -4666,7 +4666,7 @@ func (o *updateOp) childFKsToRecheck() []catalog.ForeignKey {
 		for _, fc := range fk.Columns {
 			idx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, fc) {
+				if col.Name == fc {
 					idx = i
 					break
 				}
@@ -5708,7 +5708,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		var col *catalog.Column
 		var colOrd int
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				col = &cols[i]
 				colOrd = i
 				break
@@ -5861,7 +5861,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			var col *catalog.Column
 			var colOrd int
 			for j := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[j].Name, colName) {
+				if tbl.Columns[j].Name == colName {
 					col = &tbl.Columns[j]
 					colOrd = j
 					break
@@ -5914,7 +5914,7 @@ func rowHasNullKeyColumn(idx *catalog.Index, cols []catalog.Column, row Row) boo
 			continue
 		}
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				if row[i].IsNull() {
 					return true
 				}
@@ -5940,7 +5940,7 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 		ord := -1
 		var col *catalog.Column
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				ord = i
 				col = &cols[i]
 				break
@@ -5984,7 +5984,7 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := "null"
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, idxCol) && i < len(row) {
+			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
 					val = detailValueText(ctx, col.Type, row[i])
 				}
@@ -6047,7 +6047,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 		var candVal Datum
 		foundCand := false
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				candVal = row[i]
 				foundCand = true
 				break
@@ -6074,7 +6074,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 // and *catalog.Column (case-insensitive), or (-1, nil) if absent.
 func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return j, &tbl.Columns[j]
 		}
 	}
@@ -6709,11 +6709,11 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 func buildInheritColMap(parentCols, childCols []catalog.Column) []int {
 	childByName := make(map[string]int, len(childCols))
 	for i, c := range childCols {
-		childByName[strings.ToLower(c.Name)] = i
+		childByName[c.Name] = i
 	}
 	m := make([]int, len(parentCols))
 	for i, pc := range parentCols {
-		if ci, ok := childByName[strings.ToLower(pc.Name)]; ok {
+		if ci, ok := childByName[pc.Name]; ok {
 			m[i] = ci
 		} else {
 			m[i] = -1
@@ -6742,11 +6742,11 @@ func remapChildRowToParent(childRow Row, colMap []int) Row {
 func remapParentRowToChild(parentRow Row, childRaw Row, parentCols, childCols []catalog.Column) Row {
 	parentByName := make(map[string]int, len(parentCols))
 	for i, pc := range parentCols {
-		parentByName[strings.ToLower(pc.Name)] = i
+		parentByName[pc.Name] = i
 	}
 	out := make(Row, len(childCols))
 	for ci, cc := range childCols {
-		if pi, ok := parentByName[strings.ToLower(cc.Name)]; ok {
+		if pi, ok := parentByName[cc.Name]; ok {
 			out[ci] = parentRow[pi]
 		} else if ci < len(childRaw) {
 			out[ci] = childRaw[ci]

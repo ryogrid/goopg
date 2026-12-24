@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -49,7 +48,7 @@ func (n *ctidNeed) wants(ref string) bool {
 	if n == nil {
 		return false
 	}
-	return n.all || n.quals[strings.ToLower(ref)]
+	return n.all || n.quals[ref]
 }
 
 // statementCtidNeed decides the ctid columns of s's FROM clause. nil means
@@ -97,7 +96,7 @@ func collectCtidRefs(v reflect.Value, col string, header bool, n *ctidNeed, dept
 					if n.quals == nil {
 						n.quals = map[string]bool{}
 					}
-					n.quals[strings.ToLower(cr.Table)] = true
+					n.quals[cr.Table] = true
 				}
 			}
 			return

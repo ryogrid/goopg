@@ -3463,7 +3463,7 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 			// unconditional so the conflict check still runs. M0134-0005k.
 			alreadyRealCol := false
 			for _, existing := range stmt.Columns {
-				if existing.Type.Name != "" && strings.EqualFold(existing.Name, col.Name) {
+				if existing.Type.Name != "" && existing.Name == col.Name {
 					alreadyRealCol = true
 					break
 				}
@@ -10204,7 +10204,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 				if p.cur().Kind != TokenIdent {
 					break
 				}
-				fname := strings.ToLower(p.advance().Value)
+				fname := p.advance().Value
 				// Collect type tokens until a TOP-LEVEL ',' (next field) or ')'
 				// (end of field list). Track paren depth so a typmod like
 				// numeric(10,2) or varchar(8) — whose inner ',' / ')' would

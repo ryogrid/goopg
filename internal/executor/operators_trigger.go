@@ -267,11 +267,11 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			// PG also exposes ctid / xmin / … of OLD (and of NEW in an
 			// AFTER trigger), which goopg's rows do not carry; such a
 			// reference is left unbound and fails to plan (ledgered).
-			if strings.EqualFold(r.Column, "tableoid") {
+			if r.Column == "tableoid" {
 				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}), true
 			}
 			for i, col := range tbl.Columns {
-				if !col.Dropped && strings.EqualFold(col.Name, r.Column) {
+				if !col.Dropped && col.Name == r.Column {
 					d := NullDatum
 					if i < len(row) {
 						d = row[i]

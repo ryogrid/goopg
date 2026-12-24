@@ -9,7 +9,6 @@ package executor
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -115,7 +114,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 func markTableClusterIndex(ctx *Context, tbl *catalog.Table, idxName string, pos int) error {
 	var chosen *catalog.Index
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(idx.Name, idxName) {
+		if idx.Name == idxName {
 			chosen = idx
 			break
 		}

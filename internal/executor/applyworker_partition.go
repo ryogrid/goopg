@@ -14,7 +14,6 @@ package executor
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -223,7 +222,7 @@ func remapParentFlagsToChild(flags []bool, parent, child []catalog.Column) []boo
 	out := make([]bool, len(child))
 	for ci, cc := range child {
 		for pi, pc := range parent {
-			if pi < len(flags) && strings.EqualFold(pc.Name, cc.Name) {
+			if pi < len(flags) && pc.Name == cc.Name {
 				out[ci] = flags[pi]
 				break
 			}

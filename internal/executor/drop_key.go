@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -29,7 +28,7 @@ func foreignKeyIndex(ctx *Context, fk *catalog.ForeignKey, ref *catalog.Table) *
 			continue
 		}
 		if !slices.ContainsFunc(fk.RefColumns, func(c string) bool {
-			return !slices.ContainsFunc(idx.Columns, func(k string) bool { return strings.EqualFold(k, c) })
+			return !slices.ContainsFunc(idx.Columns, func(k string) bool { return k == c })
 		}) {
 			return idx
 		}
@@ -122,19 +121,19 @@ func groupsByKey(q *parser.SelectStmt, cat catalog.Catalog, dbOid uint32, tbl *c
 			continue
 		}
 		of := func(c *parser.ColumnRef) bool {
-			return tableColumnIndex(tbl, c.Column) >= 0 && (c.Table == "" || strings.EqualFold(c.Table, cmp.Or(rv.Alias, rv.Name)))
+			return tableColumnIndex(tbl, c.Column) >= 0 && (c.Table == "" || c.Table == cmp.Or(rv.Alias, rv.Name))
 		}
 		grouped := map[string]bool{}
 		for _, e := range q.GroupBy {
 			if c, ok := e.(*parser.ColumnRef); ok && of(c) {
-				grouped[strings.ToLower(c.Column)] = true
+				grouped[c.Column] = true
 			}
 		}
-		if slices.ContainsFunc(key.Columns, func(c string) bool { return !grouped[strings.ToLower(c)] }) {
+		if slices.ContainsFunc(key.Columns, func(c string) bool { return !grouped[c] }) {
 			continue
 		}
 		reads := false
-		visit := func(c *parser.ColumnRef) { reads = reads || of(c) && !grouped[strings.ToLower(c.Column)] }
+		visit := func(c *parser.ColumnRef) { reads = reads || of(c) && !grouped[c.Column] }
 		for _, t := range q.Targets {
 			if _, star := t.Expr.(*parser.StarExpr); star {
 				return true
@@ -177,7 +176,7 @@ func (o *ddlOp) dropSequenceDependents(seq *catalog.Table, behavior parser.DropB
 // setColumnDefault is ATExecColumnDefault; def is nil for DROP DEFAULT.
 func (o *ddlOp) setColumnDefault(tbl *catalog.Table, column string, def parser.Expr, recurse bool) error {
 	at := tableColumnIndex(tbl, column)
-	if at < 0 && isSystemColumn(strings.ToLower(column)) {
+	if at < 0 && isSystemColumn(column) {
 		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot alter system column \"%s\"", column)}
 	}
 	if at < 0 || tbl.Columns[at].Dropped {
@@ -233,7 +232,7 @@ func (d *foreignDDL) keysToColumn(o *ddlOp, tbl *catalog.Table, at int) (out []*
 		if on := foreignKeyIndex(d.ctx, &ref.FK, tbl); len(names) == 0 && on != nil {
 			names = on.Columns
 		}
-		if slices.ContainsFunc(names, func(c string) bool { return strings.EqualFold(c, column) }) {
+		if slices.ContainsFunc(names, func(c string) bool { return c == column }) {
 			out = append(out, d.dropForeignKeyObject(o, ref))
 		}
 	}

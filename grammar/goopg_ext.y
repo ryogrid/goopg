@@ -2528,7 +2528,7 @@ type_field_list:
    parseCreateType's inner scan does. */
 type_field:
 		ColId col_type_name opt_field_collate
-			{ $$ = NewTypeField(lowerIdent($1), rawTypeSpan(yylex, $<p>2), $3) }
+			{ $$ = NewTypeField($1, rawTypeSpan(yylex, $<p>2), $3) }
 
 opt_field_collate:
 		/* empty */          { $$ = "" }
@@ -3464,11 +3464,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", lowerIdent($3), rawTypeSpan(yylex, $<p>4), $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", lowerIdent($4), "", "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", "", $3) }
 	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", lowerIdent($3), rawTypeSpan(yylex, $<p>6), $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $7, false) }
 
 /* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
    and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal

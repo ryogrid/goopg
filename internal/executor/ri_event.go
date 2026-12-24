@@ -103,7 +103,7 @@ func partitionForeignKeys(ctx *Context, owner, stored *catalog.Table, fks []cata
 		var own []fkCheck
 		for _, fk := range t.ForeignKeys {
 			if !slices.ContainsFunc(fks, func(o catalog.ForeignKey) bool {
-				return o.RefOID == fk.RefOID && strings.EqualFold(o.RefTable, fk.RefTable) && slices.EqualFunc(o.Columns, fk.Columns, strings.EqualFold) &&
+				return o.RefOID == fk.RefOID && o.RefTable == fk.RefTable && slices.Equal(o.Columns, fk.Columns) &&
 					o.NotEnforced == fk.NotEnforced && o.Deferrable == fk.Deferrable && o.InitiallyDeferred == fk.InitiallyDeferred
 			}) {
 				own = append(own, fkCheck{table: t, fk: fk})
@@ -148,7 +148,7 @@ func parentForeignKeys(ctx *Context, tbl *catalog.Table) []catalog.ForeignKey {
 
 func hasForeignKeyLike(fks []catalog.ForeignKey, like catalog.ForeignKey) bool {
 	return slices.ContainsFunc(fks, func(fk catalog.ForeignKey) bool {
-		return fk.RefOID == like.RefOID && strings.EqualFold(fk.RefTable, like.RefTable) && slices.EqualFunc(fk.Columns, like.Columns, strings.EqualFold)
+		return fk.RefOID == like.RefOID && fk.RefTable == like.RefTable && slices.Equal(fk.Columns, like.Columns)
 	})
 }
 

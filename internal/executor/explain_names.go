@@ -735,27 +735,27 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Table.Name), true
+		return p.Table.Name, true
 	case *optimizer.SeqScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexOnlyScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.CTEScan:
 		if p.Alias != "" {
@@ -772,7 +772,7 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.SetOp:
 		// An appendrel's parent RTE (Append/MergeAppend apprelids, which

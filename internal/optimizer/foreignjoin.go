@@ -3,7 +3,6 @@ package optimizer
 import (
 	"math/bits"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -395,10 +394,10 @@ func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
 	for _, q := range quals {
 		walkForeignExpr(q, func(e Expr) {
 			if x, ok := e.(*ColumnRef); ok {
-				covered[foreignRefPos{strings.ToLower(x.Name), x.Pos()}] = true
+				covered[foreignRefPos{x.Name, x.Pos()}] = true
 			}
 			if x, ok := e.(*OuterColumnRef); ok {
-				covered[foreignRefPos{strings.ToLower(x.Name), x.Pos()}] = true
+				covered[foreignRefPos{x.Name, x.Pos()}] = true
 			}
 		})
 	}
@@ -414,7 +413,7 @@ func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
 		names := map[string]bool{}
 		walkForeignExpr(q, func(e Expr) {
 			if cr, ok := e.(*ColumnRef); ok {
-				names[strings.ToLower(cr.Name)] = true
+				names[cr.Name] = true
 			}
 		})
 		for i := range n.conjuncts {
@@ -569,7 +568,7 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 		return 0, true
 	}
 	alias := rel.nameInQuery()
-	name, key := strings.ToLower(rel.schema[col].Name), rel.needKey
+	name, key := rel.schema[col].Name, rel.needKey
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {
 			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias) {

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -635,7 +634,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 
 func tableColumnIndex(tbl *catalog.Table, name string) int {
 	for i, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			return i
 		}
 	}

@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -110,7 +109,7 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.Drop
 // besides the indexes. A CHECK left behind would refuse every row.
 func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 	ctx := o.ctx
-	is := func(c string) bool { return strings.EqualFold(c, column) }
+	is := func(c string) bool { return c == column }
 	checks, named, fks, notNull := tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints
 	recordCatalogUndo(ctx, func() {
 		tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints = checks, named, fks, notNull
@@ -201,12 +200,12 @@ func (o *ddlOp) dropOwnedSequenceRelation(seqName string) {
 // as a key, in INCLUDE, in an expression or in the predicate.
 func indexUsesColumn(idx *catalog.Index, column string) bool {
 	for _, c := range idx.Columns {
-		if strings.EqualFold(c, column) {
+		if c == column {
 			return true
 		}
 	}
 	for _, c := range idx.IncludeColumns {
-		if strings.EqualFold(c, column) {
+		if c == column {
 			return true
 		}
 	}
@@ -224,7 +223,7 @@ func indexUsesColumn(idx *catalog.Index, column string) bool {
 func exprUsesColumn(e parser.Expr, column string) bool {
 	used := false
 	optimizer.ParserColumnRefs(e, func(r *parser.ColumnRef) {
-		used = used || strings.EqualFold(r.Column, column)
+		used = used || r.Column == column
 	})
 	return used
 }

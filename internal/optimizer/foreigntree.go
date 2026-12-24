@@ -202,10 +202,10 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 	if all == nil {
 		return nil, nil, nil
 	}
-	base := strings.ToLower(in.target.Alias)
+	base := in.target.Alias
 	name := strings.ToLower(root.Name)
 	if len(in.chain) > 0 {
-		name = strings.ToLower(in.chain[0].Name)
+		name = in.chain[0].Name
 	}
 	if base == "" {
 		base = name
@@ -216,7 +216,7 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 	}
 	taken := func(alias string) bool {
 		return slices.ContainsFunc(in.from, func(rv parser.RangeVar) bool {
-			return strings.EqualFold(rv.Alias, alias) || rv.Alias == "" && strings.EqualFold(rv.Name, alias)
+			return rv.Alias == alias || rv.Alias == "" && rv.Name == alias
 		})
 	}
 	if pred != nil {
@@ -335,7 +335,7 @@ func memberColumn(leaf *catalog.Table, c catalog.Column) int {
 	if c.Dropped {
 		return -1
 	}
-	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && strings.EqualFold(l.Name, c.Name) })
+	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && l.Name == c.Name })
 }
 
 // MemberColumns maps root's columns to leaf's, -1 if there is none.

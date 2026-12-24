@@ -293,17 +293,17 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
-	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
+	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
 		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options}
 	if ch.alias == "" {
-		ch.alias = strings.ToLower(t.Table.Name)
+		ch.alias = t.Table.Name
 		if t.View != nil {
-			ch.alias = strings.ToLower(t.View.Name)
+			ch.alias = t.View.Name
 		}
 	}
 	ch.scanAlias = ch.alias
 	if t.View != nil {
-		ch.scanAlias = strings.ToLower(t.Table.Name)
+		ch.scanAlias = t.Table.Name
 	}
 	if m := in.member; m != nil {
 		ch.alias, ch.scanAlias = m.alias, m.scanAlias
@@ -413,10 +413,10 @@ func (ch *foreignChange) assigned() map[string]bool {
 	out := map[string]bool{}
 	for _, a := range ch.set {
 		if a.Column != "" && len(a.Columns) == 0 {
-			out[strings.ToLower(a.Column)] = true
+			out[a.Column] = true
 		}
 		for _, c := range a.Columns {
-			out[strings.ToLower(c)] = true
+			out[c] = true
 		}
 	}
 	return out
@@ -448,8 +448,8 @@ func (ch *foreignChange) readsTarget() bool {
 		if quals[ch.alias] {
 			return true
 		}
-		if quals[""] && (col == "ctid" || col == ch.alias || slices.ContainsFunc(table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, col) }) ||
-			slices.ContainsFunc(ch.viewCols, func(c viewColumn) bool { return strings.EqualFold(c.name, col) })) {
+		if quals[""] && (col == "ctid" || col == ch.alias || slices.ContainsFunc(table.Columns, func(c catalog.Column) bool { return c.Name == col }) ||
+			slices.ContainsFunc(ch.viewCols, func(c viewColumn) bool { return c.name == col })) {
 			return true
 		}
 	}
@@ -464,7 +464,7 @@ func (n *foreignNeed) renameColumns(ch *foreignChange, scan *ForeignScan, table 
 		written := refs.n
 		add := map[string]bool{}
 		for i, c := range ch.proxy.Columns {
-			by := refs.cols[strings.ToLower(c.Name)]
+			by := refs.cols[c.Name]
 			if c.Name != "" && (by[ch.alias] || by[""] || key != "" && by[key] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
 				add[table[i].Name] = true
 			}
@@ -578,7 +578,7 @@ func (t *ForeignTarget) setUpdatedColumns() error {
 	names := map[string]bool{}
 	stored := hasStoredGenerated(t.Table) // or upstream looks at none
 	for _, i := range t.SetColumns {
-		names[strings.ToLower(t.Table.Columns[i].Name)] = true
+		names[t.Table.Columns[i].Name] = true
 	}
 	for i, c := range t.Table.Columns {
 		updated := slices.Contains(t.SetColumns, i)

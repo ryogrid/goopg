@@ -322,7 +322,7 @@ func hasKeyExpr(list []Expr, e Expr) bool {
 		c, ok1 := k.(*ColumnRef)
 		d, ok2 := e.(*ColumnRef)
 		if ok1 && ok2 {
-			return c.SourceTableIdx == d.SourceTableIdx && strings.EqualFold(c.Name, d.Name)
+			return c.SourceTableIdx == d.SourceTableIdx && c.Name == d.Name
 		}
 		return ok1 == ok2 && exprEqual(k, e)
 	})

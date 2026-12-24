@@ -183,6 +183,9 @@ The pg_namespace heap has the true name.
 
 **As built (P14-3).** Schemas (kind 1) are exact. Sequences of serial and identity columns are found by the OID of table and column, not by name, which also covers their part of kind 5. Two types of the same name in two schemas are still one (kind 4).
 
+**As built (P14-12).** Columns, fields, constraints, indexes, triggers, aliases, CTEs, windows, cursors, enum labels, sequences and PL/pgSQL variables (kinds 2 and 3) are compared with `==`; there is no helper. `quotedNames` and `explainIdent` quote where PostgreSQL does.
+`TestNoCaseFoldingOfIdentifiers` finds the usual ways to fold such a name again. Names of types, functions, aggregates and roles still fold (kinds 4 and 5).
+
 **Risk.** A place that relied on folding because a *caller* builds a name in upper case (virtual catalogs, `"char"` types, information_schema, internal SQL). Therefore after each kind: the whole regress runner against the pinned results, not picked cases,
 and `rg` for the removed helper. A vet-style test `TestNoCaseFoldingOfIdentifiers` lists the remaining allowed files and fails for new ones.
 

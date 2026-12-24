@@ -8415,11 +8415,11 @@ func buildConstraintDefString(idx *catalog.Index) string {
 			if op == "" {
 				op = "="
 			}
-			pairs = append(pairs, col+" WITH "+op)
+			pairs = append(pairs, pgQuoteIdent(col)+" WITH "+op)
 		}
 		def := "EXCLUDE USING " + idx.Method + " (" + strings.Join(pairs, ", ") + ")"
 		if len(idx.IncludeColumns) > 0 {
-			def += " INCLUDE (" + strings.Join(idx.IncludeColumns, ", ") + ")"
+			def += " INCLUDE (" + quotedNames(idx.IncludeColumns) + ")"
 		}
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
@@ -8440,7 +8440,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		}
 		return def
 	}
-	keyCols := "(" + strings.Join(idx.Columns, ", ") + ")"
+	keyCols := "(" + quotedNames(idx.Columns) + ")"
 	var keyword string
 	if idx.Primary {
 		keyword = "PRIMARY KEY"
@@ -8457,7 +8457,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 	}
 	def += " " + keyCols
 	if len(idx.IncludeColumns) > 0 {
-		def += " INCLUDE (" + strings.Join(idx.IncludeColumns, ", ") + ")"
+		def += " INCLUDE (" + quotedNames(idx.IncludeColumns) + ")"
 	}
 	// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 	// deferrable constraint and additionally ` INITIALLY DEFERRED` when the
@@ -8510,12 +8510,12 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 	}
 	var refQualified string
 	if refSchema != "" && !RegObjectSchemaVisible(ctx, refSchema) {
-		refQualified = refSchema + "." + refName
+		refQualified = pgQuoteIdent(refSchema) + "." + pgQuoteIdent(refName)
 	} else {
-		refQualified = refName
+		refQualified = pgQuoteIdent(refName)
 	}
-	def := "FOREIGN KEY (" + strings.Join(fk.Columns, ", ") + ") REFERENCES " +
-		refQualified + "(" + strings.Join(refCols, ", ") + ")"
+	def := "FOREIGN KEY (" + quotedNames(fk.Columns) + ") REFERENCES " +
+		refQualified + "(" + quotedNames(refCols) + ")"
 	// MATCH FULL is emitted between the REFERENCES column list and the ON
 	// UPDATE/DELETE clauses, mirroring pg_get_constraintdef_worker
 	// (ruleutils.c). MATCH SIMPLE (the default, confmatchtype='s') and the
@@ -12376,7 +12376,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if !loVal.IsNull() {
 				loStr := loVal.StringValue()
 				for i, v := range vals {
-					if strings.EqualFold(v.Label, loStr) {
+					if v.Label == loStr {
 						vals = vals[i:]
 						break
 					}
@@ -12385,7 +12385,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if !hiVal.IsNull() {
 				hiStr := hiVal.StringValue()
 				for i, v := range vals {
-					if strings.EqualFold(v.Label, hiStr) {
+					if v.Label == hiStr {
 						vals = vals[:i+1]
 						break
 					}
@@ -13089,7 +13089,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 					if et, isEnum := im.LookupEnum(t); isEnum {
 						for _, ev := range et.Values {
-							if strings.EqualFold(ev.Label, v) {
+							if ev.Label == v {
 								return NewBoolDatum(true), nil
 							}
 						}
@@ -13849,6 +13849,21 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if nc.NotEnforced {
 						def += " NOT ENFORCED"
 					} else if nc.NotValid {
+						def += " NOT VALID"
+					}
+					return NewStringDatum(def), nil
+				}
+			}
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+				for _, nn := range tbl.NotNullConstraints {
+					if nn.OID == 0 || nn.OID != targetOID {
+						continue
+					}
+					def := "NOT NULL " + pgQuoteIdent(nn.ColName)
+					if nn.NoInherit {
+						def += " NO INHERIT"
+					}
+					if nn.NotValid {
 						def += " NOT VALID"
 					}
 					return NewStringDatum(def), nil
@@ -18535,7 +18550,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, pos int, ctx *Context) (Datum, error) {
 	var ctidTypeName string
 	for _, c := range viewTbl.Columns {
-		if strings.EqualFold(c.Name, "ctid") {
+		if c.Name == "ctid" {
 			ctidTypeName = strings.ToLower(c.Type.Name)
 			break
 		}
@@ -19972,6 +19987,15 @@ func pgQuoteLiteral(s string) string {
 	}
 	escaped := strings.ReplaceAll(s, `'`, `''`)
 	return `'` + escaped + `'`
+}
+
+// quotedNames is a list of quoted names (decompile_column_index_array).
+func quotedNames(names []string) string {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = pgQuoteIdent(n)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // pgQuoteIdent quotes a SQL identifier if necessary (uppercase, spaces, special chars). M0097-0003.

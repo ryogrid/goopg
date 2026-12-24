@@ -65,7 +65,7 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 	}
 	alias := rv.Alias
 	if alias == "" {
-		alias = strings.ToLower(tf.Name)
+		alias = tf.Name
 	}
 	aliases := rv.Columns
 	if tf.WithOrdinality && len(aliases) > 0 {

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -383,10 +382,10 @@ func (w *aggWalker) scopeHas(i int, c *parser.ColumnRef, wholeRow bool) bool {
 		if r.Table == nil {
 			return false
 		}
-		if catalog.HasSystemColumns(r.Table) && slices.Contains([]string{"ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"}, strings.ToLower(c.Column)) {
+		if catalog.HasSystemColumns(r.Table) && slices.Contains([]string{"ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"}, c.Column) {
 			return true
 		}
-		return slices.ContainsFunc(r.Table.Columns, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c.Column) })
+		return slices.ContainsFunc(r.Table.Columns, func(col catalog.Column) bool { return col.Name == c.Column })
 	})
 }
 
@@ -397,7 +396,7 @@ func hasUsingAlias(from []parser.FromExpr, name string) bool {
 		}
 		return slices.ContainsFunc(f.Joins, func(j parser.JoinExpr) bool {
 			inner, ok := j.Right.GroupedJoin()
-			return strings.EqualFold(j.UsingAlias, name) || ok && hasUsingAlias([]parser.FromExpr{inner}, name)
+			return j.UsingAlias == name || ok && hasUsingAlias([]parser.FromExpr{inner}, name)
 		})
 	})
 }
@@ -409,13 +408,13 @@ func rangeVarAnswersTo(rv parser.RangeVar, rel, schema string) bool {
 		return slices.ContainsFunc(rv.Subquery.From, func(in parser.RangeVar) bool { return rangeVarAnswersTo(in, rel, schema) })
 	}
 	if rv.Alias != "" {
-		return schema == "" && strings.EqualFold(rv.Alias, rel)
+		return schema == "" && rv.Alias == rel
 	}
 	name := rv.Name
 	if rv.TableFunc != nil && name == "" {
 		name = rv.TableFunc.Name
 	}
-	return strings.EqualFold(name, rel) && (schema == "" || rv.Schema == "" || rv.Schema == schema)
+	return name == rel && (schema == "" || rv.Schema == "" || rv.Schema == schema)
 }
 
 // aggLevel is check_agg_arguments: the level of a call, counted from the walk.
@@ -451,7 +450,7 @@ func (w *aggWalker) aggLevel(e parser.Expr) (int, error) {
 		}
 		for i := len(sub.scopes) - 1; i >= 0; i-- {
 			if with := sub.scopes[i].stmt.With; with != nil &&
-				slices.ContainsFunc(with.CTEs, func(c *parser.CommonTableExpr) bool { return strings.EqualFold(c.Name, rv.Name) }) {
+				slices.ContainsFunc(with.CTEs, func(c *parser.CommonTableExpr) bool { return c.Name == rv.Name }) {
 				if low(&minCTE, len(sub.scopes)-1-i-depth()) {
 					cte = rv.Name
 				}

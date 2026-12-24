@@ -410,7 +410,7 @@ func (l *ddlLocks) finalizes(act parser.AlterTableAction) *catalog.Table {
 
 func (l *ddlLocks) constraintIndex(t *catalog.Table, name string) *catalog.Index {
 	for _, idx := range l.o.ctx.Catalog.IndexesOnTable(t, l.dbOid) {
-		if (idx.IsConstraint || idx.Primary || idx.IsExclusion) && strings.EqualFold(idx.Name, name) {
+		if (idx.IsConstraint || idx.Primary || idx.IsExclusion) && idx.Name == name {
 			return idx
 		}
 	}
@@ -421,7 +421,7 @@ func (l *ddlLocks) constraintIndex(t *catalog.Table, name string) *catalog.Index
 // triggers there go too.
 func (l *ddlLocks) dropConstraint(t *catalog.Table, act parser.AlterTableAction) {
 	for i := range t.ForeignKeys {
-		if strings.EqualFold(t.ForeignKeys[i].Name, act.ConstraintName) {
+		if t.ForeignKeys[i].Name == act.ConstraintName {
 			ref := l.im.ReferencedTable(&t.ForeignKeys[i], l.dbOid)
 			l.tree(ref, ref != nil && ref.PartitionMethod != "", lmgr.AccessExclusiveLock)
 		}

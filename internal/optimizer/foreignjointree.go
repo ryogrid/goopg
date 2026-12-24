@@ -3,7 +3,6 @@ package optimizer
 import (
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -179,7 +178,7 @@ func moveToCoords(list []Expr, coords []int) ([]Expr, bool) {
 
 func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	for _, col := range n.Output() {
-		b.names = append(b.names, strings.ToLower(col.Name))
+		b.names = append(b.names, col.Name)
 	}
 	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
 		b.scans = append(b.scans, scan)

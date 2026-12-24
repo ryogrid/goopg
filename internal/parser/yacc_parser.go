@@ -22519,7 +22519,7 @@ yydefault:
 		yyDollar = yyS[yypt-3 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8218
 		{
-			yyVAL.tfld = NewTypeField(lowerIdent(yyDollar[1].str), rawTypeSpan(yylex, yyDollar[2].p), yyDollar[3].str)
+			yyVAL.tfld = NewTypeField(yyDollar[1].str, rawTypeSpan(yylex, yyDollar[2].p), yyDollar[3].str)
 		}
 	case 2528:
 		yyDollar = yyS[yypt-0 : yypt+1]
@@ -24626,19 +24626,19 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9154
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("add", lowerIdent(yyDollar[3].str), rawTypeSpan(yylex, yyDollar[4].p), yyDollar[5].str, false)
+			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[4].p), yyDollar[5].str, false)
 		}
 	case 2867:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9156
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("drop", lowerIdent(yyDollar[4].str), "", "", yyDollar[3].b)
+			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", "", yyDollar[3].b)
 		}
 	case 2868:
 		yyDollar = yyS[yypt-8 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9158
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("alter", lowerIdent(yyDollar[3].str), rawTypeSpan(yylex, yyDollar[6].p), yyDollar[7].str, false)
+			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[6].p), yyDollar[7].str, false)
 		}
 	case 2869:
 		yyDollar = yyS[yypt-1 : yypt+1]

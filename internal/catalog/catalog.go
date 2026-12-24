@@ -4498,7 +4498,7 @@ type TSTokenType struct {
 // token type; UserTSConfig stores the alias.
 func TSTokenTypeID(alias string) (int, bool) {
 	for _, tt := range DefaultParserTokenTypes {
-		if strings.EqualFold(tt.Alias, alias) {
+		if tt.Alias == alias {
 			return tt.TokID, true
 		}
 	}
@@ -8580,7 +8580,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			}
 			colOrd := 0
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, nc.ColName) {
+				if col.Name == nc.ColName {
 					colOrd = i + 1
 					break
 				}
@@ -8633,7 +8633,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 		}
 		colOrd := make(map[string]int, len(tbl.Columns))
 		for i, col := range tbl.Columns {
-			colOrd[strings.ToLower(col.Name)] = i + 1
+			colOrd[col.Name] = i + 1
 		}
 		for _, fk := range tbl.ForeignKeys {
 			if fk.Name == "" || fk.OID == 0 {
@@ -8655,17 +8655,17 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			if refTbl != nil {
 				confrelid = refTbl.OID
 				for i, col := range refTbl.Columns {
-					refColOrd[strings.ToLower(col.Name)] = i + 1
+					refColOrd[col.Name] = i + 1
 				}
 			}
 			var conkey, confkey []string
 			for _, cn := range fk.Columns {
-				if ord, ok := colOrd[strings.ToLower(cn)]; ok {
+				if ord, ok := colOrd[cn]; ok {
 					conkey = append(conkey, fmt.Sprintf("%d", ord))
 				}
 			}
 			for _, cn := range fk.RefColumns {
-				if ord, ok := refColOrd[strings.ToLower(cn)]; ok {
+				if ord, ok := refColOrd[cn]; ok {
 					confkey = append(confkey, fmt.Sprintf("%d", ord))
 				}
 			}
@@ -8675,7 +8675,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			// ` (col, …)` suffix only when this is non-null). DU-002 slice 311.
 			var confdelsetcols []string
 			for _, cn := range fk.OnDeleteSetCols {
-				if ord, ok := colOrd[strings.ToLower(cn)]; ok {
+				if ord, ok := colOrd[cn]; ok {
 					confdelsetcols = append(confdelsetcols, fmt.Sprintf("%d", ord))
 				}
 			}
@@ -14214,7 +14214,7 @@ func (c *InMemory) lookupSystemCatalogTableLocked(name parser.ObjectName) (*Tabl
 // matched literally.
 func (c *InMemory) LookupColumn(table *Table, name string) (*Column, bool) {
 	for i := range table.Columns {
-		if strings.EqualFold(table.Columns[i].Name, name) {
+		if table.Columns[i].Name == name {
 			return &table.Columns[i], true
 		}
 	}
@@ -14387,7 +14387,7 @@ func (c *InMemory) AddColumn(table *Table, col Column, dbOid ...uint32) (*Column
 		return nil, fmt.Errorf("relation %q does not exist", table.QualifiedName())
 	}
 	for i := range t.Columns {
-		if strings.EqualFold(t.Columns[i].Name, col.Name) {
+		if t.Columns[i].Name == col.Name {
 			return nil, fmt.Errorf("column %q already exists", col.Name)
 		}
 	}
@@ -17319,7 +17319,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 		attnum := 0
 		isIdentity := false
 		for _, col := range ref.Columns {
-			if !col.Dropped && strings.EqualFold(col.Name, p.OwnerColumn) {
+			if !col.Dropped && col.Name == p.OwnerColumn {
 				attnum = col.Ordinal + 1
 				isIdentity = col.IdentityColumn
 				break
@@ -22074,7 +22074,7 @@ func BuildIndexDef(idx *Index) string {
 		sb.WriteString("UNIQUE ")
 	}
 	sb.WriteString("INDEX ")
-	sb.WriteString(idx.Name)
+	sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Name))
 	sb.WriteString(" ON ")
 	if IndexRelkind(idx) == "I" {
 		sb.WriteString("ONLY ")
@@ -22083,10 +22083,10 @@ func BuildIndexDef(idx *Index) string {
 	if schema == "" {
 		schema = "public"
 	}
-	sb.WriteString(schema)
+	sb.WriteString(sqlkeywords.QuoteIdentifier(schema))
 	sb.WriteByte('.')
 	if idx.Table != nil {
-		sb.WriteString(idx.Table.Name)
+		sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Table.Name))
 	}
 	method := idx.Method
 	if method == "" {
@@ -22139,7 +22139,7 @@ func BuildIndexDef(idx *Index) string {
 				sb.WriteString("(expr)")
 			}
 		} else {
-			sb.WriteString(col)
+			sb.WriteString(sqlkeywords.QuoteIdentifier(col))
 		}
 		// Non-default per-column collation, e.g. ` COLLATE "C"`. ruleutils.c
 		// pg_get_indexdef_worker emits it after the column/expression and before
@@ -22183,7 +22183,7 @@ func BuildIndexDef(idx *Index) string {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			sb.WriteString(col)
+			sb.WriteString(sqlkeywords.QuoteIdentifier(col))
 		}
 		sb.WriteByte(')')
 	}
@@ -22248,7 +22248,7 @@ func BuildIndexDefColumn(idx *Index, colno int) string {
 	if i < len(idx.Columns) {
 		col := idx.Columns[i]
 		if col != "" {
-			return col
+			return sqlkeywords.QuoteIdentifier(col)
 		}
 		// Expression column: same paren-wrapping rule as BuildIndexDef's
 		// main loop (ruleutils.c:1444-1453 `looks_like_function`).
@@ -22270,7 +22270,7 @@ func BuildIndexDefColumn(idx *Index, colno int) string {
 	}
 	// INCLUDE column: always a simple column name, no expressions allowed
 	// there (PG rejects expressions in INCLUDE lists at CREATE INDEX time).
-	return idx.IncludeColumns[i-len(idx.Columns)]
+	return sqlkeywords.QuoteIdentifier(idx.IncludeColumns[i-len(idx.Columns)])
 }
 
 // AllIndexes returns every index in the catalog, sorted by OID.
@@ -22380,7 +22380,7 @@ func (c *InMemory) DropForeignKeyConstraint(tbl *Table, constraintName string) b
 		return false
 	}
 	for i := range tbl.ForeignKeys {
-		if strings.EqualFold(tbl.ForeignKeys[i].Name, constraintName) {
+		if tbl.ForeignKeys[i].Name == constraintName {
 			tbl.ForeignKeys = append(tbl.ForeignKeys[:i], tbl.ForeignKeys[i+1:]...)
 			return true
 		}
@@ -22881,8 +22881,8 @@ func renameColumnInExpr(expr parser.Expr, tableName, oldCol, newCol string) pars
 	}
 	switch e := expr.(type) {
 	case *parser.ColumnRef:
-		if strings.EqualFold(e.Column, oldCol) {
-			if e.Table == "" || strings.EqualFold(e.Table, tableName) {
+		if e.Column == oldCol {
+			if e.Table == "" || e.Table == tableName {
 				newRef := *e
 				newRef.Column = newCol
 				return &newRef
@@ -23327,7 +23327,7 @@ func (c *InMemory) AddEnumValueResult(name, value string, ifNotExists bool, befo
 	}
 	// Check for duplicate.
 	for _, v := range et.Values {
-		if strings.EqualFold(v.Label, value) {
+		if v.Label == value {
 			if ifNotExists {
 				return true, nil // skipped — caller should emit NOTICE
 			}
@@ -23337,7 +23337,7 @@ func (c *InMemory) AddEnumValueResult(name, value string, ifNotExists bool, befo
 	switch {
 	case before != "":
 		for i, v := range et.Values {
-			if strings.EqualFold(v.Label, before) {
+			if v.Label == before {
 				var newSortOrder float64
 				if i == 0 {
 					newSortOrder = float64(float32(v.SortOrder) - 1)
@@ -23366,7 +23366,7 @@ func (c *InMemory) AddEnumValueResult(name, value string, ifNotExists bool, befo
 		return false, &EnumLabelNotFound{Label: before}
 	case after != "":
 		for i, v := range et.Values {
-			if strings.EqualFold(v.Label, after) {
+			if v.Label == after {
 				var newSortOrder float64
 				if i+1 == len(et.Values) {
 					newSortOrder = float64(float32(v.SortOrder) + 1)
@@ -24906,7 +24906,7 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 		if !ok || p.OwnerTable == 0 {
 			continue
 		}
-		if k := fmt.Sprintf("%d.%s", p.OwnerTable, strings.ToLower(p.OwnerColumn)); p.Implicit || owned[k] == nil {
+		if k := fmt.Sprintf("%d.%s", p.OwnerTable, p.OwnerColumn); p.Implicit || owned[k] == nil {
 			owned[k] = t
 		}
 	}
@@ -24929,7 +24929,7 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 			case IsSerialTypeName(col.Type.Name):
 				// pg_dump runs with an empty search_path, and pg_get_expr passes
 				// adbin through, so the name is qualified here.
-				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, strings.ToLower(col.Name))]
+				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, col.Name)]
 				if seq == nil {
 					continue
 				}

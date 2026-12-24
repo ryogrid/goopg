@@ -3872,7 +3872,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		for _, ov := range s.OfTypeColumnOptions {
 			idx := -1
 			for i := range derived {
-				if strings.EqualFold(derived[i].Name, ov.Name) {
+				if derived[i].Name == ov.Name {
 					idx = i
 					break
 				}
@@ -3919,6 +3919,9 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 					Message: fmt.Sprintf("cannot inherit from partitioned table %q", parentName.Name),
 					Detail:  "This operation is not supported for partitioned tables."}
 			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && im.IsPartitionChild(parent.OID) {
+				return &ExecError{Code: "42809", Pos: s.Pos(), Message: fmt.Sprintf("cannot inherit from partition \"%s\"", parent.Name)}
+			}
 			inheritParents = append(inheritParents, parent)
 			// Append parent columns (deep copy to avoid aliasing).
 			// Deduplicate: skip columns whose name already exists — multiple
@@ -3928,7 +3931,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			for _, pc := range parent.Columns {
 				found := false
 				for i, ec := range cols {
-					if strings.EqualFold(ec.Name, pc.Name) {
+					if ec.Name == pc.Name {
 						found = true
 						// Detect storage parameter conflicts between multiple INHERITS parents.
 						pcStor := strings.ToLower(pc.Storage)
@@ -3976,7 +3979,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 					// M0134-0005k.
 					if c.NotNull {
 						for _, pnc := range parent.NotNullConstraints {
-							if pnc.NoInherit && strings.EqualFold(pnc.ColName, pc.Name) {
+							if pnc.NoInherit && pnc.ColName == pc.Name {
 								c.NotNull = false
 								break
 							}
@@ -3990,7 +3993,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// Track which column names came from INHERITS (used below for LIKE merge vs error).
 	inheritedColNames := make(map[string]bool, len(cols))
 	for _, c := range cols {
-		inheritedColNames[strings.ToLower(c.Name)] = true
+		inheritedColNames[c.Name] = true
 	}
 	// Build a set of INHERITS parent OIDs so LIKE can detect overlap. M0097-0023.
 	inheritParentOIDSet := make(map[uint32]bool, len(inheritParents))
@@ -4027,7 +4030,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		// Build a lookup map for explicit columns by name.
 		colByName := make(map[string]parser.ColumnDef, len(s.Columns))
 		for _, c := range s.Columns {
-			key := strings.ToLower(c.Name)
+			key := c.Name
 			// A "constraint-only" entry (Type.Name == "", synthesized for a
 			// bare table-level `NOT NULL col [NO INHERIT]` constraint,
 			// M0119-0004) must never shadow the column's own REAL typed
@@ -4081,9 +4084,9 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		newColAttno := 0 // position of c among the columns that the command defines
 		mergeExplicitColumnIntoInherited := func(c catalog.Column) (merged bool, err error) {
 			newColAttno++
-			lname := strings.ToLower(c.Name)
+			lname := c.Name
 			for i := range cols {
-				if !strings.EqualFold(cols[i].Name, c.Name) {
+				if cols[i].Name != c.Name {
 					continue
 				}
 				if !inheritedColNames[lname] {
@@ -4211,8 +4214,8 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 					// this column (if one exists), so comments can be copied by name.
 					if sc.NotNull {
 						for _, nnc := range src.NotNullConstraints {
-							if strings.EqualFold(nnc.ColName, sc.Name) {
-								colKey := strings.ToLower(sc.Name)
+							if nnc.ColName == sc.Name {
+								colKey := sc.Name
 								if _, alreadyMapped := likeNotNullByCol[colKey]; !alreadyMapped {
 									likeNotNullByCol[colKey] = likeNotNullEntry{
 										name:      nnc.Name,
@@ -4282,7 +4285,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 					}
 				}
 			} else {
-				c, ok := colByName[strings.ToLower(item)]
+				c, ok := colByName[item]
 				if ok {
 					if c.Type.Name == "" {
 						// Constraint-only column (e.g. NOT NULL colname from
@@ -4290,7 +4293,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						// constraint into the already-inherited column instead
 						// of adding a duplicate. DU-002 (M0119-0004).
 						for i := range cols {
-							if strings.EqualFold(cols[i].Name, c.Name) {
+							if cols[i].Name == c.Name {
 								if c.NotNull {
 									cols[i].NotNull = true
 								}
@@ -4314,7 +4317,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				// already-inherited column instead of adding a duplicate.
 				// DU-002 (M0119-0004).
 				for i := range cols {
-					if strings.EqualFold(cols[i].Name, c.Name) {
+					if cols[i].Name == c.Name {
 						if c.NotNull {
 							cols[i].NotNull = true
 						}
@@ -5399,10 +5402,10 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if len(inheritParents) > 0 {
 		localCols := make(map[string]bool, len(s.Columns))
 		for _, c := range s.Columns {
-			localCols[strings.ToLower(c.Name)] = true
+			localCols[c.Name] = true
 		}
 		for i := range cols {
-			lname := strings.ToLower(cols[i].Name)
+			lname := cols[i].Name
 			if inheritedColNames[lname] && !localCols[lname] {
 				cols[i].Inherited = true
 			}
@@ -5732,14 +5735,14 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			if oc.Type.Name == "" {
 				continue
 			}
-			key := strings.ToLower(oc.Name)
+			key := oc.Name
 			if _, exists := origColByName[key]; !exists {
 				origColByName[key] = oc
 			}
 		}
 		pkColSet := make(map[string]bool, len(pkCols))
 		for _, c := range pkCols {
-			pkColSet[strings.ToLower(c)] = true
+			pkColSet[c] = true
 		}
 		// A table-level `[CONSTRAINT name] NOT NULL col [NO INHERIT]` marks
 		// its column NOT NULL even when the column carries no inline NOT
@@ -5764,7 +5767,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			if !col.NotNull {
 				continue
 			}
-			colKey := strings.ToLower(col.Name)
+			colKey := col.Name
 			// §18.3 (B): build this column's ordered NOT NULL entry list —
 			// the column's own resolved algorithm-A result (or an implicit
 			// unnamed entry when NOT NULL is only implied by PRIMARY KEY/
@@ -5786,7 +5789,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				entries = append(entries, nnEntry{entry.name, entry.noInherit})
 			}
 			for i, c := range s.TableNotNullCols {
-				if strings.EqualFold(c, col.Name) {
+				if c == col.Name {
 					entries = append(entries, nnEntry{s.TableNotNullNames[i], s.TableNotNullNoInherit[i]})
 				}
 			}
@@ -5837,7 +5840,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						if pnc.NoInherit {
 							continue
 						}
-						if strings.EqualFold(pnc.ColName, col.Name) {
+						if pnc.ColName == col.Name {
 							if inhCount == 0 && pnc.Name != "" {
 								name = pnc.Name
 							}
@@ -5871,7 +5874,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						if pnc.NoInherit {
 							continue
 						}
-						if strings.EqualFold(pnc.ColName, col.Name) {
+						if pnc.ColName == col.Name {
 							inhCount = 1
 							break
 						}
@@ -5970,7 +5973,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						continue
 					}
 					for _, dstNC := range tbl.NamedChecks {
-						if strings.EqualFold(srcNC.Name, dstNC.Name) && dstNC.OID != 0 {
+						if srcNC.Name == dstNC.Name && dstNC.OID != 0 {
 							if err := setComment(o.ctx, oidPgConstraint, dstNC.OID, 0, desc); err != nil {
 								return err
 							}
@@ -5989,7 +5992,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						continue
 					}
 					for _, dstNN := range tbl.NotNullConstraints {
-						if strings.EqualFold(srcNN.ColName, dstNN.ColName) && dstNN.OID != 0 {
+						if srcNN.ColName == dstNN.ColName && dstNN.OID != 0 {
 							if err := setComment(o.ctx, oidPgConstraint, dstNN.OID, 0, desc); err != nil {
 								return err
 							}
@@ -6004,7 +6007,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						continue
 					}
 					for j, dstCol := range tbl.Columns {
-						if strings.EqualFold(srcCol.Name, dstCol.Name) {
+						if srcCol.Name == dstCol.Name {
 							if err := setComment(o.ctx, oidPgClass, tbl.OID, int32(j+1), desc); err != nil {
 								return err
 							}
@@ -6098,7 +6101,7 @@ func likeIndexColsMatch(a, b []string) bool {
 		return false
 	}
 	for i := range a {
-		if !strings.EqualFold(a[i], b[i]) {
+		if a[i] != b[i] {
 			return false
 		}
 	}
@@ -6137,7 +6140,7 @@ func (o *ddlOp) autoCheckName(tbl *catalog.Table, expr string) string {
 		if len(distinct) == 1 {
 			name := distinct[0]
 			for _, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, name) {
+				if col.Name == name {
 					name = col.Name
 				}
 			}
@@ -6200,7 +6203,7 @@ func collectCheckExprColumns(e parser.Expr, out *[]string) {
 	switch n := e.(type) {
 	case *parser.ColumnRef:
 		if n.Column != "" {
-			*out = append(*out, strings.ToLower(n.Column))
+			*out = append(*out, n.Column)
 		}
 	case *parser.BinaryOp:
 		collectCheckExprColumns(n.Left, out)
@@ -6288,7 +6291,7 @@ func validateCheckExprColumns(exprSQL, table string, cols []catalog.Column) erro
 			}
 		}
 		if !strings.EqualFold(c, table) && !strings.EqualFold(c, "tableoid") &&
-			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c) }) {
+			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return col.Name == c }) {
 			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
 		}
 	}
@@ -7229,7 +7232,7 @@ const domainValueSchema = "\x00value"
 func upcaseDomainValuePlaceholder(e parser.Expr) {
 	switch v := e.(type) {
 	case *parser.ColumnRef:
-		if v.Schema == "" && v.Table == "" && strings.EqualFold(v.Column, "value") {
+		if v.Schema == "" && v.Table == "" && v.Column == "value" {
 			v.Schema, v.Column = domainValueSchema, "VALUE"
 		}
 	case *parser.BinaryOp:
@@ -7821,11 +7824,10 @@ func functionsDependingOnSequence(cat catalog.Catalog, dbOid uint32, seqName str
 	if rs == nil {
 		return nil
 	}
-	seqLower := strings.ToLower(seqName)
 	var result []*catalog.Routine
 	for _, r := range rs.ListInDB(dbOid) {
 		for _, sd := range r.SequenceDeps {
-			if strings.ToLower(sd.Name) == seqLower {
+			if sd.Name == seqName {
 				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
 					result = append(result, r)
 					break
@@ -8918,22 +8920,22 @@ func fkColumnExists(tbl *catalog.Table, col string) bool {
 // the name on the same relation. M0134-0002 C4 (42710 duplicate-name guard).
 func (o *ddlOp) fkConstraintNameInUse(tbl *catalog.Table, name string) bool {
 	for i := range tbl.ForeignKeys {
-		if strings.EqualFold(tbl.ForeignKeys[i].Name, name) {
+		if tbl.ForeignKeys[i].Name == name {
 			return true
 		}
 	}
 	for i := range tbl.NamedChecks {
-		if strings.EqualFold(tbl.NamedChecks[i].Name, name) {
+		if tbl.NamedChecks[i].Name == name {
 			return true
 		}
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if (idx.IsConstraint || idx.IsExclusion) && strings.EqualFold(idx.Name, name) {
+		if (idx.IsConstraint || idx.IsExclusion) && idx.Name == name {
 			return true
 		}
 	}
 	for i := range tbl.NotNullConstraints {
-		if strings.EqualFold(tbl.NotNullConstraints[i].Name, name) {
+		if tbl.NotNullConstraints[i].Name == name {
 			return true
 		}
 	}
@@ -9651,7 +9653,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// enforceability follow-up.
 			found := false
 			for i := range tbl.ForeignKeys {
-				if strings.EqualFold(tbl.ForeignKeys[i].Name, act.ConstraintName) {
+				if tbl.ForeignKeys[i].Name == act.ConstraintName {
 					if tbl.ForeignKeys[i].NotEnforced {
 						return &ExecError{Code: "55000", Pos: act.Pos(), Message: "cannot validate NOT ENFORCED constraint"}
 					}
@@ -9692,7 +9694,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if !found {
 				for i := range tbl.NamedChecks {
-					if strings.EqualFold(tbl.NamedChecks[i].Name, act.ConstraintName) {
+					if tbl.NamedChecks[i].Name == act.ConstraintName {
 						// PG's ATExecValidateConstraint refuses NOT ENFORCED for
 						// every constraint type before the convalidated check
 						// (tablecmds.c:12955-12958, 55000). No errposition (Pos 0).
@@ -9748,12 +9750,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// virtual). M0134-0005ac.
 			if !found {
 				for i := range tbl.NotNullConstraints {
-					if strings.EqualFold(tbl.NotNullConstraints[i].Name, act.ConstraintName) {
+					if tbl.NotNullConstraints[i].Name == act.ConstraintName {
 						if tbl.NotNullConstraints[i].NotValid {
 							colName := tbl.NotNullConstraints[i].ColName
 							colIdx := -1
 							for ci := range tbl.Columns {
-								if strings.EqualFold(tbl.Columns[ci].Name, colName) {
+								if tbl.Columns[ci].Name == colName {
 									colIdx = ci
 									break
 								}
@@ -10439,7 +10441,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// Check old column exists.
 			colIdx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, oldColName) {
+				if col.Name == oldColName {
 					colIdx = i
 					break
 				}
@@ -10493,23 +10495,23 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// self-rename (old == new) is caught exactly as PG catches it.
 			constraintNameInUse := func(name string) bool {
 				for _, nc := range tbl.NamedChecks {
-					if strings.EqualFold(nc.Name, name) {
+					if nc.Name == name {
 						return true
 					}
 				}
 				for _, fk := range tbl.ForeignKeys {
-					if strings.EqualFold(fk.Name, name) {
+					if fk.Name == name {
 						return true
 					}
 				}
 				for _, nn := range tbl.NotNullConstraints {
-					if strings.EqualFold(nn.Name, name) {
+					if nn.Name == name {
 						return true
 					}
 				}
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
 					if (idx.Unique && idx.IsConstraint) || idx.Primary || idx.IsExclusion {
-						if strings.EqualFold(idx.Name, name) {
+						if idx.Name == name {
 							return true
 						}
 					}
@@ -10520,7 +10522,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 1. CHECK constraints — checked before PK so an inherited check
 			// takes priority, mirroring the drop path.
 			for i, nc := range tbl.NamedChecks {
-				if !strings.EqualFold(nc.Name, oldName) {
+				if nc.Name != oldName {
 					continue
 				}
 				// M0134-0002 C9: inherited-constraint guards, mirroring
@@ -10546,7 +10548,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if imRC, okRC := o.ctx.Catalog.(*catalog.InMemory); okRC {
 					for _, childTbl := range imRC.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NamedChecks {
-							if strings.EqualFold(childTbl.NamedChecks[j].Name, oldName) {
+							if childTbl.NamedChecks[j].Name == oldName {
 								childTbl.NamedChecks[j].Name = newName
 								break
 							}
@@ -10558,7 +10560,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 
 			// 2. FOREIGN KEY constraints.
 			for i, fk := range tbl.ForeignKeys {
-				if !strings.EqualFold(fk.Name, oldName) {
+				if fk.Name != oldName {
 					continue
 				}
 				if constraintNameInUse(newName) {
@@ -10584,7 +10586,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// both refusals on `(contype == CHECK || contype == NOTNULL) &&
 			// !connoinherit` (tablecmds.c:4085-4123).
 			for i, nc := range tbl.NotNullConstraints {
-				if !strings.EqualFold(nc.Name, oldName) {
+				if nc.Name != oldName {
 					continue
 				}
 				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
@@ -10602,7 +10604,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if imNN, okNN := o.ctx.Catalog.(*catalog.InMemory); okNN {
 					for _, childTbl := range imNN.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NotNullConstraints {
-							if strings.EqualFold(childTbl.NotNullConstraints[j].Name, oldName) {
+							if childTbl.NotNullConstraints[j].Name == oldName {
 								childTbl.NotNullConstraints[j].Name = newName
 								break
 							}
@@ -10616,7 +10618,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// name), so the rename re-keys the index.
 			var renameIdx *catalog.Index
 			for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-				if !idx.Primary && idx.Unique && idx.IsConstraint && strings.EqualFold(idx.Name, oldName) {
+				if !idx.Primary && idx.Unique && idx.IsConstraint && idx.Name == oldName {
 					renameIdx = idx
 					break
 				}
@@ -10624,7 +10626,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 3.5. EXCLUDE constraints.
 			if renameIdx == nil {
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if idx.IsExclusion && strings.EqualFold(idx.Name, oldName) {
+					if idx.IsExclusion && idx.Name == oldName {
 						renameIdx = idx
 						break
 					}
@@ -10633,7 +10635,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// 4. PRIMARY KEY constraints.
 			if renameIdx == nil {
 				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if idx.Primary && strings.EqualFold(idx.Name, oldName) {
+					if idx.Primary && idx.Name == oldName {
 						renameIdx = idx
 						break
 					}
@@ -10688,7 +10690,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && act.StorageType != "" {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						tbl.Columns[i].Storage = act.StorageType
 						changed = true
 						break
@@ -10721,7 +10723,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						// Same COMPRESSION-method/type-toastability check as
 						// CREATE TABLE's addCol path (GetAttributeCompression,
 						// tablecmds.c:22043-22076/18781). M0134-0105.
@@ -10770,7 +10772,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						if target < 0 {
 							tbl.Columns[i].StatTarget = nil
 						} else {
@@ -11011,7 +11013,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && len(act.SetOptions) > 0 {
 				changed := false
 				for i := range tbl.Columns {
-					if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name == act.ColumnName {
 						tbl.Columns[i].Options = append([]string(nil), act.SetOptions...)
 						changed = true
 						break
@@ -11040,7 +11042,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.ColumnName != "" && len(act.SetOptions) > 0 {
 				changed := false
 				for i := range tbl.Columns {
-					if !strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+					if tbl.Columns[i].Name != act.ColumnName {
 						continue
 					}
 					var kept []string
@@ -11051,7 +11053,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						}
 						reset := false
 						for _, r := range act.SetOptions {
-							if strings.EqualFold(name, r) {
+							if name == r {
 								reset = true
 								break
 							}
@@ -11090,7 +11092,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// same delete-old-rows + re-sync path. DU-002 slice 419.
 			found := false
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					merged, err := o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, tbl.Columns[i].FDWOptions, act.FDWOptionChanges)
 					if err != nil {
 						return err
@@ -11181,7 +11183,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			colIdx := -1
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					colIdx = i
 					found = true
 					break
@@ -11217,7 +11219,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			shouldCascadeValidate := false
 			for i := range tbl.NotNullConstraints {
 				nc := &tbl.NotNullConstraints[i]
-				if strings.EqualFold(nc.ColName, act.ColumnName) {
+				if nc.ColName == act.ColumnName {
 					hasNN = true
 					nnName = nc.Name
 					// Existing constraint: merge in place, mirroring
@@ -11247,7 +11249,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if !hasNN {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					name := strings.ToLower(tbl.Name) + "_" + strings.ToLower(act.ColumnName) + "_not_null"
+					name := tbl.Name + "_" + act.ColumnName + "_not_null"
 					tbl.AddNotNull(name, act.ColumnName, im.AllocOID(), false, false, true, 0)
 					nnName = name
 					shouldCascade = true
@@ -11298,7 +11300,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// it — M0134-0005 S04.
 			found := false
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					found = true
 					break
 				}
@@ -11319,7 +11321,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						continue
 					}
 					for _, pkCol := range idx.Columns {
-						if strings.EqualFold(pkCol, act.ColumnName) {
+						if pkCol == act.ColumnName {
 							return &ExecError{Code: "42P16", Pos: act.Pos(),
 								Message: fmt.Sprintf("column %q is in a primary key", act.ColumnName)}
 						}
@@ -11353,7 +11355,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						continue
 					}
 					for _, riCol := range idx.Columns {
-						if strings.EqualFold(riCol, act.ColumnName) {
+						if riCol == act.ColumnName {
 							return &ExecError{Code: "42P16", Pos: act.Pos(),
 								Message: fmt.Sprintf("column %q is in index used as replica identity", act.ColumnName)}
 						}
@@ -11369,7 +11371,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// messages). Both 'a' (ALWAYS) and 'd' (BY DEFAULT) identity
 			// kinds refuse. M0134-0005am.
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) && tbl.Columns[i].IdentityColumn {
+				if tbl.Columns[i].Name == act.ColumnName && tbl.Columns[i].IdentityColumn {
 					return &ExecError{Code: "55000", Pos: act.Pos(),
 						Message: fmt.Sprintf("column %q of relation %q is an identity column", act.ColumnName, tbl.Name)}
 				}
@@ -11400,7 +11402,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			colIdx := -1
 			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
+				if tbl.Columns[i].Name == act.ColumnName {
 					colIdx = i
 					found = true
 					break
@@ -11425,7 +11427,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			nnName := ""
 			var existingNN *catalog.NamedNotNullConstraint
 			for i := range tbl.NotNullConstraints {
-				if strings.EqualFold(tbl.NotNullConstraints[i].ColName, act.ColumnName) {
+				if tbl.NotNullConstraints[i].ColName == act.ColumnName {
 					hasNN = true
 					nnName = tbl.NotNullConstraints[i].Name
 					existingNN = &tbl.NotNullConstraints[i]
@@ -11488,7 +11490,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					name := act.ConstraintName
 					if name == "" {
-						name = strings.ToLower(tbl.Name) + "_" + strings.ToLower(act.ColumnName) + "_not_null"
+						name = tbl.Name + "_" + act.ColumnName + "_not_null"
 					}
 					tbl.AddNotNull(name, act.ColumnName, im.AllocOID(), act.NoInherit, act.NotValid, true, 0)
 					nnName = name
@@ -11623,7 +11625,7 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 			}
 		}
 		// Compare name.
-		if !strings.EqualFold(col.Name, f.Name) {
+		if col.Name != f.Name {
 			return &ExecError{Code: "42804", Pos: act.Pos(),
 				Message: fmt.Sprintf("table has column %q where type requires %q", col.Name, f.Name)}
 		}
@@ -11935,7 +11937,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 		ownFound := false
 		for i := range tbl.NotNullConstraints {
 			nc := &tbl.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName != col.Name {
 				continue
 			}
 			ownFound = true
@@ -12036,7 +12038,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKeyUsingIndex(tbl *catalog.Table, act pa
 		ownFound := false
 		for i := range tbl.NotNullConstraints {
 			nc := &tbl.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName != col.Name {
 				continue
 			}
 			ownFound = true
@@ -12107,13 +12109,13 @@ func (o *ddlOp) finishPrimaryKeyConstraint(tbl *catalog.Table, act parser.AlterT
 		}
 		hasConstraint := false
 		for _, nc := range tbl.NotNullConstraints {
-			if strings.EqualFold(nc.ColName, col.Name) {
+			if nc.ColName == col.Name {
 				hasConstraint = true
 				break
 			}
 		}
 		if !hasConstraint {
-			nnName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_not_null"
+			nnName := tbl.Name + "_" + col.Name + "_not_null"
 			tbl.AddNotNull(nnName, col.Name, im.AllocOID(), false, false, true, 0)
 			// Cascade the freshly synthesized NOT NULL to already-existing
 			// inheritance children and partitions, recursively, mirroring
@@ -12217,7 +12219,7 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 	pos := act.Pos()
 	var idx *catalog.Index
 	for _, candidate := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(candidate.Name, act.UsingIndexName) {
+		if candidate.Name == act.UsingIndexName {
 			idx = candidate
 			break
 		}
@@ -12273,7 +12275,7 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 	// that differs renames the index (and emits PG's NOTICE).
 	// tablecmds.c:9739-9755.
 	constraintName := act.ConstraintName
-	if constraintName != "" && !strings.EqualFold(constraintName, idx.Name) {
+	if constraintName != "" && constraintName != idx.Name {
 		o.ctx.Notices = append(o.ctx.Notices,
 			fmt.Sprintf("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index %q to %q", idx.Name, constraintName))
 		im, isIM := o.ctx.Catalog.(*catalog.InMemory)
@@ -12362,7 +12364,7 @@ func (o *ddlOp) verifyNotNullPKCompatibleChildren(tbl *catalog.Table, colName st
 	for _, child := range children {
 		for i := range child.NotNullConstraints {
 			nc := &child.NotNullConstraints[i]
-			if !strings.EqualFold(nc.ColName, colName) {
+			if nc.ColName != colName {
 				continue
 			}
 			if ee := verifyNotNullPKCompatible(nc, colName, child.Name); ee != nil {
@@ -12766,7 +12768,7 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 
 		colIdx := -1
 		for i := range child.Columns {
-			if strings.EqualFold(child.Columns[i].Name, colName) {
+			if child.Columns[i].Name == colName {
 				colIdx = i
 				break
 			}
@@ -12778,7 +12780,7 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 
 		merged := false
 		for i := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[i].ColName, colName) {
+			if child.NotNullConstraints[i].ColName == colName {
 				// PG re-runs AdjustNotNullInheritance's NO INHERIT mismatch
 				// check on every recursion level (pg_constraint.c:741-767),
 				// via ATAddCheckNNConstraint recursing into children
@@ -12831,14 +12833,14 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 // (postgres/src/backend/commands/tablecmds.c:14184-14188). M0134-0005 S04.
 func (o *ddlOp) clearNotNullConstraint(tbl *catalog.Table, colName string) error {
 	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, colName) {
+		if tbl.Columns[i].Name == colName {
 			tbl.Columns[i].NotNull = false
 			break
 		}
 	}
 	kept := tbl.NotNullConstraints[:0]
 	for _, nc := range tbl.NotNullConstraints {
-		if !strings.EqualFold(nc.ColName, colName) {
+		if nc.ColName != colName {
 			kept = append(kept, nc)
 		}
 	}
@@ -12957,7 +12959,7 @@ func (o *ddlOp) cascadeCheckToChildrenAt(im *catalog.InMemory, tbl *catalog.Tabl
 
 		merged := false
 		for j := range child.NamedChecks {
-			if strings.EqualFold(child.NamedChecks[j].Name, name) {
+			if child.NamedChecks[j].Name == name {
 				// Child already has it locally — merge: mark inherited.
 				child.NamedChecks[j].IsLocal = false
 				child.NamedChecks[j].InhCount = 1
@@ -13013,7 +13015,7 @@ func (o *ddlOp) cascadeCheckDropToChildren(im *catalog.InMemory, tbl *catalog.Ta
 
 		idx := -1
 		for j, cnc := range child.NamedChecks {
-			if strings.EqualFold(cnc.Name, constraintName) {
+			if cnc.Name == constraintName {
 				idx = j
 				break
 			}
@@ -13063,7 +13065,7 @@ func (o *ddlOp) cascadeNotNullDropToChildren(im *catalog.InMemory, tbl *catalog.
 
 		idx := -1
 		for j, cnc := range child.NotNullConstraints {
-			if strings.EqualFold(cnc.ColName, colName) {
+			if cnc.ColName == colName {
 				idx = j
 				break
 			}
@@ -13127,7 +13129,7 @@ func (o *ddlOp) cascadeNotNullValidateToDescendants(im *catalog.InMemory, tbl *c
 		visited[edge] = true
 
 		for i := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[i].ColName, colName) {
+			if child.NotNullConstraints[i].ColName == colName {
 				if child.NotNullConstraints[i].NotValid {
 					child.NotNullConstraints[i].NotValid = false
 					if err := o.syncConstraintCatalogRow(child); err != nil {
@@ -13185,7 +13187,7 @@ func (o *ddlOp) cascadeCheckValidateToDescendants(im *catalog.InMemory, tbl *cat
 		visited[edge] = true
 
 		for i := range child.NamedChecks {
-			if strings.EqualFold(child.NamedChecks[i].Name, constraintName) {
+			if child.NamedChecks[i].Name == constraintName {
 				if child.NamedChecks[i].NotValid {
 					child.NamedChecks[i].NotValid = false
 					if err := o.syncConstraintCatalogRow(child); err != nil {
@@ -13223,7 +13225,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 
 	// 1. Check constraints: handle before PK so inherited check takes priority.
 	for i, nc := range tbl.NamedChecks {
-		if !strings.EqualFold(nc.Name, act.ConstraintName) {
+		if nc.Name != act.ConstraintName {
 			continue
 		}
 		// Cannot drop an inherited constraint (coninhcount > 0, not recursing).
@@ -13280,7 +13282,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// unhandled here, so a real FK fell straight through to the PK branch's
 	// 42704 even though the constraint existed.
 	for _, fk := range tbl.ForeignKeys {
-		if strings.EqualFold(fk.Name, act.ConstraintName) {
+		if fk.Name == act.ConstraintName {
 			if isIM {
 				// M0143-0008b: FKs aren't inherited, so no cascade closure
 				// to snapshot — just tbl.ForeignKeys itself.
@@ -13312,7 +13314,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// above.
 	var uqIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if !idx.Primary && idx.Unique && idx.IsConstraint && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if !idx.Primary && idx.Unique && idx.IsConstraint && idx.Name == act.ConstraintName {
 			uqIdx = idx
 			break
 		}
@@ -13328,7 +13330,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// branches above). DU-002 slice 433 follow-up (2nd pass).
 	var exclIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx.IsExclusion && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if idx.IsExclusion && idx.Name == act.ConstraintName {
 			exclIdx = idx
 			break
 		}
@@ -13353,7 +13355,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// name, and others by constraint name") — unlike the CHECK cascade above,
 	// which matches by constraint name.
 	for _, nc := range tbl.NotNullConstraints {
-		if !strings.EqualFold(nc.Name, act.ConstraintName) {
+		if nc.Name != act.ConstraintName {
 			continue
 		}
 		if nc.InhCount > 0 {
@@ -13368,7 +13370,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				continue
 			}
 			for _, pkCol := range idx.Columns {
-				if strings.EqualFold(pkCol, nc.ColName) {
+				if pkCol == nc.ColName {
 					return &ExecError{
 						Code:    "42P16",
 						Pos:     act.Pos(),
@@ -13387,7 +13389,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				continue
 			}
 			for _, riCol := range idx.Columns {
-				if strings.EqualFold(riCol, nc.ColName) {
+				if riCol == nc.ColName {
 					return &ExecError{
 						Code:    "42P16",
 						Pos:     act.Pos(),
@@ -13400,7 +13402,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		// Both 'a' (ALWAYS) and 'd' (BY DEFAULT) identity kinds refuse.
 		// M0134-0005am.
 		for i := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[i].Name, nc.ColName) && tbl.Columns[i].IdentityColumn {
+			if tbl.Columns[i].Name == nc.ColName && tbl.Columns[i].IdentityColumn {
 				return &ExecError{
 					Code:    "55000",
 					Pos:     act.Pos(),
@@ -13437,7 +13439,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 	// 4. PRIMARY KEY constraints.
 	var pkIdx *catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx.Primary && strings.EqualFold(idx.Name, act.ConstraintName) {
+		if idx.Primary && idx.Name == act.ConstraintName {
 			pkIdx = idx
 			break
 		}
@@ -13484,7 +13486,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 // DU-002 slice 433.
 func (o *ddlOp) execAlterTableAlterConstraint(tbl *catalog.Table, act parser.AlterTableAction) error {
 	for i := range tbl.ForeignKeys {
-		if !strings.EqualFold(tbl.ForeignKeys[i].Name, act.ConstraintName) {
+		if tbl.ForeignKeys[i].Name != act.ConstraintName {
 			continue
 		}
 		// Inheritability only applies to NOT NULL constraints — a FOREIGN KEY
@@ -13540,7 +13542,7 @@ func (o *ddlOp) execAlterTableAlterConstraint(tbl *catalog.Table, act parser.Alt
 	// ATExecAlterConstrInheritability, PG18+). DEFERRABLE/ENFORCED remain
 	// FK-only, mirroring the FK branch above. M0134-0005 S05.
 	for i := range tbl.NotNullConstraints {
-		if !strings.EqualFold(tbl.NotNullConstraints[i].Name, act.ConstraintName) {
+		if tbl.NotNullConstraints[i].Name != act.ConstraintName {
 			continue
 		}
 		if act.AlterConstraintHasDeferrability {
@@ -13642,7 +13644,7 @@ func (o *ddlOp) execAlterConstraintInheritability(tbl *catalog.Table, i int, act
 	for _, childTbl := range im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		found := false
 		for j := range childTbl.NotNullConstraints {
-			if !strings.EqualFold(childTbl.NotNullConstraints[j].ColName, colName) {
+			if childTbl.NotNullConstraints[j].ColName != colName {
 				continue
 			}
 			found = true
@@ -13668,7 +13670,7 @@ func (o *ddlOp) execAlterConstraintInheritability(tbl *catalog.Table, i int, act
 			// (ATExecSetNotNull's recursing=true "not found" branch,
 			// tablecmds.c:8030-8046 — conislocal=false, coninhcount=1).
 			for ci := range childTbl.Columns {
-				if strings.EqualFold(childTbl.Columns[ci].Name, colName) {
+				if childTbl.Columns[ci].Name == colName {
 					childTbl.Columns[ci].NotNull = true
 					break
 				}
@@ -13709,12 +13711,12 @@ func (o *ddlOp) resyncNotNullCatalogHeap(tbl *catalog.Table) error {
 // type" (42809) from "no such constraint" (42704).
 func (o *ddlOp) nonFKConstraintExists(tbl *catalog.Table, name string) bool {
 	for _, nc := range tbl.NamedChecks {
-		if strings.EqualFold(nc.Name, name) {
+		if nc.Name == name {
 			return true
 		}
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if (idx.Primary || idx.Unique) && strings.EqualFold(idx.Name, name) {
+		if (idx.Primary || idx.Unique) && idx.Name == name {
 			return true
 		}
 	}
@@ -13824,7 +13826,7 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 				for ti, tc := range targetTbl.Columns {
 					outRow[ti] = Datum{}
 					for li, lc := range leafTbl.Columns {
-						if strings.EqualFold(tc.Name, lc.Name) {
+						if tc.Name == lc.Name {
 							outRow[ti] = leafRow[li]
 							break
 						}
@@ -15721,7 +15723,7 @@ func mergeNotNullOnAttach(parent, child *catalog.Table, isPartition bool) error 
 		}
 		var cnc *catalog.NamedNotNullConstraint
 		for ci := range child.NotNullConstraints {
-			if strings.EqualFold(child.NotNullConstraints[ci].ColName, pnc.ColName) {
+			if child.NotNullConstraints[ci].ColName == pnc.ColName {
 				cnc = &child.NotNullConstraints[ci]
 				break
 			}
@@ -15780,7 +15782,7 @@ func unmergeNotNullOnDetach(parent, child *catalog.Table) {
 			if parent.NotNullConstraints[pi].NoInherit {
 				continue
 			}
-			if strings.EqualFold(parent.NotNullConstraints[pi].ColName, cnc.ColName) {
+			if parent.NotNullConstraints[pi].ColName == cnc.ColName {
 				matched = true
 				break
 			}
@@ -15867,7 +15869,7 @@ func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID u
 		return false
 	}
 	for _, pc := range parent.Columns {
-		if strings.EqualFold(pc.Name, colName) {
+		if pc.Name == colName {
 			return true
 		}
 	}
@@ -17351,11 +17353,11 @@ func validateParamRefs(stmt parser.Stmt, nArgs int, funcName string) error {
 // numeric types (e.g. "date > integer" has no such operator in PG).
 // Parameter names are resolved from args; positional $N references use arg index.
 func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, funcName string, pos int) error {
-	// Build a map: lowercase param name → canonical type name.
+	// Build a map: param name → canonical type name.
 	paramType := make(map[string]string, len(args))
 	for _, a := range args {
 		if a.Name != "" {
-			paramType[strings.ToLower(a.Name)] = strings.ToLower(a.Type.Name)
+			paramType[a.Name] = strings.ToLower(a.Type.Name)
 		}
 	}
 
@@ -17369,7 +17371,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 		switch n := e.(type) {
 		case *parser.ColumnRef:
 			// Named parameter reference (from RETURN form body "SELECT x > 1").
-			if t, ok := paramType[strings.ToLower(n.Column)]; ok {
+			if t, ok := paramType[n.Column]; ok {
 				return t
 			}
 		case *parser.ParamRef:
@@ -18913,7 +18915,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 func resolveReplicaIdentityIndex(ctx *Context, tbl *catalog.Table, indexName string, pos int) (*catalog.Index, *ExecError) {
 	var idx *catalog.Index
 	for _, candidate := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(candidate.Name, indexName) {
+		if candidate.Name == indexName {
 			idx = candidate
 			break
 		}
@@ -20139,7 +20141,7 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) (seqOwner, 
 	}
 	// Check column exists.
 	for _, col := range tbl.Columns {
-		if !col.Dropped && strings.EqualFold(col.Name, colPart) {
+		if !col.Dropped && col.Name == colPart {
 			return seqOwner{tbl.OID, col.Name}, nil
 		}
 	}
@@ -21008,7 +21010,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// Restart persistence: record the removal so startup replay does
 			// not resurrect the sequence. See RecordKindDropSequence.
 			if o.ctx.WAL != nil {
-				dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(name.String())), seqDBOid) // B1.3: pg_sequence heap row
+				dropSequenceCatalogHeapRow(o.ctx, localSeqName(name.String()), seqDBOid) // B1.3: pg_sequence heap row
 			}
 			dropSequenceRelation(o.ctx, name, seqDBOid)
 		}
@@ -22835,7 +22837,7 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 		if dup {
 			tokID := -1
 			for _, t := range catalog.DefaultParserTokenTypes {
-				if strings.EqualFold(t.Alias, tt) {
+				if t.Alias == tt {
 					tokID = t.TokID
 					break
 				}
@@ -23165,7 +23167,7 @@ func columnAttNum(tbl *catalog.Table, colName string) int16 {
 		if c.Name == colName {
 			return int16(c.Ordinal + 1)
 		}
-		if strings.EqualFold(c.Name, colName) {
+		if c.Name == colName {
 			folded = int16(c.Ordinal + 1)
 		}
 	}
@@ -23485,7 +23487,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 				Detail: "This operation is not supported for sequences."}
 		}
 		for i, col := range tbl.Columns {
-			if strings.EqualFold(col.Name, s.SubName) {
+			if col.Name == s.SubName {
 				return setComment(o.ctx, oidPgClass, tbl.OID, int32(i+1), s.Description)
 			}
 		}
@@ -23498,7 +23500,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		var constrOID uint32
 		for _, nc := range tbl.NamedChecks {
-			if strings.EqualFold(nc.Name, s.SubName) {
+			if nc.Name == s.SubName {
 				constrOID = nc.OID
 				break
 			}
@@ -23506,7 +23508,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// PG18 NOT NULL constraints are also named constraints. M0097-0023.
 		if constrOID == 0 {
 			for _, nn := range tbl.NotNullConstraints {
-				if strings.EqualFold(nn.Name, s.SubName) && nn.OID != 0 {
+				if nn.Name == s.SubName && nn.OID != 0 {
 					constrOID = nn.OID
 					break
 				}
@@ -23517,7 +23519,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// emitted by pg_constraint's VirtualRows. DU-002 slice 144.
 		if constrOID == 0 {
 			for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if (idx.IsConstraint || idx.IsExclusion) && idx.OID != 0 && strings.EqualFold(idx.Name, s.SubName) {
+				if (idx.IsConstraint || idx.IsExclusion) && idx.OID != 0 && idx.Name == s.SubName {
 					constrOID = idx.OID
 					break
 				}
@@ -23526,7 +23528,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// FOREIGN KEY constraints (contype='f') are stored on the child table.
 		if constrOID == 0 {
 			for _, fk := range tbl.ForeignKeys {
-				if strings.EqualFold(fk.Name, s.SubName) && fk.OID != 0 {
+				if fk.Name == s.SubName && fk.OID != 0 {
 					constrOID = fk.OID
 					break
 				}
@@ -23560,12 +23562,12 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		var constrOID uint32
 		for _, ck := range dom.Checks {
-			if strings.EqualFold(ck.Name, s.SubName) && ck.OID != 0 {
+			if ck.Name == s.SubName && ck.OID != 0 {
 				constrOID = ck.OID
 				break
 			}
 		}
-		if constrOID == 0 && dom.NotNullOID != 0 && strings.EqualFold(dom.NotNullName, s.SubName) {
+		if constrOID == 0 && dom.NotNullOID != 0 && dom.NotNullName == s.SubName {
 			constrOID = dom.NotNullOID // the not-null constraint, M0110-0001e
 		}
 		if constrOID == 0 {
@@ -23590,7 +23592,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, trig := range tbl.Triggers {
-			if strings.EqualFold(trig.Name, s.SubName) && trig.OID != 0 {
+			if trig.Name == s.SubName && trig.OID != 0 {
 				return setComment(o.ctx, oidPgTrigger, trig.OID, 0, s.Description)
 			}
 		}
@@ -23607,7 +23609,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, pol := range tbl.Policies {
-			if strings.EqualFold(pol.Name, s.SubName) && pol.OID != 0 {
+			if pol.Name == s.SubName && pol.OID != 0 {
 				return setComment(o.ctx, oidPgPolicy, pol.OID, 0, s.Description)
 			}
 		}
@@ -23625,7 +23627,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return undefinedRelation()
 		}
 		for _, r := range tbl.Rules {
-			if strings.EqualFold(r.Name, s.SubName) && r.OID != 0 {
+			if r.Name == s.SubName && r.OID != 0 {
 				return setComment(o.ctx, oidPgRewrite, r.OID, 0, s.Description)
 			}
 		}
@@ -24878,7 +24880,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		for _, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.AddAttrName) {
+			if f.Name == s.AddAttrName {
 				return &ExecError{Code: "42701", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q already exists", s.AddAttrName, s.Name)}
 			}
@@ -24915,10 +24917,10 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.RenameAttrOld) {
+			if f.Name == s.RenameAttrOld {
 				idx = i
 			}
-			if strings.EqualFold(f.Name, s.RenameAttrNew) {
+			if f.Name == s.RenameAttrNew {
 				return &ExecError{Code: "42701", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q already exists", s.RenameAttrNew, s.Name)}
 			}
@@ -24948,7 +24950,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.DropAttrName) {
+			if f.Name == s.DropAttrName {
 				idx = i
 				break
 			}
@@ -24986,7 +24988,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		idx := -1
 		for i, f := range ct.Fields {
-			if strings.EqualFold(f.Name, s.AlterAttrName) {
+			if f.Name == s.AlterAttrName {
 				idx = i
 				break
 			}
@@ -25216,7 +25218,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		switch cmd.Kind {
 		case "add":
 			for _, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					return &ExecError{Code: "42701", Pos: s.Pos(),
 						Message: fmt.Sprintf("column %q of relation %q already exists", cmd.Name, s.Name)}
 				}
@@ -25229,7 +25231,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		case "drop":
 			idx := -1
 			for i, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					idx = i
 					break
 				}
@@ -25247,7 +25249,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		case "alter":
 			idx := -1
 			for i, f := range fields {
-				if strings.EqualFold(f.Name, cmd.Name) {
+				if f.Name == cmd.Name {
 					idx = i
 					break
 				}
@@ -26242,7 +26244,7 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 	// visited (DROP COLUMN IF EXISTS on a missing column recurses nowhere).
 	had := false
 	for _, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, act.ColumnName) {
+		if c.Name == act.ColumnName {
 			had = true
 			break
 		}
@@ -26279,7 +26281,7 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 		inherits := false
 		has := false
 		for _, c := range child.Columns {
-			if strings.EqualFold(c.Name, act.ColumnName) {
+			if c.Name == act.ColumnName {
 				has = true
 				inherits = child.PartitionParentOID != 0 || c.Inherited
 				break
@@ -26361,7 +26363,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// Find the column to drop.
 	dropIdx := -1
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, act.ColumnName) {
+		if col.Name == act.ColumnName {
 			dropIdx = i
 			break
 		}
@@ -26395,7 +26397,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// (postgres/src/backend/commands/tablecmds.c:9358;
 	// postgres/src/backend/catalog/partition.c:255) which reports 42P16, same as
 	// the inherited-column guard immediately above.
-	colLower := strings.ToLower(act.ColumnName)
+	colLower := act.ColumnName
 	if o.partitionKeyUsesColumn(tbl, colLower) {
 		return &ExecError{Code: "42P16", Pos: 0,
 			Message: fmt.Sprintf("cannot drop column %q because it is part of the partition key of relation %q", act.ColumnName, tbl.Name)}
@@ -26544,7 +26546,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 	colIdx := -1
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, act.ColumnName) {
+		if col.Name == act.ColumnName {
 			colIdx = i
 			break
 		}
@@ -26578,7 +26580,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// column name in the statement (tablecmds.c:14450) — so Pos is act.Pos().
 	// act.Pos() is nonzero now that parseAlterColumnAction threads the
 	// column-name token location into the ALTER TYPE action.
-	colLower := strings.ToLower(act.ColumnName)
+	colLower := act.ColumnName
 	if o.partitionKeyUsesColumn(tbl, colLower) {
 		return &ExecError{Code: "42P16", Pos: act.Pos(),
 			Message: fmt.Sprintf("cannot alter column %q because it is part of the partition key of relation %q", act.ColumnName, tbl.Name)}
@@ -26693,7 +26695,7 @@ func (o *ddlOp) checkChildColumnType(im *catalog.InMemory, targets []*catalog.Ta
 // computed from (RememberAllDependentForRebuilding).
 func checkGeneratedFrom(tbl *catalog.Table, column string) error {
 	for _, c := range tbl.Columns {
-		if c.GeneratedExpr != "" && !c.Dropped && !strings.EqualFold(c.Name, column) && sqlExprUsesColumn(c.GeneratedExpr, column) {
+		if c.GeneratedExpr != "" && !c.Dropped && c.Name != column && sqlExprUsesColumn(c.GeneratedExpr, column) {
 			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a generated column",
 				Detail: fmt.Sprintf("Column \"%s\" is used by generated column \"%s\".", column, c.Name)}
 		}
@@ -27163,7 +27165,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		case *parser.ColumnRef:
 			// Attribute bare column refs to the single FROM table if applicable.
 			if len(fromTables) == 1 {
-				colName := strings.ToLower(n.Column)
+				colName := n.Column
 				if colName == "" {
 					break
 				}

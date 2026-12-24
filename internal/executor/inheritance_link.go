@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
@@ -127,7 +126,7 @@ func setInheritance(ctx *Context, im *catalog.InMemory, parent, child *catalog.T
 		child.Columns = slices.Clone(cols)
 		for i := range child.Columns {
 			c := &child.Columns[i]
-			named := func(p catalog.Column) bool { return !p.Dropped && strings.EqualFold(p.Name, c.Name) }
+			named := func(p catalog.Column) bool { return !p.Dropped && p.Name == c.Name }
 			c.Inherited = c.Inherited && !(slices.ContainsFunc(parent.Columns, named) &&
 				!slices.ContainsFunc(child.InheritsParentOIDs, func(oid uint32) bool {
 					other, ok := im.LookupTableByOID(oid, ctxSeqDBOid(ctx))

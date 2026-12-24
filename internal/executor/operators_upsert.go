@@ -637,7 +637,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				// plain UPDATE's do (M0146-0087).
 				setNames := o.updateColumns()
 				if cerr := coerceRowForConstraintChecks(parentCols, updated, func(i int) bool {
-					return i < len(parentCols) && setNames[strings.ToLower(parentCols[i].Name)]
+					return i < len(parentCols) && setNames[parentCols[i].Name]
 				}, o.ctx, o.plan.Pos()); cerr != nil {
 					return nil, cerr
 				}
@@ -869,7 +869,7 @@ func (o *upsertOp) resolveLeafArbiter(leaf *catalog.Table, parentIdx *catalog.In
 		}
 		ok := true
 		for i := range idx.Columns {
-			if !strings.EqualFold(idx.Columns[i], parentIdx.Columns[i]) {
+			if idx.Columns[i] != parentIdx.Columns[i] {
 				ok = false
 				break
 			}
@@ -1651,7 +1651,7 @@ func indexColumnsEqual(idx *catalog.Index, cols []catalog.Column, a, b Row) bool
 	refs := make(map[string]struct{})
 	for i, colName := range idx.Columns {
 		if colName != "" {
-			refs[strings.ToLower(colName)] = struct{}{}
+			refs[colName] = struct{}{}
 			continue
 		}
 		if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
@@ -1664,7 +1664,7 @@ func indexColumnsEqual(idx *catalog.Index, cols []catalog.Column, a, b Row) bool
 	for name := range refs {
 		ord := -1
 		for j := range cols {
-			if strings.EqualFold(cols[j].Name, name) {
+			if cols[j].Name == name {
 				ord = j
 				break
 			}
@@ -1690,7 +1690,7 @@ func collectExprColumnNames(e parser.Expr, out map[string]struct{}) bool {
 	case nil:
 		return true
 	case *parser.ColumnRef:
-		out[strings.ToLower(n.Column)] = struct{}{}
+		out[n.Column] = struct{}{}
 		return true
 	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
 		*parser.NullConst, *parser.BooleanConst, *parser.TypedStringLit,

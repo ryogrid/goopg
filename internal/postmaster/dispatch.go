@@ -2692,7 +2692,7 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 	colType := map[string]string{}
 	if tbl, ok := cat.LookupTable(tblName); ok {
 		for _, col := range tbl.Columns {
-			colType[strings.ToLower(col.Name)] = col.Type.Name
+			colType[col.Name] = col.Type.Name
 		}
 	}
 	if len(colType) == 0 {
@@ -2759,12 +2759,12 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 		var paramNum int
 		if cr, ok2 := bo.Left.(*parser.ColumnRef); ok2 {
 			if pr, ok3 := bo.Right.(*parser.ParamRef); ok3 {
-				colName = strings.ToLower(cr.Column)
+				colName = cr.Column
 				paramNum = pr.Number
 			}
 		} else if cr, ok2 := bo.Right.(*parser.ColumnRef); ok2 {
 			if pr, ok3 := bo.Left.(*parser.ParamRef); ok3 {
-				colName = strings.ToLower(cr.Column)
+				colName = cr.Column
 				paramNum = pr.Number
 			}
 		}
@@ -2783,7 +2783,7 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 		if pr, ok := a.Expr.(*parser.ParamRef); ok {
 			paramNum := pr.Number
 			if paramNum >= 1 && paramNum <= maxParam {
-				if ct, ok2 := colType[strings.ToLower(a.Column)]; ok2 && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
+				if ct, ok2 := colType[a.Column]; ok2 && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
 					types[paramNum-1] = normResultType(ct)
 				}
 			}
@@ -4138,7 +4138,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	var selectStmt parser.Stmt
 	for _, st := range stmts {
 		if dc, ok := st.(*parser.DeclareCursorStmt); ok {
-			if strings.EqualFold(dc.Name, cursorName) {
+			if dc.Name == cursorName {
 				selectStmt = dc.Query
 				break
 			}

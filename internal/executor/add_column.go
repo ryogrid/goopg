@@ -158,7 +158,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	}
 	add := &addedColumn{col: col, notNullNoInherit: def.NotNullNoInherit, notNullName: def.NotNullConstraintName}
 	if add.notNullName == "" {
-		add.notNullName = strings.ToLower(tbl.Name) + "_" + strings.ToLower(def.Name) + "_not_null"
+		add.notNullName = tbl.Name + "_" + def.Name + "_not_null"
 	}
 	if col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name) {
 		add.sequence = o.columnSequenceName(tbl, col.Name, col.IdentityOptions)
@@ -512,7 +512,7 @@ func storableMissingValue(t catalog.Type, v Datum) (Datum, bool) {
 // identity column.
 func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	base := strings.ToLower(tbl.Name) + "_" + strings.ToLower(column) + "_seq"
+	base := tbl.Name + "_" + column + "_seq"
 	for i := 0; ; i++ {
 		name := base
 		if i > 0 {
@@ -572,7 +572,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	if stored.Schema == "public" {
 		stored.Schema = ""
 	}
-	seq := foldSeqName(stored.String())
+	seq := localSeqName(stored.String())
 	saveSequences(o.ctx, false, dbOid, seq)
 	registerSequence(seq, p, dbOid)
 	SetSequenceOwner(seq, tbl.OID, c.Name, dbOid)

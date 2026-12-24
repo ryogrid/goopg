@@ -667,7 +667,7 @@ func uniqueSingleColumnKey(uniq [][]string, col string) bool {
 		return false
 	}
 	for _, k := range uniq {
-		if len(k) == 1 && strings.EqualFold(k[0], col) {
+		if len(k) == 1 && k[0] == col {
 			return true
 		}
 	}

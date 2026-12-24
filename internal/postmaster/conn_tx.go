@@ -915,7 +915,7 @@ func (c *connTxState) cursorDeclare(name, sql string, hold bool) {
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
 	}
-	c.Cursors[strings.ToLower(name)] = entry
+	c.Cursors[name] = entry
 	c.mu.Unlock()
 	if sess := c.Session(); sess != nil {
 		sess.RecordCursorClose(func() {
@@ -933,7 +933,7 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 	if c.Cursors == nil {
 		return nil, false
 	}
-	e, ok := c.Cursors[strings.ToLower(name)]
+	e, ok := c.Cursors[name]
 	return e, ok
 }
 
@@ -950,10 +950,10 @@ func (c *connTxState) cursorsDrop(name string, abort bool) {
 		}
 		c.Cursors = nil
 	} else if c.Cursors != nil {
-		if e, ok := c.Cursors[strings.ToLower(name)]; ok {
+		if e, ok := c.Cursors[name]; ok {
 			closed = append(closed, e)
 		}
-		delete(c.Cursors, strings.ToLower(name))
+		delete(c.Cursors, name)
 	}
 	c.mu.Unlock()
 	closeCursorPortals(closed, abort)

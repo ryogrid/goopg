@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -309,7 +308,7 @@ func scannedColumn(n Node, i int) string {
 
 func columnNamed(tbl *catalog.Table, name string) int {
 	for i, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			return i
 		}
 	}

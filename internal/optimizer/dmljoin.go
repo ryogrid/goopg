@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -24,7 +23,7 @@ func planJoinedItems(items []parser.RangeVar, bindings []rangeBinding, width int
 		if b.alias == "" {
 			b.alias = rv.Alias
 			if b.alias == "" {
-				b.alias = strings.ToLower(rv.Name)
+				b.alias = rv.Name
 			}
 		}
 		out := tableSchemaWithSource(b.table, source)

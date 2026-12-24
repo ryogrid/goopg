@@ -675,7 +675,7 @@ func remoteUpdatedColumns(cols []catalog.Column, unchanged, missing []bool) map[
 		if (i < len(unchanged) && unchanged[i]) || (i < len(missing) && missing[i]) {
 			continue
 		}
-		out[strings.ToLower(c.Name)] = true
+		out[c.Name] = true
 	}
 	return out
 }

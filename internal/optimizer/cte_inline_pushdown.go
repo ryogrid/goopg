@@ -1,6 +1,5 @@
 package optimizer
 
-import "strings"
 
 // pushQualsThroughSingleRefCTEs carries a restriction that sits on a
 // CTE reference's OUTPUT through the reference and into the CTE body,
@@ -176,7 +175,7 @@ func remapConjunctThroughCTEOutput(c Expr, cteOut, bodyOut Schema) (Expr, bool) 
 					bad = true
 					return false
 				}
-				if x.Name != "" && !strings.EqualFold(cteOut[x.Index].Name, x.Name) {
+				if x.Name != "" && cteOut[x.Index].Name != x.Name {
 					bad = true
 					return false
 				}
@@ -362,7 +361,7 @@ func remapConjunctThroughProjection(c Expr, selfOut Schema, exprs []Expr, childO
 					bad = true
 					return false
 				}
-				if x.Index < len(selfOut) && x.Name != "" && !strings.EqualFold(selfOut[x.Index].Name, x.Name) {
+				if x.Index < len(selfOut) && x.Name != "" && selfOut[x.Index].Name != x.Name {
 					bad = true
 					return false
 				}
@@ -371,7 +370,7 @@ func remapConjunctThroughProjection(c Expr, selfOut Schema, exprs []Expr, childO
 					bad = true
 					return false
 				}
-				if t.Name != "" && !strings.EqualFold(childOut[t.Index].Name, t.Name) {
+				if t.Name != "" && childOut[t.Index].Name != t.Name {
 					bad = true
 					return false
 				}
