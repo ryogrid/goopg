@@ -103,6 +103,8 @@ func FindCursorTables(ctx *Context, op Operator) *CursorTables {
 				scan(x.plan.Table)
 			case *bitmapHeapScanOp:
 				scan(x.plan.Table)
+			case *tidScanOp:
+				scan(x.plan.Table)
 			default:
 				return
 			}
