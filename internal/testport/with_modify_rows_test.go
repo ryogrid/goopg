@@ -37,7 +37,7 @@ func TestPort_WithModifiesRowByRow(t *testing.T) {
 		{"with t as (merge into l using (values ('1', 5), ('Z', 6)) v(a, b) on l.a = v.a when matched then update set b = v.b when not matched then insert values (v.a, v.b) returning l.*) insert into f select * from t", "; l UPDATE BEFORE 10, f INSERT BEFORE 10, l INSERT BEFORE 11, f INSERT BEFORE 11, l UPDATE AFTER 12, l INSERT AFTER 12, l UPDATE AFTER 12, l INSERT AFTER 12"},
 		{"with t as (insert into u values (1, 5), (2, 6), (3, 7) on conflict (id) do update set c = u.c + excluded.c returning *) insert into f select id, c from t", "; f INSERT BEFORE 12, f INSERT BEFORE 13, f INSERT BEFORE 14"},
 		{"with t as (update p set k = (k + 8) % 20 where k % 2 = 0 returning *) insert into f select v, k from t", "; f INSERT BEFORE 15, f INSERT BEFORE 16"},
-		{"with t as (update l set b = b + 1 returning *), u as (insert into f select * from t returning *) select * from u limit 1", "2|3; l UPDATE BEFORE 17, f INSERT BEFORE 17, l UPDATE BEFORE 18, f INSERT BEFORE 18, l UPDATE BEFORE 19, f INSERT BEFORE 19, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20"},
+		{"with t as (update l set b = b + 1 returning *), u as (insert into f select * from t returning *) select * from u limit 1", "2|103; l UPDATE BEFORE 17, f INSERT BEFORE 17, l UPDATE BEFORE 18, f INSERT BEFORE 18, l UPDATE BEFORE 19, f INSERT BEFORE 19, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20"},
 		{"with t as (update l set b = b + 1 returning *) select a, (select count(*) from t) from t limit 1", "2|3; l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20"},
 		{"with t as (update l set b = b + 1) select 1", "1; l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20"},
 		{"with t as (update l set b = b + 1 returning *) select n, (select sum(b) from t where t.b > n) from generate_series(1, 2) n", "1|125\n2|125; l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE BEFORE 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20, l UPDATE AFTER 20"},
@@ -51,7 +51,7 @@ func TestPort_WithModifiesRowByRow(t *testing.T) {
 	// An error between two rows leaves nothing behind.
 	const sum = "select (select sum(b) from l), (select count(*) from l), (select count(*) from f), (select count(*) from log)"
 	before := n.SafePSQL("postgres", sum)
-	if out, err := n.PSQL("postgres", "with t as (update l set b = b + 1 returning *) select 1 / (b - (select max(b) from l)) from t"); err == nil {
+	if out, err := n.PSQL("postgres", "with t as (update l set b = b + 1 returning *) select 1 / (b - (select b + 1 from l where a = 'Z')) from t"); err == nil {
 		t.Errorf("no error: %s", out)
 	}
 	if got := n.SafePSQL("postgres", sum); got != before {

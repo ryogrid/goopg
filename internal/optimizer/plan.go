@@ -2586,9 +2586,8 @@ func (n *CTEDMLPrefix) Pos() int       { return n.pos }
 func (n *CTEDMLPrefix) nodeTag()       {}
 func (n *CTEDMLPrefix) Output() Schema { return n.Body.Output() }
 
-// MaterializedCTEScan reads rows from a pre-executed DML CTE stored in
-// ctx.MaterializedCTEs[Name]. Used when a DML CTE body's RETURNING rows
-// are consumed by the outer SELECT.
+// MaterializedCTEScan is the CteScan of a data-modifying CTE. Its rows are what the
+// RETURNING list of the CTE gives; the CTEDMLPrefix above makes them on demand.
 type MaterializedCTEScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge

@@ -65,10 +65,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a nested append is opened after the first requests, which completes those on its connections": {
 		`INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * FROM async_p1 WHERE a < 1010)`,
 	},
-	"WITH has another plan, and a command in it runs first": {
-		`\plan WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *) INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE leq(async_pt.b, 505)`,
-		`WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *) INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE leq(async_pt.b, 505)`,
-	},
 	"a FOR loop reads all rows before the first turn": {
 		`DO $$ DECLARE r record; n int := 0; BEGIN FOR r IN SELECT * FROM async_pt LOOP n := n + 1; IF n > 150 THEN EXIT; END IF; END LOOP; RAISE NOTICE '%', n; END $$`,
 	},

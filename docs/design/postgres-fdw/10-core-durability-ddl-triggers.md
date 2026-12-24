@@ -337,7 +337,8 @@ As built, RETURNING of MERGE also sees the columns of the source relation, which
 **Symptom.** Lines 3838, 3847, 3856: the trigger sees 0 rows twice, PostgreSQL 0 and 1.
 **Cause.** Since M0125-0054 the CTE runs when it is first read, and unread ones after the main plan in reverse order (`executor/operators_cte_dml.go`, `runPending`), which is right. But `materializedCTEScanOp.Open` runs it to the *end*, and the DML operators change all rows in their first `Next` and only then give out the RETURNING rows.
 **PostgreSQL.** `CteScanNext` (nodeCtescan.c:90) pulls one row when its reader is at the end of the shared tuplestore. `ExecModifyTable` returns after each row. `ExecPostprocessPlan` (execMain.c:1494) finishes the rest.
-**Change.**
+**As built.** The operators keep their loops. `returned` (`executor/returning.go`) runs the whole statement as a coroutine (`iter.Pull2`) that stops at each RETURNING row if the statement is a WITH query, so nothing of a loop has to move into the operator. What of the `Context` belongs to the query that runs (`contextState`) is exchanged around each pull, and the coroutine reports its waits as the session's.
+**First plan.**
 - `dmlCTEState{op, rows, eof}` per CTE in `cteDMLPrefixOp`; `materializedCTEScanOp.Next` reads `rows` and pulls one more at the end; `runPending` drains. The snapshot swap is done around each pull. An error in a pull closes the operator.
 - `insertOp`, `updateOp`, `deleteOp`, `mergeOp`: with RETURNING, `Next` handles one collected row and returns it. The collecting phase stays, so the loop index moves into the operator. Without RETURNING nothing changes. AFTER triggers stay queued to the end of the statement.
 - EXPLAIN: print the CTE as `CTE t` below the main plan with `CTE Scan on t`, not the node `CTE DML`; `operators_explain.go:4944,9023,9490`. Removes the reason `cte` of 1613 and 4155.
