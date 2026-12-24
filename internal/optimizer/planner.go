@@ -3169,7 +3169,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		recheck := canRecheckRows(out, locks, scope)
 		numCtid, others, oldW := wireRowMarks(out, locks, recheck, scope)
 		if numCtid+others > 0 {
-			rebaseRowMarkPlan(out, oldW)
+			if !rebaseRowMarkPlan(out, oldW) {
+				return nil, &PlanError{Pos: s.Locking[0].Pos(), Code: "XX000", Message: "could not move the columns of a locked row"}
+			}
 			resolveRowMarkCtidResnos(out, locks)
 			recheck = recheck && surfaceRecheckMarks(out)
 			// NumCtidCols must count only ctids that actually surfaced into
@@ -3706,8 +3708,8 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 // oldW[n] (the node's output width before injection) mapping old output
 // position → new output position. Positions ≥ len(remap) — the appended
 // ctids — are never referenced by pre-injection expressions and need no
-// entry.
-func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
+// entry. It reports whether all references could be moved.
+func rebaseRowMarkPlan(root Node, oldW map[Node]int) bool {
 	// seen dedupes *ColumnRef objects across the whole walk: plan fields
 	// alias each other (HashKeys[0] is LeftKey/RightKey by pointer; cloned
 	// key exprs share inner refs with Predicate — see fillOneJoinHashKeys
@@ -3715,7 +3717,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 	// can share refs between a join predicate and an ancestor filter. Each
 	// map is a pure old→new position function, so a ref remapped once must
 	// never be remapped again.
-	seen := map[*ColumnRef]bool{}
+	seen := &rebased{refs: map[*ColumnRef]bool{}, plans: map[*Node]bool{}}
 	// carry is false below a node that surfaceRowMarkCtid stops at.
 	carry := true
 	var walk func(n Node) []int
@@ -3737,9 +3739,11 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			lm := walk(v.Left)
 			rm := walk(v.Right)
 			if v.Lateral {
-				if right, ok := rebaseLateralRefs(v.Right, lm); ok {
-					v.Right = right
+				right, ok := rebaseLateralRefs(v.Right, lm)
+				if !ok {
+					seen.failed = true
 				}
+				v.Right = right
 			}
 			newLW := len(v.Left.Output())
 			if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {
@@ -4004,6 +4008,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		}
 	}
 	walk(root)
+	return !seen.failed
 }
 
 // resolveRowMarkCtidResnos runs after rebaseRowMarkPlan. When the plan root
@@ -4318,7 +4323,15 @@ func remapIntPositions(cols []int, remap []int) {
 // skipped via exprChildSlots slot kinds, matching the old name-keyed
 // fixColumnRefsInExpr walk.
 func rebaseExprRefs(e Expr, remap []int) {
-	rebaseExprRefsSeen(e, remap, nil)
+	rebaseExprRefsSeen(e, remap, &rebased{refs: map[*ColumnRef]bool{}, plans: map[*Node]bool{}})
+}
+
+// rebased is what rebaseRowMarkPlan has moved: the parts of a plan share
+// expressions.
+type rebased struct {
+	refs   map[*ColumnRef]bool
+	plans  map[*Node]bool
+	failed bool
 }
 
 // rebaseExprRefsSeen is rebaseExprRefs with a caller-supplied dedupe set:
@@ -4327,17 +4340,15 @@ func rebaseExprRefs(e Expr, remap []int) {
 // inner refs with Predicate — join_hash_keys.go fillOneJoinHashKeys), so
 // rebasing each field independently would apply the remap twice to a
 // shared ref. Pass one seen-set per (node, remap) pair.
-func rebaseExprRefsSeen(e Expr, remap []int, seen map[*ColumnRef]bool) {
+func rebaseExprRefsSeen(e Expr, remap []int, seen *rebased) {
 	if e == nil || len(remap) == 0 {
 		return
 	}
 	if cr, ok := e.(*ColumnRef); ok {
-		if seen != nil {
-			if seen[cr] {
-				return
-			}
-			seen[cr] = true
+		if seen.refs[cr] {
+			return
 		}
+		seen.refs[cr] = true
 		if cr.Index >= 0 && cr.Index < len(remap) {
 			cr.Index = remap[cr.Index]
 		}
@@ -4348,6 +4359,15 @@ func rebaseExprRefsSeen(e Expr, remap []int, seen map[*ColumnRef]bool) {
 		if s.kind == slotSameScope && s.expr != nil {
 			rebaseExprRefsSeen(*s.expr, remap, seen)
 		}
+		if s.kind == slotInnerPlan && s.plan != nil && *s.plan != nil && !seen.plans[s.plan] {
+			// The references of a sublink that has no parameters yet.
+			seen.plans[s.plan] = true
+			inner, ok := rebaseLateralRefs(*s.plan, remap)
+			if !ok {
+				seen.failed = true
+			}
+			*s.plan = inner
+		}
 	}
 }
 
@@ -4356,7 +4376,7 @@ func rebaseExprRefsSeen(e Expr, remap []int, seen map[*ColumnRef]bool) {
 // (nl_index_join.go re-binds them by name), through the outer remap.
 // Leaf-local residuals (IndexScan.Cond, BitmapHeapScan.BitmapQual/Cond) are
 // deliberately untouched — leaf appends never move a leaf's own positions.
-func rebaseNLIProbeKeys(inner Node, outerMap []int, seen map[*ColumnRef]bool) {
+func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 	switch in := inner.(type) {
 	case *IndexScan:
 		rebaseExprRefsSeen(in.Key, outerMap, seen)
@@ -4389,7 +4409,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen map[*ColumnRef]bool) {
 
 // rebaseBitmapProbeKeys rebases the outer-scoped key expressions inside a
 // parameterized BitmapHeapScan's bitmap subtree.
-func rebaseBitmapProbeKeys(n Node, outerMap []int, seen map[*ColumnRef]bool) {
+func rebaseBitmapProbeKeys(n Node, outerMap []int, seen *rebased) {
 	switch b := n.(type) {
 	case *BitmapIndexScan:
 		rebaseExprRefsSeen(b.Key, outerMap, seen)
@@ -16590,11 +16610,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		} else if ok {
 			node = idxNode
 			// See planDelete's identical comment: merge into a single
-			// Filter layer, extractScan only unwraps one — updateViaIndex
-			// (operators_storage.go) now evaluates the combined predicate
-			// (index key AND this Filter) on its initial scan pass, so the
-			// view's own WHERE qual is enforced without giving up the
-			// index probe.
+			// Filter layer, extractScan only unwraps one.
 			if viewQual != nil {
 				node = withQual(node, viewQual)
 			}

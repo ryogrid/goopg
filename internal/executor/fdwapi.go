@@ -214,6 +214,9 @@ func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
 	if name := nm.disambiguatedName(m.Scan); name != "" {
 		return name
 	}
+	if name, ok := explainRelBaseName(m.Scan); ok {
+		return name
+	}
 	return strings.ToLower(m.Table.Name)
 }
 
@@ -304,7 +307,7 @@ type foreignScanOp struct {
 	ncols int
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
-	// member is set if that is a member of a foreignTree. The scan then does the
+	// member is set if that is a member of a changeTree. The scan then does the
 	// work when its first row is asked for, and returns none.
 	member  *foreignChangeOp
 	counted bool // by EXPLAIN ANALYZE

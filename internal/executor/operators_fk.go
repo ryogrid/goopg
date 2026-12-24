@@ -1627,7 +1627,7 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 // domain NOT NULL/CHECK constraints against a fully-materialized row before it
 // is written by an UPDATE (or upsert DO UPDATE). insertOp.Next already runs
 // this same trio inline for INSERT; UPDATE's several write paths
-// (updateOp.Next, updateViaIndex, updateRow) previously ran none of them,
+// previously ran none of them,
 // silently allowing NULLs into NOT NULL columns and values violating
 // CHECK/domain constraints on UPDATE. M0122-0005 follow-up (deferral ledger
 // 2026-07-06 "UPDATE enforces no table-level NOT NULL/CHECK constraints").

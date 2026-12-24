@@ -568,6 +568,9 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 			// The row can have moved from the only member of the plan to another one:
 			// the executor puts the member in the place of the target.
 			ctx.bindings[0].singleLeafOID = 0
+			// Its ctid is that of the row after the change, not that of the plan.
+			defer func(at int) { ctx.bindings[0].ctidColIdx = at }(ctx.bindings[0].ctidColIdx)
+			ctx.bindings[0].ctidColIdx = 0
 		}
 		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ch.options, ctx); err != nil {
 			return nil, nil, err

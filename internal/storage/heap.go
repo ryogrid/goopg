@@ -1651,7 +1651,7 @@ func PageSetHeapTupleCmax(p Page, slot uint16, cid CommandId, isCombo bool) erro
 }
 
 // PageSetHeapTupleKeysUpdated sets the HeapKeysUpdated bit in t_infomask2 of
-// the tuple at slot. Called by updateViaIndex when at least one indexed (key)
+// the tuple at slot. Called when at least one indexed (key)
 // column is being modified, so FOR KEY SHARE knows it must conflict.
 func PageSetHeapTupleKeysUpdated(p Page, slot uint16) error {
 	if slot == 0 {

@@ -199,6 +199,8 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 	}
 	for _, r := range rels {
 		switch {
+		case r.target && !r.member: // preprocess_targetlist, before the marks
+			marks = append(marks, with(r, "ctid"))
 		case !r.member:
 		case r.target:
 			identity = append(identity, with(r, "tableoid"), with(r, "ctid"))
@@ -327,11 +329,27 @@ func (n *LockRows) PlanTargets(proj *Project, keys []TargetExpr) []TargetExpr {
 		}
 	}
 	targets = append(targets, keys...)
-	n2 := len(targets)
-	if n.tree != nil {
-		n2 = len(n.tree.SetColumns) // the others are for RETURNING
+	if n.tree == nil {
+		return slices.Concat(targets, columns(marks), columns(identity))
 	}
-	return slices.Concat(targets[:n2], columns(marks), targets[n2:], columns(identity))
+	// The others are for RETURNING, if the list does not have them yet.
+	set := len(n.tree.SetColumns)
+	out := append(targets[:set:set], columns(marks)...)
+	has := map[RelOutput]bool{}
+	for i, t := range targets {
+		c, ok := t.Expr.(*ColumnRef)
+		var origin RelOutput
+		if ok {
+			origin, ok = ColumnOrigin(t.Over, c.Index)
+		}
+		if i >= set && !(ok && has[origin]) {
+			out = append(out, t)
+		}
+		if ok {
+			has[origin] = true
+		}
+	}
+	return append(out, columns(identity)...)
 }
 
 // MemberTargets are the targets of the scan leaf, a partition of the table that

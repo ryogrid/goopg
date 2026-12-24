@@ -1171,9 +1171,8 @@ type IndexScan struct {
 	// column after the array (M0148-0001c3a4 (b)/(c)); the elements descend
 	// sorted and de-duplicated in index order. A node carrying SAOPKeys is never promoted to IndexOnlyScan
 	// (tryPromoteIndexOnlyScan declines: the IOS operator has no
-	// multi-descent) and DML falls back to its SeqScan+predicate path
-	// (updateViaIndex requires Key; indexScanPredicate rebuilds the IN
-	// qual for the fallback).
+	// multi-descent). DML of a target without a ModifyTree reads the
+	// table with the qual that indexScanPredicate rebuilds.
 	SAOPKeys []Expr
 	// SAOPOp is the array's operator: OpUnknown for `= ANY`, or an
 	// inequality (`col < ANY (…)`) — one range up to the extreme element
@@ -3548,7 +3547,7 @@ type OnConflictPlan struct {
 // combined row. The FromSchema field holds the concatenated schema
 // of all FROM tables so the executor can allocate the right row size.
 type Update struct {
-	planPermissions
+	InitPlanCharge
 	pos             int
 	Table           *catalog.Table
 	Child           Node
@@ -3589,7 +3588,7 @@ func (n *Update) Output() Schema { return n.ReturningSchema }
 // Delete — marks the visible rows of Table that survive the child's
 // filter as dead.
 type Delete struct {
-	planPermissions
+	InitPlanCharge
 	pos             int
 	Table           *catalog.Table
 	Child           Node

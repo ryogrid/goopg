@@ -9,8 +9,8 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// ModifyTree describes the target of an UPDATE or DELETE that has foreign tables
-// among its partitions or inheritance children. The child of the statement's node
+// ModifyTree describes the target of an UPDATE or DELETE: a table, with its
+// partitions or inheritance children. The child of the statement's node
 // is one plan, with an Append of the members where a plain table has its scan. A
 // row of it has the new values of SetColumns, then what RETURNING reads of other
 // tables, and then junk columns, which say what row of which member it is and
@@ -134,7 +134,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	return members
 }
 
-// planTreeChange plans an UPDATE or DELETE of a target with foreign members.
+// planTreeChange plans an UPDATE or DELETE as a query for the rows to change.
 func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, Node, *foreignChange, error) {
 	tree := &ModifyTree{root: in.tbl, op: op, TableoidColumn: -1}
 	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
