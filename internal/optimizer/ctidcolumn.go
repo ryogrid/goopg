@@ -194,7 +194,35 @@ func resolveCtidForBinding(b rangeBinding, level, pos int) Expr {
 		}
 		return &OuterColumnRef{pos: pos, Level: level, Index: idx, Name: "ctid", Type: typ, SourceTableIdx: b.sourceIdx}
 	}
+	if level > 0 {
+		return &OuterColumnRef{pos: pos, Level: level, Index: CTIDIndex, Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: b.sourceIdx}
+	}
 	return &CTIDExpr{pos: pos}
+}
+
+// CTIDIndex is the Index of an OuterColumnRef that reads the ctid the outer row
+// carries beside its columns (SelfItemPointerAttributeNumber).
+const CTIDIndex = -1
+
+// readsCtid is the first expression in e, outside of its sublinks, that is the
+// ctid of a relation of ctx.
+func readsCtid(e Expr, ctx *resolveContext) (found Expr) {
+	walkExprTree(e, func(x Expr) {
+		if found != nil {
+			return
+		}
+		switch c := x.(type) {
+		case *CTIDExpr:
+			found = c
+		case *ColumnRef:
+			for _, b := range ctx.bindings {
+				if b.ctidColIdx > 0 && c.Index == b.offset+b.ctidColIdx {
+					found = c
+				}
+			}
+		}
+	})
+	return found
 }
 
 // foreignCtidWants reports whether the statement reads ctid of a foreign table

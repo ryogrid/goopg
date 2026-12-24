@@ -295,7 +295,7 @@ func (o *mergeOp) merge() error {
 		hasBySource = hasBySource || !c.Matched && c.BySource
 	}
 	matched := make([]bool, len(source))
-	var joined Row // reused for the ON condition of each pair
+	pair := MaterializedSlot{hasCTID: true} // reused for the ON condition of each pair
 	for _, m := range members {
 		err := scanMatching(ctx, m.rel, m.tbl.OID, m.cols, nil, func(blk storage.BlockNumber, slot uint16, row Row) error {
 			target, err := m.detoasted(ctx, row)
@@ -303,14 +303,15 @@ func (o *mergeOp) merge() error {
 				return err
 			}
 			target = m.toTarget(target)
-			if ok, err := o.holds(m.inView, target); err != nil || !ok {
+			ptr := storage.ItemPointer{Block: blk, Offset: slot}
+			if ok, err := o.holds(m.inView, returningSlot(target, ptr, true)); err != nil || !ok {
 				return err
 			}
-			ptr := storage.ItemPointer{Block: blk, Offset: slot}
 			found := false
+			pair.ctidBlock, pair.ctidOff = uint32(blk), slot
 			for i, src := range source {
-				joined = appendMergedRow(joined, target, src)
-				if ok, err := o.holds(m.quals, joined); err != nil {
+				pair.row = appendMergedRow(pair.row, target, src)
+				if ok, err := o.holds(m.quals, &pair); err != nil {
 					return err
 				} else if !ok {
 					continue
@@ -365,7 +366,7 @@ func (o *mergeOp) mergeView(source []Row) error {
 	var bySource []Row
 	for _, row := range rows {
 		if o.plan.TargetQual != nil {
-			if ok, err := o.holds([]optimizer.Expr{o.plan.TargetQual}, row); err != nil {
+			if ok, err := o.holds([]optimizer.Expr{o.plan.TargetQual}, rowSlotView(row)); err != nil {
 				return err
 			} else if !ok {
 				continue
@@ -373,7 +374,7 @@ func (o *mergeOp) mergeView(source []Row) error {
 		}
 		found := false
 		for i, src := range source {
-			if ok, err := o.holds([]optimizer.Expr{o.plan.On}, mergedRow(row, src)); err != nil {
+			if ok, err := o.holds([]optimizer.Expr{o.plan.On}, rowSlotView(mergedRow(row, src))); err != nil {
 				return err
 			} else if !ok {
 				continue
@@ -398,14 +399,14 @@ func (o *mergeOp) mergeView(source []Row) error {
 func (o *mergeOp) mergeViewMatched(row, src Row) error {
 	from := src
 	if src == nil {
-		from = make(Row, len(o.plan.Source.Output()))
+		from = nullRow(len(o.plan.Source.Output())) // as of an outer join
 	}
 	joined := mergedRow(row, from)
 	for i, c := range o.plan.Clauses {
 		if c.Matched != (src != nil) || !c.Matched && !c.BySource {
 			continue
 		}
-		if ok, err := o.holds(o.when[i:i+1], joined); err != nil {
+		if ok, err := o.holds(o.when[i:i+1], rowSlotView(joined)); err != nil {
 			return err
 		} else if !ok {
 			continue
@@ -428,7 +429,7 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 	ctx := o.ctx
 	from := src
 	if src == nil {
-		from = make(Row, len(o.plan.Source.Output()))
+		from = nullRow(len(o.plan.Source.Output())) // as of an outer join
 	}
 	for {
 		target, err := m.detoasted(ctx, row)
@@ -442,7 +443,7 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 			if c.Matched != (src != nil) || !c.Matched && !c.BySource {
 				continue
 			}
-			if ok, err := o.holds(conds[i:i+1], joined); err != nil {
+			if ok, err := o.holds(conds[i:i+1], returningSlot(joined, ptr, true)); err != nil {
 				return err
 			} else if !ok {
 				continue
@@ -476,12 +477,12 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 		if target, err = m.detoasted(ctx, row); err != nil {
 			return err
 		}
-		if ok, err := o.holds(m.inView, m.toTarget(target)); err != nil {
+		if ok, err := o.holds(m.inView, returningSlot(m.toTarget(target), ptr, true)); err != nil {
 			return err
 		} else if !ok {
 			return o.mergeNotMatched(src)
 		}
-		if ok, err := o.holds(m.quals, mergedRow(m.toTarget(target), src)); err != nil {
+		if ok, err := o.holds(m.quals, returningSlot(mergedRow(m.toTarget(target), src), ptr, true)); err != nil {
 			return err
 		} else if !ok {
 			// They are two rows without a match now.
@@ -494,11 +495,11 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 }
 
 // holds evaluates conditions; nil holds always.
-func (o *mergeOp) holds(conds []optimizer.Expr, row Row) (bool, error) {
+func (o *mergeOp) holds(conds []optimizer.Expr, slot SlotView) (bool, error) {
 	if len(conds) == 0 || conds[0] == nil {
 		return true, nil
 	}
-	return allHold(o.ctx, conds, rowSlotView(row))
+	return allHold(o.ctx, conds, slot)
 }
 
 // mergeNotMatched is ExecMergeNotMatched, for a row of the source.
@@ -507,7 +508,7 @@ func (o *mergeOp) mergeNotMatched(src Row) error {
 		if c.Matched || c.BySource {
 			continue
 		}
-		if ok, err := o.holds([]optimizer.Expr{c.Condition}, src); err != nil {
+		if ok, err := o.holds([]optimizer.Expr{c.Condition}, rowSlotView(src)); err != nil {
 			return err
 		} else if !ok {
 			continue
