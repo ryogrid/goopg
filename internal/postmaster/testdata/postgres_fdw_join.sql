@@ -161,3 +161,10 @@ SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y
 SELECT x.b FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
 \plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
 SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+# LATERAL: the subquery is an item of the join search
+\plan SELECT x.id, s.c FROM t1 x, LATERAL (SELECT c FROM t2 y WHERE y.id = x.id OFFSET 0) s WHERE x.a = 1
+SELECT x.id, s.c FROM t1 x, LATERAL (SELECT c FROM t2 y WHERE y.id = x.id OFFSET 0) s WHERE x.a = 1
+SELECT x.id, s.n, z.d FROM t1 x LEFT JOIN LATERAL (SELECT count(*) AS n FROM t2 y WHERE y.a = x.id) s ON s.n > 0 JOIN t3 z ON z.id = x.id WHERE x.id < 9
+SELECT x.id, s.c FROM t1 x JOIN t3 z ON z.id = x.id, LATERAL (SELECT y.c FROM t2 y WHERE y.a = z.a ORDER BY y.id DESC LIMIT 1) s WHERE x.id < 9
+SELECT x.id, g.k, y.c FROM t1 x, LATERAL generate_series(1, x.a) g(k), t2 y WHERE y.id = g.k AND x.id < 9
+SELECT x.id, y.id FROM t1 x FULL JOIN (t2 y CROSS JOIN LATERAL (SELECT y.a + 1 AS k OFFSET 0) s) ON x.id = s.k WHERE x.id < 5 OR y.id < 5

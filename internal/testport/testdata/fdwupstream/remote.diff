@@ -170,48 +170,6 @@
 +   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t2) LEFT JOIN (public.ft2 t1))
 +   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
  (4 rows)
-#### 681 param,join,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1."C 1" FROM "S 1"."T 1" t1, LATERAL (SELECT DISTINCT t2.c1, t3.c1 FROM ft1 t2, ft2 t3 WHERE t2.c1 = t3.c1 AND t2.c2 = t1.c2) q ORDER BY t1."C 1" OFFSET 10 LIMIT 10;
--                                                                                   QUERY PLAN                                                                                   
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                      QUERY PLAN                                                                                      
-+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Limit
-    Output: t1."C 1"
--   ->  Nested Loop
-+   ->  Sort
-          Output: t1."C 1"
--         ->  Index Scan using t1_pkey on "S 1"."T 1" t1
--               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
--         ->  Memoize
--               Cache Key: t1.c2
--               Cache Mode: binary
--               ->  Subquery Scan on q
--                     ->  HashAggregate
--                           Output: t2.c1, t3.c1
--                           Group Key: t2.c1
--                           ->  Foreign Scan
-+         Sort Key: t1."C 1"
-+         ->  Nested Loop
-+               Output: t1."C 1"
-+               ->  Seq Scan on "S 1"."T 1" t1
-+                     Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
-+               ->  Memoize
-+                     Cache Key: t1.c2
-+                     Cache Mode: binary
-+                     ->  Subquery Scan on q
-+                           ->  HashAggregate
-                                  Output: t2.c1, t3.c1
--                                 Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
--                                 Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r1.c2 = $1::integer))))
--(17 rows)
-+                                 Group Key: t2.c1, t3.c1
-+                                 ->  Foreign Scan
-+                                       Output: t2.c1, t3.c1
-+                                       Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
-+                                       Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r1.c2 = $1::integer))))
-+(20 rows)
 #### 685 sort,output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1 AND CURRENT_USER = SESSION_USER) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
@@ -529,40 +487,25 @@
 #### 1094 join,output
 # explain (verbose, costs off)
 # select c2, sum from "S 1"."T 1" t1, lateral (select sum(t2.c1 + t1."C 1") sum from ft2 t2 group by t2.c1) qry where t1.c2 * 2 = qry.sum and t1.c2 < 3 and t1."C 1" < 100 order by 1;
--                                              QUERY PLAN                                              
--------------------------------------------------------------------------------------------------------
-+                                           QUERY PLAN                                           
-+------------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                              
+ ------------------------------------------------------------------------------------------------------
   Sort
--   Output: t1.c2, qry.sum
-+   Output: t1.c2, (sum((t2.c1 + t1."C 1")))
+    Output: t1.c2, qry.sum
     Sort Key: t1.c2
--   ->  Nested Loop
--         Output: t1.c2, qry.sum
--         ->  Index Scan using t1_pkey on "S 1"."T 1" t1
--               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
--               Index Cond: (t1."C 1" < 100)
--               Filter: (t1.c2 < 3)
--         ->  Subquery Scan on qry
+    ->  Nested Loop
+          Output: t1.c2, qry.sum
+          ->  Index Scan using t1_pkey on "S 1"."T 1" t1
+                Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
+                Index Cond: (t1."C 1" < 100)
+                Filter: (t1.c2 < 3)
+          ->  Subquery Scan on qry
 -               Output: qry.sum, t2.c1
--               Filter: ((t1.c2 * 2) = qry.sum)
--               ->  Foreign Scan
--                     Output: (sum((t2.c1 + t1."C 1"))), t2.c1
--                     Relations: Aggregate on (public.ft2 t2)
--                     Remote SQL: SELECT sum(("C 1" + $1::integer)), "C 1" FROM "S 1"."T 1" GROUP BY 2
-+   ->  Hash Join
-+         Output: t1.c2, (sum((t2.c1 + t1."C 1")))
-+         Hash Cond: ((t1.c2 * 2) = sum)
-+         ->  Hash
-+               Output: t1.c2, t1."C 1"
-+               ->  Index Scan using t1_pkey on "S 1"."T 1" t1
-+                     Output: t1.c2, t1."C 1"
-+                     Index Cond: (t1."C 1" <= 100)
-+                     Filter: ((t1.c2 < 3) AND (t1."C 1" < 100))
-+         ->  Foreign Scan
-+               Output: (sum((t2.c1 + t1."C 1"))), t2.c1, t1.c2, t1."C 1"
-+               Relations: Aggregate on (public.ft2 t2)
-+               Remote SQL: SELECT sum(("C 1" + $1::integer)), "C 1" FROM "S 1"."T 1" GROUP BY 2
++               Output: qry.sum
+                Filter: ((t1.c2 * 2) = qry.sum)
+                ->  Foreign Scan
+                      Output: (sum((t2.c1 + t1."C 1"))), t2.c1
+                      Relations: Aggregate on (public.ft2 t2)
+                      Remote SQL: SELECT sum(("C 1" + $1::integer)), "C 1" FROM "S 1"."T 1" GROUP BY 2
  (16 rows)
 #### 1100 param,join,output
 # EXPLAIN (VERBOSE, COSTS OFF)
@@ -577,45 +520,46 @@
 #     ) AS subq_1
 # WHERE ref_0."C 1" < 10 AND subq_1.c3 = '00001'
 # ORDER BY ref_0."C 1";
-                                                QUERY PLAN                                                
- ---------------------------------------------------------------------------------------------------------
-- Nested Loop
+-                                               QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
++                                            QUERY PLAN                                             
++---------------------------------------------------------------------------------------------------
+  Nested Loop
 -   Output: ref_0.c2, ref_0."C 1", (ref_0.c2), ref_1.c3, ref_0."C 1"
-+ Sort
-+   Output: ref_0.c2, (ref_0."C 1"), (ref_0.c2), ref_1.c3, ref_0."C 1"
-+   Sort Key: ref_0."C 1"
-    ->  Nested Loop
+-   ->  Nested Loop
 -         Output: ref_0.c2, ref_0."C 1", ref_1.c3, (ref_0.c2)
-+         Output: ref_0.c2, (ref_0."C 1"), (ref_0.c2), ref_1.c3, ref_0."C 1"
-+         Filter: (ref_1.c3 = '00001'::text)
-          ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
-                Output: ref_0."C 1", ref_0.c2, ref_0.c3, ref_0.c4, ref_0.c5, ref_0.c6, ref_0.c7, ref_0.c8
+-         ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
+-               Output: ref_0."C 1", ref_0.c2, ref_0.c3, ref_0.c4, ref_0.c5, ref_0.c6, ref_0.c7, ref_0.c8
 -               Index Cond: (ref_0."C 1" < 10)
 -         ->  Memoize
 -               Output: ref_1.c3, (ref_0.c2)
 -               Cache Key: ref_0.c2
 -               Cache Mode: binary
-+               Index Cond: (ref_0."C 1" <= 10)
-+               Filter: (ref_0."C 1" < 10)
-+         ->  Hash Right Join
-+               Output: ref_1.c3, (ref_0.c2), ref_0.C 1
-+               Hash Cond: (ref_1.c3 = ref_3.c3)
-                ->  Foreign Scan on public.ft1 ref_1
-                      Output: ref_1.c3, ref_0.c2
+-               ->  Foreign Scan on public.ft1 ref_1
+-                     Output: ref_1.c3, ref_0.c2
 -                     Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
 -   ->  Materialize
 -         Output: ref_3.c3
 -         ->  Foreign Scan on public.ft2 ref_3
--               Output: ref_3.c3
++   Output: ref_0.c2, (ref_0."C 1"), (ref_0.c2), ref_1.c3, ref_0."C 1"
++   ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
++         Output: ref_0."C 1", ref_0.c2, ref_0.c3, ref_0.c4, ref_0.c5, ref_0.c6, ref_0.c7, ref_0.c8
++         Index Cond: (ref_0."C 1" < 10)
++   ->  Hash Right Join
++         Output: ref_1.c3, (ref_0.c2), ref_0."C 1"
++         Hash Cond: (ref_1.c3 = ref_3.c3)
++         Filter: (ref_1.c3 = '00001'::text)
++         ->  Foreign Scan on public.ft1 ref_1
++               Output: ref_1.c3, ref_0.c2
++               Remote SQL: SELECT c3 FROM "S 1"."T 1"
++         ->  Hash
+                Output: ref_3.c3
 -               Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
 -(19 rows)
-+                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
-+               ->  Hash
++               ->  Foreign Scan on public.ft2 ref_3
 +                     Output: ref_3.c3
-+                     ->  Foreign Scan on public.ft2 ref_3
-+                           Output: ref_3.c3
-+                           Remote SQL: SELECT c3 FROM "S 1"."T 1"
-+(21 rows)
++                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
++(17 rows)
 #### 1126 subquery,output,rtindex,columns
 # explain (verbose, costs off)
 # select sum(q.a), count(q.b) from ft4 left join (select 13, avg(ft1.c1), sum(ft2.c1) from ft1 right join ft2 on (ft1.c1 = ft2.c1)) q(a, b, c) on (ft4.c1 <= q.b);

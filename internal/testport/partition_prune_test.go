@@ -199,3 +199,8 @@ func TestPort_PartitionConstraintExclusion(t *testing.T) {
 
 // TestPort_PartitionPruned: a table with one partition is pruned like others.
 func TestPort_PartitionPruned(t *testing.T) { runCompareScript(t, "partition_pruned") }
+
+// TestPort_LateralPlans: LATERAL items take part in the join search.
+func TestPort_LateralPlans(t *testing.T) {
+	comparePlans(t, "lateral_plans")
+}

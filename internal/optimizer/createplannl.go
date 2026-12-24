@@ -186,7 +186,7 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 	in := joinInputsFor(p, "PathNestLoop(lateral)", p.Children[0], innerPath)
 	jt := planJoinTypeFor(p, "PathNestLoop(lateral)")
-	if jt != JoinTypeSemi && jt != JoinTypeInner {
+	if jt != JoinTypeSemi && jt != JoinTypeInner && jt != JoinTypeLeft && jt != JoinTypeAnti {
 		panic(fmt.Sprintf("createPlan: PathNestLoop(lateral) with jointype %v", jt))
 	}
 	outerIndex := in.outerLay.bindingIndex()
