@@ -41,6 +41,8 @@ type PlanError struct {
 	Hint    string // optional hint message (emitted as 'H' field in wire protocol)
 	Detail  string // optional detail message (emitted as 'D' field in wire protocol)
 	Context string // of an input function that ran while planning
+
+	literal bool // see IsLiteralError
 }
 
 func (e *PlanError) Error() string {
@@ -976,6 +978,10 @@ type resolveContext struct {
 	// context that is not a top-level FROM clause.
 	queryPathkeys    []PathKey
 	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
+	target           targetCost // of the scan or join (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
+	lateTarget       targetCost // what it leaves for the sorted rows
+	resolved         map[parser.Expr]Expr // select-list entries with sublinks (selectListTarget)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -2490,6 +2496,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2649,6 +2656,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2721,6 +2729,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
 	memoizeLaterals(node, cat, plannerSet.costParams())
+
+	ctx.chargeScanJoinTarget(node)
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
@@ -2940,6 +2950,49 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, win, cat)
 		}
 	}
+
+	// The target of the last stage is computed below the Sort.
+	var (
+		targets    []Expr
+		schema     Schema
+		targetsErr error
+		resolved   bool
+	)
+	if late := ctx.lateTarget; agg != nil || win != nil {
+		if change == nil && ps == nil && selectSrfPending == nil {
+			if resolved = true; win != nil {
+				targets, schema, targetsErr = resolveTargetsAfterWindow(s.Targets, win)
+			} else {
+				targets, schema, targetsErr = resolveTargetsAfterAggregate(s.Targets, agg)
+			}
+			if targetsErr != nil {
+				return nil, targetsErr
+			}
+			entries := slices.Clone(targets)
+			if len(targets) == len(s.Targets) {
+				for _, o := range s.OrderBy {
+					if e := resolveOrderBySubstitution(o.Expr, s.Targets); targetNumber(e, s.Targets) < 0 && !hasParserSublink(e) {
+						if r, err := resolveKey(e, ctx, agg, win); err == nil {
+							entries = append(entries, r)
+						}
+					}
+				}
+			}
+			var grouped *Aggregate
+			kind := UpperWindow
+			if agg != nil {
+				grouped = agg.node
+			}
+			if win == nil {
+				kind = UpperGroupAgg
+			}
+			now, wait := sortInputTarget(s, entries, orderTupleFraction > 0, cat, aggOutputOps(grouped))
+			chargeUpperTarget(plannerSet.costParams(), fetchUpperRel(upper, kind, 0, orderTupleFraction), node, now)
+			late = wait
+		}
+		ctx.lateTarget = late
+	}
+	lateTarget := ctx.lateTarget
 
 	// Build ORDER BY sort keys.  For SRF mode:
 	//   - Pre-sort (selectSrfPreSort): resolve against child schema (ctx unchanged).
@@ -3163,11 +3216,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	var (
-		targets []Expr
-		schema  Schema
-	)
-	if change != nil {
+	if resolved {
+		// above
+	} else if change != nil {
 		if ps != nil || win != nil || agg != nil {
 			return nil, change.misplaced(agg != nil, win != nil)
 		}
@@ -3303,6 +3354,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if lateTarget != (targetCost{}) {
+		proj.ownTarget = lateTarget.asResult(plannerSet.costParams())
+	}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
 	}
@@ -10175,6 +10229,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		if !relKnown {
 			relKeep = nil
 		}
+		if agg != nil {
+			chargeUpperTarget(ps.costParams(), nil, child, windowKeysTarget(windowChain, agg.node))
+		}
 		built, werr := createWindowPaths(upper, windowChain, child, ps, tupleFraction, chainKeep, relKeep)
 		if werr != nil {
 			return nil, nil, nil, werr
@@ -11746,6 +11803,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
+		if err := coerceLiterals(agg.cat, x.Pos(), "=", &lv, &rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.RowExpr:
@@ -11851,6 +11911,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(agg.cat, l), overBaseType(agg.cat, r)
+		if err := coerceLiterals(agg.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
 		}
@@ -11870,7 +11933,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12007,7 +12070,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(agg.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
@@ -12029,7 +12092,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			args[i] = r
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
-		return fc, coerceCommonTypeArgs(fc)
+		return fc, coerceCommonArgs(agg.cat, fc)
 	case *parser.StarExpr:
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
@@ -12165,6 +12228,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(win.input.cat, l), overBaseType(win.input.cat, r)
+		if err := coerceLiterals(win.input.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
 		}
@@ -12184,7 +12250,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12250,6 +12316,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 		}
+		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
 		coerceCaseOperands(out)
 		if x.Else != nil {
 			els, err := resolveExprAfterWindow(x.Else, win)
@@ -12288,7 +12357,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(win.input.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
@@ -12314,7 +12383,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		return coerceInList(&InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}), nil
+		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		if err := coerceListLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		return coerceInList(out), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12339,6 +12412,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		rv, err := resolveExprAfterWindow(x.Right, win)
 		if err != nil {
+			return nil, err
+		}
+		if err := coerceLiterals(win.input.cat, x.Pos(), "=", &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
@@ -12461,6 +12537,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		return nil, err
 	}
 	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
+		return nil, err
+	}
+	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
 	return coerceInList(out), nil
@@ -17766,8 +17845,10 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 			schema = append(schema, cols...)
 			continue
 		}
-		expr, err := resolveExpr(t.Expr, ctx)
-		if err != nil {
+		expr, err := ctx.resolved[t.Expr], error(nil)
+		if expr != nil {
+			delete(ctx.resolved, t.Expr)
+		} else if expr, err = resolveExpr(t.Expr, ctx); err != nil {
 			return nil, nil, err
 		}
 		name, typ := targetMeta(expr, t)
@@ -18260,6 +18341,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// TypedStringLit `int2 'value'`: column name is the type name.
 	// Matches PostgreSQL's FigureColname() for `type 'string'` syntax. M0097-0003.
 	if tsl, ok := e.(*TypedStringLit); ok {
+		if strings.EqualFold(tsl.Type, "decimal") {
+			return "numeric", exprType(e)
+		}
 		return tsl.Type, exprType(e)
 	}
 	// IntervalLit `interval '1 day'` (SQL-standard `interval 'N' unit` syntax,
@@ -20121,6 +20205,9 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 			if err != nil {
 				return nil, err
 			}
+			if err := coerceLiterals(ctx.cat, pos, "=", &lhs, &rhs); err != nil {
+				return nil, err
+			}
 			lhs, rhs = coerceComparisonOperands(lhs, rhs)
 			cmp := &BinaryOp{pos: pos, Op: parser.OpEq, Left: lhs, Right: rhs}
 			andTerms = append(andTerms, cmp)
@@ -20220,6 +20307,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		}
 		if ctx != nil {
 			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
+				return nil, err
+			}
+			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
 		}
@@ -20969,6 +21059,9 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
+	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
+		return nil, err
+	}
 	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExpr(x.Else, ctx)
@@ -21010,6 +21103,9 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 			return nil, err
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
+	}
+	if err := coerceCaseLiterals(agg.cat, out); err != nil {
+		return nil, err
 	}
 	coerceCaseOperands(out)
 	if x.Else != nil {
@@ -21182,6 +21278,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(ctx.cat, l), overBaseType(ctx.cat, r)
+		if err := coerceLiterals(ctx.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		// For comparisons involving a `name` type, coerce the non-name side
 		// to "name" so the executor truncates it to 63 chars (NAMEDATALEN-1),
 		// matching PostgreSQL's namecmp() semantics. M0097-0003.
@@ -21230,7 +21329,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -21378,7 +21477,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(ctx.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
@@ -21471,6 +21570,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
+		if err := coerceLiterals(ctx.cat, x.Pos(), "=", &lv, &rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.ArraySubscriptExpr:
@@ -21487,7 +21589,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			args[i] = r
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
-		return fc, coerceCommonTypeArgs(fc)
+		return fc, coerceCommonArgs(ctx.cat, fc)
 	case *parser.GroupingCall:
 		if r, err := resolveOuterAgg(x, ctx); r != nil || err != nil {
 			return r, err

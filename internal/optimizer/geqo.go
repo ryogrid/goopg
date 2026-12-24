@@ -235,6 +235,7 @@ func geqoSearch(s *searchCtx, builder joinRelBuilder, effort int) (*Path, error)
 	}
 	// apply_scanjoin_target_to_paths' generate_useful_gather_paths for the
 	// topmost scan/join rel, which merge_clump skipped.
+	s.applyScanJoinTarget(joinrel)
 	if s.queryTopRelids != 0 && joinrel.Relids == s.queryTopRelids {
 		s.generateUsefulGatherPaths(joinrel, false)
 	}

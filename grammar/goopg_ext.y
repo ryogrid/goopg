@@ -1894,6 +1894,13 @@ fn_param_name:
 fn_type:
 		col_type_name   { $$ = $1 }
 	| TRIGGER           { $$ = &typeWithArgs{ct: castType{name: "trigger"}} }
+	| column_type_ref '%' TYPE_P   { $$ = &typeWithArgs{ct: castType{name: typeOfColumn($1)}, column: $1} }
+
+/* func_type's type_function_name attrs, of a column. An unreserved keyword as the first
+   name, which PostgreSQL takes, conflicts with the attributes after the last type. */
+column_type_ref:
+		IDENT '.' ColId                             { $$ = []string{$1, $3} }
+	| IDENT '.' ColId '.' ColId                     { $$ = []string{$1, $3, $5} }
 
 fn_arg_mode:
 		IN_P        { $$ = int(FuncArgIn) }
@@ -2529,7 +2536,7 @@ type_field_list:
    parseCreateType's inner scan does. */
 type_field:
 		ColId col_type_name opt_field_collate
-			{ $$ = NewTypeField($1, rawTypeSpan(yylex, $<p>2), $3) }
+			{ $$ = NewTypeField($1, typeSpelling(yylex, $2, $<p>2), $3) }
 
 opt_field_collate:
 		/* empty */          { $$ = "" }
@@ -2562,6 +2569,7 @@ type_opt_name:
 type_opt_value:
 		ColId                           { $$ = []TypeOption{{Kind: 'n', Value: lowerIdent($1)}} }
 	| ColId '(' opt_func_args ')'       { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
+	| words_type_name                   { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
 	| ColId '.' ColId                   { $$ = []TypeOption{{Kind: 'n', Schema: lowerIdent($1), Value: lowerIdent($3)}} }
 	| SCONST                            { $$ = []TypeOption{{Kind: 's', Value: $1}} }
 	| signed_iconst                     { $$ = []TypeOption{{Kind: 'i', Value: strconv.FormatInt($1, 10)}} }
@@ -2577,16 +2585,38 @@ range_opt_list:
    other three are object names of which legacy keeps only the last part. */
 range_opt:
 		ColId '=' range_opt_value
-			{ $$ = &kvPair{key: lowerIdent($1), val: rawTypeSpan(yylex, $<p>3), last: $3} }
+			{ $$ = &kvPair{key: lowerIdent($1), val: $3} }
 	/* COLLATION is a type_func_name keyword, not a ColId, so it needs its own
 	   alternative; the other three option names are ordinary identifiers. */
 	| COLLATION '=' range_opt_value
-			{ $$ = &kvPair{key: "collation", val: rawTypeSpan(yylex, $<p>3), last: $3} }
+			{ $$ = &kvPair{key: "collation", val: $3} }
 
 /* `SUBTYPE = int4[]` is a real spelling, so the value takes an array tail;
    the three name-valued options never carry one and ignore it. */
 range_opt_value:
-		qualified_name opt_array_tail    { $$ = qnLastPart($1) }
+		col_type_name    { $$ = typeSpelling(yylex, $1, $<p>1) }
+
+/* The type names of gram.y that are more than one word. */
+type_zone:
+		WITH_LA TIME ZONE       { $$ = "" }
+	| WITHOUT_LA TIME ZONE      { $$ = "" }
+
+typmod_list:
+		ICONST                   { $$ = "" }
+	| typmod_list ',' ICONST     { $$ = "" }
+
+words_type_name:
+		DOUBLE_P PRECISION                 { $$ = "" }
+	| BIT VARYING opt_typmod_p             { $$ = "" }
+	| character_word VARYING opt_typmod_p  { $$ = "" }
+	| NATIONAL character_word opt_typmod_p { $$ = "" }
+	| NATIONAL character_word VARYING opt_typmod_p  { $$ = "" }
+	| TIME type_zone                       { $$ = "" }
+	| TIMESTAMP type_zone                  { $$ = "" }
+
+opt_typmod_p:
+		/* empty */             { $$ = "" }
+	| '(' typmod_list ')'       { $$ = "" }
 
 drop_type_stmt:
 		DROP TYPE_P opt_if_exists_drop drop_name_list opt_drop_behavior
@@ -3481,11 +3511,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $<p>4, $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
 	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $<p>6, $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
 
 /* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
    and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal

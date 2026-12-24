@@ -348,6 +348,7 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 			// offered after set_cheapest could never become CheapestTotal and
 			// would be invisible to the level above. It is a no-op until a
 			// joinrel has partial paths (C-19f).
+			s.applyScanJoinTarget(rel)
 			s.generateUsefulGatherPaths(rel, false)
 			setCheapest(rel)
 			// R53 Step-0: one L-number per relset, after the whole level's

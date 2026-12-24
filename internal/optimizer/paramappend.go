@@ -380,9 +380,8 @@ func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, c
 		return nil
 	}
 	p.Rows = clampRowEst(p.Rows)
-	info := baseRelInfo{table: tbl, baseRows: childRelTuples(member.baseLeaf, tbl), localFilter: memberLocalFilter(member.baseLeaf)}
-	_, _, qualOps := baseSeqScanCostInputs(info, member.baseLeaf, member.Rows, member.Width)
-	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(memberLocalFilter(member.baseLeaf), nil))
+	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps+float64(len(p.IndexClauses)))
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, member.baseLeaf)
 	return p

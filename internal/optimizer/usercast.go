@@ -408,7 +408,7 @@ func castBuiltinOperator(cat catalog.Catalog, pos int, code parser.OpCode, args 
 	if len(in) == 1 {
 		return &UnaryOp{pos: pos, Op: code, Operand: in[0]}, nil
 	}
-	if e := builtinOperatorImpl(pos, code, in[0], in[1]); e != nil {
+	if e := builtinOperatorImpl(cat, pos, code, in[0], in[1]); e != nil {
 		return e, nil
 	}
 	b := &BinaryOp{pos: pos, Op: code, Left: in[0], Right: in[1]}

@@ -176,6 +176,8 @@ type joinlistProblem struct {
 	// `distinct_pathkeys` the same way (M0146-0223).
 	groupPathkeys    []PathKey
 	distinctPathkeys []PathKey
+	target           targetCost // of the topmost rel (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
 
 	// spineAbove reports that a pinned outer spine sits above this
 	// problem's tree: the spine's ON quals read the searched subtree's
@@ -604,6 +606,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	itemSpans := make([]leafSpan, len(items))
 	for i, it := range items {
 		bindings[i], scans[i], infos[i] = it.binding, it.node, it.info
+		infos[i].trivialTarget = infos[i].localFilter == nil && trivialSubqueryTarget(scans[i], it.binding.alias, prob.selectColumns, prob.neededCols)
+		if infos[i].trivialTarget {
+			scans[i].(*SubqueryScan).trivial = true
+		}
 		sp, okSp := leafSpanWindow(prob.leafSpans, it.lo, it.hi)
 		if !okSp {
 			return joinlistRel{}, fmt.Errorf(
@@ -732,6 +738,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan
 	// leaves, now that the clause list and query pathkeys it reads exist.
+	s.target = prob.target
 	s.addCTEScanPathkeys()
 	s.neededCols, s.neededColsKnown = prob.neededCols, prob.neededColsKnown
 	s.outputCols, s.outputColsKnown = prob.outputCols, prob.outputColsKnown
@@ -807,6 +814,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	//
 	// It runs before the level-2 search reads `CheapestTotal` (DESIGN.md §5;
 	// the GOOPG_GATHER_PATHS `off`/`top` arms were retired at M0147-0046).
+	if s.nrels == 1 {
+		s.applyScanJoinTarget(s.findRel(1))
+	}
 	s.addBaseRelGatherPaths()
 	// GEQO: when the query has >= geqo_threshold base relations and geqo is
 	// enabled, use the genetic query optimizer instead of the DP search.

@@ -233,6 +233,7 @@ type searchCtx struct {
 	// queryPathkeysCut says that the statement wants more than this. What a wrapper
 	// sorts has to be all of it.
 	queryPathkeysCut bool
+	target           targetCost // joinlistProblem.target
 	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
 	// members (joinForeignMembers), and memberClauses are the originals of the
 	// clauses that forMembers has copied.
@@ -543,7 +544,7 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// M0149-0001h1a80: a function scan is cost_functionscan, not a
 			// sub-plan.
 			p.Cost = c
-		} else if ri.subproblemAlts != nil {
+		} else if ri.subproblemAlts != nil || ri.trivialTarget {
 			p.Cost = costSubproblemLeaf(leaf)
 		} else if isSubplanLeaf(leaf) {
 			// M0144-0011b-1: a leaf that wraps a finished SUB-PLAN is not a
@@ -604,12 +605,13 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 		if !ok || scan.Table == nil || memberLocalFilter(m) != nil {
 			return Cost{}, false
 		}
-		pages, tuples := memberSeqScanSize(m, scan.Table)
+		pages, tuples := memberSeqScanSize(m, scan.Table, i == 0 && scan.Table.PartitionParentOID == 0)
 		mc := costSeqscan(cp, pages, tuples, 0)
 		if i == 0 {
 			c.Startup = mc.Startup
 		}
 		c.Total += mc.Total
+		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output())})
 	}
 	// The Append's rows are the members' rows summed — the rel's own size
 	// (set_append_rel_size).
@@ -617,12 +619,19 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 	return c, true
 }
 
+// hasInheritors says that tbl is no partitioned table and has children.
+func (s *searchCtx) hasInheritors(tbl *catalog.Table) bool {
+	im := inMemoryCat(s.cat)
+	return im != nil && tbl != nil && len(tbl.PartitionKey) == 0 && len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
+}
+
 // memberSeqScanSize is estimate_rel_size (plancat.c,
 // table_block_relation_estimate_size) for an appendrel member's table: the
 // live size when the table is ANALYZEd (liveRelSize), otherwise its current
 // block count through the 10-page heuristic for a never-vacuumed relation —
 // PG prices an empty regress partition at 10 pages and their tuple density.
-func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
+// parent marks the table whose children the others are.
+func memberSeqScanSize(member Node, tbl *catalog.Table, parent bool) (int64, float64) {
 	if p, t, ok := liveRelSize(tbl); ok {
 		return p, t
 	}
@@ -636,7 +645,7 @@ func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
 	}
 	in := relSizeInputs{
 		curpages:    blocks,
-		hasSubclass: len(tbl.PartitionKey) > 0,
+		hasSubclass: parent || len(tbl.PartitionKey) > 0,
 		fillfactor:  tbl.Fillfactor,
 		dataWidth:   tableDataWidth(tbl),
 	}
@@ -644,7 +653,7 @@ func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
 		in.relpages, in.reltuples, in.analyzed = int64(tbl.Stats.Pages), tbl.Stats.RowCount, tbl.Stats.Analyzed
 	}
 	pages, t := estimateRelSize(in)
-	if t < 1 {
+	if t < 1 && !parent {
 		t = tuples
 	}
 	return pages, t
@@ -918,6 +927,7 @@ func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 // costSubproblemLeaf is the cost of a searched sub-problem: make_rel_from_joinlist
 // hands its joinrel to the enclosing search as it is, with no scan above it.
 func costSubproblemLeaf(leaf Node) Cost {
+	chargeDerivedLeafLevel(leaf)
 	sub := subplanLeafSubpathCost(leaf)
 	return Cost{Startup: sub.StartupCost, Total: sub.TotalCost}
 }

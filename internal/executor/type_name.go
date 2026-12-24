@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -35,6 +36,48 @@ func lookupTypeName(c *parsefunc.Catalog, t parser.ColumnType, pos int) error {
 		return &ExecError{Code: e.Code, Message: e.Message, Pos: pos}
 	}
 	return err
+}
+
+// columnTypeReferences replaces the types of the form t.a%TYPE in args.
+func columnTypeReferences(ctx *Context, args []parser.FunctionArg) ([]parser.FunctionArg, error) {
+	args = slices.Clone(args)
+	for i := range args {
+		var err error
+		if args[i].Type, err = columnTypeReference(ctx, args[i].Type); err != nil {
+			return nil, err
+		}
+	}
+	return args, nil
+}
+
+// columnTypeReference is the case pct_type of LookupTypeNameExtended.
+func columnTypeReference(ctx *Context, t parser.ColumnType) (parser.ColumnType, error) {
+	if t.OfColumn == nil {
+		return t, nil
+	}
+	of := t.OfColumn
+	n := len(of)
+	rel := parser.ObjectName{Name: of[n-2]}
+	if n > 2 {
+		rel.Schema = of[n-3]
+	}
+	tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
+	if !ok {
+		return t, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", rel)}
+	}
+	at := columnNumber(tbl, of[n-1])
+	if at < 0 || tbl.Columns[at].Dropped {
+		return t, &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", of[n-1], rel.Name), Pos: t.Pos()}
+	}
+	c := tbl.Columns[at]
+	oid := uint32(buildUserPGAttributeRow(ctx.Catalog, tbl, c)[2].Int)
+	types := functionCatalog(ctx)
+	ctx.AddNotice(fmt.Sprintf("type reference %s converted to %s", t.Name, types.FormatTypeBE(oid)))
+	out := parser.NewColumnType("", c.Type.Name, c.Type.Args, c.Type.IsArray)
+	if oid >= catalog.FirstUserOID {
+		out = parser.NewColumnType("", types.GoopgTypeName(oid), nil, false)
+	}
+	return splitTypeName(out), nil
 }
 
 // splitTypeName gives the schema and the brackets of a name their own fields.
@@ -193,4 +236,14 @@ func (o *ddlOp) checksFunctionBodies() bool {
 		return false
 	}
 	return true
+}
+
+// pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema.
+func pgTypeofOID(ctx *Context, cat catalog.Catalog, name string) uint32 {
+	if ctx != nil && ctx.Catalog != nil && strings.Contains(name, ".") {
+		if oid := functionCatalog(ctx).StoredTypeOID(name); oid != 0 {
+			return oid
+		}
+	}
+	return pgTypeofOIDForName(cat, name)
 }

@@ -92,19 +92,19 @@ func rollupSortKeys(aggNode *Aggregate) ([]SortKey, bool) {
 // again) and a cost_agg(AGG_SORTED) over that sort, with its own column and
 // group counts. One rollup is the M0146-0020a single-pass price unchanged.
 func costSortedRollups(cp costParams, a *Aggregate, seed *Path, inputRows, inputStartup, inputTotal float64, firstCols int, numGroups float64) Cost {
-	nAggs := len(a.Aggs)
+	ac := aggClauseCosts(cp, a, aggSplitSimple)
 	if len(a.Rollups) <= 1 {
-		return costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, firstCols, numGroups, nAggs)
+		return costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, firstCols, numGroups, ac)
 	}
 	perSet, ok := groupingSetGroupCounts(a, int64(inputRows))
 	if !ok {
-		return costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, firstCols, numGroups, nAggs)
+		return costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, firstCols, numGroups, ac)
 	}
 	rollupGroups := func(r GroupingRollup) float64 { return rollupGroupCount(perSet, r) }
-	out := costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, len(a.Rollups[0].Order), rollupGroups(a.Rollups[0]), nAggs)
+	out := costAggSortedRollup(cp, inputRows, inputStartup, inputTotal, len(a.Rollups[0].Order), rollupGroups(a.Rollups[0]), ac)
 	for _, r := range a.Rollups[1:] {
 		srt := costSortRunWithWidth(cp, inputRows, pathNCols(seed), pathAvgVarBytes(seed), -1, pathWidth(seed), "rollup")
-		agg := costAggSortedRollup(cp, inputRows, srt.Startup, srt.Total, len(r.Order), rollupGroups(r), nAggs)
+		agg := costAggSortedRollup(cp, inputRows, srt.Startup, srt.Total, len(r.Order), rollupGroups(r), ac)
 		out.Total += agg.Total
 	}
 	return out
@@ -210,26 +210,26 @@ func costMixedRollups(cp costParams, a *Aggregate, hashed, sorted []GroupingRoll
 	if !ok || len(hashed) == 0 || len(sorted) == 0 {
 		return Cost{}, 0, false
 	}
-	nAggs := len(a.Aggs)
+	nAggs, ac := len(a.Aggs), aggClauseCosts(cp, a, aggSplitSimple)
 	disabled := 0
 	if !enableHashAgg {
 		disabled += len(hashed)
 	}
 	h0 := hashed[0]
-	cost := costAgg(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(h0.Order),
-		rollupGroupCount(perSet, h0), nAggs, inWidth)
-	blocking := inputTotal + cp.cpuOperatorCost*float64(nAggs)*inputRows +
+	cost := costAggClause(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(h0.Order),
+		rollupGroupCount(perSet, h0), nAggs, inWidth, ac)
+	blocking := inputTotal + ac.transPerTuple*inputRows +
 		cp.cpuOperatorCost*float64(len(h0.Order))*inputRows
 	cost.Startup = inputStartup + (cost.Startup - blocking)
 	for _, r := range hashed[1:] {
-		c := costAgg(cp, AggStrategyHashed, inputRows, 0, 0, len(r.Order), rollupGroupCount(perSet, r), nAggs, inWidth)
+		c := costAggClause(cp, AggStrategyHashed, inputRows, 0, 0, len(r.Order), rollupGroupCount(perSet, r), nAggs, inWidth, ac)
 		cost.Total += c.Total
 	}
-	c := costAggSortedRollup(cp, inputRows, 0, 0, len(sorted[0].Order), rollupGroupCount(perSet, sorted[0]), nAggs)
+	c := costAggSortedRollup(cp, inputRows, 0, 0, len(sorted[0].Order), rollupGroupCount(perSet, sorted[0]), ac)
 	cost.Total += c.Total
 	for _, r := range sorted[1:] {
 		srt := costSortRunWithWidth(cp, inputRows, pathNCols(seed), pathAvgVarBytes(seed), -1, pathWidth(seed), "rollup")
-		agg := costAggSortedRollup(cp, inputRows, srt.Startup, srt.Total, len(r.Order), rollupGroupCount(perSet, r), nAggs)
+		agg := costAggSortedRollup(cp, inputRows, srt.Startup, srt.Total, len(r.Order), rollupGroupCount(perSet, r), ac)
 		cost.Total += agg.Total
 		if !cp.enableSort {
 			disabled++
