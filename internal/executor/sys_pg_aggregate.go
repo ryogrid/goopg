@@ -83,7 +83,7 @@ func pgAggregateRel(ctx *Context) storage.RelFileNode {
 // the TID for later ALTER updates) plus the pg_aggregate row with its 2650
 // entry.
 func writeAggregateCatalogRows(ctx *Context, agg *catalog.UserAggregate, schema string) error {
-	if !catalogHeapSyncAvailable(ctx) {
+	if !catalogHeapSyncAvailable(ctx) || isTempSchemaName(schema) {
 		return nil
 	}
 	if err := syncRoutineToCatalogHeap(ctx, routineForAggregate(ctx.Catalog, agg, schema)); err != nil {
