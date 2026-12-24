@@ -294,6 +294,10 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 			walkExprTree(q, visit)
 		}
 		walkPlanExprs(n.Outer, visit)
+	case *TidScan:
+		for _, q := range n.TidQuals {
+			walkExprTree(q, visit)
+		}
 	case *BitmapIndexScan:
 		if n.Key != nil {
 			walkExprTree(n.Key, visit)
@@ -704,6 +708,10 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 		c.schema = remapSchema(n.schema)
 		return &c, nil
 	case *BitmapHeapScan:
+		c := *n
+		c.schema = remapSchema(n.schema)
+		return &c, nil
+	case *TidScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
 		return &c, nil

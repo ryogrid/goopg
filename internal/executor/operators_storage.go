@@ -4616,7 +4616,7 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -4720,10 +4720,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	return nil
 }
 
-// storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+// storedForeign takes a row that was moved from one table to foreign table leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
 	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID = tid, has
+		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
@@ -5016,7 +5017,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if err := o.updateLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5056,7 +5057,7 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -5283,7 +5284,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	if err := o.deleteLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5332,12 +5333,21 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 // the whole call is one sequential scan reading every visible tuple, recorded
 // (numscans + tuples_returned) at clean completion. M0118-0009 (`stats`, rung 6).
 func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	return scanMatchingAt(ctx, rel, statOID, cols, pred, nil, fn)
+}
+
+// scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
+func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
 	}
+	first := storage.BlockNumber(0)
+	if at != nil {
+		first, nBlocks = at.Block, min(nBlocks, at.Block+1)
+	}
 	var examined int64 // visible tuples read across all blocks (tuples_returned)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	for blk := first; blk < nBlocks; blk++ {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
 			return err
@@ -5367,6 +5377,9 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		scanRow := make(Row, len(cols))
 		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
+			if at != nil && slot != at.Offset {
+				continue
+			}
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
 				if errors.Is(err, storage.ErrUnsupportedItem) || errors.Is(err, storage.ErrInvalidSlot) {

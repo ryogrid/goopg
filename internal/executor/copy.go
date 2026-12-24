@@ -482,7 +482,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		missing:          missing,
 		needsConstraints: needsConstraints,
 		srcEnc:           srcEnc,
-		multiInsert:      copyUsesMultiInsert(ctx, plan.Table, cols, missing),
+		multiInsert:      !plan.WhereVolatile && copyUsesMultiInsert(ctx, plan.Table, cols, missing),
 	}
 	c.beginForeignRoute()
 	return c, nil
@@ -799,6 +799,16 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// so this sits inside the needsConstraints gate. M0149-0044a.
 		if err := autoGenerateSerialValues(c.ctx, c.plan.Table, c.cols, row, c.missing); err != nil {
 			return err
+		}
+	}
+
+	if where := c.plan.Where; where != nil {
+		v, err := evalExpr(where, row, c.ctx)
+		if err != nil {
+			return err
+		}
+		if v.IsNull() || !v.BoolValue() {
+			return nil
 		}
 	}
 

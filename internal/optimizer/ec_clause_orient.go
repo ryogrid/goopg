@@ -282,6 +282,10 @@ func applyECOrientation(n Node, want ecOrientation) {
 			orient(q)
 		}
 		orient(x.Cond)
+	case *TidScan:
+		for _, q := range x.TidQuals {
+			orient(q)
+		}
 	}
 }
 

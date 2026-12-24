@@ -336,6 +336,8 @@ PostgreSQL (since 14) plans the source once: an Append over the target's members
 `ctid` or the wrapper's row identity as junk columns (`add_row_identity_var`, `distribute_row_identity_vars`, appendinfo.c); one ModifyTable
 picks the result relation by `tableoid` (`ExecModifyTable`, `ExecLookupResultRelByOid`).
 
+**Trees with foreign members are done** (06 §6): one plan, one loop, rows given to the members by `tableoid`. What follows is the state before, and the plan for local trees.
+
 goopg has three designs: loops for local targets, `planForeignChange` for a foreign one, and `ModifyTree` (06 §6), which plans each foreign
 member on its own and runs the loop for the local ones. That is why "other tables are read once for each foreign member", why the join is not in EXPLAIN,
 why 15 upstream lines have the reason `inherit`, and why local joins are quadratic.

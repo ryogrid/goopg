@@ -43,6 +43,8 @@ type dmlMember struct {
 	// of them that read the target only, joint those that read more.
 	quals, own, joint []optimizer.Expr
 
+	at *storage.ItemPointer // the only row that is changed, for WHERE CURRENT OF
+
 	refs *bool // the answer of referenced
 
 	attrs *indexAttrs
@@ -158,14 +160,32 @@ func lockTargetMembers(ctx *Context, n optimizer.Node) error {
 	case *optimizer.Merge:
 		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
 	}
+	if t := treeOf(n); t != nil {
+		for _, tbl := range localMembers(t) {
+			if err := lockTargetMember(ctx, target, tbl); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	tables, _ := dmlTables(ctx, target, only, cond)
 	for _, tbl := range tables[1:] {
 		if tbl.ForeignServerName != "" {
-			continue // its own node in the plan
+			continue // refused when it is executed
 		}
 		if err := lockTargetMember(ctx, target, tbl); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func treeOf(n optimizer.Node) *optimizer.ModifyTree {
+	switch x := n.(type) {
+	case *optimizer.Update:
+		return x.Tree
+	case *optimizer.Delete:
+		return x.Tree
 	}
 	return nil
 }
@@ -179,9 +199,8 @@ func lockTargetMember(ctx *Context, target, tbl *catalog.Table) error {
 
 // dmlMembers returns the local tables that a statement on target changes, and
 // locks them. cond is as in dmlTables.
-func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.Expr, tree *foreignTree, refused string) ([]*dmlMember, error) {
+func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.Expr, refused string) ([]*dmlMember, error) {
 	tables, partition := dmlTables(ctx, target, only, cond)
-	tables = tree.locals(tables)
 	if refused == "" {
 		if err := refuseForeignHeap(ctx, tables...); err != nil {
 			return nil, err
@@ -189,6 +208,12 @@ func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.E
 	} else if err := refuseForeignTarget(ctx, refused, tables...); err != nil {
 		return nil, err
 	}
+	return dmlMembersOf(ctx, target, tables, partition)
+}
+
+// dmlMembersOf is dmlMembers for known tables. partition says which are partitions,
+// or all are if target has any and it is nil.
+func dmlMembersOf(ctx *Context, target *catalog.Table, tables []*catalog.Table, partition map[uint32]bool) ([]*dmlMember, error) {
 	members := make([]*dmlMember, 0, len(tables))
 	im, _ := underlyingInMemory(ctx.Catalog)
 	for _, tbl := range tables {
@@ -207,7 +232,7 @@ func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.E
 		} else if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
 			return nil, err
 		}
-		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID]}
+		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID] || partition == nil && target.PartitionMethod != ""}
 		if tbl != target {
 			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
 				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
@@ -263,7 +288,7 @@ func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes [
 		m.quals, m.own, m.joint = quals, own, joint
 		if m.tbl != target {
 			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
-				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID, m.tbl.OID)
 			}
 		}
 	}
@@ -335,7 +360,7 @@ func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []o
 	}
 	own, ok := (*e)[tbl.OID]
 	if !ok {
-		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID, tbl.OID)
 		if *e == nil {
 			*e = memberExprs{}
 		}
@@ -379,7 +404,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 		}
 	}
 	pair := MaterializedSlot{hasCTID: true} // the target's row and a joined one
-	return scanMatching(ctx, m.rel, m.tbl.OID, m.cols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
+	return scanMatchingAt(ctx, m.rel, m.tbl.OID, m.cols, scanPred, m.at, func(blk storage.BlockNumber, slot uint16, row Row) error {
 		ptr := storage.ItemPointer{Block: blk, Offset: slot}
 		if recheck {
 			if ok, err := rowQualifies(ctx, m, m.own, row, nil, ptr); err != nil || !ok {
@@ -424,7 +449,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 // found.
 func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
-	if err := o.reach(m.tbl, &o.retRows); err != nil {
+	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
 	newRow, err := o.newVersion(m, row, from, ptr)
@@ -442,7 +467,15 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			o.merge.latest, o.merge.ptr = latest, t.ptr
 			return false, nil
 		}
-		ok, err := rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		var ok bool
+		var err error
+		if o.tree != nil {
+			if ok, err = o.tree.recheck(ctx, t.ptr); ok && err == nil {
+				o.given, from = o.tree.given(), o.tree.joined(m.tbl.OID)
+			}
+		} else {
+			ok, err = rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		}
 		if err != nil || !ok {
 			return false, err
 		}
@@ -676,6 +709,8 @@ func (o *updateOp) checkMoveReferences(m *dmlMember) error {
 // moveRow inserts the row that was deleted from m into the partition dst.
 func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPointer, oldRow, row, joined Row) error {
 	ctx := o.ctx
+	o.retOldFrom = m.tbl
+	defer func() { o.retOldFrom = nil }()
 	oldParent, err := m.detoasted(ctx, oldRow)
 	if err != nil {
 		return err
@@ -696,7 +731,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if dst.ForeignServerName != "" {
 		// The router counts the row, if a trigger did not drop it, and has it for
 		// RETURNING.
-		return o.route.insert(dst, row, o.storedForeign(dst, oldParent, joined))
+		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, oldParent, o.tree.in(dst, joined)))
 	}
 	row, ok, err := beforeInsertInPartition(ctx, dst, row, o.route.flush)
 	if err != nil || !ok {
@@ -791,6 +826,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 		}
 	}
 	o.rowsAffected++
+	from = o.tree.in(tbl, from)
 	if o.merge != nil {
 		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored)
 	}
@@ -816,10 +852,15 @@ func (o *updateOp) updateLocal() error {
 		o.fks = nil
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.FromScans, o.plan.FromPred, o.updateViewRow)
 	}
-	if err := o.begin(ctx, o.plan); err != nil {
-		return err
+	if o.tree != nil {
+		o.begin(ctx, o.plan)
+		o.prepare()
+		return o.tree.change(ctx, o.plan.Table, func(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
+			o.given = o.tree.given()
+			return o.updateRow(m, ptr, row, from)
+		}, o.changed)
 	}
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignUpdateRefused)
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), optimizer.ForeignUpdateRefused)
 	if err != nil {
 		return err
 	}
@@ -832,7 +873,11 @@ func (o *updateOp) updateLocal() error {
 		if m.colMap == nil {
 			m.setRefs, m.setRefsAll = updateSetRefCols(o.plan.Set, len(m.cols))
 		}
-		if len(sets) == 0 && len(members) == 1 && o.plan.Tree == nil && o.idxScan != nil && o.idxScan.Key != nil {
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+				return o.updateRow(m, ptr, row, from)
+			})
+		} else if len(sets) == 0 && len(members) == 1 && o.idxScan != nil && o.idxScan.Key != nil {
 			// One equality key; the scan below does any other index condition.
 			err = o.updateViaIndex(m)
 		} else {
@@ -850,7 +895,7 @@ func (o *updateOp) updateLocal() error {
 // deleteRow deletes the row at ptr, whose version row the scan found.
 func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
-	if err := o.reach(m.tbl, &o.retRows); err != nil {
+	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
 	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusUpdate}
@@ -859,7 +904,15 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			o.merge.latest, o.merge.ptr = latest, t.ptr
 			return false, nil
 		}
-		ok, err := rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		var ok bool
+		var err error
+		if o.tree != nil {
+			if ok, err = o.tree.recheck(ctx, t.ptr); ok && err == nil {
+				from = o.tree.joined(m.tbl.OID)
+			}
+		} else {
+			ok, err = rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		}
 		if ok {
 			row = latest
 		}
@@ -902,8 +955,8 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			}
 		}
 	}
-	o.rowsAffected++
 	if len(o.plan.Returning) == 0 && !o.merge.returning() {
+		o.rowsAffected++
 		return true, nil
 	}
 	full, err := m.detoasted(ctx, row)
@@ -913,11 +966,18 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 	if full, err = m.toTarget(ctx, full); err != nil {
 		return false, err
 	}
+	return true, o.deleted(m.tbl, t.ptr, full, from)
+}
+
+// deleted counts the row of tbl that was deleted at at, and evaluates RETURNING. row
+// is in the target's column order.
+func (o *deleteOp) deleted(tbl *catalog.Table, at storage.ItemPointer, row, from Row) error {
+	o.rowsAffected++
 	if o.merge != nil {
-		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, full, nil, from, t.ptr, t.ptr)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, tbl, row, nil, from, at, at)
 	}
-	o.retTID, o.hasRetTID, o.retFrom = t.ptr, true, m.tbl
-	return true, o.appendDeleteRetRowWithUsing(full, from)
+	o.retTID, o.hasRetTID, o.retFrom = at, true, tbl
+	return o.appendDeleteRetRowWithUsing(row, from)
 }
 
 func (o *deleteOp) condition() optimizer.Expr {
@@ -934,11 +994,13 @@ func (o *deleteOp) deleteLocal() error {
 	if o.plan.Table.View != nil {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignDeleteRefused)
-	if err != nil {
-		return err
+	if o.tree != nil {
+		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
+			return o.deleted(tbl, at, row, from)
+		})
 	}
-	if err := o.tree.read(); err != nil {
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), optimizer.ForeignDeleteRefused)
+	if err != nil {
 		return err
 	}
 	sets, err := joinSets(ctx, o.plan.Table, members, o.plan.UsingScans, o.condition())
@@ -946,9 +1008,14 @@ func (o *deleteOp) deleteLocal() error {
 		return err
 	}
 	for _, m := range members {
-		err := scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+		change := func(ptr storage.ItemPointer, row, from Row) (bool, error) {
 			return o.deleteRow(m, ptr, row, from)
-		})
+		}
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, change)
+		} else {
+			err = scanMembers(ctx, m, sets, change)
+		}
 		if err != nil {
 			return err
 		}

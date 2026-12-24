@@ -311,6 +311,15 @@ func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName stri
 	if nm == nil {
 		return 0, false
 	}
+	if src == 0 {
+		// see columnIn
+		switch at.(type) {
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+			if rtid, _ := explainNodeRTID(at); nm.bySource[rtid] != "" && nm.cols[rtid][colName] {
+				return rtid, true
+			}
+		}
+	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
@@ -523,6 +532,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 					}
 				}
 			}
+		}
+		if t := treeOf(node); t != nil && len(t.List) == 1 {
+			// The Append that has the name of the target is not in the plan.
+			found = append(found, entry{rtid: -1, base: t.Alias, node: node})
 		}
 		if base, ok := explainRelBaseName(node); ok {
 			if rtid, ok := explainNodeRTID(node); ok {
@@ -767,6 +780,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return p.Name, true
+	case *optimizer.TidScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return strings.ToLower(p.Table.Name), true
 	case *optimizer.BitmapHeapScan:
 		if p.Alias != "" {
 			return p.Alias, true
@@ -842,6 +860,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	case *optimizer.MaterializedCTEScan:
 		rtid = p.RTID
 	case *optimizer.BitmapHeapScan:
+		rtid = p.RTID
+	case *optimizer.TidScan:
 		rtid = p.RTID
 	case *optimizer.GenerateSeries:
 		rtid = p.RTID
@@ -1006,7 +1026,7 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 		return true
 	}
 	return false

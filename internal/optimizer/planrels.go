@@ -57,6 +57,9 @@ func PlanRelations(root Node) []PlanRelation {
 		case *BitmapHeapScan:
 			add(x.Table, false, nil)
 			read(x.Table, x.LockParentOID)
+		case *TidScan:
+			add(x.Table, false, nil)
+			read(x.Table, x.LockParentOID)
 		case *BitmapIndexScan:
 			add(x.Table, false, nil)
 		case *ForeignScan:

@@ -39,6 +39,8 @@ func pushAppendRelRestrictions(root Node) {
 		if f, ok := n.(*Filter); ok {
 			if top, ok := f.Child.(*SetOp); ok && isInheritanceAppendRel(top) {
 				pushFilterIntoAppendRelMembers(f, top)
+			} else {
+				pushFilterToOnlyMember(f)
 			}
 		}
 		for _, sp := range NodeSubplans(n) {
@@ -50,7 +52,7 @@ func pushAppendRelRestrictions(root Node) {
 	walk(root)
 }
 
-// planReadsAppendQuals reports whether the plan modifies rows, or locks them
+// planReadsAppendQuals reports whether the plan modifies rows, or locks them,
 // without computing the plan again (LockRows.Recheck). Their EvalPlanQual
 // recheck re-tests the latest row version against the qual it finds ABOVE the
 // scan chain, so a qual moved into the members would make the recheck test
@@ -58,8 +60,20 @@ func pushAppendRelRestrictions(root Node) {
 func planReadsAppendQuals(root Node) bool {
 	return planHasNode(root, func(n Node) bool {
 		lr, ok := n.(*LockRows)
-		return ok && !lr.Recheck || planModifies(n)
+		return ok && !lr.Recheck || planModifies(n) && !readsOwnQuals(n)
 	})
+}
+
+// readsOwnQuals says that the rows of n are not tested against quals above its
+// scans: a wrapper changes them, or the plan is computed again.
+func readsOwnQuals(n Node) bool {
+	switch x := n.(type) {
+	case *Update:
+		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
+	case *Delete:
+		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
+	}
+	return false
 }
 
 // planTakesRowMarksOrModifies reports whether the plan locks or modifies
@@ -100,6 +114,30 @@ func planHasNode(root Node, is func(Node) bool) bool {
 	}
 	walk(root)
 	return found
+}
+
+// pushFilterToOnlyMember moves f to the foreign table that its child returns the
+// rows of, with the columns in another order: the one partition that pruning has
+// left.
+func pushFilterToOnlyMember(f *Filter) {
+	m, ok := appendRelMemberOf(f.Child)
+	if !ok || f.Predicate == nil {
+		return
+	}
+	if fs, foreign := m.scan.(*ForeignScan); !foreign || fs.Planned {
+		return
+	}
+	for _, p := range m.path {
+		for _, t := range p.Targets {
+			_, column := t.(*ColumnRef)
+			_, null := t.(*NullConst)
+			_, tableoid := t.(*TableOidExpr)
+			if _, constant := t.(*IntegerConst); !column && !null && !tableoid && !constant {
+				return
+			}
+		}
+	}
+	pushFilterIntoMembers(f, f.Child.Output(), []appendRelMember{m})
 }
 
 // isInheritanceAppendRel reports whether s is the top of an inheritance or
@@ -184,8 +222,13 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 	conjuncts := splitAnd(f.Predicate)
 	perMember := make([][]Expr, len(members))
 	var kept []Expr
+	local := true
+	for _, m := range members {
+		_, foreign := m.scan.(*ForeignScan)
+		local = local && !foreign
+	}
 	for _, c := range conjuncts {
-		if !appendRelConjunctMovable(c, out) {
+		if !appendRelConjunctMovable(c, out, local) {
 			kept = append(kept, c)
 			continue
 		}
@@ -235,8 +278,9 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 }
 
 // appendRelConjunctMovable is appendRelConjunctPushable for the finished plan: a
-// member can also evaluate references to outer levels and an InitPlan.
-func appendRelConjunctMovable(c Expr, out Schema) bool {
+// member can also evaluate references to outer levels and an InitPlan, and the
+// scan of a local table its ctid.
+func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 	movable := true
 	known := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		switch x := n.(type) {
@@ -245,7 +289,9 @@ func appendRelConjunctMovable(c Expr, out Schema) bool {
 		case *SubqueryExpr:
 			movable = movable && x.IsNonCorrelated && !planHasEscapingOuterRef(x.Plan, 1)
 			return false
-		case *CTIDExpr, *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
+		case *CTIDExpr:
+			movable = movable && local
+		case *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
 			movable = false
 		default:
 			movable = movable && len(ExprSubplans(n)) == 0

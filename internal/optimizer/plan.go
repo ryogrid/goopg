@@ -117,6 +117,8 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
+	// Old says that it is old.tableoid, that of a row's partition before it moved.
+	Old bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -987,6 +989,8 @@ type SeqScan struct {
 	// parallel-scan claiming) keeps working unchanged. EXPLAIN renders
 	// "Sample Scan on t" instead of "Seq Scan on t" when it is set.
 	TableSample *TableSampleSpec
+	// CurrentOf is Update.CurrentOf, for EXPLAIN: the scan reads one row.
+	CurrentOf string
 	// EstRelRows is the relation-size fallback's row estimate for Table,
 	// stamped once at plan-build time and 0 when it did not apply (the
 	// relation is ANALYZEd, or no live block count was available).
@@ -3419,8 +3423,12 @@ type LockRows struct {
 	Recheck bool
 
 	// members has the RTID of the inheritance parent for those of the scans of
-	// its members, for EXPLAIN.
-	members map[int32]int32
+	// its members, for EXPLAIN. rowTypes has the name of the partitioned table for
+	// the scans of its partitions, tree the target of the UPDATE or DELETE that
+	// the plan is for.
+	members  map[int32]int32
+	rowTypes map[int32]string
+	tree     *ModifyTree
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -3545,6 +3553,7 @@ type Update struct {
 	Table           *catalog.Table
 	Child           Node
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
@@ -3569,10 +3578,9 @@ type Update struct {
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
 
-	// Tree is set if there are foreign tables below Table, and Members are the
-	// nodes that change them.
-	Tree    *ModifyTree
-	Members []Node
+	// Tree is set if there are foreign tables below Table. Child computes the new
+	// values then, and Set only says which columns have one.
+	Tree *ModifyTree
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3585,7 +3593,8 @@ type Delete struct {
 	pos             int
 	Table           *catalog.Table
 	Child           Node
-	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
+	Only            bool   // DELETE FROM ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Returning       []Expr
 	ReturningSchema Schema
 	// OldNewAt is where RETURNING finds the old and then the new row of the
@@ -3601,10 +3610,9 @@ type Delete struct {
 	UsingSchema Schema
 	UsingPred   Expr
 
-	// Foreign, Tree and Members are as in Update.
+	// Foreign and Tree are as in Update.
 	Foreign *ForeignTarget
 	Tree    *ModifyTree
-	Members []Node
 }
 
 func (n *Delete) Pos() int       { return n.pos }
@@ -3833,7 +3841,10 @@ type Copy struct {
 	Endpoint    CopyEndpoint
 	Filename    string
 	Options     []parser.CopyOption
-	schema      Schema
+	// Where is the WHERE of COPY FROM, over the columns of Table.
+	Where         Expr
+	WhereVolatile bool
+	schema        Schema
 }
 
 func (n *Copy) Pos() int       { return n.pos }

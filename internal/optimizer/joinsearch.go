@@ -817,7 +817,7 @@ func isSubplanLeaf(leaf Node) bool {
 		return false
 	}
 	switch leafBaseScan(leaf).(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan:
 		return false
 	case *ForeignScan:
 		// Before planning it is a relation, whose paths the wrapper adds;
@@ -979,7 +979,7 @@ func subplanLeafSubpathCost(leaf Node) PlanCost {
 // false, so their projection keeps its cpu_tuple_cost.
 func projectionCapableNode(n Node) bool {
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
 		*Aggregate, *WindowAgg, *Gather, *GatherMerge, *Result:
 		return true
 	case *Filter:

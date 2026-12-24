@@ -8085,13 +8085,9 @@
 +  Foreign Update on public.orders_2
 +  Foreign Update on public.orders_3
    ->  Append
--        Subplans Removed: 2
+         Subplans Removed: 2
          ->  Foreign Update on public.orders_1
                Remote SQL: UPDATE public.orders SET amount = $1::numeric WHERE ((oid = $2::integer))
-+        ->  Foreign Update on public.orders_2
-+              Remote SQL: UPDATE public.orders SET amount = $1::numeric WHERE ((oid = $2::integer))
-+        ->  Foreign Update on public.orders_3
-+              Remote SQL: UPDATE public.orders SET amount = $1::numeric WHERE ((oid = $2::integer))
 #### 411 initplan,output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  Append
@@ -8185,23 +8181,18 @@
    Foreign Update on public.orders_3
      Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
    ->  Append
--        ->  Async Foreign Scan on public.orders_1
--              Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
-+        ->  Foreign Scan on public.orders_1
-+              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount, orders_1.ctid
-               Filter: (random() >= '0'::double precision)
++        Filter: (random() >= '0'::double precision)
+         ->  Async Foreign Scan on public.orders_1
+               Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
--        ->  Async Foreign Scan on public.orders_2
--              Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
-+        ->  Foreign Scan on public.orders_2
-+              Output: orders_2.oid, orders_2.cust, orders_2.region, orders_2.d, orders_2.amount, orders_2.ctid
-               Filter: (random() >= '0'::double precision)
+         ->  Async Foreign Scan on public.orders_2
+               Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
--        ->  Async Foreign Scan on public.orders_3
--              Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
-+        ->  Foreign Scan on public.orders_3
-+              Output: orders_3.oid, orders_3.cust, orders_3.region, orders_3.d, orders_3.amount, orders_3.ctid
-               Filter: (random() >= '0'::double precision)
+         ->  Async Foreign Scan on public.orders_3
+               Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
 #### 431 output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
@@ -8213,434 +8204,240 @@
    Foreign Update on public.orders_3
      Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
    ->  Append
++        Filter: (random() >= '0'::double precision)
          ->  Foreign Scan on public.orders_1
--              Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
-+              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount, orders_1.ctid
-               Filter: (random() >= '0'::double precision)
+               Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
          ->  Foreign Scan on public.orders_2
--              Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
-+              Output: orders_2.oid, orders_2.cust, orders_2.region, orders_2.d, orders_2.amount, orders_2.ctid
-               Filter: (random() >= '0'::double precision)
+               Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
          ->  Foreign Scan on public.orders_3
--              Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
-+              Output: orders_3.oid, orders_3.cust, orders_3.region, orders_3.d, orders_3.amount, orders_3.ctid
-               Filter: (random() >= '0'::double precision)
+               Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
+-              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+#### 432 traffic
+# UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
+ 
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+ s1 < prepare p1: UPDATE public.orders SET region = $2 WHERE ctid = $1
+ s1 < bind p1: "(0,3)", "b"
+ s1 < bind p1: "(0,64)", "b"
+ s1 < bind p1: "(0,138)", "b"
+ s1 < bind p1: "(1,99)", "b"
+ s1 < bind p1: "(2,80)", "b"
+-s1 < DEALLOCATE p1
+ s1 < CLOSE c1
++s1 < DEALLOCATE p1
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+ s2 < prepare p2: UPDATE public.orders SET region = $2 WHERE ctid = $1
+ s2 < bind p2: "(1,42)", "b"
+ s2 < bind p2: "(2,24)", "b"
+ s2 < bind p2: "(3,1)", "b"
+ s2 < bind p2: "(3,135)", "b"
+-s2 < DEALLOCATE p2
+ s2 < CLOSE c2
++s2 < DEALLOCATE p2
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+ s3 < bind: 
+ s3 < FETCH 100 FROM c3
+ s3 < prepare p3: UPDATE public.orders SET region = $2 WHERE ctid = $1
+ s3 < bind p3: "(3,56)", "b"
+-s3 < DEALLOCATE p3
+ s3 < CLOSE c3
++s3 < DEALLOCATE p3
+ s3 < COMMIT TRANSACTION
 #### 435 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.cust = 5;
--Delete on public.items i
-+Delete on public.items
+ Delete on public.items i
    Foreign Delete on public.items_1 i_1
      Remote SQL: DELETE FROM public.items WHERE ctid = $1
    Foreign Delete on public.items_2 i_2
      Remote SQL: DELETE FROM public.items WHERE ctid = $1
    Foreign Delete on public.items_3 i_3
      Remote SQL: DELETE FROM public.items WHERE ctid = $1
--  ->  Hash Join
--        Output: o.ctid, i.tableoid, i.ctid, ((o.*)::orders), o.tableoid
--        Hash Cond: (i.oid = o.oid)
--        ->  Append
-+  ->  Append
-+        ->  Hash Join
-+              Output: i_1.oid, i_1.ctid, o_4.oid
-+              Hash Cond: (i_1.oid = o_4.oid)
+   ->  Hash Join
+         Output: o.ctid, i.tableoid, i.ctid, ((o.*)::orders), o.tableoid
+         Hash Cond: (i.oid = o.oid)
+         ->  Append
                ->  Foreign Scan on public.items_1 i_1
--                    Output: i_1.oid, i_1.tableoid, i_1.ctid
-+                    Output: i_1.oid, i_1.ctid
+                     Output: i_1.oid, i_1.tableoid, i_1.ctid
                      Remote SQL: SELECT oid, ctid FROM public.items FOR UPDATE
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (o_4.cust = 5)
-+                          ->  Foreign Scan on public.orders_1 o_5
-+                                Output: o_5.cust, o_5.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_2 o_6
-+                                Output: o_6.cust, o_6.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_3 o_7
-+                                Output: o_7.cust, o_7.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Hash Join
-+              Output: i_2.oid, i_2.ctid, o_8.oid
-+              Hash Cond: (i_2.oid = o_8.oid)
                ->  Foreign Scan on public.items_2 i_2
--                    Output: i_2.oid, i_2.tableoid, i_2.ctid
-+                    Output: i_2.oid, i_2.ctid
+                     Output: i_2.oid, i_2.tableoid, i_2.ctid
                      Remote SQL: SELECT oid, ctid FROM public.items FOR UPDATE
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (o_8.cust = 5)
-+                          ->  Foreign Scan on public.orders_1 o_9
-+                                Output: o_9.cust, o_9.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_2 o_10
-+                                Output: o_10.cust, o_10.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_3 o_11
-+                                Output: o_11.cust, o_11.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Hash Join
-+              Output: i_3.oid, i_3.ctid, o_12.oid
-+              Hash Cond: (i_3.oid = o_12.oid)
                ->  Foreign Scan on public.items_3 i_3
--                    Output: i_3.oid, i_3.tableoid, i_3.ctid
-+                    Output: i_3.oid, i_3.ctid
+                     Output: i_3.oid, i_3.tableoid, i_3.ctid
                      Remote SQL: SELECT oid, ctid FROM public.items FOR UPDATE
--        ->  Hash
+         ->  Hash
 -              Output: o.ctid, o.oid, ((o.*)::orders), o.tableoid
--              ->  Append
--                    ->  Foreign Scan on public.orders_1 o_1
--                          Output: o_1.ctid, o_1.oid, o_1.*, o_1.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
--                    ->  Foreign Scan on public.orders_2 o_2
--                          Output: o_2.ctid, o_2.oid, o_2.*, o_2.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
--                    ->  Foreign Scan on public.orders_3 o_3
--                          Output: o_3.ctid, o_3.oid, o_3.*, o_3.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (o_12.cust = 5)
-+                          ->  Foreign Scan on public.orders_1 o_13
-+                                Output: o_13.cust, o_13.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_2 o_14
-+                                Output: o_14.cust, o_14.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                          ->  Foreign Scan on public.orders_3 o_15
-+                                Output: o_15.cust, o_15.oid
-+                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+  ->  Append
-+        ->  Foreign Scan on public.orders_1 o_1
-+              Output: o_1.oid, o_1.cust, o_1.region, o_1.d, o_1.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_2 o_2
-+              Output: o_2.oid, o_2.cust, o_2.region, o_2.d, o_2.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_3 o_3
-+              Output: o_3.oid, o_3.cust, o_3.region, o_3.d, o_3.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
+               ->  Append
+                     ->  Foreign Scan on public.orders_1 o_1
+                           Output: o_1.ctid, o_1.oid, o_1.*, o_1.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
+                     ->  Foreign Scan on public.orders_2 o_2
+                           Output: o_2.ctid, o_2.oid, o_2.*, o_2.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
+                     ->  Foreign Scan on public.orders_3 o_3
+                           Output: o_3.ctid, o_3.oid, o_3.*, o_3.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
 #### 436 inherit
 # DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.cust = 5;
  
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
--s1 < bind: 
--s1 < FETCH 100 FROM c1
--s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
  s1 < bind: 
--s1 < FETCH 100 FROM c4
  s1 < FETCH 100 FROM c1
--s1 < prepare p1: DELETE FROM public.items WHERE ctid = $1
--s1 < bind p1: "(0,137)"
+ s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c4
++s1 < CLOSE c4
+ s1 < FETCH 100 FROM c1
+ s1 < prepare p1: DELETE FROM public.items WHERE ctid = $1
+ s1 < bind p1: "(0,137)"
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
  s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
-+s1 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < CLOSE c5
-+s1 < prepare: DECLARE c9 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < CLOSE c9
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
-+s1 < bind: 
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c4
-+s1 < prepare: DECLARE c13 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < CLOSE c13
-+s1 < prepare p1: DELETE FROM public.items WHERE ctid = $1
-+s1 < bind p1: "(0,137)"
+ s1 < FETCH 100 FROM c1
  s1 < bind p1: "(5,29)"
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
  s1 < bind p1: "(9,78)"
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c1
- s1 < DEALLOCATE p1
--s1 < CLOSE c1
- s1 < CLOSE c4
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c1
+-s1 < DEALLOCATE p1
+ s1 < CLOSE c1
+-s1 < CLOSE c4
++s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
--s2 < bind: 
--s2 < FETCH 100 FROM c5
--s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
+ s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
++s2 < CLOSE c5
+ s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
  s2 < bind: 
  s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
-+s2 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < CLOSE c6
-+s2 < prepare: DECLARE c10 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < CLOSE c10
-+s2 < prepare: DECLARE c8 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
-+s2 < bind: 
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < prepare: DECLARE c14 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < CLOSE c14
  s2 < prepare p2: DELETE FROM public.items WHERE ctid = $1
  s2 < bind p2: "(0,65)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(1,41)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(1,113)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(2,23)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(2,91)"
  s2 < bind p2: "(2,157)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(3,75)"
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(4,105)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(5,81)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(5,153)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(6,63)"
  s2 < bind p2: "(6,131)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(7,40)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(7,115)"
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(8,145)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(9,121)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(10,36)"
  s2 < bind p2: "(10,103)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(11,14)"
--s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
  s2 < bind p2: "(11,80)"
  s2 < bind p2: "(11,155)"
--s2 < FETCH 100 FROM c2
--s2 < FETCH 100 FROM c2
- s2 < DEALLOCATE p2
--s2 < CLOSE c2
+ s2 < FETCH 100 FROM c2
+ s2 < FETCH 100 FROM c2
+-s2 < DEALLOCATE p2
+ s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < CLOSE c8
++s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
--s3 < bind: 
--s3 < FETCH 100 FROM c6
--s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
+ s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
++s3 < CLOSE c6
+ s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
  s3 < bind: 
  s3 < FETCH 100 FROM c3
--s3 < prepare p3: DELETE FROM public.items WHERE ctid = $1
--s3 < bind p3: "(0,3)"
+ s3 < prepare p3: DELETE FROM public.items WHERE ctid = $1
+ s3 < bind p3: "(0,3)"
  s3 < FETCH 100 FROM c3
  s3 < FETCH 100 FROM c3
  s3 < FETCH 100 FROM c3
  s3 < FETCH 100 FROM c3
  s3 < FETCH 100 FROM c3
--s3 < bind p3: "(3,118)"
+ s3 < bind p3: "(3,118)"
  s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
-+s3 < prepare: DECLARE c7 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < CLOSE c7
-+s3 < prepare: DECLARE c11 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < CLOSE c11
-+s3 < prepare: DECLARE c12 CURSOR FOR SELECT oid, ctid FROM public.items FOR UPDATE
-+s3 < bind: 
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < prepare: DECLARE c15 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < CLOSE c15
-+s3 < prepare p3: DELETE FROM public.items WHERE ctid = $1
-+s3 < bind p3: "(0,3)"
-+s3 < bind p3: "(3,118)"
  s3 < bind p3: "(4,30)"
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
  s3 < bind p3: "(7,145)"
--s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
  s3 < bind p3: "(8,57)"
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
--s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
+ s3 < FETCH 100 FROM c3
  s3 < bind p3: "(12,15)"
--s3 < FETCH 100 FROM c3
- s3 < DEALLOCATE p3
--s3 < CLOSE c3
+ s3 < FETCH 100 FROM c3
+-s3 < DEALLOCATE p3
+ s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < CLOSE c12
++s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 437 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE items i SET qty = 0 FROM orders o WHERE o.oid = i.oid AND o.cust = 6 AND i.line = 1;
--Update on public.items i
-+Update on public.items
+ Update on public.items i
    Foreign Update on public.items_1 i_1
      Remote SQL: UPDATE public.items SET qty = $2 WHERE ctid = $1
    Foreign Update on public.items_2 i_2
      Remote SQL: UPDATE public.items SET qty = $2 WHERE ctid = $1
    Foreign Update on public.items_3 i_3
      Remote SQL: UPDATE public.items SET qty = $2 WHERE ctid = $1
--  ->  Nested Loop
--        Output: 0, o.ctid, i.tableoid, i.ctid, i.*, ((o.*)::orders), o.tableoid
--        Join Filter: (i.oid = o.oid)
--        ->  Append
+   ->  Nested Loop
+         Output: 0, o.ctid, i.tableoid, i.ctid, i.*, ((o.*)::orders), o.tableoid
+         Join Filter: (i.oid = o.oid)
+         ->  Append
 -              ->  Foreign Scan on public.orders_1 o_1
 -                    Output: o_1.ctid, o_1.oid, o_1.*, o_1.tableoid
 -                    Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
@@ -8650,149 +8447,78 @@
 -              ->  Foreign Scan on public.orders_3 o_3
 -                    Output: o_3.ctid, o_3.oid, o_3.*, o_3.tableoid
 -                    Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
--        ->  Materialize
++              ->  Foreign Scan on public.items_1 i_1
++                    Output: i_1.oid, i_1.tableoid, i_1.ctid, i_1.*
++                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
++              ->  Foreign Scan on public.items_2 i_2
++                    Output: i_2.oid, i_2.tableoid, i_2.ctid, i_2.*
++                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
++              ->  Foreign Scan on public.items_3 i_3
++                    Output: i_3.oid, i_3.tableoid, i_3.ctid, i_3.*
++                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
+         ->  Materialize
 -              Output: i.oid, i.tableoid, i.ctid, i.*
-+  ->  Append
-+        ->  Nested Loop
-+              Output: o_4.oid, o_4.cust, o_4.region, o_4.d, o_4.amount, o_4.tableoid, i_1.oid, i_1.line, i_1.sku, i_1.qty, i_1.price, i_1.ctid
-+              Join Filter: (i_1.oid = o_4.oid)
++              Output: o.ctid, ((o.*)::orders), o.tableoid, o.oid
                ->  Append
-+                    Filter: (o_4.cust = 6)
-+                    ->  Foreign Scan on public.orders_1 o_5
-+                          Output: o_5.oid, o_5.cust, o_5.region, o_5.d, o_5.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_2 o_6
-+                          Output: o_6.oid, o_6.cust, o_6.region, o_6.d, o_6.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_3 o_7
-+                          Output: o_7.oid, o_7.cust, o_7.region, o_7.d, o_7.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+              ->  Materialize
-+                    Output: i_1.oid, i_1.line, i_1.sku, i_1.qty, i_1.price, i_1.ctid
-                     ->  Foreign Scan on public.items_1 i_1
+-                    ->  Foreign Scan on public.items_1 i_1
 -                          Output: i_1.oid, i_1.tableoid, i_1.ctid, i_1.*
-+                          Output: i_1.oid, i_1.line, i_1.sku, i_1.qty, i_1.price, i_1.ctid
-                           Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
-+        ->  Nested Loop
-+              Output: o_8.oid, o_8.cust, o_8.region, o_8.d, o_8.amount, o_8.tableoid, i_2.oid, i_2.line, i_2.sku, i_2.qty, i_2.price, i_2.ctid
-+              Join Filter: (i_2.oid = o_8.oid)
-+              ->  Append
-+                    Filter: (o_8.cust = 6)
-+                    ->  Foreign Scan on public.orders_1 o_9
-+                          Output: o_9.oid, o_9.cust, o_9.region, o_9.d, o_9.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_2 o_10
-+                          Output: o_10.oid, o_10.cust, o_10.region, o_10.d, o_10.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_3 o_11
-+                          Output: o_11.oid, o_11.cust, o_11.region, o_11.d, o_11.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+              ->  Materialize
-+                    Output: i_2.oid, i_2.line, i_2.sku, i_2.qty, i_2.price, i_2.ctid
-                     ->  Foreign Scan on public.items_2 i_2
+-                          Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
+-                    ->  Foreign Scan on public.items_2 i_2
 -                          Output: i_2.oid, i_2.tableoid, i_2.ctid, i_2.*
-+                          Output: i_2.oid, i_2.line, i_2.sku, i_2.qty, i_2.price, i_2.ctid
-                           Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
-+        ->  Nested Loop
-+              Output: o_12.oid, o_12.cust, o_12.region, o_12.d, o_12.amount, o_12.tableoid, i_3.oid, i_3.line, i_3.sku, i_3.qty, i_3.price, i_3.ctid
-+              Join Filter: (i_3.oid = o_12.oid)
-+              ->  Append
-+                    Filter: (o_12.cust = 6)
-+                    ->  Foreign Scan on public.orders_1 o_13
-+                          Output: o_13.oid, o_13.cust, o_13.region, o_13.d, o_13.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_2 o_14
-+                          Output: o_14.oid, o_14.cust, o_14.region, o_14.d, o_14.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+                    ->  Foreign Scan on public.orders_3 o_15
-+                          Output: o_15.oid, o_15.cust, o_15.region, o_15.d, o_15.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+              ->  Materialize
-+                    Output: i_3.oid, i_3.line, i_3.sku, i_3.qty, i_3.price, i_3.ctid
-                     ->  Foreign Scan on public.items_3 i_3
+-                          Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
+-                    ->  Foreign Scan on public.items_3 i_3
 -                          Output: i_3.oid, i_3.tableoid, i_3.ctid, i_3.*
-+                          Output: i_3.oid, i_3.line, i_3.sku, i_3.qty, i_3.price, i_3.ctid
-                           Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
-+  ->  Append
-+        ->  Foreign Scan on public.orders_1 o_1
-+              Output: o_1.oid, o_1.cust, o_1.region, o_1.d, o_1.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_2 o_2
-+              Output: o_2.oid, o_2.cust, o_2.region, o_2.d, o_2.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_3 o_3
-+              Output: o_3.oid, o_3.cust, o_3.region, o_3.d, o_3.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
+-                          Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
++                    ->  Foreign Scan on public.orders_1 o_1
++                          Output: o_1.ctid, o_1.oid, o_1.*, o_1.tableoid
++                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
++                    ->  Foreign Scan on public.orders_2 o_2
++                          Output: o_2.ctid, o_2.oid, o_2.*, o_2.tableoid
++                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
++                    ->  Foreign Scan on public.orders_3 o_3
++                          Output: o_3.ctid, o_3.oid, o_3.*, o_3.tableoid
++                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
 #### 438 inherit
 # UPDATE items i SET qty = 0 FROM orders o WHERE o.oid = i.oid AND o.cust = 6 AND i.line = 1;
  
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s1 < bind: 
  s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
- s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
+-s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
  s1 < bind: 
  s1 < FETCH 100 FROM c4
--s1 < prepare p1: UPDATE public.items SET qty = $2 WHERE ctid = $1
--s1 < bind p1: "(0,3)", "0"
- s1 < FETCH 100 FROM c4
- s1 < FETCH 100 FROM c4
- s1 < FETCH 100 FROM c4
- s1 < FETCH 100 FROM c4
- s1 < FETCH 100 FROM c4
- s1 < FETCH 100 FROM c4
-+s1 < CLOSE c1
-+s1 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < CLOSE c5
-+s1 < prepare: DECLARE c9 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < CLOSE c9
-+s1 < prepare: DECLARE c13 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < FETCH 100 FROM c13
-+s1 < CLOSE c13
-+s1 < prepare p1: UPDATE public.items SET qty = $2 WHERE ctid = $1
-+s1 < bind p1: "(0,3)", "0"
++s1 < CLOSE c4
+ s1 < prepare p1: UPDATE public.items SET qty = $2 WHERE ctid = $1
+ s1 < bind p1: "(0,3)", "0"
+-s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c4
  s1 < bind p1: "(0,64)", "0"
++s1 < FETCH 100 FROM c1
  s1 < bind p1: "(0,138)", "0"
++s1 < FETCH 100 FROM c1
  s1 < bind p1: "(1,99)", "0"
++s1 < FETCH 100 FROM c1
  s1 < bind p1: "(2,80)", "0"
- s1 < DEALLOCATE p1
--s1 < CLOSE c1
- s1 < CLOSE c4
+-s1 < DEALLOCATE p1
++s1 < FETCH 100 FROM c1
++s1 < FETCH 100 FROM c1
++s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+-s1 < CLOSE c4
++s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
--s2 < bind: 
--s2 < FETCH 100 FROM c5
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
@@ -8800,69 +8526,31 @@
 -s2 < FETCH 100 FROM c5
 -s2 < FETCH 100 FROM c5
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
++s2 < CLOSE c5
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s2 < bind: 
  s2 < FETCH 100 FROM c2
 +s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
-+s2 < prepare: DECLARE c8 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
-+s2 < bind: 
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < FETCH 100 FROM c8
-+s2 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < CLOSE c6
-+s2 < prepare: DECLARE c10 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < CLOSE c10
-+s2 < prepare: DECLARE c14 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < FETCH 100 FROM c14
-+s2 < CLOSE c14
  s2 < prepare p2: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s2 < bind p2: "(1,42)", "0"
++s2 < FETCH 100 FROM c2
++s2 < FETCH 100 FROM c2
  s2 < bind p2: "(2,24)", "0"
++s2 < FETCH 100 FROM c2
  s2 < bind p2: "(3,1)", "0"
++s2 < FETCH 100 FROM c2
  s2 < bind p2: "(3,135)", "0"
- s2 < DEALLOCATE p2
--s2 < CLOSE c2
+-s2 < DEALLOCATE p2
++s2 < FETCH 100 FROM c2
+ s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < CLOSE c8
++s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
--s3 < bind: 
--s3 < FETCH 100 FROM c6
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
@@ -8870,7 +8558,8 @@
 -s3 < FETCH 100 FROM c6
 -s3 < FETCH 100 FROM c6
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
++s3 < CLOSE c6
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
  s3 < bind: 
  s3 < FETCH 100 FROM c3
 +s3 < FETCH 100 FROM c3
@@ -8878,146 +8567,32 @@
 +s3 < FETCH 100 FROM c3
 +s3 < FETCH 100 FROM c3
 +s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
-+s3 < prepare: DECLARE c7 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < CLOSE c7
-+s3 < prepare: DECLARE c12 CURSOR FOR SELECT oid, line, sku, qty, price, ctid FROM public.items WHERE ((line = 1)) FOR UPDATE
-+s3 < bind: 
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < FETCH 100 FROM c12
-+s3 < prepare: DECLARE c11 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < CLOSE c11
-+s3 < prepare: DECLARE c15 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < FETCH 100 FROM c15
-+s3 < CLOSE c15
  s3 < prepare p3: UPDATE public.items SET qty = $2 WHERE ctid = $1
  s3 < bind p3: "(3,56)", "0"
- s3 < DEALLOCATE p3
--s3 < CLOSE c3
+-s3 < DEALLOCATE p3
++s3 < FETCH 100 FROM c3
+ s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < CLOSE c12
++s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 439 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
--Delete on public.items i
-+Delete on public.items
+ Delete on public.items i
    Foreign Delete on public.items_1 i_1
      Remote SQL: DELETE FROM public.items WHERE ctid = $1
    ->  Nested Loop
--        Output: o.ctid, i_1.tableoid, i_1.ctid, ((o.*)::orders), o.tableoid
-+        Output: i_1.oid, i_1.ctid, o_4.oid, o_4.cust, o_4.region, o_4.d, o_4.amount, o.tableoid
+         Output: o.ctid, i_1.tableoid, i_1.ctid, ((o.*)::orders), o.tableoid
          ->  Foreign Scan on public.items_1 i_1
 -              Output: i_1.oid, i_1.tableoid, i_1.ctid
-+              Output: i_1.oid, i_1.ctid
++              Output: i_1.tableoid, i_1.ctid
                Remote SQL: SELECT oid, ctid FROM public.items WHERE ((oid = 42)) FOR UPDATE
          ->  Materialize
 -              Output: o.ctid, o.oid, ((o.*)::orders), o.tableoid
--              ->  Foreign Scan on public.orders_1 o
++              Output: o.ctid, ((o.*)::orders), o.tableoid
+               ->  Foreign Scan on public.orders_1 o
 -                    Output: o.ctid, o.oid, o.*, o.tableoid
--                    Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42))
-+              Output: o_4.oid, o_4.cust, o_4.region, o_4.d, o_4.amount, o.tableoid
-+              ->  Foreign Scan on public.orders_1 o_4
-+                    Output: o_4.oid, o_4.cust, o_4.region, o_4.d, o_4.amount
-+                    Filter: (o_4.oid = 42)
-+                    Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+  ->  Append
-+        ->  Foreign Scan on public.orders_1 o_1
-+              Output: o_1.oid, o_1.cust, o_1.region, o_1.d, o_1.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_2 o_2
-+              Output: o_2.oid, o_2.cust, o_2.region, o_2.d, o_2.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-+        ->  Foreign Scan on public.orders_3 o_3
-+              Output: o_3.oid, o_3.cust, o_3.region, o_3.d, o_3.amount
-+              Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders
-#### 440 inherit
-# DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
- 
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, ctid FROM public.items WHERE ((oid = 42)) FOR UPDATE
- s1 < bind: 
- s1 < FETCH 100 FROM c1
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42))
-+s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
- s1 < bind: 
- s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c2
-+s1 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < FETCH 100 FROM c3
-+s1 < CLOSE c3
- s1 < prepare p1: DELETE FROM public.items WHERE ctid = $1
- s1 < bind p1: "(0,15)"
- s1 < bind p1: "(4,64)"
- s1 < bind p1: "(8,113)"
- s1 < DEALLOCATE p1
- s1 < CLOSE c1
- s1 < CLOSE c2
- s1 < COMMIT TRANSACTION
-+s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < FETCH 100 FROM c4
-+s2 < CLOSE c4
-+s2 < COMMIT TRANSACTION
-+s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < FETCH 100 FROM c5
-+s3 < CLOSE c5
-+s3 < COMMIT TRANSACTION
++                    Output: o.ctid, o.*, o.tableoid
+                     Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42))
 #### 441 inherit,output
 # EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM notes WHERE oid IN (SELECT oid FROM orders WHERE cust = 10);
  Delete on public.notes
@@ -9027,216 +8602,80 @@
      Remote SQL: DELETE FROM public.notes WHERE ctid = $1
    Foreign Delete on public.notes_3
      Remote SQL: DELETE FROM public.notes WHERE ctid = $1
--  ->  Hash Semi Join
--        Output: orders.ctid, notes.tableoid, notes.ctid, ((orders.*)::orders), orders.tableoid
--        Hash Cond: (notes.oid = orders.oid)
--        ->  Append
-+  ->  Append
-+        ->  Hash Semi Join
-+              Output: notes_1.oid, notes_1.ctid
-+              Hash Cond: (notes_1.oid = orders.oid)
+   ->  Hash Semi Join
+         Output: orders.ctid, notes.tableoid, notes.ctid, ((orders.*)::orders), orders.tableoid
+         Hash Cond: (notes.oid = orders.oid)
+         ->  Append
                ->  Foreign Scan on public.notes_1
--                    Output: notes_1.oid, notes_1.tableoid, notes_1.ctid
-+                    Output: notes_1.oid, notes_1.ctid
+                     Output: notes_1.oid, notes_1.tableoid, notes_1.ctid
                      Remote SQL: SELECT oid, ctid FROM public.notes FOR UPDATE
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (orders.cust = 10)
-+                          ->  Foreign Scan on public.orders_1
-+                                Output: orders_1.cust, orders_1.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_2
-+                                Output: orders_2.cust, orders_2.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_3
-+                                Output: orders_3.cust, orders_3.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+        ->  Hash Semi Join
-+              Output: notes_2.oid, notes_2.ctid
-+              Hash Cond: (notes_2.oid = orders_4.oid)
                ->  Foreign Scan on public.notes_2
--                    Output: notes_2.oid, notes_2.tableoid, notes_2.ctid
-+                    Output: notes_2.oid, notes_2.ctid
+                     Output: notes_2.oid, notes_2.tableoid, notes_2.ctid
                      Remote SQL: SELECT oid, ctid FROM public.notes FOR UPDATE
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (orders_4.cust = 10)
-+                          ->  Foreign Scan on public.orders_1 orders_5
-+                                Output: orders_5.cust, orders_5.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_2 orders_6
-+                                Output: orders_6.cust, orders_6.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_3 orders_7
-+                                Output: orders_7.cust, orders_7.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+        ->  Hash Semi Join
-+              Output: notes_3.oid, notes_3.ctid
-+              Hash Cond: (notes_3.oid = orders_8.oid)
                ->  Foreign Scan on public.notes_3
--                    Output: notes_3.oid, notes_3.tableoid, notes_3.ctid
-+                    Output: notes_3.oid, notes_3.ctid
+                     Output: notes_3.oid, notes_3.tableoid, notes_3.ctid
                      Remote SQL: SELECT oid, ctid FROM public.notes FOR UPDATE
--        ->  Hash
+         ->  Hash
 -              Output: orders.ctid, orders.oid, ((orders.*)::orders), orders.tableoid
--              ->  Append
--                    ->  Foreign Scan on public.orders_1
--                          Output: orders_1.ctid, orders_1.oid, orders_1.*, orders_1.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
--                    ->  Foreign Scan on public.orders_2
--                          Output: orders_2.ctid, orders_2.oid, orders_2.*, orders_2.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
--                    ->  Foreign Scan on public.orders_3
--                          Output: orders_3.ctid, orders_3.oid, orders_3.*, orders_3.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
-+              ->  Hash
-+                    ->  Append
-+                          Filter: (orders_8.cust = 10)
-+                          ->  Foreign Scan on public.orders_1 orders_9
-+                                Output: orders_9.cust, orders_9.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_2 orders_10
-+                                Output: orders_10.cust, orders_10.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
-+                          ->  Foreign Scan on public.orders_3 orders_11
-+                                Output: orders_11.cust, orders_11.oid
-+                                Remote SQL: SELECT oid, cust FROM public.orders
+               ->  Append
+                     ->  Foreign Scan on public.orders_1
+                           Output: orders_1.ctid, orders_1.oid, orders_1.*, orders_1.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
+                     ->  Foreign Scan on public.orders_2
+                           Output: orders_2.ctid, orders_2.oid, orders_2.*, orders_2.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
+                     ->  Foreign Scan on public.orders_3
+                           Output: orders_3.ctid, orders_3.oid, orders_3.*, orders_3.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
 #### 442 inherit
 # DELETE FROM notes WHERE oid IN (SELECT oid FROM orders WHERE cust = 10);
  
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust FROM public.orders
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
  s1 < bind: 
  s1 < FETCH 100 FROM c1
--s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < FETCH 100 FROM c1
-+s1 < CLOSE c1
-+s1 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust FROM public.orders
+ s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
  s1 < bind: 
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c5
-+s1 < CLOSE c5
-+s1 < prepare: DECLARE c9 CURSOR FOR SELECT oid, cust FROM public.orders
-+s1 < bind: 
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < FETCH 100 FROM c9
-+s1 < CLOSE c9
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s1 < bind: 
  s1 < FETCH 100 FROM c4
++s1 < CLOSE c4
  s1 < prepare p1: DELETE FROM public.notes WHERE ctid = $1
  s1 < bind p1: "(0,6)"
  s1 < bind p1: "(0,12)"
- s1 < DEALLOCATE p1
--s1 < CLOSE c1
- s1 < CLOSE c4
+-s1 < DEALLOCATE p1
+ s1 < CLOSE c1
+-s1 < CLOSE c4
++s1 < DEALLOCATE p1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
--s2 < bind: 
--s2 < FETCH 100 FROM c5
--s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust FROM public.orders
+ s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
++s2 < CLOSE c5
+ s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
  s2 < bind: 
  s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c2
-+s2 < CLOSE c2
-+s2 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c6
-+s2 < CLOSE c6
-+s2 < prepare: DECLARE c10 CURSOR FOR SELECT oid, cust FROM public.orders
-+s2 < bind: 
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < FETCH 100 FROM c10
-+s2 < CLOSE c10
-+s2 < prepare: DECLARE c8 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s2 < bind: 
-+s2 < FETCH 100 FROM c8
  s2 < prepare p2: DELETE FROM public.notes WHERE ctid = $1
  s2 < bind p2: "(0,1)"
  s2 < bind p2: "(0,20)"
- s2 < DEALLOCATE p2
--s2 < CLOSE c2
+-s2 < DEALLOCATE p2
+ s2 < CLOSE c2
 -s2 < CLOSE c5
-+s2 < CLOSE c8
++s2 < DEALLOCATE p2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
--s3 < bind: 
--s3 < FETCH 100 FROM c6
--s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust FROM public.orders
+ s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 10))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
++s3 < CLOSE c6
+ s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
  s3 < bind: 
  s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c3
-+s3 < CLOSE c3
-+s3 < prepare: DECLARE c7 CURSOR FOR SELECT oid, cust FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < FETCH 100 FROM c7
-+s3 < CLOSE c7
-+s3 < prepare: DECLARE c11 CURSOR FOR SELECT oid, cust FROM public.orders
-+s3 < bind: 
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < FETCH 100 FROM c11
-+s3 < CLOSE c11
-+s3 < prepare: DECLARE c12 CURSOR FOR SELECT oid, ctid FROM public.notes FOR UPDATE
-+s3 < bind: 
-+s3 < FETCH 100 FROM c12
  s3 < prepare p3: DELETE FROM public.notes WHERE ctid = $1
  s3 < bind p3: "(0,34)"
- s3 < DEALLOCATE p3
--s3 < CLOSE c3
+-s3 < DEALLOCATE p3
+ s3 < CLOSE c3
 -s3 < CLOSE c6
-+s3 < CLOSE c12
++s3 < DEALLOCATE p3
  s3 < COMMIT TRANSACTION
 #### 453 traffic
 # SELECT tableoid::regclass, count(*), sum(v) FROM ev GROUP BY 1 ORDER BY 1;
@@ -9290,51 +8729,13 @@
 -s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
-#### 478 rowmark
-# SELECT * FROM orders WHERE oid = 42 FOR UPDATE;
- 42|42|C|02-12-2026|9
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42)) FOR UPDATE
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) FOR UPDATE
- s1 < bind: 
- s1 < FETCH 100 FROM c1
- s1 < CLOSE c1
-#### 479 rowmark
-# SELECT oid FROM orders WHERE cust = 8 ORDER BY oid FOR UPDATE;
- 8
- 208
- 408
- 608
- 808
- 1008
- 1208
- 1408
- 1608
- 1808
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 8)) FOR UPDATE
-+s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 8)) FOR UPDATE
- s1 < bind: 
- s1 < FETCH 100 FROM c2
- s1 < CLOSE c2
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 8)) FOR UPDATE
-+s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 8)) FOR UPDATE
- s2 < bind: 
- s2 < FETCH 100 FROM c3
- s2 < CLOSE c3
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 8)) FOR UPDATE
-+s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 8)) FOR UPDATE
- s3 < bind: 
- s3 < FETCH 100 FROM c4
- s3 < CLOSE c4
 #### 488 output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE mix SET k = 'one' WHERE k = 'here' AND v = 1;
  Update on public.mix
    Update on public.mix_l mix_1
    ->  Seq Scan on public.mix_l mix_1
 -        Output: 'one'::text, mix_1.tableoid, mix_1.ctid
-+        Output: k, v
++        Output: 'one', mix_1.tableoid, mix_1.ctid
          Filter: ((mix_1.k = 'here'::text) AND (mix_1.v = 1))
 #### 494 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT k, count(*) FROM mix GROUP BY k ORDER BY k;
@@ -9401,46 +8802,32 @@
 #### 509 output,rowmark
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty FROM orders o JOIN items i USING (oid) WHERE o.cust = 5 FOR UPDATE OF o;
  LockRows
--  Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
-+  Output: o.oid, i.qty, o.*, i.*
+   Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
    ->  Hash Join
--        Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
-+        Output: o.oid, i.qty, o.*, i.*
+         Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
          Hash Cond: (i.oid = o.oid)
          ->  Append
                ->  Foreign Scan on public.items_1 i_1
--                    Output: i_1.qty, i_1.ctid, i_1.oid, i_1.*, i_1.tableoid
--                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_1.qty, i_1.oid, i_1.*
-+                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
+                     Output: i_1.qty, i_1.ctid, i_1.oid, i_1.*, i_1.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
                ->  Foreign Scan on public.items_2 i_2
--                    Output: i_2.qty, i_2.ctid, i_2.oid, i_2.*, i_2.tableoid
--                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_2.qty, i_2.oid, i_2.*
-+                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
+                     Output: i_2.qty, i_2.ctid, i_2.oid, i_2.*, i_2.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
                ->  Foreign Scan on public.items_3 i_3
--                    Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
--                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_3.qty, i_3.oid, i_3.*
-+                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
+                     Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
          ->  Hash
 -              Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
                ->  Append
                      ->  Foreign Scan on public.orders_1 o_1
--                          Output: o_1.oid, o_1.ctid, o_1.*, o_1.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-+                          Output: o_1.oid, o_1.*
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+                           Output: o_1.oid, o_1.ctid, o_1.*, o_1.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
                      ->  Foreign Scan on public.orders_2 o_2
--                          Output: o_2.oid, o_2.ctid, o_2.*, o_2.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-+                          Output: o_2.oid, o_2.*
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+                           Output: o_2.oid, o_2.ctid, o_2.*, o_2.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
                      ->  Foreign Scan on public.orders_3 o_3
--                          Output: o_3.oid, o_3.ctid, o_3.*, o_3.tableoid
--                          Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-+                          Output: o_3.oid, o_3.*
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+                           Output: o_3.oid, o_3.ctid, o_3.*, o_3.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
 #### 510 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT oid, count(*) FROM orders GROUP BY GROUPING SETS ((oid), ());
  MixedAggregate

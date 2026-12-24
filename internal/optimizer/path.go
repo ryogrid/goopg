@@ -98,6 +98,8 @@ const (
 	PathBitmapHeapScan
 	PathBitmapAnd
 	PathBitmapOr
+	// PathTidScan reads the rows at given places (tidscan.go).
+	PathTidScan
 
 	// PathFinalizeAgg is C-19g's upper-rel-resident partial-aggregation
 	// candidate (partialaggupper.go): the whole
@@ -185,6 +187,8 @@ type Path struct {
 
 	// paramAppend is a PathParamAppend's member carrier (paramappend.go).
 	paramAppend *paramAppendInfo
+	// tidQuals are a PathTidScan's conditions.
+	tidQuals []Expr
 	// pwParents are a PathPartitionwiseAppend's parent appendrels
 	// (partitionwisejoin.go).
 	pwParents []*SetOp

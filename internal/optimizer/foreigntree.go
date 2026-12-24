@@ -3,109 +3,86 @@ package optimizer
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/partition"
 )
 
 // ModifyTree describes the target of an UPDATE or DELETE that has foreign tables
-// among its partitions or inheritance children. The statement's own node changes
-// the local members, and each foreign one has a node in Members, planned like
-// that of a statement on this table alone.
+// among its partitions or inheritance children. The child of the statement's node
+// is one plan, with an Append of the members where a plain table has its scan. A
+// row of it has the new values of SetColumns, then what RETURNING reads of other
+// tables, and then junk columns, which say what row of which member it is and
+// what rows of the other tables it was joined with.
 type ModifyTree struct {
-	// List is every table to change, in the order of PostgreSQL's append
-	// relation. Partitions that the condition excludes are left out.
+	// List is every table to change, in the order of the Append. Partitions that
+	// the planner has excluded are left out.
 	List []ModifyMember
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows moved to foreign
 	// partitions.
 	CheckRole    uint32
 	CheckRoleSet bool
 
-	root *catalog.Table
-	pred Expr
-	scan []Node
+	SetColumns []int // of the target
+	// Extras are the coordinates in the FROM list of the columns after those,
+	// Width is that of the FROM list, and TableoidColumn the coordinate of the
+	// member's OID, or -1.
+	Extras         []int
+	Width          int
+	TableoidColumn int
+	// Ctid is the name of the junk column with the row's ctid, and CtidAt,
+	// TableoidAt and RowAt where the child has it, the member's OID and, for a
+	// foreign table, a copy of the row; -1 if it has none.
+	Ctid                      string
+	CtidAt, TableoidAt, RowAt int
+	// Recheck says that the child can be computed again for another version of the
+	// target's row (EvalPlanQual).
+	Recheck bool
+
+	// Alias is the name of the target in the statement.
+	Alias string
+
+	lock   *LockRows // what PostgreSQL's target list has for the child
+	root   *catalog.Table
+	op     ForeignOp
+	oldRow bool // foreign members return copies of their rows
 }
 
-// Pruned returns whether the statement can change rows of a partition, now that
-// the parameters are known (ExecDoInitialPruning).
-func (t *ModifyTree) Pruned(cat catalog.Catalog, env partition.Env) func(*catalog.Table) bool {
-	return PruneTargets(cat, env, t.root, t.pred)
-}
-
-// Scan is what EXPLAIN shows as the source of the rows: an append of a scan per
-// member. local is the scan of the local ones.
-func (t *ModifyTree) Scan(local Node) []Node {
-	if t.scan != nil || len(t.List) == 0 {
-		return t.scan
-	}
-	var all Node
-	for i, m := range t.List {
-		var n Node
-		switch x := m.Node.(type) {
-		case *Update:
-			n = x.Child
-		case *Delete:
-			n = x.Child
-		default:
-			n = memberScan(local, t.root, m, int16(1000+i)) // names of its own
-		}
-		if all != nil {
-			n = &SetOp{Left: all, Right: n, Op: parser.SetOpUnion, All: true}
-		}
-		all = n
-	}
-	t.scan = []Node{all}
-	return t.scan
-}
-
-// memberScan is n, a scan of root, for a member. It is only shown.
-func memberScan(n Node, root *catalog.Table, m ModifyMember, src int16) Node {
+func modifyTreeAt(n Node) *ModifyTree {
 	switch x := n.(type) {
-	case *Filter:
-		c := *x
-		c.Child = memberScan(x.Child, root, m, src)
-		if p, err := toMember(x.Predicate, root, m.Table); err == nil {
-			c.Predicate = p
-			if p, ok := CloneExprReplacingColumnRefs(p, func(ref *ColumnRef) Expr {
-				named := *ref
-				named.SourceTableIdx = src
-				return &named
-			}); ok {
-				c.Predicate = p
-			}
-		}
-		return &c
-	case *SeqScan:
-		c := *x
-		c.Table, c.Alias, c.RTID = m.Table, m.Alias, 1_000_000+int32(src)
-		c.schema = slices.Clone(x.schema)
-		for i := range c.schema {
-			c.schema[i].SourceTableIdx = src
-		}
-		return &c
+	case *Update:
+		return x.Tree
+	case *Delete:
+		return x.Tree
 	}
-	return n
+	return nil
+}
+
+// Locked is the node that would lock the rows of child, the statement's plan, if
+// it were a query, for EXPLAIN.
+func (t *ModifyTree) Locked(child Node) *LockRows {
+	lr := *t.lock
+	lr.Child = child
+	return &lr
+}
+
+// Root is the target.
+func (t *ModifyTree) Root() *catalog.Table { return t.root }
+
+// recheckable says that no row needs a test besides that of Recheck: servers test
+// the rows that they change themselves.
+func (t *ModifyTree) recheckable() bool {
+	return t.Recheck || !slices.ContainsFunc(t.List, func(m ModifyMember) bool { return m.Foreign == nil })
 }
 
 // ModifyMember is one table of a ModifyTree.
 type ModifyMember struct {
 	Table *catalog.Table
-	Alias string // as EXPLAIN shows it
-	Node  Node   // of a foreign table, nil for a local one
-}
-
-// Foreign is the target that the member's node has.
-func (m ModifyMember) Foreign() *ForeignTarget {
-	switch x := m.Node.(type) {
-	case *Update:
-		return x.Foreign
-	case *Delete:
-		return x.Foreign
-	}
-	return nil
+	Scan  Node // its scan, for the name that EXPLAIN shows
+	// Foreign is the target that a foreign table is. If it is Direct, Scan does
+	// the work.
+	Foreign *ForeignTarget
 }
 
 // HasForeignLeaf reports whether tbl has a foreign table among its partitions.
@@ -149,184 +126,284 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	return members
 }
 
-// conditionOn resolves the condition of a statement.
-func conditionOn(where parser.Expr, viewQual Expr, ctx *resolveContext) (Expr, error) {
-	if where == nil {
-		return viewQual, nil
-	}
-	pred, err := resolveExpr(where, ctx)
-	return andExpr(where.Pos(), viewQual, pred), err
-}
-
-// constantsThroughColumns returns `b = 1` for `a = b AND a = 1` and integer
-// columns. Unlike inferEquivClassConstants it takes two different integer
-// types: a literal of VALUES is an int8 here.
-func constantsThroughColumns(conjuncts []Expr) []Expr {
-	known := map[columnIdent]Expr{}
-	for _, c := range conjuncts {
-		if col, value, ok := isColumnRefConstEquality(c); ok {
-			known[identOf(col)] = value
-		}
-	}
-	var added []Expr
-	for again := len(known) > 0; again; {
-		again = false
-		for _, c := range conjuncts {
-			eq, ok := c.(*BinaryOp)
-			if !ok || eq.Op != parser.OpEq {
-				continue
-			}
-			l, ok1 := eq.Left.(*ColumnRef)
-			r, ok2 := eq.Right.(*ColumnRef)
-			if !ok1 || !ok2 || !isIntegerType(l.Type) || !isIntegerType(r.Type) {
-				continue
-			}
-			if known[identOf(l)] == nil {
-				l, r = r, l
-			}
-			if value := known[identOf(l)]; value != nil && known[identOf(r)] == nil {
-				known[identOf(r)], again = value, true
-				added = append(added, &BinaryOp{pos: eq.pos, Op: parser.OpEq, Left: r, Right: value})
-			}
-		}
-	}
-	return added
-}
-
-
-// planForeignMembers plans the changes of the foreign tables below root. scope
-// has root's columns under the names the statement uses. in is for a statement
-// on root, and pred its condition, both in root's coordinates.
-func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignChangeInput, pred Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, []Node, error) {
-	all := modifyTreeOf(cat, root, in.only)
-	if all == nil {
-		return nil, nil, nil
-	}
-	base := strings.ToLower(in.target.Alias)
-	name := strings.ToLower(root.Name)
-	if len(in.chain) > 0 {
-		name = strings.ToLower(in.chain[0].Name)
-	}
-	if base == "" {
-		base = name
-	}
-	explainBase := base
-	if len(in.chain) > 0 {
-		explainBase = strings.ToLower(root.Name)
-	}
-	taken := func(alias string) bool {
-		return slices.ContainsFunc(in.from, func(rv parser.RangeVar) bool {
-			return strings.EqualFold(rv.Alias, alias) || rv.Alias == "" && strings.EqualFold(rv.Name, alias)
-		})
-	}
-	if pred != nil {
-		for _, c := range constantsThroughColumns(splitAnd(pred)) {
-			pred = andExpr(pred.Pos(), pred, c)
-		}
-	}
-	tree := &ModifyTree{root: root}
-	WalkExprHostScope(pred, func(e Expr) {
-		if _, ok := e.(*ParamRef); ok {
-			tree.pred = pred
-		}
-	})
+// planTreeChange plans an UPDATE or DELETE of a target with foreign members.
+func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, Node, *foreignChange, error) {
+	tree := &ModifyTree{root: in.tbl, op: op, TableoidColumn: -1, oldRow: op == ForeignUpdate}
 	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
-	var left partitionSet
-	if ps.EnablePartitionPruning {
-		left = prunePartitions(cat, nil, root, splitAnd(pred), pruneInPlanner)
+	members := map[uint32]*catalog.Table{}
+	for _, m := range modifyTreeOf(cat, in.tbl, in.only) {
+		if m.ForeignServerName == "" {
+			continue
+		}
+		m = readThrough(in.tbl, m)
+		members[m.OID] = m
+		tree.oldRow = tree.oldRow || HasRowTrigger(m, catalog.TriggerBefore, "delete") || HasRowTrigger(m, catalog.TriggerAfter, "delete")
 	}
-	var nodes []Node
-	n := 0
-	for _, leaf := range all {
-		if !left.has(leaf) {
-			continue
+	root := &ForeignTarget{Op: op, Table: in.tbl, OldRow: -1, tree: tree}
+	node, ch, err := planForeignChange(root, in, cat, ps, scope)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lock, ok := node.(*LockRows)
+	if !ok || len(lock.Locks) == 0 {
+		return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: fmt.Sprintf("unexpected plan %T of a statement that changes foreign tables", node)}
+	}
+	child := lock.Child
+	tree.lock, lock.tree = lock, tree
+	tree.Alias = root.Alias
+	tree.SetColumns, tree.Extras, tree.Recheck, tree.Ctid = root.SetColumns, root.Extras, lock.Recheck, lock.Locks[0].CtidName()
+	junk := func(name string) int {
+		return slices.IndexFunc(child.Output(), func(c SchemaColumn) bool { return c.Resjunk && c.Name == name })
+	}
+	tree.CtidAt, tree.TableoidAt, tree.RowAt = junk(tree.Ctid), junk(lock.Locks[0].TableoidName()), junk(oldRowMark(tree.Ctid))
+	for _, leaf := range treeLeaves(child, tree.Ctid) {
+		m := ModifyMember{Table: ScanTable(leaf), Scan: leaf}
+		if fs, ok := leaf.(*ForeignScan); ok {
+			tbl := members[fs.Table.OID]
+			if tbl == nil {
+				return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: fmt.Sprintf("foreign table \"%s\" is not a target", fs.Table.Name)}
+			}
+			t, err := newForeignTarget(cat, tbl, true, op)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			t.Root, t.Captured = in.tbl, capturesRows(in.tbl, op.event(), true)
+			m.Table, m.Foreign = t.Table, t
+			if err := m.Foreign.setMember(root, ch.checkQual, fs); err != nil {
+				return nil, nil, nil, err
+			}
 		}
-		n++
-		for taken(explainBase + "_" + strconv.Itoa(n)) {
-			n++
-		}
-		m := ModifyMember{Table: leaf, Alias: explainBase + "_" + strconv.Itoa(n)}
-		if leaf.ForeignServerName == "" {
-			tree.List = append(tree.List, m)
-			continue
-		}
-		leaf = readThrough(root, leaf)
-		m.Table = leaf
-		t, err := newForeignTarget(cat, leaf, true, op)
-		if err != nil {
-			return nil, nil, err
-		}
-		t.Root, t.Captured = root, capturesRows(root, op.event(), true)
-		mem := in
-		mem.member = &foreignMember{alias: base, scanAlias: m.Alias}
-		mem.proxy, mem.star = memberProxy(scopeTbl, root, leaf, in.star)
-		mem.cols = memberViewColumns(in.cols, root, leaf)
-		if mem.qual, err = toMember(in.qual, root, leaf); err != nil {
-			return nil, nil, err
-		}
-		if mem.check, err = toMember(in.check, root, leaf); err != nil {
-			return nil, nil, err
-		}
-		child, ch, err := planForeignChange(t, mem, cat, ps, scope)
-		if err != nil {
-			return nil, nil, err
-		}
-		if op == ForeignUpdate {
-			m.Node = &Update{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt,
-				ViewCheckQual: mem.check, ViewCheckNames: in.checkNames, Foreign: t}
-		} else {
-			m.Node = &Delete{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt, Foreign: t}
-		}
-		nodes = append(nodes, m.Node)
 		tree.List = append(tree.List, m)
 	}
-	return tree, nodes, nil
-}
-
-// foreignMember is what a statement on a member of a tree has in addition to
-// one on a table of its own.
-type foreignMember struct {
-	alias, scanAlias string
-}
-
-// memberProxy names leaf's columns as the statement on root does: a column that
-// only leaf has cannot be named.
-func memberProxy(scopeTbl, root, leaf *catalog.Table, rootStar []int) (*catalog.Table, []int) {
-	proxy := *leaf
-	proxy.Columns = slices.Clone(leaf.Columns)
-	for i := range proxy.Columns {
-		proxy.Columns[i].Name = ""
+	if len(tree.List) > 0 && (tree.CtidAt < 0 || len(tree.List) > 1 && tree.TableoidAt < 0) {
+		return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: "the plan has no row identity for the table to change"}
 	}
-	var star []int
-	for i, c := range root.Columns {
-		if at := memberColumn(leaf, c); at >= 0 {
-			proxy.Columns[at].Name = scopeTbl.Columns[i].Name
-			if rootStar == nil && scopeTbl.Columns[i].Name != "" {
-				star = append(star, at)
+	return tree, child, ch, nil
+}
+
+// bind tells the scans of the members that their tables are changed. all says that
+// all columns are needed, whatever the statement reads.
+func (t *ModifyTree) bind(ch *foreignChange, from Node, ctx *resolveContext, all bool) {
+	s := *ch.stmt
+	s.Targets = s.Targets[:len(s.Targets)-len(ch.returning)] // what RETURNING reads comes from the change
+	var need *foreignNeed
+	scope := rtableScopeFrom(ctx)
+	for _, scan := range foreignLeavesOf(from) {
+		if scope.markedRel(scan.RTID) != ctx.bindings[0].rtid {
+			continue
+		}
+		scan.target, scan.tree, scan.NeedCtid = true, t, true
+		scan.RowMark = LockStrengthForUpdate
+		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet, scan.SkipPrivilegeCheck = t.CheckRole, t.CheckRoleSet, true
+		if need == nil {
+			if need = statementNeed(&s, ctx); all {
+				need.all, need.wholeRow = true, true
+			}
+			if ch.proxy != nil {
+				need.renameColumns(ch, scan, t.root.Columns)
+			}
+		}
+		scan.ownNeed = need
+	}
+}
+
+// setTreeReturned notes that RETURNING or the condition of a view reads the ctid.
+func (t *ForeignTarget) setTreeReturned(ch *foreignChange) {
+	n := len(t.Table.Columns)
+	t.Returned[n] = false // the column there is the tableoid
+	exprs := slices.Clone(ch.outExprs)
+	if ch.checkQual != nil {
+		exprs = append(exprs, ch.checkQual)
+	}
+	if t.OldNewAt > 0 {
+		t.Returned[n] = ReturnedColumns(ch.outExprs, n, n, t.OldNewAt, t.Op == ForeignDelete)[n]
+	}
+	for _, e := range exprs {
+		WalkExprHostScope(e, func(x Expr) {
+			if _, ok := x.(*CTIDExpr); ok {
+				t.Returned[n] = true
+			}
+		})
+	}
+}
+
+// assigned is Update.Set: the values are those of the child. A literal is kept,
+// as an error of its type has its position.
+func (t *ModifyTree) assigned(ch *foreignChange) []Expr {
+	set := make([]Expr, len(t.root.Columns))
+	for i, at := range t.SetColumns {
+		e := ch.target.Values[i]
+		if _, literal := e.(*StringConst); !literal {
+			e = &NullConst{pos: e.Pos(), Type: ExprType(e)}
+		}
+		set[at] = e
+	}
+	return set
+}
+
+// oldRowMark is the name of the column that goes with a ctid column of a foreign
+// table to change, with a copy of the row.
+func oldRowMark(ctid string) string {
+	return copyMarkPrefix + strings.TrimPrefix(ctid, ctidMarkPrefix)
+}
+
+// treeLeaves are the scans below n that return the junk column ctid.
+func treeLeaves(n Node, ctid string) []Node {
+	var out []Node
+	var walk func(Node)
+	walk = func(n Node) {
+		if fs, ok := n.(*ForeignScan); ok {
+			if fs.tree != nil {
+				out = append(out, fs)
+			}
+			return
+		}
+		if tbl, _, schema := heapScanOf(n); tbl != nil {
+			if RowMarkColumn(*schema) == ctid {
+				out = append(out, n)
+			}
+			return
+		}
+		for _, k := range boundaryWalkChildren(n) {
+			walk(k)
+		}
+	}
+	walk(n)
+	return out
+}
+
+// setMember gives t, whose scan is scan, what the statement on root does with it.
+func (t *ForeignTarget) setMember(root *ForeignTarget, check Expr, scan *ForeignScan) error {
+	t.RTIndex, t.Alias = scan.RTIndex, scan.Alias
+	t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet = root.tree.CheckRole, root.tree.CheckRoleSet
+	cols := MemberColumns(root.Table, t.Table)
+	at := func(i int) int { // -1 if t does not have the column
+		if i < len(cols) {
+			return cols[i]
+		}
+		return len(t.Table.Columns) // ctid
+	}
+	for _, i := range root.SetColumns {
+		t.SetColumns = append(t.SetColumns, cols[i])
+	}
+	t.HasReturning, t.CheckOptions, t.OldNewAt = root.HasReturning, root.CheckOptions, root.OldNewAt
+	t.Returned = make([]bool, len(t.Table.Columns)+1)
+	for i, used := range root.Returned {
+		if j := at(i); used && j >= 0 {
+			t.Returned[j] = true
+		}
+	}
+	for _, i := range root.returnedOrder {
+		if j := at(i); j >= 0 {
+			t.returnedOrder = append(t.returnedOrder, j)
+		}
+	}
+	if t.Op == ForeignUpdate {
+		return t.setUpdatedColumns()
+	}
+	return nil
+}
+
+// planTreeTargets is the part of planForeignTargets for the members of a tree.
+func planTreeTargets(tree *ModifyTree, child *Node, cat catalog.Catalog) error {
+	slots := tree.directSlots(child)
+	for i := range tree.List {
+		m := &tree.List[i]
+		t := m.Foreign
+		if t == nil {
+			continue
+		}
+		var err error
+		if t.Virtual, err = virtualColumnsIn(cat, t.Table, t.Returned); err != nil {
+			return err
+		}
+		if err := fetchedColumns(cat, t.Table, t.Returned, false); err != nil {
+			return err
+		}
+		env := newFdwEnv(cat)
+		if slot := slots[m.Scan]; slot.node != nil && t.canBeDirect() {
+			d := &ForeignDirect{Scan: m.Scan.(*ForeignScan)}
+			ok := true
+			for _, e := range slot.values {
+				moved, err := toMember(e, tree.root, t.Table)
+				if ok = ok && err == nil; ok {
+					d.Values = append(d.Values, moved)
+				}
+			}
+			t.Values = d.Values
+			if ok && !d.Scan.limited {
+				fp, err := t.Routine.PlanDirectModify(env, t, d)
+				if err != nil {
+					return err
+				}
+				if fp != nil {
+					scan := d.scan(t)
+					scan.FdwExprs, scan.FdwPrivate, scan.Async = fp.FdwExprs, fp.FdwPrivate, false
+					scan.schema = (*slot.node).Output()
+					*slot.node, m.Scan, t.Direct = scan, scan, true
+					continue
+				}
+			}
+		}
+		if err := t.Routine.PlanForeignModify(env, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// directSlot is the place of a scan in the plan if nothing is done with its rows
+// but computing the new values, over the target's columns.
+type directSlot struct {
+	node   *Node
+	values []Expr
+}
+
+// directSlots finds the scans of the members that the plan of the statement
+// returns as they are.
+func (t *ModifyTree) directSlots(child *Node) map[Node]directSlot {
+	out := map[Node]directSlot{}
+	top, ok := (*child).(*Project)
+	if !ok || len(t.Extras) > 0 {
+		return out
+	}
+	values := top.Targets[:len(t.SetColumns)]
+	add := func(slot *Node) {
+		n := *slot
+		for {
+			switch x := n.(type) {
+			case *Project:
+				n = x.Child
+				continue
+			case *Filter:
+				if b, ok := x.Predicate.(*BooleanConst); ok && b.Value {
+					n = x.Child
+					continue
+				}
+			case *ForeignScan:
+				if x.tree != nil {
+					out[x] = directSlot{slot, values}
+				}
+			}
+			return
+		}
+	}
+	so, ok := top.Child.(*SetOp)
+	if !ok {
+		add(child)
+		return out
+	}
+	var walk func(*SetOp)
+	walk = func(s *SetOp) {
+		for _, side := range [...]*Node{&s.Left, &s.Right} {
+			if l, ok := (*side).(*SetOp); ok && l.All && l.Op == parser.SetOpUnion {
+				walk(l)
+			} else {
+				add(side)
 			}
 		}
 	}
-	for _, i := range rootStar {
-		if i >= 0 {
-			i = memberColumn(leaf, root.Columns[i])
-		}
-		star = append(star, i)
-	}
-	return &proxy, star
-}
-
-// memberViewColumns are the columns of a view on root for its member leaf.
-func memberViewColumns(cols []viewColumn, root, leaf *catalog.Table) []viewColumn {
-	out := slices.Clone(cols)
-	for i := range out {
-		from := *out[i].from
-		from.table, from.star = memberProxy(from.table, root, leaf, from.star)
-		if from.base != nil {
-			from.base = leaf
-		}
-		from.viewCols = memberViewColumns(from.viewCols, root, leaf)
-		out[i].from = &from
-	}
+	walk(so)
 	return out
 }
 
@@ -378,7 +455,7 @@ func identity(n int) []int {
 // RetargetTableOid returns exprs with to as the tableoid of a row from
 // partition or child to of from, the target of the statement. Other relations
 // of the statement keep theirs.
-func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
+func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
@@ -393,7 +470,11 @@ func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 		}
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
-				return &TableOidExpr{pos: t.pos, TableOID: to, SourceTableIdx: t.SourceTableIdx}
+				c := *t
+				if c.TableOID = to; t.Old {
+					c.TableOID = oldTo
+				}
+				return &c
 			}
 			return n
 		}}); ok {
