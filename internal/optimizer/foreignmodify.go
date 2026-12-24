@@ -89,7 +89,9 @@ type ForeignTarget struct {
 	// OldNewAt is as in Insert.
 	OldNewAt int
 	// returnedOrder has the FROM list's columns that RETURNING reads.
+	// -n is returnedRows[n-1], the columns of a row that it names.
 	returnedOrder []int
+	returnedRows  [][]int
 
 	// tree is set for the description of a target with members, which stands for
 	// them while the statement is planned.

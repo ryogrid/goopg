@@ -95,6 +95,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		// The copy is a whole row there, not its columns.
 		n.Above = c.Scan.need.columnsBut(c.Scan, c.Restrict, nil)
 	}
+	if _, whole := c.Scan.need.rowValue(c.Scan); whole && c.Join == nil && c.Upper == nil {
+		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
+	}
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.

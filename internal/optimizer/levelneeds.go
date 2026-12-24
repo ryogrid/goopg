@@ -53,6 +53,23 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		}
 		c.column(r, x)
 	}
+	w.field = func(x *parser.FieldSelect) bool {
+		// (rel).f is rel.f (eval_const_expressions).
+		name, ok := x.Arg.(*parser.ColumnRef)
+		if !ok || name.Table != "" || len(w.scopes) > 0 {
+			return false
+		}
+		at := *name
+		if _, ok, err := resolveColumnRefAt(&at, c.ctx, 0); ok || err != nil {
+			return false
+		}
+		if _, row, err := resolveWholeRowAt(&at, c.ctx, 0); !row || err != nil {
+			return false
+		}
+		at.Table, at.Column = name.Column, x.Field
+		c.column(r, &at)
+		return true
+	}
 	w.bareStar = func() {
 		if len(w.scopes) == 0 {
 			r.addStar("")

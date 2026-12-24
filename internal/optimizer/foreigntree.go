@@ -323,6 +323,9 @@ func (t *ForeignTarget) setMember(root *ForeignTarget, check Expr, scan *Foreign
 		}
 	}
 	for _, i := range root.returnedOrder {
+		if i < 0 {
+			continue // no member is joined
+		}
 		if j := at(i); j >= 0 {
 			t.returnedOrder = append(t.returnedOrder, j)
 		}

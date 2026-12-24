@@ -1009,13 +1009,16 @@ func exprName(e Expr) string {
 
 // foreignScanIsAll reports a query that one foreign scan answers. It has locked
 // the rows too, so that no LockRows is needed. As in PostgreSQL that is up to a
-// wrapper that plans the final step.
+// wrapper that plans the final step. The local join is no longer needed then.
 func foreignScanIsAll(n Node) bool {
 	for {
 		switch x := n.(type) {
 		case *ForeignScan:
 			_, ok := x.Routine.(FdwUpperRoutine)
-			return ok && x.Planned
+			if ok = ok && x.Planned; ok {
+				x.localJoin, x.localCols = nil, nil
+			}
+			return ok
 		case *Project:
 			n = x.Child
 		case *Filter:

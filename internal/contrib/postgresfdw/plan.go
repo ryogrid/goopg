@@ -466,6 +466,9 @@ type scanPrivate struct {
 	// rowCopies are the range table indexes of the relations whose rows the
 	// wholeRowAttNo in retrievedAttrs stand for, in the same order.
 	rowCopies []int
+	// rowColumns are the columns that take the fields of these rows, if the query
+	// uses the row itself.
+	rowColumns map[int][]int
 }
 
 const wholeRowAttNo = 0 // InvalidAttrNumber
@@ -517,6 +520,14 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 		priv.retrievedAttrs, priv.rowMarks = nil, p.rowMarks
 		for _, i := range p.target {
 			if i < 0 {
+				for _, r := range c.RowValues() {
+					if r.Rel.Scan.RTIndex == -i {
+						if priv.rowColumns == nil {
+							priv.rowColumns = map[int][]int{}
+						}
+						priv.rowColumns[-i] = r.Columns
+					}
+				}
 				priv.rowCopies = append(priv.rowCopies, -i)
 				i = wholeRowAttNo - 1
 			}

@@ -46,14 +46,9 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id, w4.id FROM t1 x FULL JOIN w4 ON x.id = w4.a`,
 	},
 	"the columns of a row are fetched, not the row": {
-		`SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5`,
-		`SELECT x, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id < 3 OR x.id IS NULL`,
-		`SELECT x, y FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 		`SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 	},
 	"a LockRows node and the local join are missing: one scan answers the query": {
-		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE`,
-		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y`,
 		`SELECT x.id FROM t1 x WHERE x.id < 5 AND EXISTS (SELECT 1 FROM t2 y WHERE y.id = x.id) FOR UPDATE`,
 	},
 	"the tableoid of a table that no outer join misses is a constant here, not a column of the remote query": {

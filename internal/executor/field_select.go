@@ -42,6 +42,15 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	return evalCast(NewStringDatum(fields[idx]), x.ReturnType, x.Pos(), ctx)
 }
 
+// RecordFields splits the text of a composite value into the texts of its fields.
+func RecordFields(s string) (fields []string, nulls []bool, err error) {
+	fields, nulls, err = parseRecordText(s)
+	if err != nil {
+		err = &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", s)}
+	}
+	return fields, nulls, err
+}
+
 // parseRecordText splits a composite value's text form into its fields —
 // record_in's tokenizer (postgres/src/backend/utils/adt/rowtypes.c): fields
 // are separated by commas inside the outer parentheses; an empty unquoted
