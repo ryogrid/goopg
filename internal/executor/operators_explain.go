@@ -3331,7 +3331,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 		})
 		if attachedFilter != nil {
-			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + wrapParen(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + parenUnlessCall(formatAttachedJoinFilter(attachedFilter, reg, qualify)))})
 		}
 	case *optimizer.NestedLoopIndexJoin:
 		// The NLI's residual predicate (conjuncts the index probe does not
@@ -4657,7 +4657,6 @@ func isLiteralOneTimeFilterConst(e optimizer.Expr) bool {
 	return false
 }
 
-// wrapParen wraps s in parentheses unless it already is parenthesised.
 // qualText renders a plan qual as show_qual prints it: a bare column (a
 // boolean Var qual, `Filter: a`), a function call, a CASE and a cast carry no
 // parentheses; any other expression is wrapped (wrapParen). M0148-0001c3a5 (d).
@@ -4666,13 +4665,17 @@ func qualText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.ColumnRef, *optimizer.CaseExpr, *optimizer.CastExpr:
 		return formatExprQual(e, reg, qualify)
 	}
-	text := formatExprQual(e, reg, qualify)
+	return parenUnlessCall(formatExprQual(e, reg, qualify))
+}
+
+func parenUnlessCall(text string) string {
 	if i := strings.IndexByte(text, '('); i > 0 && !strings.ContainsAny(text[:i], " :") && parenBalancedInside(text[i:]) {
 		return text // a function call
 	}
 	return wrapParen(text)
 }
 
+// wrapParen wraps s in parentheses unless it already is parenthesised.
 func wrapParen(s string) string {
 	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
 		// Heuristic: avoid double-wrap when the whole expression
