@@ -372,13 +372,13 @@ func TestNLIMemoizeRefusesUniqueJoinWithFilter(t *testing.T) {
 	ip := inner.CheapestParameterized[1]
 	filter := []*restrictInfo{{}}
 
-	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, false, filter) == nil {
+	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, false, filter) == nil {
 		t.Fatal("a non-unique join with a join filter must still get its cache")
 	}
-	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, true, nil) == nil {
+	if nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, true, nil) == nil {
 		t.Fatal("a unique join whose parameterization enforces every clause must still get its cache")
 	}
-	if p := nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, true, filter); p != nil {
+	if p := nliMemoizeCandidate(s, outer, outer.CheapestTotal, ip, cp, parser.JoinInner, true, filter); p != nil {
 		t.Fatal("a unique join with a join filter must get no Memoize (PG builds none)")
 	}
 }

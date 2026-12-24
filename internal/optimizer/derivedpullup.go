@@ -816,6 +816,9 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			// The same constant folding the parent's own WHERE gets
 			// (planSelect): a range bound written `1195 + 11` must reach
 			// the estimator as a constant.
+			if q, err = expandVirtualBody(q, c.body, bodyCtx.bindings, cat); err != nil {
+				return nil, nil, nil, false
+			}
 			if q, err = foldQualConstants(q); err != nil {
 				return nil, nil, nil, false
 			}
@@ -951,7 +954,7 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	}
 	// No outer join is above a pulled-up table, so its row is never NULL, though
 	// an outer join inside it can make every field NULL.
-	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, Whole: true}
+	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, Whole: true, FieldNames: r.names}
 	if r.view != nil {
 		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
 	}

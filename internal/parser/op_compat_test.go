@@ -502,14 +502,11 @@ func TestParseAlterOperatorSetImmutableAttr(t *testing.T) {
 
 // TestParseAlterOperatorOwnerToIsNoop verifies ALTER OPERATOR ... OWNER TO
 // still parses as the pre-existing no-op compat stub (goopg does not track
-// per-operator ownership changes at ALTER time), and ALTER OPERATOR
-// CLASS/FAMILY are unaffected by the new SET(...) branch.
+// per-operator ownership changes at ALTER time).
 func TestParseAlterOperatorOwnerToIsNoop(t *testing.T) {
 	for _, sql := range []string{
 		`ALTER OPERATOR === (int4, int4) OWNER TO someone`,
 		`ALTER OPERATOR === (int4, int4) SET SCHEMA other`,
-		`ALTER OPERATOR CLASS int4_ops USING btree OWNER TO someone`,
-		`ALTER OPERATOR FAMILY int4_ops USING btree RENAME TO int4_ops2`,
 	} {
 		stmts, err := Parse(sql)
 		if err != nil {
@@ -522,6 +519,37 @@ func TestParseAlterOperatorOwnerToIsNoop(t *testing.T) {
 		// lookup happens.
 		if _, ok := stmts[0].(*CompatNoopStmt); !ok {
 			t.Errorf("%q: Expected *CompatNoopStmt (no-op stub), got %T", sql, stmts[0])
+		}
+	}
+}
+
+func TestParseAlterOperatorClass(t *testing.T) {
+	name := ObjectName{Schema: "s", Name: "o"}
+	for sql, want := range map[string]AlterOpClassStmt{
+		`ALTER OPERATOR CLASS s.o USING btree OWNER TO someone`:       {Kind: "operator class", Name: name, Method: "btree", NewOwner: "someone"},
+		`ALTER OPERATOR CLASS s.o USING hash OWNER TO CURRENT_USER`:   {Kind: "operator class", Name: name, Method: "hash", NewOwner: "current_user"},
+		`ALTER OPERATOR FAMILY s.o USING btree RENAME TO p`:           {Kind: "operator family", Name: name, Method: "btree", NewName: "p"},
+		`ALTER OPERATOR FAMILY s.o USING btree SET SCHEMA t`:          {Kind: "operator family", Name: name, Method: "btree", NewSchema: "t"},
+	} {
+		stmts, err := Parse(sql)
+		if err != nil {
+			t.Errorf("%s: %v", sql, err)
+			continue
+		}
+		got, ok := stmts[0].(*AlterOpClassStmt)
+		if !ok {
+			t.Errorf("%s: got %T", sql, stmts[0])
+			continue
+		}
+		got.pos = 0
+		got.Name.pos = 0
+		if *got != want {
+			t.Errorf("%s: %+v, want %+v", sql, *got, want)
+		}
+	}
+	for _, sql := range []string{`ALTER OPERATOR CLASS o USING btree`, `ALTER OPERATOR FAMILY o USING btree OWNER someone`} {
+		if _, err := Parse(sql); err == nil {
+			t.Errorf("%s: no error", sql)
 		}
 	}
 }

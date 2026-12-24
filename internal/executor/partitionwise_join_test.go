@@ -40,6 +40,7 @@ func TestPartitionwiseJoin(t *testing.T) {
 		runSQL(t, ctx, s)
 	}
 	ps := optimizer.DefaultPlannerSettings()
+	ps.EnablePartitionwiseJoin = true
 	q := "SELECT count(*) FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b"
 	want := "Aggregate\n  ->  Append\n" +
 		"        ->  Hash Join\n              Hash Cond: (t1_1.a = t2_1.b)\n              ->  Seq Scan on prt1_p1 t1_1\n              ->  Hash\n                    ->  Seq Scan on prt2_p1 t2_1\n" +

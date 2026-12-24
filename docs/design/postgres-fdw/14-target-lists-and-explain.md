@@ -215,6 +215,14 @@ Uniqueness is a property of the join clauses only, so a join whose residual cond
 the *join* condition matched; for inner joins PostgreSQL proves with all clauses, for outer joins without the pushed-down ones
 (`joinQualsOnly`). Risk: with 3 every wrong proof loses rows, in all join methods. Therefore 1 is a commit of its own, in wave 1, and 3 is the last.
 
+### Done (P18-3)
+
+As planned, with these differences. The flag of the pair travels in `costParams.innerUnique` (set once in `addPathsToJoinrel`), and every join path copies it; paths,
+costs and the executor so use one proof, where merge joins counted pushed-down conditions and hash joins only their keys. The proof also uses `key = constant` of the inner
+relation, a grouping that a foreign server does, and an aggregate without GROUP BY (one row for any condition). RIGHT SEMI and RIGHT ANTI hash joins have
+it too, with the costs that PostgreSQL gives them. A semi or anti join gets no Memoize (joinpath.c:726): it leaves with the entry incomplete.
+A Memoize over a disabled scan counts as disabled. `inner_unique_test.go` compares answers, joins and the rows removed by a Join Filter with PostgreSQL.
+
 ## 6. Which columns are needed
 
 ### Cause

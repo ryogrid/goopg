@@ -212,18 +212,6 @@ func parseGUCNumber(v *Variable, raw string) (f, base float64, time, ok bool) {
 	return n, sb, st, true
 }
 
-// pgSettingsOwnerHeldBoot lists variables whose goopg boot value differs from
-// PostgreSQL's by an owner-held decision (M0122-0008 audit: changing the
-// default moves every plan instrument). The hand-written pg_settings rows
-// this builder replaced showed PostgreSQL's value for these two, and the
-// pass-required sysviews regress case depends on it, so while a variable is
-// still at goopg's boot value its row keeps showing PostgreSQL's boot value.
-// A SET is shown as set. Deferral ledger 2026-12-19 (M0095-0004b3).
-var pgSettingsOwnerHeldBoot = map[string]bool{
-	"enable_partitionwise_aggregate": true,
-	"enable_partitionwise_join":      true,
-}
-
 // PGSettingsRows returns the session's pg_settings rows, as show_all_settings
 // builds them: every registered variable PostgreSQL does not hide
 // (GUC_NO_SHOW_ALL), sorted by name case-insensitively (guc_name_compare),
@@ -298,15 +286,6 @@ func pgSettingsRows(all []*Variable, eff func(*Variable) (value, source, reset s
 		boot := v.BootVal
 		if canon, err := v.canonicalize(v.BootVal); err == nil {
 			boot = canon
-		}
-		if pgSettingsOwnerHeldBoot[lname] && meta.Has&pgMetaBoot != 0 {
-			if source == "default" {
-				value = meta.BootVal
-			}
-			if reset == boot {
-				reset = meta.BootVal
-			}
-			boot = meta.BootVal
 		}
 		row := []string{
 			meta.Name,

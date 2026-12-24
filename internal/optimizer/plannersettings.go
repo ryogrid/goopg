@@ -170,8 +170,7 @@ type PlannerSettings struct {
 
 	// EnablePartitionwiseJoin is `enable_partitionwise_join`: whether the
 	// search builds partition-by-partition joins (try_partitionwise_join,
-	// M0148-0001c3a9). goopg's GUC default is on (owner-gated, see GUC
-	// defaults); PG's is off.
+	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
 
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
@@ -302,7 +301,6 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableBitmapScan: true,
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
-		EnablePartitionwiseJoin: true,
 		EnablePartitionPruning:  true,
 		EnableAsyncAppend: true,
 		EnableMaterial:  true,

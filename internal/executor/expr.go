@@ -15695,6 +15695,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewStringDatum(result), nil
 		}
 
+	case optimizer.JSONRowFuncName:
+		return evalJSONRow(x, slot, ctx, false)
+	case "to_json", "to_jsonb", "row_to_json", "array_to_json":
+		return evalToJSON(name, x, slot, ctx)
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /

@@ -29,6 +29,11 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	if err != nil || pred == nil {
 		return true, nil
 	}
+	if needsDetoast(row) {
+		if row, err = DetoastRow(ctx, ctx.Catalog.RelFileNode(tbl), cols, row); err != nil {
+			return false, err
+		}
+	}
 	pv, err := evalExpr(pred, tableLayoutRow(tbl, cols, row), ctx)
 	if err != nil {
 		return false, err

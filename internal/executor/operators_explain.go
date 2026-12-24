@@ -677,6 +677,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
+	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
@@ -5972,6 +5975,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return arg + "." + pgQuoteIdent(field)
 		}
+		if x.Name == optimizer.JSONRowFuncName {
+			var elems []string
+			for i := 2; i < len(x.Args); i += 2 {
+				elems = append(elems, formatExprQual(x.Args[i], reg, qualify))
+			}
+			return "ROW(" + strings.Join(elems, ", ") + ")"
+		}
 		// R66: renderer-synthesised Star/Distinct aggregate calls.
 		// Star fires only on aggregate-derived objects: scalar Star
 		// FuncCalls exist transiently in the planner but none survives
@@ -7869,6 +7879,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
+	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
@@ -8464,6 +8477,9 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		}
 		obj["Filter"] = qualText(filter, reg, fqual)
 	}
+	if unique, isJoin := explainInnerUnique(n); isJoin {
+		obj["Inner Unique"] = unique
+	}
 	foreignExplainObject(n, opts.Verbose, obj, reg.names())
 	if opts.Verbose {
 		if cols := explainOutputNames(n, reg); len(cols) > 0 {
@@ -8485,6 +8501,18 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		obj["Plans"] = plans
 	}
 	return obj
+}
+
+// explainInnerUnique is the inner_unique of a join node: explain.c prints it in
+// text only with VERBOSE and if it is true.
+func explainInnerUnique(n optimizer.Node) (unique, isJoin bool) {
+	switch j := n.(type) {
+	case *optimizer.Join:
+		return j.InnerUnique, true
+	case *optimizer.NestedLoopIndexJoin:
+		return j.InnerUnique, true
+	}
+	return false, false
 }
 
 // hashNodeJSON wraps a hash join's rendered build input in the Hash node PG

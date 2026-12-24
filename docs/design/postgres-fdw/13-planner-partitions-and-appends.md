@@ -416,8 +416,8 @@ relations, so that joins of joins, and grouping above, find children. Change:
 8. FOR UPDATE: done with P14-7b. The rows have `tableoid` and `ctid` as junk columns (`preprocess_rowmarks`, `expand_single_inheritance_child`), so LockRows takes the
    same plans as other queries. `KeepAppendRelsWhole` remains for UPDATE, DELETE and MERGE.
 
-`EnablePartitionwiseJoin` defaults to true (`plannersettings.go:299`), although PostgreSQL's default is off and `SHOW` says off. Statements of the
-server read the setting, so this matters only for planning without a session. Set it to false with P17-11.
+`enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
+while `pg_settings` said off. Planning without a session has them off too.
 
 ## 9. Partitionwise aggregation
 
