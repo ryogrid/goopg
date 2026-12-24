@@ -252,7 +252,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + routineDependencyDesc(r),
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r),
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
