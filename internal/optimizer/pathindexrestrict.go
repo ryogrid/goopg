@@ -618,8 +618,11 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// with no Var of the indexed relation and no volatile function. The
 	// executor encodes the bound value against the column type at run time,
 	// as it always did for the rule-based producer's $n keys (M0146-0060).
-	if _, isParam := val.(*ParamRef); isParam {
-		return true
+	if p, isParam := val.(*ParamRef); isParam {
+		return indexKeyTypeFits(col.Type, p.Type)
+	}
+	if lit, isTyped := val.(*TypedStringLit); isTyped && !indexKeyTypeFits(col.Type, catalog.Type{Name: lit.Type}) {
+		return false
 	}
 	// A constant cast — `'reg_idx'` resolved as `'reg_idx'::regclass` — is a
 	// Const after PG's eval_const_expressions, so it is an index qual there.
@@ -671,17 +674,25 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if _, isNum := val.(*NumericConst); isNum && isIntegerLikeType(col.Type.Name) {
 		return false
 	}
+	if !col.Type.IsArray && catalog.TypeNameToOID(col.Type.Name) == catalog.OIDFloat4 && !numberFitsFloat4Key(val) {
+		return false
+	}
 	if comparesBpcharAsText(col.Type, val) {
 		return false
 	}
-	if _, isStr := val.(*StringConst); isStr {
-		if im := inMemoryCat(cat); im != nil {
-			if _, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				return false
-			}
-		}
+	if _, isStr := val.(*StringConst); isStr && isEnumColumn(cat, col) {
+		return false
 	}
 	return true
+}
+
+func isEnumColumn(cat catalog.Catalog, col catalog.Column) bool {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return false
+	}
+	_, isEnum := im.LookupEnum(col.Type.Name)
+	return isEnum
 }
 
 // comparesBpcharAsText reports whether a comparison of a bpchar column with val
