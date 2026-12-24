@@ -22,8 +22,10 @@ type changeTree struct {
 	// direct are the scans that change their table on the server.
 	direct map[*optimizer.ForeignScan]*foreignChangeOp
 
-	row    Row // the one of the child that is being worked on
-	opened bool
+	// row is the one that is being worked on: scanned, which the child returned, or
+	// what recheck made of it, which has no junk columns.
+	row, scanned Row
+	opened       bool
 }
 
 func newChangeTree(t *optimizer.ModifyTree, plan optimizer.Node, build func(optimizer.Node) (Operator, error)) (*changeTree, error) {
@@ -123,12 +125,12 @@ func (t *changeTree) change(ctx *Context, target *catalog.Table, local func(m *d
 		}
 	}
 	for {
-		t.row = nil
+		t.row, t.scanned = nil, nil
 		row, err := t.next(ctx)
 		if err != nil || row == nil {
 			return err
 		}
-		t.row = row
+		t.row, t.scanned = row, row
 		oid, err := t.member()
 		if err != nil {
 			return err
@@ -231,12 +233,13 @@ func (t *changeTree) in(tbl *catalog.Table, joined Row) Row {
 }
 
 // recheck is EvalPlanQual: it computes the row again for the version of the local
-// table's row at ptr. ok is false if there is none any more.
+// table's row at ptr. ok is false if there is none any more. The rows of the other
+// tables are those of the scanned row, also if this is not the first new version.
 func (t *changeTree) recheck(ctx *Context, ptr storage.ItemPointer) (ok bool, err error) {
 	if !t.plan.Recheck {
 		return false, &ExecError{Code: "XX000", Message: "the plan cannot be computed again for a row that was changed concurrently"}
 	}
-	r, err := newRowRecheck(ctx, t.from, t.row, map[string]storage.ItemPointer{t.plan.Ctid: ptr})
+	r, err := newRowRecheck(ctx, t.from, t.scanned, map[string]storage.ItemPointer{t.plan.Ctid: ptr})
 	if err != nil {
 		return false, err
 	}
