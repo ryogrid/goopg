@@ -48,7 +48,41 @@ func TestPort_CurrentOf(t *testing.T) {
 				strings.Join(g[min(i, len(g)):min(i+5, len(g))], "\n"), strings.Join(w[min(i, len(w)):min(i+5, len(w))], "\n"))
 		}
 	}
+	t.Run("foreign", func(t *testing.T) { currentOfForeign(t, n.ConnStr()+" sslmode=disable") })
 	t.Run("concurrent", func(t *testing.T) { currentOfConcurrent(t, n.ConnStr()+" sslmode=disable") })
+}
+
+// currentOfForeign: a tree with a foreign member is refused before the remote
+// server is asked. PostgreSQL refuses it when the foreign scan returns a row.
+func currentOfForeign(t *testing.T, dsn string) {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`create extension if not exists postgres_fdw;
+		create server nowhere foreign data wrapper postgres_fdw options (host '127.0.0.1', port '1');
+		create user mapping for current_user server nowhere;
+		create table fp(k int, v int) partition by list(k);
+		create table fp1 partition of fp for values in (1);
+		create foreign table fp2 partition of fp for values in (2) server nowhere;
+		insert into fp1 values (1,10),(1,11)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"update fp set v = 0 where current of c", "delete from fp where current of c", "update fp2 set v = 0 where current of c",
+		"update fp set v = 0 from fp1 where current of c", "with d as (delete from fp where current of c returning *) select * from d"} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("declare c cursor for select * from fp1; move c"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(s); err == nil || !strings.Contains(err.Error(), "WHERE CURRENT OF is not supported for this table type") {
+			t.Errorf("%s: %v", s, err)
+		}
+		tx.Rollback() //nolint:errcheck
+	}
 }
 
 // currentOfConcurrent: a cursor without FOR UPDATE does not lock its rows. The

@@ -195,6 +195,14 @@ func (o *tidScanOp) read(page *storage.Slot, tid storage.ItemPointer) (row Row, 
 	return cloneRowOwned(row), &header, nil
 }
 
+// currentTID is the place of the row that Next returned last.
+func (o *tidScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
+	if o.next == 0 || o.next > len(o.tids) {
+		return storage.RelFileNode{}, storage.ItemPointer{}, false
+	}
+	return o.rel, o.tids[o.next-1], true
+}
+
 func (o *tidScanOp) Close() error {
 	o.tids = nil
 	return nil
