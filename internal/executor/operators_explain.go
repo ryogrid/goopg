@@ -1466,7 +1466,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			wantRel, wantName = 0, ""
 			depth--
 			continue
-		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 			// M0146-0005bz: the chase ends at the relation: the column
 			// renders as that relation's own, qualified the way the scan
 			// names it (PG's `customer.c_last_name` where goopg printed the
@@ -1994,6 +1994,8 @@ func scanNodeTable(n optimizer.Node) *catalog.Table {
 	case *optimizer.IndexOnlyScan:
 		return t.Table
 	case *optimizer.BitmapHeapScan:
+		return t.Table
+	case *optimizer.TidScan:
 		return t.Table
 	case *optimizer.ForeignScan:
 		return t.Table
@@ -3285,6 +3287,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		}
 		if filt != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(filt, reg, qualify))})
+		}
+	case *optimizer.TidScan:
+		cond := qualifyForeignColumns(p.TidQual(), p, reg)
+		*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		if attachedFilter != nil {
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.IndexOnlyScan:
 		// S6 min/max rewrite: the IOS's residual `col IS NOT NULL` qual is
@@ -5038,7 +5046,7 @@ func execParamOwnerChildren(n optimizer.Node) (children []optimizer.Node, recogn
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
 		*optimizer.SubqueryScan,
-		*optimizer.BitmapHeapScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan:
 		return nil, true
 
 	// Audited explicit query / DML scope boundaries. They are recognized so
@@ -5898,8 +5906,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && !x.Explicit && reg != nil && reg.isEnum != nil && reg.isEnum(x.TargetType) {
 			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType)
 		}
-		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && strings.EqualFold(x.TargetType, "name") {
-			return quoteLiteral(sc.Value) + "::name"
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr {
+			switch t := strings.ToLower(x.TargetType); t {
+			case "name", "tid", "tid[]":
+				return quoteLiteral(sc.Value) + "::" + t
+			}
 		}
 		// A literal cast to money is a money Const upstream, printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
@@ -8760,6 +8771,16 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), tname, explainIdent(p.Alias))
 		}
 		return parallelPrefix + seqScanLabel(p) + " on " + tname
+	case *optimizer.TidScan:
+		dname := nm.disambiguatedName(n)
+		if dname == "" {
+			dname = p.Alias
+		}
+		if tname := schemaQualify(explainRelName(p.Table, true)); dname == "" || dname == strings.ToLower(p.Table.Name) {
+			return "Tid Scan on " + tname
+		} else {
+			return "Tid Scan on " + tname + " " + explainIdent(dname)
+		}
 	case *optimizer.IndexScan:
 		// C-19c: "Parallel " prefix, same rule and same source as the SeqScan
 		// and IndexOnlyScan arms — the flag stampParallelScan set, never
@@ -9199,6 +9220,14 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return label + explainRelName(p.Table, verbose) + " " + p.Alias
 		}
 		return label + explainRelName(p.Table, verbose)
+	case *optimizer.TidScan:
+		if dname := nm.disambiguatedName(n); dname != "" {
+			return "Tid Scan on " + scanTargetRef(explainRelName(p.Table, verbose), dname)
+		}
+		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+			return "Tid Scan on " + explainRelName(p.Table, verbose) + " " + explainIdent(p.Alias)
+		}
+		return "Tid Scan on " + explainRelName(p.Table, verbose)
 	case *optimizer.BitmapIndexScan:
 		// PG names the INDEX here, not the table.
 		if p.Index == nil {
@@ -10034,7 +10063,7 @@ func partialAggPrefix(agg *optimizer.Aggregate, i int) string {
 // targetlists, so ok is false for them and the schema names stand.
 func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan,
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
 		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 	default:
 		return nil, false
@@ -10128,7 +10157,7 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 // other shape, keeping the schema names.
 func explainAppendMemberOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 	default:
 		return nil, false
 	}

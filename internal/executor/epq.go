@@ -270,6 +270,13 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		return r.indexScan(x, nil)
 	case *optimizer.BitmapHeapScan:
 		return r.bitmapScan(x, nil)
+	case *optimizer.TidScan:
+		row, ok := r.leaf(x.Table, x.Output())
+		if !ok {
+			return nil, false, nil
+		}
+		ok, err := r.holds(x.TidQual(), row)
+		return row, ok, err
 	case *optimizer.ForeignScan:
 		return r.foreignScan(x)
 	}
