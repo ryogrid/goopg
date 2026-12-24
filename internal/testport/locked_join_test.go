@@ -79,3 +79,34 @@ func TestPort_LockRowsIsNotParallel(t *testing.T) {
 		}
 	}
 }
+
+// TestPort_LockRowsWithSublinkInJoin: the ctid that FOR UPDATE adds to the rows moves
+// their columns; the references of a correlated subquery in a join condition did not
+// move with them, and the statement returned one row that is wrong.
+func TestPort_LockRowsWithSublinkInJoin(t *testing.T) {
+	c := newCluster(t, "locksublink")
+	if err := c.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Stop(cluster.ShutdownImmediate) })
+	db, err := sql.Open("postgres", buildDSN(t, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec("CREATE TABLE t (a int, b int); INSERT INTO t VALUES (1, 2), (2, 3)"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT string_agg(q::text, ' ' ORDER BY q::text) FROM (
+		SELECT x.b, y.b AS yb FROM t n, t x JOIN t y ON x.b = (SELECT z.b FROM t z WHERE z.b = y.b)
+		WHERE n.b = x.b FOR UPDATE OF n) q`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "(2,2) (3,3)"; got != want {
+		t.Errorf("rows %s, want %s", got, want)
+	}
+}

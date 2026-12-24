@@ -735,8 +735,9 @@ func surfaceRecheckMarks(root Node) bool {
 	return true
 }
 
-// rebaseLateralRefs moves the references of a lateral join's right side to the
-// columns of its left side, whose positions changed as remap says.
+// rebaseLateralRefs moves the references of right to the columns of the row one
+// level up, whose positions changed as remap says: the left side of a lateral join,
+// or the row that a sublink is evaluated for.
 func rebaseLateralRefs(right Node, remap []int) (Node, bool) {
 	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
 		o, ok := e.(*OuterColumnRef)
