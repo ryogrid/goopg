@@ -33,6 +33,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -387,6 +388,39 @@ func (s *searchCtx) traceFailed(err error) {
 	s.trace.failed = err.Error()
 }
 
+// searchOrder has the initial rels in PostgreSQL's order. levelRels(1) follows
+// the FROM list as written, but reduce_outer_joins exchanges the sides of a RIGHT
+// JOIN before the joinlist is made, and equal costs are decided by who comes first.
+func (s *searchCtx) searchOrder() []*RelOptInfo {
+	out := s.levelRels(1)
+	if !slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool { return sj.Exchanged }) {
+		return out
+	}
+	out = slices.Clone(out)
+	for _, sj := range s.joinInfoList { // from the lowest join up
+		if !sj.Exchanged {
+			continue
+		}
+		var at []int
+		var left, right []*RelOptInfo
+		for k, rel := range out {
+			switch {
+			case relsOverlap(rel.Relids, sj.SynLefthand):
+				left = append(left, rel)
+			case relsOverlap(rel.Relids, sj.SynRighthand):
+				right = append(right, rel)
+			default:
+				continue
+			}
+			at = append(at, k)
+		}
+		for k, rel := range append(left, right...) {
+			out[at[k]] = rel
+		}
+	}
+	return out
+}
+
 // joinSearchOneLevel is `join_search_one_level` (joinrels.c:73) at phases 1 and
 // 3. It appends to `s.joinrels[lev]`, which PG requires to be empty on entry
 // (its `Assert(joinrels[level] == NIL)`, :79).
@@ -399,7 +433,10 @@ func (s *searchCtx) joinSearchOneLevel(lev int) error {
 	}
 
 	prev := s.levelRels(lev - 1)
-	initial := s.levelRels(1)
+	initial := s.searchOrder()
+	if lev == 2 {
+		prev = initial
+	}
 
 	// Phase 1 — left-sided and right-sided plans: rels of exactly lev-1
 	// members joined against initial rels (joinrels.c:85-137).

@@ -166,7 +166,7 @@ func geqoSearch(s *searchCtx, builder joinRelBuilder, effort int) (*Path, error)
 		// M0146-0214 slice 3: the initial rels in gene order, for a
 		// tour-by-tour comparison with PG's geqo_eval (GEQO_DEBUG-style).
 		fmt.Fprintf(os.Stderr, "GEQOSTART nrels=%d\n", nrels)
-		for i, r := range s.levelRels(1) {
+		for i, r := range s.searchOrder() {
 			var rows, st, tot float64
 			kind := -1
 			if r != nil {
@@ -572,12 +572,13 @@ type clump struct {
 // (geqo_eval.c:162).
 func gimmeTree(s *searchCtx, tour []Gene, numGene int) *RelOptInfo {
 	var clumps []*clump
+	initial := s.searchOrder()
 	for relCount := 0; relCount < numGene; relCount++ {
 		curRelIndex := int(tour[relCount]) - 1 // convert 1-based to 0-based
-		if curRelIndex < 0 || curRelIndex >= len(s.levelRels(1)) {
+		if curRelIndex < 0 || curRelIndex >= len(initial) {
 			return nil
 		}
-		curRel := s.levelRels(1)[curRelIndex]
+		curRel := initial[curRelIndex]
 		if curRel == nil {
 			return nil
 		}
