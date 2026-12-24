@@ -67,9 +67,19 @@ func parsePLpgSQLBody(body string) (*plpgsql.Block, error) {
 	return blk, nil
 }
 
+// plpgsqlParseError is the error of a statement whose PL/pgSQL body cannot be parsed.
+func plpgsqlParseError(err error, pos int, what string) error {
+	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
+		return &ExecError{Code: se.Code, Message: se.Message}
+	}
+	return &ExecError{Code: "P0000", Pos: pos, Message: what + ": " + err.Error()}
+}
+
 // plpgsqlFrame is the local variable frame for one routine call.
 // Names are case-insensitive and map to row slots consumed by evalExpr.
 type plpgsqlFrame struct {
+	// notNull are the slots of the variables declared NOT NULL, with their names.
+	notNull map[int]string
 	// cat tells the operators with user-defined overloads, which only the
 	// planner resolves.
 	cat         catalog.Catalog
@@ -188,6 +198,28 @@ func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
 	return nil
 }
 
+// checkNotNull refuses NULL for a variable declared NOT NULL.
+func (f *plpgsqlFrame) checkNotNull(idx int, v Datum) error {
+	if name, ok := f.notNull[idx]; ok && v.IsNull() {
+		return &ExecError{Code: "22004", Message: fmt.Sprintf("null value cannot be assigned to variable \"%s\" declared NOT NULL", name)}
+	}
+	return nil
+}
+
+// noteNotNull records whether the variable in the slot idx is declared NOT NULL, and
+// checks its first value.
+func (f *plpgsqlFrame) noteNotNull(d *plpgsql.Declaration, idx int) error {
+	delete(f.notNull, idx)
+	if !d.NotNull {
+		return nil
+	}
+	if f.notNull == nil {
+		f.notNull = map[int]string{}
+	}
+	f.notNull[idx] = d.Name
+	return f.checkNotNull(idx, f.values[idx])
+}
+
 func (f *plpgsqlFrame) lookup(name string) (int, bool) {
 	idx, ok := f.indexByName[strings.TrimSpace(name)]
 	return idx, ok
@@ -229,7 +261,7 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 		return &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
 	}
 	f.setFields(d.Name, typ, ctx)
-	return nil
+	return f.noteNotNull(d, f.indexByName[d.Name])
 }
 
 func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catalog.Type, Datum, error) {
@@ -307,6 +339,10 @@ func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(),
 				f.blockSlots = map[blockVariable]int{}
 			}
 			f.blockSlots[blockVariable{b, i}] = f.indexByName[key]
+		}
+		if err := f.noteNotNull(d, f.indexByName[key]); err != nil {
+			leave()
+			return nil, err
 		}
 		f.setFields(key, typ, ctx)
 	}
@@ -391,6 +427,9 @@ func coerceOutColumns(ctx *Context, r *catalog.Routine, row Row) (Row, error) {
 func (f *plpgsqlFrame) valuesToRestore(ctx *Context, names []string) []Datum {
 	for _, name := range names {
 		if idx, ok := f.lookup(name); ok {
+			if _, notNull := f.notNull[idx]; notNull {
+				return slices.Clone(f.values)
+			}
 			if uses, err := usesDomain(ctx, f.types[idx]); uses || err != nil {
 				return slices.Clone(f.values)
 			}
@@ -411,6 +450,9 @@ func (f *plpgsqlFrame) checkVariables(ctx *Context, names []string, old []Datum)
 			continue
 		}
 		v, _, err := coerceDomains(ctx, f.values[idx], f.types[idx], false, 0)
+		if err == nil {
+			err = f.checkNotNull(idx, v)
+		}
 		if err != nil {
 			copy(f.values, old)
 			return err
@@ -1522,7 +1564,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	defer restore()
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
-		return nil, &ExecError{Code: "P0000", Pos: pos, Message: fmt.Sprintf("invalid PL/pgSQL body for function %s: %v", r.QualifiedName(), err)}
+		return nil, plpgsqlParseError(err, pos, "invalid PL/pgSQL body for function "+r.QualifiedName())
 	}
 	child := NewContext()
 	if ctx != nil {
@@ -1648,7 +1690,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	}
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
-		return Datum{}, &ExecError{Code: "P0000", Pos: pos, Message: fmt.Sprintf("invalid PL/pgSQL body for function %s: %v", r.QualifiedName(), err)}
+		return Datum{}, plpgsqlParseError(err, pos, "invalid PL/pgSQL body for function "+r.QualifiedName())
 	}
 	child := NewContext()
 	if ctx != nil {
@@ -2310,7 +2352,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		slot, perr := op.Next()
 		// Copy the INTO result datum before the next Next()/Close() so the
 		// pooled slot row is not zeroed underneath us. M0100-0005 fix.
-		var intoVal Datum
 		var intoRow Row
 		intoSchema := op.Schema()
 		rowCount := 0
@@ -2319,9 +2360,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			intoRow = cloneRowOwned(row)
 			if sc := slot.Schema(); len(sc) > 0 {
 				intoSchema = sc
-			}
-			if len(row) > 0 {
-				intoVal = intoRow[0]
 			}
 			rowCount = 1
 			// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
@@ -2336,7 +2374,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		// Without INTO, the statement runs to completion and every row counts
 		// (SPI_execute with tcount 0).
-		if s.IntoVar == "" && slot != nil && perr == nil {
+		if s.Into == nil && slot != nil && perr == nil {
 			for {
 				s2, e2 := op.Next()
 				if e2 == EOF || (e2 == nil && s2 == nil) {
@@ -2368,24 +2406,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, addExecCtx(&ExecError{Code: "P0003", Message: "query returned more than one row"})
 			}
 		}
-		if s.IntoVar != "" {
-			old := frame.valuesToRestore(ctx, []string{s.IntoVar})
-			// A record target takes the whole row with its fields
-			// (`EXECUTE '… returning *' INTO x` then `x.f1`), as SELECT …
-			// INTO does; it used to receive only the first column
-			// (M0146-0080).
-			if intoRow, intoSchema, err = frame.assignQueryRow(ctx, []string{s.IntoVar}, intoRow, intoSchema); err != nil {
-				return Datum{}, flowNone, err
-			}
-			if len(intoRow) > 0 {
-				intoVal = intoRow[0]
-			}
-			if frame.isRecordVar(s.IntoVar) {
-				bindRecordRowComposite(s.IntoVar, intoRow, intoSchema, frame, ctx)
-			} else if idx, ok := frame.lookup(s.IntoVar); ok {
-				frame.values[idx] = intoVal
-			}
-			if err := frame.checkVariables(ctx, []string{s.IntoVar}, old); err != nil {
+		if s.Into != nil {
+			if err := frame.assignRow(ctx, s.Into, intoRow, intoSchema); err != nil {
 				return Datum{}, flowNone, err
 			}
 		}
@@ -2467,12 +2489,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "P0003", Message: "query returned more than one row",
 				Hint: "Make sure the query returns a single row, or use LIMIT 1."}
 		}
-		old := frame.valuesToRestore(ctx, s.Targets)
-		if firstRow, schema, err = frame.assignQueryRow(ctx, frame.triggerRowTargets(s.Targets), firstRow, schema); err != nil {
-			return Datum{}, flowNone, err
-		}
-		bindSelectIntoRow(s.Targets, firstRow, schema, frame, ctx)
-		if err := frame.checkVariables(ctx, s.Targets, old); err != nil {
+		if err := frame.assignRow(ctx, s.Targets, firstRow, schema); err != nil {
 			return Datum{}, flowNone, err
 		}
 		// exec_stmt_execsql sets FOUND and eval_processed for an INTO
@@ -2485,25 +2502,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// FOR rec IN query LOOP ... END LOOP — query cursor loop. M0097-0012.
 		sql := s.SQL
 		frame.bindCatalog(ctx)
-		// FOR rec IN EXECUTE expr LOOP — dynamic SQL cursor. M0097-0073.
-		// The captured SQL text starts with EXECUTE; evaluate the rest as an
-		// expression to get the actual SQL string.
-		dynamic, restore := false, func() {}
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "EXECUTE ") {
-			exprText := strings.TrimSpace(sql[strings.IndexByte(sql, ' '):])
-			sqlExpr, parseErr := parser.ParseExpr(exprText)
-			if parseErr != nil {
-				return Datum{}, flowNone, &ExecError{Code: "42601", Message: fmt.Sprintf("FOR EXECUTE expression parse error: %v", parseErr)}
+		dynamic, restore := s.Execute != nil, func() {}
+		if dynamic {
+			var err error
+			if sql, err = dynamicSQL(ctx, s.Execute, frame); err != nil {
+				return Datum{}, flowNone, err
 			}
-			sqlDatum, evalErr := evalPLpgSQLExpr(sqlExpr, frame, ctx)
-			if evalErr != nil {
-				return Datum{}, flowNone, evalErr
-			}
-			if sqlDatum.IsNull() {
-				return Datum{}, flowNone, nil
-			}
-			sql = sqlDatum.StringValue()
-			dynamic = true
 			restore = hideParams(ctx)
 			defer func() { restore() }()
 		}
@@ -2538,7 +2542,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			op.Close()
 			return Datum{}, flowNone, err
 		}
-		varName := s.Var
 		// Materialize every row up front, then close the operator, before
 		// running any loop-body statement. This mirrors PostgreSQL, where a
 		// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
@@ -2576,13 +2579,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			// - For record/row variables: assign to _<var>_<colname> sub-fields.
 			// - For scalar variables: if the loop var exists directly in frame
 			//   and the query returns exactly 1 column, assign to it directly.
-			if fr.row != nil && fr.schema != nil {
-				row, schema := fr.row, fr.schema
-				if _, ok := frame.lookup(varName); ok {
-					if row, schema, err = frame.assignQueryRow(ctx, []string{varName}, row, schema); err != nil {
-						return Datum{}, flowNone, err
-					}
+			if _, known := frame.lookup(s.Targets[0]); known || len(s.Targets) > 1 || strings.Contains(s.Targets[0], ".") {
+				if err := frame.assignRow(ctx, s.Targets, fr.row, fr.schema); err != nil {
+					return Datum{}, flowNone, err
 				}
+			} else if fr.row != nil && fr.schema != nil {
+				varName, row, schema := s.Targets[0], fr.row, fr.schema
 				// Record/composite loop variable: bind the whole row as a
 				// `(c0,c1,…)` composite Datum (plus `_<var>_<col>` sub-fields for
 				// field access) so `r::text` reassembles the composite framing —
@@ -4144,10 +4146,32 @@ func dynamicSQL(ctx *Context, s *plpgsql.ExecuteStmt, frame *plpgsqlFrame) (stri
 			}
 		}
 	}
-	for i := len(using); i > 0; i-- { // $10 before $1
-		sql = strings.ReplaceAll(sql, fmt.Sprintf("$%d", i), using[i-1])
+	return replaceParams(sql, using), nil
+}
+
+// replaceParams writes the values in place of $1, ... in sql, but not in a literal, a
+// quoted name or a comment. Text that cannot be read is left to the parser's error.
+func replaceParams(sql string, values []string) string {
+	toks, err := parser.Lex(sql)
+	if err != nil || len(values) == 0 {
+		return sql
 	}
-	return sql, nil
+	var out strings.Builder
+	done := 0
+	for _, t := range toks {
+		if t.Kind != parser.TokenParam || t.Pos < done {
+			continue
+		}
+		end := t.Pos + 1
+		for end < len(sql) && sql[end] >= '0' && sql[end] <= '9' {
+			end++
+		}
+		if n, err := strconv.Atoi(sql[t.Pos+1 : end]); err == nil && n >= 1 && n <= len(values) {
+			out.WriteString(sql[done:t.Pos] + values[n-1])
+			done = end
+		}
+	}
+	return out.String() + sql[done:]
 }
 
 // resultColumnCount is the number of columns of a row of r's result, 0 if it is not

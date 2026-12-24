@@ -124,8 +124,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
-		return nil, &ExecError{Code: "P0000", Pos: o.plan.Stmt.Pos(),
-			Message: fmt.Sprintf("invalid PL/pgSQL body for procedure %s: %v", r.QualifiedName(), err)}
+		return nil, plpgsqlParseError(err, o.plan.Stmt.Pos(), "invalid PL/pgSQL body for procedure "+r.QualifiedName())
 	}
 
 	child := NewContext()

@@ -54,16 +54,14 @@ func (b *Block) plpgsqlStmtNode() {}
 //
 //	varname [CONSTANT] type [NOT NULL] [DEFAULT expr | := expr] ';'
 //
-// Stage A 4b drops CONSTANT and NOT NULL — both surface a clean
-// "Stage A 4b" diagnostic so handwritten PL/pgSQL using them gets
-// a specific message instead of a generic syntax error. The future
-// 4c slice extends `Declaration` with the missing fields rather
-// than reshape the struct.
+// The parser refuses the assignments to a CONSTANT, as PostgreSQL's compiler does.
 type Declaration struct {
-	pos     int
-	Name    string
-	Type    parser.ColumnType
-	Default parser.Expr // nil when no DEFAULT / := initializer
+	pos      int
+	Name     string
+	Type     parser.ColumnType
+	Default  parser.Expr // nil when no DEFAULT / := initializer
+	Constant bool
+	NotNull  bool
 }
 
 func (d *Declaration) Pos() int { return d.pos }
@@ -147,13 +145,14 @@ type ForStmt struct {
 func (f *ForStmt) Pos() int         { return f.pos }
 func (f *ForStmt) plpgsqlStmtNode() {}
 
-// ForSelectStmt is `FOR rec IN query LOOP stmts END LOOP;`.
-// M0097-0012: query cursor loop over a SQL SELECT result.
+// ForSelectStmt is `FOR target IN query LOOP stmts END LOOP;` or
+// `FOR target IN EXECUTE expr [USING expr, ...] LOOP ...`.
 type ForSelectStmt struct {
-	pos  int
-	Var  string // record variable name
-	SQL  string // raw SQL text of the SELECT query
-	Body []Stmt
+	pos     int
+	Targets []string     // a record or a list of scalar variables
+	SQL     string       // the query, if Execute is nil
+	Execute *ExecuteStmt // its query and USING
+	Body    []Stmt
 }
 
 func (f *ForSelectStmt) Pos() int         { return f.pos }
@@ -328,12 +327,12 @@ type ExceptionBlock struct {
 func (e *ExceptionBlock) Pos() int         { return e.pos }
 func (e *ExceptionBlock) plpgsqlStmtNode() {}
 
-// ExecuteStmt is `EXECUTE expr [INTO [STRICT] var] [USING expr, ...]`.
+// ExecuteStmt is `EXECUTE expr [INTO [STRICT] var, ...] [USING expr, ...]`.
 // Executes a dynamically-constructed SQL string. M0100-0005.
 type ExecuteStmt struct {
 	pos     int
 	Query   parser.Expr   // expression producing the SQL string
-	IntoVar string        // target variable name (empty if no INTO clause)
+	Into    []string      // target variables (empty if no INTO clause)
 	Strict  bool          // STRICT modifier on INTO (exactly one row required)
 	Using   []parser.Expr // USING argument expressions (may be nil)
 }

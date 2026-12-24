@@ -571,6 +571,10 @@ type Context struct {
 	// session state in this context.
 	GetSetting func(name string) (string, bool)
 
+	// PlannerSettings returns the planner settings of the session, for the
+	// statements in functions; nil means the defaults.
+	PlannerSettings func() optimizer.PlannerSettings
+
 	// SetSetting applies a session or transaction-local GUC mutation.
 	// Wired by the server so SQL built-ins like set_config() can mutate
 	// the same SessionRegistry as SET / SET LOCAL.

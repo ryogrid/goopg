@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -113,4 +114,55 @@ func (f *plpgsqlFrame) assignQueryRow(ctx *Context, targets []string, row Row, s
 		}
 	}
 	return out, cols, nil
+}
+
+// assignRow assigns the first row of a query to the targets of INTO or of a FOR loop:
+// a record, or variables that each take a column.
+func (f *plpgsqlFrame) assignRow(ctx *Context, targets []string, row Row, schema optimizer.Schema) error {
+	if mapped := f.triggerRowTargets(targets); slices.ContainsFunc(mapped, func(t string) bool { return strings.Contains(t, ".") }) {
+		return f.assignTargets(ctx, mapped, row, schema)
+	}
+	old := f.valuesToRestore(ctx, targets)
+	row, schema, err := f.assignQueryRow(ctx, f.triggerRowTargets(targets), row, schema)
+	if err != nil {
+		return err
+	}
+	bindSelectIntoRow(targets, row, schema, f, ctx)
+	return f.checkVariables(ctx, targets, old)
+}
+
+// assignTargets is assignRow for targets of which some are fields of records.
+func (f *plpgsqlFrame) assignTargets(ctx *Context, targets []string, row Row, schema optimizer.Schema) error {
+	for i, t := range targets {
+		v, from := NullDatum, catalog.Type{}
+		if i < len(row) && i < len(schema) {
+			v, from = row[i], schema[i].Type
+		}
+		name, field, dotted := strings.Cut(t, ".")
+		if !dotted {
+			idx, ok := f.lookup(name)
+			if !ok {
+				return &ExecError{Code: "42601", Message: fmt.Sprintf("\"%s\" is not a known variable", name)}
+			}
+			v, err := assignQueryValue(ctx, v, from, f.types[idx], name)
+			if err == nil {
+				err = f.setVariable(ctx, idx, name, v)
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		idx, n, typ, err := f.fieldOf(ctx, name, field, 0)
+		if err != nil {
+			return err
+		}
+		if v, err = assignQueryValue(ctx, v, from, typ, field); err != nil {
+			return err
+		}
+		if err := f.setField(ctx, idx, n, name, field, typ, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }

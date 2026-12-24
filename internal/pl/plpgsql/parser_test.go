@@ -2,6 +2,7 @@ package plpgsql
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -359,28 +360,28 @@ func TestParseDeclareTypeWithArgs(t *testing.T) {
 	}
 }
 
-// TestParseDeclareRejectsConstant pins the Stage A 4b deferral —
-// CONSTANT declarations surface a specific diagnostic instead of
-// a generic syntax error.
-func TestParseDeclareRejectsConstant(t *testing.T) {
-	_, err := Parse("DECLARE x CONSTANT int := 1; BEGIN END")
-	if err == nil {
-		t.Fatal("expected SyntaxError for CONSTANT")
+// TestParseDeclareConstantNotNull has the errors of the two words with their codes.
+func TestParseDeclareConstantNotNull(t *testing.T) {
+	blk, err := Parse("DECLARE x CONSTANT int := 1; y int NOT NULL = 2; BEGIN y := x; END")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "Stage A 4b") {
-		t.Errorf("err = %v, want Stage-A-4b diagnostic", err)
+	if x, y := blk.Declarations[0], blk.Declarations[1]; !x.Constant || x.NotNull || y.Constant || !y.NotNull {
+		t.Errorf("declarations = %+v, %+v", x, y)
 	}
-}
-
-// TestParseDeclareRejectsNotNull: NOT NULL deferred to a later
-// slice; surface a specific diagnostic.
-func TestParseDeclareRejectsNotNull(t *testing.T) {
-	_, err := Parse("DECLARE x int NOT NULL; BEGIN END")
-	if err == nil {
-		t.Fatal("expected SyntaxError for NOT NULL")
-	}
-	if !strings.Contains(err.Error(), "Stage A 4b") {
-		t.Errorf("err = %v, want Stage-A-4b diagnostic", err)
+	for body, code := range map[string]string{
+		"DECLARE x int NOT NULL; BEGIN END":                                             "22004",
+		"DECLARE x CONSTANT int := 1; BEGIN x := 2; END":                                "22005",
+		"DECLARE x CONSTANT int := 1; BEGIN BEGIN SELECT 1 INTO x; END; END":            "22005",
+		"DECLARE x CONSTANT int := 1; BEGIN DECLARE x int; BEGIN x := 2; END; END":      "",
+		"DECLARE x CONSTANT int := 1; BEGIN FOR x IN 1..2 LOOP x := 3; END LOOP; END":   "",
+		"DECLARE x CONSTANT int := 1; BEGIN FOR x IN SELECT 1 LOOP NULL; END LOOP; END": "22005",
+	} {
+		_, err := Parse(body)
+		se, _ := err.(*SyntaxError)
+		if err != nil && se == nil || se == nil && code != "" || se != nil && se.Code != code {
+			t.Errorf("%s: %v, want SQLSTATE %q", body, err, code)
+		}
 	}
 }
 
@@ -642,8 +643,8 @@ func TestParseExecuteIntoStrict(t *testing.T) {
 	if !ex.Strict {
 		t.Errorf("Strict = false, want true")
 	}
-	if ex.IntoVar != "v_ret" {
-		t.Errorf("IntoVar = %q, want %q", ex.IntoVar, "v_ret")
+	if !slices.Equal(ex.Into, []string{"v_ret"}) {
+		t.Errorf("Into = %q, want v_ret", ex.Into)
 	}
 
 	// Plain INTO (no STRICT) must stay non-strict.
@@ -655,8 +656,8 @@ func TestParseExecuteIntoStrict(t *testing.T) {
 	if ex2.Strict {
 		t.Errorf("non-strict Strict = true, want false")
 	}
-	if ex2.IntoVar != "v_ret" {
-		t.Errorf("non-strict IntoVar = %q, want %q", ex2.IntoVar, "v_ret")
+	if !slices.Equal(ex2.Into, []string{"v_ret"}) {
+		t.Errorf("non-strict Into = %q, want v_ret", ex2.Into)
 	}
 }
 

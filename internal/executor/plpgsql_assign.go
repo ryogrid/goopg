@@ -22,6 +22,9 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 			}
 		}
 	}
+	if err := frame.checkNotNull(idx, v); err != nil {
+		return err
+	}
 	frame.values[idx] = v
 	// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
 	// embedded SQL (substituteTriggerRefs in execPLpgSQLEmbeddedSQL)
@@ -60,6 +63,10 @@ func (f *plpgsqlFrame) fieldOf(ctx *Context, name, field string, pos int) (idx, 
 		return 0, 0, typ, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("\"%s.%s\" is not a known variable", name, field)}
 	}
 	fields := f.compositeVarFields[name]
+	if fields == nil && strings.EqualFold(f.types[idx].Name, "record") {
+		return 0, 0, typ, &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
+			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
+	}
 	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return c.Name == field })
 	if i < 0 {
 		return 0, 0, typ, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}

@@ -3351,8 +3351,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	o.ctx.loadPLpgSQL()
 	block, err := plpgsql.Parse(s.Body)
 	if err != nil {
-		return &ExecError{Code: "P0000", Pos: s.Pos(),
-			Message: fmt.Sprintf("invalid PL/pgSQL DO body: %v", err)}
+		return plpgsqlParseError(err, s.Pos(), "invalid PL/pgSQL DO body")
 	}
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
@@ -16955,6 +16954,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
+	if err := o.checkPLpgSQLBody(lang, s.Body); err != nil {
+		return err
+	}
 	// Re-append the "[]" suffix for an array return type, mirroring the
 	// argument-type construction above (operators_ddl.go:5510). The parser
 	// stores arrays as a base name plus IsArray; the pg_proc view keys the
@@ -17086,17 +17088,36 @@ func isPolymorphicTypeName(name string) bool {
 	return false
 }
 
+func checkFunctionBodies(ctx *Context) bool {
+	if ctx.GetSetting != nil {
+		if v, ok := ctx.GetSetting("check_function_bodies"); ok {
+			switch strings.ToLower(v) {
+			case "off", "false", "0", "no":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too. What
+// only goopg's parser cannot read stays an error of the call.
+func (o *ddlOp) checkPLpgSQLBody(lang, body string) error {
+	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
+		return nil
+	}
+	_, err := parsePLpgSQLBody(body)
+	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
+		return plpgsqlParseError(se, 0, "")
+	}
+	return nil
+}
+
 // validateSQLFunctionBody validates the body of a SQL-language function at
 // CREATE time when check_function_bodies=on. Returns an ExecError on failure.
 func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int) error {
-	// Respect check_function_bodies GUC (default=on).
-	if o.ctx.GetSetting != nil {
-		if v, ok := o.ctx.GetSetting("check_function_bodies"); ok {
-			switch strings.ToLower(v) {
-			case "off", "false", "0", "no":
-				return nil
-			}
-		}
+	if !checkFunctionBodies(o.ctx) {
+		return nil
 	}
 
 	funcName := s.Name.Name
@@ -17787,6 +17808,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 				}
 			}
 		}
+	}
+	if err := o.checkPLpgSQLBody(lang, s.Body); err != nil {
+		return err
 	}
 	body := s.Body
 	if s.BeginAtomic {

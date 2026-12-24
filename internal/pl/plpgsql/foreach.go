@@ -23,6 +23,9 @@ func (p *bodyParser) parseForeach() (*ForeachStmt, error) {
 			break
 		}
 	}
+	if err := p.checkAssignable(s.pos, s.Targets...); err != nil {
+		return nil, err
+	}
 	if isWord(p.cur(), "slice") {
 		p.advance()
 		n, err := strconv.Atoi(p.cur().Value)
