@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -9,17 +10,19 @@ import (
 	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
-// mergedColumn is the column that FULL JOIN USING or NATURAL makes of the two
-// equally named ones, COALESCE(left, right) (buildMergedJoinVar, parse_clause.c).
-// The binding that has the left one carries it: the unqualified name and * mean
-// the merged column, the qualified name the table's own.
+// mergedColumn is the column that JOIN USING or NATURAL makes of the two equally
+// named ones, if it is not simply the one of the table that has the name:
+// COALESCE(left, right) of a FULL JOIN, or a column with a cast to the common type
+// of both (buildMergedJoinVar, parse_clause.c). The binding whose column the
+// unqualified name and * would mean carries it; the qualified name is the
+// table's own.
 type mergedColumn struct {
 	col  int
 	expr Expr // as if the binding were at offset 0
 }
 
-// mergeFullColumn gives the bindings of a FULL JOIN the merged column col.
-func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, rightCtx *resolveContext) error {
+// mergeColumn gives the bindings of a join the merged column col, if it needs one.
+func mergeColumn(pos int, typ parser.JoinType, col string, bindings []rangeBinding, leftCtx, rightCtx *resolveContext) error {
 	ref := &parser.ColumnRef{Column: col}
 	l, err := resolveColumnRef(ref, leftCtx)
 	if err != nil {
@@ -29,12 +32,33 @@ func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, righ
 	if err != nil {
 		return err
 	}
-	e := &FuncCall{pos: pos, Name: "coalesce", Args: []Expr{l, r}}
-	if err := coerceCommonTypeArgs(e); err != nil {
-		return err
+	pair := []Expr{l, r}
+	if err := coerceCommonType("JOIN/USING", pair); err != nil {
+		// transformJoinUsingClause has looked for the operator before.
+		return &PlanError{Code: "42883", Message: fmt.Sprintf("operator does not exist: %s = %s",
+			commonTypeDisplayName(commonTypeCanonical(exprType(l).Name)), commonTypeDisplayName(commonTypeCanonical(exprType(r).Name))),
+			Hint: "No operator matches the given name and argument types. You might need to add explicit type casts."}
 	}
-	for k := range bindings[:len(leftCtx.bindings)] {
-		b := &bindings[k]
+	var e Expr
+	carriers := bindings[:len(leftCtx.bindings)]
+	switch typ {
+	case parser.JoinFull:
+		e = &FuncCall{pos: pos, Name: "coalesce", Args: pair}
+	case parser.JoinRight:
+		carriers = bindings[len(leftCtx.bindings):]
+		if e = pair[1]; e == r {
+			return nil
+		}
+	default:
+		if e = pair[0]; e == l {
+			return nil
+		}
+		if typ != parser.JoinLeft && pair[1] == r {
+			e = r // prefer the one without a cast
+		}
+	}
+	for k := range carriers {
+		b := &carriers[k]
 		if b.qualifiedOnly || b.pulledHidden || b.hidesColumn(col) {
 			continue
 		}
@@ -46,7 +70,7 @@ func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, righ
 			}
 		}
 	}
-	return &PlanError{Pos: pos, Code: "XX000", Message: "column \"" + col + "\" of a FULL JOIN has no table"}
+	return &PlanError{Pos: pos, Code: "XX000", Message: "column \"" + col + "\" of a JOIN has no table"}
 }
 
 func (b *rangeBinding) hidesColumn(name string) bool {
@@ -291,9 +315,8 @@ func joinedContext(j *parser.JoinExpr, left, right *resolveContext) (*resolveCon
 	}
 	bindings[n].usingReads, bindings[0].usingReads = nil, reads
 	if len(using) > 0 {
-		// buildMergedJoinVar (parse_clause.c): the merged column is the
-		// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
-		// and the left side's otherwise. The unqualified name does not mean the
+		// The merged column is the right side's for a RIGHT JOIN and the left
+		// side's otherwise, or mergeColumn's. The unqualified name does not mean the
 		// other side's; right itself, which the join's condition uses, has it.
 		hide := bindings[n:]
 		if j.WrittenType() == parser.JoinRight {
@@ -302,11 +325,9 @@ func joinedContext(j *parser.JoinExpr, left, right *resolveContext) (*resolveCon
 		for i := range hide {
 			hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), using...)
 		}
-		if j.WrittenType() == parser.JoinFull {
-			for _, col := range using {
-				if err := mergeFullColumn(j.Pos(), col, bindings, left, right); err != nil {
-					return nil, err
-				}
+		for _, col := range using {
+			if err := mergeColumn(j.Pos(), j.WrittenType(), col, bindings, left, right); err != nil {
+				return nil, err
 			}
 		}
 	}
