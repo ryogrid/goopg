@@ -27884,6 +27884,9 @@ func (o *ddlOp) lookupIndexWithSearch(name parser.ObjectName) (*catalog.Index, b
 	if name.Schema != "" {
 		return o.ctx.Catalog.LookupIndex(name, dbOid)
 	}
+	if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: "pg_temp", Name: name.Name}, dbOid); ok {
+		return idx, true
+	}
 	for _, sc := range lockTableSearchSchemas(o.ctx) {
 		if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid); ok {
 			return idx, true

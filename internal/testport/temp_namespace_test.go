@@ -192,3 +192,18 @@ func TestPort_TemporaryNamesAfterCrash(t *testing.T) {
 		})
 	}
 }
+
+// A command on an index finds a temporary index first, also when the search path
+// names other schemas.
+func TestPort_TemporaryIndexCommands(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	n := startLoopback(t)
+	if got := n.SafePSQL("postgres", `CREATE TABLE perm (a int); CREATE INDEX i ON perm (a); CREATE SCHEMA s; SET search_path = s, public;
+		CREATE TEMP TABLE foo (a int PRIMARY KEY, b int UNIQUE); CREATE INDEX i ON foo (a);
+		DROP INDEX i; CREATE INDEX i ON foo (a DESC); REINDEX INDEX i; ALTER INDEX i RENAME TO j; ALTER INDEX j SET (fillfactor = 50); COMMENT ON INDEX j IS 'x'; DROP INDEX j;
+		SELECT count(*) FROM pg_class WHERE relname IN ('i', 'j'); DROP INDEX i; SELECT count(*) FROM pg_class WHERE relname IN ('i', 'j')`); got != "1\n0" {
+		t.Errorf("%s", got)
+	}
+}
