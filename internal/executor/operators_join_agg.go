@@ -169,7 +169,7 @@ type joinOp struct {
 	execResidualNode int32
 	execCompiled     bool
 
-	// buildKeyTrim/probeKeyTrim flag a bpchar-typed key expression on each
+	// buildKeyForm/probeKeyForm flag a bpchar-typed key expression on each
 	// side: PostgreSQL's bpchar hash opclass (hashbpchar, varchar.c) hashes
 	// the bcTruelen image, so 'ab' and 'ab   ' must land on the same bucket
 	// or the hash join misses pairs the scalar `=` calls equal. Computed
@@ -178,8 +178,8 @@ type joinOp struct {
 	// key trims only when the OTHER side is bpchar (PG coerces the unknown
 	// to the typed side). M0146 bpchar-join sibling of the scalar
 	// comparisonOperandsAsBpchar rule.
-	buildKeyTrim []bool
-	probeKeyTrim []bool
+	buildKeyForm keyForms
+	probeKeyForm keyForms
 
 	// M0127-P2.3 (07 §2): the same split for the MERGE algorithm, taken
 	// from planner.Join.ExecMergeKeyPlan by initMergeKeys. Deliberately
@@ -1169,7 +1169,7 @@ func (o *joinOp) buildLoopLeft(ctx *Context, rightWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1240,7 +1240,7 @@ func (o *joinOp) buildLoopRight(ctx *Context, leftWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1330,7 +1330,7 @@ func (o *joinOp) buildHashRightWithCTID(ctx *Context, scanLeaf currentTIDProvide
 			key = string(o.execKeyBuf)
 		} else {
 			var kerr error
-			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 			if kerr != nil {
 				return kerr
 			}
@@ -1387,7 +1387,7 @@ func (o *joinOp) evalHashKeyDatum(keyExpr optimizer.Expr, row Row) (Datum, bool,
 // build/probe split still happens once in initExecKeys, so the two loops
 // still cannot disagree about orientation — they now index the same two
 // node lists instead of the same two expression lists.
-func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Datum, bool, error) {
+func (o *joinOp) evalHashKeyDatumSlot(node int32, form keyForm, slot SlotView) (Datum, bool, error) {
 	if node == noExpr {
 		return Datum{}, false, errNilHashKey
 	}
@@ -1398,15 +1398,13 @@ func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Dat
 	if v.IsNull() {
 		return Datum{}, false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return v, true, nil
 }
 
 // evalHashKeySlot is the SlotView variant of evalHashKey, on the same
 // compiled node index as evalHashKeyDatumSlot.
-func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, bool, error) {
+func (o *joinOp) evalHashKeySlot(node int32, form keyForm, slot SlotView) (string, bool, error) {
 	if node == noExpr {
 		return "", false, errNilHashKey
 	}
@@ -1417,9 +1415,7 @@ func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, 
 	if v.IsNull() {
 		return "", false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return datumKey(v), true, nil
 }
 
@@ -2155,7 +2151,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			// Assign the OUTER key: the preserveBuildSide CTID lookup
 			// below reads o.lazyHashCTID[key], so a shadowing inner
 			// declaration would leave it empty for FOR UPDATE joins.
-			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyTrim[0], keySlot)
+			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyForm[0], keySlot)
 			if err != nil {
 				return nil, err
 			}
@@ -2381,12 +2377,9 @@ type aggregateOp struct {
 	// the map lookup allocates nothing for a row of an existing group
 	// (M0122-0012). It holds exactly setGroupKey's bytes.
 	gkBuf []byte
-	// gkTrims[i] flags a bpchar-typed grouping expression: its bcTruelen
-	// image is what the group key must hash (PG's hashbpchar ignores
-	// trailing blanks so that char(20) 'x' and char(5) 'x' land in one
-	// group). nil when no grouping column is bpchar — the common case
-	// pays nothing. M0146 bpchar hash parity.
-	gkTrims []bool
+	// gkForms are those of the grouping expressions in the group key: char(20)
+	// 'x' and char(5) 'x' are one group. M0146.
+	gkForms keyForms
 	// slot is reused across emissions (review/260831 EO2-24).
 	slot MaterializedSlot
 
@@ -2644,16 +2637,7 @@ type aggRuntime struct {
 }
 
 func newAggregateOp(plan *optimizer.Aggregate, child Operator) *aggregateOp {
-	o := &aggregateOp{plan: plan, child: child, schema: plan.Output()}
-	for i, g := range plan.GroupExprs {
-		if declaredBpcharTypmod(g) > 0 {
-			if o.gkTrims == nil {
-				o.gkTrims = make([]bool, len(plan.GroupExprs))
-			}
-			o.gkTrims[i] = true
-		}
-	}
-	return o
+	return &aggregateOp{plan: plan, child: child, schema: plan.Output(), gkForms: exprsKeyForms(plan.GroupExprs)}
 }
 
 // aggPlanUsesCTID reports whether an Aggregate plan evaluates any expression
@@ -3258,7 +3242,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					}
 					return !av.IsNull() // NULLS LAST
 				}
-				cmp, _ := compareDatumTyped(av, bv, 0, groupExprAt(o.plan, c))
+				cmp, _ := compareValues(ctx, av, bv, 0, groupExprAt(o.plan, c))
 				if cmp != 0 {
 					return cmp < 0
 				}
@@ -3288,7 +3272,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 			}
 			ra, rb := o.rows[i], o.rows[j]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c < 0 {
 					return true
 				}
@@ -3332,11 +3316,7 @@ func (o *aggregateOp) evalGroupExprs(slot TupleSlot) (Row, []string, error) {
 		// MaterializeArena is a no-op for non-arena Datums.
 		v = o.retain(v)
 		vals = append(vals, v)
-		kv := v
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			kv = trimStringDatum(kv)
-		}
-		parts = append(parts, datumKey(kv))
+		parts = append(parts, datumKey(o.gkForms.of(o.ctx, i, v)))
 	}
 	return vals, parts, nil
 }
@@ -3387,7 +3367,7 @@ func (o *aggregateOp) evalGroupValsScratch(slot TupleSlot) (Row, error) {
 
 // appendGroupKey appends setGroupKey(si, set, allKeys, multiSet)'s bytes to
 // buf, where allKeys[i] would be datumKey of grouping value i, with the
-// bpchar padding stripped where gkTrims says so (evalGroupKeysScratch). It
+// bpchar padding stripped where gkForms says so (evalGroupKeysScratch). It
 // builds the same key without allocating a string per column or per set;
 // TestAppendGroupKeyMatchesSetGroupKey pins the two together.
 func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, multiSet bool) []byte {
@@ -3408,14 +3388,17 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 }
 
 // appendGroupColKey appends grouping column ci's key for value v — datumKey,
-// with the bpchar padding stripped where gkTrims says so — to buf. It is the
+// with the bpchar padding stripped where gkForms says so — to buf. It is the
 // per-column part both appendGroupKey and the sorted path's sameSortedGroup
 // build.
 func (o *aggregateOp) appendGroupColKey(buf []byte, ci int, v Datum) []byte {
-	if ci < len(o.gkTrims) && o.gkTrims[ci] && v.Kind == KindString {
-		// trimStringDatum's result, without forming a new Datum.
-		buf = append(buf, 's', ':')
-		return append(buf, bcTrimRight(v.StringValue())...)
+	if ci < len(o.gkForms) && v.Kind == KindString {
+		if o.gkForms[ci].trim {
+			// trimStringDatum's result, without forming a new Datum.
+			buf = append(buf, 's', ':')
+			return append(buf, bcTrimRight(v.StringValue())...)
+		}
+		v = o.gkForms[ci].of(o.ctx, v)
 	}
 	return appendDatumKey(buf, v)
 }
@@ -3523,7 +3506,7 @@ func (o *aggregateOp) emitPartialStateRows(groups map[string]*groupRuntime, orde
 		sort.SliceStable(o.rows, func(a, b int) bool {
 			ra, rb := o.rows[a], o.rows[b]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(o.ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c != 0 {
 					return c < 0
 				}
@@ -3684,10 +3667,7 @@ func (o *aggregateOp) decodePartialStateRow(row Row) (*partialStateRow, error) {
 		states:   make([]aggRuntime, nAggs),
 	}
 	for i, d := range dr.gv {
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			d = trimStringDatum(d)
-		}
-		dr.keyParts[i] = datumKey(d)
+		dr.keyParts[i] = datumKey(o.gkForms.of(o.ctx, i, d))
 	}
 	for i := 0; i < nAggs; i++ {
 		sd := row[nGroupCols+nPass+i]
@@ -3859,7 +3839,7 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 					if ko.pos >= len(dr.gv) || ko.pos >= len(cur.groupValues) {
 						break
 					}
-					c, cerr := compareDatumWithNullsFirst(cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos))
+					c, cerr := compareDatumWithNullsFirst(ctx, cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos))
 					if cerr != nil {
 						return cerr
 					}
@@ -3975,11 +3955,7 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "\t")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -4190,7 +4166,7 @@ func (o *aggregateOp) emitSorted(row Row) TupleSlot {
 
 // sameSortedGroup reports whether a row's grouping values (the scratch vector
 // evalGroupValsScratch fills) belong to the current sorted group: each
-// column's key — datumKey of the value, bpchar padding stripped where gkTrims
+// column's key — datumKey of the value, bpchar padding stripped where gkForms
 // says so, exactly the part evalGroupExprs built — equals the group's stored
 // part. It is sameGroupKey(the group's parts, parts) without building parts: one
 // reused buffer and an allocation-free string comparison per column, where
@@ -4468,13 +4444,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if st.distinct == nil {
 			st.distinct = map[string]struct{}{}
 		}
-		ka := arg
-		if declaredBpcharTypmod(call.Arg) > 0 {
-			// COUNT(DISTINCT c) on bpchar dedups under bpchareq/
-			// hashbpchar — 'x  ' and 'x' are one value.
-			ka = trimStringDatum(ka)
-		}
-		k := datumKey(ka)
+		k := datumKey(exprKeyForm(call.Arg, nil).of(o.ctx, arg))
 		if _, literal := call.Arg2.(*optimizer.StringConst); (name == "string_agg" || jsonAgg.Object) && call.Arg2 != nil && !literal {
 			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if err != nil {
@@ -4624,11 +4594,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp < 0 {
+		if cmp < 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "max":
@@ -4637,11 +4607,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp > 0 {
+		if cmp > 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "bool_and", "every":
@@ -4972,14 +4942,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// Keyed like the buffered path's dedupe (datumKey per
 				// argument) and over the whole group, not just the previous
 				// row, so a mis-ordered input can only reorder calls.
-				var kb strings.Builder
-				for ai, d := range sfuncArgs[1:] {
-					if ai > 0 {
-						kb.WriteByte('\t')
-					}
-					kb.WriteString(datumKey(d))
-				}
-				k := kb.String()
+				k := distinctArgsKey(o.ctx, call, sfuncArgs[1:])
 				if _, dup := st.presortedSeen[k]; dup {
 					st.hasValue = true
 					return nil
@@ -5181,7 +5144,7 @@ func (o *aggregateOp) aggInputKeys(call *optimizer.AggregateCall, arg Datum, idx
 // Shared by array_agg and string_agg — the two ordering-sensitive built-ins in
 // finishAgg's switch. They diverged once already (string_agg simply ignored
 // ORDER BY, M0125-0019); one comparator keeps them from diverging again.
-func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
+func aggOrderBySortedIdx(ctx *Context, keys [][]Datum, orderBy []optimizer.SortKey) []int {
 	idx := make([]int, len(keys))
 	for i := range idx {
 		idx[i] = i
@@ -5211,7 +5174,7 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 			if bkNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ka[ki], kb[ki], 0, sortKeyExprAt(orderBy, ki))
+			cmp, err := compareValues(ctx, ka[ki], kb[ki], 0, sortKeyExprAt(orderBy, ki))
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -5231,7 +5194,7 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 // withinGroupTupleLT returns true if row < directArgs in the hypothetical-set ordering.
 // It performs lexicographic comparison of the row's sort-key tuple against directArgs
 // respecting each sort key's ASC/DESC direction and NULL handling.
-func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey) bool {
+func withinGroupTupleLT(ctx *Context, row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey) bool {
 	n := len(sortKeys)
 	if n > len(row) {
 		n = len(row)
@@ -5256,7 +5219,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 			// direct arg is NULL: row is non-NULL, comes after NULL if nullsFirst
 			return !nullsFirst
 		}
-		cmp, err := compareDatumTyped(ri, di, 0, sk.Expr)
+		cmp, err := compareValues(ctx, ri, di, 0, sk.Expr)
 		if err != nil {
 			return false
 		}
@@ -5273,7 +5236,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 
 // compareDatumWithNullsFirst compares two Datums respecting nullsFirst and desc flags.
 // Returns negative if a < b, zero if equal, positive if a > b in the sort order.
-func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr) (int, error) {
+func compareDatumWithNullsFirst(ctx *Context, a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr) (int, error) {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull && bNull {
 		return 0, nil
@@ -5290,7 +5253,7 @@ func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimi
 		}
 		return -1, nil
 	}
-	cmp, err := compareDatumTyped(a, b, 0, e)
+	cmp, err := compareValues(ctx, a, b, 0, e)
 	if err != nil {
 		return 0, err
 	}
@@ -5713,11 +5676,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "	")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -5747,7 +5706,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 						if bNull {
 							return !nullsFirst
 						}
-						cmp, err := compareDatumTyped(ai, bi, 0, call.OrderBy[ki].Expr)
+						cmp, err := compareValues(o.ctx, ai, bi, 0, call.OrderBy[ki].Expr)
 						if err != nil || cmp == 0 {
 							continue
 						}
@@ -5835,7 +5794,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		if !st.hasValue {
 			return NullDatum, nil
 		}
-		return st.json.finish(j.JSONB, j.Object, call), nil
+		return st.json.finish(o.ctx, j.JSONB, j.Object, call), nil
 	}
 	if strings.EqualFold(call.Name, "xmlagg") {
 		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
@@ -5990,7 +5949,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		// two neighbours — so both travel through the permutation together
 		// and the first piece's delimiter is dropped.
 		if len(st.strElems) > 0 {
-			idx := aggOrderBySortedIdx(st.strElemKeys, aggInputSort(call))
+			idx := aggOrderBySortedIdx(o.ctx, st.strElemKeys, aggInputSort(call))
 			var b strings.Builder
 			for i, orig := range idx {
 				if i > 0 && orig < len(st.strDelims) {
@@ -6013,7 +5972,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			// given, become the new outermost dimension.
 			elems := st.arrayElems
 			if len(st.arrayElemKeys) == len(elems) && len(st.arrayElemKeys) > 0 {
-				idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+				idx := aggOrderBySortedIdx(o.ctx, st.arrayElemKeys, aggInputSort(call))
 				sorted := make([]string, len(elems))
 				for i, origIdx := range idx {
 					sorted[i] = elems[origIdx]
@@ -6024,7 +5983,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		// Sort elements by ORDER BY keys if present.
 		if len(st.arrayElemKeys) == len(st.arrayElems) && len(st.arrayElemKeys) > 0 {
-			idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+			idx := aggOrderBySortedIdx(o.ctx, st.arrayElemKeys, aggInputSort(call))
 			sortedElems := make([]string, len(st.arrayElems))
 			sortedNulls := make([]bool, len(st.arrayElems))
 			for i, origIdx := range idx {
@@ -6380,6 +6339,36 @@ func bigNumericInt64Key(m *big.Int, scale int) (int64, bool) {
 		return 0, false
 	}
 	return m.Int64(), true
+}
+
+// identicalDatum tells two equal values apart that print differently, such as 1.0
+// and 1.00: min and max keep the last of them (numeric_larger).
+func identicalDatum(a, b Datum) bool {
+	switch a.Kind {
+	case KindNumeric:
+		return a.Scale == b.Scale
+	case KindInterval:
+		return a.Int == b.Int && a.Hi == b.Hi
+	case KindString:
+		return b.Kind == KindString && a.StringValue() == b.StringValue()
+	}
+	return true
+}
+
+// distinctArgsKey is the key of the arguments of an aggregate with DISTINCT.
+func distinctArgsKey(ctx *Context, call *optimizer.AggregateCall, args []Datum) string {
+	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
+	if call.Arg2 == nil {
+		exprs = append(exprs[:1], call.ExtraArgs...)
+	}
+	var b []byte
+	for i, d := range args {
+		if e := exprAt(exprs, i); e != nil {
+			d = exprKeyForm(e, nil).of(ctx, d)
+		}
+		b = append(appendDatumKey(b, d), 0)
+	}
+	return string(b)
 }
 
 func datumKey(d Datum) string {
@@ -6790,7 +6779,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if bNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ai, bi, 0, sk.Expr)
+			cmp, err := compareValues(ctx, ai, bi, 0, sk.Expr)
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -6959,7 +6948,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg rank: tuple comparison against all direct args.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(ctx, row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
 					rank++
 				}
 			}
@@ -6969,7 +6958,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr)
+				cmp, cerr := compareDatumWithNullsFirst(ctx, val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr)
 				if cerr != nil {
 					continue
 				}
@@ -6989,10 +6978,10 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg dense_rank: tuple comparison.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(ctx, row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
 					key := ""
 					for _, d := range row {
-						key += datumKey(d) + "|"
+						key += datumKey(d) + "\x00"
 					}
 					seen[key] = struct{}{}
 				}
@@ -7003,12 +6992,12 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+				cmp, cerr := compareValues(ctx, val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
 				if cerr != nil {
 					continue
 				}
 				if cmp < 0 {
-					seen[datumKey(val)] = struct{}{}
+					seen[datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))] = struct{}{}
 				}
 			}
 		}
@@ -7026,7 +7015,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compareValues(ctx, val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
 			if cerr != nil {
 				continue
 			}
@@ -7052,7 +7041,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compareValues(ctx, val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
 			if cerr != nil {
 				continue
 			}
@@ -7071,7 +7060,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			k := datumKey(val)
+			k := datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))
 			if _, seen := freq[k]; !seen {
 				order = append(order, k)
 				vals[k] = val
@@ -7413,7 +7402,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 		// 0 (a child that reveals it only with its first row) is not cached.
 		o.probeKeyColSet = true
 		o.probeKeyCol = -1
-		if !probeKeyColDisabled && !o.probeKeyTrim[0] && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
+		if !probeKeyColDisabled && o.probeKeyForm[0] == (keyForm{}) && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
 			o.execExprs[node].Kind == ExprColumnRef {
 			idx := int(int32(binary.LittleEndian.Uint32(o.execExprs[node].payload[:])))
 			if o.plan.BuildLeft {
@@ -7440,7 +7429,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 			return *d, true, nil
 		}
 	}
-	return o.evalHashKeyDatumSlot(node, o.probeKeyTrim[0], keySlot)
+	return o.evalHashKeyDatumSlot(node, o.probeKeyForm[0], keySlot)
 }
 
 // finishIntervalSumAvg is interval_sum / interval_avg (timestamp.c) over the
