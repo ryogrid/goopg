@@ -123,6 +123,7 @@ type scopeRel struct {
 	joined      *joinedRels // of the first relation of a FROM item
 	usingAs     []scopeRel  // the aliases that joins from here on give to USING
 	function    bool        // a function in FROM
+	scalar      bool        // a function that returns no row: its name means its column
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
 }
@@ -176,6 +177,8 @@ type OuterRelation struct {
 	Alias string
 	// QualifiedOnly: only `alias.column` finds its columns.
 	QualifiedOnly bool
+	// Scalar: the relation's name means its one column (IsScalarFunction).
+	Scalar bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -191,7 +194,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -1383,8 +1386,18 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if x.Table == "" && x.Schema == "" {
 			return catalog.Type{}, analyzeError(x.Pos(), "42601", "'*' is not allowed here")
 		}
-		// Table-qualified t.* is a whole-row reference; type resolution
-		// is deferred to the planner's expandQualifiedStarToRowExpr.
+		if x.Schema == "" {
+			for cur := ctx; cur != nil; cur = cur.parent {
+				for _, rel := range cur.named() {
+					if strings.EqualFold(x.Table, rel.refname()) {
+						if rel.scalar {
+							return rel.table.Columns[0].Type, nil
+						}
+						return catalog.Type{Name: "record"}, nil
+					}
+				}
+			}
+		}
 		return catalog.Type{Name: "record"}, nil
 	case *parser.CastExpr:
 		// transformTypeCast looks the target type up before it transforms
@@ -2316,6 +2329,9 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			if matched.table.IsDMLCTE {
 				return catalog.Type{}, true, nil
 			}
+			if isRowFunction(ctx.cat, matched.table, x) {
+				return catalog.Type{Name: "unknown"}, true, nil
+			}
 			// Use qualified "table.col" format to match PG output.
 			qualifier := matched.alias
 			if qualifier == "" {
@@ -2411,6 +2427,9 @@ func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool, error)
 		if strings.EqualFold(x.Column, rel.refname()) {
 			if err := rel.lateralRefError(x.Pos()); err != nil {
 				return catalog.Type{}, false, err
+			}
+			if rel.scalar {
+				return rel.table.Columns[0].Type, true, nil
 			}
 			return catalog.Type{Name: "text"}, true, nil
 		}
@@ -3298,7 +3317,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar}
 	}
 	return out, nil
 }

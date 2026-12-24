@@ -382,6 +382,25 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 	return true
 }
 
+// RowFunction reports whether `relation.name` can be the call name(relation.*),
+// which ParseFuncOrColumn makes of the name of no column.
+func (c *Catalog) RowFunction(t *catalog.Table, name string) bool {
+	row := uint32(RecordOID)
+	if t.OID != 0 || t.RowTypeOID != 0 {
+		row, _ = c.rowType(t)
+	}
+	return c.RowTypeFunction(row, name)
+}
+
+// RowTypeFunction is RowFunction for a value of the row type.
+func (c *Catalog) RowTypeFunction(row uint32, name string) bool {
+	if len(builtins().procByName[name]) == 0 && !c.HasUserRoutine("", name) {
+		return false
+	}
+	fn, err := c.ResolveFunction(FuncName{Name: name}, []Arg{{Type: row}})
+	return err == nil && fn.Coercion == nil && fn.Kind != 'w'
+}
+
 // inherits is typeInheritsFrom.
 func (c *Catalog) inherits(sub, super uint32) bool {
 	if c.mem == nil || !c.IsComplex(sub) || !c.IsComplex(super) {

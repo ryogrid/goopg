@@ -1133,7 +1133,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			local = combineAnd(preds)
 			localized := make([]Expr, 0, len(preds))
 			for _, p := range preds {
-				localized = append(localized, localizeExprToLeaf(p, b))
+				p = localizeExprToLeaf(p, b)
+				if lateral[i] != 0 {
+					// The join with the leaf pushes its outer row.
+					var ok bool
+					if p, ok = raiseOuterRefs(p); !ok {
+						traceSeamDecline("lateral-leaf-qual", nrels, len(scans))
+						return node, pred, false
+					}
+				}
+				localized = append(localized, p)
 			}
 			leaves[i] = &Filter{Child: scan, Predicate: combineAnd(localized), LeafLocal: true}
 		} else {

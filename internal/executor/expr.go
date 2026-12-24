@@ -651,6 +651,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				return evalRowToRowComparison(x.Op, lElems, rElems, slot, ctx)
 			}
 		}
+		if isRecordComparison(x) {
+			return evalRecordComparison(x, slot, ctx)
+		}
 		// (a, b) OP (SELECT x, y …): PG's ROWCOMPARE_SUBLINK. P0-E16.
 		if sq, ok := x.Right.(*optimizer.SubqueryExpr); ok && sq.RowCompare {
 			if lElems, ok := rowCtorElems(x.Left); ok {
@@ -9795,6 +9798,9 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return evalRowConstructorInExpr(x, rowOp, slot, ctx)
 	}
+	if d, ok, err := evalRecordInList(x, slot, ctx); ok {
+		return d, err
+	}
 	// Use evalExprSlot so CTIDExpr can access hasCTID from the slot. M0097-0062.
 	operand, err := evalExprSlot(x.Operand, slot, ctx)
 	if err != nil {
@@ -10114,7 +10120,7 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 	// Drain: exactly one row allowed.
 	if _, err2 := innerOp.Next(); err2 != EOF {
 		if err2 == nil {
-			return Datum{}, &ExecError{Code: "21000", Pos: sqOp.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return Datum{}, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 		}
 		return Datum{}, err2
 	}
@@ -10821,7 +10827,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				return NullDatum, nil
 			}
 			if result.dup {
-				return Datum{}, moreThanOneRow(x)
+				return Datum{}, moreThanOneRow()
 			}
 			return result.val, nil
 		}
@@ -11028,15 +11034,15 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
-			return Datum{}, moreThanOneRow(x)
+			return Datum{}, moreThanOneRow()
 		}
 		return Datum{}, err
 	}
 	return val, nil
 }
 
-func moreThanOneRow(x *optimizer.SubqueryExpr) error {
-	return &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+func moreThanOneRow() error {
+	return &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 }
 
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and
@@ -11197,7 +11203,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, slot SlotView, ctx 
 	// Drain to detect multiple rows.
 	if _, err2 := op.Next(); err2 != EOF {
 		if err2 == nil {
-			return nil, &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return nil, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 		}
 		return nil, err2
 	}
@@ -21521,11 +21527,12 @@ func enumUnsafeError(label, typeName string, pos int) error {
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr
-// `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}).
+// `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}). The row of a
+// relation is one value and no constructor.
 func rowCtorElems(e optimizer.Expr) ([]optimizer.Expr, bool) {
 	switch r := e.(type) {
 	case *optimizer.RowExpr:
-		return r.Elems, true
+		return r.Elems, !r.Whole
 	case *optimizer.FuncCall:
 		if !r.Star && strings.EqualFold(r.Name, "row") {
 			return r.Args, true
@@ -21574,13 +21581,7 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 			}
 			return NullDatum, nil
 		}
-		// Elementwise bpchar normalisation — ROW comparison resolves each
-		// element pair under its own type rule, exactly as scalar `=`.
-		lDat, rDat = comparisonOperandsAsBpchar(parser.OpEq, lDat, rDat,
-			declaredBpcharTypmod(left[i]), declaredBpcharTypmod(right[i]),
-			isBareStringLit(left[i]), isBareStringLit(right[i]))
-		cmp, err := compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
-			exprIsCharacterString(left[i]) && exprIsCharacterString(right[i]))
+		cmp, err := compareRowPair(left[i], right[i], lDat, rDat)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -21640,53 +21641,157 @@ func recordText(fields []Datum) string {
 }
 
 func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
+	fields, null, err := evalRowFields(x, slot, ctx)
+	if err != nil || null {
+		return NullDatum, err
+	}
+	parts := make([]string, len(fields))
+	for i, d := range fields {
+		switch {
+		case d.IsNull():
+		case i < len(x.Types):
+			parts[i] = recordFieldQuote(recordFieldText(ctx, x.Types[i], d))
+		default:
+			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
+		}
+	}
+	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
+}
+
+// evalRowFields evaluates the fields of a row. null says that the row itself is
+// NULL, which a row whose fields are all NULL is not.
+func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []Datum, null bool, err error) {
 	// M0146-0047: a whole-row reference whose NOT NULL column reads NULL is
 	// an outer join's null-extended row — PG's whole-row Var is NULL there.
 	if k := x.NotNullElem; k > 0 && k <= len(x.Elems) {
 		d, err := evalExprSlot(x.Elems[k-1], slot, ctx)
-		if err != nil {
-			return Datum{}, err
-		}
-		if d.IsNull() {
-			return NullDatum, nil
+		if err != nil || d.IsNull() {
+			return nil, true, err
 		}
 	}
-	parts := make([]string, len(x.Elems))
-	allNull := true
+	if len(x.Elems) == 0 {
+		return nil, true, nil
+	}
+	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
 	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
 	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
-	allNullExtended := x.NotNullElem >= 0 && len(x.Elems) > 0
+	null = x.NotNullElem >= 0
 	for i, elem := range x.Elems {
-		d, err := evalExprSlot(elem, slot, ctx)
-		if err != nil {
-			return Datum{}, err
+		if fields[i], err = evalExprSlot(elem, slot, ctx); err != nil {
+			return nil, false, err
 		}
-		if !d.IsNullExtended() {
-			allNullExtended = false
-		}
-		if d.IsNull() {
-			parts[i] = ""
+		null = null && fields[i].IsNullExtended()
+	}
+	return fields, null, nil
+}
+
+// recordOperand returns e as a row whose fields can be compared one by one.
+func recordOperand(e optimizer.Expr) (*optimizer.RowExpr, bool) {
+	if r, ok := e.(*optimizer.RowExpr); ok {
+		return r, true
+	}
+	if elems, ok := rowCtorElems(e); ok {
+		return &optimizer.RowExpr{Elems: elems, NotNullElem: -1}, true
+	}
+	return nil, false
+}
+
+// isRecordComparison reports a comparison of two rows with record_eq and
+// record_cmp: at least one of them is a relation's row.
+func isRecordComparison(x *optimizer.BinaryOp) bool {
+	if !isRowCompareOp(x.Op) {
+		return false
+	}
+	_, l := recordOperand(x.Left)
+	_, r := recordOperand(x.Right)
+	return l && r
+}
+
+// evalRecordComparison is record_eq and record_cmp (rowtypes.c): two NULL fields
+// are equal, and a NULL sorts after every value.
+func evalRecordComparison(x *optimizer.BinaryOp, slot SlotView, ctx *Context) (Datum, error) {
+	l, _ := recordOperand(x.Left)
+	r, _ := recordOperand(x.Right)
+	lf, lnull, err := evalRowFields(l, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	rf, rnull, err := evalRowFields(r, slot, ctx)
+	if err != nil || lnull || rnull {
+		return NullDatum, err
+	}
+	cmp := 0
+	for i := 0; i < min(len(lf), len(rf)) && cmp == 0; i++ {
+		if ln, rn := lf[i].IsNull(), rf[i].IsNull(); ln || rn {
+			switch {
+			case !rn:
+				cmp = 1
+			case !ln:
+				cmp = -1
+			}
 			continue
 		}
-		allNull = false
-		if i < len(x.Types) {
-			parts[i] = recordFieldQuote(recordFieldText(ctx, x.Types[i], d))
-		} else {
-			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
+		if cmp, err = compareRowPair(l.Elems[i], r.Elems[i], lf[i], rf[i]); err != nil {
+			return Datum{}, err
 		}
 	}
-	if allNullExtended {
-		return NullDatum, nil
+	if cmp == 0 && len(lf) != len(rf) {
+		return Datum{}, &ExecError{Code: "42804", Message: "cannot compare record types with different numbers of columns"}
 	}
-	// When all elements are NULL AND the row has zero elements, return NullDatum.
-	// For non-empty rows, even if all elements are NULL, return "()" to match
-	// PostgreSQL's display of a row with all-null fields (e.g. SELECT foo FROM
-	// (SELECT NULL) AS foo → "()", not NULL). M0097-0125.
-	if allNull && len(parts) == 0 {
-		return NullDatum, nil
+	var res bool
+	switch x.Op {
+	case parser.OpEq:
+		res = cmp == 0
+	case parser.OpNe:
+		res = cmp != 0
+	case parser.OpLt:
+		res = cmp < 0
+	case parser.OpLe:
+		res = cmp <= 0
+	case parser.OpGt:
+		res = cmp > 0
+	case parser.OpGe:
+		res = cmp >= 0
 	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
+	return NewBoolDatum(res), nil
+}
+
+// evalRecordInList is `row IN (row, ...)`, an OR of comparisons
+// (transformAExprIn). ok is false for anything else.
+func evalRecordInList(x *optimizer.InExpr, slot SlotView, ctx *Context) (d Datum, ok bool, err error) {
+	if _, rec := recordOperand(x.Operand); !rec || x.Plan != nil || x.AnyOp != 0 || len(x.List) == 0 {
+		return Datum{}, false, nil
+	}
+	for _, e := range x.List {
+		if _, rec := recordOperand(e); !rec {
+			return Datum{}, false, nil
+		}
+	}
+	null := false
+	for _, e := range x.List {
+		d, err := evalExprSlot(&optimizer.BinaryOp{Op: parser.OpEq, Left: x.Operand, Right: e}, slot, ctx)
+		if err != nil {
+			return Datum{}, true, err
+		}
+		if d.IsNull() {
+			null = true
+		} else if d.BoolValue() {
+			return NewBoolDatum(!x.Negated), true, nil
+		}
+	}
+	if null {
+		return NullDatum, true, nil
+	}
+	return NewBoolDatum(x.Negated), true, nil
+}
+
+// compareRowPair compares two values that are not NULL. Elementwise bpchar
+// normalisation: each pair of a row comparison resolves under its own type rule,
+// as scalar `=`.
+func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
+	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isBareStringLit(l), isBareStringLit(r))
+	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 
 // evalRowNullTest implements PostgreSQL's row-valued IS [NOT] NULL semantics
@@ -22586,18 +22691,12 @@ func userTypeArrayOID(cat catalog.Catalog, oid uint32) uint32 {
 
 // ctidOf is the `ctid` that slot carries beside its columns.
 func ctidOf(slot SlotView) (Datum, bool) {
-	var block uint32
-	var off uint16
-	ok := false
-	switch s := slot.(type) {
-	case *MaterializedSlot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
-	case *Slot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
-	case *PackedSlot:
-		block, off, ok = s.ctidBlock, s.ctidOff, s.hasCTID
+	s, _ := slot.(TupleSlot)
+	block, off, ok := slotCTID(s)
+	if !ok {
+		return Datum{}, false
 	}
-	return tidDatum(storage.ItemPointer{Block: storage.BlockNumber(block), Offset: off}, ok), ok
+	return tidDatum(storage.ItemPointer{Block: storage.BlockNumber(block), Offset: off}, true), true
 }
 
 // outerTID is the ctid of the row at a position of Context.OuterRows.

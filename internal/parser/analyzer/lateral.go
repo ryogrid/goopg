@@ -130,7 +130,26 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget}}, nil
+	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
+		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}, nil
+}
+
+// IsScalarFunction reports a function in FROM, with the columns of tbl, that
+// returns no row: its name means its one column (makeWholeRowVar with
+// allowScalar). Several functions, or one with an ordinality, make a record.
+func IsScalarFunction(cat catalog.Catalog, rv parser.RangeVar, tbl *catalog.Table) bool {
+	tf := rv.TableFunc
+	if tf == nil || tf.WithOrdinality || len(tf.RowsFuncs) > 1 || len(tf.ColDefs) > 0 || tbl == nil || len(tbl.Columns) != 1 {
+		return false
+	}
+	if len(tf.RowsFuncs) == 1 {
+		f := tf.RowsFuncs[0]
+		if len(f.ColDefs) > 0 {
+			return false
+		}
+		tf = &parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic}
+	}
+	return functionResultClass(cat, rv.Schema, tf) == resultScalar
 }
 
 // checkFunctionItem checks the arguments of a function in FROM, which is always

@@ -64,8 +64,9 @@ func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (_ Node, err erro
 		return nil, err
 	}
 	cat = WithSchemaOnly(cat)
-	if err := analyzer.Analyze(s, cat); err != nil {
-		return nil, toPlanError(err)
+	s, err = analyzeStmt(s, cat)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkAggLevels(s, cat); err != nil {
 		return nil, err
@@ -400,8 +401,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		if err := rewriteIndirectionStarTargets(s); err != nil {
 			return nil, err
 		}
-		if err := analyzer.Analyze(s, cat); err != nil {
-			return nil, toPlanError(err)
+		s, err := analyzeStmt(s, cat)
+		if err != nil {
+			return nil, err
 		}
 		if err := checkAggLevels(s, cat); err != nil {
 			return nil, err
@@ -430,8 +432,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 			}
 			s.OnConflict = &oc
 		}
-		if err := analyzer.Analyze(s, cat); err != nil {
-			return nil, toPlanError(err)
+		s, err := analyzeStmt(s, cat)
+		if err != nil {
+			return nil, err
 		}
 		if err := checkAggLevels(s, cat); err != nil {
 			return nil, err
@@ -456,8 +459,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 			copied.Set = set
 			s = &copied
 		}
-		if err := analyzer.Analyze(s, cat); err != nil {
-			return nil, toPlanError(err)
+		s, err := analyzeStmt(s, cat)
+		if err != nil {
+			return nil, err
 		}
 		if err := checkAggLevels(s, cat); err != nil {
 			return nil, err
@@ -467,8 +471,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// the session's GUCs via ctx.settings.
 		return planUpdate(s, cat, plannerSet, scope)
 	case *parser.DeleteStmt:
-		if err := analyzer.Analyze(s, cat); err != nil {
-			return nil, toPlanError(err)
+		s, err := analyzeStmt(s, cat)
+		if err != nil {
+			return nil, err
 		}
 		if err := checkAggLevels(s, cat); err != nil {
 			return nil, err
@@ -882,6 +887,9 @@ type rangeBinding struct {
 	// returns and returnsOID are the composite type that a function in FROM returns.
 	returns    string
 	returnsOID uint32
+	// scalar marks a function in FROM whose result is no row: the name of the
+	// relation means its one column (makeWholeRowVar with allowScalar).
+	scalar bool
 	// neverNull: no outer join of the statement can replace the row by NULLs. It is
 	// not set while the FROM clause itself is planned.
 	neverNull bool
@@ -5264,10 +5272,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			lateralCtx = &resolveContext{cat: cat, parent: lateralCtx, settings: ps, rtScope: scope}
 		}
 		node, b, err := planTableFuncRangeVar(rv, cat, sourceIdx, lateralCtx)
-		b.qualifiedOnly = rv.OfTarget
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
+		b.qualifiedOnly = rv.OfTarget
+		b.scalar = analyzer.IsScalarFunction(cat, rv, b.table)
 		// M0148-0001f: the function RTE's RTID (consumed above) reaches the
 		// scan node EXPLAIN names it by. generate_series first — the SRF the
 		// regress suites qualify most (`s2.s2`).
@@ -11234,7 +11243,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.ArraySubqueryExpr:
 		return planArraySubqueryExpr(x, buildHavingParentCtx(agg))
 	case *parser.FieldSelect:
-		return resolveFieldSelectAfterAggregate(x, agg)
+		r, err := resolveFieldSelectAfterAggregate(x, agg)
+		if err != nil {
+			if call := fieldFunctionOf(x, err, agg.cat, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); call != nil {
+				return resolveExprAfterAggregate(call, agg)
+			}
+		}
+		return r, err
 	case *parser.CollateExpr:
 		inner, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -11339,13 +11354,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolved, nil // a merged column or a row of an outer query
 		}
 		if !isCol {
-			// A bare relation name is a whole-row reference (a RowExpr of
-			// its columns), which no grouping column covers: PG's
-			// check_ungrouped_columns reports it as "b.*". This arm used to
-			// type-assert a ColumnRef and panic the backend
-			// (`SELECT b, count(*) FROM t b GROUP BY x`; M0146-0047b).
-			return nil, &PlanError{Pos: x.Pos(), Code: "42803",
-				Message: fmt.Sprintf("column \"%s.*\" must appear in the GROUP BY clause or be used in an aggregate function", x.Column)}
+			return agg.groupedWholeRow(x.Pos(), resolved, x.Column)
 		}
 		idx, ok := agg.groupByInputCol[col.Index]
 		// M0097-0155: reject USING-merge GROUP BY match for qualified SELECT refs.
@@ -11560,7 +11569,14 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
 		}
-		return expandQualifiedStarToRowExpr(x, agg.input)
+		row, err := wholeRowOfStar(x, agg.input)
+		if err != nil || !readsOwnRow(row) {
+			return row, err
+		}
+		if _, ok := row.(*ColumnRef); ok {
+			return resolveExprAfterAggregate(parser.NewColumnRef(x.Pos(), []string{x.Table}), agg)
+		}
+		return agg.groupedWholeRow(x.Pos(), row, x.Table)
 	}
 	if _, ok := e.(*parser.DefaultMarker); ok {
 		return nil, &PlanError{Pos: e.Pos(), Code: "42601", Message: "DEFAULT is not allowed in this context"}
@@ -17008,12 +17024,36 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 	return out, schema, nil
 }
 
-// expandQualifiedStarToRowExpr expands a table-qualified star expression (e.g.
-// `t.*`, `excluded.*`) that appears in an expression context (not in a SELECT
-// target list) to a RowExpr containing all columns of the referenced table.
-// This supports whole-row variable references such as `WHERE i.* != excluded.*`
-// or `SET fruit = excluded.*::text` in ON CONFLICT DO UPDATE clauses.
-func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*RowExpr, error) {
+// wholeRowOfStar is `rel.*` where it is one value: like the bare name, a
+// whole-row Var (transformWholeRowRef).
+func wholeRowOfStar(star *parser.StarExpr, ctx *resolveContext) (Expr, error) {
+	level := 0
+	for cur := ctx; cur != nil; cur = cur.parent {
+		var found *rangeBinding
+		for i := range cur.bindings {
+			b := &cur.bindings[i]
+			if b.notReferenceable || b.pulledHidden || !bindingMatchesRelation(*b, star.Table, star.Schema) {
+				continue
+			}
+			if found != nil {
+				return nil, &PlanError{Pos: star.Pos(), Code: "42702", Message: fmt.Sprintf("table reference %q is ambiguous", star.Table)}
+			}
+			found = b
+		}
+		if found != nil && pulledDerivedAliasMatches(cur, star.Table, star.Schema) == nil {
+			return found.wholeRow(star.Pos(), cur, level)
+		}
+		if found != nil {
+			break // ambiguous, as expandStarTarget says
+		}
+		if star.Schema == "" {
+			row, ok, err := resolveWholeRowAt(parser.NewColumnRef(star.Pos(), []string{star.Table}), cur, level)
+			if ok || err != nil {
+				return row, err
+			}
+		}
+		level++
+	}
 	elems, colSchema, err := expandStarTarget(star, ctx)
 	if err != nil {
 		return nil, err
@@ -17022,23 +17062,65 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 	for i, sc := range colSchema {
 		types[i] = sc.Type
 	}
-	// `rel.*` naming one relation is a whole-row Var of its rowtype, like a
-	// bare `rel` (M0149-0001h1a36).
-	var rowType uint32
-	var rowName string
-	if star.Table != "" || star.Schema != "" {
-		for _, b := range ctx.bindings {
-			if b.notReferenceable || b.pulledHidden || !bindingMatchesRelation(b, star.Table, star.Schema) {
-				continue
+	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, Whole: true}, nil
+}
+
+// wholeRow is the row of b seen from level queries below ctx, or the value of a
+// scalar function in FROM.
+func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, error) {
+	// MERGE RETURNING old/new: return a MergeWholeRowRef so absent rows
+	// produce a true NULL composite rather than a non-null (,). M0100-0007.
+	if b.mergeRowKind > 0 {
+		w := &MergeWholeRowRef{pos: pos, IsOld: b.mergeRowKind == 1, Columns: b.table.Columns, star: b.star}
+		for i := range b.viewCols {
+			e, err := b.viewColumnAt(-1-i, ctx, level)
+			if err != nil {
+				return nil, err
 			}
-			if rowType != 0 || b.table == nil {
-				rowType, rowName = 0, ""
-				break
+			w.Computed = append(w.Computed, e)
+		}
+		return w, nil
+	}
+	column := func(i int) Expr {
+		c := b.table.Columns[i]
+		if level == 0 {
+			return &ColumnRef{pos: pos, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
+		}
+		return &OuterColumnRef{pos: pos, Level: level, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
+	}
+	if b.scalar {
+		return column(0), nil
+	}
+	row := &RowExpr{pos: pos, Whole: true}
+	row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
+	if b.star != nil {
+		for _, i := range b.star {
+			var e Expr
+			if i >= 0 {
+				e = column(i)
+			} else {
+				var err error
+				if e, err = b.viewColumnAt(i, ctx, level); err != nil {
+					return nil, err
+				}
 			}
-			rowType, rowName = b.rowTypeOf()
+			row.Elems, row.Types = append(row.Elems, e), append(row.Types, exprType(e))
+		}
+		return row, nil
+	}
+	for i, c := range b.table.Columns {
+		row.Elems, row.Types = append(row.Elems, column(i)), append(row.Types, c.Type)
+		if row.NotNullElem == 0 && c.NotNull {
+			row.NotNullElem = i + 1
+		}
+		if b.base != nil {
+			row.Aliases = append(row.Aliases, c.Name)
 		}
 	}
-	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType, RowTypeName: rowName}, nil
+	if b.neverNull {
+		row.NotNullElem = -1
+	}
+	return row, nil
 }
 
 // rowTypeOf is the type of a whole row of b, its name as in the type of a column:
@@ -17069,9 +17151,29 @@ func expandOuterStar(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema
 		}
 		return rangeBinding{}, false
 	}
-	for cur := ctx; cur != nil; cur = cur.parent {
+	level := 0
+	for cur := ctx; cur != nil; cur, level = cur.parent, level+1 {
 		var names []string
-		if b, ok := has(cur); ok {
+		b, found := has(cur)
+		if found && cur != ctx && b.star != nil && b.mergeRowKind == 0 {
+			row, err := b.wholeRow(star.Pos(), cur, level)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			exprs := row.(*RowExpr).Elems
+			var cols Schema
+			for k, i := range b.star {
+				name := ""
+				if i >= 0 {
+					name = b.table.Columns[i].Name
+				} else {
+					name = b.viewCols[-1-i].name
+				}
+				cols = append(cols, SchemaColumn{Name: name, Type: exprType(exprs[k])})
+			}
+			return exprs, cols, true, nil
+		}
+		if found {
 			for _, c := range b.table.Columns {
 				names = append(names, c.Name)
 			}
@@ -19928,7 +20030,7 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 		if b.pulledHidden {
 			continue
 		}
-		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias})
+		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar})
 		for _, u := range b.usingAs {
 			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
 		}
@@ -20076,7 +20178,13 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *starItem:
 		return withPos(x.value, x.Pos()), nil
 	case *parser.FieldSelect:
-		return resolveFieldSelect(x, ctx)
+		r, err := resolveFieldSelect(x, ctx)
+		if err != nil {
+			if call := fieldFunctionOf(x, err, ctx.cat, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); call != nil {
+				return resolveExpr(call, ctx)
+			}
+		}
+		return r, err
 	case *parser.IntegerConst:
 		return &IntegerConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.NumericConst:
@@ -20142,7 +20250,13 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.CaseExpr:
 		return resolveCaseExpr(x, ctx)
 	case *parser.ColumnRef:
-		return resolveColumnRef(x, ctx)
+		r, err := resolveColumnRef(x, ctx)
+		if err != nil && x.Table != "" {
+			if call := rowFunctionOf(x, err, ctx); call != nil {
+				return resolveExpr(call, ctx)
+			}
+		}
+		return r, err
 	case *parser.BinaryOp:
 		l, err := resolveExpr(x.Left, ctx)
 		if err != nil {
@@ -20372,7 +20486,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
 		}
-		return expandQualifiedStarToRowExpr(x, ctx)
+		return wholeRowOfStar(x, ctx)
 	case *parser.CastExpr:
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExpr(x.Operand, ctx)
@@ -20998,70 +21112,12 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		if !strings.EqualFold(x.Column, name) {
 			continue
 		}
-		// MERGE RETURNING old/new: return a MergeWholeRowRef so absent rows
-		// produce a true NULL composite rather than a non-null (,). M0100-0007.
-		if b.mergeRowKind > 0 {
-			w := &MergeWholeRowRef{pos: x.Pos(), IsOld: b.mergeRowKind == 1, Columns: b.table.Columns, star: b.star}
-			for i := range b.viewCols {
-				e, err := b.viewColumnAt(-1-i, ctx, level)
-				if err != nil {
-					return nil, false, err
-				}
-				w.Computed = append(w.Computed, e)
-			}
-			return w, true, nil
-		}
-		if b.star != nil && level == 0 {
-			row, err := expandQualifiedStarToRowExpr(parser.NewStarExpr(x.Pos(), "", name), ctx)
-			return row, err == nil, err
-		}
-		if b.star != nil {
-			row := &RowExpr{pos: x.Pos(), RowTypeOID: b.table.RowTypeOID}
-			for _, i := range b.star {
-				var e Expr
-				if i < 0 {
-					var err error
-					if e, err = b.viewColumnAt(i, ctx, level); err != nil {
-						return nil, false, err
-					}
-				} else {
-					c := b.table.Columns[i]
-					e = &OuterColumnRef{pos: x.Pos(), Level: level, Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
-				}
-				row.Elems, row.Types = append(row.Elems, e), append(row.Types, exprType(e))
-			}
-			return row, true, nil
-		}
-		elems := make([]Expr, len(b.table.Columns))
-		types := make([]catalog.Type, len(b.table.Columns))
-		notNull := 0
-		for i, c := range b.table.Columns {
-			idx := b.offset + i
-			if level == 0 {
-				elems[i] = &ColumnRef{pos: x.Pos(), Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
-			} else {
-				elems[i] = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
-			}
-			types[i] = c.Type
-			if notNull == 0 && c.NotNull {
-				notNull = i + 1
-			}
-		}
-		if b.neverNull {
-			notNull = -1
-		}
-		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
-		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
-		if b.base != nil {
-			for _, c := range b.table.Columns {
-				row.Aliases = append(row.Aliases, c.Name)
-			}
-		}
-		return row, true, nil
+		row, err := b.wholeRow(x.Pos(), ctx, level)
+		return row, err == nil, err
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
 		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
-		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
+		row := &RowExpr{pos: x.Pos(), NotNullElem: -1, Whole: true}
 		for i, c := range u.table.Columns {
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
 			row.Types = append(row.Types, c.Type)
@@ -21445,7 +21501,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Whole: x.Whole}
 	default:
 		return e
 	}
@@ -21721,7 +21777,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Whole: x.Whole}
 	default:
 		return e
 	}

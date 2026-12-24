@@ -3083,7 +3083,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
 	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
 	if s2, e2 := op.Next(); e2 == nil && s2 != nil {
-		return Datum{}, &ExecError{Code: "21000", Pos: sq.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+		return Datum{}, &ExecError{Code: "21000", Message: "more than one row returned by a subquery used as an expression"}
 	} else if e2 != nil && e2 != EOF {
 		return Datum{}, e2
 	}

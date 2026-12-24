@@ -1438,8 +1438,8 @@ func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 		default:
 			continue
 		}
-		lr, lok := bin.Left.(*RowExpr)
-		rr, rok := bin.Right.(*RowExpr)
+		lr, lok := RowConstructor(bin.Left)
+		rr, rok := RowConstructor(bin.Right)
 		if !lok || !rok {
 			continue
 		}
