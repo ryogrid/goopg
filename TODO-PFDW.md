@@ -368,6 +368,10 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-54 A numeric with a negative scale (`numeric(3,-1)`) is a syntax error, and so is SETOF before the type of an argument
 - [ ] P15-55 hstore has only its type: the operators, the other functions, the casts and the operator classes are missing; COPY in binary format refuses arrays of types of users
 - [ ] P15-56 A cast accepts a type of a user that search_path does not find: `'a'::ee` with only `x.ee`
+- [ ] P15-70 Accepted, but errors in PostgreSQL: `a @> 1` for a range over a domain (operator does not exist), the quoted type name `"dec"`, `ALTER DOMAIN ... ADD CHECK` with a condition that cannot be evaluated
+- [ ] P15-71 `%TYPE`: the second NOTICE for a column of RETURNS TABLE is missing, one error points two characters off, and a table named by an unreserved keyword is refused (`begin.a%type`)
+- [ ] P15-72 A cast to a type of a missing schema says that the type does not exist, PostgreSQL that the schema does not; `pg_typeof` of a domain column read through a subquery in the select list gives the base type
+- [ ] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
