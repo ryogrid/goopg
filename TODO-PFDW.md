@@ -348,7 +348,9 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets; `DO` fails for a variable declared `r text := ''`
 - [ ] P15-43 `int[] = array[1,2]` fails with "operator does not exist: integer = int8[]"
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
-- [ ] P15-41 NULLIF of an array and a literal does not find equal arrays written differently
+- [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
+- [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
+- [x] P15-41 NULLIF of an array and a literal does not find equal arrays written differently
 - [x] P16-72 An index condition with a value outside the type of the column failed (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 found 7
 - [x] P16-74 DISTINCT, UNION, EXCEPT, IN and NULLIF compared the texts of values: 'v1.10' and 'v1.1' were one row, the intervals '1 day' and '24:00' two
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
