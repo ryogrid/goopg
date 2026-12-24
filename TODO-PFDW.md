@@ -141,6 +141,23 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
 - [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
 
+## Order from 2026-12-24 on: postgres_fdw as the original first
+
+Decision of the owner: that postgres_fdw behaves as the original comes first. Defects of
+user rights are recorded here and come later. The measure is the list of answers that
+differ in upstream's regression test (`internal/testport/testdata/fdwupstream`): 243
+statements at 79d9d5008, 232 on wave 3, 223 with the work on types. In this order:
+
+1. Answers that differ: `opclass` (P15-10, P16-48), `cteorder` (P14-15), `typeschema`
+   (P14-16), `wholerow` (P18-9), `ddl` (P14-9), `activity` (P15-13), `order`, `textsearch`
+   (P15-14 to P15-16); TRUNCATE order and ANALYZE of foreign tables.
+2. What is sent or computed: `partitionwise` (P17-11, P17-12), `inherit` (P17-10),
+   `epq`, `dmljoin`, `lock`, `rowmark` (P16-11), `join`, `param`, `equivalence`, `sort`,
+   `limit` (P16-15, P16-46), `aggregate`, `group` (P16-18).
+3. `output`, `columns`, `names`, `rtindex` (P18-6 to P18-12): 190 of the plans.
+4. Later: rights (P14-59, P14-60, P14-79, P16-34 to P16-36, P16-21), autovacuum (P14-67),
+   TOAST (P14-66), rules (P14-72, P16-26), standby (P14-73), DDL cost (P14-74), and all else.
+
 ## Wave 1 — damaged data, wrong rows
 
 - [x] P15-0 First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
@@ -213,6 +230,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-78 DROP FUNCTION does not see indexes, defaults, generated columns and CHECK constraints that call the function; DROP CAST is refused while a view uses the cast
 - [ ] P14-79 CREATE COLLATION, CONVERSION and TEXT SEARCH objects without a schema go to public, not to the first schema of search_path; ALTER and DROP OPERATOR look the name up twice
 - [ ] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
+- [ ] P14-81 (rights, later) DROP and ALTER OPERATOR of a role that owns nothing work on another role's operator: name of a built-in one, or an older operator of the attacker on the search path
+- [ ] P14-82 (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
+- [ ] P14-83 `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
 - [ ] P14-66 TOAST values of deleted and updated rows are never removed
 - [ ] P14-67 Autovacuum works in the database postgres only and does not clean index entries
 - [ ] P14-68 UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
