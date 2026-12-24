@@ -21,3 +21,11 @@ set enable_mergejoin = off;
 create table esf_c as select 6 id;
 analyze esf_c;
 explain (analyze, costs off, timing off, summary off, buffers off) select x.id, y.w from esf_c x left join (select t2.id, t2.w from esf_b t2 where t2.v > 3) y on x.id = y.id and y.w <> 'b9';
+-- the keys of a join with a subquery that is not pulled up
+create table esf_t (c1 int primary key, c2 int, c3 text);
+insert into esf_t select i, i, 'x' from generate_series(1, 1000) i;
+analyze esf_a; analyze esf_t;
+explain (costs off) select * from esf_a l join (select t1.* from esf_t t1 where c1 < 100 offset 0) ss on l.id = ss.c1;
+explain (costs off) select * from esf_a l join (select t1.c1 + 1 as c1, c2 from esf_t t1 where c1 < 100 offset 0) ss on l.id = ss.c1;
+set enable_hashjoin = off;
+explain (costs off) select * from esf_a l join (select t1.c1 + 1 as c1, c2 from esf_t t1 where c1 < 100 offset 0) ss on l.id = ss.c1;

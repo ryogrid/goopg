@@ -3929,6 +3929,8 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 				}
 			}
 		}
+		// A key that a subquery below computes.
+		l, r = reg.computedSide(k.Left, p.Left, 0, l), reg.computedSide(k.Right, p.Right, len(p.Left.Output()), r)
 		// M0146-0042: the key is an equality like any other qual, so a
 		// varchar side shows the RelabelType to text make_op gave it
 		// (`((v1.s_store_name)::text = (v2.s_store_name)::text)`, TPC-DS
