@@ -377,6 +377,7 @@ func compareFdwUpstream(t *testing.T, file string, steps []fdwUpstreamStep, want
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+	listed, order = renumberFdwDiffs(listed, order, steps)
 	update := os.Getenv("GOOPG_FDW_UPSTREAM_UPDATE") != ""
 	var b strings.Builder
 	statements, lines := 0, 0
@@ -451,7 +452,7 @@ func sameFdwLines(a, b string) bool {
 	return slices.Equal(x, y)
 }
 
-type fdwListedDiff struct{ reasons, diff string }
+type fdwListedDiff struct{ reasons, sql, diff string }
 
 func fdwListedSQL(sql string) string { return "# " + strings.ReplaceAll(sql, "\n", "\n# ") }
 
@@ -472,13 +473,49 @@ func readFdwDiffs(file string) (map[int]fdwListedDiff, []int, error) {
 			return listed, nil, fmt.Errorf("%s: %q: %w", file, head, err)
 		}
 		diff := strings.Split(body, "\n")
+		var sql []string
 		for len(diff) > 0 && strings.HasPrefix(diff[0], "# ") {
+			sql = append(sql, diff[0][2:])
 			diff = diff[1:]
 		}
-		listed[n] = fdwListedDiff{reasons, strings.Join(diff, "\n")}
+		listed[n] = fdwListedDiff{reasons, strings.Join(sql, "\n"), strings.Join(diff, "\n")}
 		order = append(order, n)
 	}
 	return listed, order, nil
+}
+
+// renumberFdwDiffs moves the entries to the lines where their statements are
+// now, so that a script can grow. The nth of the same statements stays that.
+func renumberFdwDiffs(listed map[int]fdwListedDiff, order []int, steps []fdwUpstreamStep) (map[int]fdwListedDiff, []int) {
+	at := map[string][]int{}
+	for _, st := range steps {
+		at[st.sql] = append(at[st.sql], st.line)
+	}
+	taken := map[int]bool{}
+	place := func(sql string, line int) int {
+		best := -1
+		for _, l := range at[sql] {
+			if l == line {
+				return l
+			}
+		}
+		for _, l := range at[sql] {
+			if !taken[l] && (best < 0 || max(l-line, line-l) < max(best-line, line-best)) {
+				best = l
+			}
+		}
+		return best
+	}
+	moved, lines := map[int]fdwListedDiff{}, []int{}
+	for _, line := range order {
+		if to := place(listed[line].sql, line); to >= 0 && !taken[to] {
+			taken[to] = true
+			moved[to], lines = listed[line], append(lines, to)
+			continue
+		}
+		moved[-line], lines = listed[line], append(lines, -line)
+	}
+	return moved, lines
 }
 
 // fdwLineDiff is a line diff with all common lines.
@@ -554,4 +591,13 @@ var fdwUpstreamReasons = map[string]string{
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
 	"partitionwise": "goopg has no partitionwise join or aggregation for foreign partitions",
+
+	// Partitioned tables (TestPort_PostgresFdwSharding).
+	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",
+	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
+	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
+	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
+	"analyze":   "goopg's ANALYZE of all tables is one transaction, PostgreSQL's one for each table",
+	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
+	"traffic":   "the same statements arrive at the shard in another order",
 }
