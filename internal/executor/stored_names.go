@@ -200,7 +200,7 @@ func displayNames(ctx *Context, sql string) string {
 		oid, stored := catalog.StoredOID(q.Schema)
 		switch {
 		case !stored:
-			if q.Schema == "pg_catalog" && q.Call && len(functionsVisibleBefore(ctx, q.Name)) == 0 {
+			if q.Schema == "pg_catalog" && q.Call && !builtinHidden(ctx, q.Name) {
 				sql = sql[:q.Start] + pgQuoteIdent(q.Name) + sql[q.End:]
 			}
 			continue
@@ -271,6 +271,17 @@ func functionsVisibleBefore(ctx *Context, name string) (schemas []string) {
 		}
 	}
 	return schemas
+}
+
+// builtinHidden says that search_path finds another function before the built-in
+// one. pg_catalog is searched first unless the path has it further back.
+func builtinHidden(ctx *Context, name string) bool {
+	path := searchPathSchemas(ctx)
+	at := slices.Index(path, "pg_catalog")
+	if at <= 0 {
+		return false
+	}
+	return slices.ContainsFunc(functionsVisibleBefore(ctx, name), func(s string) bool { return slices.Contains(path[:at], s) })
 }
 
 // displayAliases is the column alias list of q, a FROM item of t, without the
