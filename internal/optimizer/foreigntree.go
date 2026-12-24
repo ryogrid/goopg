@@ -375,41 +375,6 @@ func identity(n int) []int {
 	return out
 }
 
-// withPartitionTriggers returns tbl with the row-level triggers of the
-// partitioned tables above it. PostgreSQL has a copy of them on each partition
-// (CloneRowTriggersToPartition).
-func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Table {
-	im := inMemoryCat(cat)
-	if im == nil {
-		return tbl
-	}
-	out := tbl
-	oid := tbl.OID
-	for range 64 {
-		parentOID, ok := im.PartitionParentOf(oid)
-		if !ok {
-			break
-		}
-		parent, ok := im.LookupTableByOID(parentOID, catalog.NamespaceDBOid(tbl.DBOid))
-		if !ok {
-			break
-		}
-		for _, trig := range parent.Triggers {
-			if !trig.ForEachRow || slices.ContainsFunc(out.Triggers, func(t catalog.Trigger) bool { return t.Name == trig.Name }) {
-				continue
-			}
-			if out == tbl {
-				merged := *tbl
-				merged.Triggers = slices.Clone(tbl.Triggers)
-				out = &merged
-			}
-			out.Triggers = append(out.Triggers, trig)
-		}
-		oid = parentOID
-	}
-	return out
-}
-
 // RetargetTableOid returns exprs with to as the tableoid of a row from
 // partition or child to of from, the target of the statement. Other relations
 // of the statement keep theirs.

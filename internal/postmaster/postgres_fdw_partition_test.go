@@ -31,7 +31,7 @@ var fdwPartitionDiffers = differs(map[string][]string{
 	"a local table keeps its rows in another order": {
 		`UPDATE bar SET f2 = f2 + 100 RETURNING *`, `UPDATE bar SET f2 = f2 + 100 RETURNING tableoid::regclass, *`,
 	},
-	"this trigger does not fire, for local children too": {`UPDATE bar SET f2 = f2 + 1`},
+	"a trigger with transition tables is refused when it should fire (P14-17)": {`UPDATE bar SET f2 = f2 + 1`, `UPDATE tt SET b = b + 1 WHERE b = 0`},
 	"EXPLAIN has other properties, for local tables too, and no counts for the append and the local members": {
 		`EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1`,
 		`EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET b = b || 'y'`,

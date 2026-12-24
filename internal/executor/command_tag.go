@@ -182,6 +182,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "DROP PROCEDURE", true
 	case *parser.CreateTriggerStmt:
 		return "CREATE TRIGGER", true
+	case *parser.AlterTriggerRenameStmt:
+		return "ALTER TRIGGER", true
 	case *parser.DropTriggerStmt:
 		return "DROP TRIGGER", true
 	case *parser.CreateEventTriggerStmt:

@@ -493,7 +493,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.TruncateStmt, *parser.AlterTableStmt,
 		*parser.CreateFunctionStmt, *parser.DropFunctionStmt, *parser.AlterFunctionStmt,
 		*parser.CreateProcedureStmt, *parser.DropProcedureStmt,
-		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
+		*parser.CreateTriggerStmt, *parser.DropTriggerStmt, *parser.AlterTriggerRenameStmt,
 		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.DropCompatStmt,
@@ -8082,6 +8082,10 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		node := &PgPartitionTree{pos: tf.Pos(), FuncName: tf.Name, Arg: arg, schema: schema}
 		tbl := &catalog.Table{Name: alias, Columns: cols}
 		b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
+		if tf.WithOrdinality { // psql's \d
+			node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
+			return node2, b2, nil
+		}
 		return node, b, nil
 	}
 	if strings.EqualFold(tf.Name, "pg_options_to_table") {

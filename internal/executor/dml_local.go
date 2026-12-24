@@ -698,14 +698,14 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		// RETURNING.
 		return o.route.insert(dst, row, o.storedForeign(dst, oldParent, joined))
 	}
-	if tableHasTrigger(dst, "before", "insert", true) {
-		ret, ok, err := fireTriggers(ctx, dst, "before", "insert", nil, row)
-		if err != nil || !ok {
-			return err
-		}
-		row = ret
+	row, ok, err := beforeInsertInPartition(ctx, dst, row, o.route.flush)
+	if err != nil || !ok {
+		return err
 	}
 	if err := computeStoredGenerated(ctx, dst, dst.Columns, row); err != nil {
+		return err
+	}
+	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
 	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
@@ -889,16 +889,6 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			}
 			if err := queueAfterRowEvent(ctx, m.tbl, "delete", row, nil, nil, action); err != nil {
 				return false, err
-			}
-			if m.partition {
-				// Until partitions have copies of their parent's triggers (P14-5).
-				old, err := m.toTarget(ctx, row)
-				if err != nil {
-					return false, err
-				}
-				if err := queueAfterRowTriggers(ctx, o.plan.Table, "delete", old, nil, nil); err != nil {
-					return false, err
-				}
 			}
 			break
 		}
