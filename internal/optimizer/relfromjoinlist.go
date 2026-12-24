@@ -866,7 +866,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				return col, true
 			}
 			if !prob.neededColsKnown {
-				return SchemaColumn{}, false
+				// Below a star a join of partitions leaves out the tableoid
+				// (dropConstants).
+				return col, col.Name == "tableoid" && prob.neededCols[neededBareStarOnlyKey] && !neededColumnNamedFor(prob.neededCols, "", "tableoid")
 			}
 			// M0146-0005bq-b: attributed to this leaf's alias, the same
 			// rule the index-only producer used to prune it — another

@@ -305,6 +305,32 @@ SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id
   s1: SELECT id FROM r.i1 WHERE ((id = 8))
   s1: SELECT id FROM r.o1 WHERE ((id = 8))
   = 8
+# * leaves the tableoid out
+SELECT * FROM o LEFT JOIN i ON o.id = i.id WHERE cust = 3 AND o.id < 30 ORDER BY o.id, line
+  s1: SELECT r#1.id, r#1.cust, r#1.note, r#2.id, r#2.line, r#2.qty FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)))) WHERE ((r#1.id < 30)) AND ((r#1.cust = 3))
+  = 3|3|o3|3|1|4
+  = 3|3|o3|3|2|5
+  = 10|3|o10|NULL|NULL|NULL
+  = 17|3|o17|17|1|3
+  = 17|3|o17|17|2|4
+  = 24|3|o24|NULL|NULL|NULL
+SELECT * FROM o FULL JOIN i ON o.id = i.id WHERE coalesce(cust, 3) = 3 AND coalesce(line, 1) = 1 ORDER BY o.id, i.id LIMIT 12
+  s1: SELECT id, cust, note FROM r.o1
+  s1: SELECT id, line, qty FROM r.i1
+  s2: SELECT id, line, qty FROM r.i2
+  s2: SELECT note, id, cust FROM r.o2
+  = 3|3|o3|3|1|4
+  = 10|3|o10|NULL|NULL|NULL
+  = 17|3|o17|17|1|3
+  = 24|3|o24|NULL|NULL|NULL
+  = 31|3|o31|31|1|2
+  = 38|3|o38|NULL|NULL|NULL
+  = 45|3|o45|45|1|1
+  = 52|3|o52|NULL|NULL|NULL
+  = 59|3|o59|59|1|5
+  = 66|3|o66|NULL|NULL|NULL
+  = 73|3|o73|73|1|4
+  = 80|3|o80|NULL|NULL|NULL
 # off
 SET enable_partitionwise_join = off
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200
