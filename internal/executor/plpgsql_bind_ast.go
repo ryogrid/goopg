@@ -126,6 +126,9 @@ func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
 		return lit
 	}
 	typeName := t.Name
+	if name == "char" && len(t.Args) > 0 || name == "character" {
+		typeName = "bpchar" // the bare names mean length 1
+	}
 	if t.IsArray {
 		typeName += "[]"
 	}

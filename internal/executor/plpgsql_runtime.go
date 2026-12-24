@@ -395,6 +395,15 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 	if len(targets) == 0 {
 		return
 	}
+	// The cast of a char(n) value to text drops its padding.
+	intoVariable := func(i, idx int) Datum {
+		v := row[i]
+		if to := frame.types[idx]; v.Kind == KindString && i < len(schema) && bpcharCatalogType(schema[i].Type) &&
+			isTextTypeName(to.Name) && !bpcharCatalogType(to) {
+			return NewStringDatum(bcTrimRight(v.StringValue()))
+		}
+		return v
+	}
 	if len(targets) == 1 {
 		name := strings.ToLower(targets[0])
 		// A single-column result binds directly to a plain scalar variable. But a
@@ -408,7 +417,7 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		if len(schema) == 1 && !frame.isRecordVar(name) {
 			if idx, ok := frame.indexByName[name]; ok {
 				if len(row) > 0 {
-					frame.values[idx] = row[0]
+					frame.values[idx] = intoVariable(0, idx)
 				} else {
 					frame.values[idx] = NullDatum
 				}
@@ -425,6 +434,9 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 			val = row[i]
 		}
 		if idx, ok := frame.indexByName[name]; ok {
+			if i < len(row) {
+				val = intoVariable(i, idx)
+			}
 			frame.values[idx] = val
 		} else {
 			var typ catalog.Type
@@ -860,7 +872,7 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	}
 	declared := make([]catalog.Type, len(types))
 	for i, t := range types {
-		declared[i] = normalizeCatalogType(t)
+		declared[i] = parameterType(t)
 	}
 	base := ctxPlanCatalog(child)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
@@ -903,7 +915,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1131,7 +1143,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(r.ArgTypes) {
-			declared = normalizeCatalogType(r.ArgTypes[i])
+			declared = parameterType(r.ArgTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1234,7 +1246,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1369,7 +1381,7 @@ func declarePLpgSQLOutParams(r *catalog.Routine, frame *plpgsqlFrame) {
 		if (mode == "o" || mode == "b") && i < len(r.ArgNames) && r.ArgNames[i] != "" {
 			typ := catalog.Type{Name: "unknown"}
 			if i < len(r.ArgTypes) {
-				typ = normalizeCatalogType(r.ArgTypes[i])
+				typ = parameterType(r.ArgTypes[i])
 			}
 			_ = frame.add(r.ArgNames[i], typ, NullDatum) // ignore dup (INOUT already added)
 			frame.outParamNames = append(frame.outParamNames, r.ArgNames[i])
@@ -1461,7 +1473,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -1588,7 +1600,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
-			declared = normalizeCatalogType(inTypes[i])
+			declared = parameterType(inTypes[i])
 		}
 		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
@@ -2129,7 +2141,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.record != nil && !r.ReturnsSet {
 			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
 		}
-		v, err = plpgsqlAssignCoerce(v, r.ReturnType, s.Pos(), "RETURN", ctx)
+		v, err = plpgsqlAssignCoerce(v, parameterType(r.ReturnType), s.Pos(), "RETURN", ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2981,6 +2993,12 @@ func assignNested(e parser.Expr, v Datum, typ catalog.Type, frame *plpgsqlFrame,
 	toRecord := strings.EqualFold(typ.Name, "record") && !typ.IsArray
 	toText := isTextTypeName(typ.Name) && !typ.IsArray
 	if toText && !looksNested(v.StringValue()) {
+		if strings.HasSuffix(v.StringValue(), " ") && !bpcharCatalogType(typ) {
+			// The cast of a char(n) value to text drops its padding.
+			if pe, err := lowerPLpgSQLExpr(e, frame); err == nil {
+				v = coerceBpcharArgDatum(pe, v)
+			}
+		}
 		return v, nil
 	}
 	if !toRecord && !toText {
@@ -3232,7 +3250,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.ParamRef:
 		p := &optimizer.ParamRef{Number: x.Number}
 		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
-			p.Type = normalizeCatalogType(frame.paramTypes[x.Number-1])
+			p.Type = parameterType(frame.paramTypes[x.Number-1])
 		}
 		return p, nil
 	case *parser.FieldSelect:
@@ -3536,6 +3554,22 @@ func normalizeCatalogType(t catalog.Type) catalog.Type {
 	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
 }
 
+// parameterType is the type of a routine's argument or result, which has no
+// typmod: char(6) is bpchar of any length there. Name "char" without Args is
+// the one-byte type "char".
+func parameterType(t catalog.Type) catalog.Type {
+	t = normalizeCatalogType(t)
+	if len(t.Args) > 0 {
+		if elem, isArray := strings.CutSuffix(t.Name, "[]"); elem == "char" || elem == "character" {
+			if t.Name = "bpchar"; isArray {
+				t.Name += "[]"
+			}
+		}
+		t.Args = nil
+	}
+	return t
+}
+
 // plpgsqlAssignCoerce is a PL/pgSQL assignment's coercion: a variable's
 // DECLARE default, `:=`, and RETURN. PG's exec_cast_value (pl_exec.c) first
 // tries the assignment cast. When the types have no cast pathway it converts
@@ -3549,6 +3583,10 @@ func normalizeCatalogType(t catalog.Type) catalog.Type {
 func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
 	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
 		return out, err
+	}
+	if len(typ.Args) > 0 && !v.IsNull() && !typ.IsArray && isTextTypeName(typ.Name) {
+		text, err := coerceTextLikeDatum(typ, v)
+		return NewStringDatum(text), err
 	}
 	// A string assigned to a modelled scalar type goes through that type's
 	// input function, as PG's unknown-literal and CoerceViaIO paths do.

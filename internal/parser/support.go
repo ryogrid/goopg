@@ -2991,7 +2991,7 @@ func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
 }
 
 // typeNameOf renders a PREPARE parameter type back to the plain name legacy
-// stores in ParamTypes (no schema, no typmod).
+// stores in ParamTypes (no typmod).
 func typeNameOf(v any) string {
 	tw, _ := v.(*typeWithArgs)
 	if tw == nil {
@@ -2999,6 +2999,14 @@ func typeNameOf(v any) string {
 	}
 	if tw.ct.schema != "" {
 		return tw.ct.schema + "." + tw.ct.name
+	}
+	// CHAR(n) is bpchar here, a parameter having no typmod; quoted, "char" is
+	// the one-byte type.
+	switch elem, _ := trimArrayTail(tw.ct.name); {
+	case tw.quoted && elem == "char":
+		return `"char"` + tw.ct.name[len(elem):]
+	case !tw.quoted && (elem == "char" || elem == "character"):
+		return "character" + tw.ct.name[len(elem):]
 	}
 	return tw.ct.name
 }
