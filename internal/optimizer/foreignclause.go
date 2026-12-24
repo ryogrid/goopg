@@ -3,6 +3,7 @@ package optimizer
 import (
 	"slices"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -139,12 +140,37 @@ func memberIsFixed(e Expr, outerRefs bool) (Expr, Expr, columnIdent) {
 		if isConstExpr(side[1]) {
 			return side[0], side[1], id
 		}
+		if of := exprType(side[0]); isParamOf(side[1], of) || isInitPlanValue(side[1]) && sameTypeName(exprType(side[1]), of) {
+			return side[0], side[1], id
+		}
 		o, isOuter := side[1].(*OuterColumnRef)
 		if cr, isCol := side[0].(*ColumnRef); isCol && isOuter && outerRefs && cr.Type.Name == o.Type.Name && cr.Type.IsArray == o.Type.IsArray {
 			return cr, o, id
 		}
 	}
 	return nil, nil, columnIdent{}
+}
+
+// isParamOf reports a parameter of the statement whose comparison with a value of
+// type t is one of t's btree operator family.
+func isParamOf(e Expr, t catalog.Type) bool {
+	p, ok := e.(*ParamRef)
+	if !ok || p.Type.IsArray || t.IsArray {
+		return false
+	}
+	return sameTypeName(p.Type, t) || isIntegerTypeName(p.Type.Name) && isIntegerTypeName(t.Name)
+}
+
+func sameTypeName(a, b catalog.Type) bool {
+	return a.Name != "" && a.IsArray == b.IsArray && commonTypeCanonical(a.Name) == commonTypeCanonical(b.Name)
+}
+
+func isIntegerTypeName(name string) bool {
+	switch commonTypeCanonical(name) {
+	case "int2", "int4", "int8":
+		return true
+	}
+	return false
 }
 
 // foreignOrientation adds the order in which the wrapper's paths first wrote

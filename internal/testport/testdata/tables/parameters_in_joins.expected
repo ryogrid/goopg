@@ -1,0 +1,183 @@
+-- A parameter and the value of an InitPlan are constants of an equivalence class: each relation gets them.
+CREATE TABLE o (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE o_1 PARTITION OF o FOR VALUES IN (1,2);
+CREATE TABLE
+CREATE TABLE o_2 PARTITION OF o FOR VALUES IN (3,4);
+CREATE TABLE
+CREATE TABLE n (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE n_1 PARTITION OF n FOR VALUES IN (1,2);
+CREATE TABLE
+CREATE TABLE n_2 PARTITION OF n FOR VALUES IN (3,4);
+CREATE TABLE
+INSERT INTO o SELECT i%4+1, i%7 FROM generate_series(1,50) i; INSERT INTO n SELECT i%4+1, i%5 FROM generate_series(1,20) i;
+INSERT 0 50
+INSERT 0 20
+SET plan_cache_mode = force_generic_plan;
+SET
+PREPARE a1 (int) AS SELECT * FROM o JOIN n USING (k) WHERE k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a1 (1);
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on o_1
+               Filter: (k = $1)
+   ->  Materialize
+         ->  Append
+               Subplans Removed: 1
+               ->  Seq Scan on n_1
+                     Filter: (k = $1)
+(10 rows)
+
+PREPARE a2 (int) AS SELECT * FROM o LEFT JOIN n USING (k) WHERE k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a2 (1);
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop Left Join
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on o_1
+               Filter: (k = $1)
+   ->  Materialize
+         ->  Append
+               Subplans Removed: 1
+               ->  Seq Scan on n_1
+                     Filter: (k = $1)
+(10 rows)
+
+PREPARE a3 (int) AS SELECT * FROM o WHERE EXISTS (SELECT FROM n WHERE n.k = o.k) AND k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a3 (1);
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop Semi Join
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on o_1
+               Filter: (k = $1)
+   ->  Materialize
+         ->  Append
+               Subplans Removed: 1
+               ->  Seq Scan on n_1
+                     Filter: (k = $1)
+(10 rows)
+
+PREPARE a4 (int) AS SELECT * FROM o WHERE NOT EXISTS (SELECT FROM n WHERE n.k = o.k) AND k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a4 (1);
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop Anti Join
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on o_1
+               Filter: (k = $1)
+   ->  Materialize
+         ->  Append
+               Subplans Removed: 1
+               ->  Seq Scan on n_1
+                     Filter: (k = $1)
+(10 rows)
+
+PREPARE a5 (bigint) AS SELECT * FROM o JOIN n USING (k) WHERE k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a5 (1);
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on o_1
+               Filter: (k = $1)
+   ->  Materialize
+         ->  Append
+               Subplans Removed: 1
+               ->  Seq Scan on n_1
+                     Filter: (k = $1)
+(10 rows)
+
+PREPARE a6 (int, int) AS SELECT * FROM o JOIN n USING (k) WHERE o.k = $1 AND n.k = $2;
+PREPARE
+EXECUTE a6 (1, 2);
+ k | v | v 
+---+---+---
+(0 rows)
+
+PREPARE a7 (int) AS SELECT * FROM o JOIN n USING (k) WHERE o.k = $1 AND n.k = 3;
+PREPARE
+EXECUTE a7 (1);
+ k | v | v 
+---+---+---
+(0 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN n USING (k) WHERE k = (SELECT max(k) FROM n);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Nested Loop
+   InitPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on n_1 n_4
+                 ->  Seq Scan on n_2 n_5
+   ->  Append
+         ->  Seq Scan on o_1
+               Filter: (k = (InitPlan 1).col1)
+         ->  Seq Scan on o_2
+               Filter: (k = (InitPlan 1).col1)
+   ->  Materialize
+         ->  Append
+               ->  Seq Scan on n_1
+                     Filter: (k = (InitPlan 1).col1)
+               ->  Seq Scan on n_2
+                     Filter: (k = (InitPlan 1).col1)
+(17 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o LEFT JOIN n USING (k) WHERE k = (SELECT max(k) FROM n);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Nested Loop Left Join
+   InitPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on n_1 n_4
+                 ->  Seq Scan on n_2 n_5
+   ->  Append
+         ->  Seq Scan on o_1
+               Filter: (k = (InitPlan 1).col1)
+         ->  Seq Scan on o_2
+               Filter: (k = (InitPlan 1).col1)
+   ->  Materialize
+         ->  Append
+               ->  Seq Scan on n_1
+                     Filter: (k = (InitPlan 1).col1)
+               ->  Seq Scan on n_2
+                     Filter: (k = (InitPlan 1).col1)
+(17 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o WHERE NOT EXISTS (SELECT FROM n WHERE n.k = o.k) AND k = (SELECT max(k) FROM n);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Nested Loop Anti Join
+   InitPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on n_1 n_4
+                 ->  Seq Scan on n_2 n_5
+   ->  Append
+         ->  Seq Scan on o_1
+               Filter: (k = (InitPlan 1).col1)
+         ->  Seq Scan on o_2
+               Filter: (k = (InitPlan 1).col1)
+   ->  Materialize
+         ->  Append
+               ->  Seq Scan on n_1
+                     Filter: (k = (InitPlan 1).col1)
+               ->  Seq Scan on n_2
+                     Filter: (k = (InitPlan 1).col1)
+(17 rows)
+
