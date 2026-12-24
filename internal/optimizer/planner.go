@@ -244,6 +244,12 @@ func hasMoreRTEs(stmt parser.Stmt, cat catalog.Catalog) bool {
 	return slices.ContainsFunc(parser.SchemaRefs(stmt), func(n parser.ObjectName) bool { return hasOwn(n.Schema, n.Name) })
 }
 
+// hasModifyingCTE is Query.hasModifyingCTE; the parser allows such a WITH at the top
+// of a statement only.
+func hasModifyingCTE(w *parser.WithClause) bool {
+	return w != nil && slices.ContainsFunc(w.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -265,11 +271,15 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	switch s := stmt.(type) {
 	case *parser.SelectStmt:
 		// The one shape that keeps the flag, unless it locks rows on any level
-		// (max_parallel_hazard_walker: rowMarks). A Gather would also lose the
-		// ctid that LockRows needs.
-		if selectTreeHasLocking(s) {
+		// (max_parallel_hazard_walker: rowMarks) or has a WITH that changes data
+		// (standard_planner). A Gather would also lose the ctid that LockRows needs.
+		if selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
 			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 		}
+	case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
+		// No part of a statement that changes data is parallel (standard_planner).
+		// A Gather would lose the ctid of the rows to change, too.
+		plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 	case *parser.ExplainStmt:
 		// TRANSPARENT, and this is not a convenience. EXPLAIN plans its
 		// inner statement through a recursive `PlanWithSettings` call
@@ -1352,7 +1362,7 @@ func setOpNumericRank(name string) int {
 // are among the declined set — goopg still accepts them, and that is recorded
 // in the deferral ledger rather than silently fixed here.
 func setOpCommonTypeName(l, r string) (string, bool) {
-	if strings.EqualFold(l, r) {
+	if l == r {
 		return l, true
 	}
 	lr, rr := setOpNumericRank(l), setOpNumericRank(r)
@@ -1461,7 +1471,7 @@ func setOpBranchTypesDiffer(left, right Node) bool {
 // conservative direction here: it can only report "same", i.e. keep a union
 // flattenable, never refuse one PG would allow.
 func sameSetOpTypeName(a, b string) bool {
-	return strings.EqualFold(catalog.ArgTypeDisplayAlias(a), catalog.ArgTypeDisplayAlias(b))
+	return catalog.ArgTypeDisplayAlias(a) == catalog.ArgTypeDisplayAlias(b)
 }
 
 // setOpCastBranchTo projects one set-operation branch, casting each column whose
@@ -2190,6 +2200,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if change != nil {
 		if err := change.bind(node, ctx); err != nil {
 			return nil, err
+		}
+		if change.cursor != "" {
+			node = currentRowScans(node, ctx.bindings[0].rtid, rtableScopeFrom(ctx), change.cursor)
 		}
 		if change.viewQual != nil {
 			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
@@ -3482,7 +3495,7 @@ func hasLocalTable(rv parser.RangeVar, cat catalog.Catalog) bool {
 		return false
 	}
 	if rv.Schema == "" {
-		if _, cte := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; cte {
+		if _, cte := plannedCTEsOf(cat)[rv.Name]; cte {
 			return false
 		}
 	}
@@ -3600,12 +3613,12 @@ func findBindingByName(bindings []rangeBinding, name string) (rangeBinding, bool
 			continue
 		}
 		if b.alias != "" {
-			if strings.EqualFold(name, b.alias) {
+			if name == b.alias {
 				return b, true
 			}
 			continue
 		}
-		if strings.EqualFold(name, b.table.Name) {
+		if name == b.table.Name {
 			return b, true
 		}
 	}
@@ -5365,7 +5378,7 @@ func groupedJoinSystemColumns(b rangeBinding, scope *rtableScope) []string {
 		return nil
 	}
 	var names []string
-	if scope.foreignCtidWants(b.alias, b.table.Name) {
+	if scope.ctidWants(b.alias, b.table.Name, b.table.ForeignServerName == "") {
 		names = append(names, "ctid")
 	}
 	if scope.tableoidWants(b.alias, b.table.Name) {
@@ -5603,7 +5616,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		vrv.TableSample = nil
 		vrv.Only = false
 		if vrv.Alias == "" {
-			vrv.Alias = strings.ToLower(tbl.Name)
+			vrv.Alias = tbl.Name
 		}
 		cols := make([]string, len(tbl.Columns))
 		for i, c := range tbl.Columns {
@@ -5703,7 +5716,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				leaf := leaves[0]
 				alias := rv.Alias
 				if alias == "" {
-					alias = strings.ToLower(tbl.Name)
+					alias = tbl.Name
 				}
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
@@ -5714,10 +5727,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
-				if fs, ok := leafNode.(*ForeignScan); ok && scope.foreignCtidWants(alias, leaf.Name) {
-					fs.addCtidColumn(sourceIdx)
-					b.ctidColIdx = len(tbl.Columns)
-				}
+				leafNode = scope.addCtid(leafNode, &b, alias, rv.Pos())
 				if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 					leafNode = addTableoidColumn(leafNode, &b, sourceIdx, rv.Pos())
 				}
@@ -5746,7 +5756,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// claimed the bare name (M0148-0001k).
 				memberAlias := rv.Alias
 				if memberAlias == "" {
-					memberAlias = strings.ToLower(tbl.Name)
+					memberAlias = tbl.Name
 				}
 				// expand_partitioned_rtentry gives an intermediate
 				// partitioned child its own RTE just before its own
@@ -5755,6 +5765,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// member (M0148-0001c3a8c) — so its RTID is allocated here
 				// in that position and kept on the appendrel.
 				var subpartRTIDs map[uint32]int32
+				memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 				for _, leaf := range leaves {
 					if len(leaves) > 1 {
 						var chain []*catalog.Table
@@ -5801,6 +5812,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 							return nil, rangeBinding{}, err
 						}
 					}
+					if memberCtid {
+						leafNode = wrapWithCtid(leafNode, sourceIdx, rv.Pos())
+					}
 					wrapped := wrapWithTableoid(leafNode, leaf.OID, sourceIdx, rv.Pos())
 					if root == nil {
 						root = wrapped
@@ -5817,14 +5831,14 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					top.RTID = rtid
 					top.AppendRelName = rv.Alias
 					if top.AppendRelName == "" {
-						top.AppendRelName = strings.ToLower(tbl.Name)
+						top.AppendRelName = tbl.Name
 					}
 					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves, partitioned.allOf(leaves))
 					top.subpartRTIDs = subpartRTIDs
 					top.partitioned = partitioned
 				}
 				if root != nil {
-					b.tableOidColIdx = len(b.table.Columns)
+					b.setMemberColumns(memberCtid)
 					ctx.schema = root.Output()
 					return root, b, nil
 				}
@@ -5851,10 +5865,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// set_rtable_names; M0148-0001k).
 			memberAlias := rv.Alias
 			if memberAlias == "" {
-				memberAlias = strings.ToLower(tbl.Name)
+				memberAlias = tbl.Name
 			}
 			single := len(members) == 1
 			var root Node
+			memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 			for _, m := range members {
 				m = readThrough(tbl, m)
 				// Use the child's own physical schema for the SeqScan so that
@@ -5888,11 +5903,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					}
 					if fs, ok := n.(*ForeignScan); ok {
 						fs.foreignRoot = tbl.ForeignServerName != ""
-						if scope.foreignCtidWants(memberAlias, m.Name) {
-							fs.addCtidColumn(sourceIdx)
-							b.ctidColIdx = len(tbl.Columns)
-						}
 					}
+					n = scope.addCtid(n, &b, memberAlias, rv.Pos())
 					if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 						n = addTableoidColumn(n, &b, sourceIdx, rv.Pos())
 					}
@@ -5914,6 +5926,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 						return nil, rangeBinding{}, err
 					}
 				}
+				if memberCtid {
+					n = wrapWithCtid(n, sourceIdx, rv.Pos())
+				}
 				// Wrap with tableoid so each row carries the correct leaf OID.
 				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
 				if root == nil {
@@ -5927,7 +5942,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				top.AppendRelName = memberAlias
 				top.partitioned = inherited
 			}
-			b.tableOidColIdx = len(b.table.Columns)
+			b.setMemberColumns(memberCtid)
 			ctx.schema = root.Output()
 			return root, b, nil
 		}
@@ -5943,20 +5958,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
-		if fs := node.(*ForeignScan); scope.foreignCtidWants(rv.Alias, tbl.Name) {
-			fs.addCtidColumn(sourceIdx)
-			b.ctidColIdx = len(b.table.Columns)
-		}
+		node = scope.addCtid(node, &b, ref, rv.Pos())
 		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
 		}
 		return node, b, nil
 	}
 	var node Node = scan
-	if scope != nil && scope.ctid.wants(ref) && bindingIsRelation(b) {
-		// M0146-0238: the scan carries its ctid as a column (ctidcolumn.go).
-		b.ctidColIdx = len(b.table.Columns)
-		node = wrapWithCtid(scan, sourceIdx, rv.Pos())
+	if bindingIsRelation(b) {
+		node = scope.addCtid(scan, &b, ref, rv.Pos())
 	}
 	if nullable && bindingIsRelation(b) && scope.tableoidWants(rv.Alias, tbl.Name) {
 		node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
@@ -6053,7 +6063,7 @@ func remapSubqueryColumnRefs(n Node) Node {
 			// distinguish two same-named child columns from each other,
 			// so it must run before any name-based search (M0125-0010).
 			if cr.Index >= 0 && cr.Index < len(childSchema) &&
-				strings.EqualFold(cr.Name, childSchema[cr.Index].Name) {
+				cr.Name == childSchema[cr.Index].Name {
 				newTargets[i] = t
 				continue
 			}
@@ -6063,7 +6073,7 @@ func remapSubqueryColumnRefs(n Node) Node {
 			// best effort on a plan that is already wrong.
 			found := false
 			for j, sc := range childSchema {
-				if strings.EqualFold(cr.Name, sc.Name) {
+				if cr.Name == sc.Name {
 					clone := *cr
 					clone.Index = j
 					newTargets[i] = &clone
@@ -6784,7 +6794,7 @@ func planValuesSubquery(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 				if tname == "" {
 					tname = b.table.Name
 				}
-				if !strings.EqualFold(star.Table, tname) {
+				if star.Table != tname {
 					continue
 				}
 				for _, c := range b.table.Columns {
@@ -7190,7 +7200,6 @@ func markNeverNull(bindings []rangeBinding, items []parser.FromExpr) {
 	nullable := map[string]bool{} // has the relations of items only
 	add := func(names []string, is bool) {
 		for _, n := range names {
-			n = strings.ToLower(n)
 			nullable[n] = nullable[n] || is
 		}
 	}
@@ -7219,7 +7228,7 @@ func markNeverNull(bindings []rangeBinding, items []parser.FromExpr) {
 		if name == "" && bindings[i].table != nil {
 			name = bindings[i].table.Name
 		}
-		is, known := nullable[strings.ToLower(name)]
+		is, known := nullable[name]
 		bindings[i].neverNull = known && !is
 	}
 }
@@ -8036,7 +8045,7 @@ func exprOutputName(e parser.Expr) string {
 		if x.Operator != nil {
 			return "?column?"
 		}
-		return strings.ToLower(x.Name.Name)
+		return x.Name.Name
 	case *parser.ArraySubqueryExpr:
 		_ = x
 		return "array"
@@ -8356,7 +8365,7 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 		item := rv
 		item.Columns = nil
 		if len(tf.RowsFuncs) > 1 || item.Alias == "" {
-			item.Alias = strings.ToLower(entry.Name)
+			item.Alias = entry.Name
 		}
 		call := *tf
 		call.Name, call.Args, call.RowsFuncs, call.WithOrdinality = entry.Name, entry.Args, nil, false
@@ -8758,7 +8767,7 @@ func planScalarFuncScan(rv parser.RangeVar, sourceIdx int16, colType string) (No
 	tf := rv.TableFunc
 	alias := rv.Alias
 	if alias == "" {
-		alias = strings.ToLower(tf.Name)
+		alias = tf.Name
 	}
 	colName := alias
 	if len(rv.Columns) > 0 {
@@ -8792,7 +8801,7 @@ func planRecordFuncScan(rv parser.RangeVar, sourceIdx int16, colNames, colTypes 
 	tf := rv.TableFunc
 	alias := rv.Alias
 	if alias == "" {
-		alias = strings.ToLower(tf.Name)
+		alias = tf.Name
 	}
 	ctx := &resolveContext{}
 	args := make([]Expr, 0, len(tf.Args))
@@ -9910,15 +9919,15 @@ func windowClauseName(s *parser.SelectStmt, calls []*parser.FuncCall) string {
 			continue
 		}
 		if fc.Over.IsBareRef {
-			return strings.ToLower(fc.Over.RefName)
+			return fc.Over.RefName
 		}
 		key := windowSpecKey(fc.Over)
 		for _, nw := range s.WindowClause {
-			if nw.Def == nil || !strings.EqualFold(nw.Def.RefName, fc.Over.RefName) {
+			if nw.Def == nil || nw.Def.RefName != fc.Over.RefName {
 				continue
 			}
 			if windowSpecKey(nw.Def) == key {
-				return strings.ToLower(nw.Name)
+				return nw.Name
 			}
 		}
 	}
@@ -10490,7 +10499,7 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 func groupByNameIsInputColumn(name string, ctx *resolveContext) bool {
 	if len(ctx.bindings) == 0 {
 		for _, col := range ctx.schema {
-			if strings.EqualFold(col.Name, name) {
+			if col.Name == name {
 				return true
 			}
 		}
@@ -10498,7 +10507,7 @@ func groupByNameIsInputColumn(name string, ctx *resolveContext) bool {
 	}
 	for _, r := range ctx.pulledDerived {
 		for _, n := range r.names {
-			if strings.EqualFold(n, name) {
+			if n == name {
 				return true
 			}
 		}
@@ -10508,12 +10517,12 @@ func groupByNameIsInputColumn(name string, ctx *resolveContext) bool {
 			continue
 		}
 		for _, c := range b.table.Columns {
-			if !strings.EqualFold(c.Name, name) {
+			if c.Name != name {
 				continue
 			}
 			hidden := false
 			for _, uh := range b.usingHidden {
-				if strings.EqualFold(uh, c.Name) {
+				if uh == c.Name {
 					hidden = true
 					break
 				}
@@ -10613,10 +10622,10 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// Track if this GROUP BY column was an unqualified USING-join merged column.
 		// Used by resolveExprAfterAggregate to reject qualified SELECT refs. M0097-0155.
 		if cr, isColRef := g.(*parser.ColumnRef); isColRef && !namesTable(cr, inputCtx) {
-			colLower := strings.ToLower(cr.Column)
+			colLower := cr.Column
 			for _, b := range inputCtx.bindings {
 				for _, uh := range b.usingHidden {
-					if strings.EqualFold(uh, cr.Column) {
+					if uh == cr.Column {
 						if groupByMergedByName == nil {
 							groupByMergedByName = make(map[string]bool)
 						}
@@ -11303,7 +11312,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		// case which will emit the proper "must appear in GROUP BY" error.
 		skipMatch := false
 		if cr, isColRef := e.(*parser.ColumnRef); isColRef && namesTable(cr, agg.input) {
-			skipMatch = agg.groupByMergedByName[strings.ToLower(cr.Column)]
+			skipMatch = agg.groupByMergedByName[cr.Column]
 		} else if isColRef && isMergedColumn(cr, agg.input) {
 			// GROUP BY t1.f1 of a FULL JOIN does not group COALESCE(t1.f1, t2.f1).
 			_, grouped := agg.groupByExprQual[qualifiedGroupKey(e)]
@@ -11474,7 +11483,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		idx, ok := agg.groupByInputCol[col.Index]
 		// M0097-0155: reject USING-merge GROUP BY match for qualified SELECT refs.
 		// GROUP BY f1 (USING-merged) does NOT satisfy SELECT t1.f1 (qualified).
-		if ok && namesTable(x, agg.input) && agg.groupByMergedByName[strings.ToLower(x.Column)] {
+		if ok && namesTable(x, agg.input) && agg.groupByMergedByName[x.Column] {
 			ok = false
 		}
 		if !ok {
@@ -13125,7 +13134,7 @@ func parserExprKey(e parser.Expr) string {
 	case *parser.ColumnRef:
 		// Use only the column name (not the table/schema qualifier) so that
 		// `lower(c)` and `lower(t.c)` resolve to the same GROUP BY key. M0097-0003.
-		return "c:" + strings.ToLower(x.Column)
+		return "c:" + x.Column
 	case *parser.UnaryOp:
 		return "u:" + x.Op.String() + ":" + parserExprKey(x.Operand)
 	case *parser.IsNullExpr:
@@ -13167,7 +13176,7 @@ func parserExprKey(e parser.Expr) string {
 		k.WriteString(funcCallTailKey(x))
 		return k.String()
 	case *parser.StarExpr:
-		return "star:" + x.Schema + "." + strings.ToLower(x.Table)
+		return "star:" + x.Schema + "." + x.Table
 	case *parser.CastExpr:
 		// Typmods belong in the key: `x::numeric(10,2)` and `x::numeric(20,4)`
 		// are different expressions and ObjectName.String() does not render
@@ -13762,7 +13771,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	}
 	refname := rv.Alias
 	if refname == "" {
-		refname = strings.ToLower(tbl.Name)
+		refname = tbl.Name
 	}
 
 	// Slice (b): every non-agg target must survive the rewrite's emptied
@@ -14229,7 +14238,7 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 				return nil, SchemaColumn{}, false, nil
 			}
 			alias := refname
-			if strings.EqualFold(alias, tbl.Name) {
+			if alias == tbl.Name {
 				alias = ""
 			}
 			seq := &SeqScan{pos: pos, Table: tbl, Alias: alias, schema: tableSchemaWithSource(tbl, 1)}
@@ -15060,9 +15069,9 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 			return
 		}
 		if c, isCol := b.Left.(*ColumnRef); isCol && isConstantExpr(b.Right) {
-			bound[strings.ToLower(c.Name)] = true
+			bound[c.Name] = true
 		} else if c, isCol := b.Right.(*ColumnRef); isCol && isConstantExpr(b.Left) {
-			bound[strings.ToLower(c.Name)] = true
+			bound[c.Name] = true
 		}
 	}
 	walk(where)
@@ -15071,10 +15080,10 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 			continue
 		}
 		for _, ic := range idx.Columns {
-			if strings.EqualFold(ic, col) {
+			if ic == col {
 				return true
 			}
-			if !bound[strings.ToLower(ic)] {
+			if !bound[ic] {
 				break
 			}
 		}
@@ -16392,9 +16401,9 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 			if !ok {
 				return nil, nil, &PlanError{Pos: target.Pos(), Code: "42703", Message: fmt.Sprintf("column %q does not exist", c)}
 			}
-			plainWanted[strings.ToLower(tbl.Columns[col.Ordinal].Name)] = struct{}{}
+			plainWanted[tbl.Columns[col.Ordinal].Name] = struct{}{}
 		} else {
-			plainWanted[strings.ToLower(c)] = struct{}{}
+			plainWanted[c] = struct{}{}
 		}
 	}
 	for _, idx := range plannerIndexes(cat, tbl) {
@@ -16436,7 +16445,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 				}
 				idxExprs = append(idxExprs, e)
 			} else {
-				indexedAttrs[strings.ToLower(ic)] = struct{}{}
+				indexedAttrs[ic] = struct{}{}
 			}
 		}
 		if len(indexedAttrs) != len(plainWanted) {
@@ -16685,7 +16694,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	tbl = d.tbl
 	viewQual, viewCheckQual, viewCheckNames := d.qual, d.check, d.checkNames
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning, options: s.ReturningOptions,
-		currentOf: s.CurrentOf != "", dmlTarget: d}
+		cursor: s.CurrentOf, dmlTarget: d}
 	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignUpdate); err != nil {
 		return nil, err
 	} else if foreign != nil {
@@ -16809,11 +16818,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		} else if ok {
 			node = idxNode
 			// See planDelete's identical comment: merge into a single
-			// Filter layer, extractScan only unwraps one — updateViaIndex
-			// (operators_storage.go) now evaluates the combined predicate
-			// (index key AND this Filter) on its initial scan pass, so the
-			// view's own WHERE qual is enforced without giving up the
-			// index probe.
+			// Filter layer, extractScan only unwraps one.
 			if viewQual != nil {
 				node = withQual(node, viewQual)
 			}
@@ -16883,7 +16888,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	tbl, d.check = d.tbl, nil
 	viewQual := d.qual
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning, options: s.ReturningOptions,
-		currentOf: s.CurrentOf != "", dmlTarget: d}
+		cursor: s.CurrentOf, dmlTarget: d}
 	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignDelete); err != nil {
 		return nil, err
 	} else if foreign != nil {
@@ -17151,8 +17156,8 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			if err != nil {
 				return nil, err
 			}
-			if at := readsCtid(cond, condCtx); at != nil {
-				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: "cannot use system column \"ctid\" in MERGE WHEN condition"}
+			if at, name := readsRowHeader(cond, condCtx); at != nil {
+				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: fmt.Sprintf("cannot use system column %q in MERGE WHEN condition", name)}
 			}
 			pc.Condition = cond
 		}
@@ -17720,7 +17725,7 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// field name (parse_target.c FigureColnameInternal, A_Indirection) —
 	// whatever the selection resolved to (M0146-0047b).
 	if fs, ok := t.Expr.(*parser.FieldSelect); ok {
-		return strings.ToLower(fs.Field), exprType(e)
+		return fs.Field, exprType(e)
 	}
 	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
 		return "exists", exprType(e)
@@ -17754,10 +17759,10 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// (derivedpullup.go, M0146-0028): `y.s_store_name1` reads the body's
 	// `s_store_name`, and the output is still `s_store_name1`.
 	if w, ok := t.Expr.(*parser.ColumnRef); ok && w.Column != "" && w.Column != "*" {
-		if r, ok := e.(*ColumnRef); ok && !strings.EqualFold(r.Name, w.Column) {
+		if r, ok := e.(*ColumnRef); ok && r.Name != w.Column {
 			return w.Column, r.Type
 		}
-		if r, ok := e.(*OuterColumnRef); ok && !strings.EqualFold(r.Name, w.Column) {
+		if r, ok := e.(*OuterColumnRef); ok && r.Name != w.Column {
 			return w.Column, r.Type
 		}
 		// A bare column that resolved to an expression — an expression
@@ -18263,7 +18268,7 @@ func (ctx *resolveContext) explicitColumnCollationName(cr *ColumnRef) string {
 			continue
 		}
 		for _, c := range b.relation().Columns {
-			if strings.EqualFold(c.Name, cr.Name) {
+			if c.Name == cr.Name {
 				return c.Collation
 			}
 		}
@@ -18486,7 +18491,7 @@ func exprType(e Expr) catalog.Type {
 		return catalog.Type{Name: "unknown"}
 	case *RowExpr:
 		if x.RowTypeName != "" {
-			return catalog.Type{Name: x.RowTypeName}
+			return catalog.Type{Name: x.RowTypeName, RowTypeOID: x.RowTypeOID}
 		}
 		return catalog.Type{Name: "record"} // PG: ROW(...) is an anonymous record (M0146-0053)
 	case *MergeActionExpr:
@@ -19113,7 +19118,7 @@ func exprType(e Expr) catalog.Type {
 				// `c[1]` over an `interval[]` column reported text — which is what
 				// made the subscript's Datum text too. M0119-0006.
 				if arrT.IsArray && arrT.Name != "" {
-					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...)}
+					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...), RowTypeOID: arrT.RowTypeOID}
 				}
 				if strings.HasSuffix(arrT.Name, "[]") {
 					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}
@@ -21285,7 +21290,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		// binding, so we return not-found. M0097-0042.
 		if x.Table == "" && x.Schema == "" {
 			for i, col := range ctx.schema {
-				if strings.EqualFold(col.Name, x.Column) {
+				if col.Name == x.Column {
 					if level == 0 {
 						return &ColumnRef{pos: x.Pos(), Index: i, Name: col.Name, Type: col.Type}, true, nil
 					}
@@ -21306,7 +21311,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if b.qualifiedOnly {
 				// Pseudo-tables (e.g. ON CONFLICT's `excluded`) reach name
 				// resolution only via their alias.
-				if b.alias != "" && strings.EqualFold(x.Table, b.alias) &&
+				if b.alias != "" && x.Table == b.alias &&
 					(x.Schema == "" || b.table.InSchema(x.Schema)) {
 					matches = append(matches, b)
 				}
@@ -21318,7 +21323,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			// Defer the error so that a qualifiedOnly binding (e.g. the ON
 			// CONFLICT `excluded` pseudo-table) can still match first.
 			if b.blockOriginalName && b.alias != "" &&
-				strings.EqualFold(x.Table, b.table.Name) {
+				x.Table == b.table.Name {
 				deferredBlockErr = &PlanError{
 					Pos: x.Pos(),
 					// 42P01, not 42712: upstream raises this from
@@ -21352,7 +21357,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		}
 		if u, at := usingAliasOf(ctx, x.Table, x.Schema); u != nil && len(matches) == 0 {
 			for i, c := range u.table.Columns {
-				if strings.EqualFold(c.Name, x.Column) {
+				if c.Name == x.Column {
 					return shiftMergedColumn(u.cols[i], at, level), true, nil
 				}
 			}
@@ -21384,7 +21389,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			}
 		}
 		for i, c := range b.table.Columns {
-			if strings.EqualFold(c.Name, x.Column) {
+			if c.Name == x.Column {
 				if slices.ContainsFunc(b.table.Columns[i+1:], func(o catalog.Column) bool { return o.Name == c.Name }) {
 					return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 				}
@@ -21400,15 +21405,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		if e, err := b.viewColumnNamed(x.Column, ctx, level); e != nil || err != nil {
 			return e, e != nil, err
 		}
-		// `<rel>.tableoid` system-column resolution. M0100-0005y.
-		if strings.EqualFold(x.Column, "tableoid") && bindingIsRelation(b) {
-			return resolveTableoidForBinding(b, level, x.Pos()), true, nil
-		}
-		// `<rel>.ctid` system-column resolution. M0097-0038; only a
-		// relation has one, read from its ctid column when the scan
-		// carries it (M0146-0238).
-		if strings.EqualFold(x.Column, "ctid") && bindingIsRelation(b) {
-			return resolveCtidForBinding(b, level, x.Pos()), true, nil
+		if _, is := catalog.SystemColumnType(x.Column); is && bindingIsRelation(b) {
+			e, err := resolveSystemColumn(x.Column, b, level, x.Pos())
+			return e, err == nil, err
 		}
 		// The qualifier matched a binding at this level but the
 		// column didn't — that's a hard error (no point walking
@@ -21437,14 +21436,14 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		}
 		for i, c := range b.table.Columns {
 
-			if !strings.EqualFold(c.Name, x.Column) {
+			if c.Name != x.Column {
 				continue
 			}
 			// Skip USING-hidden columns: the other side's column is the
 			// canonical one. M0097-0003.
 			hidden := false
 			for _, uh := range b.usingHidden {
-				if strings.EqualFold(uh, c.Name) {
+				if uh == c.Name {
 					hidden = true
 					break
 				}
@@ -21486,11 +21485,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		}
 		found = refs[0]
 	}
-	// Unqualified `tableoid` system-column resolution. PG raises
-	// "column reference is ambiguous" when more than one binding
-	// could supply it; for a single-binding scope it resolves to
-	// that binding's `tableoid`. M0100-0005y.
-	if found == nil && strings.EqualFold(x.Column, "tableoid") {
+	// An unqualified system column is ambiguous if more than one relation could
+	// supply it.
+	if _, is := catalog.SystemColumnType(x.Column); found == nil && is {
 		var matchB *rangeBinding
 		for i := range ctx.bindings {
 			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
@@ -21502,23 +21499,8 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			matchB = &ctx.bindings[i]
 		}
 		if matchB != nil {
-			return resolveTableoidForBinding(*matchB, level, x.Pos()), true, nil
-		}
-	}
-	// Unqualified `ctid` system-column resolution. M0097-0038.
-	if found == nil && strings.EqualFold(x.Column, "ctid") {
-		var matchB *rangeBinding
-		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
-				continue
-			}
-			if matchB != nil {
-				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
-			}
-			matchB = &ctx.bindings[i]
-		}
-		if matchB != nil {
-			return resolveCtidForBinding(*matchB, level, x.Pos()), true, nil
+			e, err := resolveSystemColumn(x.Column, *matchB, level, x.Pos())
+			return e, err == nil, err
 		}
 	}
 	if found != nil {
@@ -21549,7 +21531,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 			}
 			name = b.table.Name
 		}
-		if !strings.EqualFold(x.Column, name) {
+		if x.Column != name {
 			continue
 		}
 		row, err := b.wholeRow(x.Pos(), ctx, level)
@@ -21623,10 +21605,10 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			if schema != "" && !b.table.InSchema(schema) {
 				continue
 			}
-			if strings.EqualFold(b.alias, b.table.Name) {
+			if b.alias == b.table.Name {
 				continue
 			}
-			if strings.EqualFold(table, b.table.Name) {
+			if table == b.table.Name {
 				return &PlanError{
 					Pos:     pos,
 					Code:    "42P01",
@@ -21655,9 +21637,9 @@ func bindingMatchesRelation(b rangeBinding, table, schema string) bool {
 	// inner same-named relation aliased as `te`, breaking the correlation.
 	// DU-002 slice 89.
 	if b.alias != "" {
-		return strings.EqualFold(table, b.alias)
+		return table == b.alias
 	}
-	return strings.EqualFold(table, b.table.Name)
+	return table == b.table.Name
 }
 
 // tryPromoteIndexOnlyScan examines a freshly-built Project node and promotes
@@ -22399,9 +22381,9 @@ func suggestColumnHint(cols []catalog.Column, qualifier, want string) string {
 	if len(want) < 2 {
 		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
 	}
-	wl := strings.ToLower(want)
+	wl := want
 	for _, c := range cols {
-		cl := strings.ToLower(c.Name)
+		cl := c.Name
 		if cl == wl {
 			return "" // exact match means we shouldn't be here
 		}

@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -191,6 +192,16 @@ func (x *ownXact) chain(ctx *executor.Context, rollback bool) error {
 	}
 	x.sess.BeginImplicitTransaction(false)
 	return x.beginNext(ctx)
+}
+
+// betweenRelations is Context.CommitBetweenRelations for a statement sent by
+// the client, not by a function.
+func (x *ownXact) betweenRelations(stmt parser.Stmt) func(*executor.Context) error {
+	switch stmt.(type) {
+	case *parser.VacuumStmt, *parser.AnalyzeStmt:
+		return func(ctx *executor.Context) error { return x.chain(ctx, false) }
+	}
+	return nil
 }
 
 // finish is what commit and abort share once the transaction's fate is known.

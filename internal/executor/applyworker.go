@@ -675,7 +675,7 @@ func remoteUpdatedColumns(cols []catalog.Column, unchanged, missing []bool) map[
 		if (i < len(unchanged) && unchanged[i]) || (i < len(missing) && missing[i]) {
 			continue
 		}
-		out[strings.ToLower(c.Name)] = true
+		out[c.Name] = true
 	}
 	return out
 }
@@ -1551,7 +1551,7 @@ func BinaryInputUnavailable(cat catalog.Catalog, cols []catalog.Column, dbOid ui
 			continue
 		}
 		ct := im.LookupCompositeType(c.Type.Name, dbOid)
-		if ct == nil || len(ct.Fields) > 0 || ct.ReceiveFunc != "" {
+		if ct == nil || ct.Base == nil || ct.Base.Receive != 0 {
 			continue
 		}
 		name := ct.Name

@@ -330,7 +330,7 @@ func cloneAndValidateAttachPartitionFKs(ctx *Context, parentTbl, childTbl *catal
 		// partition (idempotent: skip if a same-named FK is already present).
 		already := false
 		for _, existing := range childTbl.ForeignKeys {
-			if strings.EqualFold(existing.Name, clone.Name) {
+			if existing.Name == clone.Name {
 				already = true
 				break
 			}
@@ -469,7 +469,7 @@ func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
 		}
 	}
 	for _, name := range cols {
-		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
+		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return c.Name == name })
 		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref, int16(ref.Columns[i].Ordinal+1)), want) {
 			return permissionDeniedFor("table", ref.Name)
 		}
@@ -553,7 +553,7 @@ func checkFKColumnTypeCompatibility(ctx *Context, childTbl *catalog.Table, fk ca
 	// Find the referenced column type.
 	referencedTypeName := ""
 	for _, col := range refTbl.Columns {
-		if strings.EqualFold(col.Name, refColName) {
+		if col.Name == refColName {
 			referencedTypeName = col.Type.Name
 			break
 		}
@@ -892,7 +892,7 @@ func scanRefTableForDetachedPartitionMatch(ctx *Context, im *catalog.InMemory, f
 	for i, rc := range refCols {
 		parentIdx[i] = -1
 		for j, col := range parentTbl.Columns {
-			if strings.EqualFold(col.Name, rc) {
+			if col.Name == rc {
 				parentIdx[i] = j
 				break
 			}
@@ -977,7 +977,7 @@ func findFKCoveringUniqueIndex(ctx *Context, tbl *catalog.Table, colNames []stri
 		for _, c := range colNames {
 			found := false
 			for _, ic := range idx.Columns {
-				if ic != "" && strings.EqualFold(ic, c) {
+				if ic != "" && ic == c {
 					found = true
 					break
 				}
@@ -1012,7 +1012,7 @@ func fkProbeKeyForIndex(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	matched := 0
 	for i, name := range colNames {
 		for j := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[j].Name, name) {
+			if tbl.Columns[j].Name == name {
 				row[j] = vals[i]
 				matched++
 				break
@@ -1305,7 +1305,7 @@ func fkColValues(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, f
 	allNull = true
 	for i, name := range fkCols {
 		for j, c := range cols {
-			if strings.EqualFold(c.Name, name) {
+			if c.Name == name {
 				if j < len(row) {
 					if vals[i], err = DetoastAttr(ctx, rel, c, row[j]); err != nil {
 						return nil, false, err
@@ -1335,7 +1335,7 @@ func fkColumnIndexes(cols []catalog.Column, fkCols []string) []int {
 	for i, name := range fkCols {
 		idx[i] = -1
 		for j, c := range cols {
-			if strings.EqualFold(c.Name, name) {
+			if c.Name == name {
 				idx[i] = j
 				break
 			}
@@ -1627,7 +1627,7 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 // domain NOT NULL/CHECK constraints against a fully-materialized row before it
 // is written by an UPDATE (or upsert DO UPDATE). insertOp.Next already runs
 // this same trio inline for INSERT; UPDATE's several write paths
-// (updateOp.Next, updateViaIndex, updateRow) previously ran none of them,
+// previously ran none of them,
 // silently allowing NULLs into NOT NULL columns and values violating
 // CHECK/domain constraints on UPDATE. M0122-0005 follow-up (deferral ledger
 // 2026-07-06 "UPDATE enforces no table-level NOT NULL/CHECK constraints").

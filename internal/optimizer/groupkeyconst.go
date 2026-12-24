@@ -246,10 +246,10 @@ func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt) bool {
 			continue
 		}
 		wc, ok := side.(*parser.ColumnRef)
-		if !ok || !strings.EqualFold(wc.Column, oc.Column) {
+		if !ok || wc.Column != oc.Column {
 			continue
 		}
-		if wc.Table == "" || oc.Table == "" || strings.EqualFold(wc.Table, oc.Table) {
+		if wc.Table == "" || oc.Table == "" || wc.Table == oc.Table {
 			return true
 		}
 	}

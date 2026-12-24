@@ -242,15 +242,14 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		if len(t.Args) > 0 {
 			n := int(t.Args[0])
 			if utf8.RuneCountInString(s) > n {
-				// varchar_input removes excess trailing spaces only when the
-				// assignment value exceeds typmod. In-range trailing spaces are
-				// data and must survive COPY/INSERT/UPDATE unchanged.
-				stripped := bcTrimRight(s)
-				if utf8.RuneCountInString(stripped) > n {
+				// varchar_input cuts the value at n characters if only spaces
+				// follow; the spaces before that are data.
+				cut := len(string([]rune(s)[:n]))
+				if strings.Trim(s[cut:], " ") != "" {
 					return "", &ExecError{Code: "22001",
 						Message: fmt.Sprintf("value too long for type character varying(%d)", n)}
 				}
-				s = stripped
+				s = s[:cut]
 			}
 		}
 	} else if tname == "char" || tname == "bpchar" || tname == "character" {
@@ -2059,6 +2058,9 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// for why the two forms are exactly, not heuristically, disjoint.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
+			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
+				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			}
 			return Datum{}, 0, err
 		}
 		// Decode the NumericData body straight into the mantissa+scale the
@@ -2291,6 +2293,9 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// types.  M0097-0046.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
+			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
+				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			}
 			return Datum{}, 0, fmt.Errorf("decode %q as varlena: %w", t.Name, err)
 		}
 		switch tname {

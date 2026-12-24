@@ -1,0 +1,27 @@
+f1|b|3
+f1|a|-1
+f1|b|3
+l1|a|-1
+10
+10
+10
+0
+0
+1
+1
+--
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+ERROR:  column "nosuch" of relation "f1" does not exist
+ERROR:  column "a" of relation "f1" appears more than once
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: TRUNCATE public.nosuch CONTINUE IDENTITY RESTRICT
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: TRUNCATE public.nosuch CONTINUE IDENTITY RESTRICT
+NOTICE:  BEFORE f1
+NOTICE:  AFTER f1
+NOTICE:  BEFORE f1
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: TRUNCATE public.r1, public.nosuch CONTINUE IDENTITY RESTRICT

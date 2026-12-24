@@ -3,7 +3,6 @@ package analyzer
 import (
 	"fmt"
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -37,7 +36,7 @@ func (r scopeRel) isEntryFor(schema, table string) bool {
 	if schema != "" && !r.table.InSchema(schema) {
 		return false
 	}
-	return strings.EqualFold(table, r.table.Name) || schema == "" && strings.EqualFold(table, r.refname())
+	return table == r.table.Name || schema == "" && table == r.refname()
 }
 
 // lateralRefError is check_lateral_ref_ok (parse_relation.c).

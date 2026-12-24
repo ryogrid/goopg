@@ -3,7 +3,6 @@ package executor
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -107,7 +106,7 @@ type foreignModify struct {
 	ctx     *Context
 	state   ForeignModifyState
 	input   *ForeignInput
-	give    func(oldRow, stored Row) error // for a member of a foreignTree
+	give    func(oldRow, stored Row) error // for a member of a changeTree
 	updCols map[string]bool
 
 	processed int64
@@ -442,7 +441,7 @@ func (o *foreignInsertOp) flush() error {
 }
 
 // foreignChangeOp is UPDATE and DELETE on a foreign table, or on a member of a
-// foreignTree, which then has the subplan.
+// changeTree, which then has the subplan.
 type foreignChangeOp struct{ foreignModify }
 
 func (o *foreignChangeOp) Open(ctx *Context) error {
@@ -456,7 +455,7 @@ func (o *foreignChangeOp) Open(ctx *Context) error {
 func (o *foreignChangeOp) setUpdatedColumns() {
 	o.updCols = map[string]bool{}
 	for _, i := range o.target.UpdatedColumns {
-		o.updCols[strings.ToLower(o.target.Table.Columns[i].Name)] = true
+		o.updCols[o.target.Table.Columns[i].Name] = true
 	}
 }
 

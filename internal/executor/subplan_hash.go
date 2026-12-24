@@ -219,7 +219,7 @@ func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catal
 	// normalisation stays correct for every outer row.
 	inBP := len(x.Plan.Output()) > 0 && bpcharCatalogType(x.Plan.Output()[0].Type)
 	opBP := declaredBpcharTypmod(x.Operand) > 0
-	opTrim := opBP || (isBareStringLit(x.Operand) && inBP)
+	opTrim := opBP || (isUnknownOperand(x.Operand) && inBP)
 	// Same enclosing-row extension as the slice it is derived from
 	// (scopedSublinkKey, M0146-0079).
 	key := ctx.scopedSublinkKey(ctx.subPlanStat(x), x.Plan, nonCorrelatedCacheKey(x)) + subPlanHashKeySuffix

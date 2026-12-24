@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -35,10 +34,10 @@ func newPushQualItem(rv parser.RangeVar, chain, pos int, nullable bool, cat cata
 	case rv.TableFunc != nil || rv.Name == "":
 	default:
 		if rv.Schema == "" {
-			if e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; e != nil {
+			if e := plannedCTEsOf(cat)[rv.Name]; e != nil {
 				x.names = map[string]int{}
 				for _, c := range e.schema {
-					x.names[strings.ToLower(c.Name)]++
+					x.names[c.Name]++
 				}
 				x.namesOK = true
 				break
@@ -48,7 +47,7 @@ func newPushQualItem(rv parser.RangeVar, chain, pos int, nullable bool, cat cata
 			if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok && tbl != nil {
 				x.names = map[string]int{}
 				for _, c := range tbl.Columns {
-					x.names[strings.ToLower(c.Name)]++
+					x.names[c.Name]++
 				}
 				x.namesOK = true
 			}
@@ -73,18 +72,18 @@ func targetOutputNames(b *parser.SelectStmt) (map[string]int, bool) {
 
 func targetOutputName(t parser.ResTarget) (string, bool) {
 	if t.Alias != "" {
-		return strings.ToLower(t.Alias), true
+		return t.Alias, true
 	}
 	switch e := t.Expr.(type) {
 	case *parser.ColumnRef:
 		if e.Column == "" || e.Column == "*" {
 			return "", false
 		}
-		return strings.ToLower(e.Column), true
+		return e.Column, true
 	case *parser.StarExpr:
 		return "", false
 	case *parser.FuncCall:
-		return strings.ToLower(e.Name.Name), true
+		return e.Name.Name, true
 	}
 	return "?column?", true
 }
@@ -94,11 +93,11 @@ func resolvePushQualColumn(cr *parser.ColumnRef, items []*pushQualItem) (int, bo
 	if cr == nil || cr.Schema != "" || cr.Column == "" || cr.Column == "*" {
 		return 0, false
 	}
-	name := strings.ToLower(cr.Column)
+	name := cr.Column
 	found := -1
 	for i, x := range items {
 		if cr.Table != "" {
-			if !strings.EqualFold(x.alias, cr.Table) {
+			if x.alias != cr.Table {
 				continue
 			}
 			if found >= 0 || !x.namesOK || x.names[name] != 1 {

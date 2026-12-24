@@ -343,7 +343,7 @@ func keyMatchesTableColumn(cat catalog.Catalog, tbl *catalog.Table, key Expr, na
 			return false
 		}
 		for i, c := range tbl.Columns {
-			if strings.EqualFold(c.Name, name) {
+			if c.Name == name {
 				return cr.Index == i
 			}
 		}
@@ -513,7 +513,7 @@ func orderedMemberScan(cat catalog.Catalog, cp costParams, seq *SeqScan, idx *ca
 		}
 		found := false
 		for _, ic := range idx.Columns {
-			if strings.EqualFold(ic, c.Name) {
+			if ic == c.Name {
 				found = true
 				break
 			}

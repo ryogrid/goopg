@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -166,7 +165,7 @@ func relNarrowedColumns(rel *RelOptInfo) ([]keptColumn, bool) {
 			// Coordinate conversion, not an aside: neededKeepSet matches column
 			// names case-SENSITIVELY, while ColVarBytes is lowercase-keyed
 			// (tableColVarBytes).
-			w, found := colVar[strings.ToLower(col.Name)]
+			w, found := colVar[col.Name]
 			if !found {
 				// Unattributed column — decline the whole rel rather than
 				// contribute a silent zero.
@@ -176,7 +175,7 @@ func relNarrowedColumns(rel *RelOptInfo) ([]keptColumn, bool) {
 			// comment above.
 			kc.varBytes = w
 		}
-		if aw := colVar[strings.ToLower(col.Name)]; aw > 0 {
+		if aw := colVar[col.Name]; aw > 0 {
 			kc.width = int(aw)
 		} else if w, ok := derivedLeafColumnWidth(rel.baseLeaf, i); ok {
 			kc.width = w

@@ -33,7 +33,7 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 	}
 	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
 		l, r := comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
-			declaredBpcharTypmod(leftElems[i]), 0, isBareStringLit(leftElems[i]), false)
+			declaredBpcharTypmod(leftElems[i]), 0, isUnknownOperand(leftElems[i]), false)
 		if t, ok := keyImageType(leftElems[i], nil); ok {
 			l, r = keyImage(ctx, t, l), keyImage(ctx, t, r)
 		}

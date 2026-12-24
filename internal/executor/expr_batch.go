@@ -173,7 +173,7 @@ func evalFilterBatch(pred optimizer.Expr, slots []*MaterializedSlot, ctx *Contex
 	//   - a pg_lsn-shaped value takes the pg_lsn comparison.
 	// Rows with no string operand keep the batch result.
 	lbp, rbp := declaredBpcharTypmod(b.Left), declaredBpcharTypmod(b.Right)
-	lLit, rLit := isBareStringLit(b.Left), isBareStringLit(b.Right)
+	lLit, rLit := isUnknownOperand(b.Left), isUnknownOperand(b.Right)
 	bpchar := lbp > 0 || rbp > 0
 	bothChar := exprIsCharacterString(b.Left) && exprIsCharacterString(b.Right)
 	for i, slot := range slots {

@@ -98,7 +98,7 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 // prints and the expression's value for row (nullText when it is NULL or
 // cannot be evaluated). It does not depend on the key storage format.
 func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullText string) (string, string) {
-	name := prettyIndexColumn(displayNames(ctx, catalog.BuildIndexDefColumn(idx, k+1)))
+	name := prettyIndexColumn(displayOperators(ctx, catalog.BuildIndexDefColumn(idx, k+1)))
 	if k >= len(idx.ColExprs) || idx.ColExprs[k] == nil || idx.Table == nil {
 		return name, nullText
 	}

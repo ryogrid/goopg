@@ -46,7 +46,6 @@ package optimizer
 import (
 	"math"
 	"math/bits"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -275,7 +274,7 @@ func (s *searchCtx) derivedLeafColumnStats(j int, name string) *catalog.ColumnSt
 	}
 	pos := -1
 	for k, c := range leaf.Output() {
-		if strings.EqualFold(c.Name, name) {
+		if c.Name == name {
 			if pos >= 0 {
 				return nil // ambiguous output name
 			}

@@ -3,7 +3,6 @@ package optimizer
 import (
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -96,7 +95,7 @@ func removeOneSelfJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parser.Selec
 		if q == "" {
 			q = rv.Name
 		}
-		items[i].qual = strings.ToLower(q)
+		items[i].qual = q
 		items[i].orig = q
 		quals[items[i].qual]++
 		if rv.Lateral || rv.TableFunc != nil {
@@ -166,10 +165,10 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	var cols []string
 	for _, c := range conjuncts {
 		l, r, ok := columnEquality(c)
-		if !ok || l.Schema != "" || r.Schema != "" || !strings.EqualFold(l.Column, r.Column) {
+		if !ok || l.Schema != "" || r.Schema != "" || l.Column != r.Column {
 			continue
 		}
-		lq, rq := strings.ToLower(l.Table), strings.ToLower(r.Table)
+		lq, rq := l.Table, r.Table
 		if (lq == x.qual && rq == y.qual) || (lq == y.qual && rq == x.qual) {
 			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok {
 				cols = append(cols, col.Name)
@@ -199,7 +198,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	// and no nested FROM may reuse x's qualifier.
 	colNames := map[string]bool{}
 	for _, c := range x.tbl.Columns {
-		colNames[strings.ToLower(c.Name)] = true
+		colNames[c.Name] = true
 	}
 	safe := true
 	fromQuals := 0
@@ -214,7 +213,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 				safe = false
 			}
 			if v.Table == "" {
-				lc := strings.ToLower(v.Column)
+				lc := v.Column
 				if colNames[lc] || lc == x.qual || lc == y.qual {
 					safe = false
 				}
@@ -224,7 +223,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			if q == "" {
 				q = v.Name
 			}
-			if strings.EqualFold(q, x.qual) {
+			if q == x.qual {
 				fromQuals++
 			}
 		}
@@ -353,7 +352,7 @@ func conjunctReadsOnly(c parser.Expr, qual string) bool {
 			}
 			return
 		}
-		if !strings.EqualFold(cr.Table, qual) {
+		if cr.Table != qual {
 			ok = false
 		}
 		n++
@@ -370,7 +369,7 @@ func selfJoinUniqueKeyCovered(cat catalog.Catalog, tbl *catalog.Table, cols []st
 		for _, c := range key {
 			found := false
 			for _, have := range cols {
-				if strings.EqualFold(have, c) {
+				if have == c {
 					found = true
 					break
 				}
@@ -448,11 +447,11 @@ func renameParserQualifier(s *parser.SelectStmt, from, to string) (*parser.Selec
 			cp.Elem().Set(copyV(v.Elem(), depth+1))
 			switch n := cp.Interface().(type) {
 			case *parser.ColumnRef:
-				if strings.EqualFold(n.Table, from) {
+				if n.Table == from {
 					n.Table = to
 				}
 			case *parser.StarExpr:
-				if strings.EqualFold(n.Table, from) {
+				if n.Table == from {
 					n.Table = to
 				}
 			}

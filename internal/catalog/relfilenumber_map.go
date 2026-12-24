@@ -17,7 +17,7 @@ type relfilenumberKey struct{ db, file uint32 }
 
 // noteRelfilenumber records that file number file of database dbOid belongs
 // to relation oid.
-func (s *inMemoryState) noteRelfilenumber(dbOid, file, oid uint32) {
+func (s *catalogCommon) noteRelfilenumber(dbOid, file, oid uint32) {
 	k := relfilenumberKey{dbOid, file}
 	if v, ok := s.relidByFile.Load(k); ok && v.(uint32) == oid {
 		return

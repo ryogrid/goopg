@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -51,7 +50,7 @@ func countCTEReferences(s *parser.SelectStmt, name string) int {
 		case reflect.Struct:
 			if v.CanInterface() {
 				if rv, ok := v.Interface().(parser.RangeVar); ok && rv.Subquery == nil &&
-					rv.Schema == "" && strings.EqualFold(rv.Name, name) {
+					rv.Schema == "" && rv.Name == name {
 					n++
 				}
 			}
@@ -90,7 +89,7 @@ func stampCTEReferenceCounts(s *parser.SelectStmt, cat catalog.Catalog) {
 		return
 	}
 	for _, cte := range s.With.CTEs {
-		if e := plannedCTEsOf(cat)[strings.ToLower(cte.Name)]; e != nil {
+		if e := plannedCTEsOf(cat)[cte.Name]; e != nil {
 			e.astRefs = countCTEReferences(s, cte.Name)
 		}
 	}
@@ -108,7 +107,7 @@ func cteAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr,
 		rv.TableFunc != nil || rv.TableSample != nil || len(rv.Columns) > 0 || len(it.Joins) > 0 {
 		return it, nil, false
 	}
-	e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]
+	e := plannedCTEsOf(cat)[rv.Name]
 	singleRef := e != nil && e.astRefs == 1 && e.inlineEligible && e.selectOwned &&
 		e.materialized != "materialized" && !e.volatile && !e.isDML
 	if e == nil || !(singleRef || e.inlinesEachReference()) || e.query == nil ||
@@ -153,11 +152,11 @@ func cteBodyNamesResolveAsDeclared(e *plannedCTE, cat catalog.Catalog) bool {
 	inScope := plannedCTEsOf(cat)
 	ok := true
 	complete := walkParserRangeVarNames(e.query, func(name string) {
-		key := strings.ToLower(name)
+		key := name
 		var declared *plannedCTE
 		if e.declScope != nil {
 			declared = e.declScope[key]
-		} else if key == strings.ToLower(e.name) {
+		} else if key == e.name {
 			ok = false
 			return
 		} else {

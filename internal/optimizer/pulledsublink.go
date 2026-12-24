@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -270,7 +269,7 @@ func keptExistsToAny(ex *ExistsExpr) *InExpr {
 			continue
 		}
 		if col.Index < 0 || col.Index >= len(holderSchema) ||
-			!strings.EqualFold(holderSchema[col.Index].Name, col.Name) {
+			holderSchema[col.Index].Name != col.Name {
 			// An inner side that cannot be named in holder-output
 			// coordinates cannot become a projected column.
 			return nil

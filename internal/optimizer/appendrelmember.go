@@ -63,7 +63,7 @@ func splitAppendMember(member Node) (Node, *appendMember) {
 func (m *appendMember) toMember(e Expr, offset int) (Expr, bool) {
 	return replaceMemberColumns(e, func(c *ColumnRef) (Expr, bool) {
 		at := c.Index - offset
-		if at < 0 || at >= len(m.targets) || c.Name != "" && !strings.EqualFold(m.schema[at].Name, c.Name) {
+		if at < 0 || at >= len(m.targets) || c.Name != "" && m.schema[at].Name != c.Name {
 			return nil, false
 		}
 		return m.column(at)
@@ -281,7 +281,7 @@ func (s *searchCtx) memberNeeded(parent *RelOptInfo, base Node, m *appendMember,
 		if !r {
 			continue
 		}
-		at := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, out[i].Name) })
+		at := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == out[i].Name })
 		if at < 0 {
 			cols = append(cols, catalog.Column{Name: out[i].Name})
 		} else {
