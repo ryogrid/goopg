@@ -474,9 +474,8 @@ func matchBitmapIndexQuals(
 			// An outer-level key must carry the column's own type: the probe
 			// encodes its Datum against the btree byte key uncast.
 			var local Expr
-			if t, isOuter := outerParamKeyType(val); isOuter {
-				ct := tbl.Columns[cr.Index].Type
-				if t.Name != ct.Name || t.IsArray != ct.IsArray {
+			if t, isOuter := runtimeKeyType(val); isOuter {
+				if !sameKeyType(t, tbl.Columns[cr.Index].Type) {
 					continue
 				}
 				// M0146-0012: that same-type probe is exact, so the conjunct
@@ -961,11 +960,14 @@ func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
 	return out
 }
 
-// bitmapConstKey is a bound the bitmap producers take: a literal, or an
+// bitmapConstKey is a bound the bitmap producers take: a literal, an
 // explicitly cast integer literal (`tenthous > 5000::int8`, a Const of the
-// cast's type in PG, M0148-0001c3a6 (i)).
+// cast's type in PG, M0148-0001c3a6 (i)), or the output of an InitPlan.
 func bitmapConstKey(e Expr) bool {
 	if isConstExpr(e) {
+		return true
+	}
+	if _, ok := initPlanKeyType(e); ok {
 		return true
 	}
 	_, ok := integerCastLiteral(e)
