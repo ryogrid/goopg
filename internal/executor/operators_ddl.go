@@ -25266,64 +25266,57 @@ func (o *ddlOp) replaceCompositeFields(cat *catalog.InMemory, ct *catalog.Compos
 }
 
 func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
-	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
+	return o.dropTypes(s.Names, s.IfExists, s.Cascade, false, s.Pos())
+}
+
+// dropTypes is RemoveObjects for DROP TYPE, which drops domains too, and DROP
+// DOMAIN.
+func (o *ddlOp) dropTypes(names []parser.ObjectName, ifExists, cascade, domains bool, pos int) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil // the catalog has no types
 	}
-	for _, name := range s.Names {
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
+	var roots []*dropObject
+	for _, name := range names {
+		if ifExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		n := name.Name
-		// M0148-0001j3: DROP TYPE also drops a domain. RemoveObjects resolves
-		// OBJECT_TYPE through get_object_address_type, which looks the name
-		// up in pg_type with no typtype check (only OBJECT_DOMAIN insists on
-		// TYPTYPE_DOMAIN), so `DROP TYPE vc4` removes domain vc4 exactly as
-		// DROP DOMAIN would — the same dependents and the same deletion.
-		if d, ok := cat.LookupDomain(n, o.ctx.CurrentDatabaseOid); ok {
-			if err := o.dropTypeDependents(strings.ToLower(n), d.OID, d.ArrayOID, s.Cascade, s.Pos()); err != nil {
-				return err
-			}
-			o.dropDomainObject(cat, d)
-			continue
+		t, ok := d.typeToDrop(name)
+		switch {
+		case !ok && ifExists:
+			o.ctx.AddNotice(fmt.Sprintf("type \"%s\" does not exist, skipping", name.String()))
+		case !ok:
+			return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type \"%s\" does not exist", name.String())}
+		case domains && t.domain == nil:
+			return &ExecError{Code: "42809", Pos: pos, Message: fmt.Sprintf("\"%s\" is not a domain", name.String())}
+		case !slices.ContainsFunc(roots, func(r *dropObject) bool { return r.oid == t.oid }):
+			roots = append(roots, d.dropTypeObject(o, t))
 		}
-		// M0148-0001j1: the functions and aggregates that depend on the
-		// type (dependency.c findDependentObjects): 2BP01 under RESTRICT,
-		// reported and dropped first under CASCADE.
-		var depOID, depArrayOID uint32
-		// A pg_temp-qualified name means the session's temp enum only; it
-		// never falls through to a permanent enum of the same name.
-		// M0095-0004i1.
-		enumOK := !isTempSchemaName(name.Schema) || cat.HasCallerTempEnum(n, o.ctx.CurrentDatabaseOid)
-		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK {
-			depOID, depArrayOID = et.OID, et.ArrayOID
-		} else if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil {
-			depOID, depArrayOID = ct.OID, ct.ArrayOID
-		} else if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok {
-			depOID, depArrayOID = rt.OID, rt.ArrayOID
-		}
-		if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil && depOID == ct.OID {
-			if err := o.dropBaseType(ct, s.Cascade); err != nil {
-				return err
-			}
-			continue
-		}
-		if depOID != 0 {
-			if err := o.dropTypeDependents(strings.ToLower(n), depOID, depArrayOID, s.Cascade, s.Pos()); err != nil {
-				return err
-			}
-		}
-		if o.dropTypeByName(cat, n, enumOK) {
-			continue
-		}
-		// Neither enum, composite, nor range — report error or IF EXISTS notice.
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", n))
-			continue
-		}
-		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", n)}
 	}
-	return nil
+	behavior := parser.DropDefault
+	if cascade {
+		behavior = parser.DropCascade
+	}
+	return o.performDeletions(roots, behavior)
+}
+
+// typeToDrop is a type that is not the row type of a table.
+func (d *foreignDDL) typeToDrop(name parser.ObjectName) (userType, bool) {
+	db := d.ctx.CurrentDatabaseOid
+	if m, ok := d.im.LookupDomain(qualifiedTypeName(name), db); ok {
+		return domainType(m), true
+	}
+	// pg_temp means a temporary enum of the session only.
+	if e, ok := d.im.LookupEnum(name.Name, db); ok && (!isTempSchemaName(name.Schema) || d.im.HasCallerTempEnum(name.Name, db)) {
+		return userType{oid: e.OID, arrayOID: e.ArrayOID, namespace: e.NamespaceOID, name: e.Name}, true
+	}
+	if c := d.im.LookupCompositeType(name.Name, db); c != nil {
+		return userType{oid: c.OID, arrayOID: c.ArrayOID, namespace: c.NamespaceOID, name: c.Name, base: c.Base}, true
+	}
+	if r, ok := d.im.LookupRangeType(name.Name, db); ok {
+		return userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name}, true
+	}
+	return userType{}, false
 }
 
 // dropTypeByName drops the enum, composite, base or range type, whose
@@ -26184,33 +26177,7 @@ func domainInValuesCoerced(vals []string, castType string) string {
 }
 
 func (o *ddlOp) execDropDomain(s *parser.DropDomainStmt) error {
-	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	for _, name := range s.Names {
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
-			continue
-		}
-		// M0148-0001j2: a domain's dependents are found the way DROP TYPE
-		// finds them (findDependentObjects): columns of the domain (the
-		// COLUMN is dropped under CASCADE, not its table), composite
-		// attributes, domains over it, functions. RESTRICT is 2BP01.
-		if d, ok := cat.LookupDomain(qualifiedTypeName(name), o.ctx.CurrentDatabaseOid); ok {
-			if err := o.dropTypeDependents(strings.ToLower(name.Name), d.OID, d.ArrayOID, s.Cascade, s.Pos()); err != nil {
-				return err
-			}
-			o.dropDomainObject(cat, d)
-			continue
-		}
-		err := fmt.Errorf("type %q does not exist", name.Name)
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", name.Name))
-			continue
-		}
-		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
-	}
-	return nil
+	return o.dropTypes(s.Names, s.IfExists, s.Cascade, true, s.Pos())
 }
 
 // execLockTable handles LOCK [TABLE] rel [, ...] [IN mode MODE] [NOWAIT].
