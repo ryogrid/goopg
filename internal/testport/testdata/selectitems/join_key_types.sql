@@ -1,0 +1,26 @@
+-- A join key is checked once, also one of an enum, an oid or a float.
+create type en as enum ('b', 'a', 'c');
+create table e1 (c en, f float8, o oid, i interval);
+create table e2 (c en, f float8, o oid, i interval);
+insert into e1 values ('a', 0, 1, '1 day'), ('b', 'nan', 4294967295, '1 mon'), ('c', 1, 3, '1 s'), (null, null, null, null);
+insert into e2 values ('c', '-0', 4294967295, '24:00'), ('a', 'nan', 1, '30 days'), ('b', 1, 7, '2 s');
+set enable_hashjoin = off;
+set enable_nestloop = off;
+explain (costs off) select * from e1 left join e2 on e1.c = e2.c;
+explain (costs off) select * from e1 full join e2 on e1.c = e2.c and e1.o = e2.o;
+explain (costs off) select * from e1 left join e2 on e1.f = e2.f;
+select * from e1 join e2 using (c) order by 1;
+select e1.f, e2.f from e1 join e2 using (f) order by 1;
+select e1.o, e2.o from e1 join e2 using (o) order by 1;
+select e1.i, e2.i from e1 join e2 using (i) order by 1;
+select e1.c, e2.c from e1 full join e2 on e1.c = e2.c and e1.o = e2.o order by 1, 2;
+set enable_hashjoin = on;
+set enable_mergejoin = off;
+explain (costs off) select * from e1 left join e2 on e1.f = e2.f and e1.o = e2.o;
+explain (costs off) select * from e1 left join e2 on e1.o = e2.o and e1.c = e2.c;
+select * from e1 join e2 using (c) order by 1;
+select e1.f, e2.f from e1 join e2 using (f) order by 1;
+select e1.o, e2.o from e1 join e2 using (o) order by 1;
+select e1.i, e2.i from e1 join e2 using (i) order by 1;
+insert into e1 (o) values (1::int8), (-1), (5::int2);
+select o from e1 order by 1;
