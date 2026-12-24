@@ -527,11 +527,11 @@ func NewRowExpr(pos int, elems []Expr) *RowExpr { return &RowExpr{pos: pos, Elem
 
 // SetPartitionOfHashBound applies a HASH partition bound
 // (`FOR VALUES WITH (modulus m, remainder r)`) to an already-built clause.
-func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool) {
+func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool, pos int) {
 	if !isHash {
 		return
 	}
-	c.Modulus, c.Remainder, c.IsHash = modulus, remainder, true
+	c.Modulus, c.Remainder, c.IsHash, c.pos = modulus, remainder, true, pos
 }
 
 // NewSetConstraintsStmt builds `SET CONSTRAINTS { ALL | name [, ...] }

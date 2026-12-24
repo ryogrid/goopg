@@ -212,6 +212,11 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 		return &ExecError{Code: "42809", Message: fmt.Sprintf(msg, parent.Name)}
 	}
 	for _, c := range child.Columns {
+		if !c.Dropped && c.IdentityColumn {
+			return &ExecError{Code: "55000",
+				Message: fmt.Sprintf("table \"%s\" being attached contains an identity column \"%s\"", child.Name, c.Name),
+				Detail:  "The new partition may not contain an identity column."}
+		}
 		if !c.Dropped && !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return !p.Dropped && p.Name == c.Name }) {
 			return &ExecError{Code: "42804",
 				Message: fmt.Sprintf("table \"%s\" contains column \"%s\" not found in parent \"%s\"", child.Name, c.Name, parent.Name),

@@ -9911,8 +9911,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			childTbl, ok := lookupTableOnSearchPath(o.ctx, poc.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
 				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
-				return &ExecError{Code: "42P01", Pos: act.Pos(),
-					Message: fmt.Sprintf("relation %q does not exist", poc.Parent.Name)}
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", poc.Parent.Name)}
 			}
 			kind := "table"
 			if childTbl.ForeignServerName != "" {
@@ -9984,6 +9983,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// the deferred-to-commit one below — because PG raises these
 			// errors synchronously from ATExecAttachPartition, not at
 			// commit. M0134-0005q.
+			undoColumnsAndConstraints(o.ctx, childTbl)
+			if err := mergeChecksOnAttach(tbl, childTbl, true); err != nil {
+				return err
+			}
 			if err := mergeNotNullOnAttach(tbl, childTbl, true); err != nil {
 				// PG raises these from MergeConstraintsIntoExisting
 				// (tablecmds.c:17638-17817) with no errposition(), so no
@@ -10004,6 +10007,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if poc.Default {
 				childTbl.PartitionParentOID = tbl.OID
 				childTbl.PartitionBounds = []catalog.PartitionBound{pb}
+				markAttachedColumnsInherited(tbl, childTbl)
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
 				}
@@ -10274,6 +10278,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// RemoveInheritance (tablecmds.c:17950-18144), twin of
 				// mergeNotNullOnAttach. M0134-0005q.
 				unmergeNotNullOnDetach(tbl, childTbl)
+				unmergeChecksOnDetach(tbl, childTbl)
+				if err := o.dropPartitionIdentity(childTbl); err != nil {
+					return err
+				}
 				// The partition link is cleared BEFORE the re-sync, so the
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
@@ -10341,6 +10349,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// Un-absorb the child's NOT NULL constraints — twin of the
 				// concurrent-detach phase-2 branch above. M0134-0005q.
 				unmergeNotNullOnDetach(tbl, childTbl)
+				unmergeChecksOnDetach(tbl, childTbl)
+				if err := o.dropPartitionIdentity(childTbl); err != nil {
+					return err
+				}
 				// The partition link is cleared BEFORE the re-sync, so the
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
@@ -15646,14 +15658,16 @@ func (o *ddlOp) hasInheritanceChildren(tbl *catalog.Table) bool {
 // parent column stay local (they are the child's own); a missing child column
 // is NOT an error here — the 42804 column-validation gap is a separate
 // ledgered item. M0134-0002 C9 residual (S2).
+// A partition also takes over which columns are identity columns.
 func markAttachedColumnsInherited(parent, child *catalog.Table) {
 	for _, pc := range parent.Columns {
 		if pc.Dropped {
 			continue
 		}
 		for i := range child.Columns {
-			if child.Columns[i].Name == pc.Name {
-				child.Columns[i].Inherited = true
+			if c := &child.Columns[i]; c.Name == pc.Name {
+				c.Inherited = true
+				c.IdentityColumn, c.IdentityAlways = pc.IdentityColumn, pc.IdentityAlways
 				break
 			}
 		}
@@ -15691,8 +15705,7 @@ func clearAttachedColumnsInherited(parent, child *catalog.Table) {
 // PARENT's on ALTER TABLE … ATTACH PARTITION and on plain ALTER TABLE …
 // INHERIT, mirroring PG's shared MergeConstraintsIntoExisting
 // (postgres/src/backend/commands/tablecmds.c:17638-17817), restricted to the
-// NOT NULL half (CHECK-constraint merging is a separately ledgered gap,
-// M0134-0005q §24.5). For each PARENT NamedNotNullConstraint with
+// NOT NULL half (mergeChecksOnAttach is the other). For each PARENT NamedNotNullConstraint with
 // !NoInherit, find the CHILD's constraint on the same column (ColName,
 // case-folded — goopg's proxy for PG's attnum match). The constraint keeps
 // its own name; only IsLocal/InhCount are mutated. Callers must run the

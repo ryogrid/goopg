@@ -619,4 +619,8 @@ var fdwUpstreamReasons = map[string]string{
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
 	"traffic":   "the same statements arrive at the shard in another order",
+	"route":      "goopg refuses to move a row to a foreign partition that the UPDATE changes too before it runs the BEFORE DELETE trigger, whose message is missing",
+	"multirange": "goopg has no multirange functions",
+	"transition": "goopg refuses a statement trigger with REFERENCING, so its rows are missing here and later",
+	"context":    "goopg does not name the PL/pgSQL statement in the CONTEXT of this error",
 }

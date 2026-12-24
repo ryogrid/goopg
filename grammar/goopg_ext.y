@@ -119,14 +119,15 @@ part_bound_spec2:
 				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9)}
 			}
 	/* MODULUS / REMAINDER are not kwlist keywords in this build, so they arrive
-	   as plain IDENTs; the action validates the spelling. */
-	| FOR VALUES WITH '(' IDENT ICONST ',' IDENT ICONST ')'
+	   as plain IDENTs; the action validates the spelling. begin_pos is reduced
+	   before a lookahead is read and so gives the token before '('. */
+	| FOR VALUES WITH '(' begin_pos IDENT ICONST ',' IDENT ICONST ')'
 			{
-				m, r := int64($6), int64($9)
-				if !eqFold($5, "modulus") || !eqFold($8, "remainder") {
+				m, r := int64($7), int64($10)
+				if !eqFold($6, "modulus") || !eqFold($9, "remainder") {
 					lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 				}
-				$$ = &partBound{modulus: m, remainder: r, isHash: true}
+				$$ = &partBound{modulus: m, remainder: r, isHash: true, hashPos: $5}
 			}
 	| DEFAULT
 			{
@@ -613,7 +614,7 @@ ct_tail_item:
 				i.partOf = par
 				b := $4.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash = b.modulus, b.remainder, b.isHash
+				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
 				$$ = i
 			}
 	/* `PARTITION OF p ( elements ) bound` — gram.y's OptTypedTableElementList
@@ -628,7 +629,7 @@ ct_tail_item:
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash = b.modulus, b.remainder, b.isHash
+				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
 				i.partOfElems = $5
 				$$ = i
 			}
@@ -1535,7 +1536,7 @@ alter_table_action:
 			{
 				b := $4.(*partBound)
 				a := NewATAttachPartition($<p>3, objectNameFromQn($3), b.from, b.to, b.inVals, b.isDefault)
-				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash)
+				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
 				$$ = a
 			}
 	| DETACH PARTITION qualified_name opt_detach_tail
