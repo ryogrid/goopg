@@ -56,8 +56,12 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	for {
 		added := false
 		path := uint32(0) // the parent of partitions whose ancestors are locked
+		var pruned map[uint32]bool
+		if slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Root != 0 }) {
+			pruned = prunedPartitions(ctx, node)
+		}
 		for _, r := range rels {
-			if held[r.Table.OID] {
+			if held[r.Table.OID] || r.Root != 0 && pruned[r.Table.OID] {
 				continue
 			}
 			mode := lmgr.AccessShareLock
@@ -77,7 +81,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 				return nil, err
 			}
 			if r.Modify != nil {
-				if err := lockTargetMembers(ctx, r.Modify); err != nil {
+				if err := lockTargetMembers(ctx, r.Modify, pruned); err != nil {
 					return nil, err
 				}
 			}

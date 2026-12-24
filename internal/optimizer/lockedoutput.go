@@ -184,6 +184,14 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 			}
 			continue
 		}
+		if rows := distinctRows(leaf); rows != nil {
+			// PostgreSQL has the marks of the relations below.
+			for _, below := range targetLeaves(rows) {
+				tbl, _, _ := heapScanOf(below)
+				add(leafOutput(below, "*"), markedRel{ctid: tbl != nil, copied: tbl == nil})
+			}
+			continue
+		}
 		if p, ok := leaf.(*Project); ok && p.rowCopy {
 			add(leafOutput(leaf, "*"), markedRel{copied: true})
 			continue
@@ -243,6 +251,18 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 		}
 	}
 	return marks, identity
+}
+
+// distinctRows is what the leaf of a plan makes unique: a sublink that became an
+// inner join (create_unique_path). It is nil for a relation of the query.
+func distinctRows(leaf Node) Node {
+	if p, ok := leaf.(*Project); ok && p.rowCopy {
+		leaf = p.Child
+	}
+	if u, ok := PrintedNode(leaf).(*DistinctOn); ok && u.semiJoin {
+		return u.Child
+	}
+	return nil
 }
 
 // RowText is the text of c, the row of a relation, whose name is rel: a member's

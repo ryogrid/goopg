@@ -316,8 +316,10 @@ UPDATE, DELETE and MERGE lock the members that the condition does not exclude an
 the levels above them (`lockTargetMembers`), a routed row its partition and the
 levels above (`lockRoutingPathPartitions`), row marks take RowShareLock, and
 checks of foreign keys RowShareLock on the tables they read (`lockForRICheck`).
-VACUUM relies on it when it cuts off the end of a table. Differences: SELECT does
-not exclude partitions, so it locks (and reads) all; a cascade locks all
+VACUUM relies on it when it cuts off the end of a table. A partition that
+pruning at the start of execution leaves out is not locked (`prunedPartitions`):
+the plan of a prepared statement is generic here from its first execution, where
+PostgreSQL makes custom plans, which do not contain it. Differences: a cascade locks all
 partitions of the referencing table; a child that was taken out of an inheritance
 tree while the statement waited for it is not changed any more.
 
