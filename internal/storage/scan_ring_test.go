@@ -5,7 +5,7 @@ import (
 )
 
 // TestScanRingBasic verifies that AcquirePage returns a readable page,
-// ReleasePage releases the pool lock/pin, and Close is idempotent.
+// ReleasePage releases the pin, and Close is idempotent.
 func TestScanRingBasic(t *testing.T) {
 	dir := t.TempDir()
 	mgr := NewManager(ManagerConfig{DataDir: dir})
@@ -85,6 +85,12 @@ func TestScanRingCacheHitUsesPool(t *testing.T) {
 	}
 	if page == nil {
 		t.Fatal("nil page")
+	}
+	// The page can be changed while the scan is on it.
+	if s := ring.Slot(); s == nil || !s.contentMu.TryLock() {
+		t.Error("the ring holds the content lock of the page")
+	} else {
+		s.Unlock()
 	}
 	ring.ReleasePage()
 
