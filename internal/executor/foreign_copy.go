@@ -106,7 +106,7 @@ func (c *CopyFromExecutor) beginForeignRoute() {
 		return
 	}
 	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, 0, nil); r != nil {
-		r.context, r.hold, r.single = c.copyError, true, r.captures || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
+		r.context, r.hold, r.single = c.copyError, true, r.captures || c.plan.WhereVolatile || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
 		c.route = &foreignCopyRoute{foreignRouter: r, after: &c.after}
 	}
 }

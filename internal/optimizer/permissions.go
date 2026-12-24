@@ -277,7 +277,8 @@ func (c *permCollector) copyTable(s *parser.CopyStmt) {
 	if !ok {
 		return
 	}
-	p := c.add(t)
+	r := c.relation(t, parser.RangeVar{})
+	p := r.perm
 	p.Copy = true
 	list := &p.Selected
 	if s.Direction == parser.CopyFrom {
@@ -286,6 +287,10 @@ func (c *permCollector) copyTable(s *parser.CopyStmt) {
 		p.Select = true
 	}
 	*list = c.targetColumns(t, s.Columns, len(t.Columns))
+	if s.Where != nil {
+		c.walk(s.Where, &permScope{rels: []permRel{r}})
+		p.Select = p.Select || len(p.Selected) > 0
+	}
 }
 
 // with adds the CTEs of w to sc, which is the level that w belongs to.
