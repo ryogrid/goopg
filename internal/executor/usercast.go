@@ -82,7 +82,7 @@ func takesRowByFields(ctx *Context, typ catalog.Type) bool {
 	if typ.IsArray {
 		return false
 	}
-	_, ok := compositeCastTarget(ctx, typ.Name)
+	_, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ))
 	return ok
 }
 

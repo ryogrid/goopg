@@ -1,0 +1,196 @@
+-- The fields of composite types keep their domain, also if another schema has a
+-- domain or a table of the same name.
+create schema a; create schema b;
+CREATE SCHEMA
+CREATE SCHEMA
+create domain a.d as int check (value > 0); create domain b.d as int check (value < 0);
+CREATE DOMAIN
+CREATE DOMAIN
+create domain dn as numeric(6,2); create domain dt as date; create domain da as int[];
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+create type ct as (i a.d, j b.d, k b.d[], n dn, t dt, l da);
+CREATE TYPE
+create table t(c ct);
+CREATE TABLE
+insert into t values (row(1, 1, null, 1, null, null));
+ERROR:  value for domain b.d violates check constraint "d_check"
+insert into t values ('(1,-1,{1},,,)');
+ERROR:  value for domain b.d violates check constraint "d_check"
+LINE 1: insert into t values ('(1,-1,{1},,,)');
+                              ^
+insert into t values ('(-1,-1,,,,)');
+ERROR:  value for domain a.d violates check constraint "d_check"
+LINE 1: insert into t values ('(-1,-1,,,,)');
+                              ^
+insert into t values ('(1,1,,,,)');
+ERROR:  value for domain b.d violates check constraint "d_check"
+LINE 1: insert into t values ('(1,1,,,,)');
+                              ^
+insert into t values (row(1, -1, '{-1,-3}', 2.555, '2020-01-02', '{4,5}'));
+INSERT 0 1
+select abs((c).j), abs((c).k[2]), (c).n * 2, (c).t + 1, (c).l[2], (c).j < -5, (c).n > 10, max((c).n), pg_typeof((c).i), pg_typeof((c).j), pg_typeof((c).k) from t group by c;
+ abs | abs | ?column? |  ?column?  | l | ?column? | ?column? | max  | pg_typeof | pg_typeof | pg_typeof 
+-----+-----+----------+------------+---+----------+----------+------+-----------+-----------+-----------
+   1 |   3 |     5.12 | 2020-01-03 | 5 | f        | f        | 2.56 | a.d       | b.d       | b.d[]
+(1 row)
+
+select u, abs(u) from t, unnest((c).k) u;
+ u  | abs 
+----+-----
+ -1 |   1
+ -3 |   3
+(2 rows)
+
+select x.j + 1, abs(x.j) from t, lateral (select (c).*) x;
+ ?column? | abs 
+----------+-----
+        0 |   1
+(1 row)
+
+update t set c.j = 1;
+ERROR:  value for domain b.d violates check constraint "d_check"
+update t set c.j = -5 returning c;
+                    c                     
+------------------------------------------
+ (1,-5,"{-1,-3}",2.56,2020-01-02,"{4,5}")
+(1 row)
+
+UPDATE 1
+do $$ declare r ct; begin r.j := -1; r.i := 3; r.n := 1.239; raise notice '%', r; end $$;
+NOTICE:  (3,-1,,1.24,,)
+DO
+select 1::b.d;
+ERROR:  value for domain b.d violates check constraint "d_check"
+select (-1)::b.d, pg_typeof((-1)::b.d);
+ d  | pg_typeof 
+----+-----------
+ -1 | b.d
+(1 row)
+
+select (-1)::a.d;
+ERROR:  value for domain a.d violates check constraint "d_check"
+select array[1]::b.d[];
+ERROR:  value for domain b.d violates check constraint "d_check"
+-- a table of the same name
+create table a.rt (i int, j int); create table rt(x text);
+CREATE TABLE
+CREATE TABLE
+select (row(5, 6)::a.rt).j, row(5, 6)::a.rt, '(7,8)'::a.rt;
+ j |  row  |  rt   
+---+-------+-------
+ 6 | (5,6) | (7,8)
+(1 row)
+
+select '(7,8)'::rt;
+ERROR:  malformed record literal: "(7,8)"
+LINE 1: select '(7,8)'::rt;
+               ^
+DETAIL:  Too many columns.
+create table h(r a.rt, s a.rt[]);
+CREATE TABLE
+insert into h(r) values (row(1, 2));
+INSERT 0 1
+insert into h(r) values ('(1, 2)');
+INSERT 0 1
+insert into h(s) values (array[row(3, 4)::a.rt]);
+INSERT 0 1
+insert into h(s) values ('{"(5,6)"}');
+INSERT 0 1
+update h set r.i = 7;
+UPDATE 4
+update h set s[1].j = 8;
+UPDATE 4
+select (r).j, (s[1]).j, r, s from h;
+ j | j |   r   |     s     
+---+---+-------+-----------
+ 2 | 8 | (7,2) | {"(,8)"}
+ 2 | 8 | (7,2) | {"(,8)"}
+   | 8 | (7,)  | {"(3,8)"}
+   | 8 | (7,)  | {"(5,8)"}
+(4 rows)
+
+select r = row(7,2)::a.rt, r < row(8,1)::a.rt from h;
+ ?column? | ?column? 
+----------+----------
+ t        | t
+ t        | t
+ f        | t
+ f        | t
+(4 rows)
+
+insert into a.rt values (9,9);
+INSERT 0 1
+insert into h(r) select t from a.rt t;
+INSERT 0 1
+copy h(r) from stdin;
+COPY 1
+copy (select r from h) to stdout;
+(7,2)
+(7,2)
+(7,)
+(7,)
+(9,9)
+(1,2)
+alter schema a rename to z;
+ALTER SCHEMA
+insert into h values (row(1, 2), array[row(3, 4)::z.rt]);
+INSERT 0 1
+select r, s from h;
+   r   |     s     
+-------+-----------
+ (7,2) | {"(,8)"}
+ (7,2) | {"(,8)"}
+ (7,)  | {"(3,8)"}
+ (7,)  | {"(5,8)"}
+ (9,9) | 
+ (1,2) | 
+ (1,2) | {"(3,4)"}
+(7 rows)
+
+-- columns made from a query
+create table ctas as select (c).j, (c).k, (c).n, (c).k[1] as k1 from t;
+SELECT 1
+\d ctas
+               Table "public.ctas"
+ Column | Type  | Collation | Nullable | Default 
+--------+-------+-----------+----------+---------
+ j      | b.d   |           |          | 
+ k      | b.d[] |           |          | 
+ n      | dn    |           |          | 
+ k1     | b.d   |           |          | 
+
+insert into ctas values (1);
+ERROR:  value for domain b.d violates check constraint "d_check"
+insert into ctas values (-1, '{1}');
+ERROR:  value for domain b.d violates check constraint "d_check"
+LINE 1: insert into ctas values (-1, '{1}');
+                                     ^
+insert into ctas values (-7, '{-2}', 2.555);
+INSERT 0 1
+select j, j + 1, k, n * 2 from ctas order by j;
+ j  | ?column? |    k    | ?column? 
+----+----------+---------+----------
+ -7 |       -6 | {-2}    |     5.12
+ -5 |       -4 | {-1,-3} |     5.12
+(2 rows)
+
+create view v as select (c).j, (c).n, (c).j + 1 as p from t;
+CREATE VIEW
+\d v
+                  View "public.v"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ j      | b.d     |           |          | 
+ n      | dn      |           |          | 
+ p      | integer |           |          | 
+
+create materialized view mv as select 5::dn as a;
+SELECT 1
+\d mv
+         Materialized view "public.mv"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ a      | dn   |           |          | 
+

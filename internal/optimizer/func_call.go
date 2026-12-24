@@ -363,12 +363,14 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 
 // concreteTypes resolves the polymorphic types of a routine's parameters, of
 // output parameters too (resolve_polymorphic_argtypes), and result, and names
-// its domains so that they are found under any search_path; nil when it has
-// none.
+// its domains and table types so that they are found under any search_path; nil
+// when no name changes.
 func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []uint32) *RoutineTypes {
 	resolve := func(t catalog.Type, known uint32) catalog.Type {
-		if name := c.DomainReference(known); name != "" {
-			return catalog.Type{Name: name}
+		if known >= parsefunc.FirstGenbkiObjectID && c.Type(known) != nil {
+			if name := c.GoopgTypeName(known); name != t.Name && (strings.Contains(name, ".") || c.DomainReference(known) != "") {
+				return catalog.Type{Name: name}
+			}
 		}
 		if !strings.HasPrefix(t.Name, "any") {
 			return t

@@ -1629,6 +1629,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if t, ok := moneyArithResultType(x.Op, leftTyp, rightTyp); ok {
 				return t, nil
 			}
+			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
+				leftTyp, rightTyp = l, r
+			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
 				// An interval operand no arm above accepted (interval + int,
 				// interval - timestamp): PG finds no operator for the pair
@@ -4319,6 +4322,14 @@ func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) 
 		}
 	}
 	return pgTypeDisplayName(t.Name)
+}
+
+// domainBase is getBaseType. The fields of a composite type keep their domain.
+func domainBase(cat catalog.Catalog, t catalog.Type) catalog.Type {
+	if t.IsArray || t.Name == "" || t.Name == "record" || isUnknownType(t) || catalog.TypeNameToOID(t.Name) != catalog.OIDText || strings.EqualFold(t.Name, "text") {
+		return t
+	}
+	return catalog.DomainBase(cat, t)
 }
 
 // isUserType reports whether CREATE TYPE or CREATE DOMAIN made t.
