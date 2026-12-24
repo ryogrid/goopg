@@ -412,6 +412,44 @@ func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
 	return planStmtWithSettings(stmt, cat, DefaultPlannerSettings(), nil)
 }
 
+// withInsertDefaults puts the columns' defaults in the place of DEFAULT in VALUES
+// and in ON CONFLICT DO UPDATE (rewriteValuesRTE), and fills up short rows. It
+// changes a copy: a prepared statement is planned again, and then the defaults can
+// be others.
+func withInsertDefaults(s *parser.InsertStmt, cat catalog.Catalog) (*parser.InsertStmt, error) {
+	copied := *s
+	copied.Rows = slices.Clone(s.Rows)
+	copied.Columns = slices.Clip(s.Columns)
+	s = &copied
+	if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
+		return nil, err
+	}
+	if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok && s.OnConflict != nil {
+		oc := *s.OnConflict
+		var err error
+		if oc.UpdateSet, err = defaultAssignments(oc.UpdateSet, target, cat); err != nil {
+			return nil, err
+		}
+		s.OnConflict = &oc
+	}
+	return s, nil
+}
+
+// withUpdateDefaults does so for SET.
+func withUpdateDefaults(s *parser.UpdateStmt, cat catalog.Catalog) (*parser.UpdateStmt, error) {
+	target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
+	if !ok {
+		return s, nil
+	}
+	set, err := defaultAssignments(s.Set, target, cat)
+	if err != nil {
+		return nil, err
+	}
+	copied := *s
+	copied.Set = set
+	return &copied, nil
+}
+
 func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	switch s := stmt.(type) {
@@ -433,29 +471,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		}
 		return planSelectWithSettings(s, cat, plannerSet, scope)
 	case *parser.InsertStmt:
-		// M0103-0007 rung 15: substitute bare DEFAULT cells in VALUES rows
-		// with the target column's catalog DefaultExpr (or NULL) before the
-		// analyzer runs — the analyzer has no DefaultMarker handler and the
-		// substituted expression flows through cleanly. Mirrors upstream's
-		// rewriteValuesRTE pass.
-		// In a copy: a prepared statement is planned again, and then the
-		// defaults can be others.
-		copied := *s
-		copied.Rows = slices.Clone(s.Rows)
-		copied.Columns = slices.Clip(s.Columns)
-		s = &copied
-		if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
+		s, err := withInsertDefaults(s, cat)
+		if err != nil {
 			return nil, err
 		}
-		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok && s.OnConflict != nil {
-			oc := *s.OnConflict
-			var err error
-			if oc.UpdateSet, err = defaultAssignments(oc.UpdateSet, target, cat); err != nil {
-				return nil, err
-			}
-			s.OnConflict = &oc
-		}
-		s, err := analyzeStmt(s, cat)
+		s, err = analyzeStmt(s, cat)
 		if err != nil {
 			return nil, err
 		}
@@ -469,20 +489,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// are why threading won.
 		return planInsert(s, cat, plannerSet, scope)
 	case *parser.UpdateStmt:
-		// M0103-0007 rung 16: substitute bare DEFAULT cells on the RHS of
-		// SET assignments with the target column's catalog DefaultExpr (or
-		// NULL) before the analyzer runs — symmetric to rung 15's INSERT
-		// VALUES handling.
-		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok {
-			set, err := defaultAssignments(s.Set, target, cat)
-			if err != nil {
-				return nil, err
-			}
-			copied := *s
-			copied.Set = set
-			s = &copied
+		s, err := withUpdateDefaults(s, cat)
+		if err != nil {
+			return nil, err
 		}
-		s, err := analyzeStmt(s, cat)
+		s, err = analyzeStmt(s, cat)
 		if err != nil {
 			return nil, err
 		}
@@ -15571,6 +15582,12 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 			colIndex = append(colIndex, col.Ordinal)
 		}
 		explicitColCount = len(colIndex)
+		for _, r := range s.Rows {
+			// transformInsertRow
+			if len(r) < explicitColCount {
+				return &PlanError{Pos: s.Pos(), Code: "42601", Message: "INSERT has more target columns than expressions"}
+			}
+		}
 		// M0134-0005j: a column omitted from an EXPLICIT column list must
 		// still get its DEFAULT evaluated through the normal planner/
 		// executor path, exactly like the no-column-list padding above
@@ -15597,6 +15614,15 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		for _, i := range defaultAppendableColumns(cat, tbl, present) {
 			s.Columns = append(s.Columns, tbl.Columns[i].Name)
 			colIndex = append(colIndex, i)
+		}
+	}
+	limit := len(colIndex)
+	if len(s.Columns) > 0 {
+		limit = explicitColCount
+	}
+	for _, r := range s.Rows {
+		if len(r) > limit {
+			return &PlanError{Pos: r[limit].Pos(), Code: "42601", Message: "INSERT has more expressions than target columns"}
 		}
 	}
 	// M0103-0007 rung 17: expand `INSERT … DEFAULT VALUES` into a

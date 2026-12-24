@@ -4012,6 +4012,13 @@ func isAssignable(src, dst catalog.Type) bool {
 	if isStringTypeName(src.Name) && isNumericOrIntegerTarget(dst.Name) {
 		return true
 	}
+	// pg_cast: int2, int4 and int8 to oid are implicit.
+	if strings.EqualFold(dst.Name, "oid") && !src.IsArray {
+		switch strings.ToLower(src.Name) {
+		case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
+			return true
+		}
+	}
 	// String literals are assignable to oid and uuid columns; the
 	// executor validates the value at runtime and gives a proper
 	// "invalid input syntax" error for malformed inputs. M0097-0003.
