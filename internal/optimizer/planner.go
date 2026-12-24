@@ -10162,6 +10162,13 @@ func walkExprForWindows(e parser.Expr, fn func(*parser.FuncCall) error) error {
 			return err
 		}
 		return walkExprForWindows(x.Right, fn)
+	case *parser.RowExpr:
+		for _, v := range x.Elems {
+			if err := walkExprForWindows(v, fn); err != nil {
+				return err
+			}
+		}
+		return nil
 	case *parser.InExpr:
 		if err := walkExprForWindows(x.Operand, fn); err != nil {
 			return err
@@ -11309,6 +11316,11 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterAggregate(tree, agg)
+		}
 		lv, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
@@ -11396,6 +11408,11 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterAggregate(tree, agg)
+		}
 		l, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
@@ -11692,6 +11709,11 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 	}
 	switch x := e.(type) {
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterWindow(tree, win)
+		}
 		l, err := resolveExprAfterWindow(x.Left, win)
 		if err != nil {
 			return nil, err
@@ -11867,6 +11889,11 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterWindow(tree, win)
+		}
 		lv, err := resolveExprAfterWindow(x.Left, win)
 		if err != nil {
 			return nil, err
@@ -19713,6 +19740,72 @@ func rowInListAsBooleanTree(x *parser.InExpr) (parser.Expr, bool, error) {
 	return out, true, nil
 }
 
+// rowComparisonAsBooleanTree is make_row_comparison_op (parse_expr.c) for `=` and
+// `<>`: ROW(a, b) = ROW(1, 2) is a = 1 AND b = 2, so that each part can use an
+// index, prune partitions or be sent to a foreign server. A row in a row is
+// compared as a record. IS DISTINCT FROM is make_row_distinct_op. nil means that
+// x is no such comparison.
+func rowComparisonAsBooleanTree(x parser.Expr) (parser.Expr, error) {
+	var left, right parser.Expr
+	var pair func(l, r parser.Expr) parser.Expr
+	combine, distinct := parser.OpAnd, false
+	switch x := x.(type) {
+	case *parser.BinaryOp:
+		switch x.Op {
+		case parser.OpNe:
+			combine = parser.OpOr
+		case parser.OpEq, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		default:
+			return nil, nil
+		}
+		left, right = x.Left, x.Right
+		pair = func(l, r parser.Expr) parser.Expr { return parser.NewBinaryOp(x.Pos(), x.Op, l, r) }
+	case *parser.IsDistinctFromExpr:
+		if distinct = true; !x.Negated {
+			combine = parser.OpOr
+		}
+		left, right = x.Left, x.Right
+		pair = func(l, r parser.Expr) parser.Expr { return parser.NewIsDistinctFromExpr(x.Pos(), l, r, x.Negated) }
+	default:
+		return nil, nil
+	}
+	l, ok := rowConstructorElems(left)
+	r, okR := rowConstructorElems(right)
+	if !ok || !okR {
+		return nil, nil
+	}
+	nested := false
+	for _, e := range slices.Concat(l, r) {
+		switch e.(type) {
+		case *parser.StarExpr, *parser.IndirectionStar:
+			return nil, nil // the number of elements is not known
+		}
+		_, row := rowConstructorElems(e)
+		nested = nested || row
+	}
+	if len(l) != len(r) {
+		return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "unequal number of entries in row expressions"}
+	}
+	if len(l) == 0 {
+		if distinct {
+			return nil, nil
+		}
+		return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "cannot compare rows of zero length"}
+	}
+	if b, ok := x.(*parser.BinaryOp); nested || ok && len(l) > 1 && b.Op != parser.OpEq && b.Op != parser.OpNe {
+		return nil, nil
+	}
+	var out parser.Expr
+	for i := range l {
+		c := pair(l[i], r[i])
+		if out != nil {
+			c = parser.NewBinaryOp(x.Pos(), combine, out, c)
+		}
+		out = c
+	}
+	return out, nil
+}
+
 // rowConstructorElems returns the fields of a row constructor: the implicit
 // `(a, b)` (parser.RowExpr) or the explicit `ROW(a, b)`, which the grammar
 // builds as a plain call named row (pg_grammar.y implicit_row note).
@@ -20405,6 +20498,11 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return r, err
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExpr(tree, ctx)
+		}
 		l, err := resolveExpr(x.Left, ctx)
 		if err != nil {
 			return nil, err
@@ -20699,6 +20797,11 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExpr(tree, ctx)
+		}
 		lv, err := resolveExpr(x.Left, ctx)
 		if err != nil {
 			return nil, err
