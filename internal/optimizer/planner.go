@@ -5586,7 +5586,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			}
 			if ce.isDML {
 				// DML CTE: rows are materialized at runtime in
-				// ctx.MaterializedCTEs; use MaterializedCTEScan.
+				// the CTE's operator; use MaterializedCTEScan.
 				scan := &MaterializedCTEScan{
 					pos:       rv.Pos(),
 					Name:      ce.name,
@@ -5594,6 +5594,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					schema:    schema,
 					RTID:      rtid,
 					SourceIdx: sourceIdx,
+					rows:      returnedRows(ce.body),
 				}
 				return scan, b, nil
 			}

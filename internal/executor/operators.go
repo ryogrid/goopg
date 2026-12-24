@@ -736,7 +736,9 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 
 func (o *filterOp) Open(ctx *Context) error {
 	o.ctx, o.opened = ctx, true
-	o.batchEnabled = !o.noReadAhead && batchFilterEligible(o.pred)
+	// A row of a data-modifying WITH query is not made before it is asked for:
+	// triggers and the main query see what was changed so far.
+	o.batchEnabled = !o.noReadAhead && ctx.pendingDMLCTEs == nil && batchFilterEligible(o.pred)
 	o.batchRows = o.batchRows[:0]
 	o.batchLeft = o.batchLeft[:0]
 	o.batchRight = o.batchRight[:0]

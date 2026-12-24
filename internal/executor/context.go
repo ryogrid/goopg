@@ -917,11 +917,6 @@ type Context struct {
 	// or a non-empty refusal (promotion triggered). M0149-0013.
 	RecoveryPause func(action string) (state string, promoteTriggered bool)
 
-	// MaterializedCTEs holds rows from data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE
-	// with RETURNING). Populated by cteDMLPrefixOp before the outer query runs.
-	// Key is the lowercase CTE name; value is the materialized RETURNING rows.
-	MaterializedCTEs map[string][][]Datum
-
 	// CTERowCache holds rows materialized from regular (SELECT) CTEs when the same
 	// CTE is referenced more than once in a query. The first CTEScan for a given
 	// declaration buffers all rows here; subsequent scans replay from the buffer.

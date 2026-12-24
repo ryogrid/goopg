@@ -160,7 +160,7 @@ func materialInnerPathFor(inner *Path, rel *RelOptInfo, cp costParams) *Path {
 //	*CTEScan                     T_CteScan — cteScanOp fills and replays
 //	                             ctx.CTERowCache (executor.go:109-112)
 //	*MaterializedCTEScan         T_CteScan's DML twin — reads
-//	                             ctx.MaterializedCTEs
+//	                             dmlCTE.rows
 //	*WorkTableScan               T_WorkTableScan
 //	*ScalarFuncScan/RowsFrom/
 //	  GenerateSeries             T_FunctionScan — nodeFunctionscan.c
