@@ -241,7 +241,7 @@ func TestScanDeformBoundChains(t *testing.T) {
 			{"FuncCall", &optimizer.FuncCall{Name: "abs", Args: []optimizer.Expr{deformCol(0)}}},
 			{"SubqueryExpr", &optimizer.SubqueryExpr{}},
 			{"OuterColumnRef", &optimizer.OuterColumnRef{Level: 1, Index: 0}},
-			{"CaseExpr", &optimizer.CaseExpr{Else: deformCol(0)}},
+			{"CaseExpr", &optimizer.CaseExpr{Else: &optimizer.CTIDExpr{}}},
 			{"ParamRef", &optimizer.ParamRef{}},
 			{"negative-index-col", &optimizer.ColumnRef{Index: -1}},
 		}
@@ -253,6 +253,14 @@ func TestScanDeformBoundChains(t *testing.T) {
 					t.Fatalf("bound=%d ncols=%d, want full 8/8", b, n)
 				}
 			})
+		}
+	})
+
+	t.Run("case-reads-its-parts", func(t *testing.T) {
+		pred := &optimizer.BinaryOp{Op: parser.OpGt, Left: deformCol(0), Right: &optimizer.CaseExpr{
+			Operand: deformCol(1), Whens: []optimizer.CaseWhen{{When: deformCol(4), Then: deformInt(1)}}, Else: deformCol(2)}}
+		if b, n := seqLeafBound(t, mustBuildDeform(t, filter(pred, scan8()))); b != 5 || n != 8 {
+			t.Fatalf("bound=%d ncols=%d, want 5/8", b, n)
 		}
 	})
 

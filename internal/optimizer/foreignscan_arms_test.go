@@ -52,6 +52,7 @@ var seqScanOnly = map[string]struct {
 	"operators_storage.go:extractScan":                 {2, "the target of UPDATE and DELETE"},
 	"parallel_hash_build.go:coopDrivingScan":           {1, "no parallel foreign scans"},
 	"parallel_hash_build.go:extractSeqScanFromPlan":    {1, "no parallel foreign scans"},
+	"scan_deform.go:rowMarksFrom":                      {1, "heap tuple deforming"},
 	"scan_deform.go:deformSideWidth":                   {1, "for scans with an empty schema"},
 }
 
