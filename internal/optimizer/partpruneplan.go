@@ -215,6 +215,9 @@ type partitionedRel struct {
 	scan prunedScan
 	all  []*catalog.Table
 	left partitionSet // after pruning and constraint exclusion
+	// live has the leaves that were not pruned and the partitioned tables above
+	// them. It is nil before the pruning.
+	live partitionSet
 	// excluded is how many the constraints have excluded.
 	excluded int
 }
@@ -390,6 +393,14 @@ func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSetting
 			kept[tbl.OID] = true
 		}
 	}
+	live := partitionSet{}
+	for _, tbl := range scanned {
+		live[tbl.OID] = true
+	}
+	for oid := range parents {
+		live[oid] = true
+	}
+	top.partitioned.live = live
 	if top.partitioned.left == nil {
 		top.partitioned.left, top.partitioned.excluded = kept, len(excluded)
 		st.prune.dropped += len(members) - len(scanned) + len(top.subpartRTIDs) - len(parents)
