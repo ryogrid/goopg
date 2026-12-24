@@ -17214,13 +17214,15 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 	}
 	for i, c := range b.table.Columns {
 		row.Elems, row.Types = append(row.Elems, column(i)), append(row.Types, c.Type)
-		row.FieldNames = append(row.FieldNames, c.Name)
 		if row.NotNullElem == 0 && c.NotNull {
 			row.NotNullElem = i + 1
 		}
+		name := c.Name
 		if b.base != nil {
 			row.Aliases = append(row.Aliases, c.Name)
+			name = b.base.Columns[i].Name // a composite type keeps its names
 		}
+		row.FieldNames = append(row.FieldNames, name)
 	}
 	if b.neverNull {
 		row.NotNullElem = -1
