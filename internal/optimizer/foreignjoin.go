@@ -160,8 +160,10 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	}
 
 	c := newForeignJoinContext(outer.foreign.Env, joinrel, j)
-	c.search, c.QueryPathkeys = s, s.pathkeysFor(joinrel.Relids)
-	if s.foreignPathkeys {
+	c.search = s
+	if !s.foreignPathkeys {
+		c.QueryPathkeys = s.queryPathkeysIn(joinrel)
+	} else if !s.queryPathkeysCut {
 		c.QueryPathkeys = s.queryPathkeys
 	}
 	joinrel.foreign = c

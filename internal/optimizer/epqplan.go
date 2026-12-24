@@ -308,6 +308,8 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *BitmapHeapScan:
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
+	case *TidScan:
+		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *ForeignScan:
 		if !x.Planned || x.CtidColumn || x.NeedCtid && x.tree == nil || x.Operation != ForeignSelect || x.grouping != nil {
 			return nil, false, false
@@ -479,6 +481,8 @@ func heapScanOf(n Node) (*catalog.Table, string, *Schema) {
 	case *IndexScan:
 		return x.Table, x.Alias, &x.schema
 	case *BitmapHeapScan:
+		return x.Table, x.Alias, &x.schema
+	case *TidScan:
 		return x.Table, x.Alias, &x.schema
 	}
 	return nil, "", nil

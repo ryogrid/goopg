@@ -785,20 +785,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 
-		// Autovacuum launcher (vacuum parity bundle): started when the
-		// `autovacuum` GUC is on (upstream default), sweeping every
-		// autovacuum_naptime seconds and reading its trigger thresholds from
-		// the same registry so SET/postgresql.conf take effect.
-		if boolGUC(registry, "autovacuum", true) {
-			l := autovacuum.NewLauncher(rt.Pool, rt.TxnMgr, rt.Catalog)
-			l.FSM = rt.FSM
-			l.VM = rt.VM
-			l.MultiXact = cfg.MultiXact
-			l.GUCs = registry
-			cfg.AutovacuumLauncher = l
-			logger.Info("autovacuum launcher enabled",
-				"event", "autovacuum_launcher_enabled", "naptime_s", intGUC(registry, "autovacuum_naptime", 60))
-		}
+		// The launcher runs also with autovacuum off: a database at risk of
+		// wraparound is vacuumed anyway.
+		l := autovacuum.NewLauncher(rt.Pool, rt.TxnMgr, rt.Catalog)
+		l.FSM, l.VM, l.MultiXact, l.GUCs = rt.FSM, rt.VM, cfg.MultiXact, registry
+		cfg.AutovacuumLauncher = l
 		cfg.FSM = rt.FSM
 		cfg.VM = rt.VM
 		cfg.Checkpointer = rt.Checkpointer

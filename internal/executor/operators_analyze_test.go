@@ -121,7 +121,7 @@ func seedRowsAndAnalyze(t *testing.T, n int, makeRow func(i int) []optimizer.Exp
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
 	}
-	stats, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, target, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
+	stats, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, target, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
 	if err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -283,7 +283,7 @@ func TestAnalyzeRespectsPerColumnStatTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
+	stats, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
 	if err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestAnalyzeSetStatisticsZeroDisablesColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
+	stats, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
 	if err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestAnalyzeRespectsNDistinctOption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
+	stats, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(42)), ctx.MultiXact, ctx)
 	if err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -792,7 +792,7 @@ func TestAnalyzeReservoirSeedCausesCorrelationVarianceOnPeriodicFK(t *testing.T)
 
 	var corrs []float64
 	for seed := int64(1); seed <= 8; seed++ {
-		stats, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, statsTarget, rand.New(rand.NewSource(seed)), ctx.MultiXact, ctx)
+		stats, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, statsTarget, rand.New(rand.NewSource(seed)), ctx.MultiXact, ctx)
 		if err != nil {
 			t.Fatalf("seed %d: analyzeRelationWith: %v", seed, err)
 		}
@@ -1025,7 +1025,7 @@ func TestAnalyzeSeesOwnUncommittedInserts(t *testing.T) {
 	// No commit: ANALYZE runs at a later command of the same transaction,
 	// mirroring the wire path's per-statement CommandCounterIncrement.
 	advanceStmtCounter(ctx)
-	stats, err := analyzeRelationCtx(ctx, tbl)
+	stats, _, err := analyzeRelationCtx(ctx, tbl)
 	if err != nil {
 		t.Fatalf("analyzeRelationCtx: %v", err)
 	}

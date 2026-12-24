@@ -252,5 +252,5 @@ quick start works unchanged on PostgreSQL, with the address of goopg in
 errors and `IMPORT FOREIGN SCHEMA` with PostgreSQL as the remote server. One known
 difference matters for speed: `UPDATE` and `DELETE` with the condition `ctid = $1`,
 which `postgres_fdw` sends for each row when it cannot push down the whole statement,
-read the whole table in goopg. So do a `DELETE` by a key, and an `UPDATE` by anything
+read the whole table in goopg (a `SELECT` with it does not). So do a `DELETE` by a key, and an `UPDATE` by anything
 but one key value.

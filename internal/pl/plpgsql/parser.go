@@ -1656,6 +1656,16 @@ func (p *bodyParser) parseReturn() (Stmt, error) {
 	// RETURN QUERY <select>; — runs a query and returns all rows. M0097-0024.
 	if p.cur().Kind == parser.TokenIdent && strings.EqualFold(p.cur().Value, "query") {
 		p.advance() // consume QUERY
+		if t := p.cur(); t.Kind == parser.TokenKeyword && t.Keyword == parser.KwExecute {
+			dyn, err := p.parseExecute()
+			if err != nil {
+				return nil, err
+			}
+			if dyn.IntoVar != "" {
+				return nil, p.errAt(t.Pos, "RETURN QUERY EXECUTE has no INTO")
+			}
+			return &ReturnQueryStmt{pos: retTok.Pos, Dynamic: dyn}, nil
+		}
 		// Collect the raw SQL text up to the matching semicolon.
 		sqlStart := p.cur().Pos
 		for p.cur().Kind != parser.TokenEOF {

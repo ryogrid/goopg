@@ -642,12 +642,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 	in := joinInputsFor(p, "PathHashJoin", p.Children[0], p.Children[1])
 	pairs := in.keyPairs("PathHashJoin", p.HashKeys)
 
-	// C-03c: the join the PATH says it performs, not a constant. Stale claim
-	// corrected by M0142-0008a-3i-plumbing-c16: this comment used to say
-	// "SEMI/ANTI are nestloop-only", but M0142-0008a-3(iii) (joinpaths.go's
-	// `addPathsToJoinrel`, mergeDeclined comment) already lifted the hash
-	// arm's SEMI/ANTI decline — only MERGE stays nestloop-only for those
-	// jointypes.
+	// C-03c: the join the PATH says it performs, not a constant.
 	jt := planJoinTypeFor(p, "PathHashJoin")
 	j := &Join{
 		pos:  in.outer.Pos(),

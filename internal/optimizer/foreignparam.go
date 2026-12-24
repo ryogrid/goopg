@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -251,51 +250,6 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 		}
 	}
 	return false
-}
-
-// pathkeysFor is fdwPathkeys with the members that the relations relids have in the
-// equivalence classes of the keys (find_em_for_rel).
-func (s *searchCtx) pathkeysFor(relids RelSet) []PathKey {
-	if s.clauses == nil {
-		return s.fdwPathkeys
-	}
-	// An outer join does not make the two sides of its condition equal.
-	equal := func(ri *restrictInfo) bool {
-		return ri != nil && ri.isEquijoin && ri.ecID != noEquivClass && !slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool {
-			return sj.Jointype != parser.JoinSemi && relsOverlap(ri.relids, sj.SynRighthand) && !relsSubset(ri.relids, sj.SynRighthand)
-		})
-	}
-	out := slices.Clone(s.fdwPathkeys)
-	for i := range out {
-		class := noEquivClass
-		for _, ri := range s.clauses.all {
-			if equal(ri) {
-				if l := exprEqual(ri.leftKey, out[i].Expr); l || exprEqual(ri.rightKey, out[i].Expr) {
-					if relsSubset(ri.leftRelids, relids) && l || relsSubset(ri.rightRelids, relids) && !l {
-						class = noEquivClass // the key itself
-						break
-					}
-					class = ri.ecID
-				}
-			}
-		}
-		if class == noEquivClass {
-			continue
-		}
-		for _, ri := range s.clauses.all {
-			if !equal(ri) || ri.ecID != class {
-				continue
-			}
-			if relsSubset(ri.leftRelids, relids) {
-				out[i].Expr = ri.leftKey
-				break
-			} else if relsSubset(ri.rightRelids, relids) {
-				out[i].Expr = ri.rightKey
-				break
-			}
-		}
-	}
-	return out
 }
 
 // MergeKeys returns the ascending orders by one key that a merge join of the

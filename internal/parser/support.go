@@ -2958,7 +2958,7 @@ func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
 	case "freeze":
 		return func(v *VacuumStmt) { v.Freeze = true }
 	case "truncate":
-		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val) }
+		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val); v.ForceTruncate = !v.NoTruncate }
 	case "parallel":
 		n := reloptInt(val)
 		return func(v *VacuumStmt) { v.ParallelWorkers = n }

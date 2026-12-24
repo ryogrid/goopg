@@ -226,13 +226,13 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// queryPathkeysCut says that the statement wants more than this. What a wrapper
+	// sorts has to be all of it.
+	queryPathkeysCut bool
 	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
 	// members (joinForeignMembers), and memberClauses are the originals of the
 	// clauses that forMembers has copied.
 	foreignPathkeys bool
-	// fdwPathkeys is the order the query asks for, for foreign tables and their
-	// joins, which build it themselves.
-	fdwPathkeys []PathKey
 	memberClauses   []*restrictInfo
 	// groupPathkeys / distinctPathkeys are `root->group_pathkeys` and
 	// `distinct_pathkeys` (M0146-0223), read by truncate_useless_pathkeys'
@@ -817,7 +817,7 @@ func isSubplanLeaf(leaf Node) bool {
 		return false
 	}
 	switch leafBaseScan(leaf).(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan:
 		return false
 	case *ForeignScan:
 		// Before planning it is a relation, whose paths the wrapper adds;
@@ -979,7 +979,7 @@ func subplanLeafSubpathCost(leaf Node) PlanCost {
 // false, so their projection keeps its cpu_tuple_cost.
 func projectionCapableNode(n Node) bool {
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
 		*Aggregate, *WindowAgg, *Gather, *GatherMerge, *Result:
 		return true
 	case *Filter:

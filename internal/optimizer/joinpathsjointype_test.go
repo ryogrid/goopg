@@ -333,12 +333,9 @@ func TestAddPaths_LeftReversedGeneratesTheRightFamily(t *testing.T) {
 	}
 }
 
-// TestAddPaths_SemiAntiNestloopOnly: the keyed operators decline for SEMI/ANTI,
-// the nested loops do not. Both halves are asserted — a decline is only
-// evidence if the same fixture produces the declined operator for a jointype
-// that allows it, which `TestAddPaths_InnerUnchanged` and the LEFT subtest
-// above establish on this exact problem.
-func TestAddPaths_SemiAntiNestloopOnly(t *testing.T) {
+// TestAddPaths_SemiAnti: a semi or anti join gets a merge join, except for NOT IN,
+// whose NULL semantics that does not have.
+func TestAddPaths_SemiAnti(t *testing.T) {
 	for _, jtype := range []parser.JoinType{parser.JoinSemi, parser.JoinAnti} {
 		t.Run(joinTypeName(jtype), func(t *testing.T) {
 			a, b, outer, inner, joinrel, clauses := jointypeProblem(t)
@@ -352,16 +349,19 @@ func TestAddPaths_SemiAntiNestloopOnly(t *testing.T) {
 				t.Fatalf("%v generated %v; want at least a nested loop or a hash join — a "+
 					"joinrel with an empty pathlist is a hard search failure", jtype, kinds)
 			}
-			// M0142-0008a-3(iii): hash is no longer declined for SEMI/ANTI —
-			// the design doc's §5 trace-through confirmed the executor
-			// (join_batch.go) already implements Semi/Anti hash semantics
-			// natively, proven in production via unnestExistsExpr's
-			// hand-built Hash Semi/Anti nodes. MERGE remains declined: the
-			// merge-join executor has no equivalent, traced dedup handling.
-			if kinds[PathMergeJoin] != 0 {
-				t.Errorf("%v generated %v; want no merge join — goopg's merge-join executor "+
-					"has no early-exit/dedup handling for SEMI/ANTI and a keyed merge would "+
-					"multiply rows", jtype, kinds)
+			if kinds[PathMergeJoin] == 0 {
+				t.Errorf("%v generated %v; want a merge join", jtype, kinds)
+			}
+			if jtype == parser.JoinAnti {
+				_, _, outer, inner, notIn, clauses := jointypeProblem(t)
+				sj := mkSJ(jtype, a, b)
+				sj.NullAware = true
+				if err := addPathsToJoinrel(nil, notIn, outer, inner, clauses, defaultCostParams(), sj); err != nil {
+					t.Fatal(err)
+				}
+				if kinds := kindsOf(notIn.Pathlist); kinds[PathMergeJoin] != 0 {
+					t.Errorf("NOT IN generated %v; want no merge join", kinds)
+				}
 			}
 			for _, p := range joinrel.Pathlist {
 				if p.Jointype != jtype {
@@ -427,11 +427,8 @@ func TestDPPATHAdjudicatesOfferedAndAccepted(t *testing.T) {
 		bannedKind   string // a producer that must NOT
 	}{
 		{parser.JoinLeft, "join.hash", ""},
-		// M0142-0008a-3(iii): hash is no longer declined for SEMI/ANTI (see
-		// mergeDeclined in joinpaths.go) — only mergejoin still is, since
-		// goopg's merge-join executor has no traced Semi/Anti dedup handling.
-		{parser.JoinSemi, "join.nestloop", "mergejoin"},
-		{parser.JoinAnti, "join.nestloop", "mergejoin"},
+		{parser.JoinSemi, "mergejoin", ""},
+		{parser.JoinAnti, "mergejoin", ""},
 	} {
 		t.Run(joinTypeName(tc.jtype), func(t *testing.T) {
 			a, b, outer, inner, joinrel, clauses := jointypeProblem(t)

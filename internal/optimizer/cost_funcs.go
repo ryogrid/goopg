@@ -107,6 +107,7 @@ type costParams struct {
 	enableSeqScan    bool
 	enableIndexScan  bool
 	enableBitmapScan bool
+	enableTidScan    bool // create_tidscan_paths' gate
 	// enableGatherMerge is `enable_gathermerge` (C-19d): cost_gather_merge's
 	// own flag (costsize.c:536, `path->path.disabled_nodes = input_disabled_
 	// nodes + (enable_gathermerge ? 0 : 1)`). It is the COUNTING form of
@@ -168,6 +169,7 @@ func defaultCostParams() costParams {
 		enableSeqScan:   true,
 		enableIndexScan: true,
 		enableBitmapScan: true,
+		enableTidScan:    true,
 		enableGatherMerge: true,
 		enableMemoize:   true,
 		enableMaterial:  true,

@@ -222,8 +222,13 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 	conjuncts := splitAnd(f.Predicate)
 	perMember := make([][]Expr, len(members))
 	var kept []Expr
+	local := true
+	for _, m := range members {
+		_, foreign := m.scan.(*ForeignScan)
+		local = local && !foreign
+	}
 	for _, c := range conjuncts {
-		if !appendRelConjunctMovable(c, out) {
+		if !appendRelConjunctMovable(c, out, local) {
 			kept = append(kept, c)
 			continue
 		}
@@ -273,8 +278,9 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 }
 
 // appendRelConjunctMovable is appendRelConjunctPushable for the finished plan: a
-// member can also evaluate references to outer levels and an InitPlan.
-func appendRelConjunctMovable(c Expr, out Schema) bool {
+// member can also evaluate references to outer levels and an InitPlan, and the
+// scan of a local table its ctid.
+func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 	movable := true
 	known := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		switch x := n.(type) {
@@ -283,7 +289,9 @@ func appendRelConjunctMovable(c Expr, out Schema) bool {
 		case *SubqueryExpr:
 			movable = movable && x.IsNonCorrelated && !planHasEscapingOuterRef(x.Plan, 1)
 			return false
-		case *CTIDExpr, *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
+		case *CTIDExpr:
+			movable = movable && local
+		case *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
 			movable = false
 		default:
 			movable = movable && len(ExprSubplans(n)) == 0
