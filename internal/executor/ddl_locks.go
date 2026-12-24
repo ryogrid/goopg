@@ -353,7 +353,7 @@ func (l *ddlLocks) alterTable(s *parser.AlterTableStmt) {
 				l.add(part, lmgr.AccessExclusiveLock)
 			} else if !act.DetachConcurrently {
 				l.defaultPartition(t)
-				if part, ok := l.im.LookupTable(act.DetachPartitionChild, l.dbOid); ok {
+				if part, ok := l.o.lookupTableWithSearch(act.DetachPartitionChild); ok {
 					l.add(part, lmgr.AccessExclusiveLock)
 				}
 			}
@@ -371,7 +371,7 @@ func (l *ddlLocks) finalizes(act parser.AlterTableAction) *catalog.Table {
 	if act.Kind != parser.AlterTableDetachPartition || act.DetachConcurrently {
 		return nil
 	}
-	if part, ok := l.im.LookupTable(act.DetachPartitionChild, l.dbOid); ok && part.DetachPendingEpoch != 0 {
+	if part, ok := l.o.lookupTableWithSearch(act.DetachPartitionChild); ok && part.DetachPendingEpoch != 0 {
 		return part
 	}
 	return nil

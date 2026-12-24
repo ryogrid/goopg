@@ -10198,6 +10198,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		}
 	}
+	if tbl.PartitionMethod == "" {
+		for _, act := range s.Actions {
+			if act.Kind == parser.AlterTableAttachPartition || act.Kind == parser.AlterTableDetachPartition {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+		}
+	}
 	if tbl.ForeignServerName == "" {
 		for _, act := range s.Actions {
 			switch act.Kind {
@@ -10661,11 +10670,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// the target table (M0149-0001h1a30): unqualified, the bare
 			// lookup missed a table created in a search_path schema and
 			// ATTACH silently did nothing.
-			childTbl, ok := lookupTableOnSearchPath(o.ctx, poc.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
-				return &ExecError{Code: "42P01", Pos: act.Pos(),
-					Message: fmt.Sprintf("relation %q does not exist", poc.Parent.Name)}
+			childTbl, err := o.partitionByName(poc.Parent)
+			if err != nil {
+				return err
 			}
 			kind := "table"
 			if childTbl.ForeignServerName != "" {
@@ -10892,9 +10899,13 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				break
 			}
-			childTbl, ok := o.ctx.Catalog.LookupTable(act.DetachPartitionChild, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				break
+			childTbl, err := o.partitionByName(act.DetachPartitionChild)
+			if err != nil {
+				return err
+			}
+			// DeleteInheritsTuple
+			if childTbl.PartitionParentOID != tbl.OID {
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
 			}
 			if act.DetachConcurrently {
 				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY is two-phase
@@ -28224,6 +28235,18 @@ func (o *ddlOp) resolveRelationBySearchPath(name parser.ObjectName) parser.Objec
 // catalog directly, which prefers public.
 func (o *ddlOp) lookupTableWithSearch(name parser.ObjectName) (*catalog.Table, bool) {
 	return lookupTableOnSearchPath(o.ctx, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+}
+
+// partitionByName finds the table of ATTACH or DETACH PARTITION.
+func (o *ddlOp) partitionByName(name parser.ObjectName) (*catalog.Table, error) {
+	if err := o.requireSchema(name.Schema, 0); err != nil {
+		return nil, err
+	}
+	tbl, ok := o.lookupTableWithSearch(name)
+	if !ok {
+		return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", name)}
+	}
+	return tbl, nil
 }
 
 // lookupIndexWithSearch is lookupTableWithSearch for an index.
