@@ -500,7 +500,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			return false, err
 		}
 		newRow = ret
-		if err := computeStoredGenerated(ctx, m.tbl, m.cols, newRow); err != nil {
+		if err := m.computeGenerated(ctx, newRow); err != nil {
 			return false, err
 		}
 		otherColumns = true
@@ -639,7 +639,30 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row, at storage.ItemPo
 		}
 		return row, nil
 	}
-	return row, computeStoredGenerated(ctx, m.tbl, m.cols, row)
+	return row, m.computeGenerated(ctx, row)
+}
+
+// computeGenerated is computeStoredGenerated for a row that may have out-of-line
+// values.
+func (m *dmlMember) computeGenerated(ctx *Context, row Row) error {
+	if !needsDetoast(row) {
+		return computeStoredGenerated(ctx, m.tbl, m.cols, row)
+	}
+	generated := func(c catalog.Column) bool { return c.GeneratedExpr != "" }
+	if !slices.ContainsFunc(m.cols, generated) {
+		return nil
+	}
+	full, err := m.detoasted(ctx, row)
+	if err != nil {
+		return err
+	}
+	err = computeStoredGenerated(ctx, m.tbl, m.cols, full)
+	for i, c := range m.cols {
+		if generated(c) {
+			row[i] = full[i]
+		}
+	}
+	return err
 }
 
 // leaves returns the other partition that newRow belongs to, and the row in its
@@ -1031,7 +1054,7 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	if err != nil || s == nil {
 		return false, err
 	}
-	old, err := tup.MarshalBinary()
+	old, err := loggedOldTuple(t.ctx, t.rel, t.cols, tup)
 	if err == nil {
 		if moved {
 			err = stampMovedPartitionOldTuple(t.ctx, s.Page(), t.ptr.Offset)

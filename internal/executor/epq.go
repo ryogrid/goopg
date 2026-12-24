@@ -119,11 +119,10 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, nil
 	}
-	row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+	row, err := wholeHeapRow(ctx, ctx.Catalog.RelFileNode(tbl), tbl.Columns, tup)
 	if err != nil {
 		return nil, err
 	}
-	applyEnumColumns(row, ctx.enumColumns(tbl.Columns))
 	return cloneRowOwned(row), nil
 }
 

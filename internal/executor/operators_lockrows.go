@@ -1739,11 +1739,10 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 	if gerr != nil {
 		return true, nil
 	}
-	row, decErr := DecodeHeapTupleRow(o.filterCols, tup, nil)
+	row, decErr := wholeHeapRow(o.ctx, rel, o.filterCols, tup)
 	if decErr != nil {
 		return false, unreadableTuple(rel, ptr, decErr)
 	}
-	applyEnumColumns(row, o.ctx.enumColumns(o.filterCols))
 	pv, perr := evalExpr(o.filterPred, row, o.ctx)
 	if perr != nil {
 		return false, perr
