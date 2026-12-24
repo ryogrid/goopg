@@ -558,7 +558,7 @@ func (o *ddlOp) aclRoutine(im *catalog.InMemory, class string, item parser.DropF
 				return nil, nil
 			}
 		}
-		if _, isAgg := im.LookupUserAggregateByName(item.Name.Name); isAgg {
+		if _, isAgg := im.LookupUserAggregateByName(catalog.AggregateLookupName(item.Name)); isAgg {
 			return nil, nil
 		}
 		if item.Args == nil {

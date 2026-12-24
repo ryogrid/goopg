@@ -2875,6 +2875,11 @@ field_select_expr:
 			{
 				$$ = NewFieldSelect($1.Pos(), $1, $3)
 			}
+	/* PARAM opt_indirection: $1.f */
+	| PARAM '.' attr_name
+			{
+				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
+			}
 
 /* c_expr — gram.y :15640ff, P1.1 subset: literals, parameters, column refs. */
 c_expr:
@@ -2907,6 +2912,10 @@ c_expr:
 	| '(' a_expr ')' '.' '*'
 			{
 				$$ = NewIndirectionStar($<p>1, $2)
+			}
+	| PARAM '.' '*'
+			{
+				$$ = NewIndirectionStar($<p>1, NewParamRef($<p>1, $1))
 			}
 	/* `(expr).field[.field…]` — composite field selection (field_select_expr). */
 	| field_select_expr

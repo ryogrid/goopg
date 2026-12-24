@@ -86,32 +86,6 @@ func TestParseCreateOperatorArgTypes(t *testing.T) {
 	}
 }
 
-func TestParseCreateRuleTableName(t *testing.T) {
-	sql := `CREATE RULE test_rule_exists AS ON INSERT TO test_exists
-    DO INSTEAD
-    INSERT INTO test_exists VALUES (1, 'x')`
-	stmts, err := Parse(sql)
-	if err != nil {
-		t.Fatalf("Parse error: %v", err)
-	}
-	if len(stmts) != 1 {
-		t.Fatalf("Expected 1 stmt, got %d", len(stmts))
-	}
-	ns, ok := stmts[0].(*CompatNoopStmt)
-	if !ok {
-		t.Fatalf("Expected *CompatNoopStmt, got %T", stmts[0])
-	}
-	if ns.ObjType != "rule" {
-		t.Errorf("ObjType = %q, want %q", ns.ObjType, "rule")
-	}
-	if ns.ObjName.Name != "test_rule_exists" {
-		t.Errorf("ObjName.Name = %q, want %q", ns.ObjName.Name, "test_rule_exists")
-	}
-	if ns.TableName.Name != "test_exists" {
-		t.Errorf("TableName.Name = %q, want %q", ns.TableName.Name, "test_exists")
-	}
-}
-
 // TestParseCreateOperatorExtendedClauses verifies the DU-002 slice 407
 // extension of the CREATE OPERATOR key-value scanner: COMMUTATOR/NEGATOR
 // (both the bare-symbol and pg_dump-emitted OPERATOR(schema.op) forms),

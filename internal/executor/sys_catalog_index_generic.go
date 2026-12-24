@@ -136,6 +136,9 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 	},
 	// pg_parameter_acl: oid 0; storeParameterACL keeps the index on parname.
 	pgParameterACLRelOID: {{pgParameterACLOidIndexOID, []catIdxKey{{0, catKeyOid}}}},
+	// pg_description_o_c_o_index and, shared, pg_shdescription_o_c_index.
+	pgDescriptionRelOID:   {{2675, []catIdxKey{{0, catKeyOid}, {1, catKeyOid}, {2, catKeyInt4}}}},
+	pgShdescriptionRelOID: {{2397, []catIdxKey{{0, catKeyOid}, {1, catKeyOid}}}},
 	// pg_depend (2608): classid 0, objid 1, objsubid 2, refclassid 3,
 	// refobjid 4, refobjsubid 5.
 	2608: {

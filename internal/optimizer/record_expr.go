@@ -103,14 +103,12 @@ func castRecord(cat catalog.Catalog, x *CastExpr) (out Expr, err error) {
 		mod := encodeTypmod(strings.ToLower(col.Type.Name), col.Type.Args)
 		el := elems[i]
 		if from != to || mod != 0 {
-			cast := &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: exprType(el).Name, Typmod: mod, Explicit: true}
 			if from == parsefunc.UnknownOID {
-				cast.SourceType = UnknownTypeName
 				if err := checkConstant(cat, el, name); err != nil {
 					return nil, err
 				}
-			}
-			if el, err = castRecord(cat, cast); err != nil {
+				el = &CastExpr{pos: el.Pos(), Operand: el, TargetType: name, SourceType: UnknownTypeName, Typmod: mod, Explicit: true}
+			} else if el, err = resolveCast(cat, el.Pos(), el, name, mod); err != nil {
 				return nil, err
 			}
 		}

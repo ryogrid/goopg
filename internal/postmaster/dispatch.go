@@ -2033,7 +2033,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
 	if role := ctx.NonSuperuserRole; role != "" {
-		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(ctx.Catalog, role, ctx.CurrentDatabaseOid, schema) }
+		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(base, role, ctx.CurrentDatabaseOid, schema) }
 	}
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
@@ -2134,8 +2134,6 @@ func compatNoopCommandTag(sql string) (string, bool) {
 		return "ALTER DATABASE", true
 	case strings.HasPrefix(norm, "drop database "):
 		return "DROP DATABASE", true
-	case strings.HasPrefix(norm, "comment on "):
-		return "COMMENT", true
 	case strings.HasPrefix(norm, "security label "):
 		return "SECURITY LABEL", true
 	}
@@ -2875,6 +2873,15 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 			Detail:  fmt.Sprintf("Expected %d parameters but got %d.", len(def.paramTypes), len(es.Params))}
 	}
 	params, err := evalExecuteParams(es.Params)
+	for i := range min(len(es.Params), len(def.paramTypes)) {
+		v, done, err := executor.EvalWithUserCast(ectx, es.Params[i], def.paramTypes[i])
+		if err != nil {
+			return nil, err
+		}
+		if done && i < len(params) {
+			params[i] = v
+		}
+	}
 	for i := 0; err == nil && i < min(len(params), len(def.paramTypes)); i++ {
 		if target := strings.ToLower(def.paramTypes[i]); execParamTypeIncompatible(params[i], target) {
 			return nil, &executor.ExecError{Code: "42804",
@@ -3523,16 +3530,6 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		// SAVEPOINT, ROLLBACK TO, and RELEASE fall through to BuildFastIterator
 		// so execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	}
-	// While logical slots exist, a DDL statement records the relation
-	// definitions it replaces, so a change made before it in WAL is still
-	// decoded with the old ones (PG's historic snapshot). M0149-0073c.
-	var relDefsBefore map[uint32]*xlog.RelationDef
-	relDefsDB := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	if _, isDDL := node.(*optimizer.DDL); isDDL && s.logicalSlotsExist() {
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-			relDefsBefore = xlog.CaptureRelationDefs(im, relDefsDB)
-		}
-	}
 	op, err := executor.BuildFastIterator(node)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
@@ -3659,27 +3656,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if s.pc != nil && planCacheInvalidatingStmt(node) {
 		s.pc.Invalidate()
 	}
-	if relDefsBefore != nil && s.cfg.WAL != nil {
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-			xlog.RecordRelationDefChanges(im, relDefsDB, relDefsBefore, s.cfg.WAL.WrittenLSN())
-		}
-	}
 	return w.WriteCommandComplete(tag)
-}
-
-// logicalSlotsExist reports whether any logical replication slot exists,
-// the condition under which DDL records relation-definition history
-// (M0149-0073c).
-func (s *Server) logicalSlotsExist() bool {
-	if s.cfg.Slots == nil {
-		return false
-	}
-	for _, sl := range s.cfg.Slots.List() {
-		if sl.Kind == xlog.SlotLogical {
-			return true
-		}
-	}
-	return false
 }
 
 // planCacheInvalidatingStmt reports whether the executed statement can have

@@ -143,8 +143,15 @@ func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(pa
 // noteRoutine is max_parallel_hazard for a function of a user: the parse tree is
 // searched, so a function counts that is inlined later.
 func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
-	if st := planStateOf(cat); st != nil && r != nil && r.Parallel != "s" && r.Parallel != "r" {
+	st := planStateOf(cat)
+	if st == nil || r == nil {
+		return
+	}
+	if r.Parallel != "s" && r.Parallel != "r" {
 		st.parallelUnsafe = true
+	}
+	if st.uses != nil && !st.viewOwnerSet && !st.inline.resolving {
+		st.uses.Routines = append(st.uses.Routines, r.OID)
 	}
 }
 
@@ -271,7 +278,9 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 				return nil, err
 			}
 		}
-		in[p] = coerceArgument(c, args[i], actual[i], fn.Declared[i])
+		if in[p], err = coerceArgument(cat, c, args[i], actual[i], fn.Declared[i]); err != nil {
+			return nil, err
+		}
 		if t := paramTyper(cat); t != nil {
 			deduceNode(t, in[p])
 		}
@@ -347,21 +356,24 @@ func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, erro
 }
 
 // coerceArgument is make_fn_arguments for one argument.
-func coerceArgument(c *parsefunc.Catalog, e Expr, from, to uint32) Expr {
+func coerceArgument(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, from, to uint32) (Expr, error) {
 	if from == to || to == parsefunc.AnyOID || to == parsefunc.RecordOID || parsefunc.IsPolymorphic(to) {
-		return e
+		return e, nil
 	}
 	name := c.GoopgTypeName(to)
+	if _, _, user := c.UserCastPathway(to, from, parsefunc.CoerceImplicit); user {
+		return ApplyCast(cat, c, &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, parsefunc.CoerceImplicit)
+	}
 	if _, domain := c.IsDomain(to); domain {
-		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}
+		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 	}
 	if c.IsRowType(from) && !c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
-		return e
+		return e, nil
 	}
 	if n, ok := e.(*NullConst); ok {
-		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}
+		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}, nil
 	}
-	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 }
 
 // checkPlainFunction refuses what only aggregate and window functions take.

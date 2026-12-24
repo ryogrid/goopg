@@ -156,7 +156,10 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 			from != parsefunc.UnknownOID && !f.c.IsBinaryCoercible(from, result) && !f.assignable(from, result) {
 			return refuse()
 		}
-		body = &CastExpr{pos: body.Pos(), Operand: body, TargetType: f.c.GoopgTypeName(result), SourceType: exprType(body).Name}
+		body, err = coerceCast(f.cat, &CastExpr{pos: body.Pos(), Operand: body, TargetType: f.c.GoopgTypeName(result), SourceType: exprType(body).Name}, parsefunc.CoerceAssignment)
+		if err != nil {
+			return nil, InlineError(err, r)
+		}
 	}
 	volatile, strict, collate, known := f.traits(t, body)
 	if !known || r.Strict && !strict || r.Volatile == "i" && volatile != 'i' || r.Volatile == "s" && volatile == 'v' {
@@ -191,7 +194,12 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 			}
 		}
 		if from := t.typeOf(arg); from != t.typeOf(p) {
-			return &CastExpr{pos: arg.Pos(), Operand: arg, TargetType: f.c.GoopgTypeName(t.typeOf(p)), SourceType: exprType(arg).Name}
+			cast, err := coerceCast(f.cat, &CastExpr{pos: arg.Pos(), Operand: arg, TargetType: f.c.GoopgTypeName(t.typeOf(p)), SourceType: exprType(arg).Name}, parsefunc.CoerceImplicit)
+			if err != nil {
+				ok = false
+				return e
+			}
+			return cast
 		}
 		return arg
 	}})

@@ -54,6 +54,33 @@ func (p *parser) operatorSymbol() (name string, ok bool) {
 	return t.Value, true
 }
 
+// parseOperatorWithArgs is operator_with_argtypes; a missing operand is "none".
+func (p *parser) parseOperatorWithArgs() (ObjectName, []string, error) {
+	name, err := p.parseOperatorName()
+	if err != nil {
+		return name, nil, err
+	}
+	if !p.acceptSymbol("(") {
+		return name, nil, p.errSyntaxAtCur()
+	}
+	var args []string
+	for _, end := range []string{",", ")"} {
+		if p.acceptIdentKeyword("none") {
+			args = append(args, "none")
+		} else {
+			t := p.operatorArgType()
+			if t == "" {
+				return name, nil, p.errSyntaxAtCur()
+			}
+			args = append(args, t)
+		}
+		if !p.acceptSymbol(end) {
+			return name, nil, p.errSyntaxAtCur()
+		}
+	}
+	return name, args, nil
+}
+
 // operatorDefinition is the definition list of CREATE OPERATOR.
 func (p *parser) operatorDefinition(ns *CompatNoopStmt) error {
 	ns.ArgTypes = []string{"", ""}

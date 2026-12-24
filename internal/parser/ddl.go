@@ -377,11 +377,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	// CREATE STATISTICS [IF NOT EXISTS] name [(types)] ON ... FROM table. M0097-0023.
 	case p.acceptIdentKeyword("statistics"):
 		return p.parseCreateStatisticsTail(t.Pos)
-	// CREATE RULE name AS ON event TO table [WHERE cond] DO ... — accept as no-op.
-	// Rules are not implemented in goopg v0; CREATE RULE succeeds silently so that
-	// DROP RULE can track rule existence.
+	// Rules are stored, but the server does not apply them.
 	case p.acceptIdentKeyword("rule"):
-		return p.parseCreateRuleTail(t.Pos)
+		return p.parseCreateRuleTail(t.Pos, orReplace)
 	// CREATE POLICY name ON table [AS {PERMISSIVE|RESTRICTIVE}] [FOR cmd]
 	// [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)] — records a
 	// row-security policy so it round-trips through pg_dump (pg_policy →
@@ -838,10 +836,32 @@ func (p *parser) parseAlterTablespaceTail(pos int) (Stmt, error) {
 
 // parseCastTypeName reads a (possibly schema-qualified, possibly multi-word)
 // type name in a CREATE/DROP CAST `(source AS target)` clause, stopping at the
-// AS keyword, a comma, or a closing/opening paren. CREATE CAST type names carry
-// no typmod, so the scan never has to balance parens. DU-002 slice 395.
+// AS keyword, a comma, or a closing paren.
 func (p *parser) parseCastTypeName() string {
-	return p.parseSimpleTypeName(KwAs)
+	name := p.parseSimpleTypeName(KwAs)
+	if name != "" && p.acceptSymbol("(") {
+		// A length or precision has no meaning for a cast.
+		for !p.acceptSymbol(")") && p.cur().Kind != TokenEOF {
+			p.advance()
+		}
+		if rest := p.parseSimpleTypeName(KwAs); rest != "" { // timestamp(3) with time zone
+			name += " " + rest
+		}
+	}
+	array := false
+	for name != "" && p.acceptSymbol("[") {
+		if p.cur().Kind == TokenIntLit {
+			p.advance()
+		}
+		if !p.acceptSymbol("]") {
+			return ""
+		}
+		array = true
+	}
+	if array {
+		name += "[]"
+	}
+	return name
 }
 
 // parseSimpleTypeName reads a (possibly schema-qualified, possibly multi-word)
@@ -904,9 +924,13 @@ func (p *parser) parseCreateCastTail(pos int) (Stmt, error) {
 		return nil, p.errSyntaxAtCur()
 	}
 	source := p.parseCastTypeName()
-	_ = p.acceptKeyword(KwAs)
+	if source == "" || !p.acceptKeyword(KwAs) {
+		return nil, p.errSyntaxAtCur()
+	}
 	target := p.parseCastTypeName()
-	_ = p.acceptSymbol(")")
+	if target == "" || !p.acceptSymbol(")") {
+		return nil, p.errSyntaxAtCur()
+	}
 	ns.ArgTypes = []string{source, target}
 
 	// Coercion method. Default to binary so a malformed tail still produces a
@@ -1187,6 +1211,11 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 			// valStr is the raw value; for string literals the lexer stores
 			// the literal without surrounding quotes already.
 			valStr := valTok.Value
+			for p.cur().Kind == TokenSymbol && p.cur().Value == "." { // a name with a schema
+				p.advance()
+				valStr += "." + p.cur().Value
+				p.advance()
+			}
 			switch key {
 			case "basetype":
 				stmt.HasBaseType = true
@@ -1652,145 +1681,130 @@ func parseSkipToSemicolonHelper(p *parser, stmt Stmt) (Stmt, error) {
 // ignored (e.g. CREATE OPERATOR, CREATE CAST). M0097-0027. Previously returned
 // DoStmt which failed with "DO block language not supported" and aborted
 // any enclosing transaction; CompatNoopStmt avoids that. M0097-0065.
-// parseCreateRuleTail parses a CREATE RULE statement as a no-op.
-// Rules are not implemented in goopg v0 but CREATE RULE must parse
-// successfully so that DROP RULE can track the existence of created rules.
-// The CREATE RULE syntax can have nested parens in the DO clause, so we
-// use depth tracking rather than a simple scan to semicolon.
-func (p *parser) parseCreateRuleTail(pos int) (Stmt, error) {
-	// Extract rule name (first token after RULE keyword).
-	ns := &CompatNoopStmt{pos: pos, Tag: "CREATE RULE", ObjType: "rule"}
-	if tok := p.cur(); tok.Kind == TokenIdent || tok.Kind == TokenKeyword {
-		ns.ObjName = ObjectName{Name: tok.Value}
-		p.advance()
+// parseCreateRuleTail parses a CREATE RULE statement after the word RULE
+// (RuleStmt, gram.y).
+func (p *parser) parseCreateRuleTail(pos int, orReplace bool) (Stmt, error) {
+	s := &CreateRuleStmt{pos: pos, Replace: orReplace}
+	name, err := p.parseIdent()
+	if err != nil {
+		return nil, err
 	}
-	// Scan for "ON <event>", "TO <tablename>" and detect the rule kind (DO ALSO,
-	// DO INSTEAD NOTHING, multi-statement, conditional, or utility action).
-	// M0097-0140.
-	depth := 0
-	seenDo := false      // passed DO keyword at depth 0
-	seenInstead := false // passed INSTEAD keyword at depth 0 after DO
-	seenAlso := false    // DO ALSO detected
-	hasWhere := false    // WHERE clause present before DO
-	gotKind := false     // rule kind already determined
-	event := ""          // ON <event> captured before TO (DU-002 slice 324)
-	isNothing := false   // a NOTHING action was seen at depth 0 after DO
-	hasAction := false   // a non-NOTHING action token was seen after DO
-	var qual Expr        // WHERE qualification captured before DO (DU-002 slice 359)
+	s.Name = identText(name)
+	if _, err := p.expectKeyword(KwAs); err != nil {
+		return nil, err
+	}
+	if _, err := p.expectKeyword(KwOn); err != nil {
+		return nil, err
+	}
+	switch s.Event = strings.ToUpper(p.cur().Value); s.Event {
+	case "SELECT", "INSERT", "UPDATE", "DELETE":
+		p.advance()
+	default:
+		return nil, p.errSyntaxAtCur()
+	}
+	if _, err := p.expectKeyword(KwTo); err != nil {
+		return nil, err
+	}
+	if s.Table, err = p.parseObjectName(); err != nil {
+		return nil, err
+	}
+	if p.acceptKeyword(KwWhere) {
+		if s.Qual, err = p.parseExpr(); err != nil {
+			return nil, err
+		}
+	}
+	if !p.acceptKeyword(KwDo) {
+		return nil, p.errSyntaxAtCur()
+	}
+	if p.acceptIdentKeyword("instead") {
+		s.Instead = true
+	} else {
+		p.acceptIdentKeyword("also")
+	}
+	if p.acceptKeyword(KwNothing) {
+		return s, nil
+	}
+	start := p.cur().Pos
+	actions, err := p.parseRuleActions()
+	if err != nil {
+		return nil, err
+	}
+	if len(actions) > 0 {
+		s.Action = p.captureSrcSpan(start, p.cur())
+	}
+	return s, nil
+}
 
-	for {
-		tok := p.cur()
-		if tok.Kind == TokenEOF {
+// RuleActions parses CreateRuleStmt.Action.
+func RuleActions(action string) ([]Stmt, error) {
+	if action == "" {
+		return nil, nil
+	}
+	toks, err := Lex(action)
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{tokens: toks, src: action}
+	return p.parseRuleActions()
+}
+
+func (p *parser) parseRuleActions() ([]Stmt, error) {
+	if !p.acceptSymbol("(") {
+		action, err := p.parseRuleAction()
+		if err != nil {
+			return nil, err
+		}
+		return []Stmt{action}, nil
+	}
+	var actions []Stmt
+	for !p.acceptSymbol(")") {
+		if p.acceptSymbol(";") {
+			continue // RuleActionStmtOrEmpty
+		}
+		action, err := p.parseRuleAction()
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, action)
+	}
+	return actions, nil
+}
+
+// parseRuleAction parses one RuleActionStmt, up to a semicolon, a parenthesis
+// that closes the list or the end of the input.
+func (p *parser) parseRuleAction() (Stmt, error) {
+	first := p.cur()
+	for depth := 0; p.cur().Kind != TokenEOF; p.advance() {
+		if p.cur().Kind != TokenSymbol {
+			continue
+		}
+		sym := p.cur().Value
+		if depth == 0 && (sym == ";" || sym == ")") {
 			break
 		}
-		if tok.Kind == TokenSymbol && tok.Value == ";" && depth == 0 {
-			break
+		switch sym {
+		case "(", "[":
+			depth++
+		case ")", "]":
+			depth--
 		}
-		if tok.Kind == TokenSymbol {
-			switch tok.Value {
-			case "(", "[":
-				if depth == 0 && seenInstead && !gotKind {
-					ns.RuleKind = "multi-statement DO INSTEAD"
-					gotKind = true
-				}
-				if depth == 0 && seenDo {
-					hasAction = true
-				}
-				depth++
-				p.advance()
-				continue
-			case ")", "]":
-				if depth > 0 {
-					depth--
-				}
-			}
-		}
-		if depth == 0 {
-			kw := strings.ToUpper(tok.Value)
-			switch {
-			case kw == "ON" && event == "" && !seenDo && ns.TableName.Name == "":
-				p.advance()
-				if ev := p.cur(); ev.Kind == TokenKeyword || ev.Kind == TokenIdent {
-					event = strings.ToUpper(ev.Value)
-					p.advance()
-				}
-				continue
-			case kw == "TO" && ns.TableName.Name == "" && !seenDo:
-				p.advance()
-				tname, _ := p.parseObjectName()
-				ns.TableName = tname
-				continue
-			case kw == "WHERE" && !seenDo:
-				hasWhere = true
-				// DU-002 slice 359: capture the WHERE qualification as a real
-				// expression AST so a conditional DO INSTEAD NOTHING rule can
-				// round-trip through pg_get_ruledef. Parse the a_expr directly
-				// rather than letting the flat token scan discard it; parseExpr
-				// consumes the whole balanced expression (including any parens) and
-				// leaves us positioned at DO, so skip the trailing p.advance().
-				p.advance() // consume WHERE
-				q, err := p.parseExpr()
-				if err != nil {
-					return nil, err
-				}
-				qual = q
-				continue
-			case kw == "DO" && !seenDo:
-				seenDo = true
-			case seenDo && !seenInstead && !seenAlso && kw == "INSTEAD":
-				seenInstead = true
-			case seenDo && !seenInstead && !seenAlso && kw == "ALSO":
-				ns.RuleKind = "DO ALSO"
-				seenAlso = true
-				gotKind = true
-			case seenDo && kw == "NOTHING":
-				isNothing = true
-				if seenInstead && !gotKind {
-					ns.RuleKind = "DO INSTEAD NOTHING"
-					gotKind = true
-				}
-			case seenInstead && !gotKind && kw == "NOTIFY":
-				ns.RuleKind = "utility"
-				gotKind = true
-				hasAction = true
-			case seenInstead && !gotKind:
-				// First meaningful token after INSTEAD: not NOTHING, not (, not NOTIFY.
-				if hasWhere {
-					ns.RuleKind = "conditional DO INSTEAD"
-				} else {
-					ns.RuleKind = "DO INSTEAD"
-				}
-				gotKind = true
-				hasAction = true
-			case seenDo && (seenAlso || (!seenInstead && !seenAlso)) && kw != "NOTHING":
-				// A command after DO / DO ALSO (e.g. DO INSERT …) — a real action.
-				hasAction = true
-			}
-		}
-		p.advance()
 	}
-
-	// DU-002 slice 324: the unconditional DO-NOTHING form (no WHERE, no action
-	// command) on an INSERT/UPDATE/DELETE event is modelled as a proper
-	// CreateRuleStmt so it round-trips through pg_dump. DU-002 slice 359 extends
-	// this to the CONDITIONAL DO-NOTHING form (`WHERE (qual) DO [INSTEAD]
-	// NOTHING`): the captured qual rides CreateRuleStmt.Qual and is deparsed at
-	// dump time. Every other form (action commands, DO ALSO with an action,
-	// utility actions) keeps the historical CompatNoopStmt behaviour untouched.
-	if isNothing && !hasAction && ns.ObjName.Name != "" && ns.TableName.Name != "" &&
-		(event == "INSERT" || event == "UPDATE" || event == "DELETE") &&
-		(!hasWhere || qual != nil) {
-		return &CreateRuleStmt{
-			pos:      pos,
-			Name:     ns.ObjName.Name,
-			Event:    event,
-			Table:    ns.TableName,
-			Instead:  seenInstead,
-			Qual:     qual,
-			RuleKind: ns.RuleKind,
-		}, nil
+	stmts, err := Parse(p.captureSrcSpan(first.Pos, p.cur()))
+	if se, ok := err.(*SyntaxError); ok {
+		moved := *se
+		moved.Pos += first.Pos
+		return nil, &moved
 	}
-	return ns, nil
+	if err != nil {
+		return nil, err
+	}
+	if len(stmts) == 1 {
+		switch stmts[0].(type) {
+		case *SelectStmt, *InsertStmt, *UpdateStmt, *DeleteStmt, *NotifyStmt:
+			return stmts[0], nil
+		}
+	}
+	return nil, &SyntaxError{Pos: first.Pos, Message: nearTextOf(p.src, first)}
 }
 
 // parseCreateStatisticsTail parses CREATE STATISTICS after the STATISTICS keyword.

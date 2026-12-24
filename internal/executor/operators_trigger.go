@@ -267,7 +267,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 		}
 		return nil, false
 	})
-	d, err := evalExprViaSQL(bound, ctx)
+	d, _, err := evalExprViaSQL(bound, ctx)
 	if err != nil {
 		return false, err
 	}

@@ -37,10 +37,11 @@ func PGCastColumnsPG18() []catalog.Column {
 // buildPGCastRow builds the pg_cast row for a user cast. Context/Method are
 // already stored in the registry as the single-char catalog codes.
 func buildPGCastRow(c *catalog.Cast) Row {
+	source, target := c.TypeOIDs()
 	return Row{
 		NewIntDatum(int64(c.OID)),
-		NewIntDatum(int64(catalog.TypeNameToOID(c.SourceType))),
-		NewIntDatum(int64(catalog.TypeNameToOID(c.TargetType))),
+		NewIntDatum(int64(source)),
+		NewIntDatum(int64(target)),
 		NewIntDatum(int64(c.FuncOID)),
 		NewStringDatum(c.Context),
 		NewStringDatum(c.Method),
@@ -91,9 +92,9 @@ func writeCastCatalogRow(ctx *Context, c *catalog.Cast) error {
 		buildIndexTupleOidKey(blk, off, c.OID), cmpKeyUint32); err != nil {
 		return err
 	}
+	source, target := c.TypeOIDs()
 	return insertCanonicalSysBtreeLeafInDB(ctx, pgCastRel(ctx, c.OID).DBOid, pgCastSourceTargetIndexOID,
-		buildIndexTupleOidOidKey(blk, off,
-			catalog.TypeNameToOID(c.SourceType), catalog.TypeNameToOID(c.TargetType)), cmpKeyOidOid)
+		buildIndexTupleOidOidKey(blk, off, source, target), cmpKeyOidOid)
 }
 
 // deleteCastCatalogRow stamps xmax on the cast's row (DROP CAST).
@@ -104,6 +105,25 @@ func deleteCastCatalogRow(ctx *Context, castOID uint32, xmax storage.Transaction
 		}
 		return binary.LittleEndian.Uint32(data[0:4]) == castOID
 	})
+}
+
+// dropCast removes a cast and its row.
+func dropCast(ctx *Context, im *catalog.InMemory, c *catalog.Cast) error {
+	if !im.DropCast(c.SourceType, c.TargetType, c.DBOid) || !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	deleteCastCatalogRow(ctx, c.OID, ctx.Tx.XID)
+	mirrorCastCatalogFiles(ctx)
+	return nil
+}
+
+// castDependencyDesc is getObjectDescription for a cast.
+func castDependencyDesc(ctx *Context, c *catalog.Cast) string {
+	source, target := c.TypeOIDs()
+	return "cast from " + formatTypeWithTypmod(ctx, source, -1) + " to " + formatTypeWithTypmod(ctx, target, -1)
 }
 
 // mirrorCastCatalogFiles propagates the pg_cast heap + both indexes to the

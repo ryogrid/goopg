@@ -67,7 +67,7 @@ func StoreTemplateObjects(ctx *Context, t *catalog.TemplateObjects) error {
 			return err
 		}
 	}
-	return nil
+	return StoreCommentRows(ctx)
 }
 
 // CheckTemplateTypes refuses the copied routines and operators that use a type

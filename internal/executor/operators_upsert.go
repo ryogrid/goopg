@@ -531,7 +531,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if err := o.checkSecondTime(rel, conflictPtr); err != nil {
 					return nil, err
 				}
-				updated, skip, err := o.evalUpdate(evalConflictRow, inserted)
+				updated, skip, err := o.evalUpdate(evalConflictRow, inserted, conflictPtr)
 				if err != nil {
 					return nil, err
 				}
@@ -1825,12 +1825,13 @@ func (o *upsertOp) maintainArbiterRow(row Row, ptr storage.ItemPointer) error {
 // (updatedRow, false, nil) when the update should apply,
 // (_, true, nil) when UpdateWhere evaluates false (skip silently
 // per upstream — no DO NOTHING fallback).
-func (o *upsertOp) evalUpdate(existing Row, inserted Row) (Row, bool, error) {
+func (o *upsertOp) evalUpdate(existing, inserted Row, at storage.ItemPointer) (Row, bool, error) {
 	merged := make(Row, 0, len(existing)+len(inserted))
 	merged = append(merged, existing...)
 	merged = append(merged, inserted...)
+	slot := returningSlot(merged, at, true)
 	if pred := o.plan.OnConflict.UpdateWhere; pred != nil {
-		v, err := evalExpr(pred, merged, o.ctx)
+		v, err := evalExprSlot(pred, slot, o.ctx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1847,7 +1848,7 @@ func (o *upsertOp) evalUpdate(existing Row, inserted Row) (Row, bool, error) {
 			updated[i] = existing[i]
 			continue
 		}
-		v, err := evalExpr(expr, merged, o.ctx)
+		v, err := evalExprSlot(expr, slot, o.ctx)
 		if err != nil {
 			return nil, false, err
 		}

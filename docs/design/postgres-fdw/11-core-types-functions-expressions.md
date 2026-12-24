@@ -478,7 +478,36 @@ The plan side (when to fetch `ROW(...)`, attribute 0 in `retrieved_attrs`) is do
 Split the source in `initdb/pg_stat_activity_view.go`: one function gives typed rows for a pid or all (NULL), and the view selects from it as in system_views.sql, joined to pg_database and pg_authid. Rules of `pg_stat_get_activity` (pgstatfuncs.c): one row for
 a pid, none if unknown; for other users' sessions `query` is `<insufficient privilege>` unless pg_read_all_stats. **Removes** 4276 (the statement ends at line 4282).
 
-## 15. Order and dependencies
+## 15. Casts made with CREATE CAST
+
+The executor converts values by the names of their types and knows no `pg_cast` rows of
+users. The planner therefore decides (`optimizer/usercast.go`):
+
+- `ApplyCast` is `coerce_to_target_type`. It asks `parsefunc.UserCastPathway`, which is
+  `find_coercion_pathway` limited to casts of users, and puts the call of the function in
+  the place of the `CastExpr`, with the length and the explicit flag if the function
+  takes them. The call is inlined like any other. `WITH INOUT` becomes a cast to text and
+  one from text. The elements of an array are converted by `CastExpr.Elem`, in which a
+  `CaseTestExpr` stands for the element; the fields of a row constructor one by one.
+- `WITHOUT FUNCTION` is accepted where the executor has the same value for both types
+  (strings, integers, two composite types, two ranges), else 0A000.
+- The contexts: `x::t` explicit; columns, variables and results of functions,
+  arguments of `EXECUTE` and conditions assignment; arguments of functions and
+  operators, `IN`, `CASE`, `COALESCE`, `UNION`, `VALUES` and arrays implicit.
+- Statements in a database without such casts pay one check of an empty map per
+  expression node. The analyzer leaves operators and conditions to the planner if a cast
+  starts at the type of an operand.
+- PL/pgSQL evaluates simple expressions without the planner and calls
+  `optimizer.ApplyUserCasts` for each node. A whole row is assigned field by field and
+  not cast, as `exec_move_row` does.
+
+A view is kept as text. `DROP FUNCTION` plans the views to find those that call the
+function, also through a cast or an operator, and refuses or cascades. PostgreSQL's view
+goes on to work after `DROP CAST`; goopg's could not be read any more, so `DROP CAST` is
+refused with 0A000 while a view uses the cast. Indexes, defaults, generated columns and
+CHECK constraints are not searched for functions, and give an error after such a drop.
+
+## 16. Order and dependencies
 
 The waves are those of document 15 §5. Within a wave the tasks are done in the order given.
 

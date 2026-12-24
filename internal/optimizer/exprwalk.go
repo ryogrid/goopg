@@ -143,7 +143,12 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 	case *CollateExpr:
 		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
 	case *CastExpr:
+		if x.Elem != nil {
+			return []exprSlot{{kind: slotSameScope, expr: &x.Operand}, {kind: slotSameScope, expr: &x.Elem}}, true
+		}
 		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+	case *CaseTestExpr:
+		return nil, true
 	case *UnaryOp:
 		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
 
@@ -657,6 +662,8 @@ func exprSelfKey(e Expr) (string, bool) {
 		// semantic, not metadata; it is also implied by the operand,
 		// which makes keying it free of false negatives.
 		return fmt.Sprintf("cast:%s/%s/%d", x.TargetType, x.SourceType, x.Typmod), true
+	case *CaseTestExpr:
+		return "casetest:" + typeNameWithArray(x.Type), true
 	case *UnaryOp:
 		return fmt.Sprintf("unary:%d", x.Op), true
 
@@ -786,6 +793,9 @@ func shallowCloneExpr(e Expr) (Expr, bool) {
 		c := *x
 		return &c, true
 	case *CastExpr:
+		c := *x
+		return &c, true
+	case *CaseTestExpr:
 		c := *x
 		return &c, true
 	case *UnaryOp:

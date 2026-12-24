@@ -80,6 +80,9 @@ func (c *InMemory) callerTempEnumKeyLocked(dbOid uint32, lowerName string) strin
 	}
 	for key, et := range c.enumTypes {
 		if et.TempOwner != "" && et.Name == lowerName && et.DBOid == dbOid && visibleTempEnum(et) {
+			if c.permanentTypeLocked(enumKey(dbOid, lowerName)) {
+				return ""
+			}
 			return key
 		}
 	}

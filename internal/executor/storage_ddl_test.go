@@ -975,8 +975,8 @@ func TestDDLCreateRuleRoundTrip(t *testing.T) {
 		"r_del":   "CREATE RULE r_del AS\n    ON DELETE TO public.t DO NOTHING;",
 	}
 	for _, r := range tbl.Rules {
-		got := buildRuleDefString(tbl, r)
-		if got != want[r.Name] {
+		got, err := buildRuleDefString(ctx, tbl, r, false)
+		if err != nil || got != want[r.Name] {
 			t.Errorf("pg_get_ruledef(%s) =\n%q\nwant\n%q", r.Name, got, want[r.Name])
 		}
 	}
@@ -1071,8 +1071,8 @@ func TestDDLCreateRuleConditionalRoundTrip(t *testing.T) {
 		if r.Qual == "" {
 			t.Errorf("rule %s has empty Qual", r.Name)
 		}
-		got := buildRuleDefString(tbl, r)
-		if got != want[r.Name] {
+		got, err := buildRuleDefString(ctx, tbl, r, false)
+		if err != nil || got != want[r.Name] {
 			t.Errorf("pg_get_ruledef(%s) =\n%q\nwant\n%q", r.Name, got, want[r.Name])
 		}
 	}

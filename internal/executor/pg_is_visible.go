@@ -48,6 +48,13 @@ func pgObjectIsVisible(fn string, arg Datum, ctx *Context) (result Datum, handle
 		return functionIsVisible(oid, ctx), true
 	case "pg_statistics_obj_is_visible":
 		return statisticsObjIsVisible(oid, ctx), true
+	case "pg_operator_is_visible":
+		// Only a temporary operator is known to be hidden.
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if op := im.LookupUserOperatorByOID(oid); op != nil && isTempSchemaName(userOperatorSchema(im, op)) {
+				return NewBoolDatum(false), true
+			}
+		}
 	}
 	return NullDatum, false
 }
@@ -101,7 +108,7 @@ func relationIsVisible(oid uint32, ctx *Context) Datum {
 		if schema == "" {
 			schema = "public"
 		}
-		return NewBoolDatum(RegObjectSchemaVisible(ctx, schema))
+		return NewBoolDatum(schema == ownTempSchema(ctx) || RegObjectSchemaVisible(ctx, schema))
 	} else {
 		return NullDatum
 	}
@@ -128,9 +135,10 @@ func functionIsVisible(oid uint32, ctx *Context) Datum {
 		return NewBoolDatum(roundTrips(spelling, "regprocedure", oid, ctx))
 	}
 	// A CREATE AGGREGATE routine carries no schema of its own (it lives
-	// in the public schema).
-	if _, ok := ctx.Catalog.LookupUserAggregateByOID(oid); ok {
-		return NewBoolDatum(RegObjectSchemaVisible(ctx, "public"))
+	// in the public schema), unless it is a temporary one.
+	if agg, ok := ctx.Catalog.LookupUserAggregateByOID(oid); ok {
+		temp := isTempSchemaName(ctx.Catalog.SchemaNameForOID(agg.NamespaceOID))
+		return NewBoolDatum(!temp && RegObjectSchemaVisible(ctx, "public"))
 	}
 	return NullDatum
 }
@@ -177,7 +185,7 @@ func resolveUserRoutineOnPath(rs *catalog.Routines, schema, fn, raw string, proc
 	}
 	schemas := []string{schema}
 	if schema == "" {
-		schemas = searchPathSchemas(ctx)
+		schemas = functionPath(ctx)
 	}
 	var found []*catalog.Routine
 	seen := map[string]bool{}
@@ -251,7 +259,7 @@ func userTypeOnPath(ctx *Context, oid uint32, schema string) bool {
 	if schema != "" {
 		return schema == typSchema
 	}
-	return RegObjectSchemaVisible(ctx, typSchema)
+	return typSchema == ownTempSchema(ctx) || RegObjectSchemaVisible(ctx, typSchema)
 }
 
 func userTypeSchema(cat catalog.Catalog, oid uint32) string {

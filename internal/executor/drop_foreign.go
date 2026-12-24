@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
@@ -152,11 +153,9 @@ func (d *foreignDDL) dropMembership(class, oid uint32) {
 }
 
 // forget removes the comment and the ACL of a dropped object.
-func (d *foreignDDL) forget(class, oid uint32) {
-	if _, ok := d.im.GetComment(class, oid, 0, commentDBOid(d.ctx)); ok {
-		d.im.SetComment(class, oid, 0, "", commentDBOid(d.ctx))
-	}
+func (d *foreignDDL) forget(class, oid uint32) error {
 	d.im.ForgetACL(catalog.ObjectACLKey(d.dbOid, oid))
+	return setComment(d.ctx, class, oid, 0, "")
 }
 
 func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) *dropObject {
@@ -174,8 +173,7 @@ func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) 
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgFdwRelOID, f.OID)
-			d.forget(pgFdwRelOID, f.OID)
-			return nil
+			return d.forget(pgFdwRelOID, f.OID)
 		}}
 }
 
@@ -197,8 +195,7 @@ func (d *foreignDDL) dropServerObject(o *ddlOp, srv *catalog.ForeignServer) *dro
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgForeignServerRelOID, srv.OID)
-			d.forget(pgForeignServerRelOID, srv.OID)
-			return nil
+			return d.forget(pgForeignServerRelOID, srv.OID)
 		}}
 }
 
@@ -239,7 +236,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 					out = append(out, d.dropTableObject(o, v))
 				}
 			}
-			for _, r := range functionsDependingOnTable(d.im, name) {
+			for _, r := range functionsDependingOnTable(d.im, d.dbOid, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
 			return out
@@ -266,6 +263,17 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
+			views := viewsUsing(d.ctx, d.im, d.dbOid, func(v *catalog.Table, u optimizer.Uses) bool { return slices.Contains(u.Routines, r.OID) },
+				func(def string) bool { return mayCall(d.im, d.dbOid, def, r) })
+			for _, v := range views {
+				out = append(out, d.dropTableObject(o, v))
+			}
+			for _, c := range d.im.ListCasts(d.dbOid) {
+				if c.FuncOID == r.OID {
+					out = append(out, &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
+						drop: func() error { return dropCast(d.ctx, d.im, c) }})
+				}
+			}
 			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
@@ -278,14 +286,16 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 // dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger calls. The function itself is left to the caller.
+// wrapper's handler or validator, or that a trigger, a cast or a view calls. The function itself is left to the caller.
 func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil
 	}
 	fn := d.dropFunctionObject(o, r)
-	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID })
+	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { 
+		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != pgCastClassOID && dep.class != depClassClass
+	})
 	if len(wrappers) == 0 {
 		return nil
 	}

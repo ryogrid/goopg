@@ -129,6 +129,58 @@ func (c *Catalog) FindCoercionPathway(target, source uint32, cc CoercionContext)
 	return PathNone, 0
 }
 
+// HasUserCasts reports whether the database has a cast made with CREATE CAST.
+func (c *Catalog) HasUserCasts() bool { return len(c.userCasts) > 0 }
+
+// UserCastPathway is FindCoercionPathway where a cast made with CREATE CAST decides,
+// for the elements if both types are arrays; user is false elsewhere.
+func (c *Catalog) UserCastPathway(target, source uint32, cc CoercionContext) (path CoercionPath, fn uint32, user bool) {
+	if len(c.userCasts) == 0 {
+		return PathNone, 0, false
+	}
+	source, target = c.GetBaseType(source), c.GetBaseType(target)
+	if source == target {
+		return PathNone, 0, false
+	}
+	if _, ok := c.cast(source, target); ok {
+		if _, builtin := c.casts[[2]uint32{source, target}]; builtin {
+			return PathNone, 0, false
+		}
+		path, fn = c.FindCoercionPathway(target, source, cc)
+		return path, fn, path != PathNone
+	}
+	if te, se := c.GetElementType(target), c.GetElementType(source); te != 0 && se != 0 && target != OIDVectorOID && target != Int2VectorOID {
+		if p, _, ok := c.UserCastPathway(te, se, cc); ok && p != PathNone {
+			return PathArrayCoerce, 0, true
+		}
+	}
+	return PathNone, 0, false
+}
+
+// HasImplicitUserCast reports whether an implicit cast made with CREATE CAST starts at t.
+func (c *Catalog) HasImplicitUserCast(t uint32) bool {
+	return c.userCastFrom(t, func(ctx byte) bool { return ctx == 'i' })
+}
+
+// HasUserCastFrom reports whether a cast made with CREATE CAST starts at t.
+func (c *Catalog) HasUserCastFrom(t uint32) bool {
+	return c.userCastFrom(t, func(byte) bool { return true })
+}
+
+func (c *Catalog) userCastFrom(t uint32, in func(context byte) bool) bool {
+	if len(c.userCasts) == 0 {
+		return false
+	}
+	t = c.GetBaseType(t)
+	elem := c.GetElementType(t) // an array is converted by the cast of its elements
+	for k, ci := range c.userCasts {
+		if (k[0] == t || k[0] == elem) && in(ci.context) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Catalog) FindTypmodCoercionFunction(oid uint32) (CoercionPath, uint32) {
 	path := PathFunc
 	if t := c.Type(oid); t != nil && t.Subscript == 'a' {

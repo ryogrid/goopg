@@ -231,8 +231,8 @@ type pubSubState struct {
 	pubGen atomic.Uint64
 	// pubHistory has the replaced states of the publications, oldest first
 	// (pubhistory.go).
-	pubHistory []pubVersion
-	histSource func() (end, oldest uint64, keep bool)
+	pubHistory []PublicationVersion
+	histSource func(pubs map[string]*Publication) (v PublicationVersion, oldest uint64, keep, ok bool)
 
 	// subRels is the tablesync state-machine store, keyed like
 	// pg_subscription_rel: subscription OID (srsubid) → RelOID →

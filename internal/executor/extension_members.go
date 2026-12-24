@@ -154,6 +154,8 @@ func (d *foreignDDL) languageMember(name string) *memberObject {
 		m.addr.OID, m.owner = l.OID, l.Owner
 	} else if name == "plpgsql" {
 		m.addr.OID = plpgsqlLanguageRowID
+	} else if oid := catalog.LanguageNameToOID(name); oid != 0 {
+		m.addr.OID, m.owner = oid, catalog.BootstrapSuperuserOID
 	} else {
 		return nil
 	}
@@ -417,7 +419,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			m = d.languageMember(n.Name)
 		case "aggregate":
 			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := d.im.LookupUserAggregateByName(n.Name); ok {
+			if a, ok := d.im.LookupUserAggregateByName(catalog.AggregateLookupName(n)); ok {
 				m = d.aggregateMember(a)
 			}
 		case "operator":
@@ -641,7 +643,9 @@ func (d *foreignDDL) dropExtensionObject(o *ddlOp, e catalog.Extension, behavior
 			if !d.im.DropExtension(e.OID, d.ctx.CurrentDatabase) {
 				return concurrentUpdate()
 			}
-			d.forget(pgExtensionRelOID, e.OID)
+			if err := d.forget(pgExtensionRelOID, e.OID); err != nil {
+				return err
+			}
 			return deleteExtensionRows(d.ctx, e.OID)
 		}}
 }

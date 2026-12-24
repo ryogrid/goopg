@@ -55,10 +55,39 @@ func (o *ddlOp) execCreateLanguage(s *parser.CreateLanguageStmt) error {
 				Message: fmt.Sprintf("replacing the built-in language %q is not supported", s.Name)}
 		}
 	}
-	im.PutUserLanguage(&catalog.UserLanguage{
+	return writeLanguageRow(o.ctx, im.PutUserLanguage(&catalog.UserLanguage{
 		DBOid: db, Name: s.Name, Owner: o.currentDDLOwnerOID(), Trusted: s.Trusted,
 		Handler: handler, Inline: inline, Validator: validator,
-	})
+	}))
+}
+
+// dropLanguages is DROP LANGUAGE. No function can be in a language of CREATE
+// LANGUAGE, so nothing depends on one.
+func (o *ddlOp) dropLanguages(s *parser.DropCompatStmt) error {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return &ExecError{Code: "0A000", Message: "DROP LANGUAGE requires the in-memory catalog"}
+	}
+	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	for _, n := range s.Names {
+		l, ok := im.LookupUserLanguage(db, n.Name)
+		switch {
+		case ok:
+			im.DropUserLanguage(l)
+			if err := deleteLanguageRow(o.ctx, l.OID); err != nil {
+				return err
+			}
+		case n.Name == "plpgsql":
+			return &ExecError{Code: "2BP01", Message: "cannot drop language plpgsql because extension plpgsql requires it",
+				Hint: "You can drop extension plpgsql instead."}
+		case catalog.LanguageNameToOID(n.Name) != 0:
+			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop language %s because it is required by the database system", n.Name)}
+		case s.IfExists:
+			o.ctx.AddNotice(fmt.Sprintf("language %q does not exist, skipping", n.Name))
+		default:
+			return undefinedObject("language \"%s\" does not exist", n.Name)
+		}
+	}
 	return nil
 }
 

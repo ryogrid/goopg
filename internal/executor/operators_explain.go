@@ -5891,7 +5891,18 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType) // of a composite type
 		}
 		return formatExprQual(x.Operand, reg, qualify)
+	case *optimizer.CaseTestExpr:
+		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
+		if x.Cast != nil {
+			// get_func_expr with showimplicit, as in every place but the root of an
+			// output column.
+			typ, ok := castTypeName(x.Cast.TargetType, 0)
+			if !ok {
+				typ = x.Cast.TargetType
+			}
+			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
 		if x.Operator != "" && len(x.Args) == 2 {

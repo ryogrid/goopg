@@ -30,6 +30,8 @@ import (
 type Context struct {
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
+	// caseTest is the value of a CaseTestExpr.
+	caseTest Datum
 	// permsChecked says that checkPlanPermissions accepted the running
 	// statement; a plan that did not pass there is checked by its scans.
 	permsChecked bool
@@ -146,6 +148,8 @@ type Context struct {
 	// `OuterRows[len(OuterRows)-Level]` — Level 1 is the
 	// innermost outer scope.
 	OuterRows []Row
+	// outerTIDs are the ctids of those rows that have one (pushOuterRow).
+	outerTIDs []outerTID
 
 	// Sublink result caches (Stage 10, D4.4/D4.5). Two stores over one
 	// shared byte budget (subqBudget, capped at WorkMem/4 per ch.06

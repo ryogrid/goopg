@@ -103,6 +103,16 @@ func (a *assigner) assignTo(col *catalog.Column, e Expr, from uint32, sure bool)
 			Hint:    "You will need to rewrite or cast the expression."}
 	}
 	x := &CastExpr{Operand: e, TargetType: c.GoopgTypeName(target), SourceType: exprType(e).Name, Assigned: col}
+	if c.HasUserCasts() {
+		if _, _, user := c.UserCastPathway(target, from, parsefunc.CoerceAssignment); user {
+			return ApplyCast(a.cat, c, x, parsefunc.CoerceAssignment)
+		}
+		if isRow {
+			if x, err = castFields(a.cat, c, x, target, parsefunc.CoerceAssignment); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if from == parsefunc.UnknownOID {
 		x.pos, x.SourceType = e.Pos(), UnknownTypeName
 		if err := checkConstant(a.cat, e, x.TargetType); err != nil {
