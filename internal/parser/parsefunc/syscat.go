@@ -86,7 +86,7 @@ type OperInfo struct {
 	Negator    uint32
 	Code       uint32
 	CanMerge   bool
-	Restrict   uint32 // oprrest, of a user operator only
+	Restrict   uint32 // oprrest
 }
 
 type castInfo struct {
@@ -196,6 +196,11 @@ func loadSyscat() *syscat {
 			s.collByName[f[2]] = oid(1)
 		case "B":
 			s.btree[oid(1)] = btreeOps{lt: oid(2), eq: oid(3), gt: oid(4)}
+		}
+	}
+	for _, e := range catalog.PGOperatorAllEntries() {
+		if o := s.opers[e.OID]; o != nil {
+			o.Restrict = e.Restrict
 		}
 	}
 	return s

@@ -642,6 +642,32 @@ func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) E
 }
 
 
+// overlapsCall is `row OVERLAPS row`.
+func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
+	ls, _ := l.(*lexerState)
+	var args []Expr
+	for i, e := range []Expr{left, right} {
+		var elems []Expr
+		if r, ok := e.(*RowExpr); ok {
+			elems = r.Elems
+		} else if f, ok := e.(*FuncCall); ok && f.Name.Schema == "" && f.Name.Name == "row" {
+			elems = f.Args
+		} else {
+			if ls != nil && ls.err == nil {
+				ls.err = &SyntaxError{Raw: true, Pos: pos, Message: `syntax error at or near "OVERLAPS"`}
+			}
+			return left
+		}
+		if len(elems) != 2 && ls != nil && ls.err == nil {
+			ls.err = &SyntaxError{Raw: true, Pos: e.Pos(), Message: "wrong number of parameters on " + [2]string{"left", "right"}[i] + " side of OVERLAPS expression"}
+		}
+		args = append(args, elems...)
+	}
+	call := specialFormCall(pos, "overlaps", args)
+	call.Name.Schema = "pg_catalog"
+	return call
+}
+
 // buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
 func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
 	patVal, patNull, patOK := similarToLiteralValue(pattern)

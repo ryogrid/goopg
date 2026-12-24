@@ -12954,7 +12954,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		}
 		if (name == "percentile_cont" || name == "percentile_disc") && argExpr != nil && argExpr2 == nil && len(withinGroupKeys) == 1 {
 			call := &FuncCall{pos: fc.Pos(), Args: []Expr{argExpr, withinGroupKeys[0].Expr}}
-			if err := checkBuiltinCall(call, fc.Name, cat); err != nil {
+			if err := checkBuiltinCall(call, fc.Name, false, cat); err != nil {
 				return AggregateCall{}, err
 			}
 		}
@@ -19089,6 +19089,9 @@ func exprType(e Expr) catalog.Type {
 		if x.Math != nil {
 			return catalog.Type{Name: x.Math.Result}
 		}
+		if x.ResultType != "" {
+			return catalog.Type{Name: x.ResultType}
+		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
@@ -19206,12 +19209,7 @@ func exprType(e Expr) catalog.Type {
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
-			// to_timestamp(double precision) is float8_timestamptz (pg_proc
-			// 1158, prorettype 1184). M0149-0078d.
-			if len(x.Args) == 1 {
-				return catalog.Type{Name: "timestamptz"}
-			}
-			return catalog.Type{Name: "timestamp"}
+			return catalog.Type{Name: "timestamptz"}
 		case "substr", "substring":
 			// bytea_substr returns bytea; text_substring returns text. The
 			// executor keys off the argument's Kind, so the advertised type

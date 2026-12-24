@@ -5965,7 +5965,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if l, r, ok := formatConvertedOperands(x, reg, qualify); ok {
 			return "(" + l + " " + x.Op.String() + " " + r + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + formatExprQual(x.Right, reg, qualify) + ")"
+		right := formatExprQual(x.Right, reg, qualify)
+		if _, ok := x.Right.(*optimizer.StringConst); ok {
+			switch x.Op {
+			case parser.OpJSONGet, parser.OpJSONGetText:
+				right += "::text"
+			case parser.OpJSONPathGet, parser.OpJSONPathGetText:
+				right += "::text[]"
+			}
+		}
+		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
@@ -6020,10 +6029,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
+		if x.Math != nil && x.Math.Coercion {
+			return formatExprQual(x.CastForm(), reg, qualify)
+		}
 		if x.Cast != nil {
 			// get_func_expr with showimplicit; see explainScanProjectionOutput.
 			typ, ok := castTypeName(x.Cast.TargetType, 0)
@@ -6031,6 +6046,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				typ = x.Cast.TargetType
 			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
+		if x.Math != nil && x.Math.Name == "overlaps" && len(x.Args) == 4 {
+			parts := make([]any, 4)
+			for i, a := range x.Args {
+				if c, ok := a.(*optimizer.CastExpr); ok && !c.Explicit {
+					a = c.Operand
+				}
+				parts[i] = formatExprQual(a, reg, qualify)
+			}
+			return fmt.Sprintf("((%s, %s) OVERLAPS (%s, %s))", parts...)
 		}
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
@@ -6204,6 +6229,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		lit := x.Value
 		if x.Unit != "" {
 			lit += " " + x.Unit
+		}
+		if d, err := evalIntervalLit(x); err == nil {
+			lit = d.Format()
 		}
 		return "'" + strings.ReplaceAll(lit, "'", "''") + "'::interval"
 	case *optimizer.ExistsExpr:

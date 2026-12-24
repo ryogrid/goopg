@@ -388,7 +388,7 @@ older versions in array columns is binary on disk, so no migration; statistics t
 
 **State.** Of the names in pg_proc, 921 cannot be called: 649 implement operators, 25 casts, 120 are support or aggregate functions, 140 are ordinary.
 
-- **Operator and cast functions**: generic. When name lookup finds an unimplemented pg_proc row, find the operator with that `oprcode` (or the cast with that `castfunc`) and evaluate it. `int4eq(1, 2)`, `btint4cmp` (from the comparator) become callable. One file, `executor/builtin_by_oprcode.go`.
+- **Operator and cast functions**: generic. The planner resolves every built-in call to its pg_proc row. If a cast has that `castfunc` or an operator that `oprcode`, the call runs as the cast or the operator: `int4eq(1, 2)`, `date(ts)`, `int4(x)`. New functions are registered by their OID in `executor/builtin_procs.go` and called with arguments of the declared types; an operator whose function is registered runs it (inet, geometry, jsonb).
 - **Needed for the lists**: `make_interval` (named arguments and defaults from §2; defaults of built-ins are in `system_functions.sql`), OVERLAPS (all `overlaps` forms as in system_functions.sql and date.c; grammar `row OVERLAPS row` → function call, "wrong number of parameters on left side of OVERLAPS expression"),
   `jsonb_typeof`/`json_typeof`, inet functions (`host, text, abbrev, family, masklen, netmask, network, broadcast, hostmask, set_masklen, inet_same_family, inet_merge`),
   `int[] = ARRAY[...]` (types `int4[]`, solved by operator resolution on both sides), point operators `~=`, `<->`, `<@`; `pt = pt` → 42883.

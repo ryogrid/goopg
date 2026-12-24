@@ -35,6 +35,9 @@ type OperatorCall struct {
 	// Restrict is the built-in operator whose estimator oprrest names, of
 	// OpUnknown for none.
 	Restrict parser.OpCode
+	// Selectivity is what the restriction estimator returns without statistics, 0 for one
+	// that is not known.
+	Selectivity float64
 	// Merges and Hashes say that it is mergejoinable and hashjoinable.
 	Merges, Hashes bool
 	// Equality has the operand types of the built-in "=" with the same function.
@@ -66,6 +69,27 @@ var estimators = map[uint32]parser.OpCode{
 	101: parser.OpEq, 102: parser.OpNe, 103: parser.OpLt, 104: parser.OpGt, 336: parser.OpLe, 337: parser.OpGe,
 }
 
+// defaultSelectivity is for the estimators that goopg does not have: those of geo_selfuncs.c,
+// network_selfuncs.c and matchingsel.
+func defaultSelectivity(o *parsefunc.OperInfo) float64 {
+	switch o.Restrict {
+	case 139: // areasel
+		return 0.005
+	case 1300: // positionsel
+		return 0.1
+	case 1302: // contsel
+		return 0.001
+	case 3560: // networksel
+		if o.Name == "&&" {
+			return 0.01
+		}
+		return 0.005
+	case 5040: // matchingsel
+		return 0.01
+	}
+	return 0
+}
+
 // analysisError gives an error of package parsefunc its position.
 func analysisError(pos int, err error) error {
 	if e, ok := err.(*parsefunc.Error); ok {
@@ -93,7 +117,7 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 	}
 	p := o.Proc
 	call := &OperatorCall{OID: o.OID, Schema: o.Schema, Name: o.Name, Quantifier: op.Quantifier,
-		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict]}
+		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict], Selectivity: defaultSelectivity(o.OperInfo)}
 	if op.Quantifier == "" && len(args) == 2 {
 		call.Merges, call.Hashes = joinableOperator(cat, o.OID)
 		if left, right := builtinEquality(cat, p.OID); left != 0 {
@@ -242,7 +266,7 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if cat == nil {
 		return nil, false, nil
 	}
-	if slices.ContainsFunc(args, IsTextSearchValue) {
+	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(e, code) }) {
 		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
 			if err != nil {
 				return nil, false, err
@@ -273,6 +297,24 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	}
 	e, err = inlineOperator(cat, e)
 	return e, err == nil, err
+}
+
+// HasProcOperators is hasProcOperators for an expression of PL/pgSQL.
+func HasProcOperators(e Expr, code parser.OpCode) bool { return hasProcOperators(e, code) }
+
+// hasProcOperators: the operators of the type, or some of them, are calls of functions
+// (parsefunc.Implemented).
+func hasProcOperators(e Expr, code parser.OpCode) bool {
+	t := exprType(e)
+	switch t.Name {
+	case "pg_lsn":
+		return !t.IsArray && (code == parser.OpAdd || code == parser.OpSub)
+	case "inet", "cidr", "point", "box", "path", "circle", "lseg", "line", "polygon":
+		return !t.IsArray
+	case "jsonb":
+		return !t.IsArray && code == parser.OpSub
+	}
+	return false
 }
 
 // overBaseType is an operand of a built-in operator: a domain's operators are
@@ -511,23 +553,25 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that
 // is not a call with the same operands.
 func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
-	same := func(e Expr) Expr {
-		if fc, ok := e.(*FuncCall); ok && len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r {
-			return fc
-		}
+	e := operatorImpl(pos, code, l, r)
+	if fc, ok := e.(*FuncCall); ok && !(len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r) {
 		return nil
 	}
+	return e
+}
+
+func operatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
 	if fc, ok := bitStringOpCall(pos, code, l, r); ok {
-		return same(fc)
+		return fc
 	}
 	if fc, ok := moneyArithCall(pos, code, l, r); ok {
-		return same(fc)
+		return fc
 	}
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
-		return same(e)
+		return e
 	}
 	if e, ok := rangeOpCall(pos, code, l, r); ok {
-		return same(e)
+		return e
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}
 }
@@ -543,6 +587,26 @@ func (x *FuncCall) BinaryForm(l, r Expr) *BinaryOp {
 	return b
 }
 
+// CastForm is the expression that a call with Math.CastFrom runs as.
+func (x *FuncCall) CastForm() *CastExpr {
+	return &CastExpr{Operand: x.Args[0], TargetType: x.Math.Result, SourceType: x.Math.CastFrom, Explicit: true}
+}
+
+// OperatorForm is the expression that a call with Math.Operator runs as.
+func (x *FuncCall) OperatorForm() Expr {
+	f := *x
+	f.ReturnType, f.Op = x.Math.Result, &OperatorCall{Code: x.Math.Operator}
+	if len(x.Args) == 1 {
+		return f.UnaryForm()
+	}
+	if impl := operatorImpl(x.pos, x.Math.Operator, x.Args[0], x.Args[1]); impl != nil {
+		if _, ok := impl.(*BinaryOp); !ok {
+			return impl
+		}
+	}
+	return f.BinaryForm(x.Args[0], x.Args[1])
+}
+
 // UnaryForm is BinaryForm for a prefix operator.
 func (x *FuncCall) UnaryForm() *UnaryOp {
 	return &UnaryOp{pos: x.pos, Op: x.Op.Code, Operand: x.Args[0]}
@@ -556,6 +620,9 @@ func operatorSelectivity(x *FuncCall, child Node) (float64, bool) {
 	}
 	if s, ok := textMatchSelectivity(x); ok && x.Op.ProcSchema == "" {
 		return s, true
+	}
+	if x.Op.Selectivity != 0 {
+		return x.Op.Selectivity, true
 	}
 	if x.Op.Restrict == parser.OpUnknown || len(x.Args) != 2 {
 		return 0.5, true

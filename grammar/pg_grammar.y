@@ -2623,6 +2623,11 @@ a_expr:
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{$1})
 			}
+	/* gram.y: row OVERLAPS row. A row is a c_expr here. */
+	| c_expr OVERLAPS c_expr
+			{
+				$$ = overlapsCall(yylex, $<p>2, $1, $3)
+			}
 	| a_expr Op a_expr
 			{
 				$$ = operatorExpr($<p>2, qname{parts: []string{$2}}, $1, $3)

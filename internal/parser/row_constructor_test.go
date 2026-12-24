@@ -43,9 +43,9 @@ func TestImplicitRowConstructor(t *testing.T) {
 	// `'(' a_expr ')' opt_indirection`); the implicit row `(a, b)` takes no
 	// indirection in PG either (implicit_row), so `(a, b).f1` stays an error.
 	assertParity(t, "SELECT (a).b FROM t")
+	assertParity(t, "SELECT (a, b) OVERLAPS (c, d)")
 	for _, q := range []string{
 		"SELECT (a, b).f1 FROM t",
-		"SELECT (a, b) OVERLAPS (c, d)",
 	} {
 		assertBothReject(t, q)
 	}

@@ -5362,6 +5362,19 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			return evalCast(NewStringDatum(timeTZText(d)), targetType, pos, ctx)
 		}
 	}
+	switch {
+	case d.Kind == KindInterval && strings.EqualFold(targetType, "time"):
+		return intervalToTime(d)
+	case sourceType == "jsonb" && d.Kind == KindString:
+		if out, ok, err := castJSONBScalar(d, targetType, pos, ctx); ok {
+			return out, err
+		}
+	case d.Kind == KindInt && targetType == "char": // i4tochar
+		if d.Int < math.MinInt8 || d.Int > math.MaxInt8 {
+			return NullDatum, &ExecError{Code: "22003", Message: `"char" out of range`}
+		}
+		return NewStringDatum(charTypeDisplayForm(byte(d.Int))), nil
+	}
 	if isTimeOfDaySource(sourceType) && strings.EqualFold(targetType, "interval") && !d.IsNull() {
 		return timeToInterval(d)
 	}
@@ -16699,19 +16712,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	// ── Type conversion functions (M0097-0005) ────────────────────────────
 	case "to_number":
-		// to_number(text, fmt) → numeric — simplified: parse as numeric
-		if len(x.Args) >= 1 {
-			s, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || s.IsNull() {
-				return NullDatum, err
-			}
-			cleaned := strings.TrimSpace(strings.ReplaceAll(s.StringValue(), ",", ""))
-			m, sc, perr := parseNumeric(cleaned)
-			if perr != nil {
-				return NewStringDatum(cleaned), nil
-			}
-			return newNumeric(m, int(sc)), nil
+		text, format, ok, err := fromCharArgs(x, slot, ctx)
+		if err != nil || !ok {
+			return NullDatum, err
 		}
+		return toNumber(text, format, localeConvFromCtx(ctx))
 	case "to_hex":
 		// to_hex32/to_hex64 zero-extend the argument's two's-complement bit
 		// pattern rather than sign-formatting it (PG oracle:
@@ -18684,43 +18689,6 @@ func datumInt64(d Datum) (int64, bool) {
 	return 0, false
 }
 
-// evalToDate implements PostgreSQL's `to_date(text, text)` for the
-// format codes HammerDB TPC-H Q15 uses (`YYYY-MM-DD`). It reuses
-// `pgFormatToGoLayout` from to_timestamp and truncates the result
-// to midnight UTC so the value behaves like a DATE rather than a
-// timestamp. Real upstream parity (timezone, era handling, locale
-// month names) waits on the type system; this is scoped to "make
-// Q15 plan and run without rejecting the conversion".
-func evalToDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if len(x.Args) != 2 {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_date(text, text) requires exactly 2 arguments"}
-	}
-	src, err := evalExprSlot(x.Args[0], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	fmtArg, err := evalExprSlot(x.Args[1], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	if src.IsNull() || fmtArg.IsNull() {
-		return NullDatum, nil
-	}
-	if (src.Kind != KindString) || (fmtArg.Kind != KindString) {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_date arguments must be text"}
-	}
-	goLayout := pgFormatToGoLayout(fmtArg.StringValue())
-	t, perr := time.Parse(goLayout, src.StringValue())
-	if perr != nil {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_date: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
-	}
-	year, month, day := t.UTC().Date()
-	out := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
-	d := NewTimeDatum(out)
-	d.TimeSub = TimeSubDate // mark as DATE type for Postgres MDY display. M0097-0063.
-	return d, nil
-}
-
 // evalSubstr implements PostgreSQL's `substr(string, from [, count])`
 // (alias `substring`) using 1-based byte indexing — matches upstream's
 // `text_substr` semantics for ASCII/single-byte text. HammerDB TPC-H
@@ -19029,42 +18997,6 @@ func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
 	return NewStringDatum(src[so:eo]), nil
 }
 
-// evalToTimestamp implements PostgreSQL's `to_timestamp(text,
-// text)` for the format specifiers HammerDB's TPC-H loader uses
-// (`YYYY`, `Mon`, `MM`, `DD`, plus optional time-of-day pieces).
-// Real upstream parity (timezone handling, locale-aware month
-// names, fractional seconds) waits on the type system; this is
-// deliberately scoped to "make the loader work without rejecting
-// rows".
-func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if len(x.Args) == 1 {
-		return evalFloat8Timestamptz(x, slot, ctx)
-	}
-	if len(x.Args) != 2 {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp(text, text) requires exactly 2 arguments"}
-	}
-	src, err := evalExprSlot(x.Args[0], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	fmtArg, err := evalExprSlot(x.Args[1], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	if src.IsNull() || fmtArg.IsNull() {
-		return NullDatum, nil
-	}
-	if (src.Kind != KindString) || (fmtArg.Kind != KindString) {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp arguments must be text"}
-	}
-	goLayout := pgFormatToGoLayout(fmtArg.StringValue())
-	t, perr := time.Parse(goLayout, src.StringValue())
-	if perr != nil {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_timestamp: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
-	}
-	return NewTimeDatum(t.UTC()), nil
-}
-
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
 // float8_timestamptz (postgres/src/backend/utils/adt/timestamp.c): Unix-epoch
 // seconds to a timestamptz, rounded to the microsecond; NaN is an error, the
@@ -19100,46 +19032,6 @@ func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (
 	const pgEpochUnixSecs = (2451545 - 2440588) * 86400
 	usecs := int64(math.RoundToEven((seconds-pgEpochUnixSecs)*1e6)) + pgEpochUnixSecs*1e6
 	return NewTimestampTZDatum(time.UnixMicro(usecs).UTC()), nil
-}
-
-// pgFormatToGoLayout translates a v0 subset of upstream PG's
-// to_timestamp() format codes into a Go time-package layout.
-// Codes are matched longest-first inside a left-to-right scan;
-// any character that isn't a recognised code passes through as a
-// literal separator. Unknown codes are kept verbatim — Go's
-// time.Parse will error if they don't match the input.
-func pgFormatToGoLayout(s string) string {
-	codes := []struct {
-		from, to string
-	}{
-		{"YYYY", "2006"},
-		{"YY", "06"},
-		{"MON", "Jan"},
-		{"Mon", "Jan"},
-		{"MM", "01"},
-		{"DD", "02"},
-		{"HH24", "15"},
-		{"HH", "03"},
-		{"MI", "04"},
-		{"SS", "05"},
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		matched := false
-		for _, c := range codes {
-			if i+len(c.from) <= len(s) && s[i:i+len(c.from)] == c.from {
-				b.WriteString(c.to)
-				i += len(c.from)
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			b.WriteByte(s[i])
-			i++
-		}
-	}
-	return b.String()
 }
 
 // subqueryCacheKey builds a deterministic string key from an
@@ -20108,17 +20000,16 @@ func charTypeParseOctalEscape(s string) (byte, bool) {
 
 // charTypeDisplayForm returns the PostgreSQL charout() display form for a byte value:
 // - Byte 0 → "" (null byte → empty, matching PostgreSQL's chartotext behavior)
-// - Printable ASCII (32-126) → single character
-// - Non-printable → \NNN (3-digit octal escape)
+// - ASCII → single character
+// - with the high bit → \NNN (3-digit octal escape)
 // M0097-0003.
 func charTypeDisplayForm(b byte) string {
 	if b == 0 {
 		return ""
 	}
-	if b >= 32 && b <= 126 {
+	if b < 0x80 {
 		return string([]byte{b})
 	}
-	// Non-printable: format as \NNN octal.
 	return fmt.Sprintf("\\%03o", b)
 }
 
@@ -20569,6 +20460,12 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
 		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
 		return NewStringDatum(text), err
+	}
+	if x.SourceType == "char" && int4TypeName(castTargetType) && v.Kind == KindString {
+		in, isCast := x.Operand.(*optimizer.CastExpr) // char(n) has a length
+		if t, _ := optimizer.ExprResultType(x.Operand); len(t.Args) == 0 && !(isCast && in.Typmod > 0) {
+			return charToInt4(v), nil
+		}
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {

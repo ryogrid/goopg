@@ -29,6 +29,10 @@ func evalOperatorCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (d Dat
 		d, err = evalExprSlot(x.BinaryForm(x.Args[0], x.Args[1]), slot, ctx)
 		return d, true, err
 	case op.ProcSchema == "":
+		if p, ok := builtinProcs[op.Proc]; ok {
+			d, err = callBuiltinProc(p, x, slot, ctx)
+			return d, true, err
+		}
 		return Datum{}, false, nil
 	}
 	args := make([]Datum, len(x.Args))

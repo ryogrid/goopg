@@ -3512,7 +3512,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, err
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
-		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) {
+		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
+			optimizer.HasProcOperators(left, x.Op) || optimizer.HasProcOperators(right, x.Op) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
@@ -3564,7 +3565,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			}
 			args = append(args, pa)
 		}
-		return &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}, nil
+		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
+		if frame.cat != nil && !isRow && parsefunc.NeedsOverload(x.Name.Name) {
+			if err := optimizer.ResolveOverload(call, x, frame.cat); err != nil {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it
+			}
+		}
+		return call, nil
 	case *parser.ArrayConstructorExpr:
 		largs := make([]optimizer.Expr, len(x.Elements))
 		for i, el := range x.Elements {

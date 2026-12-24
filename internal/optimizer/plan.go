@@ -972,6 +972,9 @@ type FuncCall struct {
 	Op *OperatorCall
 	// Math is the overload of a mathematical function (resolveMathCall).
 	Math *MathFunction
+	// ResultType is the declared type of a built-in function for which exprType has no
+	// rule. ReturnType marks a user's function.
+	ResultType string
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.

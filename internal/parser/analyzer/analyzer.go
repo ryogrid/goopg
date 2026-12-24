@@ -1627,6 +1627,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
 				leftTyp, rightTyp = l, r
 			}
+			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || isUnknownType(leftTyp) && x.Op == parser.OpSub && (rightTyp.IsArray || strings.HasSuffix(rightTyp.Name, "[]")) {
+				return catalog.Type{Name: "unknown"}, nil
+			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
 				// An interval operand no arm above accepted (interval + int,
 				// interval - timestamp): PG finds no operator for the pair
@@ -3854,6 +3857,9 @@ func isComparable(left, right catalog.Type) bool {
 	if isTimestampLike(left) && isTimestampLike(right) {
 		return true
 	}
+	if (left.Name == "inet" || left.Name == "cidr") && (right.Name == "inet" || right.Name == "cidr") {
+		return true
+	}
 	// String literals (text) are comparable with date/time types via implicit cast.
 	// PostgreSQL resolves text→timestamp/date/time at runtime. M0097-0004.
 	if isStringTypeName(left.Name) && isTimestampLike(right) {
@@ -4636,4 +4642,13 @@ func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column
 // isRowType is type_is_rowtype: all such types are compared as records.
 func isRowType(cat catalog.Catalog, t catalog.Type) bool {
 	return !t.IsArray && (strings.EqualFold(t.Name, "record") || cat != nil && catalog.RowTypeColumns(cat, t) != nil)
+}
+
+// hasOwnArithmetic: the planner selects the operator for these types.
+func hasOwnArithmetic(t catalog.Type) bool {
+	switch t.Name {
+	case "inet", "cidr", "point", "box", "path", "circle", "jsonb":
+		return !t.IsArray
+	}
+	return false
 }

@@ -827,6 +827,14 @@ func (d *viewDeparser) expr(e parser.Expr) {
 			d.fail()
 		}
 	case *parser.FuncCall:
+		if x.Name.Schema == "pg_catalog" && x.Name.Name == "overlaps" && len(x.Args) == 4 { // get_func_sql_syntax
+			for i, before := range []string{"((", ", ", ") OVERLAPS (", ", "} {
+				d.appendString(before)
+				d.expr(x.Args[i])
+			}
+			d.appendString("))")
+			return
+		}
 		d.funcCall(x)
 	default:
 		d.fail()
