@@ -88,6 +88,29 @@ func storedRulesOver(ctx *Context, tbl *catalog.Table, drop int) ([]storedRule, 
 	return out, failed
 }
 
+// viewStoredAsTree reports whether the query of view is a node tree in
+// pg_rewrite, not SQL text.
+func viewStoredAsTree(ctx *Context, view uint32) bool {
+	if !catalogHeapSyncAvailable(ctx) {
+		return false
+	}
+	cols := PGRewriteColumnsPG18()
+	tree := false
+	stampCatalogRowsTuple(ctx, pgRewriteRel(ctx), storage.InvalidTransactionID, func(ht storage.HeapTuple) bool {
+		if len(ht.Data) < pgRewriteEvClassOffset+4 || binary.LittleEndian.Uint32(ht.Data[pgRewriteEvClassOffset:]) != view {
+			return false
+		}
+		row := make(Row, len(cols))
+		err := DecodeRowIntoMctxPGTuple(row, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), int(ht.Header.Infomask2&storage.HeapNattsMask), nil)
+		if err == nil && row[1].StringValue() == viewRuleName {
+			action := row[7].StringValue()
+			tree = strings.HasPrefix(action, "({") || nodes.IsOutOfLine(action)
+		}
+		return false
+	})
+	return tree
+}
+
 // dependsOnTable asks the pg_depend rows that PostgreSQL wrote for a rule.
 func dependsOnTable(ctx *Context, rule, table uint32) bool {
 	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgDependRelOID, Fork: storage.MainFork}

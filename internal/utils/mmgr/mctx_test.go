@@ -322,3 +322,30 @@ func TestResetReusesChunks(t *testing.T) {
 		t.Fatalf("chunk list grew from %d to %d over 50 reset cycles", peak, len(c.chunks))
 	}
 }
+
+// TestClobberFreedMemory: with clobberFreed, what a context gives back is
+// overwritten, and its id does not lead to nothing.
+func TestClobberFreedMemory(t *testing.T) {
+	defer func(old bool) { clobberFreed = old }(clobberFreed)
+	clobberFreed = true
+	c := Acquire(nil, KindStmt)
+	b := c.Alloc(4)
+	copy(b, "keep")
+	c.Reset()
+	if string(b) != "\x7f\x7f\x7f\x7f" {
+		t.Errorf("after Reset: %q", b)
+	}
+	b = c.Alloc(4)
+	copy(b, "keep")
+	id := c.ID()
+	c.Release()
+	if string(b) != "\x7f\x7f\x7f\x7f" {
+		t.Errorf("after Release: %q", b)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("a value of a released context was read")
+		}
+	}()
+	Lookup(id).Bytes(0, 4)
+}

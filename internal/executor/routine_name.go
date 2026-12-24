@@ -190,11 +190,6 @@ func (o *ddlOp) dropRoutines(kind string, items []parser.DropFunctionItem, ifExi
 		case f.agg != nil:
 			roots = append(roots, d.dropAggregateObject(o, f.agg))
 		default:
-			if behavior != parser.DropCascade {
-				if err := o.checkPartitionKeysUse(d, f.r); err != nil {
-					return err
-				}
-			}
 			roots = append(roots, d.dropRoutineRoot(o, f.r))
 		}
 	}
@@ -202,22 +197,6 @@ func (o *ddlOp) dropRoutines(kind string, items []parser.DropFunctionItem, ifExi
 		return nil
 	}
 	return o.performDeletions(roots, behavior)
-}
-
-// checkPartitionKeysUse refuses to drop a function that a partition key may call.
-// The key is kept as text, so a table counts if it names a function like r.
-func (o *ddlOp) checkPartitionKeysUse(d *foreignDDL, r *catalog.Routine) error {
-	var tables []string
-	for _, tbl := range d.im.AllTables(ctxSeqDBOid(o.ctx)) {
-		if slices.ContainsFunc(tbl.PartitionKeyExprs, func(e parser.Expr) bool { return funcExprContainsName(e, strings.ToLower(r.Name)) }) {
-			tables = append(tables, fmt.Sprintf("table %s depends on function %s", tbl.Name, routineDependencyDesc(r)))
-		}
-	}
-	if len(tables) == 0 {
-		return nil
-	}
-	return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop function %s because other objects depend on it", routineDependencyDesc(r)),
-		Detail: strings.Join(tables, "\n"), Hint: "Use DROP ... CASCADE to drop the dependent objects too."}
 }
 
 // functionKind is pg_proc.prokind.

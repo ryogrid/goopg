@@ -1,0 +1,199 @@
+# setup
+CREATE TABLE o (id int, cust int, note text) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE o1 PARTITION OF o FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE o2 (note text, id int, cust int) SERVER s2 OPTIONS (schema_name 'r')
+ALTER TABLE o ATTACH PARTITION o2 FOR VALUES FROM (100) TO (200)
+CREATE TABLE o3 PARTITION OF o FOR VALUES FROM (200) TO (300)
+CREATE TABLE i (id int, line int, qty int) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE i1 PARTITION OF i FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE i2 PARTITION OF i FOR VALUES FROM (100) TO (200) SERVER s2 OPTIONS (schema_name 'r')
+CREATE TABLE i3 PARTITION OF i FOR VALUES FROM (200) TO (300)
+INSERT INTO o3 SELECT g, g % 7, 'o' || g FROM generate_series(200, 210) g
+INSERT INTO i3 SELECT g, 1, g % 5 FROM generate_series(200, 210, 2) g
+ANALYZE o
+  s1: SELECT id, cust, note FROM r.o1
+  s1: SELECT id, cust, note FROM r.o1
+  s2: SELECT note, id, cust FROM r.o2
+  s2: SELECT note, id, cust FROM r.o2
+  s1: SELECT pg_catalog.pg_relation_size('r.o1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.o2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o1'::pg_catalog.regclass
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o2'::pg_catalog.regclass
+  s1: SELECT pg_catalog.pg_relation_size('r.o1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o1'::pg_catalog.regclass
+  s2: SELECT pg_catalog.pg_relation_size('r.o2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o2'::pg_catalog.regclass
+ANALYZE i
+  s1: SELECT id, line, qty FROM r.i1
+  s1: SELECT id, line, qty FROM r.i1
+  s2: SELECT id, line, qty FROM r.i2
+  s2: SELECT id, line, qty FROM r.i2
+  s1: SELECT pg_catalog.pg_relation_size('r.i1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.i2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i1'::pg_catalog.regclass
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i2'::pg_catalog.regclass
+  s1: SELECT pg_catalog.pg_relation_size('r.i1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i1'::pg_catalog.regclass
+  s2: SELECT pg_catalog.pg_relation_size('r.i2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.i2'::pg_catalog.regclass
+SET enable_partitionwise_join = on
+# the join of two partitions of one server is done there
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1
+  = Append
+  =   ->  Foreign Scan
+  =         Relations: (public.o1 o_1) INNER JOIN (public.i1 i_1)
+  =         Remote SQL: SELECT r#1.note, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3))))
+  =   ->  Foreign Scan
+  =         Relations: (public.o2 o_2) INNER JOIN (public.i2 i_2)
+  =         Remote SQL: SELECT r#1.note, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3))))
+  =   ->  Hash Join
+  =         Hash Cond: (i_3.id = o_3.id)
+  =         ->  Seq Scan on public.i3 i_3
+  =               Filter: (i_3.line = 1)
+  =         ->  Hash
+  =               ->  Seq Scan on public.o3 o_3
+  =                     Filter: (o_3.cust = 3)
+SELECT o.id, o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 ORDER BY 1
+  s1: SELECT r#1.id, r#1.note, r#2.qty FROM (r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3))))
+  s2: SELECT r#1.id, r#1.note, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3))))
+  = 3|o3|4
+  = 17|o17|3
+  = 31|o31|2
+  = 45|o45|1
+  = 59|o59|5
+  = 73|o73|4
+  (15 lines)
+  = 206|o206|1
+\plan SELECT o.id, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 2 WHERE o.cust = 2
+  = Append
+  =   ->  Foreign Scan
+  =         Relations: (public.o1 o_1) LEFT JOIN (public.i1 i_1)
+  =         Remote SQL: SELECT r#1.id, r#2.qty FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 2)))) WHERE ((r#1.cust = 2))
+  =   ->  Foreign Scan
+  =         Relations: (public.o2 o_2) LEFT JOIN (public.i2 i_2)
+  =         Remote SQL: SELECT r#1.id, r#2.qty FROM (r.o2 r#1 LEFT JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 2)))) WHERE ((r#1.cust = 2))
+  =   ->  Nested Loop Left Join
+  =         Join Filter: (o_3.id = i_3.id)
+  =         ->  Seq Scan on public.o3 o_3
+  =               Filter: (o_3.cust = 2)
+  =         ->  Seq Scan on public.i3 i_3
+  =               Filter: (i_3.line = 2)
+SELECT o.id, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 2 WHERE o.cust = 2 ORDER BY 1
+  s1: SELECT r#1.id, r#2.qty FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 2)))) WHERE ((r#1.cust = 2))
+  s2: SELECT r#1.id, r#2.qty FROM (r.o2 r#1 LEFT JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 2)))) WHERE ((r#1.cust = 2))
+  = 2|NULL
+  = 9|6
+  = 16|NULL
+  = 23|5
+  = 30|NULL
+  = 37|4
+  (30 lines)
+  = 205|NULL
+CREATE TEMP TABLE f AS SELECT count(*), sum(a.id) AS a, sum(b.id) AS b FROM (SELECT * FROM o WHERE cust < 3) a FULL JOIN (SELECT * FROM i WHERE qty < 3) b ON a.id = b.id
+  s1: SELECT s6.c1, s9.c1 FROM ((SELECT id FROM r.o1 WHERE ((cust < 3))) s6(c1) FULL JOIN (SELECT id FROM r.i1 WHERE ((qty < 3))) s9(c1) ON (((s6.c1 = s9.c1))))
+  s2: SELECT s7.c1, s10.c1 FROM ((SELECT id FROM r.o2 WHERE ((cust < 3))) s7(c1) FULL JOIN (SELECT id FROM r.i2 WHERE ((qty < 3))) s10(c1) ON (((s7.c1 = s10.c1))))
+SELECT * FROM f
+  = 134|10355|6688
+SELECT count(*), sum(o.id) FROM o WHERE cust = 1 AND EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.qty > 2)
+  s1: SELECT r#1.id FROM r.o1 r#1 WHERE ((r#1.cust = 1)) AND EXISTS (SELECT NULL FROM r.i1 r#2 WHERE ((r#2.qty > 2)) AND ((r#1.id = r#2.id)))
+  s2: SELECT r#1.id FROM r.o2 r#1 WHERE ((r#1.cust = 1)) AND EXISTS (SELECT NULL FROM r.i2 r#2 WHERE ((r#2.qty > 2)) AND ((r#1.id = r#2.id)))
+  = 12|1230
+SELECT count(*), sum(o.id) FROM o WHERE cust = 1 AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.qty > 2)
+  s1: SELECT id FROM r.i1 WHERE ((qty > 2))
+  s1: SELECT id FROM r.o1 WHERE ((cust = 1))
+  s2: SELECT id FROM r.i2 WHERE ((qty > 2))
+  s2: SELECT id FROM r.o2 WHERE ((cust = 1))
+  = 18|1845
+# three relations
+\plan SELECT a.id, b.qty, c.note FROM o a JOIN i b ON a.id = b.id JOIN o c ON b.id = c.id WHERE a.cust = 3 AND b.line = 1 AND a.id < 200
+  = Append
+  =   ->  Foreign Scan
+  =         Relations: ((public.o1 a_1) INNER JOIN (public.i1 b_1)) INNER JOIN (public.o1 c_1)
+  =         Remote SQL: SELECT r#1.id, r#2.qty, r#3.note FROM ((r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.id < 200)) AND ((r#1.cust = 3)))) INNER JOIN r.o1 r#3 ON (((r#1.id = r#3.id))))
+  =   ->  Foreign Scan
+  =         Relations: ((public.o2 a_2) INNER JOIN (public.i2 b_2)) INNER JOIN (public.o2 c_2)
+  =         Remote SQL: SELECT r#1.id, r#2.qty, r#3.note FROM ((r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.id < 200)) AND ((r#1.cust = 3)))) INNER JOIN r.o2 r#3 ON (((r#1.id = r#3.id))))
+SELECT a.id, b.qty, c.note FROM o a JOIN i b ON a.id = b.id JOIN o c ON b.id = c.id WHERE a.cust = 3 AND b.line = 1 ORDER BY 1
+  s1: SELECT r#1.id, r#2.qty, r#3.note FROM ((r.o1 r#1 INNER JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3)))) INNER JOIN r.o1 r#3 ON (((r#1.id = r#3.id))))
+  s2: SELECT r#1.id, r#2.qty, r#3.note FROM ((r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)) AND ((r#1.cust = 3)))) INNER JOIN r.o2 r#3 ON (((r#1.id = r#3.id))))
+  = 3|4|o3
+  = 17|3|o17
+  = 31|2|o31
+  = 45|1|o45
+  = 59|5|o59
+  = 73|4|o73
+  (15 lines)
+  = 206|1|o206
+# which partition a row is from
+CREATE TEMP TABLE w AS SELECT o.tableoid::regclass AS o, i.tableoid::regclass AS i FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.cust = 4
+  s1: SELECT CASE WHEN (r#1.*)::text IS NOT NULL THEN 16408 END, CASE WHEN (r#2.*)::text IS NOT NULL THEN 16422 END FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)))) WHERE ((r#1.cust = 4))
+  s2: SELECT CASE WHEN (r#1.*)::text IS NOT NULL THEN 16411 END, CASE WHEN (r#2.*)::text IS NOT NULL THEN 16425 END FROM (r.o2 r#1 LEFT JOIN r.i2 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)))) WHERE ((r#1.cust = 4))
+SELECT o, i, count(*) FROM w GROUP BY 1, 2 ORDER BY 1, 2
+  = o1|i1|7
+  = o1|NULL|7
+  = o2|i2|7
+  = o2|NULL|7
+  = o3|i3|1
+  = o3|NULL|1
+# one partition is left
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.id = 101 AND i.line = 1
+  = Foreign Scan
+  =   Relations: (public.o2 o) INNER JOIN (public.i2 i)
+  =   Remote SQL: SELECT r#1.note, r#2.qty FROM (r.o2 r#1 INNER JOIN r.i2 r#2 ON (((r#2.id = 101)) AND ((r#2.line = 1)) AND ((r#1.id = 101))))
+\plan SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id < 5
+  = Foreign Scan
+  =   Relations: (public.o1 o) LEFT JOIN (public.i1 i)
+  =   Remote SQL: SELECT r#1.note, r#2.qty FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)))) WHERE ((r#1.id < 5))
+SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id < 5 ORDER BY o.id
+  s1: SELECT r#1.note, r#2.qty, r#1.id FROM (r.o1 r#1 LEFT JOIN r.i1 r#2 ON (((r#1.id = r#2.id)) AND ((r#2.line = 1)))) WHERE ((r#1.id < 5))
+  = o1|2
+  = o2|NULL
+  = o3|4
+  = o4|NULL
+# a row mark or a row of a table needs all columns: no join by partitions
+\plan SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200 FOR UPDATE OF o
+  = LockRows
+  =   ->  Hash Join
+  =         Hash Cond: (i.id = o.id)
+  =         ->  Append
+  =               ->  Foreign Scan on public.i1 i_1
+  =                     Remote SQL: SELECT id, line, qty FROM r.i1 WHERE ((line = 1))
+  =               ->  Foreign Scan on public.i2 i_2
+  =                     Remote SQL: SELECT id, line, qty FROM r.i2 WHERE ((line = 1))
+  =               ->  Seq Scan on public.i3 i_3
+  =                     Filter: (i_3.line = 1)
+  =         ->  Hash
+  =               ->  Append
+  =                     ->  Foreign Scan on public.o1 o_1
+  =                           Remote SQL: SELECT id, cust, note FROM r.o1 WHERE ((id < 200)) AND ((cust = 3)) FOR UPDATE
+  =                     ->  Foreign Scan on public.o2 o_2
+  =                           Remote SQL: SELECT note, id, cust FROM r.o2 WHERE ((id < 200)) AND ((cust = 3)) FOR UPDATE
+SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o
+  s1: SELECT id, cust, note FROM r.o1 WHERE ((id < 30)) AND ((cust = 3))
+  s1: SELECT id, line, qty FROM r.i1 WHERE ((line = 1))
+  = 3|4
+  = 17|3
+SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1
+  s1: SELECT id, cust, note FROM r.o1 WHERE ((id < 30)) AND ((cust = 3))
+  s1: SELECT id, qty FROM r.i1 WHERE ((line = 1))
+  s2: SELECT id, qty FROM r.i2 WHERE ((line = 1))
+  = (3,3,o3)|4
+  = (17,3,o17)|3
+# off
+SET enable_partitionwise_join = off
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200
+  = Hash Join
+  =   Hash Cond: (i.id = o.id)
+  =   ->  Append
+  =         ->  Foreign Scan on public.i1 i_1
+  =               Remote SQL: SELECT id, qty FROM r.i1 WHERE ((line = 1))
+  =         ->  Foreign Scan on public.i2 i_2
+  =               Remote SQL: SELECT id, qty FROM r.i2 WHERE ((line = 1))
+  =         ->  Seq Scan on public.i3 i_3
+  =               Filter: (i_3.line = 1)
+  =   ->  Hash
+  =         ->  Append
+  =               ->  Foreign Scan on public.o1 o_1
+  =                     Remote SQL: SELECT id, note FROM r.o1 WHERE ((id < 200)) AND ((cust = 3))
+  =               ->  Foreign Scan on public.o2 o_2
+  =                     Remote SQL: SELECT note, id FROM r.o2 WHERE ((id < 200)) AND ((cust = 3))

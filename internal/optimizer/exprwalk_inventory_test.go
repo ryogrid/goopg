@@ -392,6 +392,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	"usercast.go:castFields":     nonRecursiveClassifier,
 	"usercast.go:castNode":       nonRecursiveClassifier,
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
+	"agglevel.go:(aggregateSurface).rowIsDependent": nonRecursiveClassifier, // the walk is walkExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms

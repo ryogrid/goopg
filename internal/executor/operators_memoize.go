@@ -24,22 +24,30 @@ package executor
 // via the shared kvcache library; an entry that cannot fit is
 // abandoned, never partially served.
 import (
-	"strings"
+	"fmt"
+	"strconv"
 
+	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // MemoizeStats carries the per-node ANALYZE counters, PG's
-// show_memoize_info line shape (Hits/Misses/Evictions/Overflows).
+// show_memoize_info line.
 type MemoizeStats struct {
 	Hits      int64
 	Misses    int64
 	Evictions int64
 	Overflows int64
+	MemPeak   int64 // bytes, as the cache counts them against its budget
 	// Worker is the fan-out slot of a MemoizeWorkerStats entry; unused on
 	// the leader's MemoizeStats entry.
 	Worker int
+}
+
+func (s *MemoizeStats) String() string {
+	return fmt.Sprintf("Hits: %d  Misses: %d  Evictions: %d  Overflows: %d  Memory Usage: %dkB",
+		s.Hits, s.Misses, s.Evictions, s.Overflows, (s.MemPeak+1023)/1024)
 }
 
 // memoizeStat returns (lazily allocating) the stats block for m.
@@ -96,19 +104,20 @@ func newMemoizeOp(p *optimizer.Memoize, child memoProbe) *memoizeOp {
 
 func (o *memoizeOp) Schema() optimizer.Schema { return o.child.Schema() }
 
+// memoizeBudget is get_hash_memory_limit, which the planner counts with too
+// (costMemoizeRescan). 0 is no limit. The planner's estimate of the entries does not
+// limit the cache: if it is too low, the cache would evict what it needs next.
+func memoizeBudget(ctx *Context) int64 {
+	if ctx.WorkMem <= 0 {
+		return 0
+	}
+	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+}
+
 func (o *memoizeOp) openPrep(ctx *Context) error {
 	o.ctx = ctx
 	o.stats = ctx.memoizeStat(o.plan)
-	// Byte budget: WorkMem/4 (the subq-cache convention, ch.06 D6.4);
-	// WorkMem == 0 → unlimited (kvcache treats limit ≤ 0 as unlimited).
-	// Deliberately NOT derived from EstEntries: PG sizes Memoize's byte
-	// cap purely from hash_mem too (est_entries only pre-sizes the hash
-	// table), and a planner row-size underestimate here would silently
-	// turn the cache into an LRU-thrash loop of misses.
-	var budget int64
-	if ctx.WorkMem > 0 {
-		budget = ctx.WorkMem / 4
-	}
+	budget := memoizeBudget(ctx)
 	o.cache = kvcache.New(budget)
 	o.emitMS = SlotFromRow(o.child.Schema(), nil)
 	o.mode = memoizeModeIdle
@@ -137,20 +146,29 @@ func (o *memoizeOp) keyExprs() []optimizer.Expr {
 }
 
 // probeKey renders the cache key for the currently bound outer row:
-// datumKey of each key expression, NUL-joined. NULL datums render
+// datumKey of each key expression after its length. NULL datums render
 // distinctly inside datumKey, so a NULL parameter is a valid key (the
 // probe legitimately caches its — empty — result).
 func (o *memoizeOp) probeKey() (string, error) {
 	keys := o.keyExprs()
-	parts := make([]string, len(keys))
-	for i, ke := range keys {
+	if len(keys) == 1 {
+		v, err := evalExprSlot(keys[0], o.outerSlot, o.ctx)
+		if err != nil {
+			return "", err
+		}
+		return datumKey(v), nil
+	}
+	var b []byte
+	for _, ke := range keys {
 		v, err := evalExprSlot(ke, o.outerSlot, o.ctx)
 		if err != nil {
 			return "", err
 		}
-		parts[i] = datumKey(v)
+		k := datumKey(v)
+		b = strconv.AppendInt(b, int64(len(k)), 10)
+		b = append(append(b, ':'), k...)
 	}
-	return strings.Join(parts, "\x00"), nil
+	return string(b), nil
 }
 
 func (o *memoizeOp) Rescan(outerSlot SlotView, outerWidth int) error {
@@ -183,6 +201,7 @@ func (o *memoizeOp) storeFilling() {
 	before := o.cache.Evictions()
 	o.cache.Put(o.fillKey, rows, o.fillBytes+memoEntryRowOverhead)
 	o.stats.Evictions += o.cache.Evictions() - before
+	o.stats.MemPeak = max(o.stats.MemPeak, o.cache.Bytes())
 	if _, ok := o.cache.Get(o.fillKey); !ok {
 		// Oversize entry was refused by the budget — that is the
 		// abandon case (served correctly, not cached).

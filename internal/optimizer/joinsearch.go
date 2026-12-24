@@ -226,6 +226,11 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
+	// members (joinForeignMembers), and memberClauses are the originals of the
+	// clauses that forMembers has copied.
+	foreignPathkeys bool
+	memberClauses   []*restrictInfo
 	// groupPathkeys / distinctPathkeys are `root->group_pathkeys` and
 	// `distinct_pathkeys` (M0146-0223), read by truncate_useless_pathkeys'
 	// grouping and distinct arms (pathkeys_useful.go).
@@ -239,6 +244,11 @@ type searchCtx struct {
 	// planner assumed unconditionally. Consumed by `addIndexOnlyPaths`.
 	neededCols      map[string]bool
 	neededColsKnown bool
+
+	// volatileScans caches scanIsVolatile.
+	volatileScans map[*RelOptInfo]bool
+	// lateralKeys caches lateralLeafKeys.
+	lateralKeys map[*RelOptInfo][]*ColumnRef
 
 	// outputCols / outputColsKnown are the statement's ABOVE-TREE
 	// needed-column set (outputColumnNames), the union needed above the

@@ -283,6 +283,11 @@ func (fw *FrameWriter) WriteErrorResponse(fields []ErrorField) error {
 	fw.holdTag, fw.hasTag, fw.heldTag = false, false, ""
 	err := fw.writeFieldedMessage(MsgErrorResponse, fields)
 	if fw.OnErrorSent != nil {
+		// As send_message_to_frontend does. The abort can take a while, and clients
+		// show warnings that arrive together with the error before it.
+		if ferr := fw.Flush(); err == nil {
+			err = ferr
+		}
 		fw.OnErrorSent()
 	}
 	return err

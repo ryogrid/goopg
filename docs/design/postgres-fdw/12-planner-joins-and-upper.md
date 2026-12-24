@@ -419,9 +419,10 @@ the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go
 
 Left: 3294 (name of a whole row in EXPLAIN), 3304 (partitionwise, document 13), 569 (a derived table inside a derived table below an outer join is not flattened).
 
-**Memoize.** `memoizeCacheKeys` (`joinpathsmemoize.go:353`) takes keys only from `IndexClauses`. `get_memoize_path` (joinpath.c:675) takes `ppi_clauses` and `lateral_vars` of any inner path. Change: keys from `paramClauses`
-of the path (foreign scans have them in `foreignparam.go`) and from the lateral references of a subquery. Keep PostgreSQL's refusals: SEMI and ANTI without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for
-lateral references. Entries: 681, scan "goopg has no Memoize above a foreign scan".
+**Memoize.** Done for every inner path that PostgreSQL caches (`get_memoize_path`, joinpath.c:675): index and bitmap scans, an Append of them, foreign scans, and LATERAL subqueries and functions. `memoizeCacheKeys` takes the keys from the parameterised conditions of the path and from the
+lateral references of the leaf. PostgreSQL's refusals are kept: SEMI and ANTI joins without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for lateral references and for operators that do not hash.
+A LATERAL item outside the join search gets its Memoize from `memoizeLaterals`, by cost. The probe of an index join stays fused with its cache (`InnerMemo`); every other inner side has a `memoizeScanOp`. The cache may use `work_mem * hash_mem_multiplier`, as the planner counts.
+Differences: a LATERAL subquery with a volatile function is not cached (PostgreSQL looks for volatile functions in the `reltarget` of the leaf, which has only the columns of the subquery, and so runs the function once per key), and EXPLAIN ANALYZE has no "Memory Usage".
 
 **Parameters of an outer relation.** A parameterised path for a *join* relation does not exist for foreign tables, nor for subqueries whose body reads the outer relation below an outer join (1100, 4051).
 `get_joinrel_parampathinfo` (relnode.c) and `reparameterize_path` for appends. The wrapper's part is there: `GetForeignJoinPaths` gets the required outer relations in the `FdwRelContext`; `foreignparam.go` calls it as for base relations. Size M.
@@ -570,7 +571,7 @@ PostgreSQL 18.3 returns the *constants* of a source subquery in WHEN NOT MATCHED
 | P16-45 | done: user-defined operators as merge and hash clauses; members of built-in operator families (§8) | P16-10 | M | `operator_call.go`, `joinpaths.go`, `operators_ddl.go` | `TestPort_JoinableOperators`; regress `equivclass` |
 | P16-13 | Constants, gates on outer rows, HAVING (§7) | P16-4 | M | `pseudoconstant_gate.go`, `havingtowhere.go`, `foreignclause.go`, `joinsearchseam.go` | 696; join "a constant is not carried over", "checks the condition on the outer row above"; upper "keeps a condition on an InitPlan" |
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
-| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
+| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7). Memoize is done; parameterised joins are not |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
 | P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |

@@ -1,0 +1,41 @@
+# setup
+CREATE TABLE o (id int, cust int, note text) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE o1 PARTITION OF o FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE o2 (note text, id int, cust int) SERVER s2 OPTIONS (schema_name 'r')
+ALTER TABLE o ATTACH PARTITION o2 FOR VALUES FROM (100) TO (200)
+CREATE TABLE o3 PARTITION OF o FOR VALUES FROM (200) TO (300)
+CREATE TABLE i (id int, line int, qty int) PARTITION BY RANGE (id)
+CREATE FOREIGN TABLE i1 PARTITION OF i FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE i2 PARTITION OF i FOR VALUES FROM (100) TO (200) SERVER s2 OPTIONS (schema_name 'r')
+CREATE TABLE i3 PARTITION OF i FOR VALUES FROM (200) TO (300)
+INSERT INTO o3 SELECT g, g % 7, 'o' || g FROM generate_series(200, 210) g
+INSERT INTO i3 SELECT g, 1, g % 5 FROM generate_series(200, 210, 2) g
+ANALYZE o
+ANALYZE i
+SET enable_partitionwise_join = on
+# the join of two partitions of one server is done there
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1
+SELECT o.id, o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 ORDER BY 1
+\plan SELECT o.id, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 2 WHERE o.cust = 2
+SELECT o.id, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 2 WHERE o.cust = 2 ORDER BY 1
+CREATE TEMP TABLE f AS SELECT count(*), sum(a.id) AS a, sum(b.id) AS b FROM (SELECT * FROM o WHERE cust < 3) a FULL JOIN (SELECT * FROM i WHERE qty < 3) b ON a.id = b.id
+SELECT * FROM f
+SELECT count(*), sum(o.id) FROM o WHERE cust = 1 AND EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.qty > 2)
+SELECT count(*), sum(o.id) FROM o WHERE cust = 1 AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.qty > 2)
+# three relations
+\plan SELECT a.id, b.qty, c.note FROM o a JOIN i b ON a.id = b.id JOIN o c ON b.id = c.id WHERE a.cust = 3 AND b.line = 1 AND a.id < 200
+SELECT a.id, b.qty, c.note FROM o a JOIN i b ON a.id = b.id JOIN o c ON b.id = c.id WHERE a.cust = 3 AND b.line = 1 ORDER BY 1
+# which partition a row is from
+CREATE TEMP TABLE w AS SELECT o.tableoid::regclass AS o, i.tableoid::regclass AS i FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.cust = 4
+SELECT o, i, count(*) FROM w GROUP BY 1, 2 ORDER BY 1, 2
+# one partition is left
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.id = 101 AND i.line = 1
+\plan SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id < 5
+SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id < 5 ORDER BY o.id
+# a row mark or a row of a table needs all columns: no join by partitions
+\plan SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200 FOR UPDATE OF o
+SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o
+SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1
+# off
+SET enable_partitionwise_join = off
+\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200
