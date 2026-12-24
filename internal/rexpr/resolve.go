@@ -1083,7 +1083,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 		}
 		order = x.WithinGroupOrderBy
 		for _, k := range order {
-			args = append(args, r.expr(k.Expr))
+			args = append(args, r.expr(optimizer.SortOperand(k.Expr)))
 		}
 	}
 	types := make([]uint32, len(args))
@@ -1118,7 +1118,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	for i, k := range order {
 		at := i
 		if !x.WithinGroup {
-			at = r.sortTarget(a, k.Expr)
+			at = r.sortTarget(a, optimizer.SortOperand(k.Expr))
 		}
 		a.Order = r.addSort(a, a.Order, at, k)
 	}
@@ -1164,13 +1164,9 @@ func (r *resolver) addSort(a *Aggref, list []SortGroupClause, at int, k optimize
 	if t.Expr.Type() == parsefunc.UnknownOID {
 		t.Expr = r.coerceType(t.Expr, parsefunc.TextOID, -1, parsefunc.CoerceImplicit, ImplicitCast)
 	}
-	lt, eq, gt, ok := r.c.SortOperators(t.Expr.Type())
-	if !ok || lt == 0 || eq == 0 || gt == 0 {
+	eq, op, ok := r.sortOperator(t.Expr.Type(), k)
+	if !ok {
 		parsefunc.Fail("no sort operator")
-	}
-	op := lt
-	if k.Desc {
-		op = gt
 	}
 	if t.Ref != 0 {
 		for _, s := range list {
@@ -1185,6 +1181,19 @@ func (r *resolver) addSort(a *Aggref, list []SortGroupClause, at int, k optimize
 		t.Ref++
 	}
 	return append(list, SortGroupClause{Ref: t.Ref, EqOp: eq, SortOp: op, NullsFirst: k.NullsFirst})
+}
+
+// sortOperator returns the operators of a SortGroupClause.
+func (r *resolver) sortOperator(typ uint32, k optimizer.SortKey) (eq, op uint32, ok bool) {
+	lt, eq, gt, ok := r.c.SortOperators(typ)
+	if u, isUser := k.Expr.(*optimizer.SortUsing); isUser {
+		return u.Equality, u.Op, u.Equality != 0
+	}
+	op = lt
+	if k.Desc {
+		op = gt
+	}
+	return eq, op, ok && lt != 0 && eq != 0 && gt != 0
 }
 
 // StripImplicitCoercions is nodeFuncs.c's.

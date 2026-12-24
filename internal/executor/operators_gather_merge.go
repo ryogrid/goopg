@@ -555,8 +555,12 @@ func mergeRecordKeysLess(ctx *Context, records *recordKeys, keys []optimizer.Sor
 		if pa.Kind == KindString && pb.Kind == KindString && i < len(keyText) && keyText[i] {
 			cmp = strings.Compare(datumStringInPlace(pa), datumStringInPlace(pb))
 		} else {
-			var ok bool
-			if cmp, ok = fastCompareDatum(pa, pb); !ok {
+			_, using := keys[i].Expr.(*optimizer.SortUsing)
+			ok := false
+			if !using {
+				cmp, ok = fastCompareDatum(pa, pb)
+			}
+			if !ok {
 				var err error
 				if cmp, err = records.compare(ctx, keys, i, *pa, *pb); err != nil {
 					if *errp == nil {

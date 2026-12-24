@@ -2355,6 +2355,8 @@ func (o *joinOp) BindLateralOuter(slot SlotView) {
 
 // aggregateOp performs grouped aggregation in memory.
 type aggregateOp struct {
+	sortErr error // of sortedAggInput
+
 	// retainOwned is set when the aggregate borrows its input scan's rows
 	// (aggregateBorrowsScanRows): a value computed from a borrowed cell —
 	// substr over an arena-backed text — can point into the scan's page
@@ -3857,7 +3859,7 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 					if ko.pos >= len(dr.gv) || ko.pos >= len(cur.groupValues) {
 						break
 					}
-					c, cerr := compareDatumWithNullsFirst(cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos))
+					c, cerr := compareDatumWithNullsFirst(cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos), newSortCompare(ctx, new(error)))
 					if cerr != nil {
 						return cerr
 					}
@@ -5179,7 +5181,7 @@ func (o *aggregateOp) aggInputKeys(call *optimizer.AggregateCall, arg Datum, idx
 // Shared by array_agg and string_agg — the two ordering-sensitive built-ins in
 // finishAgg's switch. They diverged once already (string_agg simply ignored
 // ORDER BY, M0125-0019); one comparator keeps them from diverging again.
-func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
+func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey, compare sortCompare) []int {
 	idx := make([]int, len(keys))
 	for i := range idx {
 		idx[i] = i
@@ -5209,7 +5211,7 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 			if bkNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ka[ki], kb[ki], 0, sortKeyExprAt(orderBy, ki))
+			cmp, err := compare(sortKeyExprAt(orderBy, ki), ka[ki], kb[ki])
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -5223,13 +5225,31 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 	return idx
 }
 
+// sortCompare is compareSortValues for a function that has no error result. It
+// keeps the first error, which its user has to look at afterwards.
+type sortCompare func(e optimizer.Expr, a, b Datum) (int, error)
+
+func newSortCompare(ctx *Context, first *error) sortCompare {
+	return func(e optimizer.Expr, a, b Datum) (int, error) {
+		c, err := compareSortValues(ctx, e, a, b, 0)
+		if err != nil && *first == nil {
+			*first = err
+		}
+		return c, err
+	}
+}
+
+func (o *aggregateOp) sortedAggInput(keys [][]Datum, orderBy []optimizer.SortKey) []int {
+	return aggOrderBySortedIdx(keys, orderBy, newSortCompare(o.ctx, &o.sortErr))
+}
+
 // aggDatumToFloat64 converts any numeric datum to float64 for aggregate computation.
 // isFloat4TypeName returns true for float4/real (single-precision) types.
 // Used to apply float32 rounding for PG-compatible float4 aggregate semantics.
 // withinGroupTupleLT returns true if row < directArgs in the hypothetical-set ordering.
 // It performs lexicographic comparison of the row's sort-key tuple against directArgs
 // respecting each sort key's ASC/DESC direction and NULL handling.
-func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey) bool {
+func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey, compare sortCompare) bool {
 	n := len(sortKeys)
 	if n > len(row) {
 		n = len(row)
@@ -5254,7 +5274,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 			// direct arg is NULL: row is non-NULL, comes after NULL if nullsFirst
 			return !nullsFirst
 		}
-		cmp, err := compareDatumTyped(ri, di, 0, sk.Expr)
+		cmp, err := compare(sk.Expr, ri, di)
 		if err != nil {
 			return false
 		}
@@ -5271,7 +5291,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 
 // compareDatumWithNullsFirst compares two Datums respecting nullsFirst and desc flags.
 // Returns negative if a < b, zero if equal, positive if a > b in the sort order.
-func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr) (int, error) {
+func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr, compare sortCompare) (int, error) {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull && bNull {
 		return 0, nil
@@ -5288,7 +5308,7 @@ func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimi
 		}
 		return -1, nil
 	}
-	cmp, err := compareDatumTyped(a, b, 0, e)
+	cmp, err := compare(e, a, b)
 	if err != nil {
 		return 0, err
 	}
@@ -5696,7 +5716,8 @@ func aggDatumToFloat64(d Datum) float64 {
 func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (Datum, error) {
 	// Handle ordered-set aggregates (WITHIN GROUP) before regular handling. M0097-0035.
 	if call.WithinGroup {
-		return finishWithinGroupAgg(*st, *call, o.ctx), nil
+		var err error
+		return finishWithinGroupAgg(*st, *call, o.ctx, newSortCompare(o.ctx, &err)), err
 	}
 	// Handle user-defined aggregates first.
 	if call.UserAgg != nil {
@@ -5726,6 +5747,8 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				// No dedup: use all accumulated rows in order (ORDER BY only).
 				deduped = st.distinctUserAggRows
 			}
+			var sortErr error
+			compare := newSortCompare(o.ctx, &sortErr)
 			// Sort by ORDER BY sort keys when present. When no ORDER BY is given,
 			// sort by the argument values (PostgreSQL's default for DISTINCT
 			// aggregates — ensures deterministic, reproducible order). M0097-0035.
@@ -5745,7 +5768,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 						if bNull {
 							return !nullsFirst
 						}
-						cmp, err := compareDatumTyped(ai, bi, 0, call.OrderBy[ki].Expr)
+						cmp, err := compare(call.OrderBy[ki].Expr, ai, bi)
 						if err != nil || cmp == 0 {
 							continue
 						}
@@ -5779,6 +5802,9 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				}
 				return false
 			})
+			if sortErr != nil {
+				return NullDatum, sortErr
+			}
 			// Initialize state and call sfunc for each deduped+sorted row.
 			state := userAggInitState(ua)
 			for _, row := range deduped {
@@ -5833,12 +5859,14 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		if !st.hasValue {
 			return NullDatum, nil
 		}
-		return st.json.finish(j.JSONB, j.Object, call), nil
+		d := st.json.finish(j.JSONB, j.Object, call, newSortCompare(o.ctx, &o.sortErr))
+		return d, o.sortErr
 	}
 	if strings.EqualFold(call.Name, "xmlagg") {
 		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
 	}
-	return o.finishBuiltinAgg(st, call), nil
+	d := o.finishBuiltinAgg(st, call)
+	return d, o.sortErr
 }
 
 // foldIntLaneIntoNumeric merges the int-lane running sum into the numeric lane
@@ -5988,7 +6016,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		// two neighbours — so both travel through the permutation together
 		// and the first piece's delimiter is dropped.
 		if len(st.strElems) > 0 {
-			idx := aggOrderBySortedIdx(st.strElemKeys, aggInputSort(call))
+			idx := o.sortedAggInput(st.strElemKeys, aggInputSort(call))
 			var b strings.Builder
 			for i, orig := range idx {
 				if i > 0 && orig < len(st.strDelims) {
@@ -6011,7 +6039,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			// given, become the new outermost dimension.
 			elems := st.arrayElems
 			if len(st.arrayElemKeys) == len(elems) && len(st.arrayElemKeys) > 0 {
-				idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+				idx := o.sortedAggInput(st.arrayElemKeys, aggInputSort(call))
 				sorted := make([]string, len(elems))
 				for i, origIdx := range idx {
 					sorted[i] = elems[origIdx]
@@ -6022,7 +6050,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		// Sort elements by ORDER BY keys if present.
 		if len(st.arrayElemKeys) == len(st.arrayElems) && len(st.arrayElemKeys) > 0 {
-			idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+			idx := o.sortedAggInput(st.arrayElemKeys, aggInputSort(call))
 			sortedElems := make([]string, len(st.arrayElems))
 			sortedNulls := make([]bool, len(st.arrayElems))
 			for i, origIdx := range idx {
@@ -6743,7 +6771,7 @@ func formatAvgInt8(sum, count int64) string {
 // The st.withinGroupElems slice contains one []Datum per input row,
 // where each entry holds the sort-key value(s) from WithinGroupOrderBy.
 // For single-key cases (most common), each inner slice has one element.
-func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context) Datum {
+func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context, compare sortCompare) Datum {
 	name := strings.ToLower(call.Name)
 	elems := st.withinGroupElems
 	if len(elems) == 0 {
@@ -6781,7 +6809,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if bNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ai, bi, 0, sk.Expr)
+			cmp, err := compare(sk.Expr, ai, bi)
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -6830,7 +6858,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			bc := call
 			bc.Name = builtinName
 			bc.UserAgg = nil
-			return finishWithinGroupAgg(st, bc, ctx)
+			return finishWithinGroupAgg(st, bc, ctx, compare)
 		}
 	}
 
@@ -6935,7 +6963,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg rank: tuple comparison against all direct args.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
 					rank++
 				}
 			}
@@ -6945,7 +6973,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr)
+				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr, compare)
 				if cerr != nil {
 					continue
 				}
@@ -6965,7 +6993,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg dense_rank: tuple comparison.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
 					key := ""
 					for _, d := range row {
 						key += datumKey(d) + "|"
@@ -6979,7 +7007,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+				cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 				if cerr != nil {
 					continue
 				}
@@ -7002,7 +7030,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 			if cerr != nil {
 				continue
 			}
@@ -7029,7 +7057,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 			if cerr != nil {
 				continue
 			}

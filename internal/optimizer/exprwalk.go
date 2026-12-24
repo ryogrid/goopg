@@ -142,6 +142,8 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
 	case *CollateExpr:
 		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+	case *SortUsing:
+		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
 	case *CastExpr:
 		if x.Elem != nil {
 			return []exprSlot{{kind: slotSameScope, expr: &x.Operand}, {kind: slotSameScope, expr: &x.Elem}}, true
@@ -657,6 +659,8 @@ func exprSelfKey(e Expr) (string, bool) {
 		return fmt.Sprintf("isbool:%t/%t/%t", x.TestTrue, x.TestFalse, x.Negated), true
 	case *CollateExpr:
 		return "collate:" + x.CollationName, true
+	case *SortUsing:
+		return fmt.Sprintf("using:%d", x.Op), true
 	case *CastExpr:
 		// SourceType selects the executor's rounding mode, so it is
 		// semantic, not metadata; it is also implied by the operand,
@@ -790,6 +794,9 @@ func shallowCloneExpr(e Expr) (Expr, bool) {
 		c := *x
 		return &c, true
 	case *CollateExpr:
+		c := *x
+		return &c, true
+	case *SortUsing:
 		c := *x
 		return &c, true
 	case *CastExpr:

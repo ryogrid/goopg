@@ -53,6 +53,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		// COLLATE changes the collation, never the type (exprType() recurses
 		// into CollateExpr's arg the same way).
 		return ExprResultType(x.Operand)
+	case *SortUsing:
+		return ExprResultType(x.Operand)
 	case *IntegerConst:
 		// PG's make_const: an integer literal that fits in int32 is int4,
 		// otherwise int8 (numeric only beyond int64, which the lexer would

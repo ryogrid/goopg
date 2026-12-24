@@ -73,6 +73,8 @@ func (a argTyper) expr(e Expr) uint32 {
 		return a.named(x.Type)
 	case *CollateExpr:
 		return a.typeOf(x.Operand)
+	case *SortUsing:
+		return a.typeOf(x.Operand)
 	case *ExtractExpr:
 		return parsefunc.NumericOID
 	case *CastExpr:

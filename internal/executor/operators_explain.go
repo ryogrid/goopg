@@ -2543,7 +2543,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				}
 			}
 		}
-		if col, ok := k.Expr.(*optimizer.ColumnRef); ok {
+		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
 			if agg := childAggregateThroughFilters(child); agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
 				if e, hit := aggOutputKeyExpr(col, agg, reg, qualify); hit {
@@ -2593,6 +2593,8 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				keyExpr = ch
 			}
 		}
+		using, _ := k.Expr.(*optimizer.SortUsing)
+		keyExpr = optimizer.SortOperand(keyExpr)
 		collation := ""
 		if c, ok := keyExpr.(*optimizer.CollateExpr); ok {
 			keyExpr, collation = c.Operand, " COLLATE "+pgQuoteIdent(c.CollationName)
@@ -2610,7 +2612,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		}
 		bare = append(bare, s)
 		s += collation
-		if k.Desc {
+		if using != nil {
+			s += " USING " + using.Name
+		} else if k.Desc {
 			s += " DESC"
 		}
 		// Emit NULLS FIRST/LAST only when it's non-default.
@@ -2764,7 +2768,9 @@ func chaseKeyExprToInitPlanRef(key optimizer.Expr, child optimizer.Node, reg *su
 // differs from the direction's default (show_sortorder_options).
 func sortOrderSuffix(k optimizer.SortKey) string {
 	s := ""
-	if k.Desc {
+	if u, ok := k.Expr.(*optimizer.SortUsing); ok {
+		s += " USING " + u.Name
+	} else if k.Desc {
 		s += " DESC"
 	}
 	if k.NullsFirst && !k.Desc {
@@ -6144,6 +6150,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return b.String()
 	case *optimizer.ExtractExpr:
 		return "EXTRACT(" + x.Field + " FROM " + formatExprQual(x.Source, reg, qualify) + ")"
+	case *optimizer.SortUsing:
+		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CollateExpr:
 		// eval_const_expressions makes it a RelabelType to the same type.
 		o := formatExprQual(x.Operand, reg, qualify)

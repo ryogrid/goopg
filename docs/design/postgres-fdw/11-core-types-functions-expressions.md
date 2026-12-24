@@ -390,15 +390,18 @@ older versions in array columns is binary on disk, so no migration; statistics t
 
 ## 10. Sorting by an operator of a user's operator class
 
-**Cause.** `optimizer/sort_using.go checkSortUsing` refuses it with 0A000; `SortKey` (`plan.go:2540`) has only `Desc`, and the comparison (`operators_join_agg.go:5168`) knows only the type's default order.
+**Cause.** `ORDER BY ... USING` knew only the type's default order and refused other operators with 0A000.
 
 **PostgreSQL.** `addTargetToSortList` with `get_ordering_op_properties` (lsyscache.c:265): the operator is strategy 1 or 5 of a btree family; 5 means reverse and NULLS FIRST by default.
 Else 42809 "operator %s is not a valid ordering operator" with its HINT. The comparison is support function 1 of the family (`PrepareSortSupportFromOrderingOp`).
 
-**Change.** `SortKey` gets `Op uint32` (0 = default order) and `CmpFunc uint32`. `catalog.OrderingOpProperties(op)` reads `AmOpMember`/`AmProcMember` (`catalog.go:21949`), which hold the
-data. The executor resolves `CmpFunc` when a sort opens: a built-in comparator, or a call of the user's function. Path keys compare `Op` too, so an index of another family or a merge join does not count as sorted. EXPLAIN writes
-`USING <^` (`show_sortorder_options`), and views print `USING OPERATOR(s.<^)`. Grammar: accept a qualified operator class in `CREATE INDEX … (a s.opc)`, today a syntax error.
-Deparse in postgres_fdw: `appendOrderBySuffix` with `USING OPERATOR(...)`, the class shippable through the `extensions` option.
+**Solution** (P15-10, P16-48). The expression of such a sort key is an `optimizer.SortUsing`: the operand, the operator, its family, whether it is the ">" of the family, the call of support function 1 and the equality operator (`resolveSortUsing`).
+So path keys, which compare expressions, keep the order apart from the default one: neither an index nor a merge join counts as sorted by it. The executor compares through `sort_using.go` in sorts, incremental sorts, Gather Merge, windows,
+aggregates with ORDER BY, WITHIN GROUP and WITH TIES, and an error of the function ends the statement. EXPLAIN writes `USING <^` (`show_sortorder_options`), views `USING OPERATOR(s.<^)`, postgres_fdw `USING OPERATOR(...)`
+(`appendOrderBySuffix`) if the class is shippable. The btree comparison functions (`btint4cmp` ...) can be called from SQL, as support functions written in SQL need them.
+
+**Open.** DISTINCT and GROUP BY that would take an "=" of such a family that is no built-in one are refused (0A000). RANGE with an offset is refused as in PostgreSQL for a family without in_range; a family that has one cannot be made in goopg.
+A qualified operator class in `CREATE INDEX ... (a s.opc)` is a syntax error, and an unknown one is accepted.
 
 **Removes** 1014, 1018, 1035, 1037, 1041, 1054. **Not included**: using an index of a user's operator class for scans (M, planner area).
 
@@ -474,9 +477,8 @@ The plan side (when to fetch `ROW(...)`, attribute 0 in `retrieved_attrs`) is do
 
 ## 14. pg_stat_get_activity()
 
-`SELECT … FROM pg_stat_get_activity(NULL)` is not supported in FROM. Add its 31 columns (pg_proc.dat, OID 2022: datid … query_id) to `catalog/builtin_srf_columns.go` and `builtinSRFSpecs` (`optimizer/planner_builtin_srf.go:51`).
-Split the source in `initdb/pg_stat_activity_view.go`: one function gives typed rows for a pid or all (NULL), and the view selects from it as in system_views.sql, joined to pg_database and pg_authid. Rules of `pg_stat_get_activity` (pgstatfuncs.c): one row for
-a pid, none if unknown; for other users' sessions `query` is `<insufficient privilege>` unless pg_read_all_stats. **Removes** 4276 (the statement ends at line 4282).
+`backendActivityRows` (`executor/pgstat_activity.go`) gives the rows of `pg_stat_get_activity` for a pid or all (NULL), and the views pg_stat_activity, pg_stat_ssl and pg_stat_gssapi select from it, as in system_views.sql. As in pgstatfuncs.c, one row for
+a pid, none if unknown; for sessions of others `query` is `<insufficient privilege>` and most columns are NULL without pg_read_all_stats. **Removes** 4276 (the statement ends at line 4282).
 
 ## 15. Casts made with CREATE CAST
 

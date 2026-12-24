@@ -906,6 +906,21 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 	}
 }
 
+// sortsDescending reports whether op is the ">" of a btree operator family.
+func (d *viewDeparser) sortsDescending(op parser.OperatorName) bool {
+	for _, o := range d.cat.UserOperatorsByName(op.Name, d.db) {
+		if op.Schema != "" && d.cat.SchemaNameForOID(o.NamespaceOIDOrDefault()) != op.Schema {
+			continue
+		}
+		for _, m := range d.cat.ListAmOpMembers() {
+			if m.OperOID == o.OID && m.Method == 403 /* btree */ && (m.Strategy == 1 || m.Strategy == 5) {
+				return m.Strategy == 5
+			}
+		}
+	}
+	return false
+}
+
 // operatorCall is get_oper_expr for an operator made by CREATE OPERATOR.
 func (d *viewDeparser) operatorCall(f *parser.FuncCall) {
 	if d.pretty || f.Operator.Quantifier != "" {
@@ -950,8 +965,16 @@ func (d *viewDeparser) sortOptions(sb parser.SortBy) {
 			d.appendString(" NULLS LAST")
 		}
 	default:
-		d.appendString(" USING " + sb.UsingOp)
-		if sb.NullsFirst != nil && *sb.NullsFirst {
+		name := parser.OperatorName{Name: sb.UsingOp}
+		if schema, bare, ok := strings.Cut(sb.UsingOp, "."); ok {
+			name.Schema, name.Name = schema, bare
+		}
+		d.appendString(" USING " + name.String())
+		nullsFirst := d.sortsDescending(name)
+		if sb.NullsFirst != nil {
+			nullsFirst = *sb.NullsFirst
+		}
+		if nullsFirst {
 			d.appendString(" NULLS FIRST")
 		} else {
 			d.appendString(" NULLS LAST")

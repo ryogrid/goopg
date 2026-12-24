@@ -1222,10 +1222,11 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 					Detail: "Only result column names can be used, not expressions or functions.",
 					Hint:   "Add the expression/function to every SELECT, or move the UNION into a FROM clause."}
 			}
-			if err := checkSortUsing(ctx.cat, sb, e); err != nil {
+			k, err := sortKey(cat, sb, e)
+			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			keys = append(keys, k)
 		}
 		// C-17: the ORDERED upper rel, with the same `limit_tuples` bound the
 		// non-set-op ORDER BY site derives (`limitTuplesForOrderedSort`,
@@ -2733,7 +2734,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var win *windowSurface
 	if needsWindowStage(s) {
 		var err error
-		node, ctx, win, err = buildWindowStage(s, node, ctx, agg, upper, plannerSet, orderTupleFraction, ps)
+		node, ctx, win, err = buildWindowStage(s, node, ctx, agg, cat, upper, plannerSet, orderTupleFraction, ps)
 		if err != nil {
 			return nil, err
 		}
@@ -2831,13 +2832,19 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if err != nil {
 				return nil, err
 			}
-			if err := checkSortUsing(ctx.cat, sb, e); err != nil {
+			k, err := sortKey(cat, sb, e)
+			if err != nil {
 				return nil, err
 			}
-			if i >= written && hasSortKey(keys, e) {
+			if s.Distinct || slices.ContainsFunc(s.GroupBy, func(g parser.Expr) bool { return parserSortExprEqual(g, sb.Expr, s) }) {
+				if err := checkOwnEquality(sb, k); err != nil {
+					return nil, err
+				}
+			}
+			if i >= written && hasSortKey(keys, k) {
 				continue
 			}
-			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			keys = append(keys, k)
 			keyExprs = append(keyExprs, expr)
 			if i < written {
 				keysWritten++
@@ -2929,13 +2936,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					}
 					e = selectSrfPending.columnFor(sb.Expr, in, s.Targets)
 				}
-				if err := checkSortUsing(ctx.cat, sb, e); err != nil {
+				k, err := sortKey(cat, sb, e)
+				if err != nil {
 					return nil, err
 				}
-				if i >= written && hasSortKey(keys, e) {
+				if i >= written && hasSortKey(keys, k) {
 					continue
 				}
-				keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+				keys = append(keys, k)
 				keyExprs = append(keyExprs, sb.Expr)
 				if i < written {
 					keysWritten++
@@ -3306,10 +3314,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			for i, sb := range items.OrderBy {
 				sc := distinctOut[distinctOrder[i]]
 				e := &ColumnRef{pos: sb.Expr.Pos(), Index: distinctOrder[i], Name: sc.Name, Type: sc.Type}
-				if err := checkSortUsing(cat, sb, e); err != nil {
+				k, err := sortKey(cat, sb, e)
+				if err != nil {
 					return nil, err
 				}
-				outerKeys = append(outerKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+				outerKeys = append(outerKeys, k)
 			}
 		}
 		// M0141-S2b-4d: PG plans DISTINCT over the unsorted input
@@ -6549,10 +6558,11 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 					return nil, err
 				}
 			}
-			if err := checkSortUsing(sortCtx.cat, sb, e); err != nil {
+			k, err := sortKey(cat, sb, e)
+			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			keys = append(keys, k)
 		}
 		node = &Sort{pos: s.Pos(), Child: node, Keys: keys}
 	}
@@ -7356,6 +7366,8 @@ func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
 		return findFirstNestedSRF(x.Operand)
 	case *CollateExpr:
 		return findFirstNestedSRF(x.Operand)
+	case *SortUsing:
+		return findFirstNestedSRF(x.Operand)
 	case *CaseExpr:
 		if f := findFirstNestedSRF(x.Operand); f != nil {
 			return f
@@ -7398,6 +7410,8 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		return x.withOperand(replaceExprNode(x.Operand, target, repl))
 	case *CollateExpr:
 		return &CollateExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), CollationName: x.CollationName}
+	case *SortUsing:
+		return x.withOperand(replaceExprNode(x.Operand, target, repl))
 	case *CaseExpr:
 		whens := make([]CaseWhen, len(x.Whens))
 		for i, w := range x.Whens {
@@ -9618,7 +9632,7 @@ func needsWindowStage(s *parser.SelectStmt) bool {
 // it only to decline the narrow-keep derivation below, the same guard
 // `finalSelectOutputNames` (ordered_input_narrow.go) already applies to the
 // ORDER BY Sort site.
-func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext, agg *aggregateSurface, upper *upperRels, ps PlannerSettings, tupleFraction float64, starPS *ProjectSet) (Node, *resolveContext, *windowSurface, error) {
+func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext, agg *aggregateSurface, cat catalog.Catalog, upper *upperRels, ps PlannerSettings, tupleFraction float64, starPS *ProjectSet) (Node, *resolveContext, *windowSurface, error) {
 	calls, err := collectWindowCalls(s)
 	if err != nil {
 		return nil, nil, nil, err
@@ -9684,7 +9698,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if holdsSet(r, currentCtx.cat) {
+			if holdsSet(r, cat) {
 				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
 			}
 			partition = append(partition, r)
@@ -9695,13 +9709,14 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if holdsSet(r, currentCtx.cat) {
+			if holdsSet(r, cat) {
 				return nil, nil, nil, setBelow(ob.Expr.Pos(), "a window's ORDER BY")
 			}
-			if err := checkSortUsing(currentCtx.cat, ob, r); err != nil {
+			k, err := sortKey(cat, ob, r)
+			if err != nil {
 				return nil, nil, nil, err
 			}
-			order = append(order, SortKey{Expr: r, Desc: ob.Desc, NullsFirst: sortByNullsFirst(ob)})
+			order = append(order, k)
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)
@@ -9724,6 +9739,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 
 		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, currentCtx, agg)
 		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := checkRangeOffsets(cat, g.calls[0].Over.Frame, order); err != nil {
 			return nil, nil, nil, err
 		}
 
@@ -10160,6 +10178,7 @@ func windowSpecKey(w *parser.WindowDef) string {
 		} else {
 			b.WriteString(":asc")
 		}
+		b.WriteString(o.UsingOp)
 		// M0146-0048: the effective NULLS ordering is part of the window's
 		// sort (PG keeps `ORDER BY x NULLS FIRST` and `ORDER BY x` as two
 		// windows); keying on it normalises an explicit default (`ASC NULLS
@@ -12597,10 +12616,11 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			if serr != nil {
 				return AggregateCall{}, serr
 			}
-			if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+			k, err := sortKey(inputCtx.cat, sb, e)
+			if err != nil {
 				return AggregateCall{}, err
 			}
-			withinGroupKeys = append(withinGroupKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			withinGroupKeys = append(withinGroupKeys, k)
 		}
 		// Validate: collation mismatch between direct arg and WITHIN GROUP ORDER BY key.
 		// PostgreSQL rejects "rank('adam'::text collate "C") within group (order by x collate "POSIX")".
@@ -12871,10 +12891,16 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					if serr != nil {
 						return AggregateCall{}, serr
 					}
-					if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+					k, err := sortKey(inputCtx.cat, sb, e)
+					if err != nil {
 						return AggregateCall{}, err
 					}
-					orderByKeys = append(orderByKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+					if fc.Distinct {
+						if err := checkOwnEquality(sb, k); err != nil {
+							return AggregateCall{}, err
+						}
+					}
+					orderByKeys = append(orderByKeys, k)
 				}
 				// Resolve extra args beyond the second (e.g. aggfns(a,b,c) has c as ExtraArgs[0]).
 				var extraArgs []Expr
@@ -12931,10 +12957,16 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if serr != nil {
 			return AggregateCall{}, serr
 		}
-		if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+		k, err := sortKey(inputCtx.cat, sb, e)
+		if err != nil {
 			return AggregateCall{}, err
 		}
-		orderByKeys = append(orderByKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+		if fc.Distinct {
+			if err := checkOwnEquality(sb, k); err != nil {
+				return AggregateCall{}, err
+			}
+		}
+		orderByKeys = append(orderByKeys, k)
 	}
 	// Capture input type for precision-sensitive aggregates (float4 sum/variance).
 	var inputType catalog.Type
@@ -14724,10 +14756,11 @@ func wrapMinMaxOrderByDistinct(s *parser.SelectStmt, rewritten Node, cat catalog
 			if err != nil {
 				return nil, false
 			}
-			if err := checkSortUsing(orderCtx.cat, sb, e); err != nil {
+			k, err := sortKey(cat, sb, e)
+			if err != nil {
 				return nil, false
 			}
-			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			keys = append(keys, k)
 		}
 		// C-17: the ORDERED upper rel, as the ordinary ORDER BY site builds
 		// it. `limitTuples` is -1: this arm re-attaches ORDER BY / DISTINCT
@@ -18729,6 +18762,12 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "bool"} // IS [NOT] NORMALIZED (varlena.c unicode_is_normalized)
 		case "normalize":
 			return catalog.Type{Name: "text"}
+		case "bitcmp", "bpcharcmp", "btarraycmp", "btboolcmp", "btcharcmp", "btfloat48cmp", "btfloat4cmp", "btfloat84cmp", "btfloat8cmp",
+			"btint24cmp", "btint28cmp", "btint2cmp", "btint42cmp", "btint48cmp", "btint4cmp", "btint82cmp", "btint84cmp", "btint8cmp",
+			"btnamecmp", "btoidcmp", "bttextcmp", "bttext_pattern_cmp", "byteacmp", "cash_cmp", "date_cmp", "enum_cmp", "interval_cmp",
+			"macaddr8_cmp", "macaddr_cmp", "network_cmp", "numeric_cmp", "pg_lsn_cmp", "time_cmp", "timestamp_cmp", "timestamptz_cmp",
+			"timetz_cmp", "uuid_cmp", "varbitcmp", "xid8cmp", "btrecordcmp", "btrecordimagecmp":
+			return catalog.Type{Name: "int4"}
 		case "to_regtypemod":
 			return catalog.Type{Name: "int4"} // M0149-0001h1a13
 		case "pg_get_replica_identity_index":
@@ -19271,6 +19310,8 @@ func exprType(e Expr) catalog.Type {
 		return catalog.Type{Name: "unknown"}
 	case *CollateExpr:
 		// CollateExpr is a pass-through; delegate type to the inner expression. M0097-0127.
+		return exprType(x.Operand)
+	case *SortUsing:
 		return exprType(x.Operand)
 	case *ArraySubqueryExpr:
 		// An array of the inner column's type; one of arrays gets a dimension
@@ -21828,6 +21869,8 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: remapColumnRefsToSchema(x.Left, oldSchema, newIndex), Right: remapColumnRefsToSchema(x.Right, oldSchema, newIndex), Negated: x.Negated}
 	case *CollateExpr:
 		return &CollateExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), CollationName: x.CollationName}
+	case *SortUsing:
+		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
 	case *RowExpr:
 		elems := make([]Expr, len(x.Elems))
 		for i, el := range x.Elems {
@@ -22104,6 +22147,8 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: shiftColumnRefsBy(x.Left, delta), Right: shiftColumnRefsBy(x.Right, delta), Negated: x.Negated}
 	case *CollateExpr:
 		return &CollateExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), CollationName: x.CollationName}
+	case *SortUsing:
+		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
 	case *RowExpr:
 		elems := make([]Expr, len(x.Elems))
 		for i, el := range x.Elems {

@@ -356,6 +356,9 @@ type recordKeys struct {
 
 func (r *recordKeys) compare(ctx *Context, keys []optimizer.SortKey, i int, a, b Datum) (int, error) {
 	e := keys[i].Expr
+	if _, ok := e.(*optimizer.SortUsing); ok {
+		return compareSortValues(ctx, e, a, b, e.Pos())
+	}
 	if a.Kind == KindString && b.Kind == KindString && strings.HasPrefix(a.StringValue(), "(") {
 		c, seen := r.keys[i]
 		if !seen {

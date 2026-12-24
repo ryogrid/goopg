@@ -516,6 +516,35 @@ type CollateExpr struct {
 func (e *CollateExpr) Pos() int { return e.pos }
 func (*CollateExpr) exprNode()  {}
 
+// SortUsing is the key of ORDER BY e USING op, where a user made op. It only
+// occurs around a whole sort key and has the value of Operand; that it is an
+// expression keeps the order from being taken for the type's own.
+type SortUsing struct {
+	pos     int
+	Operand Expr
+	// Op is the operator, Name its name as EXPLAIN shows it, and Family the
+	// btree operator family that it belongs to.
+	Op     uint32
+	Name   string
+	Family uint32
+	// Greater: it is the family's ">", so the key sorts backwards.
+	Greater bool
+	// Compare calls the family's comparison function for the columns 0 and 1.
+	Compare Expr
+	// Equality is the family's "=". OwnEquality: it is not the default one of the type.
+	Equality    uint32
+	OwnEquality bool
+}
+
+func (e *SortUsing) Pos() int { return e.pos }
+func (*SortUsing) exprNode()  {}
+
+func (e *SortUsing) withOperand(o Expr) *SortUsing {
+	out := *e
+	out.Operand = o
+	return &out
+}
+
 func (e *ArraySubqueryExpr) Pos() int { return e.pos }
 func (*ArraySubqueryExpr) exprNode()  {}
 

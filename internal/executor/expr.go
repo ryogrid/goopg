@@ -504,6 +504,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		return evalSubquery(x, slot, ctx)
 	case *optimizer.ArraySubqueryExpr:
 		return evalArraySubquery(x, slot, ctx)
+	case *optimizer.SortUsing:
+		return evalExprSlot(x.Operand, slot, ctx)
 	case *optimizer.CollateExpr:
 		// Pass-through: evaluate operand and ignore collation at runtime. M0097-0127.
 		return evalExprSlot(x.Operand, slot, ctx)
@@ -12936,6 +12938,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "record_eq", "record_ne", "record_lt", "record_le", "record_gt", "record_ge", "btrecordcmp", "record_image_eq", "record_image_ne",
 		"record_larger", "record_smaller", "hash_record", "hash_record_extended":
 		return evalRecordFunction(x, slot, ctx)
+	case "bitcmp", "bpcharcmp", "btarraycmp", "btboolcmp", "btcharcmp", "btfloat48cmp", "btfloat4cmp", "btfloat84cmp", "btfloat8cmp",
+		"btint24cmp", "btint28cmp", "btint2cmp", "btint42cmp", "btint48cmp", "btint4cmp", "btint82cmp", "btint84cmp", "btint8cmp",
+		"btnamecmp", "btoidcmp", "bttextcmp", "bttext_pattern_cmp", "byteacmp", "cash_cmp", "date_cmp", "enum_cmp", "interval_cmp",
+		"macaddr8_cmp", "macaddr_cmp", "network_cmp", "numeric_cmp", "pg_lsn_cmp", "time_cmp", "timestamp_cmp", "timestamptz_cmp",
+		"timetz_cmp", "uuid_cmp", "varbitcmp":
+		if len(x.Args) == 2 {
+			return evalBtreeCompare(x, slot, ctx)
+		}
+		return NullDatum, nil
 	case "pg_input_is_valid":
 		// M0097-0018: enhanced to validate xid/xid8 inputs.
 		if len(x.Args) == 2 {

@@ -807,7 +807,7 @@ func relabelPathkeysTo(keys []PathKey, out Schema) []PathKey {
 	}
 	kept := make([]PathKey, 0, len(keys))
 	for _, pk := range keys {
-		cr, ok := pk.Expr.(*ColumnRef)
+		cr, ok := SortOperand(pk.Expr).(*ColumnRef)
 		if !ok {
 			break
 		}
@@ -819,12 +819,12 @@ func relabelPathkeysTo(keys []PathKey, out Schema) []PathKey {
 			break
 		}
 		kept = append(kept, PathKey{
-			Expr: &ColumnRef{
+			Expr: withSortOperand(pk.Expr, &ColumnRef{
 				Index:          cr.Index,
 				Name:           col.Name,
 				Type:           col.Type,
 				SourceTableIdx: col.SourceTableIdx,
-			},
+			}),
 			SortAsc:    pk.SortAsc,
 			NullsFirst: pk.NullsFirst,
 		})
@@ -855,7 +855,7 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 		}
 		pos := -1
 		for j, t := range p.Targets {
-			if j < len(out) && exprEqual(t, bk.Expr) {
+			if j < len(out) && exprEqual(t, SortOperand(bk.Expr)) {
 				pos = j
 				break
 			}
@@ -865,7 +865,7 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 		}
 		c := out[pos]
 		keys = append(keys, PathKey{
-			Expr:       &ColumnRef{Index: pos, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx},
+			Expr:       withSortOperand(bk.Expr, &ColumnRef{Index: pos, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}),
 			SortAsc:    bk.SortAsc,
 			NullsFirst: bk.NullsFirst,
 		})
@@ -884,7 +884,7 @@ func orderPreservingExpr(e Expr) bool {
 		switch f := x.(type) {
 		case *ColumnRef, *IntegerConst, *StringConst, *NumericConst, *BooleanConst,
 			*NullConst, *TypedStringLit, *CaseExpr, *IsNullExpr, *IsBoolExpr,
-			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *BinaryOp, *UnaryOp:
+			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *SortUsing, *BinaryOp, *UnaryOp:
 		case *FuncCall:
 			// A built-in whose every overload is non-volatile and returns
 			// a scalar (`abs(b)`, `lower(k)`); a user-defined routine's
