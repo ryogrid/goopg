@@ -198,3 +198,192 @@ SELECT format_type(1560,-1), format_type(1560,NULL), format_type(1561,-1),format
  "bit"       | bit         | "bit"[]     | bpchar[]    | character[] | character
 (1 row)
 
+-- arrays
+SELECT array[1] UNION SELECT array[1.0];
+ array 
+-------
+ {1}
+(1 row)
+
+SELECT array[1.0] UNION SELECT array[1];
+ array 
+-------
+ {1.0}
+(1 row)
+
+SELECT array[1] UNION ALL SELECT array[1.5::float8];
+ array 
+-------
+ {1}
+ {1.5}
+(2 rows)
+
+SELECT pg_typeof(x) FROM (SELECT array[1] AS x UNION ALL SELECT array[1.0]) s;
+ pg_typeof 
+-----------
+ numeric[]
+ numeric[]
+(2 rows)
+
+SELECT array['a'::char(3)] UNION SELECT array['a'::text];
+  array  
+---------
+ {"a  "}
+(1 row)
+
+SELECT array[date '2020-01-01'] UNION SELECT array[timestamp '2020-01-01'];
+          array          
+-------------------------
+ {"2020-01-01 00:00:00"}
+(1 row)
+
+SELECT array[1] UNION SELECT array['a'::text];
+ERROR:  UNION could not convert type text[] to integer[]
+LINE 1: SELECT array[1] UNION SELECT array['a'::text];
+                                     ^
+SELECT array[1] EXCEPT SELECT NULL;
+ array 
+-------
+ {1}
+(1 row)
+
+SELECT NULL UNION SELECT array[1] ORDER BY 1;
+ ?column? 
+----------
+ {1}
+ 
+(2 rows)
+
+SELECT '{1,2}' UNION SELECT array[1] ORDER BY 1;
+ ?column? 
+----------
+ {1}
+ {1,2}
+(2 rows)
+
+SELECT array[]::int[] UNION SELECT array[1.0] ORDER BY 1;
+ array 
+-------
+ {}
+ {1.0}
+(2 rows)
+
+SELECT pg_typeof(x) FROM (SELECT array[c] AS x FROM p UNION ALL SELECT array[t] FROM p) s;
+  pg_typeof  
+-------------
+ character[]
+ character[]
+(2 rows)
+
+-- the recursive term must not change a type
+WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type integer in non-recursive term but type numeric overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FR...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT 1::int2 UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type smallint in non-recursive term but type integer overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1::int2 UNION ALL SELECT x + ...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT 1.0 UNION ALL SELECT 2 FROM r WHERE x < 2) SELECT * FROM r;
+  x  
+-----
+ 1.0
+   2
+(2 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, c FROM p UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 2 has type character(5) in non-recursive term but type bpchar overall
+LINE 1: WITH RECURSIVE r(x, y) AS (SELECT 1, c FROM p UNION ALL SELE...
+                                             ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a' UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x |  y  
+---+-----
+ 1 | a
+ 2 | ab
+ 3 | abb
+(3 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x |  y  
+---+-----
+ 1 | a
+ 2 | ab
+ 3 | abb
+(3 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar(3) UNION ALL SELECT x + 1, (y || 'b')::varchar(5) FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 2 has type character varying(3) in non-recursive term but type character varying overall
+LINE 1: WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar(3) UNION A...
+                                             ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x, y) AS (SELECT 1, NULL UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x | y 
+---+---
+ 1 | 
+ 2 | 
+ 3 | 
+(3 rows)
+
+WITH RECURSIVE r(x) AS (SELECT date '2020-01-01' UNION ALL SELECT x + interval '1 day' FROM r WHERE x < '2020-01-03') SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type date in non-recursive term but type timestamp without time zone overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT date '2020-01-01' UNION ALL S...
+                                            ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x || 1.5 FROM r WHERE cardinality(x) < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type integer[] in non-recursive term but type numeric[] overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x |...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x || 2 FROM r WHERE cardinality(x) < 3) SELECT * FROM r;
+    x    
+---------
+ {1}
+ {1,2}
+ {1,2,2}
+(3 rows)
+
+WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT 'a'::text FROM r) SELECT * FROM r;
+ERROR:  UNION types integer and text cannot be matched
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT 'a'::text ...
+                                                          ^
+WITH RECURSIVE r(x) AS ((SELECT 1 UNION ALL SELECT 2.5) UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r;
+  x  
+-----
+   1
+ 2.5
+   2
+ 3.5
+   3
+(5 rows)
+
+-- two literals are text
+SELECT pg_typeof(x), x FROM (SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT 1) s;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: ...ELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT 1) s;
+                                                                  ^
+SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 1;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 1;
+                                                           ^
+SELECT 'a' UNION ALL SELECT 'b' UNION ALL SELECT 1;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: SELECT 'a' UNION ALL SELECT 'b' UNION ALL SELECT 1;
+                                                         ^
+SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 'x';
+ ?column? 
+----------
+ 
+ 
+ x
+(3 rows)
+
+SELECT pg_typeof(x) FROM (SELECT NULL AS x UNION ALL SELECT NULL) s;
+ pg_typeof 
+-----------
+ text
+ text
+(2 rows)
+

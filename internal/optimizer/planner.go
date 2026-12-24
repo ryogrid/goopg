@@ -1471,13 +1471,23 @@ func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right N
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
 		lt, rt := ls[i].Type, rs[i].Type
-		c, ok := lt.Name, sameSetOpType(lt, rt)
-		if le, re := setOpLiteral(left, i), setOpLiteral(right, i); !ok && (le != nil || re != nil) {
-			if le == nil || re != nil || rt.IsArray { // the right one or both
+		c, ok := setOpTypeName(lt), sameSetOpType(lt, rt)
+		le, re := setOpLiteral(left, i), setOpLiteral(right, i)
+		switch {
+		case le != nil && re != nil:
+			// A later branch meets text. The literal itself may stay as it is.
+			if ls[i].Type.Name == UnknownTypeName {
+				common[i], anyLeft = "text", true
+			}
+			continue
+		case le != nil && !ok:
+			c, ok = setOpTypeName(rt), true
+		case re != nil && !ok:
+			if !lt.IsArray {
 				continue
 			}
-			c, ok = rt.Name, true
-		} else if !ok && !lt.IsArray && !rt.IsArray {
+			ok = true
+		case !ok && !lt.IsArray && !rt.IsArray:
 			c, ok = setOpCommonTypeName(lt.Name, rt.Name)
 		}
 		if !ok {
@@ -1490,12 +1500,8 @@ func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right N
 			continue
 		}
 		common[i] = c
-		if !strings.EqualFold(c, ls[i].Type.Name) {
-			anyLeft = true
-		}
-		if !strings.EqualFold(c, rs[i].Type.Name) {
-			anyRight = true
-		}
+		anyLeft = anyLeft || !strings.EqualFold(c, setOpTypeName(lt))
+		anyRight = anyRight || !strings.EqualFold(c, setOpTypeName(rt))
 	}
 	if anyLeft {
 		left = setOpCastBranchTo(pos, left, common)
@@ -1507,7 +1513,15 @@ func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right N
 }
 
 func sameSetOpType(l, r catalog.Type) bool {
-	return l.IsArray == r.IsArray && strings.EqualFold(l.Name, r.Name)
+	return strings.EqualFold(setOpTypeName(l), setOpTypeName(r))
+}
+
+// setOpTypeName is the name of a type as in a cast, with [] for an array.
+func setOpTypeName(t catalog.Type) string {
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return t.Name + "[]"
+	}
+	return t.Name
 }
 
 // setOpLiteral returns the untyped literal or NULL that a branch has as column i.
@@ -1519,7 +1533,7 @@ func setOpLiteral(n Node, i int) Expr {
 }
 
 // setOpCommonType is select_common_type for column i of the two branches, "" if goopg
-// does not know one of the types, or if the common type is an array.
+// does not know one of the types.
 func setOpCommonType(cat catalog.Catalog, what string, left, right Node, i int) (string, error) {
 	c := parsefunc.NewCatalog(cat)
 	types := []uint32{setOpColumnType(c, left, i), setOpColumnType(c, right, i)}
@@ -1537,9 +1551,6 @@ func setOpCommonType(cat catalog.Catalog, what string, left, right Node, i int) 
 				what, c.FormatTypeBE(types[side]), c.FormatTypeBE(common))}
 		}
 	}
-	if c.GetElementType(common) != 0 {
-		return "", nil
-	}
 	return c.GoopgTypeName(common), nil
 }
 
@@ -1552,6 +1563,9 @@ func setOpColumnType(c *parsefunc.Catalog, n Node, i int) (oid uint32) {
 			oid = 0
 		}
 	}()
+	if p, ok := n.(*Project); ok && !isUntypedLiteral(p.Targets[i]) {
+		return argTyper{c}.typeOf(p.Targets[i])
+	}
 	return argTyper{c}.typeOf(columnRefsOf(n.Output())[i])
 }
 
@@ -1660,14 +1674,14 @@ func setOpCastBranchTo(pos int, branch Node, common []string) Node {
 		var e Expr = &ColumnRef{pos: pos, Index: i, Name: sch[i].Name,
 			Type: sch[i].Type, SourceTableIdx: sch[i].SourceTableIdx}
 		out[i] = sch[i]
-		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], sch[i].Type.Name) {
-			x := &CastExpr{pos: pos, Operand: e, TargetType: common[i], SourceType: sch[i].Type.Name}
+		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], setOpTypeName(sch[i].Type)) {
+			x := &CastExpr{pos: pos, Operand: e, TargetType: common[i], SourceType: setOpTypeName(sch[i].Type)}
 			if lit := setOpLiteral(branch, i); lit != nil {
 				x.pos, x.SourceType = lit.Pos(), "unknown"
 			}
 			e = x
 			out[i] = SchemaColumn{Name: sch[i].Name,
-				Type:           catalog.Type{Name: common[i]},
+				Type:           catalog.Type{Name: strings.TrimSuffix(common[i], "[]"), IsArray: strings.HasSuffix(common[i], "[]")},
 				SourceTableIdx: sch[i].SourceTableIdx,
 				Resjunk:        sch[i].Resjunk}
 		}

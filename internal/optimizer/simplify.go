@@ -101,7 +101,7 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	}
 	typ := catalog.Type{Name: f.c.GoopgTypeName(result)}
 	if anyNull && p.strict {
-		return NewTypedConst(e.Pos(), typ.Name, "", true)
+		return NewTypedConst(exprStartPos(e), typ.Name, "", true)
 	}
 	if !allConst || p.volatile != 'i' || strings.HasPrefix(typ.Name, "reg") || result == moneyOID {
 		return nil // regclass depends on the catalogs, money on lc_monetary
