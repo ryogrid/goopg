@@ -4,16 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/lib/pq"
+
+	"github.com/goopg/goopg/internal/testutil/freeport"
 )
 
 // upstreamPG is a minimal lifecycle wrapper around upstream
@@ -36,9 +36,9 @@ type upstreamPG struct {
 
 func newUpstreamPG(t *testing.T, repoRoot, dataDir string) *upstreamPG {
 	t.Helper()
-	port, err := freeTCPPort()
+	port, err := freeport.Reserve()
 	if err != nil {
-		t.Fatalf("freeTCPPort: %v", err)
+		t.Fatalf("no port: %v", err)
 	}
 	return &upstreamPG{
 		repoRoot: repoRoot,
@@ -137,19 +137,6 @@ func (p *upstreamPG) query(ctx context.Context, sqlText string) ([][]string, err
 		out = append(out, line)
 	}
 	return out, rows.Err()
-}
-
-func freeTCPPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	_, p, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(p)
 }
 
 func readLogTail(path string) string {

@@ -65,7 +65,7 @@ const (
 )
 
 type typeDepNode struct {
-	kind     string // "type", "arraytype", "domain", "function", "aggregate", "table", "column", "attribute"
+	kind     string // "type", "arraytype", "domain", "function", "aggregate", "cast", "table", "column", "attribute"
 	oid      uint32
 	classID  uint32
 	subID    int
@@ -76,6 +76,7 @@ type typeDepNode struct {
 	column   string                 // column / attribute name
 	comp     *catalog.CompositeType // attribute owner
 	domain   *catalog.Domain
+	cast     *catalog.Cast
 	internal bool
 	// Type-like nodes ("type", "domain", and their "arraytype"): the type's
 	// name and OIDs the dependents are matched against; elem links an array
@@ -162,7 +163,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	}
 	var routines []*catalog.Routine
 	if rs := cat.Routines(); rs != nil {
-		routines = rs.List()
+		routines = rs.ListInDB(dbOid)
 	}
 	aggs := im.ListUserAggregates()
 	tables := im.UserTableHandles(catalog.NamespaceDBOid(dbOid))
@@ -268,6 +269,12 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			return &typeDepNode{kind: "aggregate", oid: a.OID, classID: depClassProc, desc: "function " + aggregateDependencyDesc(a), agg: a}
 		})
 	}
+	casts := im.ListCasts(dbOid)
+	castNode := func(c *catalog.Cast) *typeDepNode {
+		return node("cast", c.OID, 0, func() *typeDepNode {
+			return &typeDepNode{kind: "cast", oid: c.OID, classID: pgCastClassOID, desc: castDependencyDesc(ctx, c), cast: c}
+		})
+	}
 	arrayNode := func(base *typeDepNode) *typeDepNode {
 		return node("arraytype", base.tArrayOID, int(base.tOID), func() *typeDepNode {
 			return &typeDepNode{kind: "arraytype", oid: base.tArrayOID, classID: depClassType,
@@ -296,6 +303,15 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			for _, a := range aggs {
 				if aggUses(base, a, wantArray) {
 					out = append(out, aggNode(a))
+				}
+			}
+			for _, c := range casts {
+				typ := base.tOID
+				if wantArray {
+					typ = base.tArrayOID
+				}
+				if source, target := c.TypeOIDs(); typ != 0 && (source == typ || target == typ) {
+					out = append(out, castNode(c))
 				}
 			}
 			// A typed table (`CREATE TABLE … OF type`) depends on its
@@ -379,6 +395,11 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			}
 		case "function":
 			name := n.routine.Name
+			for _, c := range casts {
+				if c.FuncOID == n.routine.OID {
+					out = append(out, castNode(c))
+				}
+			}
 			for _, a := range aggs {
 				for _, f := range []string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc} {
 					if f != "" && strings.EqualFold(depTypeBaseName(f), name) {
@@ -540,6 +561,13 @@ func (o *ddlOp) dropTypeDependent(im *catalog.InMemory, n *typeDepNode) error {
 			return nil
 		}
 		o.dropDomainObject(im, n.domain)
+	case "cast":
+		if im == nil {
+			return nil
+		}
+		if err := dropCast(o.ctx, im, n.cast); err != nil {
+			return err
+		}
 	case "function":
 		if rs == nil {
 			return nil

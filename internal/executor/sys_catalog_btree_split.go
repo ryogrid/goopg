@@ -105,6 +105,10 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	case pgCastSourceTargetIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 2}, true
+	case pgLanguageNameIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 72, nkeyatts: 1}, true
+	case pgLanguageOidIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	// B2.2 slice 2: pg_aggregate_fnoid_index — bootstrap-populated leaf-root
 	// (161 BKI rows).
 	case pgAggregateFnoidIndexOID:

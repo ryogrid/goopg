@@ -191,7 +191,7 @@ func partitionBoundCoercible(ctx *Context, src, dst catalog.Type) bool {
 		return true
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		if c := im.CastByTypes(src.Name, dst.Name); c != nil {
+		if c := im.CastByTypes(src.Name, dst.Name, ctx.CurrentDatabaseOid); c != nil {
 			return c.Context != "e"
 		}
 	}

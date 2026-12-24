@@ -56,6 +56,10 @@ type seqState struct {
 	logHorizon   int64
 	hasLogged    bool
 
+	// logMu is held while the counter is written to the WAL, so that a value
+	// counts as covered only after its record is there. Taken before mu.
+	logMu sync.Mutex
+
 	// pageLogCnt is the on-page log_cnt, valid while hasPageLogCnt: after
 	// the counter was restored from the sequence page (startup reload, or
 	// a standby replaying XLOG_SEQ_LOG) SELECT * FROM seq shows the page
@@ -99,6 +103,7 @@ func (s *seqState) nextVal() (int64, error) {
 		if overflowed || next > s.max {
 			if s.cycle {
 				next = s.min
+				s.hasLogged = false // the horizon was for the last round
 			} else {
 				return 0, fmt.Errorf("nextval: reached maximum value of sequence %q (%d)", seqName, s.max)
 			}
@@ -107,6 +112,7 @@ func (s *seqState) nextVal() (int64, error) {
 		if overflowed || next < s.min {
 			if s.cycle {
 				next = s.max
+				s.hasLogged = false
 			} else {
 				return 0, fmt.Errorf("nextval: reached minimum value of sequence %q (%d)", seqName, s.min)
 			}
@@ -271,7 +277,7 @@ func RenameSequence(oldName, newName string, dbOid ...uint32) bool {
 // the value the next nextval will return (start for a fresh sequence, or N
 // after setval(N,false) / RESTART WITH N) — i.e. the on-disk last_value pg_dump
 // reads from the sequence relation.
-// logCnt is 32 when called (mirrors PG's write-ahead log cache size), 0 otherwise.
+// logCnt is the number of values that the WAL already covers after lastValue.
 // Returns ok=false if the sequence does not exist. M0097-0024.
 func SequenceRowData(name string, dbOid ...uint32) (lastValue int64, logCnt int64, isCalled bool, ok bool) {
 	v, exists := seqRegistry.Load(seqKey(name, resolveSeqDBOid(dbOid)))
@@ -285,14 +291,25 @@ func SequenceRowData(name string, dbOid ...uint32) (lastValue int64, logCnt int6
 	// not yet called it is the value the next nextval returns (start, or N
 	// after setval(N, false) / RESTART WITH N), as pg_dump reads it.
 	lastValue = s.current.Load()
-	if isCalled {
-		logCnt = 32
-	}
-	if s.hasPageLogCnt {
-		logCnt = s.pageLogCnt
-	}
+	logCnt = s.logCntLocked()
 	s.mu.Unlock()
 	return lastValue, logCnt, isCalled, true
+}
+
+// logCntLocked is log_cnt of the sequence page. Caller must hold s.mu.
+func (s *seqState) logCntLocked() int64 {
+	switch {
+	case s.hasPageLogCnt:
+		return s.pageLogCnt
+	case !s.called.Load():
+		return 0
+	case !s.hasLogged || s.increment == 0:
+		return seqLogVals
+	}
+	if n := (s.logHorizon - s.current.Load()) / s.increment; n >= 0 {
+		return n
+	}
+	return seqLogVals // nextval is about to log
 }
 
 // ResetSequence resets a sequence to its start value (equivalent to TRUNCATE ... RESTART IDENTITY).
@@ -411,6 +428,8 @@ func writeSequenceCounter(ctx *Context, name string, rewriteInit bool) (p xlog.S
 	if s == nil {
 		return p, false
 	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	s.mu.Lock()
 	if s.temporary {
 		s.mu.Unlock()
@@ -472,6 +491,9 @@ func assignXIDForSequenceWAL(ctx *Context, name string, dbOid uint32) {
 	}
 }
 
+// seqLogVals is SEQ_LOG_VALS (sequence.c).
+const seqLogVals = 32
+
 // maybePreLogNextval WAL-logs the sequence state with the counter advanced
 // SEQ_LOG_VALS (32) values ahead of the just-fetched v, when v has crossed the
 // previously logged horizon. Mirrors upstream sequence.c: replaying the
@@ -482,18 +504,15 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 	if ctx == nil || ctx.WAL == nil {
 		return
 	}
+	if s.coversValue(v) {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.coversValue(v) {
+		return
+	}
 	s.mu.Lock()
-	if s.temporary {
-		s.mu.Unlock()
-		return
-	}
-	covered := s.hasLogged &&
-		((s.increment > 0 && v <= s.logHorizon) || (s.increment < 0 && v >= s.logHorizon))
-	if covered {
-		s.mu.Unlock()
-		return
-	}
-	const seqLogVals = 32 // SEQ_LOG_VALS, postgres/src/backend/commands/sequence.c
 	horizon := v + seqLogVals*s.increment
 	if s.increment > 0 && (horizon > s.max || horizon < v) {
 		horizon = s.max
@@ -501,13 +520,53 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 		horizon = s.min
 	}
 	p := s.payloadLocked(horizon, true)
-	s.logHorizon = horizon
-	s.hasLogged = true
 	s.mu.Unlock()
 	assignXIDForSequenceWAL(ctx, p.Name, p.DBOid)
 	// B1.3b: the pre-log horizon rides XLOG_SEQ_LOG (crash restarts at the
 	// horizon, skipping ≤ SEQ_LOG_VALS values — PG-identical).
 	WriteSequencePageAndLog(ctx, p.Name, p.DBOid, p.Current, 0, p.Called)
+	s.mu.Lock()
+	s.logHorizon = horizon
+	s.hasLogged = true
+	s.mu.Unlock()
+}
+
+// coversValue reports whether v needs no WAL record: a temporary sequence is
+// not logged, and the WAL may already hold a later value.
+func (s *seqState) coversValue(v int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.temporary || s.hasLogged &&
+		((s.increment > 0 && v <= s.logHorizon) || (s.increment < 0 && v >= s.logHorizon))
+}
+
+// WriteSequenceCounters gives the pages of all sequences their true counters
+// before the shutdown checkpoint. While the server runs, a page holds the
+// value logged ahead, for a crash; PostgreSQL's page always holds the true
+// one, so its sequences go on without a gap after a clean stop. The change is
+// logged because the page may be torn if the machine fails before the
+// checkpoint. ctx needs the pool, the catalog and the WAL; no session may use
+// a sequence any more.
+func WriteSequenceCounters(ctx *Context) {
+	seqRegistry.Range(func(_, v any) bool {
+		s := v.(*seqState)
+		s.logMu.Lock()
+		defer s.logMu.Unlock()
+		s.mu.Lock()
+		cur, called := s.current.Load(), s.called.Load()
+		if s.temporary || !s.hasLogged || !called || s.fromColumn.Load() || s.logHorizon == cur {
+			s.mu.Unlock()
+			return true
+		}
+		p, logCnt := s.payloadLocked(cur, called), s.logCntLocked()
+		s.logHorizon = cur
+		s.pageLogCnt, s.hasPageLogCnt = logCnt, true
+		s.mu.Unlock()
+		c := *ctx
+		c.CurrentDatabaseOid = p.DBOid
+		WriteSequencePageAndLog(&c, p.Name, p.DBOid, p.Current, logCnt, p.Called)
+		return true
+	})
 }
 
 // autoGenerateSerialValues fills nextval() values for SERIAL/BIGSERIAL/

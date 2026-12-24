@@ -135,7 +135,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureObjects(&s.eventTriggers), s.foreignRowUndo(captureObjects(&s.foreignServers)), s.foreignRowUndo(captureObjects(&s.userMappings)),
 		captureObjects(&s.casts), captureObjects(&s.transforms),
 		captureObjects(&s.userOperators), captureObjects(&s.userOperatorFamilies), captureObjects(&s.userOperatorClasses),
-		captureValues(&s.tableRuleKinds), captureObjects(&s.statisticsObjs),
+		captureObjects(&s.statisticsObjs),
 		captureObjects(&s.extensions), captureValues(&s.extensionMembers), captureObjects(&s.tablespaces),
 	}
 	for _, ns := range s.namespaces {

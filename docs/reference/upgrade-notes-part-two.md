@@ -480,6 +480,14 @@ a temporary type cannot have the name of a permanent one.
   A trigger whose function does not exist, or is one that goopg does not have
   (`tsvector_update_trigger`, `suppress_redundant_updates_trigger`), now raises an
   error when it fires; before, it did nothing.
+- **Comments**, **rules** and languages made with `CREATE LANGUAGE` were not stored
+  either. Give them again. goopg stores and dumps rules, but does not apply them to
+  queries.
+- **Casts** from or to composite types and enums were stored as casts from or to
+  `text`. `SELECT oid, castsource::regtype, casttarget::regtype, castfunc::regprocedure
+  FROM pg_cast WHERE oid >= 16384;` shows them; drop each as it is listed, for example
+  `DROP CAST (text AS text);`, and create it again. A cast with a function is stored
+  and dumped, but the function is not called.
 - `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
   `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
 - Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read
@@ -642,6 +650,17 @@ its own `SET search_path`.
 **`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
 standby reports only when the other side asks. Before, 0 was 10 seconds.
 
+**Subscribers no longer flush at each commit.** Apply workers now run with the subscription's
+`synchronous_commit`, which is `off` unless you set it, as in PostgreSQL. Nothing is lost when
+the subscriber crashes: it reports a commit to the publisher only after the flush, and the
+publisher sends the rest again. But a publisher that names the subscription in
+`synchronous_standby_names` waits for that flush, up to about `wal_writer_delay` (200 ms) for
+each commit. If it does, set on the subscriber:
+
+```sql
+ALTER SUBSCRIPTION s SET (synchronous_commit = on);
+```
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,
@@ -737,7 +756,7 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
-Four more gave wrong rows whenever a statement had a certain form:
+Five more gave wrong rows whenever a statement had a certain form:
 
 - `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
   the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
@@ -752,8 +771,56 @@ Four more gave wrong rows whenever a statement had a certain form:
   subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
   `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
   could change or delete the wrong rows.
+- A subquery that reads the `ctid` of the outer row read the `ctid` of its own row. The
+  usual statement for removing duplicates, `DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM
+  t z WHERE z.k = t.k AND z.ctid > t.ctid)`, deleted all rows, and the form with `EXISTS`
+  and `<` none. `SET`, `RETURNING`, `MERGE` and the target list of `SELECT` were wrong too.
 
 Look for such statements in applications and views, and check what they have written.
+
+## Exclusion constraints
+
+Older versions checked an `EXCLUDE` constraint for `INSERT` only. `UPDATE`, `COPY`, `MERGE`
+and `INSERT ... ON CONFLICT` could store rows that conflict, and so could two sessions that
+inserted at the same time. For a constraint `EXCLUDE USING gist (a WITH &&)` this finds
+them:
+
+```sql
+SELECT x.ctid, y.ctid FROM t x JOIN t y ON x.a && y.a AND x.ctid < y.ctid;
+```
+
+If the constraint has a `WHERE` condition, add it for both rows.
+
+## Roles that were renamed
+
+After `ALTER ROLE ... RENAME`, older versions gave the tables of the role to the bootstrap
+superuser at their next change or at a restart, and `GRANT` or `REVOKE` could drop the
+entries of the role. What the files no longer have cannot be found again. If a role was
+ever renamed, look for tables that `postgres` should not own, and give them back with
+`ALTER TABLE ... OWNER TO`:
+
+```sql
+SELECT oid::regclass, relkind FROM pg_class WHERE relowner = 10 AND oid >= 16384;
+```
+
+Entries of privileges without a grantor, or with a number for a name, need `REVOKE ALL` and
+a new `GRANT`:
+
+```sql
+SELECT oid::regclass, relacl FROM pg_class
+  WHERE relacl::text ~ '/[,}]' OR relacl::text ~ '[{,/"][0-9]+[=,}"/]';
+```
+
+## Parameters stored for roles
+
+In older versions an ordinary role could store parameters for itself that only a superuser
+may set, for example `ALTER ROLE joe SET session_replication_role = 'replica'`, which skips
+triggers and foreign keys. They stay stored. Look at all of them, and remove what does not
+belong there with `ALTER ROLE ... RESET`:
+
+```sql
+SELECT setdatabase, setrole::regrole, setconfig FROM pg_db_role_setting;
+```
 
 ## DDL waits for open transactions
 

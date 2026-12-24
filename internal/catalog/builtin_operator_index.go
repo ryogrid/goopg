@@ -190,3 +190,31 @@ func BuiltinCastContext(source, target uint32) byte {
 	}
 	return 'e'
 }
+
+func seedRowOID(rows [][]string, match func(r []string) bool) uint32 {
+	for _, r := range rows {
+		if match(r) {
+			oid, _ := strconv.ParseUint(r[0], 10, 32)
+			return uint32(oid)
+		}
+	}
+	return 0
+}
+
+// BuiltinCastOID is the pg_cast.oid of a built-in cast, or 0.
+func BuiltinCastOID(source, target uint32) uint32 {
+	s, t := strconv.FormatUint(uint64(source), 10), strconv.FormatUint(uint64(target), 10)
+	return seedRowOID(seedPgCastRows, func(r []string) bool { return r[1] == s && r[2] == t })
+}
+
+// BuiltinOpclassOID is the pg_opclass.oid of a built-in operator class, or 0.
+func BuiltinOpclassOID(name string, am uint32) uint32 {
+	m := strconv.FormatUint(uint64(am), 10)
+	return seedRowOID(seedPgOpclassRows, func(r []string) bool { return r[1] == m && r[2] == name })
+}
+
+// BuiltinOpfamilyOID is the pg_opfamily.oid of a built-in family, or 0.
+func BuiltinOpfamilyOID(name string, am uint32) uint32 {
+	m := strconv.FormatUint(uint64(am), 10)
+	return seedRowOID(seedPgOpfamilyRows, func(r []string) bool { return r[1] == m && r[2] == name })
+}
