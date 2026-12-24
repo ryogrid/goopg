@@ -177,7 +177,14 @@ func (w *targetWalker) root(n Node, exists bool) {
 		if _, ok := changedRowOf(n); !ok {
 			return
 		}
-	case *Merge, *CTEDMLPrefix, *WorkTableScan:
+	case *Merge, *WorkTableScan:
+		return
+	}
+	if d, ok := n.(*CTEDMLPrefix); ok {
+		for _, q := range d.DMls {
+			w.root(q, false)
+		}
+		w.root(d.Body, false)
 		return
 	}
 	outer := w.level
@@ -488,6 +495,18 @@ func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
 	e := column(c.Index)
 	if e.Column.Column == "" {
 		return OutputEntry{}, false
+	}
+	// The row of a subquery that was joined in place is an expression over the
+	// relations in it.
+	for i, el := range r.Elems {
+		c, ok := el.(*ColumnRef)
+		if !ok {
+			continue
+		}
+		o := column(c.Index).Column
+		if o.Column != "" && (o.RTID != e.Column.RTID || o.Rel != e.Column.Rel || r.RowTypeOID == 0 && i < len(r.FieldNames) && o.Column != r.FieldNames[i]) {
+			return OutputEntry{}, false
+		}
 	}
 	e.Column.Column = "*"
 	return e, true

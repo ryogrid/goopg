@@ -97,3 +97,13 @@ insert into la select i, i % 5, 'a' || i from generate_series(1, 20) i;
 select t from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1 limit 2;
 select x, (select t) from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1, 2 limit 2;
 select count(distinct t) from (select fa.b, fc.b y from fa join fc using (a)) t, fb where fb.a = t.b;
+-- the star of an inheritance parent does not name the columns of its members
+explain (verbose, costs off) select x.* from bar x;
+explain (verbose, costs off) select x.*, y.f2 from bar x, foo y where x.f1 = y.f1;
+-- the row of a subquery that contains a join
+explain (verbose, costs off) select t from (select fa.b, fc.a y from fa join fc using (a)) t, loc;
+-- queries of a WITH list
+explain (verbose, costs off) with c as (update fa set b = 7 where vol(a) > 2 returning *), d as (delete from fb where vol(a) > 1 returning a) select c.a, d.a from c, d where c.a = d.a;
+explain (verbose, costs off) with c as (insert into loc select a, 'q' from fb returning *) select fa.b, c.a from fa, c where c.a = fa.a;
+explain (verbose, costs off) with c as (update loc set x = 'q' returning a) insert into fb select a, 5 from c;
+explain (verbose, costs off) with c as (delete from loc where a = 1) select count(*) from fa;

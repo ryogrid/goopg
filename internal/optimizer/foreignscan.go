@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -124,6 +125,9 @@ type ForeignScan struct {
 	member, renamed bool
 	// parentName is the name of that parent in the query.
 	parentName string
+	// ownColumns are the columns that the parent does not have: its star does not
+	// name them.
+	ownColumns []bool
 	// barrier keeps the conditions of a query apart from those of the view the
 	// scan is in (security_barrier).
 	barrier bool
@@ -203,11 +207,14 @@ func HasForeignScan(root Node) bool {
 
 // memberLeaf is tableLeaf for a member of an appendrel. Its output has to match
 // the other members', so ctid is not a column but stays with the row.
-func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *rtableScope) (Node, error) {
+func memberLeaf(cat catalog.Catalog, scan *SeqScan, parent *catalog.Table, rv parser.RangeVar, scope *rtableScope) (Node, error) {
 	n, err := tableLeaf(cat, scan)
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
+		for _, c := range scan.Table.Columns {
+			fs.ownColumns = append(fs.ownColumns, !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return p.Name == c.Name && !p.Dropped }))
+		}
 		if fs.parentName = rv.Alias; fs.parentName == "" {
 			fs.parentName = rv.Name
 		}

@@ -1000,3 +1000,134 @@ select count(distinct t) from (select fa.b, fc.b y from fa join fc using (a)) t,
      5
 (1 row)
 
+-- the star of an inheritance parent does not name the columns of its members
+explain (verbose, costs off) select x.* from bar x;
+                   QUERY PLAN                   
+------------------------------------------------
+ Append
+   ->  Seq Scan on r.bar x_1
+         Output: x_1.f1, x_1.f2
+   ->  Foreign Scan on r.bar2 x_2
+         Output: x_2.f1, x_2.f2
+         Remote SQL: SELECT f1, f2 FROM r.loct2
+(6 rows)
+
+explain (verbose, costs off) select x.*, y.f2 from bar x, foo y where x.f1 = y.f1;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Nested Loop
+   Output: x.f1, x.f2, y.f2
+   Join Filter: (x.f1 = y.f1)
+   ->  Append
+         ->  Seq Scan on r.foo y_1
+               Output: y_1.f2, y_1.f1
+         ->  Foreign Scan on r.foo2 y_2
+               Output: y_2.f2, y_2.f1
+               Remote SQL: SELECT f1, f2 FROM r.loct1
+         ->  Seq Scan on r.foo2child y_3
+               Output: y_3.f2, y_3.f1
+   ->  Materialize
+         Output: x.f1, x.f2
+         ->  Append
+               ->  Seq Scan on r.bar x_1
+                     Output: x_1.f1, x_1.f2
+               ->  Foreign Scan on r.bar2 x_2
+                     Output: x_2.f1, x_2.f2
+                     Remote SQL: SELECT f1, f2 FROM r.loct2
+(19 rows)
+
+-- the row of a subquery that contains a join
+explain (verbose, costs off) select t from (select fa.b, fc.a y from fa join fc using (a)) t, loc;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Nested Loop
+   Output: ROW(fa.b, fc.a)
+   ->  Foreign Scan
+         Output: fa.b, fc.a
+         Relations: (r.fa) INNER JOIN (r.fc)
+         Remote SQL: SELECT r3.b, r4.a FROM (r.la r3 INNER JOIN r.lc r4 ON (((r3.a = r4.a))))
+   ->  Materialize
+         ->  Seq Scan on r.loc
+(8 rows)
+
+-- queries of a WITH list
+explain (verbose, costs off) with c as (update fa set b = 7 where vol(a) > 2 returning *), d as (delete from fb where vol(a) > 1 returning a) select c.a, d.a from c, d where c.a = d.a;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Hash Join
+   Output: c.a, d.a
+   Hash Cond: (d.a = c.a)
+   CTE c
+     ->  Update on r.fa
+           Output: fa.a, fa.b, fa.c
+           Remote SQL: UPDATE r.la SET b = $2 WHERE ctid = $1 RETURNING a, b, c
+           ->  Foreign Scan on r.fa
+                 Output: 7, fa.ctid, fa.*
+                 Filter: (vol(fa.a) > 2)
+                 Remote SQL: SELECT a, b, c, ctid FROM r.la FOR UPDATE
+   CTE d
+     ->  Delete on r.fb
+           Output: fb.a
+           Remote SQL: DELETE FROM r.lb_ WHERE ctid = $1 RETURNING a
+           ->  Foreign Scan on r.fb
+                 Output: fb.ctid
+                 Filter: (vol(fb.a) > 1)
+                 Remote SQL: SELECT a, ctid FROM r.lb_ FOR UPDATE
+   ->  CTE Scan on d
+         Output: d.a
+   ->  Hash
+         Output: c.a
+         ->  CTE Scan on c
+               Output: c.a
+(25 rows)
+
+explain (verbose, costs off) with c as (insert into loc select a, 'q' from fb returning *) select fa.b, c.a from fa, c where c.a = fa.a;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Output: fa.b, c.a
+   Hash Cond: (c.a = fa.a)
+   CTE c
+     ->  Insert on r.loc
+           Output: loc.a, loc.x
+           ->  Foreign Scan on r.fb
+                 Output: fb.a, 'q'::text
+                 Remote SQL: SELECT a FROM r.lb_
+   ->  CTE Scan on c
+         Output: c.a, c.x
+   ->  Hash
+         Output: fa.b, fa.a
+         ->  Foreign Scan on r.fa
+               Output: fa.b, fa.a
+               Remote SQL: SELECT a, b FROM r.la
+(16 rows)
+
+explain (verbose, costs off) with c as (update loc set x = 'q' returning a) insert into fb select a, 5 from c;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Insert on r.fb
+   Remote SQL: INSERT INTO r.lb_(a, b, c) VALUES ($1, $2, $3)
+   Batch Size: 1
+   CTE c
+     ->  Update on r.loc
+           Output: loc.a
+           ->  Seq Scan on r.loc
+                 Output: 'q'::text, loc.ctid
+   ->  CTE Scan on c
+         Output: c.a, 5, NULL::text
+(10 rows)
+
+explain (verbose, costs off) with c as (delete from loc where a = 1) select count(*) from fa;
+               QUERY PLAN                
+-----------------------------------------
+ Foreign Scan
+   Output: (count(*))
+   Relations: Aggregate on (r.fa)
+   Remote SQL: SELECT count(*) FROM r.la
+   CTE c
+     ->  Delete on r.loc
+           ->  Seq Scan on r.loc
+                 Output: loc.ctid
+                 Filter: (loc.a = 1)
+(9 rows)
+

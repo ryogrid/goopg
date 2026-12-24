@@ -674,7 +674,12 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 			return false // no whole row has the ctid
 		}
 		for q := range r.whole {
-			if mine(q) {
+			if !mine(q) {
+				continue
+			}
+			// A star in a list names the columns of the parent; anywhere else it is
+			// the row, which is converted to the parent's type.
+			if i >= len(scan.ownColumns) || !scan.ownColumns[i] || slices.Contains(r.seq, foreignRef{q, foreignRowRef}) {
 				return true
 			}
 		}

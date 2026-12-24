@@ -6018,7 +6018,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					leafPhysSchema := memberSchema(rv, tbl, leaf, sourceIdx)
 					leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: memberAlias, schema: leafPhysSchema, LockParentOID: tbl.OID, TableSample: tsSpec, RTID: leafRTID,
 						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
-					leafNode, err := memberLeaf(cat, leafScan, rv, scope)
+					leafNode, err := memberLeaf(cat, leafScan, tbl, rv, scope)
 					if err != nil {
 						return nil, rangeBinding{}, err
 					}
@@ -6130,7 +6130,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					ctx.schema = n.Output()
 					return n, b, nil
 				}
-				n, err := memberLeaf(cat, memberScan, rv, scope)
+				n, err := memberLeaf(cat, memberScan, tbl, rv, scope)
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
