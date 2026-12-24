@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -396,7 +397,7 @@ func (o *bitmapIndexScanOp) lookupBounds() (loBytes, hiBytes []byte, nullKey boo
 
 // lookupKey encodes a single-column equality key.
 func (o *bitmapIndexScanOp) lookupKey(col *catalog.Column) (lo, hi []byte, nullKey bool, err error) {
-	val, evalErr := evalExprSlot(o.plan.Key, o.outerSlot, o.ctx)
+	val, _, evalErr := o.ctx.evalProbeBound(col, parser.OpEq, o.plan.Key, o.outerSlot)
 	if evalErr != nil {
 		return nil, nil, false, evalErr
 	}
@@ -424,7 +425,7 @@ func (o *bitmapIndexScanOp) lookupKeys(firstCol *catalog.Column) (lo, hi []byte,
 		if !found {
 			return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
 		}
-		val, evalErr := evalExprSlot(keyExpr, o.outerSlot, o.ctx)
+		val, _, evalErr := o.ctx.evalProbeBound(keyCol, parser.OpEq, keyExpr, o.outerSlot)
 		if evalErr != nil {
 			return nil, nil, false, evalErr
 		}
