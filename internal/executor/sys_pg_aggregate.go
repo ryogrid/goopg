@@ -35,10 +35,7 @@ func PGAggregateColumnsPG18() []catalog.Column {
 // in the transfn). prorettype follows PG's DefineAggregate: the finalfn's
 // return type when one is given, else the state type.
 func RoutineForAggregate(cat catalog.Catalog, agg *catalog.UserAggregate, schema string) *catalog.Routine {
-	rettype := agg.SType
-	if _, ft := ResolveAggFuncOIDAndRetType(cat, agg.FinalFunc); ft != "" {
-		rettype = ft
-	}
+	rettype := agg.ResultType
 	argTypes, argOIDs := make([]catalog.Type, len(agg.ArgTypes)), make([]uint32, len(agg.ArgTypes))
 	for i, t := range agg.ArgTypes {
 		argTypes[i], argOIDs[i] = catalog.Type{Name: t}, RoutineTypeOID(cat, t)

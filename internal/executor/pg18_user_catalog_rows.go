@@ -2936,26 +2936,12 @@ func RoutineTypeOID(cat catalog.Catalog, name string) uint32 {
 	return parsefunc.NewCatalog(cat).StoredTypeOID(name)
 }
 
-// resolveAggFuncOIDAndRetType resolves a CREATE AGGREGATE function-name
-// reference (SFUNC/FINALFUNC/COMBINEFUNC) to a pg_proc OID and its declared
-// return type name: goopg's user-defined routine registry first, then the
-// curated builtin table (mirrors pg_cast.castfunc / pg_conversion.conproc's
-// FuncOID resolution, catalog.LookupBuiltinProc). Returns (0, "") when
-// unresolved -- the caller stores InvalidOid, which regprocout renders "-".
-// DU-002 slice 405.
-func ResolveAggFuncOIDAndRetType(cat catalog.Catalog, name string) (uint32, string) {
+// AggregateTypeOID is RoutineTypeOID, 0 without a type.
+func AggregateTypeOID(cat catalog.Catalog, name string) uint32 {
 	if name == "" {
-		return 0, ""
+		return 0
 	}
-	if rs := cat.Routines(); rs != nil {
-		if candidates := rs.LookupByName(parseRoutineName(name)); len(candidates) > 0 {
-			return candidates[0].OID, candidates[0].ReturnType.Name
-		}
-	}
-	if bp, ok := catalog.LookupBuiltinProc(name); ok {
-		return bp.OID, bp.RetType
-	}
-	return 0, ""
+	return RoutineTypeOID(cat, name)
 }
 
 // aggFinalModifyChar maps a parsed FINALFUNC_MODIFY token to the
@@ -2975,40 +2961,37 @@ func AggFinalModifyChar(s string) string {
 }
 
 // buildUserPGAggregateRow builds the pg_aggregate heap row for a CREATE
-// AGGREGATE. The moving-aggregate
-// (MSFUNC/MINVFUNC/...) columns are always zero/default -- goopg parses but
-// discards those clauses (parseAggregateOptions). DU-002 slice 405.
+// AGGREGATE. DU-002 slice 405.
 func buildUserPGAggregateRow(ctx *Context, agg *catalog.UserAggregate) Row {
-	transFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.SFunc)
-	finalFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.FinalFunc)
-	combineFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.CombineFunc)
-	initCond := NullDatum
-	if agg.InitCond != nil {
-		initCond = NewStringDatum(*agg.InitCond)
+	text := func(s *string) Datum {
+		if s == nil {
+			return NullDatum
+		}
+		return NewStringDatum(*s)
 	}
 	return Row{
 		NewIntDatum(int64(agg.OID)),      // aggfnoid
 		NewStringDatum(agg.KindChar()),   // aggkind
 		NewIntDatum(int64(agg.NumDirectArgs)), // aggnumdirectargs
-		NewIntDatum(int64(transFnOID)),   // aggtransfn
-		NewIntDatum(int64(finalFnOID)),   // aggfinalfn
-		NewIntDatum(int64(combineFnOID)), // aggcombinefn
-		NewIntDatum(0),                   // aggserialfn
-		NewIntDatum(0),                   // aggdeserialfn
-		NewIntDatum(0),                   // aggmtransfn
-		NewIntDatum(0),                   // aggminvtransfn
-		NewIntDatum(0),                   // aggmfinalfn
-		NewBoolDatum(false),              // aggfinalextra
-		NewBoolDatum(false),              // aggmfinalextra
-		NewStringDatum(AggFinalModifyChar(agg.FinalFuncModify)), // aggfinalmodify
-		NewStringDatum("r"), // aggmfinalmodify (moving-aggregate not modeled)
-		NewIntDatum(0),      // aggsortop
+		NewIntDatum(int64(agg.SFuncOID)),        // aggtransfn
+		NewIntDatum(int64(agg.FinalFuncOID)),    // aggfinalfn
+		NewIntDatum(int64(agg.CombineFuncOID)),  // aggcombinefn
+		NewIntDatum(int64(agg.SerialFuncOID)),   // aggserialfn
+		NewIntDatum(int64(agg.DeserialFuncOID)), // aggdeserialfn
+		NewIntDatum(int64(agg.MSFuncOID)),       // aggmtransfn
+		NewIntDatum(int64(agg.MInvFuncOID)),     // aggminvtransfn
+		NewIntDatum(int64(agg.MFinalFuncOID)),   // aggmfinalfn
+		NewBoolDatum(agg.FinalFuncExtra),        // aggfinalextra
+		NewBoolDatum(agg.MFinalFuncExtra),       // aggmfinalextra
+		NewStringDatum(AggFinalModifyChar(agg.FinalFuncModify)),    // aggfinalmodify
+		NewStringDatum(AggFinalModifyChar(agg.MFinalFuncModify)),   // aggmfinalmodify
+		NewIntDatum(int64(agg.SortOp)),                             // aggsortop
 		NewIntDatum(int64(RoutineTypeOID(ctx.Catalog, agg.SType))), // aggtranstype
-		NewIntDatum(0), // aggtransspace
-		NewIntDatum(0), // aggmtranstype
-		NewIntDatum(0), // aggmtransspace
-		initCond,       // agginitval
-		NullDatum,      // aggminitval
+		NewIntDatum(agg.SSpace),                                    // aggtransspace
+		NewIntDatum(int64(AggregateTypeOID(ctx.Catalog, agg.MSType))), // aggmtranstype
+		NewIntDatum(agg.MSSpace), // aggmtransspace
+		text(agg.InitCond),       // agginitval
+		text(agg.MInitCond),      // aggminitval
 	}
 }
 

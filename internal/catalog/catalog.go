@@ -4224,9 +4224,37 @@ type UserAggregate struct {
 	// phase then follows the strict-transition rules (skip NULL partials;
 	// adopt the first partial into a NULL initial state).
 	CombineFuncStrict bool
+	// The functions by OID; the names above are what the statement said.
+	SFuncOID, FinalFuncOID, CombineFuncOID uint32
+	SerialFuncOID, DeserialFuncOID         uint32
+	ResultType     string // stored type name, may be polymorphic
+	FinalFuncExtra bool   // the final function gets a NULL for every argument
+	SortOp         uint32 // operator OID
+	SSpace         int64
+	// The moving-aggregate implementation, which is only kept.
+	MSType                                   string
+	MSFuncOID, MInvFuncOID, MFinalFuncOID    uint32
+	MFinalFuncModify                         string
+	MFinalFuncExtra                          bool
+	MSSpace                                  int64
+	MInitCond                                *string
 	Variadic        bool     // true when declared with VARIADIC input arg
 	Owner           uint32   // pg_proc.proowner (role OID); 0 means "unset, defaults to bootstrap superuser" — see OwnerOrDefault. M0119-0004.
 	NamespaceOID    uint32   // pg_proc.pronamespace (schema OID); 0 means "unset, defaults to public" — see NamespaceOIDOrDefault. DU-002 slice 405 resume point (a).
+}
+
+// FunctionOIDs are the functions the aggregate depends on.
+func (agg *UserAggregate) FunctionOIDs() []uint32 {
+	return []uint32{agg.SFuncOID, agg.FinalFuncOID, agg.CombineFuncOID, agg.SerialFuncOID, agg.DeserialFuncOID,
+		agg.MSFuncOID, agg.MInvFuncOID, agg.MFinalFuncOID}
+}
+
+// BuiltinFinalFunc is the name of the final function if it is one of pg_catalog.
+func (agg *UserAggregate) BuiltinFinalFunc() string {
+	if agg.FinalFuncOID == 0 || agg.FinalFuncOID >= FirstUserOID {
+		return ""
+	}
+	return agg.FinalFunc
 }
 
 // KindChar is pg_aggregate.aggkind.

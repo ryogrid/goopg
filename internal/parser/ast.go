@@ -2470,6 +2470,23 @@ type CreateAggregateStmt struct {
 	FinalFuncModify string // FINALFUNC_MODIFY: "read_only"/"shareable"/"read_write" (lower-cased, "" if unspecified)
 	Parallel        string // PARALLEL: "safe"/"restricted"/"unsafe" (lower-cased, "" if unspecified = unsafe)
 	SerialFunc      string // SERIALFUNC name ("" if unspecified)
+	BaseType        *ColumnType `dump:"omitempty"` // BASETYPE
+	NewStyle        bool        `dump:"omitempty"` // arguments before the options
+	DeserialFunc    string `dump:"omitempty"`
+	FinalFuncExtra  bool   `dump:"omitempty"`
+	SortOp          *OperatorName `dump:"omitempty"`
+	SSpace          int64  `dump:"omitempty"`
+	// Moving is what the options of a moving aggregate say, SType nil without MSTYPE.
+	Moving AggregateMoving `dump:"omitempty"`
+}
+
+// AggregateMoving has the options of CREATE AGGREGATE that start with M.
+type AggregateMoving struct {
+	SType                                     *ColumnType
+	SFunc, InvFunc, FinalFunc, FinalFuncModify string
+	FinalFuncExtra                            bool
+	InitCond                                  *string
+	SSpace                                    int64
 }
 
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }

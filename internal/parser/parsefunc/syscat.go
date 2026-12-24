@@ -665,7 +665,7 @@ var pseudoTypes = map[string]uint32{
 	"anyelement": AnyElementOID, "anynonarray": AnyNonArrayOID, "anyenum": AnyEnumOID, "anyrange": AnyRangeOID,
 	"anymultirange": AnyMultirangeOID, "anycompatible": AnyCompatibleOID, "anycompatiblearray": AnyCompatibleArrayOID,
 	"anycompatiblenonarray": AnyCompatibleNonArrayOID, "anycompatiblerange": AnyCompatibleRangeOID,
-	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": 2281, "event_trigger": 3838,
+	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": InternalOID, "event_trigger": 3838,
 	"language_handler": 2280, "fdw_handler": 3115, "index_am_handler": 325, "table_am_handler": 269, "tsm_handler": 3310,
 }
 
@@ -1016,30 +1016,10 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 			return nil // the entry does not always say that it is an array
 		}
 	}
-	state := typ(a.SType)
-	if state == 0 {
+	if p.RetType = typ(a.ResultType); p.RetType == 0 {
 		return nil
 	}
-	if a.FinalFunc == "" {
-		p.RetType = state
-		return p
-	}
-	schema, name := "", a.FinalFunc
-	if i := strings.IndexByte(name, '.'); i >= 0 {
-		schema, name = name[:i], name[i+1:]
-	}
-	for _, cd := range c.functions(FuncName{Schema: schema, Name: name, NArgs: 1, Variadic: true}) {
-		if cd.NDefault != 0 || cd.Args[0] != state && !IsPolymorphic(cd.Args[0]) {
-			continue
-		}
-		if f := c.Proc(cd.OID); f != nil {
-			if p.RetType = f.RetType; IsPolymorphic(p.RetType) && !IsPolymorphic(state) {
-				p.RetType = c.EnforceGenericTypeConsistency([]uint32{state}, []uint32{cd.Args[0]}, p.RetType)
-			}
-			return p
-		}
-	}
-	return nil
+	return p
 }
 
 // IsDomain reports whether oid is a domain, and its base type.

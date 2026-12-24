@@ -302,9 +302,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 				}
 			}
 			for _, a := range d.aggregates() {
-				if slices.ContainsFunc([]string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc}, func(f string) bool {
-					return f != "" && strings.EqualFold(depTypeBaseName(f), r.Name)
-				}) {
+				if slices.Contains(a.FunctionOIDs(), r.OID) {
 					out = append(out, d.dropAggregateObject(a))
 				}
 			}

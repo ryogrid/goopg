@@ -14,7 +14,7 @@ create type ct as (a int); create function cv(varchar(4)) returns ct language sq
 create function sf(numeric(3,1), numeric(3,1)) returns numeric language sql as 'select $1+$2'; create aggregate ag(numeric(3,1)) (sfunc = sf, stype = numeric(4,2), initcond = 0); create aggregate ag(numeric) (sfunc = sf, stype = numeric, initcond = 0); select ag(x) from (values (1.234),(2.345)) v(x); select aggtranstype::regtype from pg_aggregate where aggfnoid = 'ag'::regproc; comment on aggregate ag(numeric(9,1)) is 'q'; drop aggregate ag(numeric(9,1)); drop aggregate ag(numeric(9,1));
 create domain dv as varchar(3); create function fd(dv) returns text language sql as 'select $1::text'; select fd('abcd'); create function iv(interval(2), time(1)) returns interval(1) language sql as 'select $1'; create function iv(interval, time) returns int language sql as 'select 1'; select iv('1.23456 s', '1:2:3.456');
 create procedure pr(a char(2), inout b varchar(2)) language plpgsql as 'begin b := ''abcdef''; end'; call pr('abc', 'q'); create procedure pr(char, varchar) language sql as ''; drop procedure pr(char(9), varchar(9)); grant execute on function h(varchar(1), numeric(9,9), bit(1), varchar(3)[], timestamp(1)) to public;
-drop schema sy cascade;
+drop schema sy cascade; reset search_path;
 create table fb(a bpchar, b bit, c bpchar[], d char(3), e bit(4)[], f bit[]);
 select attname, format_type(atttypid, atttypmod), format_type(atttypid, null) from pg_attribute where attrelid = 'fb'::regclass and attnum > 0 order by attnum;
 insert into fb(b) values (b'10'); insert into fb(b) values (b'1'); select b, '101'::bit, b'101'::bit, b'101' from fb; drop table fb;

@@ -206,6 +206,7 @@ func TestDDLDropAggregateRemovesUserAggregate(t *testing.T) {
 		ArgTypes: []string{"int4"},
 		SType:    "_int8",
 		SFunc:    "int4_avg_accum",
+		SFuncOID: 1963,
 	})
 	if _, ok := cat.LookupUserAggregateByName("newavg"); !ok {
 		t.Fatal("aggregate not registered before DROP")
@@ -248,6 +249,7 @@ func TestDDLAlterAggregateOwner(t *testing.T) {
 		ArgTypes: []string{"int4"},
 		SType:    "_int8",
 		SFunc:    "int4_avg_accum",
+		SFuncOID: 1963,
 	})
 	agg, ok := cat.LookupUserAggregateByName("newavg")
 	if !ok {

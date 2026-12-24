@@ -223,6 +223,11 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 					out = append(out, d.dropFunctionObject(o, r))
 				}
 			}
+			for _, a := range d.aggregates() {
+				if a.SortOp == op.OID {
+					out = append(out, d.dropAggregateObject(a))
+				}
+			}
 			return append(out, d.storedUses(o, op.OID)...)
 		},
 		drop: func() error {

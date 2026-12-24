@@ -14,7 +14,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/hashsize"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
@@ -5755,14 +5754,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 					state, moved = newState, true
 				}
 			}
-			if ua.FinalFunc == "" {
-				return state, nil
-			}
-			result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-			if ferr != nil {
-				return NullDatum, ferr
-			}
-			return result, nil
+			return finishUserAgg(ua, state, o.ctx)
 		}
 		if err := o.initUserAgg(st, ua); err != nil {
 			return NullDatum, err
@@ -5774,15 +5766,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		// (M0097-0122) imitated the parallel balk() result and turned every
 		// serial user aggregate with a strict COMBINEFUNC wrong (int8pl → 0
 		// for a 495000 sum).
-		if ua.FinalFunc == "" {
-			return state, nil
-		}
-		// Call the final function.
-		result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-		if ferr != nil {
-			return NullDatum, ferr
-		}
-		return result, nil
+		return finishUserAgg(ua, state, o.ctx)
 	}
 	if j, ok := optimizer.JSONAggregate(strings.ToLower(call.Name)); ok {
 		if !st.hasValue {
@@ -6488,14 +6472,14 @@ const (
 	aggCombine
 )
 
-func (k aggFuncKind) of(ua *catalog.UserAggregate) string {
+func (k aggFuncKind) of(ua *catalog.UserAggregate) uint32 {
 	switch k {
 	case aggFinal:
-		return ua.FinalFunc
+		return ua.FinalFuncOID
 	case aggCombine:
-		return ua.CombineFunc
+		return ua.CombineFuncOID
 	}
-	return ua.SFunc
+	return ua.SFuncOID
 }
 
 type aggRoutineKey struct {
@@ -6506,48 +6490,34 @@ type aggRoutineKey struct {
 // aggFunc is the function that CREATE AGGREGATE meant (lookup_agg_function):
 // the user's, or a call of a built-in one with the columns of a row.
 type aggFunc struct {
+	name    string
 	routine *catalog.Routine
 	builtin optimizer.Expr
 	strict  bool
 }
 
-func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Context) aggFunc {
+func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, ctx *Context) aggFunc {
 	key := aggRoutineKey{ua, kind}
 	if f, ok := ctx.aggRoutines[key]; ok {
 		return f
 	}
 	types := []string{ua.SType}
-	switch kind {
-	case aggTransition:
+	switch {
+	case kind == aggTransition, kind == aggFinal && ua.FinalFuncExtra:
 		types = append(types, ua.ArgTypes...)
-	case aggCombine:
+	case kind == aggCombine:
 		types = append(types, ua.SType)
 	}
-	name := parser.ObjectName{Name: kind.of(ua)}
-	if schema, f, ok := strings.Cut(name.Name, "."); ok {
-		name = parser.ObjectName{Schema: schema, Name: f}
+	columns := make([]catalog.Type, len(types))
+	for i, t := range types {
+		columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
 	}
 	var found aggFunc
 	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
-	if len(types) == nargs {
-		args, columns := make([]parsefunc.Arg, nargs), make([]catalog.Type, nargs)
-		for i, t := range types {
-			args[i].Type = c.StoredTypeOID(t)
-			columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
-		}
-		if fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name, Variadic: ua.Variadic}, args); err == nil && fn.ProcInfo != nil {
-			found.strict = fn.Strict
-			if found.routine = c.Routine(fn.OID); found.routine == nil {
-				found.builtin = optimizer.BuiltinFunctionCall(c, fn.ProcInfo, columns)
-			}
-		}
-	}
-	if rs := routineRegistry(ctx); found == (aggFunc{}) && rs != nil {
-		for _, r := range rs.LookupByName(name) {
-			if len(r.ArgTypes) == nargs {
-				found.routine, found.strict = r, r.Strict
-				break
-			}
+	if p := c.Proc(kind.of(ua)); p != nil {
+		found.name, found.strict = p.Name, p.Strict
+		if found.routine = c.Routine(p.OID); found.routine == nil {
+			found.builtin = optimizer.BuiltinFunctionCall(c, p, columns)
 		}
 	}
 	if ctx.aggRoutines == nil {
@@ -6555,6 +6525,20 @@ func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *
 	}
 	ctx.aggRoutines[key] = found
 	return found
+}
+
+// finishUserAgg calls the final function on the state.
+func finishUserAgg(ua *catalog.UserAggregate, state Datum, ctx *Context) (Datum, error) {
+	if ua.FinalFuncOID == 0 {
+		return state, nil
+	}
+	args := []Datum{state}
+	if ua.FinalFuncExtra {
+		for range ua.ArgTypes {
+			args = append(args, NullDatum)
+		}
+	}
+	return executeAggFunc(ua, aggFinal, args, ctx)
 }
 
 // userAggArgs are the values of a user's aggregate, of which arg is the first. The
@@ -6616,8 +6600,14 @@ func advanceUserAgg(ua *catalog.UserAggregate, moved bool, args []Datum, ctx *Co
 // user-defined aggregate.  Built-in SQL/PG functions are handled inline;
 // user-defined SQL functions are executed via executeStoredRoutine.
 func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, ctx *Context) (Datum, error) {
-	funcName := kind.of(ua)
-	switch strings.ToLower(funcName) {
+	f := lookupAggFunc(ua, kind, ctx)
+	if f.routine != nil {
+		if f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }) {
+			return NullDatum, nil
+		}
+		return executeStoredRoutine(f.routine, args, ctx, 0)
+	}
+	switch f.name {
 	case "int8inc":
 		// int8inc(int8) → int8+1: counts every row
 		if len(args) >= 1 {
@@ -6676,34 +6666,14 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 				return NewStringDatum(formatAvgInt8(sum, cnt)), nil
 			}
 		}
-	case "least_accum":
-		// least_accum(int8, int8) → least($1, $2), strict (skip NULLs).
-		// Only handle the scalar form here; the variadic form passes an array
-		// string as args[1] and is handled by the SQL function path below.
-		if len(args) == 2 && (args[1].Kind == KindInt || (args[1].Kind == KindString && len(args[1].StringValue()) > 0 && args[1].StringValue()[0] != '{')) {
-			if args[0].IsNull() {
-				return args[1], nil
-			}
-			if args[1].IsNull() {
-				return args[0], nil
-			}
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			if b < a {
-				return NewIntDatum(b), nil
-			}
-			return NewIntDatum(a), nil
-		}
 	}
-	switch f := lookupAggFunc(ua, kind, len(args), ctx); {
+	switch {
 	case f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }):
 		return NullDatum, nil
-	case f.routine != nil:
-		return executeStoredRoutine(f.routine, args, ctx, 0)
 	case f.builtin != nil:
 		return evalExpr(f.builtin, Row(args), ctx)
 	}
-	return NullDatum, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s of aggregate %s does not exist", funcName, ua.Name)}
+	return NullDatum, &ExecError{Code: "XX000", Message: fmt.Sprintf("cannot call function %d of aggregate %s", kind.of(ua), ua.Name)}
 }
 
 // formatAvgInt8 formats sum/count as a PostgreSQL numeric with 16 decimal places.
@@ -6783,7 +6753,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 	// based on their final function name (e.g. test_rank uses rank_final → rank).
 	// This handles aggregates created via CREATE AGGREGATE and renamed with ALTER AGGREGATE.
 	if call.UserAgg != nil {
-		ff := strings.ToLower(call.UserAgg.FinalFunc)
+		ff := call.UserAgg.BuiltinFinalFunc()
 		var builtinName string
 		switch ff {
 		case "rank_final":

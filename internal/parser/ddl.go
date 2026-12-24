@@ -1105,7 +1105,7 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 	// Peek ahead to detect which style.
 	isNewStyle := p.aggregateIsNewStyle()
 
-	if isNewStyle {
+	if stmt.NewStyle = isNewStyle; isNewStyle {
 		if stmt.Args, stmt.OrderedSet, stmt.NumDirect, err = p.parseAggregateArgs(); err != nil {
 			return nil, err
 		}
@@ -1238,13 +1238,19 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 		}
 		value := ""
 		var typ *ColumnType
-		if p.cur().Kind == TokenOperator && p.cur().Value == "=" {
+		given := p.cur().Kind == TokenOperator && p.cur().Value == "="
+		valueTok := p.peek(1)
+		if given {
 			p.advance()
 			var err error
 			if key == "basetype" || key == "stype" || key == "stype1" || key == "mstype" {
 				var t ColumnType
 				t, err = p.aggregateType()
 				typ = &t
+			} else if key == "sortop" {
+				var op ObjectName
+				op, err = p.parseOperatorRefName()
+				stmt.SortOp = &OperatorName{Schema: op.Schema, Name: op.Name}
 			} else {
 				value, err = p.aggregateOptionValue()
 			}
@@ -1252,10 +1258,42 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 				return err
 			}
 		}
+		fail := func(message string) error {
+			return &SyntaxError{Pos: -1, Raw: true, Message: message}
+		}
+		boolean := func() (bool, error) { // defGetBoolean
+			switch strings.ToLower(value) {
+			case "true", "on", "1":
+				return true, nil
+			case "false", "off", "0":
+				return false, nil
+			}
+			if !given {
+				return true, nil
+			}
+			return false, fail(key + " requires a Boolean value")
+		}
+		integer := func() (int64, error) {
+			n, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || valueTok.Kind == TokenStringLit {
+				return 0, fail(key + " requires an integer value")
+			}
+			return n, nil
+		}
+		modify := func() (string, error) { // extractModify
+			if !slices.Contains([]string{"read_only", "shareable", "read_write"}, value) {
+				return "", fail("parameter \"" + key + "\" must be READ_ONLY, SHAREABLE, or READ_WRITE")
+			}
+			return value, nil
+		}
+		var err error
 		switch key {
 		case "basetype":
 			if typ == nil {
 				return p.errSyntaxAtCur()
+			}
+			if stmt.BaseType = typ; stmt.NewStyle {
+				break // an error later
 			}
 			if stmt.Args = []FunctionArg{}; !strings.EqualFold(typ.Name, "any") {
 				stmt.Args = append(stmt.Args, FunctionArg{pos: typ.pos, Type: *typ})
@@ -1271,18 +1309,46 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 		case "combinefunc":
 			stmt.CombineFunc = value
 		case "finalfunc_modify":
-			stmt.FinalFuncModify = strings.ToLower(value)
+			stmt.FinalFuncModify, err = modify()
 		case "parallel":
-			stmt.Parallel = strings.ToLower(value)
+			if stmt.Parallel = value; !slices.Contains([]string{"safe", "restricted", "unsafe"}, value) {
+				err = fail("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE")
+			}
 		case "serialfunc":
 			stmt.SerialFunc = value
 		case "hypothetical":
-			stmt.Hypothetical = !slices.Contains([]string{"false", "off", "0"}, strings.ToLower(value))
-		case "sspace", "deserialfunc", "finalfunc_extra", "mstype", "msfunc", "minvfunc", "mfinalfunc",
-			"mfinalfunc_extra", "mfinalfunc_modify", "minitcond", "sortop", "mspace":
-			// goopg does without them
+			stmt.Hypothetical, err = boolean()
+		case "deserialfunc":
+			stmt.DeserialFunc = value
+		case "finalfunc_extra":
+			stmt.FinalFuncExtra, err = boolean()
+		case "sspace":
+			stmt.SSpace, err = integer()
+		case "sortop":
+			if !given {
+				err = p.errSyntaxAtCur()
+			}
+		case "mstype":
+			stmt.Moving.SType = typ
+		case "msfunc":
+			stmt.Moving.SFunc = value
+		case "minvfunc":
+			stmt.Moving.InvFunc = value
+		case "mfinalfunc":
+			stmt.Moving.FinalFunc = value
+		case "mfinalfunc_extra":
+			stmt.Moving.FinalFuncExtra, err = boolean()
+		case "mfinalfunc_modify":
+			stmt.Moving.FinalFuncModify, err = modify()
+		case "minitcond":
+			stmt.Moving.InitCond = &value
+		case "msspace":
+			stmt.Moving.SSpace, err = integer()
 		default:
 			stmt.Unknown = append(stmt.Unknown, key)
+		}
+		if err != nil {
+			return err
 		}
 		switch {
 		case p.acceptSymbol(","):
