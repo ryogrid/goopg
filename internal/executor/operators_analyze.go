@@ -273,6 +273,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 		if i < len(o.stmt.TargetCols) {
 			cols = o.stmt.TargetCols[i]
 		}
+		only := i < len(o.stmt.TargetOnly) && o.stmt.TargetOnly[i]
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
 			return nil, &ExecError{Code: "42P01", Pos: o.stmt.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
@@ -290,7 +291,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 		// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 		if !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to analyze %q, skipping it", tbl.Name))
-			out = append(out, childTargets(o.ctx, tbl, cols)...)
+			out = append(out, childTargets(o.ctx, tbl, cols, only)...)
 			continue
 		}
 		if tbl.Virtual {
@@ -300,7 +301,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, *ExecError) {
 			}
 		} else {
 			out = append(out, vacuumTarget{tbl: tbl, cols: cols, explicit: true})
-			out = append(out, childTargets(o.ctx, tbl, cols)...)
+			out = append(out, childTargets(o.ctx, tbl, cols, only)...)
 		}
 	}
 	return out, nil

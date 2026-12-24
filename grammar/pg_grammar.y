@@ -133,7 +133,7 @@
 %type <node>	merge_action
 %type <strs>	merge_ins_cols
 %type <expr>	opt_merge_and
-%type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target
+%type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target vacuum_relation
 %type <str>	vacuum_opt_name opt_opt_value
 %type <strs>	opt_prep_types prep_type_list lock_mode_words
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode

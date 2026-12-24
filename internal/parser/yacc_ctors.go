@@ -695,8 +695,8 @@ func NewDeclareCursorStmt(pos int, name string, options CursorOptions, query Stm
 	return &DeclareCursorStmt{pos: pos, Name: name, Options: options, Query: query}
 }
 
-func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string) *AnalyzeStmt {
-	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols}
+func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string, only []bool) *AnalyzeStmt {
+	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols, TargetOnly: only}
 }
 
 // NewVacuumStmt starts from the defaults parseVacuum uses (ParallelWorkers -1
