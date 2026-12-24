@@ -10,8 +10,7 @@ import (
 
 // TestChangeDuringLargeScan changes a row while a scan is on its page: of a table
 // that is so large that the scan has a ring of buffers. The scan kept the lock of
-// the page between two rows, so that a loop over a query that changes the table
-// waited for itself.
+// the page between two rows, so that the change waited for the end of the scan.
 func TestChangeDuringLargeScan(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
 	defer cleanup()
