@@ -244,9 +244,14 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// SELECT, the leaf came back carrying `Finalize -> Gather -> Partial`
 	// (TPC-H Q15b).
 	// A nested scope must be closed BY DEFAULT, not closed by enumeration.
-	switch stmt.(type) {
+	switch s := stmt.(type) {
 	case *parser.SelectStmt:
-		// The one shape that keeps the flag.
+		// The one shape that keeps the flag, unless it locks rows on any level
+		// (max_parallel_hazard_walker: rowMarks). A Gather would also lose the
+		// ctid that LockRows needs.
+		if selectTreeHasLocking(s) {
+			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
+		}
 	case *parser.ExplainStmt:
 		// TRANSPARENT, and this is not a convenience. EXPLAIN plans its
 		// inner statement through a recursive `PlanWithSettings` call
