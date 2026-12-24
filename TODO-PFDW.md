@@ -141,6 +141,28 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
 - [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
 
+## Goal: sharding with foreign partitions
+
+Decision of the owner (2026-12-24), within what the original postgres_fdw can do: a table is
+partitioned over several servers with foreign tables as partitions, tables that are joined are
+placed together by the same key, and the planner uses that: one shard for a key, joins and
+aggregates on the shards, shards in parallel, writes sent to them, one transaction over all.
+Design: `docs/design/postgres-fdw/16-sharding.md`. The first comparison of 16 statements on
+three shards with PostgreSQL 18.3 as coordinator: 6 have the same scans and Remote SQL as in
+PostgreSQL (one shard for a key, top n, UPDATE of all or one shard, join with a small local
+table); joins and aggregates are done above the Append, not per shard.
+
+- [ ] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
+- [ ] S-2 `TestPostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
+- [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
+- [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
+- [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
+- [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
+- [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
+- [ ] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
+- [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
+- [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
+
 ## Order from 2026-12-24 on: postgres_fdw as the original first
 
 Decision of the owner: that postgres_fdw behaves as the original comes first. Defects of
@@ -237,6 +259,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-82 (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
 - [ ] P14-83 `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
 - [ ] P14-84 (later) EXCLUDE constraints with operators other than btree `=` and box `&&` are accepted and never checked, nor are those of a directory made by PostgreSQL; half a fix, with P14-22c, P14-22d and P14-5, on branch p22c
+- [ ] P14-85 A bitmap heap scan compares enums by their text, does not fetch out-of-line values and leaves out rows that it cannot decode; ON UPDATE CASCADE compares TOAST pointers and changes rows of other keys
 - [ ] P14-66 TOAST values of deleted and updated rows are never removed
 - [ ] P14-67 Autovacuum works in the database postgres only and does not clean index entries
 - [ ] P14-68 UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
