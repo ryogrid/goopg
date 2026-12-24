@@ -152,8 +152,8 @@ three shards with PostgreSQL 18.3 as coordinator: 6 have the same scans and Remo
 PostgreSQL (one shard for a key, top n, UPDATE of all or one shard, join with a small local
 table); joins and aggregates are done above the Append, not per shard.
 
-- [ ] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
-- [ ] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
+- [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
+- [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
 - [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
 - [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
