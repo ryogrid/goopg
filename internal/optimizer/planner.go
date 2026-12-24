@@ -12681,20 +12681,13 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		outType = catalog.Type{Name: "float8"}
 	// Ordered-set aggregates (M0097-0035).
 	case "percentile_cont":
-		// percentile_cont always returns float8 for numeric/float inputs because
-		// linear interpolation produces a float8 value. For float4 ORDER BY,
-		// PG upcasts to float8 internally. M0097-0115.
-		if len(withinGroupKeys) > 0 {
-			wgType := exprType(withinGroupKeys[0].Expr)
-			if isFloat4TypeName(wgType.Name) {
-				outType = catalog.Type{Name: "float8"}
-			} else if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
-			} else {
-				outType = catalog.Type{Name: "float8"}
-			}
-		} else {
-			outType = catalog.Type{Name: "float8"}
+		// (float8, float8) or (float8, interval), or an array of fractions.
+		outType = catalog.Type{Name: "float8"}
+		if len(withinGroupKeys) > 0 && strings.EqualFold(exprType(withinGroupKeys[0].Expr).Name, "interval") {
+			outType = catalog.Type{Name: "interval"}
+		}
+		if directArgIsArray(argExpr) {
+			outType.Name += "[]"
 		}
 	case "percentile_disc":
 		if len(withinGroupKeys) > 0 {
@@ -12706,6 +12699,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}
 		} else {
 			outType = catalog.Type{Name: "numeric"}
+		}
+		if directArgIsArray(argExpr) && !outType.IsArray {
+			outType = catalog.Type{Name: outType.Name + "[]"}
 		}
 	case "rank", "dense_rank":
 		outType = catalog.Type{Name: "int8"}
@@ -12791,7 +12787,10 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					}
 					extraArgs = append(extraArgs, ea)
 				}
+				transOps, finalOps := userAggOps(ua, cat)
 				return AggregateCall{
+					userTransOps:       transOps,
+					userFinalOps:       finalOps,
 					pos:                fc.Pos(),
 					Name:               name,
 					Arg:                argExpr,
@@ -12879,6 +12878,15 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		WithinGroup:        len(withinGroupKeys) > 0,
 		WithinGroupOrderBy: withinGroupKeys,
 	}, nil
+}
+
+// directArgIsArray tells the forms of percentile_cont and percentile_disc apart.
+func directArgIsArray(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	t := exprType(e)
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 func parserExprKey(e parser.Expr) string {

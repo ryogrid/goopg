@@ -1912,6 +1912,9 @@ type AggregateCall struct {
 	// UserAgg is non-nil for user-defined aggregates registered via
 	// CREATE AGGREGATE. The executor uses it to call sfunc/finalfunc.
 	UserAgg *catalog.UserAggregate
+	// userTransOps and userFinalOps are the procost of its functions; 0 if they
+	// were not looked up.
+	userTransOps, userFinalOps float64
 	// SharedStateSlot is the index into aggregateOp.sharedUserStates for
 	// user-defined aggregates that share transition state (same sfunc/stype/args/distinct/filter).
 	// -1 means no sharing. When ≥ 0, applyAgg uses the shared slot instead of
