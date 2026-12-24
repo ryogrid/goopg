@@ -346,7 +346,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			markDistinctUnordered(child)
 		}
 		aggOp := newAggregateOp(p, child)
-		aggOp.retainOwned = borrowsScan
+		aggOp.retainOwned = borrowsScan || readsJoinCells(p.Child)
 		return maybeInstrument(p, aggOp, scope), nil
 	case *optimizer.WindowAgg:
 		child, err := buildNode(p.Child, deformBoundFull, scope)
@@ -917,6 +917,7 @@ func buildProjectNode(p *optimizer.Project, bound int, live []bool, scope *instr
 	markProjectScanReads(p, child, live)
 	pop := newProjectOp(p, child)
 	pop.live = live
+	pop.copyComputed = readsJoinCells(p.Child)
 	if from, ok := asLateralBindable(child); ok && p.RowCopyWidth() >= 0 {
 		return maybeInstrument(p, rowCopyOp{pop, from}, scope), nil
 	}
@@ -1060,7 +1061,8 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		schemaIdx := int32(len(tree.schemas))
 		tree.schemas = append(tree.schemas, p.Output())
 		return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
-			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...), ownNulls: p.OwnNulls}}), nil
+			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...),
+				copyComputed: readsJoinCells(p.Child), ownNulls: p.OwnNulls}}), nil
 
 	case *optimizer.Limit:
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))

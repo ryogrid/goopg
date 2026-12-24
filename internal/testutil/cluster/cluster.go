@@ -22,6 +22,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/testutil/freeport"
 	"github.com/goopg/goopg/internal/testutil/util"
+	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
 // ShutdownMode mirrors pg_ctl's smart/fast/immediate vocabulary.
@@ -257,6 +258,9 @@ func (c *Cluster) Start() error {
 	args = append(args, c.startArgs...)
 	cmd := exec.Command(c.goopgCommand[0], args...)
 	cmd.Dir = c.repoRoot
+	if _, set := os.LookupEnv(mmgr.ClobberFreedMemoryEnv); !set {
+		cmd.Env = append(os.Environ(), mmgr.ClobberFreedMemoryEnv+"=1")
+	}
 	// The server writes the file itself. Through a pipe that this process
 	// copies, a line reaches the file some time after the server went on, so a
 	// test that waits for the server's effect and then reads the log missed it,
