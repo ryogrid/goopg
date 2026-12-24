@@ -21,9 +21,12 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 			return fail("42601", "loop variable of FOREACH must be a known variable or list of variables")
 		}
 	}
-	v, from, err := evalPLpgSQLTyped(s.Array, frame, ctx, true)
+	v, pe, from, err := evalPLpgSQLTyped(s.Array, frame, ctx)
 	if err != nil {
 		return Datum{}, flowNone, err
+	}
+	if pe != nil {
+		from = optimizer.ExprType(pe)
 	}
 	if v.IsNull() {
 		return fail("22004", "FOREACH expression must not be null")

@@ -3083,6 +3083,9 @@ type Catalog interface {
 // through.
 type tableNamespace struct {
 	tables  map[string]*Table
+	// keyOfOID has the keys in tables that tableOfOID found. An entry can be
+	// out of date, or of another view of the namespace, and is checked at each use.
+	keyOfOID *sync.Map
 	indexes map[string]*Index
 	byTable map[uint32]map[string]*Index
 	// schemas holds this database's user schemas (CREATE SCHEMA), lowercase
@@ -3106,6 +3109,7 @@ type tableNamespace struct {
 func newTableNamespace() *tableNamespace {
 	return &tableNamespace{
 		tables:          make(map[string]*Table),
+		keyOfOID:        &sync.Map{},
 		indexes:         make(map[string]*Index),
 		byTable:         make(map[uint32]map[string]*Index),
 		schemas:         make(map[string]uint32),
@@ -4203,13 +4207,16 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 // It is stored in InMemory.userAggregates and looked up by lower-case name.
 type UserAggregate struct {
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
-	Name            string   // lower-case aggregate name
+	Name            string
 	ArgTypes        []string // base argument type names (may be empty for zero-arg like count(*))
+	ArgNames        []string // parallel to ArgTypes, or nil
+	Kind            string   // pg_aggregate.aggkind, "" for a normal one
+	NumDirectArgs   int      // of an ordered-set aggregate
 	SType           string   // state type name
 	SFunc           string   // state transition function name
 	FinalFunc       string   // final function name (may be empty)
 	CombineFunc     string   // combine function name for parallel agg (may be empty)
-	InitCond        string   // initial condition string (may be empty)
+	InitCond        *string  // INITCOND, nil without one
 	FinalFuncModify string   // FINALFUNC_MODIFY: "", "read_only", "shareable", "read_write" (DU-002 slice 405)
 	SFuncStrict     bool     // true if sfunc is STRICT (skips NULL inputs)
 	// Parallel is the PARALLEL option ("safe"/"restricted"/"unsafe"; "" =
@@ -4222,9 +4229,45 @@ type UserAggregate struct {
 	// phase then follows the strict-transition rules (skip NULL partials;
 	// adopt the first partial into a NULL initial state).
 	CombineFuncStrict bool
+	// The functions by OID; the names above are what the statement said.
+	SFuncOID, FinalFuncOID, CombineFuncOID uint32
+	SerialFuncOID, DeserialFuncOID         uint32
+	ResultType     string // stored type name, may be polymorphic
+	FinalFuncExtra bool   // the final function gets a NULL for every argument
+	SortOp         uint32 // operator OID
+	SSpace         int64
+	// The moving-aggregate implementation, which is only kept.
+	MSType                                   string
+	MSFuncOID, MInvFuncOID, MFinalFuncOID    uint32
+	MFinalFuncModify                         string
+	MFinalFuncExtra                          bool
+	MSSpace                                  int64
+	MInitCond                                *string
 	Variadic        bool     // true when declared with VARIADIC input arg
 	Owner           uint32   // pg_proc.proowner (role OID); 0 means "unset, defaults to bootstrap superuser" — see OwnerOrDefault. M0119-0004.
 	NamespaceOID    uint32   // pg_proc.pronamespace (schema OID); 0 means "unset, defaults to public" — see NamespaceOIDOrDefault. DU-002 slice 405 resume point (a).
+}
+
+// FunctionOIDs are the functions the aggregate depends on.
+func (agg *UserAggregate) FunctionOIDs() []uint32 {
+	return []uint32{agg.SFuncOID, agg.FinalFuncOID, agg.CombineFuncOID, agg.SerialFuncOID, agg.DeserialFuncOID,
+		agg.MSFuncOID, agg.MInvFuncOID, agg.MFinalFuncOID}
+}
+
+// BuiltinFinalFunc is the name of the final function if it is one of pg_catalog.
+func (agg *UserAggregate) BuiltinFinalFunc() string {
+	if agg.FinalFuncOID == 0 || agg.FinalFuncOID >= FirstUserOID {
+		return ""
+	}
+	return agg.FinalFunc
+}
+
+// KindChar is pg_aggregate.aggkind.
+func (agg *UserAggregate) KindChar() string {
+	if agg.Kind == "" {
+		return "n"
+	}
+	return agg.Kind
 }
 
 // OwnerOrDefault returns agg.Owner, falling back to the bootstrap superuser
@@ -7839,15 +7882,29 @@ func (c *InMemory) UnregisterIndexDuringRecovery(schema, name string) {
 	}
 }
 
+// tableOfOID is called with c.mu held for reading at least.
+func (n *tableNamespace) tableOfOID(oid uint32) (*Table, bool) {
+	if key, ok := n.keyOfOID.Load(oid); ok {
+		if t := n.tables[key.(string)]; t != nil && t.OID == oid {
+			return t, true
+		}
+	}
+	for key, t := range n.tables {
+		if t.OID == oid {
+			n.keyOfOID.Store(oid, key)
+			return t, true
+		}
+	}
+	return nil, false
+}
+
 // tableByOID returns the *Table whose OID matches; caller must
 // hold c.mu (read or write). Used by the recovery hooks to map
 // a WAL-encoded table OID back to the in-memory entry without
 // re-walking c.ns(DefaultDBOid).tables on every call site.
 func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
-	for _, t := range c.ns(dbOid).tables {
-		if t.OID == oid {
-			return t, true
-		}
+	if t, ok := c.ns(dbOid).tableOfOID(oid); ok {
+		return t, true
 	}
 	// System catalogs (pg_class, pg_attribute, ...) are registered exactly
 	// once, under DefaultDBOid, by registerSystemTables — CREATE DATABASE
@@ -7863,14 +7920,8 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 	// real *user* tables (which stay correctly isolated via the loop above).
 	// M0119-0006bp.
 	if dbOid != DefaultDBOid {
-		for _, t := range c.ns(DefaultDBOid).tables {
-			if t.OID != oid {
-				continue
-			}
-			if t.Schema == "pg_catalog" || t.Schema == "information_schema" {
-				return t, true
-			}
-			break
+		if t, ok := c.ns(DefaultDBOid).tableOfOID(oid); ok && (t.Schema == "pg_catalog" || t.Schema == "information_schema") {
+			return t, true
 		}
 	}
 	return nil, false

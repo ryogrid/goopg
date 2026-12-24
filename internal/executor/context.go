@@ -99,7 +99,7 @@ type Context struct {
 	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
 	// search path of a function body (Routine.BodyPath).
 	callerPlanCatalog catalog.Catalog
-	aggRoutines       map[aggRoutineKey]*catalog.Routine
+	aggRoutines       map[aggRoutineKey]aggFunc
 
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
@@ -446,6 +446,9 @@ type Context struct {
 
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
+	// keyEncoders are the key images of the types that the statement compares
+	// (key_image.go).
+	keyEncoders *keyEncoderCache
 
 	// replacedClassFlags has, between deleteCatalogRowsForOID and
 	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
@@ -924,11 +927,6 @@ type Context struct {
 	// pg_get_wal_replay_pause_state ("state"), returning the pause state text
 	// or a non-empty refusal (promotion triggered). M0149-0013.
 	RecoveryPause func(action string) (state string, promoteTriggered bool)
-
-	// MaterializedCTEs holds rows from data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE
-	// with RETURNING). Populated by cteDMLPrefixOp before the outer query runs.
-	// Key is the lowercase CTE name; value is the materialized RETURNING rows.
-	MaterializedCTEs map[string][][]Datum
 
 	// CTERowCache holds rows materialized from regular (SELECT) CTEs when the same
 	// CTE is referenced more than once in a query. The first CTEScan for a given

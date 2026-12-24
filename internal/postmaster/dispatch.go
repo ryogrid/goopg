@@ -576,7 +576,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				params, err := bindExecuteParams(ectx, ex, prepDef)
 				if err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+					return s.writeExecuteParamError(w, err)
 				}
 				es.Inner = prepDef.stmt
 				ectx.Params = params
@@ -710,7 +710,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					}
 					params, err := bindExecuteParams(ectx, es, prepDef)
 					if err != nil {
-						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+						return s.writeExecuteParamError(w, err)
 					}
 					stmt = prepDef.stmt
 					ectx.Params = params
@@ -753,27 +753,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				if !ok2 {
 					return s.writeQueryError(w, "42601", "EXECUTE in CREATE TABLE AS must reference a SELECT prepared statement")
 				}
-				params, err := evalExecuteParams(es.Params)
+				params, err := bindExecuteParams(ectx, es, prepDef)
 				if err != nil {
-					if _, ok := err.(*executor.ExecError); ok {
-						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-					}
-					return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
-				}
-				// Sibling of the *parser.ExecuteStmt branch above: coerce each
-				// argument to the declared parameter type. M0134-0005.
-				for idx := range params {
-					if idx >= len(prepDef.paramTypes) {
-						break
-					}
-					coerced, cerr := executor.CoerceParamToDeclaredType(params[idx], prepDef.paramTypes[idx], ectx)
-					if cerr != nil {
-						if _, ok := cerr.(*executor.ExecError); ok {
-							return s.writeQueryError(w, execErrCode(cerr), execErrMsg(cerr), execErrDetailFields(cerr)...)
-						}
-						return s.writeQueryError(w, errcodes.SyntaxError, cerr.Error())
-					}
-					params[idx] = coerced
+					return s.writeExecuteParamError(w, err)
 				}
 				ectx.Params = params
 				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
@@ -2827,42 +2809,6 @@ func isValidSQLTypeName(t string) bool {
 	return false
 }
 
-// execParamTypeIncompatible returns true when datum d cannot be implicitly
-// coerced to targetType (lowercase). Boolean↔numeric is the main case PG rejects.
-func execParamTypeIncompatible(d executor.Datum, targetType string) bool {
-	isBool := d.Kind == executor.KindBool
-	isNumericTarget := func() bool {
-		switch targetType {
-		case "int", "int2", "int4", "int8", "integer", "smallint", "bigint",
-			"float", "float4", "float8", "real", "double", "double precision",
-			"numeric", "decimal":
-			return true
-		}
-		return false
-	}
-	if isBool && isNumericTarget() {
-		return true
-	}
-	return false
-}
-
-// execParamKindName returns the PostgreSQL type name for a datum's kind,
-// used in "parameter $N of type X cannot be coerced" error messages.
-func execParamKindName(d executor.Datum) string {
-	switch d.Kind {
-	case executor.KindBool:
-		return "boolean"
-	case executor.KindInt:
-		return "integer"
-	case executor.KindNumeric:
-		return "double precision"
-	case executor.KindString:
-		return "text"
-	default:
-		return "unknown"
-	}
-}
-
 func stmtSQL(sql string, stmts []parser.Stmt, idx int) string {
 	start := stmts[idx].Pos()
 	end := len(sql)
@@ -2903,126 +2849,33 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 			Message: fmt.Sprintf("wrong number of parameters for prepared statement %q", es.Name),
 			Detail:  fmt.Sprintf("Expected %d parameters but got %d.", len(def.paramTypes), len(es.Params))}
 	}
-	params, err := evalExecuteParams(es.Params)
-	for i := range min(len(es.Params), len(def.paramTypes)) {
-		v, done, err := executor.EvalWithUserCast(ectx, es.Params[i], def.paramTypes[i])
+	params := make([]executor.Datum, len(es.Params))
+	for i, p := range es.Params {
+		target := ""
+		if i < len(def.paramTypes) {
+			target = def.paramTypes[i]
+		}
+		d, from, ok, err := executor.EvalExecuteParam(ectx, p, target)
 		if err != nil {
 			return nil, err
 		}
-		if done && i < len(params) {
-			params[i] = v
-		}
-	}
-	for i := 0; err == nil && i < min(len(params), len(def.paramTypes)); i++ {
-		if target := strings.ToLower(def.paramTypes[i]); execParamTypeIncompatible(params[i], target) {
-			return nil, &executor.ExecError{Code: "42804",
+		if !ok {
+			return nil, &executor.ExecError{Code: "42804", Pos: optimizer.ExprLocation(p),
 				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
-					execParamKindName(params[i]), strings.Trim(normPrepParamType(def.paramTypes[i]), `"`)),
+					from.Name, strings.Trim(normPrepParamType(target), `"`)),
 				Hint: "You will need to rewrite or cast the expression."}
 		}
-		// Without this a literal reaches the plan as a string (e.g. a regclass[]
-		// argument), and OID comparisons silently are false. M0134-0005.
-		params[i], err = executor.CoerceParamToDeclaredType(params[i], def.paramTypes[i], ectx)
+		params[i] = d
 	}
-	if _, ok := err.(*executor.ExecError); err != nil && !ok {
-		err = &executor.ExecError{Code: string(errcodes.SyntaxError), Message: err.Error()}
-	}
-	return params, err
+	return params, nil
 }
 
-func evalExecuteParams(params []parser.Expr) ([]executor.Datum, error) {
-	if len(params) == 0 {
-		return nil, nil
+func (s *Server) writeExecuteParamError(w *libpq.FrameWriter, err error) error {
+	var ee *executor.ExecError
+	if errors.As(err, &ee) {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
-	out := make([]executor.Datum, len(params))
-	for i, p := range params {
-		d, err := evalConstExpr(p)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = d
-	}
-	return out, nil
-}
-
-// evalConstExpr evaluates a constant expression (no column refs) to a Datum.
-// Used for EXECUTE parameter binding. Handles literals and casts.
-func evalConstExpr(e parser.Expr) (executor.Datum, error) {
-	switch v := e.(type) {
-	case *parser.IntegerConst:
-		return executor.NewIntDatum(v.Value), nil
-	case *parser.StringConst:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.NumericConst:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.BooleanConst:
-		return executor.NewBoolDatum(v.Value), nil
-	case *parser.NullConst:
-		return executor.NullDatum, nil
-	case *parser.TypedStringLit:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.UnaryOp:
-		// Handle unary minus on numeric literals: -5, -10.5
-		inner, err := evalConstExpr(v.Operand)
-		if err != nil {
-			return executor.NullDatum, err
-		}
-		if v.Op == parser.OpSub {
-			if inner.Kind == executor.KindInt {
-				return executor.NewIntDatum(-inner.Int), nil
-			}
-			// For string/numeric, prepend "-" and re-parse as string datum.
-			return executor.NewStringDatum("-" + inner.StringValue()), nil
-		}
-		return inner, nil
-	case *parser.CastExpr:
-		// ::type cast: evaluate operand then coerce kind for the target type.
-		inner, err := evalConstExpr(v.Operand)
-		if err != nil {
-			return executor.NullDatum, err
-		}
-		return coerceExecParam(inner, v.Type.Name), nil
-	default:
-		return executor.NullDatum, fmt.Errorf("EXECUTE parameter type %T not supported", e)
-	}
-}
-
-// coerceExecParam coerces a Datum to match the target type for EXECUTE parameters.
-// Integer and numeric types are kept as-is since the executor evaluates
-// predicates at runtime with the correct type comparison.
-func coerceExecParam(d executor.Datum, targetType string) executor.Datum {
-	switch strings.ToLower(targetType) {
-	case "int2", "smallint", "int4", "integer", "int", "int8", "bigint":
-		if d.Kind == executor.KindString {
-			if n, err := strconv.ParseInt(d.StringValue(), 10, 64); err == nil {
-				return executor.NewIntDatum(n)
-			}
-		}
-		if d.Kind == executor.KindNumeric {
-			return executor.NewIntDatum(d.NumericMantissaValue())
-		}
-		return d
-	case "float4", "real", "float8", "double precision", "float", "double":
-		if d.Kind == executor.KindString {
-			s := d.StringValue()
-			if f, err := strconv.ParseFloat(s, 64); err == nil {
-				// Store as KindNumeric so casts like $3::bigint in the prepared
-				// body hit the numeric→int path (roundNumericToInt) rather than
-				// the string→int path which rejects "10.5". M0097-0021.
-				formatted := strconv.FormatFloat(f, 'f', -1, 64)
-				if i := strings.IndexByte(formatted, '.'); i >= 0 {
-					frac := formatted[i+1:]
-					mant, _ := strconv.ParseInt(strings.ReplaceAll(formatted, ".", ""), 10, 64)
-					return executor.NewNumericInt64Datum(mant, int16(len(frac)))
-				}
-				mant, _ := strconv.ParseInt(formatted, 10, 64)
-				return executor.NewNumericInt64Datum(mant, 0)
-			}
-		}
-		return d
-	default:
-		return d
-	}
+	return s.writePlanError(w, err)
 }
 
 // executeOneSimpleStmt plans and runs one statement, emitting the

@@ -1,0 +1,39 @@
+ERROR:  partition "ux" would overlap partition "u1"
+LINE 1: create table ux partition of u for values with (modulus 8, r...
+                                                  ^
+ERROR:  partition "ux" would overlap partition "u1"
+LINE 1: create foreign table ux partition of u for values with (modu...
+                                                          ^
+ERROR:  partition "lx" would overlap partition "l1"
+LINE 1: ...foreign table lx partition of l for values in (2, 1) server ...
+                                                             ^
+ERROR:  partition "lx" would overlap partition "l1"
+LINE 1: create table lx partition of l for values in (2, 1);
+                                                         ^
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: ...te foreign table lx partition of l for values in ('a') serve...
+                                                             ^
+ERROR:  partition "rx" would overlap partition "r1"
+LINE 1: ... foreign table rx partition of r for values from (4) to (6) ...
+                                                             ^
+ERROR:  empty range bound specified for partition "rx"
+LINE 1: ... foreign table rx partition of r for values from (6) to (6) ...
+                                                             ^
+DETAIL:  Specified lower bound (6) is greater than or equal to upper bound (6).
+ERROR:  relation "nosuch" does not exist
+ERROR:  relation "nosuch" does not exist
+ERROR:  relation "nosuch" does not exist
+ERROR:  partition "free" would overlap partition "r1"
+LINE 1: ...er table r attach partition free for values from (4) to (7);
+                                                             ^
+ERROR:  relation "nosuch" does not exist
+ERROR:  relation "free" is not a partition of relation "r"
+ERROR:  syntax error at or near "1"
+LINE 1: 1;
+        ^
+ERROR:  syntax error at or near "foo"
+LINE 1: foo bar;
+        ^
+ERROR:  syntax error at or near "1"
+LINE 1: select 1 1;
+                 ^

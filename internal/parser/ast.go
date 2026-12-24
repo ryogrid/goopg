@@ -146,6 +146,7 @@ type VacuumStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *VacuumStmt) Pos() int  { return s.pos }
@@ -160,6 +161,7 @@ type AnalyzeStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *AnalyzeStmt) Pos() int  { return s.pos }
@@ -1944,7 +1946,7 @@ type PartitionByClause struct {
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int
+	pos    int // of a HASH bound
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -1961,6 +1963,9 @@ type PartitionOfClause struct {
 	// the CreateTableStmt.
 	ColumnOptions []ColumnDef
 }
+
+// Pos is the position of a HASH bound.
+func (c *PartitionOfClause) Pos() int { return c.pos }
 
 // PartitionCheckConstraint is one CHECK constraint. M0097-0023.
 type PartitionCheckConstraint struct {
@@ -2480,8 +2485,7 @@ type DropCompatStmt struct {
 	IfExists bool
 	Names    []ObjectName
 	Behavior DropBehavior
-	// ArgTypes holds parsed argument types for AGGREGATE and OPERATOR.
-	// AGGREGATE: [argtype]; OPERATOR: [leftType, rightType] ("" = missing/NONE).
+	// ArgTypes holds [leftType, rightType] of an OPERATOR ("" = missing/NONE).
 	ArgTypes []string
 	// UsingMethod holds the access method name for DROP OPERATOR CLASS/FAMILY.
 	// E.g. "btree", "hash", "gist". M0097-0071.
@@ -2494,23 +2498,41 @@ type DropCompatStmt struct {
 	TransformLang string
 }
 
-// CreateAggregateStmt is a minimal representation of CREATE AGGREGATE used to
-// validate that the basetype (input type) is specified.  Full aggregate
-// implementation is out of scope; we just reject missing basetype. M0097-regress.
+// CreateAggregateStmt is CREATE AGGREGATE. Args is nil if no input type is given,
+// and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
 	Name            ObjectName
-	HasBaseType     bool
-	BaseType        string // e.g. "int4"
-	Variadic        bool   // true when declared with VARIADIC arg (variadic agg)
-	SType           string // state type (e.g. "int4")
+	Args            []FunctionArg
+	OrderedSet      bool        // ORDER BY among the arguments
+	NumDirect       int         // arguments before ORDER BY
+	Hypothetical    bool
+	Unknown         []string `dump:"omitempty"` // options to warn about
+	SType           *ColumnType // state type
 	SFunc           string // state transition function name
 	FinalFunc       string // final function name
 	CombineFunc     string // combine function name (for parallel aggregation)
-	InitCond        string // initial condition string (e.g. "0" or "{0,0}")
+	InitCond        *string // nil without INITCOND
 	FinalFuncModify string // FINALFUNC_MODIFY: "read_only"/"shareable"/"read_write" (lower-cased, "" if unspecified)
 	Parallel        string // PARALLEL: "safe"/"restricted"/"unsafe" (lower-cased, "" if unspecified = unsafe)
 	SerialFunc      string // SERIALFUNC name ("" if unspecified)
+	BaseType        *ColumnType `dump:"omitempty"` // BASETYPE
+	NewStyle        bool        `dump:"omitempty"` // arguments before the options
+	DeserialFunc    string `dump:"omitempty"`
+	FinalFuncExtra  bool   `dump:"omitempty"`
+	SortOp          *OperatorName `dump:"omitempty"`
+	SSpace          int64  `dump:"omitempty"`
+	// Moving is what the options of a moving aggregate say, SType nil without MSTYPE.
+	Moving AggregateMoving `dump:"omitempty"`
+}
+
+// AggregateMoving has the options of CREATE AGGREGATE that start with M.
+type AggregateMoving struct {
+	SType                                     *ColumnType
+	SFunc, InvFunc, FinalFunc, FinalFuncModify string
+	FinalFuncExtra                            bool
+	InitCond                                  *string
+	SSpace                                    int64
 }
 
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
@@ -4501,7 +4523,7 @@ type DropProcedureStmt struct {
 	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
-	ObjKind  string // "procedure" or "routine" (default "procedure")
+	ObjKind  string // "procedure", "routine" or "aggregate" (default "procedure")
 }
 
 func (s *DropProcedureStmt) Pos() int  { return s.pos }

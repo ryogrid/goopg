@@ -6,7 +6,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
@@ -75,19 +74,6 @@ func userCast(ctx *Context, v Datum, from, to catalog.Type, cc parsefunc.Coercio
 	}
 	out, err = evalWithCaseTest(ctx, e, v)
 	return out, true, err
-}
-
-// EvalWithUserCast evaluates e, an argument of EXECUTE, for a parameter of type typ. done
-// is false if it needs no cast that a user made.
-func EvalWithUserCast(ctx *Context, e parser.Expr, typ string) (v Datum, done bool, err error) {
-	if typ == "" || !optimizer.HasUserCasts(ctxPlanCatalog(ctx)) {
-		return NullDatum, false, nil
-	}
-	v, from, err := evalExprViaSQL(e, ctx)
-	if err != nil {
-		return NullDatum, false, err
-	}
-	return userCast(ctx, v, from, catalog.Type{Name: typ}, parsefunc.CoerceAssignment)
 }
 
 // takesRowByFields reports whether PL/pgSQL assigns a row to typ field by field, which no

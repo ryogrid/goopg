@@ -545,6 +545,10 @@ func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts
 // wrapper's POST-qual row estimate (see below).
 func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, attachedFilter optimizer.Expr, attachedFilterNode optimizer.Node, reg *subPlanReg) {
 	defer reg.enter(n)()
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok { // no node of PG
+		walkPlanFiltered(d.Body, indent, rows, opts, nil, nil, reg)
+		return
+	}
 	// Skip Project wrappers: PG has no "Projection" plan node;
 	// the projection is part of the parent / scan's render.
 	if p, ok := n.(*optimizer.Project); ok {
@@ -6662,7 +6666,7 @@ func typedLiteralTypeName(t string) string {
 func builtinTypeLabel(t string) string {
 	c := parsefunc.NewCatalog(nil)
 	if oid := c.TypeOID(catalog.Type{Name: strings.ToLower(t)}); oid != 0 {
-		return c.FormatTypeBE(oid)
+		return c.FormatTypeWithTypemod(oid)
 	}
 	if elem, ok := strings.CutSuffix(t, "[]"); ok {
 		return pgQuoteIdent(elem) + "[]"
@@ -7258,6 +7262,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 	}
 	c := parsefunc.NewCatalog(nil)
 	typeOf := func(e optimizer.Expr) uint32 {
+		e = optimizer.BelowComparedCast(e)
 		if lit, ok := e.(*optimizer.StringConst); ok && lit.IsUntyped() {
 			return 0
 		}
@@ -7288,7 +7293,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 			return formatExprQual(e, reg, qualify)
 		}
 		if lit, ok := e.(*optimizer.IntegerConst); ok {
-			return "'" + strconv.FormatInt(lit.Value, 10) + "'::" + c.FormatTypeBE(to)
+			return "'" + strconv.FormatInt(lit.Value, 10) + "'::" + c.FormatTypeWithTypemod(to)
 		}
 		if to == parsefunc.OIDOID && reg != nil && reg.regOID != nil {
 			if cast, ok := e.(*optimizer.CastExpr); ok {
@@ -7299,7 +7304,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 				}
 			}
 		}
-		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeBE(to)
+		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeWithTypemod(to)
 	}
 	return operand(x.Left, lt, li), operand(x.Right, rt, ri), true
 }
@@ -8021,6 +8026,10 @@ func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Ro
 
 func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, attachedFilter optimizer.Expr, attachedFilterNode optimizer.Node, filterRowsRemoved int64, reg *subPlanReg) {
 	defer reg.enter(n)()
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		walkPlanAnalyzeFiltered(d.Body, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		return
+	}
 	if p, ok := n.(*optimizer.Project); ok {
 		// R32 (K42) twin of the walkPlanFiltered Project visit: target
 		// sublinks must assign here or the ANALYZE text path silently
@@ -8588,6 +8597,11 @@ func planToJSONWithStats(n optimizer.Node, opts parser.ExplainOptions, stats nod
 // state threaded through, so collapsed Filter predicates qualify exactly
 // like the text walker's.
 func planToJSONWithStatsNamed(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, reg *subPlanReg) map[string]any {
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		return withDMLCTEs(d, func(n optimizer.Node) map[string]any {
+			return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, reg)
+		})
+	}
 	obj := planToJSONNamed(n, opts, reg)
 	// P0-04e: stats follow VISIBLE nodes. The text walker never prints
 	// wrapper lines, so wrapper stats were invisible there too; stating
@@ -8734,11 +8748,29 @@ func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int, en
 	return planToJSONNamed(n, opts, reg)
 }
 
+// withDMLCTEs renders the main plan of d, with the data-modifying CTEs as its
+// first subplans.
+func withDMLCTEs(d *optimizer.CTEDMLPrefix, render func(optimizer.Node) map[string]any) map[string]any {
+	obj := render(d.Body)
+	var plans []map[string]any
+	for i, body := range d.DMls {
+		p := render(body)
+		p["Parent Relationship"], p["Subplan Name"] = "InitPlan", "CTE "+d.Names[i]
+		plans = append(plans, p)
+	}
+	own, _ := obj["Plans"].([]map[string]any)
+	obj["Plans"] = append(plans, own...)
+	return obj
+}
+
 // planToJSONNamed is planToJSON with the shared render state threaded
 // through. Wrapper collapse happens here (not in the caller) so every
 // level — including planToJSONWithStats' re-rendered children below —
 // sees the same tree the text walker does.
 func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		return withDMLCTEs(d, func(n optimizer.Node) map[string]any { return planToJSONNamed(n, opts, reg) })
+	}
 	if reg.root == nil {
 		reg.root = n
 	}
@@ -9587,10 +9619,11 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		return "Materialize"
 	case *optimizer.Merge:
 		return fmt.Sprintf("Merge on %s", explainRelName(p.Target, verbose))
-	case *optimizer.CTEDMLPrefix:
-		return "CTE DML"
 	case *optimizer.MaterializedCTEScan:
-		return fmt.Sprintf("CTE %s", p.Name)
+		if dname := nm.disambiguatedName(n); dname != "" {
+			return "CTE Scan on " + scanTargetRef(p.Name, dname)
+		}
+		return "CTE Scan on " + scanTargetRef(p.Name, p.Alias)
 	case *optimizer.SetOp:
 		// M0125-0037(i): this node used to fall through to the `%T`
 		// default and print the raw Go type name `*planner.SetOp` —

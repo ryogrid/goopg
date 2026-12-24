@@ -213,6 +213,55 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 	return v.Text(delim), nil
 }
 
+// castNeedsElementType tells whether the elements of an array have to be cast
+// from their type, because the text of one means another value in the type to.
+func castNeedsElementType(from, to string) bool {
+	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
+	case "float4":
+		return canonicalNumberType(to) == "float8" || isNumberBelowFloat(to)
+	case "float8", "numeric", "decimal":
+		return isNumberBelowFloat(to) || canonicalNumberType(to) == "float4"
+	case "timestamptz", "timestamp with time zone":
+		switch to {
+		case "date", "timestamp", "timestamp without time zone":
+			return true
+		}
+	}
+	return false
+}
+
+// isNumberBelowFloat reports a type that rounds a float or a numeric.
+func isNumberBelowFloat(to string) bool {
+	switch to {
+	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "numeric", "decimal":
+		return true
+	}
+	return false
+}
+
+// castArrayElements is the cast of an array by that of its elements.
+func castArrayElements(ctx *Context, text, from, to string, pos int) (string, error) {
+	v, perr := array.Parse(text, array.ElemDelim(from))
+	if perr != nil {
+		return "", arrayInputError(perr, pos)
+	}
+	for i := range v.Elems {
+		e := &v.Elems[i]
+		if e.Null {
+			continue
+		}
+		d, err := typedFieldInput(ctx, catalog.Type{Name: from}, e.Text, pos)
+		if err == nil {
+			d, err = evalCastTyped(d, to, from, pos, ctx)
+		}
+		if err != nil {
+			return "", err
+		}
+		e.Text = fieldText(ctx, catalog.Type{Name: to}, d)
+	}
+	return v.Text(array.ElemDelim(to)), nil
+}
+
 // capitalizeDetail turns the record tokenizer's lower-case reason into PG's
 // DETAIL spelling ("Missing left parenthesis.").
 func capitalizeDetail(s string) string {

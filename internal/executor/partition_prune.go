@@ -112,7 +112,7 @@ func pruneArgOf(ctx *Context, key *partition.Key, i int, d Datum, from, to strin
 	case from == "bpchar" && to == "text":
 		d = NewStringDatum(strings.TrimRight(d.StringValue(), " "))
 	case from != to:
-		d, err = evalCast(d, to, 0, ctx)
+		d, err = evalCastTyped(d, to, from, 0, ctx)
 	}
 	if err != nil {
 		return arg, err

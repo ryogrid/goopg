@@ -16,6 +16,7 @@ func iv(d Datum) int64 { n, _ := datumInt64(d); return n }
 
 func TestCombineUserAggStateStrictRules(t *testing.T) {
 	ctx := NewContext()
+	ctx.Catalog = catalog.NewInMemory()
 	partial := func(v int64) aggRuntime {
 		return aggRuntime{userState: NewIntDatum(v), userStateSet: true, hasValue: true}
 	}
@@ -32,14 +33,15 @@ func TestCombineUserAggStateStrictRules(t *testing.T) {
 	}
 
 	// INITCOND '0', strict int8pl: 0+3+4 = 7.
-	withInit := &catalog.UserAggregate{Name: "s", CombineFunc: "int8pl", CombineFuncStrict: true, InitCond: "0"}
+	zero := "0"
+	withInit := &catalog.UserAggregate{Name: "s", SType: "int8", CombineFunc: "int8pl", CombineFuncOID: 463, CombineFuncStrict: true, InitCond: &zero}
 	if got := sum(t, withInit, partial(3), partial(4)); got.userState.IsNull() || iv(got.userState) != 7 || !got.hasValue {
 		t.Errorf("INITCOND 0: combined state %v (hasValue %v), want 7", got.userState, got.hasValue)
 	}
 
 	// No INITCOND, strict: the first partial is adopted (no call with a NULL
 	// state), the second is combined in.
-	noInit := &catalog.UserAggregate{Name: "s", CombineFunc: "int8pl", CombineFuncStrict: true}
+	noInit := &catalog.UserAggregate{Name: "s", SType: "int8", CombineFunc: "int8pl", CombineFuncOID: 463, CombineFuncStrict: true}
 	if got := sum(t, noInit, partial(3), partial(4)); got.userState.IsNull() || iv(got.userState) != 7 {
 		t.Errorf("NULL INITCOND: combined state %v, want 7", got.userState)
 	}

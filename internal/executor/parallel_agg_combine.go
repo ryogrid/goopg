@@ -20,7 +20,6 @@ package executor
 import (
 	"slices"
 	"fmt"
-	"math"
 	"math/big"
 	"strings"
 
@@ -66,7 +65,18 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 		// accumulating (sum, count), and diverge only in finishAgg. The
 		// composite transition state PG has to synthesise for a parallel avg
 		// already exists here.
-		if err := combineNumericSum(dst, src); err != nil {
+		kind := floatAggInput(call.InputType.Name)
+		if kind != notFloat && normalizeAggName(name) == "sum" {
+			if !src.hasValue {
+				break
+			}
+			return dst.addFloatSum(src.floatSx, kind)
+		}
+		if kind != notFloat {
+			if err := dst.combineFloat(src); err != nil {
+				return err
+			}
+		} else if err := combineNumericSum(dst, src); err != nil {
 			return err
 		}
 		dst.count += src.count
@@ -79,11 +89,11 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 		}
 
 	case "min":
-		if err := combineExtremum(dst, src, true, arg); err != nil {
+		if err := combineExtremum(ctx, dst, src, true, arg); err != nil {
 			return err
 		}
 	case "max":
-		if err := combineExtremum(dst, src, false, arg); err != nil {
+		if err := combineExtremum(ctx, dst, src, false, arg); err != nil {
 			return err
 		}
 
@@ -135,20 +145,11 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 		}
 
 	case "var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev":
-		combineVariance(dst, src)
+		return combineVariance(dst, src)
 
 	case "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 		"covar_pop", "covar_samp", "regr_r2", "regr_slope", "regr_intercept", "corr":
-		// goopg stores UNCENTERED raw sums here (regrSumXX += x*x), unlike
-		// PG's centered Youngs-Cramer regression state — so plain addition
-		// really is the correct combine, with no correction term. Worth
-		// stating because it is the opposite of the variance case two arms up.
-		dst.regrN += src.regrN
-		dst.regrSumX += src.regrSumX
-		dst.regrSumY += src.regrSumY
-		dst.regrSumXX += src.regrSumXX
-		dst.regrSumXY += src.regrSumXY
-		dst.regrSumYY += src.regrSumYY
+		return dst.combineRegr(src)
 
 	case "string_agg":
 		// string_agg_combine (varlena.c): an empty side takes the other's
@@ -254,7 +255,7 @@ func combineFloatSpecial(a, b floatSpecialKind) floatSpecialKind {
 }
 
 // combineExtremum merges min/max state.
-func combineExtremum(dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) error {
+func combineExtremum(ctx *Context, dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) error {
 	if !src.hasValue {
 		return nil
 	}
@@ -262,11 +263,11 @@ func combineExtremum(dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) err
 		dst.value, dst.hasValue = src.value, true
 		return nil
 	}
-	cmp, err := compareDatumTyped(src.value, dst.value, 0, arg)
+	cmp, err := compareValues(ctx, src.value, dst.value, 0, arg)
 	if err != nil {
 		return err
 	}
-	if (wantMin && cmp < 0) || (!wantMin && cmp > 0) {
+	if (wantMin && cmp < 0) || (!wantMin && cmp > 0) || cmp == 0 && !identicalDatum(src.value, dst.value) {
 		dst.value = src.value
 	}
 	return nil
@@ -274,24 +275,8 @@ func combineExtremum(dst, src *aggRuntime, wantMin bool, arg optimizer.Expr) err
 
 // combineVariance merges the three representations the variance family keeps.
 //
-// The float lane is the trap in this whole file. `floatSx` is the running SUM
-// of values (Sigma-x), NOT the mean — read the field comment, not the
-// algorithm's name. So Sx adds plainly and only Sxx needs a correction term.
-// An earlier draft of the design prescribed a Chan-Golub-LeVeque combine over
-// MEANS, which for this state representation silently produces wrong var_* and
-// stddev_* results.
-//
-// The rule below is PG's float8_combine
-// (postgres/src/backend/utils/adt/float.c), including its N == 0 special cases
-// — which must be handled BEFORE the general formula, since it divides by both
-// N1 and N2, and a worker producing an empty partial for a group is routine.
-func combineVariance(dst, src *aggRuntime) {
-	// NaN convention: the variance lane signals NaN/Inf by setting floatM2 to
-	// NaN (a goopg-specific convention, distinct from floatSpecial, which
-	// covers sum/avg). NaN in either input yields NaN.
-	dstNaN := math.IsNaN(dst.floatM2)
-	srcNaN := math.IsNaN(src.floatM2)
-
+// combineFloat merges the float lane.
+func combineVariance(dst, src *aggRuntime) error {
 	// Exact lanes: plain sums, and nil means "this worker saw nothing".
 	// intSums folds each side's 128-bit lane (int2 / int4 input) into its
 	// big.Int sums; the combined state keeps the big.Int lane only.
@@ -326,31 +311,14 @@ func combineVariance(dst, src *aggRuntime) {
 		}
 	}
 
-	n1, n2 := dst.count, src.count
-	switch {
-	case n2 == 0:
-		// Nothing to merge; dst keeps its state.
-	case n1 == 0:
-		dst.count = n2
-		dst.floatSx = src.floatSx
-		dst.floatM2 = src.floatM2
-	default:
-		n := n1 + n2
-		sx := dst.floatSx + src.floatSx
-		// Sxx = Sxx1 + Sxx2 + N1*N2*(Sx1/N1 - Sx2/N2)^2 / N
-		d := dst.floatSx/float64(n1) - src.floatSx/float64(n2)
-		sxx := dst.floatM2 + src.floatM2 + float64(n1)*float64(n2)*d*d/float64(n)
-		dst.count = n
-		dst.floatSx = sx
-		dst.floatM2 = sxx
+	if err := dst.combineFloat(src); err != nil {
+		return err
 	}
-
-	if dstNaN || srcNaN {
-		dst.floatM2 = math.NaN()
-	}
+	dst.count += src.count
 	if src.hasValue {
 		dst.hasValue = true
 	}
+	return nil
 }
 
 // combineUserAggState is the combine phase of a user-defined aggregate
@@ -370,12 +338,15 @@ func combineUserAggState(ua *catalog.UserAggregate, dst, src *aggRuntime, ctx *C
 	if ua.CombineFunc == "" {
 		return fmt.Errorf("combine: aggregate %s has no combine function", ua.Name)
 	}
+	in, err := userAggInitState(ua, ctx)
+	if err != nil {
+		return err
+	}
 	if !dst.userStateSet {
-		dst.userState = userAggInitState(ua)
+		dst.userState = in
 		dst.userStateSet = true
 		dst.userNoTrans = dst.userState.IsNull()
 	}
-	in := userAggInitState(ua)
 	if src.userStateSet {
 		in = src.userState.MaterializeArena()
 	}
@@ -395,12 +366,10 @@ func combineUserAggState(ua *catalog.UserAggregate, dst, src *aggRuntime, ctx *C
 		}
 	}
 	out, err := executeAggFunc(ua, aggCombine, []Datum{dst.userState, in}, ctx)
-	if sfuncRaised(err) {
+	if err != nil {
 		return err
 	}
-	if err == nil {
-		dst.userState = out
-	}
+	dst.userState = out
 	dst.userNoTrans = false
 	return nil
 }

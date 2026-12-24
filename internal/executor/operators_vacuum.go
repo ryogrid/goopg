@@ -287,8 +287,11 @@ func (c *Context) commitBetweenRelations() error {
 // childTargets are the partitions or inheritance children of tbl, as
 // expand_vacuum_rel lists them, whoever owns tbl or them: each is checked when
 // it is its turn (vacuum.c:1003-1005; regress vacuum.out, "Only one partition
-// owned by other user").
-func childTargets(ctx *Context, tbl *catalog.Table, cols []string) []vacuumTarget {
+// owned by other user"). ONLY leaves them out.
+func childTargets(ctx *Context, tbl *catalog.Table, cols []string, only bool) []vacuumTarget {
+	if only {
+		return nil
+	}
 	var out []vacuumTarget
 	for _, child := range relationTree(ctx, tbl)[1:] {
 		out = append(out, vacuumTarget{tbl: child, cols: cols})
@@ -309,7 +312,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
 	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	var out []vacuumTarget
-	add := func(tbl *catalog.Table, cols []string) {
+	add := func(tbl *catalog.Table, cols []string, only bool) {
 		if tbl == nil {
 			return
 		}
@@ -329,7 +332,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 		}
 		out = append(out, vacuumTarget{tbl: tbl, cols: cols, explicit: true, heapRel: heapRel})
 		if heapRel == nil {
-			out = append(out, childTargets(o.ctx, tbl, cols)...)
+			out = append(out, childTargets(o.ctx, tbl, cols, only)...)
 		}
 	}
 	if len(vs.Targets) > 0 {
@@ -341,6 +344,12 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 			var cols []string
 			if i < len(vs.TargetCols) {
 				cols = vs.TargetCols[i]
+			}
+			only := i < len(vs.TargetOnly) && vs.TargetOnly[i]
+			warnOnly := func() {
+				if only && len(tbl.PartitionKey) > 0 {
+					o.ctx.AddWarning(fmt.Sprintf("VACUUM ONLY of partitioned table \"%s\" has no effect", name.Name))
+				}
 			}
 			if vs.Analyze && tbl.Virtual {
 				// It is not analyzed, but the names are checked, as analyzeRel does.
@@ -361,10 +370,12 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 			// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 			if !vacuumPermitted(o.ctx, tbl) {
 				o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
-				out = append(out, childTargets(o.ctx, tbl, cols)...)
+				out = append(out, childTargets(o.ctx, tbl, cols, only)...)
+				warnOnly()
 				continue
 			}
-			add(tbl, cols)
+			add(tbl, cols, only)
+			warnOnly()
 		}
 		return out, nil
 	}

@@ -674,7 +674,7 @@ func isReservedFutureMode(s string) bool {
 // `name type` from `type-only-no-name`.
 func isSeparatorKeyword(k Keyword) bool {
 	switch k {
-	case KwDefault:
+	case KwDefault, KwOrder:
 		return true
 	}
 	return false

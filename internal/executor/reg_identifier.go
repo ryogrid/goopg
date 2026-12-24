@@ -861,11 +861,10 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// input-side fallback just above (Hard-won Rule #2). Without this,
 			// an aggfnoid::regproc render (create_aggregate.sql's catalog
 			// SELECTs) falls through to the raw-OID pass-through below instead
-			// of PG's resolved name. M0134-0108. UserAggregate carries no
-			// per-object schema today, so this always renders bare/unqualified
-			// (matching the common public-schema case the test exercises).
+			// of PG's resolved name. M0134-0108.
 			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
-				return pgQuoteIdent(agg.Name)
+				schema := aggregateSchemaName(cat, agg)
+				return regOutQualified(schema, agg.Name, qualify(schema))
 			}
 		}
 	case "regprocedure":
@@ -891,6 +890,15 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// regprocedureArglist implements that per-arg rule (deferral row
 			// 1342). Base RegOut passes a nil predicate (bare arglist).
 			return regOutQualified(schema, name, qualify(schema)) + "(" + regprocedureArglist(argTypes, argVisible) + ")"
+		}
+		if cat != nil {
+			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
+				args, schema := make([]string, len(agg.ArgTypes)), aggregateSchemaName(cat, agg)
+				for i, t := range agg.ArgTypes {
+					args[i] = RegtypeName(cat, RoutineTypeOID(cat, t), func(s string) bool { return argVisible != nil && !argVisible(s) })
+				}
+				return regOutQualified(schema, agg.Name, qualify(schema)) + "(" + strings.Join(args, ",") + ")"
+			}
 		}
 	case "regtype":
 		return RegtypeName(cat, oid, qualify)

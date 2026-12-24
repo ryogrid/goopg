@@ -461,6 +461,39 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 	return fc, nil
 }
 
+// BuiltinFunctionCall calls a built-in function with the columns of a row, for a
+// statement that knows only the function. Like in operatorFuncCall, one that
+// belongs to an operator runs as the operator.
+func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []catalog.Type) Expr {
+	in := make([]Expr, len(args))
+	for i, t := range args {
+		in[i] = &ColumnRef{Index: i, Type: t}
+	}
+	fc := &FuncCall{Name: p.Name, Args: in, ReturnType: c.GoopgTypeName(p.RetType)}
+	if len(in) != 2 {
+		return fc
+	}
+	switch {
+	case strings.HasSuffix(p.Name, "larger"):
+		fc.Name = "greatest"
+	case strings.HasSuffix(p.Name, "smaller"):
+		fc.Name = "least"
+	default:
+		code := parser.ParseBinaryOp(c.OperatorOfFunction(p.OID))
+		if code == parser.OpUnknown {
+			break
+		}
+		impl := builtinOperatorImpl(0, code, in[0], in[1])
+		if _, ok := impl.(*BinaryOp); ok {
+			fc.Op = &OperatorCall{Code: code}
+			return fc.BinaryForm(in[0], in[1])
+		} else if impl != nil {
+			return impl
+		}
+	}
+	return fc
+}
+
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that
 // is not a call with the same operands.
 func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {

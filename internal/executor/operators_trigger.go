@@ -68,6 +68,11 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
+		if timingLow == "before" {
+			if err := execPendingInserts(ctx); err != nil {
+				return nil, false, err
+			}
+		}
 		if needsDetoast(oldRow) || needsDetoast(newRow) {
 			rel := ctx.Catalog.RelFileNode(tbl)
 			var err error

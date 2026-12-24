@@ -486,7 +486,7 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// surfaces later as DecodeRow errors.
 		m, s, err := parseNumeric(text)
 		if err != nil {
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", text)}
+			return evalCast(NewStringDatum(text), "numeric", 0, nil) // NaN, Infinity, 0x10, 1_000
 		}
 		return newNumeric(m, int(s)), nil
 	case "interval":

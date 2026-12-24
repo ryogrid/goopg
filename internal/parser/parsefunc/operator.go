@@ -145,6 +145,15 @@ func TextSearchOperator(o *OperInfo) bool {
 	return o.Left == tsvector && o.Name != "=" && o.Name != "<>" && o.Name != "||"
 }
 
+// OperatorOfFunction is the name of a built-in operator that calls the built-in
+// function, or "".
+func (c *Catalog) OperatorOfFunction(oid uint32) string {
+	for _, o := range c.operByCode[oid] {
+		return o.Name
+	}
+	return ""
+}
+
 // OperatorOf is ResolveOperator for a caller that wants only the operator and
 // recovers Unresolved: a prefix operator if left is 0.
 func (c *Catalog) OperatorOf(name string, left, right uint32) *OperInfo {

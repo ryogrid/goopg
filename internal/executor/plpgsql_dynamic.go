@@ -63,12 +63,11 @@ func assignQueryValue(ctx *Context, v Datum, from, to catalog.Type, name string)
 	if src != dst && !to.IsArray {
 		if isTextTypeName(to.Name) || strings.EqualFold(to.Name, "name") {
 			v = NewStringDatum(castText(ctx, from, v))
-		} else if v.Kind == KindTime {
-			var err error
-			if v, err = evalCastTyped(v, to.Name, from.Name, 0, ctx); err != nil {
-				return v, err
-			}
 		}
+	}
+	var err error
+	if v, _, err = assignTyped(ctx, v, from, to); err != nil {
+		return v, err
 	}
 	return plpgsqlAssignCoerce(v, to, 0, fmt.Sprintf("variable %q", name), ctx)
 }

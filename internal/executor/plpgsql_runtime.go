@@ -1084,6 +1084,11 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
+		if i == len(stmts)-1 {
+			if node, err = castSQLResult(child, r, node); err != nil {
+				return Datum{}, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
+			}
+		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
@@ -1190,6 +1195,27 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 	return n > 1 || !strings.EqualFold(sch[0].Type.Name, r.ReturnType.Name)
 }
 
+// castSQLResult casts the columns of the last statement of an SQL function to the
+// types of its result (coerce_fn_result_column).
+func castSQLResult(ctx *Context, r *catalog.Routine, node optimizer.Node) (optimizer.Node, error) {
+	n := len(node.Output())
+	types := []catalog.Type{normalizeCatalogType(r.ReturnType)}
+	if out := routineOutTypes(r); len(out) > 1 {
+		types = out
+	} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok && len(cols) == n {
+		types = types[:0]
+		for _, c := range cols {
+			types = append(types, c.Type)
+		}
+	}
+	return optimizer.CastAssignedRows(ctxPlanCatalog(ctx), node, func(i int) catalog.Type {
+		if i < len(types) {
+			return types[i]
+		}
+		return catalog.Type{}
+	})
+}
+
 // sqlResultRecord is the text of a row for which sqlResultIsRecord holds.
 func sqlResultRecord(ctx, child *Context, r *catalog.Routine, sch optimizer.Schema, row Row) (string, error) {
 	if routineOutParamCount(r) <= 1 {
@@ -1275,6 +1301,12 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
+		isLast := i == len(stmts)-1
+		if out := routineOutTypes(r); isLast && len(out) == len(node.Output()) {
+			if node, err = optimizer.CastAssignedRows(ctxPlanCatalog(child), node, func(i int) catalog.Type { return normalizeCatalogType(out[i]) }); err != nil {
+				return nil, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
+			}
+		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
@@ -1283,7 +1315,6 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 			_ = op.Close()
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
-		isLast := i == len(stmts)-1
 		for {
 			slot, nextErr := op.Next()
 			if nextErr == EOF {
@@ -1370,6 +1401,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		if rec != nil && i == len(stmts)-1 {
 			if err := rec.checkQuery(child, node.Output()); err != nil {
 				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			}
+		}
+		if i == len(stmts)-1 {
+			if node, err = castSQLResult(child, r, node); err != nil {
+				return nil, wrapSQLFunctionContext(planErrorAsExec(err), r.Name, stmtNum)
 			}
 		}
 		op, err := buildStatementScoped(node)
@@ -2946,52 +2982,112 @@ func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datu
 
 // evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A cast that
 // depends on the type of the value, which plpgsqlAssignCoerce does not know, is
-// done here: one of a user, to text, and between date and time types. whole is false
-// for a field or an element.
+// done here: one of a user, to text, between date and time types, and of float4 and
+// float8. whole is false for a field or an element.
 func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context, whole bool) (Datum, error) {
 	frame.bindCatalog(ctx)
-	casts := frame != nil && optimizer.HasUserCasts(frame.cat)
-	v, from, err := evalPLpgSQLTyped(e, frame, ctx, casts)
+	v, pe, from, err := evalPLpgSQLTyped(castRowAssigned(e, typ, ctx), frame, ctx)
 	if err != nil {
 		return v, err
+	}
+	casts := frame != nil && optimizer.HasUserCasts(frame.cat)
+	if pe != nil && (casts || mayNeedSourceType(v, typ)) {
+		from = optimizer.ExprType(pe)
 	}
 	if casts && !(whole && takesRowByFields(ctx, typ)) {
 		if out, done, err := userCast(ctx, v, from, typ, parsefunc.CoerceAssignment); done || err != nil {
 			return out, err
 		}
 	}
-	if v.Kind == KindString {
-		return assignNested(e, v, typ, frame, ctx)
-	}
-	toText := isTextTypeName(typ.Name) || strings.EqualFold(typ.Name, "name")
-	if v.IsNull() || typ.IsArray || !toText && v.Kind != KindTime {
+	v, done, err := assignTyped(ctx, v, from, typ)
+	if done || err != nil || pe == nil || v.Kind != KindString {
 		return v, err
 	}
-	if pe, lerr := lowerPLpgSQLExpr(e, frame); lerr == nil {
-		if !toText {
-			from := optimizer.ExprType(pe).Name
-			if _, ok := datetimeElemName(strings.ToLower(from)); !ok || strings.EqualFold(from, typ.Name) {
-				return v, nil
-			}
-			return evalCastTyped(v, typ.Name, from, 0, ctx)
+	return assignNested(pe, v, typ, ctx)
+}
+
+// castRowAssigned casts a ROW constructor to the composite type typ, if it has as
+// many fields: the types of the fields are known here only.
+func castRowAssigned(e parser.Expr, typ catalog.Type, ctx *Context) parser.Expr {
+	var elems []parser.Expr
+	switch x := e.(type) {
+	case *parser.RowExpr:
+		elems = x.Elems
+	case *parser.FuncCall:
+		if x.Name.Schema != "" || !strings.EqualFold(x.Name.Name, "row") {
+			return e
 		}
-		return NewStringDatum(castText(ctx, optimizer.ExprType(pe), v)), nil
+		elems = x.Args
+	default:
+		return e
 	}
-	return v, nil
+	if fields, ok := compositeCastTarget(ctx, typ.Name); !ok || typ.IsArray || len(fields) != len(elems) {
+		return e
+	}
+	for _, x := range elems {
+		if _, star := x.(*parser.StarExpr); star {
+			return e
+		}
+	}
+	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Name: typ.Name}, nil)
+}
+
+// mayNeedSourceType tells whether assignTyped may convert v.
+func mayNeedSourceType(v Datum, typ catalog.Type) bool {
+	switch {
+	case v.Kind == KindTime:
+		return !typ.IsArray
+	case typ.IsArray:
+		return v.Kind == KindString
+	case isTextTypeName(typ.Name) || strings.EqualFold(typ.Name, "name"):
+		return v.Kind != KindString
+	}
+	return (v.Kind == KindNumeric || v.Kind == KindString) && isNumberBelowFloat(strings.ToLower(typ.Name))
+}
+
+// assignTyped is the part of the assignment cast from the type from to the type
+// typ that the value alone does not decide. done is false if there is none.
+func assignTyped(ctx *Context, v Datum, from, typ catalog.Type) (_ Datum, done bool, err error) {
+	if v.IsNull() || !mayNeedSourceType(v, typ) {
+		return v, false, nil
+	}
+	fromName, to := strings.ToLower(from.Name), strings.ToLower(typ.Name)
+	fromElem, isArray := strings.CutSuffix(fromName, "[]")
+	switch {
+	case typ.IsArray:
+		to = strings.TrimSuffix(to, "[]")
+		if (isArray || from.IsArray) && castNeedsElementType(fromElem, to) {
+			text, err := castArrayElements(ctx, v.StringValue(), fromElem, to, 0)
+			return NewStringDatum(text), true, err
+		}
+	case isArray || from.IsArray:
+	case isTextTypeName(typ.Name) || to == "name":
+		if fromName == "" {
+			return v, false, nil
+		}
+		return NewStringDatum(castText(ctx, from, v)), true, nil
+	case v.Kind == KindTime:
+		if _, ok := datetimeElemName(fromName); ok && fromName != to {
+			v, err = evalCastTyped(v, typ.Name, from.Name, 0, ctx)
+			return v, true, err
+		}
+	case floatDecimalDigits(fromName) != 0:
+		v, err = evalCastTyped(v, to, fromName, 0, ctx)
+		return v, true, err
+	}
+	return v, false, nil
 }
 
 // assignNested converts the text of an array, record or range where the types of its
 // parts change: a literal or an anonymous record that becomes a value of typ has the
 // spelling of the session, and a record variable or a text gets it.
-func assignNested(e parser.Expr, v Datum, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (Datum, error) {
 	toRecord := strings.EqualFold(typ.Name, "record") && !typ.IsArray
 	toText := isTextTypeName(typ.Name) && !typ.IsArray
 	if toText && !looksNested(v.StringValue()) {
 		if strings.HasSuffix(v.StringValue(), " ") && !bpcharCatalogType(typ) {
 			// The cast of a char(n) value to text drops its padding.
-			if pe, err := lowerPLpgSQLExpr(e, frame); err == nil {
-				v = coerceBpcharArgDatum(pe, v)
-			}
+			v = coerceBpcharArgDatum(pe, v)
 		}
 		return v, nil
 	}
@@ -2999,10 +3095,6 @@ func assignNested(e parser.Expr, v Datum, typ catalog.Type, frame *plpgsqlFrame,
 		if f := outputFuncFor(ctx, typ); f.kind != outputArray && f.kind != outputRecord && f.kind != outputRange {
 			return v, nil
 		}
-	}
-	pe, err := lowerPLpgSQLExpr(e, frame)
-	if err != nil {
-		return v, nil
 	}
 	from := optimizer.ExprType(pe)
 	switch name := strings.ToLower(from.Name); {
@@ -3026,7 +3118,7 @@ func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
 }
 
 func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
-	v, _, err := evalPLpgSQLTyped(e, frame, ctx, false)
+	v, _, _, err := evalPLpgSQLTyped(e, frame, ctx)
 	return v, err
 }
 
@@ -3039,8 +3131,9 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 	return evalPLpgSQLAssigned(e, catalog.Type{Name: "bool"}, frame, ctx, true)
 }
 
-// evalPLpgSQLTyped also returns the type of the value, if typed is set.
-func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bool) (d Datum, t catalog.Type, err error) {
+// evalPLpgSQLTyped is evalPLpgSQLExpr with the expression that was evaluated or,
+// if a query was run for it, the type of its result.
+func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum, pe optimizer.Expr, t catalog.Type, err error) {
 	// A top-level scalar subquery (`x := (SELECT ...)`) cannot be lowered to a
 	// planner.Expr — it must be planned and executed against the live catalog to
 	// produce its single value. PL/pgSQL treats `(SELECT ...)` in a scalar
@@ -3052,15 +3145,16 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bo
 		// parameters do (M0146-0072).
 		inner, err := frame.bindSelect(ctx, sq.Inner)
 		if err != nil {
-			return Datum{}, t, err
+			return Datum{}, nil, t, err
 		}
 		bound := *sq
 		bound.Inner = inner
 		sq = &bound
-		return evalScalarSubquery(sq, ctx)
+		d, t, err = evalScalarSubquery(sq, ctx)
+		return d, nil, t, err
 	}
 	frame.bindCatalog(ctx)
-	pe, err := lowerPLpgSQLExpr(e, frame)
+	pe, err = lowerPLpgSQLExpr(e, frame)
 	if err != nil {
 		// A sublink nested below the expression root (EXISTS(...), IN
 		// (subquery), or a non-root scalar subquery) cannot be lowered to
@@ -3071,20 +3165,18 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context, typed bo
 		if errors.Is(err, errPLpgSQLExprNeedsSQL) {
 			bound, err := frame.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}})
 			if err != nil {
-				return Datum{}, t, err
+				return Datum{}, nil, t, err
 			}
-			return evalExprViaSQL(bound.Targets[0].Expr, ctx)
+			d, t, err = evalExprViaSQL(bound.Targets[0].Expr, ctx)
+			return d, nil, t, err
 		}
-		return Datum{}, t, err
+		return Datum{}, nil, t, err
 	}
 	d, err = evalExpr(pe, frame.values, ctx)
 	if err != nil {
-		return Datum{}, t, err
+		return Datum{}, nil, t, err
 	}
-	if typed {
-		t = optimizer.ExprType(pe)
-	}
-	return d, t, nil
+	return d, pe, t, nil
 }
 
 // evalScalarSubquery plans and executes a scalar subquery from a PL/pgSQL
@@ -3349,7 +3441,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if typ.IsArray {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
 							}
-							if _, ok := elemInput(nil, typ.Name, fieldVal); ok {
+							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
 							}
 							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
@@ -3420,7 +3512,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, err
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
-		if mixesFloat(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) {
+		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
@@ -3433,7 +3525,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
-		return optimizer.NewCastExprFromParser(x, operand), nil
+		e, err := optimizer.NewCastExprFromParser(frame.cat, x, operand)
+		return e, planErrorAsExec(err)
 	case *parser.FuncCall:
 		if x.Operator != nil {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
@@ -4450,11 +4543,10 @@ func evalRaiseMsg(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) (stri
 
 // raiseText evaluates a parameter or an option of a RAISE as text.
 func raiseText(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (text string, null bool, err error) {
-	val, typ, err := evalPLpgSQLTyped(e, frame, ctx, false)
+	val, lowered, typ, err := evalPLpgSQLTyped(e, frame, ctx)
 	if err != nil || val.IsNull() {
 		return "", true, err
 	}
-	lowered, _ := lowerPLpgSQLExpr(e, frame)
 	return raiseDatumText(val, typ, lowered, ctx), false, nil
 }
 
