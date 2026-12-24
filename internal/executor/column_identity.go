@@ -237,10 +237,13 @@ func (o *ddlOp) setExpression(tbl *catalog.Table, act parser.AlterTableAction, o
 					Message: "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables " + what}
 			}
 		}
-		if err := checkGeneratedExpr(o.ctx, act.Column.GeneratedExpr, t.Columns); err != nil {
+		changed := *c
+		changed.GeneratedExpr = act.Column.GeneratedExpr
+		generated, err := bindGenerated(o.ctx, changed, t.Columns)
+		if err != nil {
 			return err
 		}
-		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: bindExprNames(o.ctx, act.Column.GeneratedExpr, tableScope("", t.Columns))}); err != nil {
+		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: generated}); err != nil {
 			return withoutPosition(err)
 		}
 	}

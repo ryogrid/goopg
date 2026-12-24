@@ -146,10 +146,9 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr); err != nil {
 		return nil, err
 	}
-	if err := checkGeneratedExpr(o.ctx, col.GeneratedExpr, append(slices.Clone(tbl.Columns), col)); err != nil {
+	if col.GeneratedExpr, err = bindGenerated(o.ctx, col, append(slices.Clone(tbl.Columns), col)); err != nil {
 		return nil, err
 	}
-	col.GeneratedExpr = bindExprNames(o.ctx, col.GeneratedExpr, tableScope("", append(slices.Clone(tbl.Columns), col)))
 	col.FDWOptions = nil
 	if len(def.FDWOptions) > 0 {
 		if col.FDWOptions, err = o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, nil, def.FDWOptions); err != nil {

@@ -268,6 +268,9 @@ func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, cols []c
 	if !ok {
 		return nil
 	}
+	if err := bindPartitionKey(ctx, pb, cols); err != nil {
+		return err
+	}
 	tbl := &catalog.Table{Columns: cols, DBOid: ctx.CurrentDatabaseOid, PartitionMethod: strings.ToUpper(pb.Method),
 		PartitionKey: pb.KeyCols, PartitionKeyExprs: pb.KeyExprs}
 	am, method, missing := "btree", uint32(403), isBtreeUnsupportedType

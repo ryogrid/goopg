@@ -96,7 +96,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"a cursor's plan is closed at its end, and FETCH ABSOLUTE does not go back from there, which is so for local tables too": {
 		`FETCH ALL FROM a`, `CLOSE a`, `FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
 	},
-	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
 })
 
 var fdwQualsDiffer = differs(map[string][]string{

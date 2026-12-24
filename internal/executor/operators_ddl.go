@@ -7159,12 +7159,7 @@ func renderCheckPredicate(rawExpr string, pretty bool) string {
 // reproducing that needs recursive pretty support, out of scope for this slice
 // (DU-002-ah slice A boundary).
 func stripTopLevelSelfWrapParen(e parser.Expr, deparsed string) (string, bool) {
-	bo, ok := e.(*parser.BinaryOp)
-	if !ok {
-		return "", false
-	}
-	switch bo.Op {
-	case parser.OpAnd, parser.OpOr:
+	if name, args := operatorOf(e); len(args) != 2 || name.Name == "" { // AND and OR have none
 		return "", false
 	}
 	if strings.HasPrefix(deparsed, "(") && strings.HasSuffix(deparsed, ")") {
@@ -8117,8 +8112,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// `if (stmt->whereClause) CheckPredicate(...)` (indexcmds.c:905-906), which
 	// sits exactly here: after the access-method capability block and before
 	// transformRelOptions/index_reloptions. M0134-0170.
+	var err error
 	if s.HasPredicate {
-		if err := rejectUserOperators(o.ctx, s.Predicate, tbl.Columns, "index predicates"); err != nil {
+		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
@@ -8142,8 +8138,8 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// negative cases keeps reporting the mutability error rather than
 	// "relation already exists" — the same ordering constraint M0134-0160
 	// established for the reloption check above. M0134-0170.
-	for _, e := range s.ColExprs {
-		if err := rejectUserOperators(o.ctx, e, tbl.Columns, "index expressions"); err != nil {
+	for i, e := range s.ColExprs {
+		if s.ColExprs[i], err = bindKeyOperators(o.ctx, e, tbl.Columns, "an index expression", "functions in index expression must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 	}
@@ -21238,11 +21234,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			if op := o.findUserOperator(im, opNameObj.Schema, opName, leftType, rightType); op != nil {
 				im.DropCompatObject("operator", opName+"("+leftCanon+","+rightCanon+")")
-				im.DropUserOperator(userOperatorSchema(im, op), opName, op.LeftType, op.RightType, o.ctx.CurrentDatabaseOid)
-				// B2.2 slice 3: stamp xmax on the operator's pg_operator
-				// heap row (kind 84 retired).
-				deleteOperatorCatalogRow(o.ctx, op.OID)
-				return nil
+				d, err := o.foreignDDL()
+				if err != nil {
+					return err
+				}
+				return o.performDeletions([]*dropObject{d.dropOperatorObject(o, op)}, s.Behavior)
 			}
 		}
 		if s.IfExists {
@@ -23676,7 +23672,8 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	var exprs []string
 	for _, e := range s.Exprs {
 		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
-			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
+			var err error
+			if e, err = bindKeyOperators(o.ctx, e, tbl.Columns, "a statistics expression", ""); err != nil {
 				return err
 			}
 			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))

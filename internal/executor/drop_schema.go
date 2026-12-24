@@ -135,7 +135,7 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 	}
 	for _, op := range d.im.ListUserOperators(d.dbOid) {
 		if in(op.NamespaceOID) {
-			out = append(out, d.dropOperatorObject(op))
+			out = append(out, d.dropOperatorObject(o, op))
 		}
 	}
 	for _, st := range d.im.AllStatistics() {
@@ -194,7 +194,7 @@ func (d *foreignDDL) dropStatisticsObject(st *catalog.StatisticsObject) *dropObj
 		drop: func() error { return dropStatisticsObject(d.ctx, d.im, st) }}
 }
 
-func (d *foreignDDL) dropOperatorObject(op *catalog.UserOperator) *dropObject {
+func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dropObject {
 	schema := userOperatorSchema(d.im, op)
 	operand := func(t string) string {
 		if t == "" || strings.EqualFold(t, "none") {
@@ -203,17 +203,25 @@ func (d *foreignDDL) dropOperatorObject(op *catalog.UserOperator) *dropObject {
 		name, isArray := depTypeRef(t)
 		return dependencyTypeName(name, isArray)
 	}
-	args := operand(op.LeftType) + "," + operand(op.RightType)
-	name := op.Name // format_operator quotes only the schema
-	if q := d.qualified(schema, "x"); q != "x" {
-		name = strings.TrimSuffix(q, "x") + name
-	}
-	return &dropObject{class: pgOperatorRelOID, oid: op.OID, desc: "operator " + name + "(" + args + ")",
+	return &dropObject{class: pgOperatorRelOID, oid: op.OID, desc: "operator " + regoperatorOut(op.OID, d.ctx),
+		deps: func() (out []*dropObject) {
+			for _, v := range d.im.UserRelations(d.dbOid) {
+				if v.View != nil && viewCalls(v, op.OID) {
+					out = append(out, d.dropTableObject(o, v))
+				}
+			}
+			for _, r := range d.im.Routines().List() {
+				if r.DBOid == d.dbOid && slices.ContainsFunc(r.ArgDefaults, func(e string) bool { return expressionNames(op.OID, e) }) {
+					out = append(out, d.dropFunctionObject(o, r))
+				}
+			}
+			return append(out, d.storedUses(o, op.OID)...)
+		},
 		drop: func() error {
 			if !d.im.DropUserOperator(schema, op.Name, op.LeftType, op.RightType, d.dbOid) {
 				return concurrentUpdate()
 			}
-			d.im.DropCompatObject("operator", op.Name+"("+args+")")
+			d.im.DropCompatObject("operator", op.Name+"("+operand(op.LeftType)+","+operand(op.RightType)+")")
 			deleteOperatorCatalogRow(d.ctx, op.OID)
 			d.forget(pgOperatorRelOID, op.OID)
 			return nil

@@ -1921,9 +1921,7 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 			if expr, err := p.parseExpr(); err == nil {
 				stmt.Exprs = append(stmt.Exprs, expr)
 			} else {
-				// Tolerant fallback: the expression did not parse. Leave Exprs
-				// empty (the dump path then declines to reconstruct) and skip to
-				// the next comma at paren-depth 0 or to FROM.
+				// Skip to the next comma at paren-depth 0 or to FROM.
 				p.idx = exprStart
 				depth := 0
 				for {
@@ -1944,6 +1942,10 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 						}
 					}
 					p.advance()
+				}
+				// The grammar knows more, such as operators by name.
+				if expr, err := ParseExpr(p.src[p.tokens[exprStart].Pos:p.cur().Pos]); err == nil {
+					stmt.Exprs = append(stmt.Exprs, expr)
 				}
 			}
 		}

@@ -294,7 +294,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			}
 			for _, op := range d.im.ListUserOperators(d.dbOid) {
 				if op.FuncOID == r.OID {
-					out = append(out, d.dropOperatorObject(op))
+					out = append(out, d.dropOperatorObject(o, op))
 				}
 			}
 			for _, a := range d.aggregates() {
@@ -328,11 +328,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 		}}
 }
 
-// viewCalls reports whether the query of v calls the function oid.
+// viewCalls reports whether the query of v calls the function or operator oid.
 func viewCalls(v *catalog.Table, oid uint32) bool {
 	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
 		got, ok := catalog.StoredOID(r.Schema)
-		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef)
+		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef || r.Kind == parser.OperatorRef)
 	})
 }
 

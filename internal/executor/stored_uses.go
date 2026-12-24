@@ -20,8 +20,8 @@ import (
 // text, names the object oid.
 func expressionNames(oid uint32, expr any) bool {
 	if sql, ok := expr.(string); ok {
-		if strings.HasPrefix(sql, "{") || strings.HasPrefix(sql, "(") && strings.Contains(sql, ":funcid ") { // written by a PostgreSQL server
-			return strings.Contains(sql, fmt.Sprintf(":funcid %d ", oid))
+		if strings.HasPrefix(sql, "{") || strings.HasPrefix(sql, "(") && (strings.Contains(sql, ":funcid ") || strings.Contains(sql, ":opno ")) { // written by a PostgreSQL server
+			return strings.Contains(sql, fmt.Sprintf(":funcid %d ", oid)) || strings.Contains(sql, fmt.Sprintf(":opno %d ", oid))
 		}
 		if !strings.Contains(sql, storedNameText) {
 			return false

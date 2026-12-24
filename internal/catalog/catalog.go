@@ -15412,6 +15412,16 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 			n.indexes[newK] = idx
 		}
 	}
+	oid := n.schemas[new]
+	rekey(c.userOperators, func(op *UserOperator) (string, bool) {
+		return userOperatorKey(db, new, op.Name, op.LeftType, op.RightType), op.DBOid == db && op.NamespaceOIDOrDefault() == oid
+	})
+	rekey(c.userOperatorFamilies, func(f *UserOperatorFamily) (string, bool) {
+		return userOpFamilyKey(db, new, f.Name, f.Method), f.DBOid == db && f.NamespaceOIDOrDefault() == oid
+	})
+	rekey(c.userOperatorClasses, func(oc *UserOperatorClass) (string, bool) {
+		return userOpClassKey(db, new, oc.Name, oc.Method), oc.DBOid == db && oc.NamespaceOIDOrDefault() == oid
+	})
 	for name, schema := range c.opClassSchemas {
 		if schema == old {
 			c.opClassSchemas[name] = new
@@ -19879,6 +19889,16 @@ func (o *UserOperator) OwnerOrDefault() uint32 {
 	return o.Owner
 }
 
+// rekey moves the objects for which moved is true to the key it returns.
+func rekey[T any](m map[string]*T, moved func(*T) (string, bool)) {
+	for old, obj := range maps.Clone(m) {
+		if key, ok := moved(obj); ok && key != old {
+			delete(m, old)
+			m[key] = obj
+		}
+	}
+}
+
 // NamespaceOIDOrDefault returns NamespaceOID, or PublicNamespaceOID if unset.
 // Mirrors UserAggregate.NamespaceOIDOrDefault. DU-002 (M0119-0004).
 func (o *UserOperator) NamespaceOIDOrDefault() uint32 {
@@ -22013,7 +22033,7 @@ func indexKeyIsBareFuncCall(e *parser.Expr) bool {
 		return false
 	}
 	fc, ok := (*e).(*parser.FuncCall)
-	if !ok {
+	if !ok || fc.Operator != nil {
 		return false
 	}
 	if len(fc.Args) == 0 && fc.Name.Schema == "" && parser.IsNoParenFuncName(strings.ToLower(fc.Name.Name)) {
@@ -25527,9 +25547,9 @@ type SearchPathCatalog struct {
 	// they were found, so that a schema without USAGE does not hide them. nil
 	// stands for all names.
 	Written func(name string) bool
-	// OnUserOperator is told the schema of each user-defined operator that was
-	// found along the search path, with its position.
-	OnUserOperator func(pos int, schema string)
+	// OnUserOperator is told the OID of each user-defined operator without a
+	// stored name, with its position.
+	OnUserOperator func(pos int, oid uint32)
 	// OnFunction is told the OID of each function that a call without a stored
 	// name was resolved to, with its position. inexact says that an argument has
 	// another type than the function declares, so that a function made later could

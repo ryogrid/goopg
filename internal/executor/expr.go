@@ -22698,7 +22698,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 			// of real pg_dump 18.3's `RANGE ((((a + b) * c)))` (verified
 			// byte-identical). The opclass/collation suffixes below are appended
 			// AFTER the wrap, matching PG's append order (DU-002 slice 300).
-			if _, isFunc := keyExpr.(*parser.FuncCall); !isFunc {
+			if f, isFunc := keyExpr.(*parser.FuncCall); !isFunc || f.Operator != nil {
 				part = "(" + part + ")"
 			}
 		} else {

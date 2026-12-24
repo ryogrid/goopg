@@ -22,10 +22,6 @@ var userOperatorsDiffer = differs(map[string][]string{
 	"with any operator: the schema of the function": {
 		`select pg_get_triggerdef(oid) from pg_trigger where tgrelid='t'::regclass`,
 	},
-	"refused, as these expressions are evaluated without the operator lookup": {
-		`create table g(a int, b bool generated always as (a === 1) stored)`, `insert into g values (1)`, `select * from g`,
-		`create index gi on t ((a === b))`, `create index gp on t(a) where a === b`,
-	},
 })
 
 func TestUserOperators(t *testing.T) {
