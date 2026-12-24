@@ -10,24 +10,8 @@ import (
 // a statement did to the remote tables, must never be here.
 var fdwDMLJoinDiffers = differs(map[string][]string{
 	"a subquery or a view in FROM takes no number of its own": {
-		`\plan UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d`,
-		`UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d`,
-		`\plan UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d, s`,
-		`UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d, s`,
-		`\plan DELETE FROM t1 USING (SELECT id, a FROM t2 WHERE a > 0) s WHERE t1.id = s.id RETURNING s.*, t1.id`,
-		`DELETE FROM t1 USING (SELECT id, a FROM t2 WHERE a > 0) s WHERE t1.id = s.id RETURNING s.*, t1.id`,
 		`\plan DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id`,
 		`DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id`,
-	},
-	"a join takes no number": {
-		`\plan DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d`,
-		`DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d`,
-	},
-	"a condition in WHERE on the nullable side of an outer join is checked above all joins": {
-		`\plan DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id AND x.a = 1) s WHERE t1.id = s.id AND s.d IS NULL`,
-		`DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id AND x.a = 1) s WHERE t1.id = s.id AND s.d IS NULL`,
-		`\plan DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL`,
-		`DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL`,
 	},
 	"a RIGHT or FULL join is not made an anti join": {
 		`\plan DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id`,
@@ -36,8 +20,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 	"the joins that the server is asked about come in another order": {
 		`\plan UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
 		`UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
-		`\plan DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
-		`DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
 	},
 	"goopg groups on the server here": {
 		`\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
@@ -66,15 +48,12 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
 		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
 		`DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
-		`\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id`,
-		`UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id`,
 	},
 	"only the columns of a subquery's table that are used are fetched": {
 		`\plan DELETE FROM t1 WHERE id IN (SELECT id FROM t2)`,
 		`DELETE FROM t1 WHERE id IN (SELECT id FROM t2)`,
 		`\plan DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id`,
 		`DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id`,
-		`\plan UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)`,
 		`UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)`,
 		`\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)`,
 		`DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)`,

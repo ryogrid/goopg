@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -123,6 +124,10 @@ func withLocalJoins(n Node) Node {
 		cp := *x
 		cp.Child = withLocalJoins(x.Child)
 		return &cp
+	case *Sort:
+		cp := *x
+		cp.Child = withLocalJoins(x.Child)
+		return &cp
 	case *Project:
 		cp := *x
 		cp.Child = withLocalJoins(x.Child)
@@ -149,9 +154,14 @@ func (c *FdwRelContext) rowCopies() []*FdwRelContext {
 }
 
 // localJoinPath is GetExistingLocalJoinPath: the first path of the join that is
-// computed here and has no parameters. Its inputs are such paths too.
+// computed here and has no parameters. Its inputs are such paths too. PostgreSQL
+// has the paths in the order of their costs.
 func localJoinPath(rel *RelOptInfo) *Path {
-	for _, p := range rel.Pathlist {
+	paths := slices.Clone(rel.Pathlist)
+	slices.SortStableFunc(paths, func(a, b *Path) int {
+		return cmp.Or(cmp.Compare(a.DisabledNodes, b.DisabledNodes), cmp.Compare(a.Cost.Total, b.Cost.Total))
+	})
+	for _, p := range paths {
 		switch p.Kind {
 		case PathHashJoin, PathMergeJoin, PathNestLoop:
 		default:
@@ -164,12 +174,34 @@ func localJoinPath(rel *RelOptInfo) *Path {
 		out.Children = append([]*Path(nil), p.Children...)
 		for i, c := range out.Children {
 			if c != nil && c.Kind == PathForeign && c.Rel.foreign != nil && c.Rel.foreign.localPath != nil {
-				out.Children[i] = c.Rel.foreign.localPath
+				out.Children[i] = c.Rel.foreign.localPathOf(c)
 			}
 		}
 		return &out
 	}
 	return nil
+}
+
+// localPathOf is the local path for p, one of the join's foreign paths: a merge
+// join above p needs its order (add_paths_with_pathkeys_for_rel).
+func (c *FdwRelContext) localPathOf(p *Path) *Path {
+	if len(p.Pathkeys) == 0 || pathkeysContainedIn(c.localPath.Pathkeys, p.Pathkeys) {
+		return c.localPath
+	}
+	return sortPathFor(c.localPath, p.Pathkeys, c.search.cp)
+}
+
+// withoutQuals leaves out the conditions of a join that are checked above it
+// (postgresGetForeignPlan).
+func withoutQuals(p *Path, quals []Expr) *Path {
+	out := *p
+	out.Residual = nil
+	for _, ri := range p.Residual {
+		if !slices.ContainsFunc(quals, func(q Expr) bool { return exprEqual(q, ri.clause) }) {
+			out.Residual = append(out.Residual, ri)
+		}
+	}
+	return &out
 }
 
 // recheckQuals are the conditions of a scan that only the server checks: the
@@ -749,6 +781,53 @@ func addRecheckMark(leaf Node, id int) bool {
 	}
 	add(schema, ctidMarkPrefix, "tid")
 	return true
+}
+
+// copyOfTarget is the place among the copies of rows that n returns of that of the
+// table to change, or -1.
+func (n *ForeignScan) copyOfTarget() int {
+	if n.Rels == nil && n.target && n.tree == nil && n.copiesRow() {
+		return 0
+	}
+	return slices.IndexFunc(n.rowCopies, func(r *ForeignScan) bool { return r.target && r.tree == nil })
+}
+
+// keepMarkedSubqueries keeps the scans of subqueries whose rows have marks: a mark
+// is not a column of the subquery.
+func keepMarkedSubqueries(root Node) {
+	for _, leaf := range RecheckLeaves(root) {
+		if sq, ok := leaf.(*SubqueryScan); ok {
+			sq.kept = true
+		}
+	}
+}
+
+// wireOldRow adds the copy of the row to change to the columns of root.
+func (t *ForeignTarget) wireOldRow(root Node, cat catalog.Catalog) error {
+	if err := planForeignMarks(root, cat); err != nil {
+		return err
+	}
+	var scan *ForeignScan
+	for _, fs := range foreignLeavesOf(root) {
+		if fs.copyOfTarget() >= 0 {
+			scan = fs
+		}
+	}
+	if scan == nil {
+		if len(foreignLeavesOf(root)) == 0 { // no row can be found
+			return nil
+		}
+		return &PlanError{Code: "XX000", Message: "the plan has no row for the foreign table to change"}
+	}
+	width := len(scan.schema)
+	if _, _, oldW := wireMarks(root, nil, false, nil); len(scan.schema) == width || !rebaseRowMarkPlan(root, oldW) {
+		return &PlanError{Code: "XX000", Message: "could not move the columns of the row to change"}
+	}
+	mark := scan.schema[width+scan.copyOfTarget()]
+	if t.OldRow = surfaceRowMarkCtid(root, mark.Name, mark.Type); t.OldRow < 0 {
+		return &PlanError{Code: "XX000", Message: "the plan does not return the row to change"}
+	}
+	return nil
 }
 
 // surfaceRecheckMarks passes the junk columns of all scans up to root, and

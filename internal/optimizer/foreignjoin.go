@@ -511,10 +511,15 @@ func (c *FdwRelContext) Target() []int {
 	}
 	rank := make([]int, len(c.Needed))
 	var conds []int // the columns that only conditions read
+	var returned []int
 	for i := range c.Needed {
 		if c.Needed[i] {
 			var inList bool
 			if rank[i], inList = c.firstUse(i); inList {
+				if rel, _ := c.Scan.RelColumn(i); rel != nil && rel.need != nil && rel.need.returned > 0 && rank[i] >= rel.need.returned-1 {
+					returned = append(returned, i)
+					continue
+				}
 				out = append(out, i)
 			} else {
 				conds = append(conds, i)
@@ -524,12 +529,13 @@ func (c *FdwRelContext) Target() []int {
 	byRank := func(a, b int) int { return rank[a] - rank[b] }
 	slices.SortStableFunc(out, byRank)
 	slices.SortStableFunc(conds, byRank)
+	slices.SortStableFunc(returned, byRank)
 	copies := c.rowCopies()
 	slices.SortStableFunc(copies, func(a, b *FdwRelContext) int { return a.Scan.markOrder() - b.Scan.markOrder() })
 	for _, b := range copies {
 		out = append(out, -b.Scan.RTIndex)
 	}
-	return append(out, conds...)
+	return slices.Concat(out, returned, conds)
 }
 
 // FdwRowRef is a relation in a join whose row is read as a value. It is NULL if

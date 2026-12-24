@@ -84,6 +84,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if c.localPath != nil {
+		c.localPath = withoutQuals(c.localPath, fp.LocalQuals)
+	}
 	if fp.LocalQuals, err = c.ToOutput(fp.LocalQuals); err != nil {
 		return nil, nil, err
 	}
@@ -237,7 +240,7 @@ func createForeignScanPlan(p *Path) Node {
 		return p.Rel.baseLeaf
 	}
 	if c.localPath != nil {
-		local, lay := createPlanNode(c.localPath)
+		local, lay := createPlanNode(c.localPathOf(p))
 		n.setLocalJoin(local, lay, c.columns)
 	}
 	if len(local) == 0 {
@@ -355,6 +358,9 @@ type foreignNeed struct {
 	implied []Expr
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
+	// returned is one more than the number of references before those of the
+	// RETURNING list of a changed foreign table, 0 if there is no such list.
+	returned int
 	// rows says that the row of a pulled-up subquery is read, whose columns can
 	// come from any relation.
 	rows bool
@@ -692,7 +698,12 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		return
 	}
 	leaves := unannotatedForeign(from)
-	need := statementNeed(s, ctx)
+	var need *foreignNeed
+	if ch := changeOf(cat, s); ch != nil && ch.target.tree == nil {
+		need = ch.needOfOthers(ctx)
+	} else {
+		need = statementNeed(s, ctx)
+	}
 	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {

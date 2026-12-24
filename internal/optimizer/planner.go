@@ -1630,13 +1630,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	checkInterrupts(plannerSet.ctx)
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
+	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
-		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil, marks: st.passMarks}
 		if st.passGroup != nil {
 			st.lock.clauses = st.passGroup
 		}
-		st.passLock, st.passGroup = inheritedLock{}, nil
+		st.passLock, st.passGroup, st.passMarks = inheritedLock{}, nil, false
 		defer func() { st.lock = saved }()
 		var err error
 		if s, err = withInheritedLock(s, st.lock.inherited, cat); err != nil {
@@ -3308,6 +3308,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members(), rowTypes: scope.rowTypes()}
 		}
 	}
+	if change != nil && change.target.tree == nil && change.joined() {
+		keepMarkedSubqueries(out)
+	}
+	if change != nil && change.target.OldRowCopied {
+		if err := change.target.wireOldRow(out, cat); err != nil {
+			return nil, err
+		}
+	}
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
@@ -3693,9 +3701,17 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	if len(locks) == 0 && !recheck {
 		return 0, 0, nil
 	}
+	return wireMarks(root, locks, recheck, scope)
+}
+
+// wireMarks also works without locks, for wireOldRow.
+func wireMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (numCtid, others int, oldW map[Node]int) {
 	tagScan := func(leaf Node) {
 		if fs, ok := leaf.(*ForeignScan); ok {
 			if fs.tree == nil {
+				if fs.copyOfTarget() >= 0 && addRecheckMark(fs, 1) {
+					others++
+				}
 				return
 			}
 			lk := lockOfRel(fs.Table, fs.Alias, fs.RTID, locks, scope)
@@ -3731,7 +3747,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		if n == nil {
 			return
 		}
-		if recheck && copiedLeaf(n) {
+		if (recheck || len(locks) == 0) && copiedLeaf(n) {
 			oldW[n] = len(n.Output())
 			return
 		}
@@ -3795,7 +3811,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	}
 	walk(root)
 	if recheck {
-		others = markOtherLeaves(root, len(locks)+1, oldW, scope)
+		others += markOtherLeaves(root, len(locks)+1, oldW, scope)
 	}
 	if numCtid+others == 0 {
 		return 0, 0, nil
@@ -7022,7 +7038,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
-	if st := mustPlanState(cat); rv.GroupedJoinUnaliased {
+	st := mustPlanState(cat)
+	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
+	if rv.GroupedJoinUnaliased {
 		st.passLock, st.passGroup = st.lock.inherited, st.lock.clauses
 		st.passLock.marked = true
 	} else {

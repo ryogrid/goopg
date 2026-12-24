@@ -86,6 +86,9 @@ type planState struct {
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
 	passLock inheritedLock
+	// passMarks says that the level about to be planned is a subquery that
+	// PostgreSQL pulls up into one that locks rows (lockScope.marks).
+	passMarks bool
 	// passGroup has the clauses themselves if that level is a join in
 	// parentheses: its relations are those of this query.
 	passGroup []*parser.LockingClause
@@ -119,7 +122,7 @@ type lockScope struct {
 	inherited inheritedLock
 	clauses   []*parser.LockingClause
 	filtered  bool // the level has a WHERE clause
-	// marks says that this is a pulled up sublink of a level that locks rows:
+	// marks says that this is a pulled up sublink or subquery of a level that locks rows:
 	// its tables are not locked, but have row marks.
 	marks bool
 }
