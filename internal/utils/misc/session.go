@@ -44,6 +44,9 @@ type SessionRegistry struct {
 	// a schema, nil for a superuser. The server sets it when the session starts.
 	SchemaUsage func() func(schema string) bool
 
+	// Planner is what the server computes from the settings for each plan.
+	Planner Memo[any]
+
 	// xactOpen marks an autocommit transaction in progress — a simple-query
 	// message or an extended-protocol Execute that runs outside an explicit
 	// block (BeginImplicitTransaction). Like an explicit transaction it
@@ -259,14 +262,17 @@ func (s *SessionRegistry) Set(name, value string, isLocal bool) error {
 		// SET LOCAL statement's (ExecSetVariableStmt), not set_config's, so
 		// callers raise it — see InTransactionBlock.
 		s.local[key] = canon
+		noteChange()
 	} else {
 		s.snapshotPrior(key)
 		s.session[key] = canon
+		noteChange()
 		s.markOverridden(key)
 		// SET (not SET LOCAL) clears any local override too — matches
 		// upstream which treats SET as "session value plus implicit
 		// reset of any LOCAL".
 		delete(s.local, key)
+		noteChange()
 	}
 	s.report(v, name)
 	// M0054-0006e-followup: process-global change callback. Fires
@@ -356,6 +362,7 @@ func (s *SessionRegistry) SetStartup(name, value string) error {
 	key := strings.ToLower(name)
 	s.session[key] = canon
 	s.startup[key] = canon
+	noteChange()
 	s.report(v, name)
 	_, eff, _ := s.Get(name)
 	s.global.invokeOnChange(v.Name, eff)
@@ -385,6 +392,7 @@ func (s *SessionRegistry) SetInternal(name, value string) error {
 	s.journalSubxact(key)
 	s.session[key] = canon
 	delete(s.local, key)
+	noteChange()
 	s.markOverridden(key)
 	s.report(v, name)
 	_, eff, _ := s.Get(name)
@@ -422,6 +430,7 @@ func (s *SessionRegistry) reset(name string, checkPrivilege bool) error {
 	s.journalSubxact(key)
 	s.snapshotPrior(key)
 	delete(s.local, key)
+	noteChange()
 	s.markOverridden(key)
 	if startup, ok := s.startup[key]; ok {
 		// Restore the session-start value (PG's reset_val) rather than
@@ -429,8 +438,10 @@ func (s *SessionRegistry) reset(name string, checkPrivilege bool) error {
 		// reset_val, not boot_val (postgres/src/backend/utils/misc/guc.c:3727,
 		// doc at :3308-3309).
 		s.session[key] = startup
+		noteChange()
 	} else {
 		delete(s.session, key)
+		noteChange()
 	}
 	s.report(v, name)
 	// M0054-0006e-followup: invoke the process-global change callback for
@@ -606,6 +617,7 @@ func (s *SessionRegistry) endXact(committed bool) {
 	for name := range s.local {
 		v, _ := s.global.Get(name)
 		delete(s.local, name)
+		noteChange()
 		if v != nil && v.Flags&FlagReport != 0 && s.onReportableChange != nil {
 			_, eff, _ := s.Get(name)
 			s.onReportableChange(v.Name, eff)
@@ -617,8 +629,10 @@ func (s *SessionRegistry) endXact(committed bool) {
 			_, before, _ := s.Get(key)
 			if prior == nil {
 				delete(s.session, key)
+				noteChange()
 			} else {
 				s.session[key] = *prior
+				noteChange()
 			}
 			if v != nil {
 				_, after, _ := s.Get(key)

@@ -72,6 +72,7 @@ type setOp struct {
 	// mergeKeyText is sortKeyTextFlags(plan.MergeKeys), built on first use
 	// (mergeKeysLess's string arm).
 	mergeKeyText []bool
+	mergeRecords recordKeys
 	// mergeKeySlot presents a transferred row and its input slot's tid to
 	// the merge-key evaluation (M0146-0052); scratch, reused per row.
 	mergeKeySlot MaterializedSlot
@@ -208,7 +209,7 @@ func (o *setOp) nextMerge() (TupleSlot, error) {
 	switch {
 	case o.mergeLive[0] && o.mergeLive[1]:
 		pick = 0
-		if mergeKeysLess(o.plan.MergeKeys, o.mergeTextFlags(), o.mergeKeys[1], o.mergeKeys[0], &o.mergeErr) {
+		if mergeRecordKeysLess(o.ctx, &o.mergeRecords, o.plan.MergeKeys, o.mergeTextFlags(), o.mergeKeys[1], o.mergeKeys[0], &o.mergeErr) {
 			pick = 1
 		}
 		if o.mergeErr != nil {
@@ -548,7 +549,7 @@ func (o *setOp) nextSorted() (TupleSlot, error) {
 	keys := o.plan.MergeKeys
 	keyText := o.mergeTextFlags()
 	less := func(a, b []Datum) bool {
-		return mergeKeysLess(keys, keyText, a, b, &o.mergeErr)
+		return mergeRecordKeysLess(o.ctx, &o.mergeRecords, keys, keyText, a, b, &o.mergeErr)
 	}
 	for {
 		if o.pendingN > 0 {

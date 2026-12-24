@@ -1173,3 +1173,25 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t
   s1: CLOSE c2
   s1: CLOSE c1
   s1: COMMIT TRANSACTION
+# the value of an InitPlan is one parameter for both sides
+\plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7)
+  = Foreign Scan
+  =   Relations: (public.t1 x) INNER JOIN (public.t2 y)
+  =   Remote SQL: SELECT r1.a, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r2.id = $1::integer)) AND ((r1.id = $1::integer))))
+  =   InitPlan 1
+  =     ->  Result
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.a, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r2.id = $1::integer)) AND ((r1.id = $1::integer)))) [$1 = '7']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.id = (SELECT 8)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.a < (SELECT 100) AND x.id < (SELECT 8)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.a, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r2.a < $1::integer)) AND ((r2.id = $2::integer)) AND ((r1.id < $3::integer)) AND ((r1.id = $2::integer)))) [$1 = '100', $2 = '7', $3 = '8']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

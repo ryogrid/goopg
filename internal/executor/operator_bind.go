@@ -294,7 +294,7 @@ func bindTextOperators(ctx *Context, sql string, scope exprScope, what string) (
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
 		// The position is in this text, not in the statement.
-		return "", &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+		return "", &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 	}
 	if err != nil || len(found) == 0 {
 		return sql, err

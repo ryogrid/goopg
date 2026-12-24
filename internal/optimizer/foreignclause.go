@@ -151,17 +151,28 @@ func memberIsFixed(e Expr, outerRefs bool) (Expr, Expr, columnIdent) {
 	return nil, nil, columnIdent{}
 }
 
-// isParamOf reports a parameter of the statement, or a cast of one, whose comparison with a value of
+// isParamOf reports a parameter of the statement, a cast of one, or a literal with a type, whose comparison with a value of
 // type t is one of t's btree operator family.
 func isParamOf(e Expr, t catalog.Type) bool {
 	of := exprType(e)
-	for cast, ok := e.(*CastExpr); ok; cast, ok = e.(*CastExpr) {
-		e = cast.Operand
-	}
-	if _, ok := e.(*ParamRef); !ok || of.IsArray || t.IsArray {
+	if !isParamOrTypedLiteral(e) || of.IsArray || t.IsArray {
 		return false
 	}
 	return sameTypeName(of, t) || isIntegerTypeName(of.Name) && isIntegerTypeName(t.Name)
+}
+
+// isParamOrTypedLiteral reports a parameter, a cast of one, or '...'::type, which is
+// also what a custom plan has for the values of most types.
+func isParamOrTypedLiteral(e Expr) bool {
+	_, isCast := e.(*CastExpr)
+	for cast, ok := e.(*CastExpr); ok; cast, ok = e.(*CastExpr) {
+		e = cast.Operand
+	}
+	if lit, ok := e.(*StringConst); ok {
+		return isCast && lit.IsUntyped()
+	}
+	_, isParam := e.(*ParamRef)
+	return isParam
 }
 
 func sameTypeName(a, b catalog.Type) bool {

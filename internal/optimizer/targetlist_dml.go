@@ -73,11 +73,12 @@ type changedRow struct {
 	// The nodes that find the rows of an UPDATE or DELETE, and the foreign table.
 	rows    Node
 	foreign *ForeignTarget
+	tree    *ModifyTree
 }
 
 // changedRowOf is false for a node without one, and for an UPDATE or DELETE that
 // reads other tables or partitions itself, as its plan is not PostgreSQL's, or
-// that has a ModifyTree, whose lists PlanTargets does not cover.
+// that has foreign members, whose lists PlanTargets does not cover.
 func changedRowOf(n Node) (r changedRow, ok bool) {
 	switch x := n.(type) {
 	case *Insert:
@@ -87,14 +88,24 @@ func changedRowOf(n Node) (r changedRow, ok bool) {
 		}
 		return r, true
 	case *Update:
-		r, ok = changedRow{table: x.Table, at: x.OldNewAt, names: x.OldNewNames, rows: x.Child, foreign: x.Foreign}, len(x.FromScans) == 0 && x.Tree == nil
+		r, ok = changedRow{table: x.Table, at: x.OldNewAt, names: x.OldNewNames, rows: x.Child, foreign: x.Foreign, tree: x.Tree}, len(x.FromScans) == 0
 	case *Delete:
-		r, ok = changedRow{table: x.Table, at: x.OldNewAt, names: x.OldNewNames, rows: x.Child, foreign: x.Foreign}, len(x.UsingScans) == 0 && x.Tree == nil
+		r, ok = changedRow{table: x.Table, at: x.OldNewAt, names: x.OldNewNames, rows: x.Child, foreign: x.Foreign, tree: x.Tree}, len(x.UsingScans) == 0
 	}
 	if !ok || r.rows == nil {
 		return r, false
 	}
 	r.node, r.name = n, RelOutput{Rel: n}
+	if r.tree != nil {
+		// The columns of the target are shown as those of the first member.
+		if r.tree.foreign {
+			return r, false
+		}
+		if len(r.tree.List) > 0 {
+			r.name = leafOutput(r.tree.List[0].Scan, "")
+		}
+		return r, true
+	}
 	for _, leaf := range targetLeaves(r.rows) {
 		if fs, isForeign := leaf.(*ForeignScan); isForeign {
 			for _, rel := range fs.BaseRels() {
@@ -144,6 +155,14 @@ func TargetColumn(n Node, e Expr) (RelOutput, bool) {
 // returned finds column i of the row that RETURNING reads.
 func (r *changedRow) returned(i int) (OutputEntry, bool) {
 	n, row := len(r.table.Columns), ""
+	if r.tree != nil {
+		if at := slices.Index(r.tree.Extras, i); at >= 0 {
+			return EntryOf(r.rows, len(r.tree.SetColumns)+at)
+		}
+		if i == r.tree.TableoidColumn {
+			return r.column("tableoid"), true
+		}
+	}
 	if r.at > 0 && i >= r.at {
 		i -= r.at
 		row = r.names[0]
@@ -204,6 +223,10 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 		for i, c := range t.SetColumns {
 			assign(w.source(r.rows, i), &t.Table.Columns[c].Type)
 		}
+	} else if r.tree != nil {
+		for i, c := range r.tree.SetColumns {
+			assign(w.source(r.rows, i), &r.table.Columns[c].Type)
+		}
 	} else {
 		for i, x := range set {
 			if x != nil && !r.table.Columns[i].GeneratedAlways {
@@ -217,6 +240,26 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 	slices.SortStableFunc(rows, func(a, b *MultiAssignSubqRow) int { return a.pos - b.pos })
 	for _, x := range rows {
 		list = append(list, OutputEntry{Expr: x, Over: r.rows, Home: home})
+	}
+	if r.tree != nil {
+		lock := r.tree.Locked(r.rows)
+		marks, identity := lock.RowMarkOutputs()
+		add := func(columns []RelOutput) {
+			for _, c := range columns {
+				list = addEntries(list, OutputEntry{Column: c})
+			}
+		}
+		add(marks)
+		list = addEntries(list, w.othersIn(out, r)...)
+		add(identity)
+		w.addedLate(identity)
+		w.members, w.tree = lock.members, r.tree
+		if proj, _ := r.tree.Result(r.rows); proj != nil {
+			w.level.lists[proj] = list
+			list = w.inputsOf(list, home)
+		}
+		w.walk(r.rows, list, nil, listExact, true)
+		return
 	}
 	list = append(list, r.column("ctid"))
 	if r.foreign != nil && r.foreign.OldRow >= 0 {
@@ -245,13 +288,15 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 	for _, m := range marks {
 		list = addEntries(list, OutputEntry{Column: m})
 	}
-	for _, e := range w.inputsOf(out, r.node) {
-		if e.Column.Column != "" && e.Column.RTID == r.name.RTID && e.Column.Rel == r.name.Rel {
-			continue
-		}
-		list = addEntries(list, e)
-	}
+	list = addEntries(list, w.othersIn(out, r)...)
 	w.walk(r.rows, list, nil, listExact, true)
+}
+
+// othersIn is what the RETURNING list returning reads of other relations.
+func (w *targetWalker) othersIn(returning []OutputEntry, r changedRow) []OutputEntry {
+	return slices.DeleteFunc(w.inputsOf(returning, r.node), func(e OutputEntry) bool {
+		return e.Column.Column != "" && e.Column.RTID == r.name.RTID && e.Column.Rel == r.name.Rel
+	})
 }
 
 // nameTarget gives the scan of the rows to change the alias of the statement and

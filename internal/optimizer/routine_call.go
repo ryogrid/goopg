@@ -72,17 +72,24 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 		aliases = aliases[:len(aliases)-1]
 	}
 	cols := userRoutineColumnSchema(cat, r, alias, aliases)
+	if len(aliases) > len(cols) {
+		have, want := len(cols), len(rv.Columns)
+		if tf.WithOrdinality {
+			have++
+		}
+		return nil, rangeBinding{}, tooManyColumnAliases(alias, have, want)
+	}
 	var schema Schema
 	for _, c := range cols {
 		schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})
 	}
 	var node Node
 	if r.ReturnsSet {
-		node = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: bound.args, Alias: alias, schema: schema}
+		node = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: bound.args, Alias: alias, schema: schema, Row: catalog.RoutineReturnsRow(cat, r)}
 	} else {
 		// One call and one row, a row of NULLs for a NULL result
 		// (ExecMakeTableFunctionResult, execSRF.c).
-		node = &ScalarFuncScan{pos: tf.Pos(), Func: bound.call(tf.Pos(), strings.ToLower(tf.Name)), schema: schema}
+		node = &ScalarFuncScan{pos: tf.Pos(), Func: bound.call(tf.Pos(), strings.ToLower(tf.Name)), schema: schema, Row: catalog.RoutineReturnsRow(cat, r)}
 	}
 	b := rangeBinding{table: &catalog.Table{Name: alias, Columns: cols}, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if c := parsefunc.NewCatalog(cat); c.IsComplex(c.TypeOID(r.ReturnType)) {

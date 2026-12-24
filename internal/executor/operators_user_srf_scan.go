@@ -86,12 +86,12 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 	d := o.rows[o.idx]
 	o.idx++
 	sch := o.Schema()
-	// When the schema has multiple OUT-parameter columns, the datum is a
-	// composite text "(v1,v2,...)" — decompose it into individual column values.
-	if len(sch) > 1 && d.Kind == KindNull {
+	// The datum of a row is a composite text "(v1,v2,...)" — decompose it into
+	// individual column values.
+	if o.plan.Row && d.Kind == KindNull {
 		return asSlot(sch, make(Row, len(sch))), nil
 	}
-	if len(sch) > 1 && d.Kind == KindString {
+	if o.plan.Row && d.Kind == KindString {
 		row, err := functionResultRow(o.ctx, d.StringValue(), sch)
 		if err != nil {
 			return nil, err

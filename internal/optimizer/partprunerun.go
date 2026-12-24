@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -87,7 +88,7 @@ func pruneLevels(cat catalog.Catalog, env partition.Env, root *catalog.Table, cl
 		l := &PruneLevel{desc: describePartitions(cat, t)}
 		sound := partitionsSound(l.desc)
 		if sound {
-			g := newPruneGen(im, env, l.desc, target)
+			g := newPruneGen(im, cat, env, l.desc, target)
 			all := clauses
 			if l.desc.Bounds.DefaultIndex >= 0 {
 				// The default partition is for the keys no other one takes, and
@@ -454,6 +455,43 @@ func removeMembers(so *SetOp, left partitionSet, gone map[Node]bool) (*SetOp, bo
 		some = true
 	}
 	return &cp, some
+}
+
+// PrunedPartitions are the partitions that no node of the plan reads, as initial
+// pruning leaves them out (ExecDoInitialPruning).
+func PrunedPartitions(root Node, env partition.Env) map[uint32]bool {
+	var out map[uint32]bool
+	left := map[Node]bool{} // members that are not read
+	read := map[uint32]bool{}
+	forEachPlanNodeDeep(root, func(n Node) {
+		so, ok := n.(*SetOp)
+		if !ok || so.Prune == nil {
+			return
+		}
+		keep := so.Prune.Initial.Matching(env)
+		if keep == nil {
+			return
+		}
+		for _, m := range AppendMembers(so) {
+			if oid := MemberTable(m); oid != 0 && !keep[oid] {
+				if out == nil {
+					out = map[uint32]bool{}
+				}
+				out[oid] = true
+				forEachPlanNodeDeep(m, func(n Node) { left[n] = true })
+			}
+		}
+	})
+	if out == nil {
+		return nil
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		if t := ScanTable(n); t != nil && !left[n] {
+			read[t.OID] = true
+		}
+	})
+	maps.DeleteFunc(out, func(oid uint32, _ bool) bool { return read[oid] })
+	return out
 }
 
 // memberTable is the partition that a member of an Append scans.

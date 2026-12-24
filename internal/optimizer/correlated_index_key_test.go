@@ -38,15 +38,18 @@ func TestNormalizeColumnIndexKeyAdmitsOuterRefs(t *testing.T) {
 		t.Error("a same-scope column is not a pseudo-constant key")
 	}
 
-	// The probe encodes the key uncast, so an outer key must carry the
-	// column's own type; an int8 outer value against an int4 column stays a
-	// filter.
+	// int4 = int8 is an operator of the index; int4 = numeric casts the column.
 	c := catalog.Column{Name: "k", Type: int4}
 	if !restrictionKeyUsable(nil, c, outer) {
 		t.Error("a same-typed outer key must be usable")
 	}
-	if restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: "int8"}}) {
-		t.Error("a cross-typed outer key must decline")
+	if !restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: "int8"}}) {
+		t.Error("an int8 outer key must be usable")
+	}
+	for _, name := range []string{"numeric", "float8", "mood"} {
+		if restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: name}}) {
+			t.Errorf("an outer key of type %s must decline", name)
+		}
 	}
 }
 

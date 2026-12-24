@@ -64,7 +64,7 @@ func assignedVirtual(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, erro
 	e, err := VirtualColumnExpr(cat, tbl, i)
 	if col := &tbl.Columns[i]; err == nil && len(col.Type.Args) > 0 {
 		target := strings.ToLower(col.Type.Name)
-		c := &CastExpr{Operand: e, TargetType: target, SourceType: target, Typmod: encodeTypmod(target, col.Type.Args), Column: col}
+		c := &CastExpr{Operand: e, TargetType: target, SourceType: target, Typmod: encodeTypmod(target, col.Type.Args), Assigned: col}
 		if col.Type.IsArray {
 			c.TargetType, c.SourceType = target+"[]", target+"[]"
 		}

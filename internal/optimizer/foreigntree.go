@@ -75,6 +75,21 @@ func (t *ModifyTree) Locked(child Node) *LockRows {
 	return &lr
 }
 
+// Result is the projection of child, the plan of the statement, if PostgreSQL has a
+// Result for it above the Append of an inheritance tree, which is first.
+func (t *ModifyTree) Result(child Node) (proj *Project, first Node) {
+	lr := t.Locked(child)
+	if proj, first = lr.Projection(); proj == nil || !lr.NeedsResult(first, lr.PlanTargets(proj, nil)) {
+		return nil, nil
+	}
+	return proj, first
+}
+
+// Changes says that c is a column of one of the tables to change.
+func (t *ModifyTree) Changes(c RelOutput) bool {
+	return slices.ContainsFunc(t.List, func(m ModifyMember) bool { return c == leafOutput(m.Scan, c.Column) })
+}
+
 // Root is the target.
 func (t *ModifyTree) Root() *catalog.Table { return t.root }
 

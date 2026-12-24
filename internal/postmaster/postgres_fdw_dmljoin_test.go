@@ -85,10 +85,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`\plan UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
 		`UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
 	},
-	"a NULL parameter is not made a constant": {
-		`\plan EXECUTE up(NULL, 'q')`,
-		`EXECUTE up(NULL, 'q')`,
-	},
 	"another plan or way to write it, of local tables too": {
 		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL`,
 		`\plan UPDATE t1 SET a = (SELECT max(a) FROM loc) FROM t2 WHERE t1.id = t2.id AND t2.a = (SELECT min(a) FROM loc) RETURNING t1.id, t1.a, t2.a`,

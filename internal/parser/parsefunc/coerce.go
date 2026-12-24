@@ -129,6 +129,58 @@ func (c *Catalog) FindCoercionPathway(target, source uint32, cc CoercionContext)
 	return PathNone, 0
 }
 
+// HasUserCasts reports whether the database has a cast made with CREATE CAST.
+func (c *Catalog) HasUserCasts() bool { return len(c.userCasts) > 0 }
+
+// UserCastPathway is FindCoercionPathway where a cast made with CREATE CAST decides,
+// for the elements if both types are arrays; user is false elsewhere.
+func (c *Catalog) UserCastPathway(target, source uint32, cc CoercionContext) (path CoercionPath, fn uint32, user bool) {
+	if len(c.userCasts) == 0 {
+		return PathNone, 0, false
+	}
+	source, target = c.GetBaseType(source), c.GetBaseType(target)
+	if source == target {
+		return PathNone, 0, false
+	}
+	if _, ok := c.cast(source, target); ok {
+		if _, builtin := c.casts[[2]uint32{source, target}]; builtin {
+			return PathNone, 0, false
+		}
+		path, fn = c.FindCoercionPathway(target, source, cc)
+		return path, fn, path != PathNone
+	}
+	if te, se := c.GetElementType(target), c.GetElementType(source); te != 0 && se != 0 && target != OIDVectorOID && target != Int2VectorOID {
+		if p, _, ok := c.UserCastPathway(te, se, cc); ok && p != PathNone {
+			return PathArrayCoerce, 0, true
+		}
+	}
+	return PathNone, 0, false
+}
+
+// HasImplicitUserCast reports whether an implicit cast made with CREATE CAST starts at t.
+func (c *Catalog) HasImplicitUserCast(t uint32) bool {
+	return c.userCastFrom(t, func(ctx byte) bool { return ctx == 'i' })
+}
+
+// HasUserCastFrom reports whether a cast made with CREATE CAST starts at t.
+func (c *Catalog) HasUserCastFrom(t uint32) bool {
+	return c.userCastFrom(t, func(byte) bool { return true })
+}
+
+func (c *Catalog) userCastFrom(t uint32, in func(context byte) bool) bool {
+	if len(c.userCasts) == 0 {
+		return false
+	}
+	t = c.GetBaseType(t)
+	elem := c.GetElementType(t) // an array is converted by the cast of its elements
+	for k, ci := range c.userCasts {
+		if (k[0] == t || k[0] == elem) && in(ci.context) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Catalog) FindTypmodCoercionFunction(oid uint32) (CoercionPath, uint32) {
 	path := PathFunc
 	if t := c.Type(oid); t != nil && t.Subscript == 'a' {
@@ -222,9 +274,8 @@ type polyTypes struct {
 
 // resolvePolymorphic is the analysis check_generic_type_consistency and
 // enforce_generic_type_consistency share. strict adds the checks only the
-// latter makes. Pseudo-typed actual arguments, which only catalogs have, fail.
-// Its errors have a text only if strict. allowPoly is allow_poly: the actual types
-// may be polymorphic, for the functions of an aggregate.
+// latter makes. Its errors have a text only if strict. allowPoly is allow_poly: the
+// actual types may be polymorphic, for the functions of an aggregate.
 func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict, allowPoly bool) (polyTypes, *Error) {
 	var p polyTypes
 	var none polyTypes
@@ -232,6 +283,7 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	cNonarray := false
 	var cRangeElem uint32
 	var common []uint32
+	family1 := 0
 	if strict {
 		nonarray, enum = rettype == AnyNonArrayOID, rettype == AnyEnumOID
 		cNonarray = rettype == AnyCompatibleNonArrayOID
@@ -295,17 +347,19 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 		case AnyCompatibleMultirangeOID:
 			wantCMulti = true
 		}
-		if a == UnknownOID {
-			if isPolymorphicFamily1(d) {
-				p.unknown = true
-			}
-			continue
+		if isPolymorphicFamily1(d) {
+			family1++
 		}
 		if allowPoly && a == d {
 			continue // no new information
 		}
-		if IsPolymorphic(a) && !allowPoly {
-			return none, bad("could not determine polymorphic type because input has type %s", a)
+		// Only columns of the statistics catalogs are of type anyarray. Another such
+		// type is that of a NULL which is the default of a parameter.
+		if a == UnknownOID || !allowPoly && IsPolymorphic(a) && a != AnyArrayOID {
+			if isPolymorphicFamily1(d) {
+				p.unknown = true
+			}
+			continue
 		}
 		var err *Error
 		switch d {
@@ -347,6 +401,12 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	}
 	if p.array != 0 {
 		e := c.GetElementType(p.array)
+		if p.array == AnyArrayOID {
+			if strict && (family1 != 1 || rettype != AnyArrayOID && isPolymorphicFamily1(rettype)) {
+				return none, bad(`cannot determine element type of "anyarray" argument`)
+			}
+			e = AnyElementOID
+		}
 		if e == 0 {
 			return none, bad("argument declared anyarray is not an array but type %s", p.array)
 		}
@@ -532,3 +592,15 @@ func (c *Catalog) enforceGenericTypeConsistency(actual, declared []uint32, retty
 	}
 	return concrete(rettype), err
 }
+
+// immutableIO lists the types whose input and output functions are both
+// immutable and that input accepts.
+var immutableIO = map[uint32]bool{
+	BoolOID: true, ByteaOID: true, CharOID: true, NameOID: true, Int8OID: true, Int2OID: true, Int4OID: true, TextOID: true,
+	OIDOID: true, JSONOID: true, Float4OID: true, Float8OID: true, BpcharOID: true, VarcharOID: true, BitOID: true,
+	VarbitOID: true, NumericOID: true, 829: true, 2950: true, JSONBOID: true,
+}
+
+// ImmutableIO reports whether a cast through the text of this type may be computed
+// while planning.
+func ImmutableIO(oid uint32) bool { return immutableIO[oid] }

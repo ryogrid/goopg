@@ -37,6 +37,9 @@ import (
 // query. The qualification itself — which relation a column came from — is
 // what this table is for and is unaffected.
 type explainNames struct {
+	// planID has the numbers of the plans of sublinks, if they are known.
+	planID map[optimizer.Node]int
+
 	// bySource maps statement-unique RTID → printed name. Entry 0 is never
 	// populated: RTID 0 means "no identity assigned" (scan kinds whose
 	// stamping lands in a later cut, nodes built outside a threaded
@@ -141,6 +144,11 @@ func newExplainNames(n optimizer.Node) *explainNames {
 // newExplainNamesSized is newExplainNames given the statement's range-table
 // size from the planner (optimizer.Explain.RtableSize), 0 when unknown.
 func newExplainNamesSized(n optimizer.Node, rtableSize int, verbose bool) *explainNames {
+	return newExplainNamesOf(n, rtableSize, verbose, nil)
+}
+
+// newExplainNamesOf also has the numbers of the sublinks' plans.
+func newExplainNamesOf(n optimizer.Node, rtableSize int, verbose bool, planID map[optimizer.Node]int) *explainNames {
 	nm := &explainNames{
 		rtableSize: rtableSize,
 		verbose:    verbose,
@@ -152,6 +160,7 @@ func newExplainNamesSized(n optimizer.Node, rtableSize int, verbose bool) *expla
 		nodeLabels: map[string]string{},
 		parent:     map[string]optimizer.Node{},
 		scopes:     map[string]map[int16]int32{},
+		planID:     planID,
 	}
 	nm.collect(n)
 	return nm
@@ -322,7 +331,7 @@ func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName stri
 	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
-			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
+			if rel := nm.bySource[rtid]; rel != "" && (nm.cols[rtid][colName] || colName == "tableoid") {
 				return rtid, true
 			}
 		}
@@ -469,8 +478,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		src  int16
 		base string
 		node optimizer.Node
+		plan int // the number of the sublink's plan that it is in
 	}
 	var found []entry
+	plan := 0
 	// M0146-0109: multi-row VALUES nodes, in walk order, for their
 	// `"*VALUES*"` label numbering.
 	var valuesNodes []optimizer.Node
@@ -572,7 +583,17 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// bySrc pass below keeps the outer name on a per-level
 		// SourceTableIdx collision for exactly that reason.
 		for _, sp := range optimizer.NodeSubplans(node) {
+			outer, first := plan, len(found)
+			if id := nm.planID[sp]; id > 0 {
+				plan = id
+			}
 			walk(sp)
+			for i := first; i < len(found); i++ {
+				if found[i].plan == 0 {
+					found[i].plan = plan
+				}
+			}
+			plan = outer
 		}
 	}
 	walk(n)
@@ -592,6 +613,19 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		}
 	}
 	sort.SliceStable(found, func(i, j int) bool { return found[i].rtid < found[j].rtid })
+	// set_plan_references goes through the sublinks' plans by their numbers, which
+	// is not the order in which their relations were found.
+	var at []int
+	var inPlans []entry
+	for i, e := range found {
+		if e.plan > 0 {
+			at, inPlans = append(at, i), append(inPlans, e)
+		}
+	}
+	sort.SliceStable(inPlans, func(i, j int) bool { return inPlans[i].plan < inPlans[j].plan })
+	for i, e := range inPlans {
+		found[at[i]] = e
+	}
 	for _, e := range found {
 		nm.register(e.rtid, e.base, e.node)
 	}

@@ -45,8 +45,16 @@ type RelPermission struct {
 type planPermissions struct {
 	perms   *[]RelPermission
 	schemas *[]parser.ObjectName
+	// private says that the plan has values that hold for its session only.
+	private bool
+	// serial says that no part of the plan may run in a parallel worker.
+	serial bool
 }
 
+func (p *planPermissions) setSerial()                       { p.serial = true }
+func (p *planPermissions) isSerial() bool                   { return p.serial }
+func (p *planPermissions) setPrivate()                      { p.private = true }
+func (p *planPermissions) isPrivate() bool                  { return p.private }
 func (p *planPermissions) relPermissions() *[]RelPermission { return p.perms }
 func (p *planPermissions) schemaRefs() []parser.ObjectName {
 	if p.schemas == nil {
@@ -59,6 +67,10 @@ func (p *planPermissions) setRelPermissions(l *[]RelPermission, schemas []parser
 }
 
 type permissionHolder interface {
+	setPrivate()
+	isPrivate() bool
+	setSerial()
+	isSerial() bool
 	relPermissions() *[]RelPermission
 	schemaRefs() []parser.ObjectName
 	setRelPermissions(*[]RelPermission, []parser.ObjectName)
@@ -95,6 +107,12 @@ func findPermissions(n Node) permissionHolder {
 		}
 	}
 	return nil
+}
+
+// PlanIsPrivate reports whether no other session may use the plan n.
+func PlanIsPrivate(n Node) bool {
+	h, ok := n.(permissionHolder)
+	return ok && h.isPrivate()
 }
 
 // stampPermissions hangs perms on the top of a finished plan. A top that cannot
@@ -158,6 +176,24 @@ func checkSchemaUsage(refs []parser.ObjectName, cat catalog.Catalog) error {
 		}
 	}
 	return nil
+}
+
+// checkConstant is checkSchemaUsage for a literal without a type that becomes a value
+// of the type typ, unless it was one already when a view or a default was made.
+func checkConstant(cat catalog.Catalog, e Expr, typ string) error {
+	lit, ok := e.(*StringConst)
+	if !ok || !strings.HasPrefix(typ, "reg") {
+		return nil
+	}
+	sp := searchPathOf(cat)
+	if sp != nil && sp.Resolved {
+		return nil
+	}
+	refs := parser.ConstantSchemaRefs(typ, lit.Value, lit.pos)
+	if st := planStateOf(cat); st != nil && !st.inView {
+		st.schemas = append(st.schemas, refs...)
+	}
+	return checkSchemaUsage(refs, cat)
 }
 
 // ignoreSchemaUsage is for the body of a view: its names were looked up when
@@ -765,13 +801,13 @@ func (r *permRel) constraint(name string, cat catalog.Catalog) {
 
 func (c *permCollector) assign(set []parser.UpdateAssign, t *permRel, sc *permScope) {
 	for _, a := range set {
-		for _, n := range append([]string{a.Column}, a.Columns...) {
-			if i := slices.IndexFunc(t.cols, func(s string) bool { return n != "" && s == n }); i >= 0 {
+		for _, to := range a.Targets() {
+			if i := slices.IndexFunc(t.cols, func(s string) bool { return s == to.Column }); i >= 0 {
 				t.perm.Updated = append(t.perm.Updated, i)
 			}
+			c.walk(to.Path, sc)
 		}
 		c.walk(a.Expr, sc)
-		c.walk(a.Subscript, sc)
 	}
 }
 
@@ -837,6 +873,7 @@ func (c *permCollector) merge(s *parser.MergeStmt, parent *permScope) *permOutpu
 		c.walk(w.Condition, &in)
 		c.assign(w.UpdateAssigns, t, &in)
 		c.walk(w.InsertValues, &in)
+		c.walk(w.InsertColumnPaths, &in)
 		if w.Action == parser.MergeActionInsert && len(w.InsertValues) > 0 && t.perm.Table != nil {
 			t.perm.Inserted = append(t.perm.Inserted, c.targetColumns(t.perm.Table, w.InsertColumns, len(w.InsertValues))...)
 		}

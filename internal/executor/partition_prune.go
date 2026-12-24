@@ -33,6 +33,8 @@ func pruneEnv(im *catalog.InMemory, s optimizer.PlannerSettings) partition.Env {
 			v = s.DateStyle
 		case "timezone_abbreviations":
 			v = s.TimezoneAbbreviations
+		case "intervalstyle":
+			v = s.IntervalStyle
 		}
 		return v, v != ""
 	}
@@ -45,6 +47,15 @@ func partitionPruningOn(ctx *Context) bool {
 	}
 	v, ok := ctx.GetSetting("enable_partition_pruning")
 	return !ok || !strings.EqualFold(v, "off")
+}
+
+// prunedPartitions are the partitions that the plan n does not read with the values
+// ctx has. They need no lock.
+func prunedPartitions(ctx *Context, n optimizer.Node) map[uint32]bool {
+	if n == nil || !partitionPruningOn(ctx) {
+		return nil
+	}
+	return optimizer.PrunedPartitions(n, ctx)
 }
 
 // recoverPrune turns a panic of the evaluator into an error: the clause is then

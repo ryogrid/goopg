@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -10,8 +11,9 @@ import (
 // (select_active_windows, planner.c): the SortGroupClause fields
 // common_prefix_cmp compares.
 type windowSortItem struct {
-	ref        int  // tleSortGroupRef
-	desc       bool // sortop: the `>` operator of a type outranks its `<`
+	ref        int    // tleSortGroupRef
+	op         string // sortop of ORDER BY ... USING, which outranks the built-in ones
+	desc       bool   // sortop: the `>` operator of a type outranks its `<`
 	nullsFirst bool
 }
 
@@ -97,7 +99,7 @@ func orderWindowDefsLikePG(s *parser.SelectStmt, defs []*parser.WindowDef) []int
 		for _, o := range w.OrderBy {
 			r := refs[parserExprKey(o.Expr)]
 			if _, dup := orderOf[r]; !dup {
-				orderOf[r] = windowSortItem{ref: r, desc: o.Desc, nullsFirst: sortByNullsFirst(o)}
+				orderOf[r] = windowSortItem{ref: r, op: ownSortOperator(o), desc: o.Desc, nullsFirst: sortByNullsFirst(o)}
 			}
 		}
 		for _, p := range w.PartitionBy {
@@ -111,7 +113,7 @@ func orderWindowDefsLikePG(s *parser.SelectStmt, defs []*parser.WindowDef) []int
 			}
 		}
 		for _, o := range w.OrderBy {
-			it := windowSortItem{ref: refs[parserExprKey(o.Expr)], desc: o.Desc, nullsFirst: sortByNullsFirst(o)}
+			it := windowSortItem{ref: refs[parserExprKey(o.Expr)], op: ownSortOperator(o), desc: o.Desc, nullsFirst: sortByNullsFirst(o)}
 			if !seen[it] {
 				seen[it] = true
 				items = append(items, it)
@@ -129,6 +131,14 @@ func orderWindowDefsLikePG(s *parser.SelectStmt, defs []*parser.WindowDef) []int
 	return perm
 }
 
+// ownSortOperator is the operator of USING unless it is a spelling of ASC or DESC.
+func ownSortOperator(o parser.SortBy) string {
+	if o.UsingOp == "<" || o.UsingOp == ">" {
+		return ""
+	}
+	return o.UsingOp
+}
+
 // commonPrefixCmp is planner.c's common_prefix_cmp.
 func commonPrefixCmp(a, b []windowSortItem) int {
 	for i := 0; i < len(a) && i < len(b); i++ {
@@ -138,6 +148,8 @@ func commonPrefixCmp(a, b []windowSortItem) int {
 			return -1
 		case x.ref < y.ref:
 			return 1
+		case x.op != y.op:
+			return strings.Compare(y.op, x.op)
 		case x.desc && !y.desc:
 			return -1
 		case !x.desc && y.desc:

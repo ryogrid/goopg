@@ -584,3 +584,46 @@ NOT (t ~ 'a')
 (c1 = 1) IS NULL
 c1 = 1 AND f_local(c1) = 1
 c1 = 1 OR f_local(c1) = 1
+# constants of reg* types: sent if the server has the object
+o = 'pg_class'::regclass
+o = 'pg_catalog.pg_class'::regclass::oid
+o = 1259::regclass
+o = 0::regclass
+o = 'int4'::regtype
+o = 'pg_typeof'::regproc
+o = '=(int,int)'::regoperator
+o = '"C"'::regcollation
+o = ANY ('{1259,1}'::oid[])
+rc = 1259::oid
+rc = '1259'
+rc > 'pg_class'::regclass
+f_regclass_ext('pg_class', c1)
+f_regclass_ext('ft', c1)
+f_regclass_ext('1259', c1)
+f_regclass_ext('-', c1)
+f_regclass_ext('4000000000', c1)
+f_regtype_ext('int4', c1)
+f_regtype_ext('user_enum', c1)
+f_regtype_ext('character varying', c1)
+f_regtype_ext('int4[]', c1)
+f_regprocedure_ext('f_ext(int)', c1)
+f_regprocedure_ext('f_local(int)', c1)
+f_regprocedure_ext('s2.f_ext(bigint)', c1)
+f_regprocedure_ext('abs(int)', c1)
+f_regproc_ext('pg_typeof', c1)
+f_regproc_ext('f_text_ext', c1)
+f_regoperator_ext('=(int,int)', c1)
+f_regoperator_ext('===(int,int)', c1)
+f_regoperator_ext('====(int,int)', c1)
+f_regoper_ext('===', c1)
+f_regoper_ext('!~~*', c1)
+f_regnamespace_ext('pg_catalog', c1)
+f_regnamespace_ext('s2', c1)
+f_regconfig_ext('english', c1)
+f_regdictionary_ext('simple', c1)
+f_regrole_ext('postgres', c1)
+f_regcollation_ext('"C"', c1)
+f_regclass_ext(1259, c1)
+f_regclass_ext('pg_class'::regclass::oid, c1)
+f_regclass_ext(o, c1)
+f_regclass_ext(NULL, c1)

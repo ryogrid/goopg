@@ -807,7 +807,11 @@ func IntervalInfinitySentinel(body string) (months, days int32, micros int64, is
 // SQLStandardIntervalBody is the body that DecodeInterval reads in IntervalStyle
 // sql_standard: a sign before the first field holds for all fields when no other
 // field has one.
-func SQLStandardIntervalBody(body string) string {
+func SQLStandardIntervalBody(body string) string { return PinIntervalBody(body, true) }
+
+// PinIntervalBody returns a body that is read in every IntervalStyle as body is in
+// sql_standard or in the others.
+func PinIntervalBody(body string, sqlStandard bool) string {
 	fields := strings.Fields(body)
 	if len(fields) < 2 || fields[0][0] != '-' {
 		return body
@@ -817,10 +821,14 @@ func SQLStandardIntervalBody(body string) string {
 			return body
 		}
 	}
+	sign := "+"
+	if sqlStandard {
+		sign = "-"
+	}
 	changed := false
 	for i, f := range fields[1:] {
 		if c := f[0]; c >= '0' && c <= '9' || c == '.' {
-			fields[i+1] = "-" + f
+			fields[i+1] = sign + f
 			changed = true
 		}
 	}

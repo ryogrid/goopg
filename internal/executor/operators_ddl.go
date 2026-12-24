@@ -102,9 +102,9 @@ func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
 	// connection, so e.g. `CREATE VIEW v AS SELECT * FROM base` failed to
 	// resolve `base` once it lived under a non-default dbOid. M0122-0007
 	// slice 4d-ii-part-2b item 3 (design 0122-0018).
-	if ctx.CurrentDatabaseOid != 0 {
+	if ctx.CurrentDatabaseOid != 0 || ctx.GetSetting != nil {
 		wrapped := catalog.WithSearchPath(ctx.Catalog, nil)
-		wrapped.DBOid = ctx.CurrentDatabaseOid
+		wrapped.DBOid, wrapped.Settings = ctx.CurrentDatabaseOid, ctx.GetSetting
 		return wrapped
 	}
 	return ctx.Catalog
@@ -13993,7 +13993,7 @@ func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer
 	}
 	pred, err := optimizer.ResolveExprOver(where, storedPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""})
 	if pe, ok := err.(*optimizer.PlanError); ok {
-		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return pred, err
 }
@@ -15471,6 +15471,15 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 	return formatInetAddr(family, addr, bits, isCidr), nil
 }
 
+// inetToCidr is inet_to_cidr: the bits right of the mask become zero.
+func inetToCidr(s string) (Datum, error) {
+	family, addr, bits, err := parseInetKeyText(s, false)
+	if err != nil {
+		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: %q", s)}
+	}
+	return NewStringDatum(formatInetAddr(family, maskInetAddr(addr, bits), bits, true)), nil
+}
+
 // formatInetAddr renders an (family, address, bits) triple in PG's canonical
 // inet/cidr text form — pg_inet_net_ntop (postgres/src/port/inet_net_ntop.c)
 // plus network_out's "for CIDR, add /n if not present" step (network.c:
@@ -16877,6 +16886,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
 	}
+	if err := checkParameterDefaults(s.Args, false); err != nil {
+		return err
+	}
 	argTypes := make([]catalog.Type, len(s.Args))
 	argNames := make([]string, len(s.Args))
 	argModes := make([]string, len(s.Args))
@@ -17684,26 +17696,10 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	argDefaults := make([]string, len(s.Args))
 	argTypeSchemas := make([]string, len(s.Args))
 	argTypeOIDs := make([]uint32, len(s.Args))
-	// Validate: VARIADIC must be last; OUT can't follow default IN.
-	variadicSeen := false
-	defaultSeen := false
+	if err := checkParameterDefaults(s.Args, true); err != nil {
+		return err
+	}
 	for i, a := range s.Args {
-		if variadicSeen {
-			return &ExecError{Code: "42P13", Pos: s.Pos(),
-				Message: "VARIADIC parameter must be the last parameter"}
-		}
-		if a.Mode == parser.FuncArgVariadic {
-			variadicSeen = true
-		}
-		if a.Mode == parser.FuncArgOut || a.Mode == parser.FuncArgInout {
-			if defaultSeen {
-				return &ExecError{Code: "42P13", Pos: s.Pos(),
-					Message: "procedure OUT parameters cannot appear after one with a default value"}
-			}
-		}
-		if a.Default != nil && (a.Mode == parser.FuncArgIn || a.Mode == 0) {
-			defaultSeen = true
-		}
 		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
@@ -20670,6 +20666,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+				if err := viewsKeepCast(o.ctx, im, c); err != nil {
+					return err
+				}
 				return dropCast(o.ctx, im, c)
 			}
 		}

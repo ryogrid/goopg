@@ -1,0 +1,27 @@
+-- Transactions, ranges, INOUT, arrays and changed functions of casts.
+create type en as enum ('a','b','c');
+create function f1(en) returns int language sql immutable as $$ select 1 $$;
+create function f2(en) returns int language sql immutable as $$ select 2 $$;
+create function f3(en) returns text language plpgsql volatile as $$ begin return 'v'; end $$;
+create cast (en as int) with function f1(en) as implicit;
+create table t(e en); insert into t values ('a');
+select e::int from t;
+drop cast (en as int);
+create cast (en as int) with function f2(en) as implicit;
+create or replace function f2(en) returns int language sql immutable as $$ select 22 $$;
+begin; drop cast (en as int); select e::int from t; rollback; select e::int from t;
+begin; create cast (en as text) with function f3(en); select e::text from t; rollback; select e::text from t;
+create type s as (a en, b int); create type s2 as (a int, b text);
+select row('a'::en, 1)::s2;
+select (row('a'::en, 1)::s2).a + 1;
+create type rr as range (subtype = int); create type rr2 as range (subtype = int);
+create cast (rr as rr2) without function;
+create cast (rr2 as rr) with inout as implicit;
+select '[1,5)'::rr::rr2, '[1,5)'::rr2::rr; 
+create function lo(rr) returns int language sql as $$ select lower($1) $$;
+select lo('[3,5)'::rr2);
+select 'a'::en between 1 and 30, 'a'::en + 1.5, 'a'::en::float8;
+select array['a','b']::en[] || 5;
+select x::int from unnest(array['a','b']::en[]) x;
+with recursive r(n) as (select 1 union all select n + 1 from r where n < 'a'::en::int / 10) select * from r;
+select 'a'::en = 22 as c1, 22 = 'a'::en as c2, 'a'::en = 'a' as c3;

@@ -61,7 +61,7 @@ func (s *exprTreeSlab) textOutputNode(child int32, o *textOutput) int32 {
 // castOutput is the function that a cast to text without a length calls, if its
 // result depends on the type and not on the value: evalCastValue does the rest.
 func castOutput(ctx *Context, x *optimizer.CastExpr) *textOutput {
-	if x.TargetType != "text" || x.Typmod != 0 || x.SourceType == "" || strings.HasSuffix(x.SourceType, "[]") {
+	if x.TargetType != "text" || x.Assigned != nil || x.Typmod != 0 || x.SourceType == "" || strings.HasSuffix(x.SourceType, "[]") {
 		return nil
 	}
 	if x.Operand != nil && optimizer.ExprType(x.Operand).IsArray { // SourceType is its element's

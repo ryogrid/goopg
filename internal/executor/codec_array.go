@@ -24,7 +24,7 @@ import (
 // PG-faithful. The blob round-trips back to the same "{1,2,3}" text on read.
 // M0118-0002 (predicate-gin enabler, design 0118-0138).
 //
-// Layout of a 1-D, no-NULL ArrayType (the only shape goopg writes today):
+// Layout of a 1-D, no-NULL ArrayType (n dimensions have n dims, then n lbounds):
 //
 //	[0:4]   varlena header   = total_size << 2   (uncompressed, LE)
 //	[4:8]   ndim             = 1
@@ -68,14 +68,25 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 		// still round-trips (the executor never type-checks element contents).
 		oid, align, varlena = 25, 4, true
 	}
-	parsed := parseTextArrayElemsDelim(d.StringValue(), array.ElemDelim(t.Name))
-	elems := make([]string, len(parsed))
-	isNull := make([]bool, len(parsed))
-	for i, pe := range parsed {
-		elems[i] = pe.Text
-		// ReadArrayStr: only the unquoted, unescaped token NULL (any case)
-		// is a NULL element; "NULL" quoted is the four-letter string.
-		isNull[i] = !pe.Quoted && strings.EqualFold(pe.Text, "NULL")
+	dims, lower := []int(nil), []int{1}
+	var elems []string
+	var isNull []bool
+	if text := d.StringValue(); arrayTextIsMultiDim(text) {
+		v, perr := array.Parse(text, array.ElemDelim(t.Name))
+		if perr != nil {
+			return nil, arrayInputError(perr, pos)
+		}
+		dims, lower = v.Dims, v.Lower
+		for _, e := range v.Elems {
+			elems, isNull = append(elems, e.Text), append(isNull, e.Null)
+		}
+	} else {
+		for _, pe := range parseTextArrayElemsDelim(text, array.ElemDelim(t.Name)) {
+			// ReadArrayStr: only the unquoted, unescaped token NULL (any case)
+			// is a NULL element; "NULL" quoted is the four-letter string.
+			elems, isNull = append(elems, pe.Text), append(isNull, !pe.Quoted && strings.EqualFold(pe.Text, "NULL"))
+		}
+		dims = []int{len(elems)}
 	}
 	if len(elems) == 0 {
 		return emptyArrayTypeBytes(oid), nil
@@ -139,22 +150,25 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	if pad := alignPad(len(body), align); pad > 0 {
 		body = append(body, make([]byte, pad)...)
 	}
-	dataStart := arrayHeaderSize
+	header := arrayHeaderSize + 8*(len(dims)-1)
+	dataStart := header
 	dataOffset := 0
 	if hasNulls {
-		dataStart = arrayHeaderSize + len(bitmap)
+		dataStart = header + len(bitmap)
 		dataStart += alignPad(dataStart, 8) // MAXALIGN
 		dataOffset = dataStart
 	}
 	total := dataStart + len(body)
 	buf := make([]byte, total)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(total)<<2)
-	binary.LittleEndian.PutUint32(buf[4:8], 1)                    // ndim
-	binary.LittleEndian.PutUint32(buf[8:12], uint32(dataOffset))  // dataoffset (0 = no nulls)
-	binary.LittleEndian.PutUint32(buf[12:16], oid)                // elemtype
-	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(elems))) // dims[0]
-	binary.LittleEndian.PutUint32(buf[20:24], 1)                  // lbound[0]
-	copy(buf[arrayHeaderSize:], bitmap)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(dims)))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(dataOffset)) // 0 = no nulls
+	binary.LittleEndian.PutUint32(buf[12:16], oid)               // elemtype
+	for i := range dims {
+		binary.LittleEndian.PutUint32(buf[16+4*i:], uint32(int32(dims[i])))
+		binary.LittleEndian.PutUint32(buf[16+4*(len(dims)+i):], uint32(int32(lower[i])))
+	}
+	copy(buf[header:], bitmap)
 	copy(buf[dataStart:], body)
 	return buf, nil
 }
@@ -189,49 +203,29 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 	return e, nil
 }
 
-// coerceArrayTextTypmod applies an array column's element typmod to a
-// one-dimensional array literal before the row is stored, so the row a
-// RETURNING clause or a trigger sees already holds the rounded / padded
-// elements, as it does in PG (the input function ran with the typmod). It
-// reports ok=false for a value it leaves to the codec: a nested or
-// bounds-decorated literal, or a column without a typmod. The codec applies
-// the same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
+// coerceArrayTextTypmod applies an array column's element typmod to an array literal
+// before the row is stored, so the row a RETURNING clause or a trigger sees already
+// holds the rounded / padded elements, as it does in PG (the input function ran with the
+// typmod). It reports ok=false for a value it leaves to the codec, which applies the
+// same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
 func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
 	if len(t.Args) == 0 {
 		return "", false, nil
 	}
-	body := strings.TrimSpace(text)
-	if !strings.HasPrefix(body, "{") || !strings.HasSuffix(body, "}") {
+	delim := array.ElemDelim(t.Name)
+	v, perr := array.Parse(text, delim)
+	if perr != nil {
 		return "", false, nil
 	}
-	inQuote, escaped := false, false
-	for _, c := range body[1:] {
-		switch {
-		case escaped:
-			escaped = false
-		case c == '\\':
-			escaped = true
-		case c == '"':
-			inQuote = !inQuote
-		case c == '{' && !inQuote:
-			return "", false, nil // nested: more than one dimension
+	for i := range v.Elems {
+		if e := &v.Elems[i]; !e.Null {
+			var err error
+			if e.Text, err = applyArrayElemTypmod(t, e.Text); err != nil {
+				return "", false, err
+			}
 		}
 	}
-	parsed := parseTextArrayElemsDelim(body, array.ElemDelim(t.Name))
-	elems := make([]string, len(parsed))
-	nulls := make([]bool, len(parsed))
-	for i, pe := range parsed {
-		nulls[i] = !pe.Quoted && strings.EqualFold(pe.Text, "NULL")
-		if nulls[i] {
-			continue
-		}
-		e, err := applyArrayElemTypmod(t, pe.Text)
-		if err != nil {
-			return "", false, err
-		}
-		elems[i] = e
-	}
-	return formatTextArrayWithNulls(elems, nulls), true, nil
+	return v.Text(delim), true, nil
 }
 
 func alignPad(off, align int) int {
@@ -497,3 +491,8 @@ func decodeArrayValuePGStyled(t catalog.Type, data []byte, st array.OutputStyle)
 // quoted when empty, equal to the literal NULL, or containing a character that
 // would otherwise be ambiguous ({ } , " \ or whitespace).
 func quoteArrayTextElem(s string) string { return array.QuoteTextElem(s) }
+
+// arrayInputError is an error of array_in at pos.
+func arrayInputError(e *array.InputError, pos int) error {
+	return &ExecError{Code: e.Code, Pos: pos, Message: e.Message, Detail: e.Detail}
+}

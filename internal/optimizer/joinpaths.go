@@ -118,34 +118,7 @@ func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo, hash bool) (
 // not mergejoinable.
 func unusableKey(e Expr, hash bool) bool {
 	eq, ok := e.(*BinaryOp)
-	return ok && (hash && eq.NoHash || !hash && eq.NoMerge || recordEquality(eq) && !(hash && recordTextIsKey(eq)))
-}
-
-// recordEquality reports a comparison of whole rows. PostgreSQL merges and
-// hashes them; goopg would compare the text of a row, see recordTextIsKey.
-func recordEquality(eq *BinaryOp) bool {
-	l, lok := eq.Left.(*RowExpr)
-	r, rok := eq.Right.(*RowExpr)
-	return lok && l.Whole || rok && r.Whole
-}
-
-// recordTextIsKey says that equal rows have the same text, as a hash key needs
-// it: 1.0 and 1.00 do not.
-func recordTextIsKey(eq *BinaryOp) bool {
-	for _, side := range []Expr{eq.Left, eq.Right} {
-		row, ok := side.(*RowExpr)
-		if !ok {
-			return false
-		}
-		for _, t := range row.Types {
-			switch commonTypeCanonical(t.Name) {
-			case "bool", "int2", "int4", "int8", "oid", "text", "varchar", "name", "date", "timestamp", "timestamptz", "uuid", "bytea":
-			default:
-				return false
-			}
-		}
-	}
-	return true
+	return ok && (hash && eq.NoHash || !hash && eq.NoMerge || eq.Op == parser.OpEq && unhashableRecords(eq.Left, eq.Right))
 }
 
 // fullJoinByLoop says that a FULL JOIN runs as a nested loop: a condition is an
@@ -153,8 +126,8 @@ func recordTextIsKey(eq *BinaryOp) bool {
 // operator family, which goopg cannot.
 func fullJoinByLoop(jt parser.JoinType, clauses []*restrictInfo) bool {
 	return jt == parser.JoinFull && slices.ContainsFunc(clauses, func(ri *restrictInfo) bool {
-		if eq, ok := ri.clause.(*BinaryOp); ok && !ri.pushedDown && eq.Op == parser.OpEq && recordEquality(eq) {
-			return !recordTextIsKey(eq)
+		if eq, ok := ri.clause.(*BinaryOp); ok && !ri.pushedDown && eq.Op == parser.OpEq && unhashableRecords(eq.Left, eq.Right) {
+			return true
 		}
 		x, ok := ri.clause.(*FuncCall)
 		return ok && !ri.pushedDown && joinableCall(x)

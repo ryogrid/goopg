@@ -41,6 +41,23 @@ var (
 	dateWords = regexp.MustCompile(`(?i)now|today|tomorrow|yesterday|epoch|allballs`)
 )
 
+// value is input, and the OID that a value of a reg* type is.
+func (r *resolver) value(typ uint32, typmod int32, s string) (text string, object uint32) {
+	if !r.isReg(typ) {
+		return r.input(typ, typmod, s), 0
+	}
+	oid, text, err := executor.RegConst(r.c.cat, r.s.Settings, r.c.Type(typ).Name, s)
+	if err != nil {
+		parsefunc.Fail(err.Error())
+	}
+	return text, oid
+}
+
+func (r *resolver) isReg(typ uint32) bool {
+	t := r.c.Type(typ)
+	return t != nil && typ < catalog.FirstNormalObjectId && executor.IsRegIdentifierTypeName(t.Name)
+}
+
 // input reads a literal of a built-in base type, enum or array and returns its
 // canonical text. typmod is only given for interval.
 func (r *resolver) input(typ uint32, typmod int32, s string) string {
@@ -83,6 +100,9 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 				return strconv.FormatInt(n, 10)
 			}
 		}
+		return r.eval(literalSQL(s)+"::"+t.Name, typ) // hexadecimal and the like
+	case 790: // money
+		return r.eval(literalSQL(s)+"::money", typ)
 	case parsefunc.OIDOID:
 		if n, err := strconv.ParseUint(trimmed, 10, 32); err == nil && intText.MatchString(trimmed) {
 			return strconv.FormatUint(n, 10)
@@ -228,6 +248,13 @@ func (r *resolver) numericInput(s string) string {
 }
 
 func (r *resolver) arrayInput(elem uint32, s string) string {
+	if t := strings.TrimSpace(s); strings.HasPrefix(t, "{") && strings.HasPrefix(strings.TrimSpace(t[1:]), "{") {
+		switch elem {
+		case parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.NumericOID, parsefunc.TextOID, parsefunc.VarcharOID, parsefunc.BoolOID:
+			typ := r.c.Type(elem)
+			return r.eval(literalSQL(s)+"::"+typ.Name+"[]", typ.Array)
+		}
+	}
 	items := parseArray(elem, s)
 	for _, n := range items {
 		if c := n.(*Const); !c.IsNull {

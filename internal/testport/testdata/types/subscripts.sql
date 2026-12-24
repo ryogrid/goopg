@@ -1,0 +1,21 @@
+-- subscripts: types that have them, the number of dimensions, aggregates below them, jsonb
+select (now())[1];
+select (array[1])[1][1][1][1][1][1][1];
+select (array[1])[1:1][1:1][1:1][1:1][1:1][1:1][1:1];
+select ('abc'::name)[1], (point '(1,2)')[0] as p;
+select ('{"a":1}'::json)['a'];
+select proargtypes[0], conkey[1] from pg_proc, (select null::int2[] conkey) x where proname='int4pl';
+select (current_schemas(true))[1], (string_to_array('a,b',','))[2], (array_agg(i))[1] from generate_series(1,3) i;
+create type c1 as (x int); create domain da as int[]; create domain di as int;
+select ('(1)'::c1)[1];
+select ('{1,2}'::da)[2];
+select (1::di)[1];
+select (array_agg(i order by i desc) over (partition by i%2))[1], (array_agg(i) over ())[2:3] from generate_series(1,4) i;
+select g, (array_agg(i))[g], (array_agg(i))[1:2], (array_agg(i))[count(*)::int] from generate_series(1,4) i, generate_series(1,2) g group by g having (array_agg(i))[1] = 1 order by (array_agg(i))[g] desc;
+select (array[1,2])[i] from generate_series(1,2) i group by i;
+create table jt(j jsonb, k text, i int); insert into jt values ('{"a":{"b":[1,2,{"c":null}]},"0":"z"}','a',1);
+select j['a']['b'][1], j['a']['b'][-1]['c'], j['a']['b'][-1]['c'] is null, j[k]['b'][i], j['0'], j[0], j['x']['y'], j['a']['b']['1'], j[null] from jt;
+select j['a':'b'] from jt;
+select j[1.5] from jt;
+select j[now()] from jt;
+select k from jt where j['a']['b'][1] = '2';

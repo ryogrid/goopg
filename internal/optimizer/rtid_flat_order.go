@@ -3,6 +3,7 @@ package optimizer
 import (
 	"reflect"
 	"sort"
+	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -311,11 +312,37 @@ func rtidField(n Node) reflect.Value {
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return reflect.Value{}
 	}
-	f := v.Elem().FieldByName("RTID")
-	if !f.IsValid() || f.Kind() != reflect.Int32 || !f.CanSet() {
-		return reflect.Value{}
+	if i := planNodeFieldsOf(v.Type().Elem()).rtid; i != nil {
+		return v.Elem().FieldByIndex(i)
 	}
-	return f
+	return reflect.Value{}
+}
+
+// planNodeFields says where the nodes of a type have their RTID and their
+// children: every plan is walked several times, and reflection finds a field by
+// its name slowly.
+type planNodeFields struct {
+	rtid     []int // nil if none
+	children []int // of type Node or []Node
+}
+
+var planNodeTypes sync.Map // reflect.Type -> *planNodeFields
+
+func planNodeFieldsOf(t reflect.Type) *planNodeFields {
+	if f, ok := planNodeTypes.Load(t); ok {
+		return f.(*planNodeFields)
+	}
+	out := &planNodeFields{}
+	if f, ok := t.FieldByName("RTID"); ok && f.Type.Kind() == reflect.Int32 {
+		out.rtid = f.Index
+	}
+	for i := range t.NumField() {
+		if f := t.Field(i); f.IsExported() && (f.Type == nodeIfaceType || f.Type == nodeSliceType) {
+			out.children = append(out.children, i)
+		}
+	}
+	planNodeTypes.Store(t, out)
+	return out
 }
 
 func nodeRTID(n Node) int32 {

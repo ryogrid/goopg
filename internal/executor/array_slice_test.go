@@ -35,8 +35,10 @@ func TestArraySlice(t *testing.T) {
 		{"SELECT ARRAY[1,2,3,4,5][0:100]", "{1,2,3,4,5}"},
 		// A single-element slice is still an array, not a scalar.
 		{"SELECT ARRAY[1,2,3,4,5][3:3]", "{3}"},
-		// Nesting: subscripting a slice result works like any other array.
-		{"SELECT ARRAY[1,2,3,4,5][2:4][1:1]", "{2}"},
+		// Two slices are a slice of two dimensions, which this array has not; in
+		// parentheses, the first one is an array of its own.
+		{"SELECT (ARRAY[1,2,3,4,5])[2:4][1:1]", "{}"},
+		{"SELECT ((ARRAY[1,2,3,4,5])[2:4])[1:1]", "{2}"},
 		// Slicing the result of a function call — the exact shape that
 		// broke regress-sql tuplesort.sql, `(array_agg(...))[0:5]`.
 		{"SELECT (ARRAY[10,20,30])[1:2]", "{10,20}"},
