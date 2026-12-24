@@ -579,6 +579,7 @@ func fdwLineDiff(want, got string) []string {
 var fdwUpstreamReasons = map[string]string{
 	// Answers other than plans.
 	"order":      "the same rows in another order, for which the query does not ask",
+	"typecase":   "goopg folds the name of a type to lower case",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
 	"typecase":   "goopg folds the name of a type to lower case",

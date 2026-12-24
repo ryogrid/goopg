@@ -795,6 +795,8 @@ type resolveContext struct {
 	// range table, for foreign scans (annotateForeignLeaves).
 	foreignNeed  *foreignNeed
 	foreignRTLen int
+	// foreignRels are the relations with the members of which numberMembers began.
+	foreignRels []fromRel
 	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
 	foreignBodies []foreignRTBody
 
@@ -2495,14 +2497,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 			joinlistBefore := ctx.joinlist
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-			numberPulledSublinks(f.Child, ctx.jtPullup)
+			numberPulledSublinks(f.Child, s, ctx)
 			ctx.repeatPullup = func() bool {
 				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
 					return false
 				}
 				ctx.joinlist = joinlistBefore
 				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-				numberPulledSublinks(f.Child, ctx.jtPullup)
+				numberPulledSublinks(f.Child, s, ctx)
 				return true
 			}
 			if ctx.jtPullup != nil {
@@ -4701,14 +4703,22 @@ type rtableScope struct {
 	// appendParent has the RTID of the inheritance parent for those of the
 	// members of its Append.
 	appendParent map[int32]int32
+	// expansion lists the entries that expand_inherited_rtentry adds for a
+	// relation, by its RTID.
+	expansion map[int32][]expandedRel
+	// insertSelect is the SELECT of an INSERT.
+	insertSelect *parser.SelectStmt
+	// rel has the place of each numbered relation, by RTID (numberRelations).
+	rel map[int32]relPlace
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
-func (s *rtableScope) allocMember(parent int32) int32 {
+func (s *rtableScope) allocMember(parent int32, tbl *catalog.Table, of *partitionedRel) int32 {
 	id := s.Alloc()
 	s.setMember(id, parent)
+	s.expand(parent, id, tbl, of)
 	return id
 }
 
@@ -4722,6 +4732,24 @@ func (s *rtableScope) setMember(id, parent int32) {
 		s.appendParent = map[int32]int32{}
 	}
 	s.appendParent[id] = parent
+}
+
+// expandedRel is a table below a partitioned table or an inheritance parent. One
+// that is partitioned itself has no scan and no RTID.
+type expandedRel struct {
+	rtid  int32
+	table uint32
+	of    *partitionedRel
+}
+
+func (s *rtableScope) expand(parent, rtid int32, tbl *catalog.Table, of *partitionedRel) {
+	if s == nil {
+		return
+	}
+	if s.expansion == nil {
+		s.expansion = map[int32][]expandedRel{}
+	}
+	s.expansion[parent] = append(s.expansion[parent], expandedRel{rtid, tbl.OID, of})
 }
 
 // markedRel is the RTID of the relation whose rows the scan with this RTID
@@ -5524,6 +5552,19 @@ func groupedJoinSystemColumns(b rangeBinding, scope *rtableScope) []string {
 	return names
 }
 
+// partitionedBetween are the partitioned tables between leaf and tbl, the lowest first.
+func partitionedBetween(im *catalog.InMemory, tbl, leaf *catalog.Table) (chain []*catalog.Table) {
+	for anc := leaf; anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
+		p, ok := im.LookupTableByOID(anc.PartitionParentOID, catalog.NamespaceDBOid(anc.DBOid))
+		if !ok {
+			break
+		}
+		chain = append(chain, p)
+		anc = p
+	}
+	return chain
+}
+
 func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// A-01(ii): consume one RTID for this RTE up front (F6 — every RTE
 	// counts, including VALUES / table-function / subquery / view
@@ -5856,7 +5897,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				}
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
+				for _, p := range slices.Backward(partitionedBetween(im, tbl, leaf)) {
+					scope.expand(rtid, 0, p, partitioned)
+				}
 				scope.setMember(rtid, rtid)
+				scope.expand(rtid, rtid, leaf, partitioned)
 				scope.setRowType(rtid, tbl)
 				b.singleLeafOID = leaf.OID
 				leafNode, err := tableLeaf(cat, leafScan)
@@ -5903,16 +5948,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				var subpartRTIDs map[uint32]int32
 				memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 				for _, leaf := range leaves {
-					if len(leaves) > 1 {
-						var chain []*catalog.Table
-						for anc := leaf; anc != nil && anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
-							p, ok := im.LookupTableByOID(anc.PartitionParentOID, catalog.NamespaceDBOid(anc.DBOid))
-							if !ok {
-								break
-							}
-							chain = append(chain, p)
-							anc = p
+					chain := partitionedBetween(im, tbl, leaf)
+					if len(leaves) == 1 {
+						for _, p := range slices.Backward(chain) {
+							scope.expand(rtid, 0, p, partitioned)
 						}
+					} else {
 						for ci := len(chain) - 1; ci >= 0; ci-- {
 							if _, done := subpartRTIDs[chain[ci].OID]; done {
 								continue
@@ -5921,13 +5962,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 								subpartRTIDs = map[uint32]int32{}
 							}
 							subpartRTIDs[chain[ci].OID] = scope.Alloc()
+							scope.expand(rtid, 0, chain[ci], partitioned)
 						}
 					}
 					leafRTID := rtid
 					if !firstLeaf {
-						leafRTID = scope.allocMember(rtid)
+						leafRTID = scope.allocMember(rtid, leaf, partitioned)
 					} else {
 						scope.setMember(rtid, rtid)
+						scope.expand(rtid, rtid, leaf, partitioned)
 					}
 					scope.setRowType(leafRTID, tbl)
 					firstLeaf = false
@@ -6015,8 +6058,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				memberRTID := rtid
 				if single {
 					scope.setMember(rtid, rtid)
+					if len(tbl.PartitionKey) > 0 || m != tbl {
+						scope.expand(rtid, rtid, m, inherited)
+					}
 				} else {
-					memberRTID = scope.allocMember(rtid)
+					memberRTID = scope.allocMember(rtid, m, inherited)
 				}
 				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
 					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
@@ -16083,6 +16129,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	var source Node
 	if s.Select != nil {
 		// A-01(ii) cut 2: the SELECT source shares the statement scope.
+		if scope != nil {
+			scope.insertSelect = s.Select
+		}
 		sel, err := planSelectWithSettings(s.Select, cat, ps, scope)
 		if err != nil {
 			return nil, err
