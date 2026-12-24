@@ -873,10 +873,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				}
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
-				if neededColumnNamedFor(prob.outputCols, qual, col.Name) {
-					return SchemaColumn{}, false
+				// Either set can hold a name for the sake of another relation,
+				// so the column is read only if both have it.
+				if !neededColumnNamedFor(prob.outputCols, qual, col.Name) {
+					return col, true
 				}
-				return col, true
 			}
 			if neededColumnNamedFor(prob.neededCols, qual, col.Name) {
 				return SchemaColumn{}, false

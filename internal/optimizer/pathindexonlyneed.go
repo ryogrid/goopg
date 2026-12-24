@@ -540,7 +540,24 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 		if rv.Subquery == nil && rv.TableFunc == nil && rv.Name != "" {
 			dst[neededViewPrefix+rv.Schema+"\x00"+rv.Name] = true
 		}
-		if rv.Subquery != nil || !dst[neededUnqualKey(qual)] {
+		if !dst[neededUnqualKey(qual)] {
+			continue
+		}
+		if rv.Subquery != nil {
+			// The row of a subquery is read by the names of its outputs.
+			names, ok := targetOutputNames(rv.Subquery)
+			if !ok || len(rv.Subquery.ValuesRows) > 0 {
+				return false
+			}
+			for n := range names {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
+			for _, t := range rv.Subquery.Targets {
+				dst[t.Alias], dst[neededUnqualKey(t.Alias)] = true, true
+			}
+			for _, n := range rv.Columns {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
 			continue
 		}
 		if s.With != nil {
