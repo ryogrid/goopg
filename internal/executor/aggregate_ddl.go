@@ -163,12 +163,27 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 			return err
 		}
 	}
-	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		if old, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
-			if old.NamespaceOIDOrDefault() == nsOID && slices.Equal(old.ArgTypes, agg.ArgTypes) {
-				return &ExecError{Code: "42723", Message: fmt.Sprintf("function \"%s\" already exists with same argument types", s.Name.Name)}
+	created := RoutineForAggregate(o.ctx.Catalog, agg, schema)
+	created.DBOid = catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if old := o.sameSignature(o.ctx.Catalog.Routines(), created); old != nil {
+		if err := o.checkReplacement(old, created, s.Replace); err != nil {
+			return err
+		}
+		if err := checkReplacedAggregate(old.Aggregate, agg); err != nil {
+			return err
+		}
+		if d, err := o.foreignDDL(); err != nil {
+			return err
+		} else if m := d.aggregateMember(old.Aggregate); o.ctx.CurrentExtension != 0 {
+			if err := checkReplacedMember(o.ctx, d.im, m.addr, m.desc); err != nil {
+				return err
 			}
-			// The registry holds one aggregate of a name.
+		}
+		agg.OID, agg.Owner = old.OID, old.Aggregate.Owner
+		deleteAggregateCatalogRows(o.ctx, agg.OID)
+	} else if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		// The registry holds one aggregate of a name.
+		if _, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
 			return unsupported("a second aggregate with the name \"%s\" is not supported", s.Name.Name)
 		}
 	}
@@ -179,6 +194,18 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	// heaps (kind 46 retired, aggregate_ddl_recovery.go deleted).
 	if err := writeAggregateCatalogRows(o.ctx, agg, schema); err != nil {
 		return fmt.Errorf("pg_aggregate journal: %w", err)
+	}
+	return nil
+}
+
+// checkReplacedAggregate refuses changes that matter to the parse analysis of a call.
+func checkReplacedAggregate(old, agg *catalog.UserAggregate) error {
+	if was := old.KindChar(); was != agg.KindChar() {
+		kind := map[string]string{"n": "an ordinary aggregate function", "o": "an ordered-set aggregate", "h": "a hypothetical-set aggregate"}[was]
+		return &ExecError{Code: "42809", Message: "cannot change routine kind", Detail: fmt.Sprintf("\"%s\" is %s.", agg.Name, kind)}
+	}
+	if old.NumDirectArgs != agg.NumDirectArgs {
+		return badAggregate("cannot change number of direct arguments of an aggregate function")
 	}
 	return nil
 }
