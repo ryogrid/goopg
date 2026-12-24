@@ -641,6 +641,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
+	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
@@ -1281,7 +1284,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			// map a position onto the other input's same-named column
 			// (regress partition_join: `t2.b` read as `t1.b`). Verify the
 			// whole row, name and relation, before stepping.
-			if !joinOutputIsConcat(n.Output(), lout, right.Output(), leftOnly) {
+			out := n.Output()
+			if leftOnly {
+				out = out[:min(len(out), len(lout))] // without the marks for LockRows
+			}
+			if !joinOutputIsConcat(out, lout, right.Output(), leftOnly) {
 				return nil, false
 			}
 			next, idx := left, col.Index
@@ -3361,12 +3368,11 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				parts = append(parts, txt)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Key: " + strings.Join(parts, ", "))})
-			// M0146-0005cy: show_memoize_info prints the comparison mode
-			// right after the key. goopg builds a Memoize only over an
-			// equality index probe, whose operators are hashable and carry
-			// no lateral Vars, so paraminfo_get_equal_hashops leaves
-			// binary_mode false: `logical`.
-			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: logical")})
+			mode := "logical"
+			if p.Binary {
+				mode = "binary"
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: " + mode)})
 		}
 	case *optimizer.SeqScan:
 		// TABLESAMPLE's `Sampling:` line (explain.c show_tablesample,
@@ -7836,6 +7842,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
+	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
@@ -7940,17 +7949,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		}
 
 		// Memoize emits its cache counters under ANALYZE, matching upstream's
-	// show_memoize_info line shape (S7; Memory Usage is deferred — our
-	// byte accounting is a budget approximation, not a report-grade
-	// number).
+	// show_memoize_info.
 	if m, isMemo := n.(*optimizer.Memoize); isMemo {
 		// show_memoize_info prints the counters only once the cache missed
 		// at least once (explain.c, `cache_misses > 0`); a Memoize that
 		// never ran prints none.
 		if ms := memoStats[m]; ms != nil && ms.Misses > 0 {
-			*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf(
-				"Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-				ms.Hits, ms.Misses, ms.Evictions, ms.Overflows))})
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + ms.String())})
 		}
 	}
 
@@ -8120,8 +8125,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			}
 			sort.Slice(ordered, func(i, j int) bool { return ordered[i].Worker < ordered[j].Worker })
 			for _, w := range ordered {
-				wblocks.add(w.Worker, fmt.Sprintf("Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-					w.Hits, w.Misses, w.Evictions, w.Overflows))
+				wblocks.add(w.Worker, w.String())
 			}
 		}
 	}
@@ -8431,6 +8435,9 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		}
 		obj["Filter"] = qualText(filter, reg, fqual)
 	}
+	if unique, isJoin := explainInnerUnique(n); isJoin {
+		obj["Inner Unique"] = unique
+	}
 	foreignExplainObject(n, opts.Verbose, obj, reg.names())
 	if opts.Verbose {
 		if cols := explainOutputNames(n, reg); len(cols) > 0 {
@@ -8452,6 +8459,18 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		obj["Plans"] = plans
 	}
 	return obj
+}
+
+// explainInnerUnique is the inner_unique of a join node: explain.c prints it in
+// text only with VERBOSE and if it is true.
+func explainInnerUnique(n optimizer.Node) (unique, isJoin bool) {
+	switch j := n.(type) {
+	case *optimizer.Join:
+		return j.InnerUnique, true
+	case *optimizer.NestedLoopIndexJoin:
+		return j.InnerUnique, true
+	}
+	return false, false
 }
 
 // hashNodeJSON wraps a hash join's rendered build input in the Hash node PG
@@ -9785,6 +9804,9 @@ func scanTargetRef(rel, ref string) string {
 	ref = explainIdent(ref)
 	if rel == "" || strings.EqualFold(rel, ref) {
 		return ref
+	}
+	if strings.HasSuffix(rel, "."+ref) { // VERBOSE shows the schema too
+		return rel
 	}
 	return rel + " " + ref
 }

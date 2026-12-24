@@ -69,8 +69,10 @@ type afterTriggerQuery struct {
 	failed bool
 	// firing is set while the events fire. riSnap is the snapshot that the
 	// foreign key queries share as long as nothing else runs between them.
+	// waited is set if the present one had to wait for another transaction.
 	firing bool
 	riSnap *transam.Snapshot
+	waited bool
 	// parentFKs has the answers of parentForeignKeys.
 	parentFKs map[*catalog.Table][]catalog.ForeignKey
 }
@@ -178,6 +180,9 @@ func queueAfterRowTriggers(ctx *Context, tbl *catalog.Table, event string, oldRo
 // queueAfterRowEvent is queueAfterRowTriggers with what the foreign keys do for
 // the row, if anything.
 func queueAfterRowEvent(ctx *Context, tbl *catalog.Table, event string, oldRow, newRow Row, updCols map[string]bool, fk *fkEvent) error {
+	if fk != nil && fk.err != nil {
+		return fk.err
+	}
 	noUser := !tableHasTrigger(tbl, "after", event, true)
 	if noUser && fk == nil {
 		return nil

@@ -1338,6 +1338,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// restartpoint in Close, after its replay has stopped.
 		cfg.ShutdownCheckpoint = func() {
 			if !rt.Standby {
+				rt.WriteSequenceCounters() // before the last segment is rotated
 				// ShutdownXLOG: with archiving active the last segment is
 				// rotated first, so all the remaining records are archived;
 				// the shutdown checkpoint goes to the next segment
@@ -1452,6 +1453,8 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// catalogs refreshes the standby's catalog (PG's relcache invalidation),
 	// so relations the primary creates become visible while it streams.
 	sr.SetSequenceReplayHook(rt.RefreshSequenceAfterReplay)
+	sr.SetInplaceReplayHook(rt.RefreshFrozenIDsAfterReplay)
+	sr.SetDecodingHistory(rt.WAL.DecodingHistory())
 	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
 	// standby's stats entries (pgstat_execute_transactional_drops).
 	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)

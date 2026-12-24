@@ -187,6 +187,51 @@ func bindViewOperators(ctx *Context, rawDef string) (text string, query *parser.
 	return text, st.(*parser.SelectStmt), true, nil
 }
 
+// bindViewFunctions writes the references `relation.name` of a view's query that
+// are calls as name(relation.*): the names of the view are looked up now. ok is
+// false when there is none.
+func bindViewFunctions(ctx *Context, rawDef string) (text string, query *parser.SelectStmt, ok bool, err error) {
+	parse := func(sql string) *parser.SelectStmt {
+		stmts, err := parser.Parse(sql)
+		if err != nil || len(stmts) != 1 {
+			return nil
+		}
+		sel, _ := stmts[0].(*parser.SelectStmt)
+		return sel
+	}
+	sel := parse(rawDef)
+	if sel == nil {
+		return "", nil, false, nil
+	}
+	calls, err := optimizer.RowFunctionColumns(sel, withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)))
+	if err != nil || len(calls) == 0 {
+		return "", nil, false, nil // planning the query gives the error
+	}
+	toks, err := parser.Lex(rawDef)
+	if err != nil {
+		return "", nil, false, err
+	}
+	text = rawDef
+	for i := len(toks) - 1; i >= 0; i-- {
+		if !calls[toks[i].Pos] {
+			continue
+		}
+		last := i // the last name of relation.name
+		for last+2 < len(toks) && toks[last+1].Kind == parser.TokenSymbol && toks[last+1].Value == "." {
+			last += 2
+		}
+		if last == i || last+1 >= len(toks) {
+			return "", nil, false, &ExecError{Code: "0A000", Message: "cannot store a call written as a column in this view"}
+		}
+		relation := strings.TrimSpace(rawDef[toks[i].Pos:toks[last-1].Pos])
+		text = text[:toks[i].Pos] + pgQuoteIdent(toks[last].Value) + "(" + relation + ".*) " + text[toks[last+1].Pos:]
+	}
+	if query = parse(text); query == nil {
+		return "", nil, false, &ExecError{Code: "0A000", Message: "cannot store a call written as a column in this view"}
+	}
+	return text, query, true, nil
+}
+
 // exprScope is where the columns of a stored expression come from.
 type exprScope struct {
 	// construct names the clause when it is a condition.

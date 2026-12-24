@@ -507,10 +507,20 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		// S4a (D3.2): one qualifying inner tuple decides this outer tuple.
 		// Never emit the joined row (the join's schema is outer-only) and
 		// never scan further inner tuples.
+		if marks := m.o.plan.InnerMarks(); len(marks) > 0 && !m.anti {
+			if err := m.finishOuterRow(); err != nil {
+				return nil, false, err
+			}
+			m.phase = nlPhaseOuter
+			return rowWithMarks(m.outerRow, inner, marks), true, nil
+		}
 		return m.finishOuter()
 	}
 	if m.fillInner {
 		m.markInner(j)
+	}
+	if m.o.plan.InnerUnique {
+		m.phase = nlPhaseOuter // single_match
 	}
 	if m.o.nlEmitBorrowed {
 		// The lateral stream's sibling (stepInner): the consumer is done

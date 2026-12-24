@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -62,14 +63,19 @@ const cacheSize = 4096
 // whoever waits for one could miss the member (MultiXactIdExpand, multixact.c).
 // The same set gets the same id while it is in memory (mXactCacheGetBySet).
 //
-// Ids are not truncated yet.
+// A checkpoint removes those that no table can have any more (Truncate).
 type Store struct {
 	// mu is an RWMutex because Members is called for every row with a multi,
 	// while creation is rare (review/260831 TA-8).
 	mu         sync.RWMutex
 	next       MultiXactId
+	published  atomic.Uint32 // next, for Next
 	nextOffset uint32
+	oldest     MultiXactId
+	oldestDB   uint32
+	limits     limits
 	files      *files
+	logRecord  func(info uint8, data []byte) error
 	trimmed    bool
 	cur, old   generation
 }
@@ -107,35 +113,35 @@ func NewStoreAt(next MultiXactId) *Store {
 	if next < FirstMultiXactId {
 		next = FirstMultiXactId
 	}
-	return &Store{
-		next: next,
-		cur:  newGeneration(),
-	}
+	s := &Store{cur: newGeneration()}
+	s.setNext(next)
+	return s
+}
+
+func (s *Store) setNext(next MultiXactId) {
+	s.next = next
+	s.published.Store(uint32(next))
 }
 
 // Next reports the MultiXactId that will be assigned to the next freshly-created
 // set (analogous to pg_control's nextMXact). A re-used set does not advance it.
-func (s *Store) Next() MultiXactId {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.next
-}
+func (s *Store) Next() MultiXactId { return MultiXactId(s.published.Load()) }
 
 // AdvancePast makes sure that multi is not given out (MultiXactAdvanceNextMXact).
 func (s *Store) AdvancePast(multi MultiXactId) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if int32(multi-s.next) >= 0 {
-		s.next = nextMulti(multi)
+		s.setNext(nextMulti(multi))
 		s.trimmed = false
 	}
 }
 
-// Counters is what a checkpoint records (MultiXactGetCheckptMulti).
-func (s *Store) Counters() (next, nextOffset, oldest uint32) {
+// Counters is MultiXactGetCheckptMulti.
+func (s *Store) Counters() Counters {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return uint32(s.next), s.nextOffset, uint32(FirstMultiXactId)
+	return Counters{Next: s.next, NextOffset: s.nextOffset, Oldest: s.oldest, OldestDB: s.oldestDB}
 }
 
 // Members returns a copy of the members of multi. ok is false if the store does
@@ -227,6 +233,13 @@ func (s *Store) CreateFromMembers(members []Member) (MultiXactId, error) {
 		return existing, nil
 	}
 	id, end := s.next, max(s.nextOffset, 1)
+	if err := s.checkLimits(end, len(sorted)); err != nil {
+		return InvalidMultiXactId, err
+	}
+	// The records come before the change of any page that has the id.
+	if err := s.logCreate(id, end, sorted); err != nil {
+		return InvalidMultiXactId, err
+	}
 	if s.files != nil {
 		var err error
 		if !s.trimmed {
@@ -239,7 +252,8 @@ func (s *Store) CreateFromMembers(members []Member) (MultiXactId, error) {
 			return InvalidMultiXactId, fmt.Errorf("could not write MultiXactId %d to pg_multixact: %w", id, err)
 		}
 	}
-	s.next, s.nextOffset = nextMulti(id), end
+	s.nextOffset = end
+	s.setNext(nextMulti(id))
 	s.remember(id, sorted)
 	return id, nil
 }

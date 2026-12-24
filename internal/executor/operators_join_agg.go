@@ -1778,6 +1778,17 @@ func (o *joinOp) bindProbe(probeSlot TupleSlot) (bool, error) {
 	return false, nil
 }
 
+// rowWithMarks is what a semi join returns for LockRows: the outer row and the
+// junk columns of the inner row that it was found with.
+func rowWithMarks(outer, inner Row, marks []int) Row {
+	out := make(Row, 0, len(outer)+len(marks))
+	out = append(out, outer...)
+	for _, at := range marks {
+		out = append(out, inner[at])
+	}
+	return cloneRowOwned(out)
+}
+
 // outerOnlyEmit returns the Semi/Anti emit slot for the probe row bound
 // by bindProbe. chained reports bindProbe's verdict for the INNER
 // composition; the outer-only slot needs the STRICTER width test because
@@ -1925,6 +1936,9 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			// HJ_SCAN_BUCKET. A build row already matched is skipped; a new
 			// match is marked, and RIGHT SEMI emits the build row alone while
 			// RIGHT ANTI emits nothing (its sweep emits the unmarked rows).
+			if o.plan.InnerUnique {
+				o.lazyMatchIdx = len(o.lazyMatches) // single_match
+			}
 			if o.plan.Type.IsRightSemiAnti() {
 				if mi < len(o.lazyMatchedCur) {
 					if o.lazyMatchedCur[mi] {
@@ -1934,6 +1948,12 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 				}
 				if o.plan.Type == optimizer.JoinTypeRightAnti {
 					continue
+				}
+				if marks := o.plan.InnerMarks(); len(marks) > 0 {
+					if err := o.finishProbe(); err != nil {
+						return nil, err
+					}
+					return SlotFromRow(o.schema, rowWithMarks(m, slotRow(o.lazyProbeSrc), marks)), nil
 				}
 				return o.buildOnlyEmit(m), nil
 			}
@@ -2211,6 +2231,11 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			if o.plan.Type == optimizer.JoinTypeSemi {
 				if !anyMatch {
 					continue
+				}
+				if marks := o.plan.InnerMarks(); len(marks) > 0 {
+					row := rowWithMarks(slotRow(o.lazyProbeSrc), o.lazyBuildSlot.row, marks)
+					o.lazyProbeSrc = nil
+					return SlotFromRow(o.schema, row), nil
 				}
 				o.lazyProbeSrc = nil
 				return o.outerOnlyEmit(probeSlot, chained), nil

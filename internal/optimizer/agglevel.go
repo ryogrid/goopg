@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -748,6 +749,51 @@ func (agg *aggregateSurface) groupedColumns(e Expr, level int) (out Expr, missin
 	return out, missing
 }
 
+// groupedWholeRow is the row of the relation name after the aggregation. GROUP
+// BY can have the row itself or, for a functional dependency, the primary key
+// (check_ungrouped_columns).
+func (agg *aggregateSurface) groupedWholeRow(pos int, row Expr, name string) (Expr, error) {
+	for _, e := range []parser.Expr{parser.NewColumnRef(pos, []string{name}), parser.NewStarExpr(pos, "", name)} {
+		if slot, ok := agg.groupByExpr[parserExprKey(e)]; ok && !agg.groupByAmbiguous[parserExprKey(e)] {
+			return agg.slotRef(slot, pos), nil
+		}
+	}
+	out, missing := agg.groupedColumns(row, 0)
+	if missing != nil || !agg.rowIsDependent(row, name, 0) {
+		return nil, &PlanError{Pos: pos, Code: "42803",
+			Message: fmt.Sprintf("column \"%s.*\" must appear in the GROUP BY clause or be used in an aggregate function", name)}
+	}
+	return out, nil
+}
+
+// rowIsDependent reports whether the primary key of the relation name is grouped.
+// Its row is a variable of its own: GROUP BY with all columns does not have it.
+// The row of a join alias is one of columns (flatten_join_alias_vars).
+func (agg *aggregateSurface) rowIsDependent(row Expr, name string, level int) bool {
+	if u, _ := usingAliasOf(agg.input, name, ""); u != nil {
+		return true
+	}
+	dependent := true
+	walkExprRefs(row, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+		var col *ColumnRef
+		switch c := n.(type) {
+		case *ColumnRef:
+			if level == 0 {
+				col = c
+			}
+		case *OuterColumnRef:
+			if level > 0 && c.Level == level {
+				col = &ColumnRef{Index: c.Index, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+			}
+		}
+		if col != nil && !agg.prunedInputCols[col.Index] && !isColumnFunctionallyDetermined(col, agg) {
+			dependent = false
+		}
+		return dependent
+	}})
+	return dependent
+}
+
 func (agg *aggregateSurface) slotRef(slot, pos int) *ColumnRef {
 	sc := agg.output.schema[slot]
 	return &ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
@@ -762,13 +808,14 @@ func groupedOuterRef(e Expr, x *parser.ColumnRef, cur *resolveContext, level int
 	}
 	// PostgreSQL does not look for a grouped expression below its own level, so
 	// the merged column of a FULL JOIN is not one here.
+	_, row := e.(*RowExpr)
 	out, missing := agg.groupedColumns(e, level)
-	if missing == nil {
+	if missing == nil && (!row || agg.rowIsDependent(e, x.Column, level)) {
 		return out, nil
 	}
-	name := agg.columnName(missing)
-	if _, row := e.(*RowExpr); row {
-		name = x.Column + ".*"
+	name := x.Column + ".*"
+	if !row {
+		name = agg.columnName(missing)
 	}
 	return nil, &PlanError{Pos: x.Pos(), Code: "42803", Message: "subquery uses ungrouped column \"" + name + "\" from outer query"}
 }

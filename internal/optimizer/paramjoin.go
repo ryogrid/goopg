@@ -216,6 +216,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 			cost := hashJoinCost(cp, hin)
 			addPath(joinrel, &Path{
 				Kind:          PathHashJoin,
+				InnerUnique:   cp.innerUnique,
 				Jointype:      jt,
 				SJInfo:        sjinfo,
 				DisabledNodes: disabledNodesFor(!cp.enableHashJoin, o, i),
@@ -280,7 +281,7 @@ func paramJoinPaths(p *Path, out []*Path) []*Path {
 		return out
 	}
 	out = append(out, p)
-	if p.Kind == PathHashJoin {
+	if p.Kind == PathHashJoin || p.Kind == PathMergeJoin || p.Kind == PathSort {
 		for _, c := range p.Children {
 			out = paramJoinPaths(c, out)
 		}
@@ -306,7 +307,7 @@ func paramProbeScan(n Node) Node {
 }
 
 // createNestLoopParamJoinPlan lowers a nested loop whose inner is a
-// parameterised hash join: `Join{Algo: NestedLoop, Lateral: true}` over the
+// parameterised hash or merge join: `Join{Algo: NestedLoop, Lateral: true}` over the
 // hash join, each parameterised probe's keys rebound onto the outer row as
 // level-1 OuterColumnRefs — the NLI arm's binding, applied to the probes found
 // below the hash join.
@@ -357,15 +358,16 @@ func createNestLoopParamJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		bindParamProbe("param-join", paramProbeScan(pr.node), paramProbeIndexPath(pr.path), outerLay, outerIndex)
 	}
 	j := &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     moveBelowParamLoop("param-join", in.inner),
-		Predicate: in.joinPredicate("PathNestLoop(param-join)", nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
-		SJInfo:    p.SJInfo,
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       moveBelowParamLoop("param-join", in.inner),
+		Predicate:   in.joinPredicate("PathNestLoop(param-join)", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
 	}
 	return j, in.publishedLayout(jt)
 }

@@ -34,7 +34,7 @@ func cleanupLockFixture(t *testing.T, pool *storage.Pool, rel storage.RelFileNod
 // TestVacuumPinnedPageNonAggressiveCountsWithoutPruning pins
 // lazy_scan_noprune: a non-aggressive pass that cannot get the cleanup lock
 // (another backend holds a pin) does not prune the page, still counts its
-// live tuple for reltuples, and blocks relfrozenxid advancement (M0145-0008q).
+// live tuple for reltuples, and relfrozenxid does not pass its ids (M0145-0008q).
 func TestVacuumPinnedPageNonAggressiveCountsWithoutPruning(t *testing.T) {
 	pool, _, rel, cleanup := newRel(t)
 	defer cleanup()
@@ -46,15 +46,17 @@ func TestVacuumPinnedPageNonAggressiveCountsWithoutPruning(t *testing.T) {
 	}
 	defer pool.Unpin(hold)
 
-	stats, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{})
+	const xmin = storage.FirstNormalTransactionID // of both tuples
+	cut, _ := GetCutoffs(mvccMgr, nil, mvccMgr.OldestXmin(), xmin, 1, FreezeAges{})
+	stats, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Cutoffs: &cut})
 	if err != nil {
 		t.Fatalf("VacuumWithOptions: %v", err)
 	}
 	if stats.Dead != 0 || stats.Live != 1 || stats.SkippedPinned != 1 {
 		t.Fatalf("stats=%+v want Dead=0 Live=1 SkippedPinned=1", stats)
 	}
-	if !stats.RelfrozenxidGuarded(false) {
-		t.Fatal("a pinned-page skip must guard relfrozenxid on a non-aggressive pass")
+	if stats.NewRelFrozenXID != xmin {
+		t.Fatalf("relfrozenxid %d after a pass that did not freeze a tuple with xmin %d", stats.NewRelFrozenXID, xmin)
 	}
 	if _, err := storage.PageGetHeapTuple(hold.Page(), deadSlot); err != nil {
 		t.Fatalf("dead tuple was reclaimed under a foreign pin: %v", err)

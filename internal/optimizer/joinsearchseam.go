@@ -931,6 +931,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
+	// planFromItem has put the ON conditions that read only the nullable relation
+	// on its scan. They are in its baserestrictinfo: they count for its size and
+	// for its index paths.
+	for i := range nReal {
+		if f, ok := scans[i].(*Filter); ok && f.onQual {
+			scans[i] = f.Child
+			on := splitAnd(shiftColumnRefsBy(f.Predicate, spans[i].lo))
+			locals.byBinding[i] = append(on, locals.byBinding[i]...)
+		}
+	}
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
@@ -1133,7 +1143,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			local = combineAnd(preds)
 			localized := make([]Expr, 0, len(preds))
 			for _, p := range preds {
-				localized = append(localized, localizeExprToLeaf(p, b))
+				p = localizeExprToLeaf(p, b)
+				if lateral[i] != 0 {
+					// The join with the leaf pushes its outer row.
+					var ok bool
+					if p, ok = raiseOuterRefs(p); !ok {
+						traceSeamDecline("lateral-leaf-qual", nrels, len(scans))
+						return node, pred, false
+					}
+				}
+				localized = append(localized, p)
 			}
 			leaves[i] = &Filter{Child: scan, Predicate: combineAnd(localized), LeafLocal: true}
 		} else {
@@ -2837,6 +2856,12 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 		b.table = nil
 		if b.alias == "" {
 			b.alias = x.Alias
+		}
+	case *SetOp:
+		// A table with its partitions or children: the binding of the body
+		// has the table.
+		if pullCtx == nil || b.table == nil {
+			return rangeBinding{}, false
 		}
 	default:
 		// M0145-0008aa: a pulled ANY body that is not simple is ONE leaf

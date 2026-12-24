@@ -331,6 +331,7 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 		// every pair that spans it and the cheapest is not known until the
 		// last such pair has been offered.
 		for _, rel := range s.levelRels(lev) {
+			s.addPartitionwiseJoinPaths(rel)
 			if len(rel.Pathlist) == 0 {
 				err := fmt.Errorf("join search: joinrel %#08x has no paths", uint32(rel.Relids))
 				if s.isFullJoin(rel) {
@@ -703,6 +704,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 		// `joinrel->consider_parallel` (relnode.c:842): both inputs AND the
 		// join's own clauses parallel-safe. C-19a (considerparallel.go).
 		joinrel.ConsiderParallel = joinrelConsiderParallel(s, rel1, rel2, clauses)
+		joinrel.part, joinrel.partKnown = s.joinPartition(rel1, rel2, clauses, sjinfo), true
 		// R54 Step-0: the admission record for the S1/S2 separation. Inside
 		// the created branch, so first-writer-wins matches the trace's
 		// `created` semantics above; later pairs spanning this relset reuse

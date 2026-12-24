@@ -392,6 +392,11 @@ nullable side (`s.d IS NULL`), which stays above all joins and keeps such a stat
 
 Left: the last two rows; a sublink that reads only outer rows is a SubPlan, in PostgreSQL an InitPlan of the subquery.
 
+**Virtual generated columns (P16-46, done).** goopg stores them for local tables, and a condition read the stored value: it was estimated by statistics that PostgreSQL does not have, and a constant column was not folded. `expandVirtual` (`virtualcolumns.go`) puts the expression into WHERE and ON conditions when they are resolved, as `expand_virtual_generated_columns` does.
+- Where an outer join can replace the row by NULLs, the column stays unless its expression is strict for a column it reads; PostgreSQL has a PlaceHolderVar there, and the stored column is one. A condition with the whole row keeps the column too, since a NULL row is known by its columns.
+- Targets, GROUP BY, ORDER BY and RETURNING still read the column, so EXPLAIN shows its name there.
+- An index on an expression serves no condition in goopg yet, neither `a * 2 = 20` nor the virtual column that stands for it.
+
 A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
 The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
 the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go` tests it, and `subquerypushqual_ast.go` needs `contain_leaked_vars`. The present order is luck of the cost sort and must not be relied on.
@@ -414,9 +419,10 @@ the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go
 
 Left: 3294 (name of a whole row in EXPLAIN), 3304 (partitionwise, document 13), 569 (a derived table inside a derived table below an outer join is not flattened).
 
-**Memoize.** `memoizeCacheKeys` (`joinpathsmemoize.go:353`) takes keys only from `IndexClauses`. `get_memoize_path` (joinpath.c:675) takes `ppi_clauses` and `lateral_vars` of any inner path. Change: keys from `paramClauses`
-of the path (foreign scans have them in `foreignparam.go`) and from the lateral references of a subquery. Keep PostgreSQL's refusals: SEMI and ANTI without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for
-lateral references. Entries: 681, scan "goopg has no Memoize above a foreign scan".
+**Memoize.** Done for every inner path that PostgreSQL caches (`get_memoize_path`, joinpath.c:675): index and bitmap scans, an Append of them, foreign scans, and LATERAL subqueries and functions. `memoizeCacheKeys` takes the keys from the parameterised conditions of the path and from the
+lateral references of the leaf. PostgreSQL's refusals are kept: SEMI and ANTI joins without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for lateral references and for operators that do not hash.
+A LATERAL item outside the join search gets its Memoize from `memoizeLaterals`, by cost. The probe of an index join stays fused with its cache (`InnerMemo`); every other inner side has a `memoizeScanOp`. The cache may use `work_mem * hash_mem_multiplier`, as the planner counts.
+Differences: a LATERAL subquery with a volatile function is not cached (PostgreSQL looks for volatile functions in the `reltarget` of the leaf, which has only the columns of the subquery, and so runs the function once per key), and EXPLAIN ANALYZE has no "Memory Usage".
 
 **Parameters of an outer relation.** A parameterised path for a *join* relation does not exist for foreign tables, nor for subqueries whose body reads the outer relation below an outer join (1100, 4051).
 `get_joinrel_parampathinfo` (relnode.c) and `reparameterize_path` for appends. The wrapper's part is there: `GetForeignJoinPaths` gets the required outer relations in the `FdwRelContext`; `foreignparam.go` calls it as for base relations. Size M.
@@ -516,15 +522,35 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 
 - **Tables**, analyzed, all but t0 and t5 with 4 to 6 rows and NULLs: `t0(a,b)` empty; `t1(a primary key, b, c)`; `t2(a, b, d not null)`, index (b,a); `t3(a unique not null, e)`; `t4(a, b, f)`, index (a). With `BIG=1` also
   **`t5(a primary key, b, c)`, 3000 rows**, `b = nullif(i%50,7)` with an index, `c = nullif(i%7,3)`: small outer sides then take an index on it. At most one t5 in a query, or it runs into the timeout.
+  `t6(a, b, g, h)` has the generated columns `g` (stored) and `h` (virtual); v10 has a check option, v11 is a view on t6 with a sublink.
+- **DML** (`DML=1`): UPDATE, DELETE, INSERT ... SELECT and MERGE on the tables and through views, with RETURNING, each as `begin; ...; select from the table; rollback`. A statement whose result depends on the order of the joined rows says nothing:
+  with a second item in FROM the generator writes only values of the target, and RETURNING shows only the target.
 - **Grammar**: random and recursive. A node is `N(parts, alts)`: parts are texts and nodes, alts are simpler replacements (`true` for a condition, one side for a join, `1` for a value, nothing for a WHERE).
-  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation), a view (v1 to v9) or LATERAL; it can have an alias list, and conditions and values can read its whole row.
+  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation), a view (v1 to v11), a function (`generate_series`, `unnest` of two arrays) or LATERAL; it can have an alias list, and conditions and values can read its whole row.
   - With `BIG=1` half of the joins inside a sublink or LATERAL have a key that **mixes a sibling and an outer column**: `s.a = i.a + o.a`.
+  - A query can have a set-returning function in the select list, or only in ORDER BY. Rows are compared with rows (`=`, `<`, IN, `.*`).
   - Values: columns, constants, `coalesce`, `+1`, scalar sublinks (an aggregate, an aggregate of outer columns, `ORDER BY 1 LIMIT 1`, and with `BIG=1` a bare `SELECT value FROM t WHERE t.x = outer` without LIMIT, where the value may read the outer row: §2.10).
   - Conditions: comparisons, IS NULL, IS DISTINCT FROM, AND, OR, NOT, EXISTS, IN, NOT IN, ANY, ALL; in sublinks half of the WHERE conditions compare with an outer column.
 - **Verdict**: PostgreSQL first. An error there other than 21000 discards the query. Then sorted rows are compared; two errors are equal if the SQLSTATE is. Classes: `W` other rows, `M` missing error, `E` plus the message with numbers and names masked.
 - **Shrinking**: replace nodes by their alternatives as long as the class stays the same, at most 400 attempts, for the first K queries of a class.
-- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct, row, view, alias). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
+- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct, row, view, alias, dml, srf, generated). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
 - **Comparing two builds**: same seed with `N` and `K=0`, then `diff` of the two `LOG` files. A run limited by time does not compare the same queries.
+
+## 11. Rows, functional notation, ctid
+
+Done (P16-30, P16-43); the tests are `TestPort_RecordSemantics`, `TestPort_OuterCtid` and `TestPort_OuterJoinKeepsRows`.
+
+- **Comparison.** Between two row constructors the fields are compared one by one with three values (`make_row_comparison_op`). If one side is the row of a relation, the operator is `record_eq` or `record_cmp`: two NULL fields are equal, and NULL sorts last.
+  `RowExpr.Whole` tells them apart. Such an equality is never a merge key, and a hash key only if the text of all field types is canonical (`recordTextIsKey`): a row is a text in goopg, so `1.0` and `1.00` differ in GROUP BY, DISTINCT and `= ANY (array)`.
+- **Missing or NULL.** The row of a relation is NULL only if an outer join did not find it (`RowExpr.NotNullElem`, `Datum.IsNullExtended`). The changed row in RETURNING always exists, even if a NULL was read from an outer join; the source in WHEN NOT MATCHED BY SOURCE does not.
+- **`f(t)` and `t.f`** are the same (`ParseFuncOrColumn`): a column wins for `t.f`, then a function of the row type is looked up. In a function in SQL `$1.a` and `arg.a` are fields of the argument. The name of a function in FROM with a scalar result is its one column, not a row.
+- **Relations of a clause.** `rel.*` and a bare relation name count in `pull_varnos` (`sjiQualRelids`), otherwise min_lefthand is too small.
+- **RIGHT and FULL JOIN.** The right side is never LATERAL to the left one. It can read the items before the whole join.
+- **ctid of an outer row** is `OuterColumnRef` with the index `CTIDIndex`; it is passed to the SubPlan as an argument, or travels with the row in `ctx.OuterRows` (SET, MERGE, ON CONFLICT, RETURNING, CTE).
+- **A lateral leaf** (a derived body of a pulled sublink) runs one level below the statement. A condition that the search puts on it is raised by one level.
+
+Open: "cannot compare dissimilar column types" (42804) is not raised, except for different numbers of columns.
+PostgreSQL 18.3 returns the *constants* of a source subquery in WHEN NOT MATCHED BY SOURCE; goopg returns NULL for all its columns.
 
 ## Tasks
 
@@ -545,7 +571,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-45 | done: user-defined operators as merge and hash clauses; members of built-in operator families (§8) | P16-10 | M | `operator_call.go`, `joinpaths.go`, `operators_ddl.go` | `TestPort_JoinableOperators`; regress `equivclass` |
 | P16-13 | Constants, gates on outer rows, HAVING (§7) | P16-4 | M | `pseudoconstant_gate.go`, `havingtowhere.go`, `foreignclause.go`, `joinsearchseam.go` | 696; join "a constant is not carried over", "checks the condition on the outer row above"; upper "keeps a condition on an InitPlan" |
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
-| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
+| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7). Memoize is done; parameterised joins are not |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
 | P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |

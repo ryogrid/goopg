@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/testutil/cluster"
+	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
 // multiRows makes, for each row of m, an xmax that is a MultiXactId (step: a
@@ -30,6 +31,11 @@ var multiRows = []struct {
 	{"update committed, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
 	{"update of an indexed column rolled back, KEY SHARE", []string{"begin; update m set c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0, 0},
 	{"update of an indexed column, KEY SHARE", []string{"begin; update m set b = 1, c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
+	{"second update of a HOT chain, KEY SHARE", []string{"update m set b = 1 where a = $r", "begin; update m set b = 2 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 2, 2},
+	{"second update of a HOT chain rolled back, KEY SHARE", []string{"update m set b = 1 where a = $r", "begin; update m set b = 2 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 1, 1},
+	{"KEY SHARE, update rolled back, another one", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "update m set b = 2 where a = $r", "2:commit"}, 2, 2},
+	{"KEY SHARE rolled back, update", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "2:rollback", "commit"}, 1, 1},
+	{"KEY SHARE, update, both committed", []string{"2:begin; select from m where a = $r for key share", "update m set b = 1 where a = $r", "2:commit"}, 1, 1},
 	{"delete rolled back", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; rollback to s; commit"}, 0, 0},
 	// The dead index entry says that the row was deleted.
 	{"delete, seen by an index scan", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; release s; commit"}, -1, -1},
@@ -39,8 +45,7 @@ var multiRows = []struct {
 }
 
 // Rows whose xmax is a MultiXactId are the same after a restart, a crash and
-// VACUUM, also when other rows have got new multis since. A crash without a
-// checkpoint is not here: WAL has no records of multis yet.
+// VACUUM, also when other rows have got new multis since.
 func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -50,6 +55,7 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 		lost bool
 	}{
 		{"clean", cluster.ShutdownFast, false, false},
+		{"crash", cluster.ShutdownImmediate, false, false},
 		{"crash after a checkpoint", cluster.ShutdownImmediate, true, false},
 		{"older directory, clean", cluster.ShutdownFast, false, true},
 		{"older directory, crash", cluster.ShutdownImmediate, true, true},
@@ -82,20 +88,7 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for i, row := range multiRows {
-					if _, err := one.ExecContext(ctx, fmt.Sprintf("insert into m values (%d, 0, 0)", from+i)); err != nil {
-						t.Fatal(err)
-					}
-					for _, step := range row.steps {
-						conn := one
-						if s, ok := strings.CutPrefix(step, "2:"); ok {
-							conn, step = two, s
-						}
-						if _, err := conn.ExecContext(ctx, strings.ReplaceAll(step, "$r", fmt.Sprint(from+i))); err != nil {
-							t.Fatalf("%s: %s: %v", row.name, step, err)
-						}
-					}
-				}
+				makeMultiRows(t, one, two, from)
 			}
 			query := func(q string) string {
 				t.Helper()
@@ -228,7 +221,7 @@ func forgetMultis(t *testing.T, dataDir string) {
 			t.Fatal(err)
 		}
 	}
-	dropFeature(t, dataDir, "multixact-files")
+	dropFeature(t, dataDir, "multixact-wal")
 }
 
 func dropFeature(t *testing.T, dataDir, feature string) {
@@ -244,5 +237,119 @@ func dropFeature(t *testing.T, dataDir, feature string) {
 	}
 	if err := os.WriteFile(name, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func makeMultiRows(t *testing.T, one, two *sql.Conn, from int) {
+	t.Helper()
+	ctx := context.Background()
+	for i, row := range multiRows {
+		if _, err := one.ExecContext(ctx, fmt.Sprintf("insert into m values (%d, 0, 0)", from+i)); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range row.steps {
+			conn := one
+			if s, ok := strings.CutPrefix(step, "2:"); ok {
+				conn, step = two, s
+			}
+			if _, err := conn.ExecContext(ctx, strings.ReplaceAll(step, "$r", fmt.Sprint(from+i))); err != nil {
+				t.Fatalf("%s: %s: %v", row.name, step, err)
+			}
+		}
+	}
+}
+
+// A standby has the rows and the multis of its primary, before and after its
+// promotion, and gives out other multis then. Either can be PostgreSQL.
+func TestE2E_MultiXactReplication(t *testing.T) {
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	goopg := func(t *testing.T, name string) *tapnode.Node { return tapnode.NewGoopg(t, repo, name) }
+	pg := func(t *testing.T, name string) *tapnode.Node { return tapnode.NewPG(t, repo, name) }
+	for _, tc := range []struct {
+		name    string
+		primary func(*testing.T, string) *tapnode.Node
+		standby func(testing.TB, string, string, *tapnode.Node, string, bool) *tapnode.Node
+	}{
+		{"goopg to goopg", goopg, tapnode.InitFromBackupGoopg},
+		{"goopg to PostgreSQL", goopg, tapnode.InitFromBackupPG},
+		{"PostgreSQL to goopg", pg, tapnode.InitFromBackupGoopg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.primary(t, "primary")
+			p.AppendConf("autovacuum = off")
+			p.Start()
+			p.SafePSQL("postgres", "create table m (a int primary key, b int, c int); create index on m (c)")
+			run := func(n *tapnode.Node, from int) {
+				t.Helper()
+				db, err := sql.Open("postgres", n.ConnStr()+" sslmode=disable")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				one, err := db.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				two, err := db.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				makeMultiRows(t, one, two, from)
+			}
+			run(p, 100)
+			backup := p.Backup("b")
+			run(p, 200)
+			s := tc.standby(t, repo, "standby", p, backup, true)
+			s.Start()
+			run(p, 300)
+			waitForCatchup(t, p, s)
+			check := func(n *tapnode.Node, when string, froms ...int) {
+				t.Helper()
+				var want []string
+				for _, from := range froms {
+					for i, row := range multiRows {
+						if row.want >= 0 {
+							want = append(want, fmt.Sprintf("%d:%d", from+i, row.want))
+						}
+					}
+				}
+				for _, index := range []string{"on", "off"} {
+					got := n.SafePSQL("postgres", "set enable_seqscan = "+map[string]string{"on": "off", "off": "on"}[index]+
+						"; set enable_indexscan = "+index+"; set enable_bitmapscan = "+index+
+						"; select string_agg(a || ':' || b, ' ' order by a) from m where a > 0")
+					if got != strings.Join(want, " ") {
+						t.Errorf("%s, index scan %s:\n got %s\nwant %s", when, index, got, strings.Join(want, " "))
+					}
+				}
+			}
+			check(p, "primary", 100, 200, 300)
+			check(s, "standby", 100, 200, 300)
+			// Frozen, no row has a multi or an unfrozen id.
+			p.SafePSQL("postgres", "vacuum freeze m")
+			waitForCatchup(t, p, s)
+			check(p, "primary, frozen", 100, 200, 300)
+			check(s, "standby, frozen", 100, 200, 300)
+			ids := "select relfrozenxid, relminmxid from pg_class where relname = 'm'"
+			if a, b := p.SafePSQL("postgres", ids), s.SafePSQL("postgres", ids); a != b || strings.HasSuffix(a, "|1") {
+				t.Errorf("relfrozenxid and relminmxid are %s, on the standby %s", a, b)
+			}
+			p.Stop(tapnode.StopFast)
+			s.Promote()
+			check(s, "promoted", 100, 200, 300)
+			run(s, 400)
+			check(s, "promoted, with new multis", 100, 200, 300, 400)
+			s.SafePSQL("postgres", "vacuum m")
+			check(s, "after vacuum", 100, 200, 300, 400)
+			s.Stop(tapnode.StopFast)
+			if s.Flavor() == tapnode.Goopg {
+				cold := tapnode.ColdStartPG(t, s, "pg")
+				check(cold, "PostgreSQL on the directory", 100, 200, 300, 400)
+				run(cold, 500)
+				cold.SafePSQL("postgres", "vacuum (freeze, full) m")
+				check(cold, "PostgreSQL after vacuum", 100, 200, 300, 400, 500)
+				cold.Stop(tapnode.StopFast)
+			}
+		})
 	}
 }

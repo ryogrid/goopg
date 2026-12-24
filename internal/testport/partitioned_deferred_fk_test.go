@@ -382,3 +382,33 @@ func TestPort_PartitionedAddForeignKeySatisfiedSucceeds(t *testing.T) {
 		t.Fatalf("drop parent: %v", err)
 	}
 }
+
+// A partition can have a deferred foreign key of its own. If the table was
+// rewritten in the transaction, all rows of the partition are checked, and none
+// of the other partitions.
+func TestPort_DeferredFKOfOnePartition(t *testing.T) {
+	c := newCluster(t, "partowndeferfk")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	if err := runSQLSimple(t, c, `create table ra (i int primary key); insert into ra values (1);
+		create table pa (k int, v int) partition by list (k);
+		create table pa1 partition of pa for values in (1);
+		create table pa2 partition of pa for values in (2);
+		alter table pa1 add constraint own foreign key (v) references ra deferrable initially deferred;
+		insert into pa values (2, 99)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sql  string
+		fail bool
+	}{
+		{"insert into pa values (1, 1)", false},
+		{"insert into pa values (1, 1); alter table pa alter v type bigint", false},
+		{"insert into pa values (1, 7)", true},
+		{"insert into pa values (1, 7); alter table pa alter v type int", true},
+	} {
+		if err := runSQLSimple(t, c, "begin; "+tc.sql+"; commit"); isFKErr(err) != tc.fail || !tc.fail && err != nil {
+			t.Errorf("%s: %v", tc.sql, err)
+		}
+	}
+}

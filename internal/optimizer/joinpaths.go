@@ -118,7 +118,34 @@ func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo, hash bool) (
 // not mergejoinable.
 func unusableKey(e Expr, hash bool) bool {
 	eq, ok := e.(*BinaryOp)
-	return ok && (hash && eq.NoHash || !hash && eq.NoMerge)
+	return ok && (hash && eq.NoHash || !hash && eq.NoMerge || recordEquality(eq) && !(hash && recordTextIsKey(eq)))
+}
+
+// recordEquality reports a comparison of whole rows. PostgreSQL merges and
+// hashes them; goopg would compare the text of a row, see recordTextIsKey.
+func recordEquality(eq *BinaryOp) bool {
+	l, lok := eq.Left.(*RowExpr)
+	r, rok := eq.Right.(*RowExpr)
+	return lok && l.Whole || rok && r.Whole
+}
+
+// recordTextIsKey says that equal rows have the same text, as a hash key needs
+// it: 1.0 and 1.00 do not.
+func recordTextIsKey(eq *BinaryOp) bool {
+	for _, side := range []Expr{eq.Left, eq.Right} {
+		row, ok := side.(*RowExpr)
+		if !ok {
+			return false
+		}
+		for _, t := range row.Types {
+			switch commonTypeCanonical(t.Name) {
+			case "bool", "int2", "int4", "int8", "oid", "text", "varchar", "name", "date", "timestamp", "timestamptz", "uuid", "bytea":
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // fullJoinByLoop says that a FULL JOIN runs as a nested loop: a condition is an
@@ -126,6 +153,9 @@ func unusableKey(e Expr, hash bool) bool {
 // operator family, which goopg cannot.
 func fullJoinByLoop(jt parser.JoinType, clauses []*restrictInfo) bool {
 	return jt == parser.JoinFull && slices.ContainsFunc(clauses, func(ri *restrictInfo) bool {
+		if eq, ok := ri.clause.(*BinaryOp); ok && !ri.pushedDown && eq.Op == parser.OpEq && recordEquality(eq) {
+			return !recordTextIsKey(eq)
+		}
 		x, ok := ri.clause.(*FuncCall)
 		return ok && !ri.pushedDown && joinableCall(x)
 	})
@@ -480,6 +510,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// :1881-1890, consider_parallel_nestloop :2171-2178). Reading the raw
 	// side instead joins every duplicate of the semi join's RHS.
 	mu := mergeUnique{side: uniq, innerUnique: s.extraInnerUnique(outer, inner, jt, joinQuals, uniq, sjinfo)}
+	cp.innerUnique = mu.innerUnique
 	switch uniq {
 	case uniqueSideOuter:
 		mu.path = createUniquePath(outer, outer.CheapestTotal, sjinfo, cp)
@@ -562,8 +593,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 				// inner rel is proven unique for the restriction list. A
 				// merge whose every join clause is a merge clause then never
 				// rewinds its inner (skip_mark_restore).
-				innerUnique := jt != parser.JoinSemi && jt != parser.JoinAnti &&
-					(uniqInnerUnique || (uniq != uniqueSideInner && s.innerRelProvenUnique(outer, inner, clauses, true)))
+				innerUnique := mu.innerUnique
 				// mergejointuples: what the merge operator emits, before the
 				// residual filters it to joinrel.Rows. Computed ONCE here, where
 				// the searchCtx (and so the selectivity model) is in scope, and
@@ -709,9 +739,8 @@ func rightSemiAntiForDirection(sjinfo *SpecialJoinInfo, outer, inner *RelOptInfo
 //   - RIGHT_SEMI is serial only (PG refuses a partial RIGHT_SEMI hash);
 //     RIGHT_ANTI also files a Parallel Hash partial path, whose participants
 //     merge their match bits before one of them sweeps (slice 3);
-//   - final_cost_hashjoin's generic branch: the right jointypes are neither
-//     JOIN_SEMI nor JOIN_ANTI there, and goopg proves no inner_unique for them
-//     (PG would try innerrel_is_unique — ledgered).
+//   - final_cost_hashjoin's generic branch, unless the inner side is unique:
+//     the right jointypes are neither JOIN_SEMI nor JOIN_ANTI there.
 func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, clauses []*restrictInfo, cp costParams, sjinfo *SpecialJoinInfo, rjt parser.JoinType) {
 	o, i := outer.CheapestTotal, inner.CheapestTotal
 	if o == nil || i == nil || pathParamByRel(o, inner) || pathParamByRel(i, outer) {
@@ -722,6 +751,18 @@ func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, c
 		return
 	}
 	final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, rjt, keys, clauses)
+	joinQuals := joinQualsOnly(clauses)
+	cp.innerUnique = s.innerRelProvenUnique(outer, inner, joinQuals, true)
+	if cp.innerUnique {
+		// compute_semi_anti_join_factors with the special join's selectivity,
+		// whose left side is the inner relation here.
+		f := s.semiAntiJoinFactorsFor(inner, outer, sjinfo.Jointype, joinQuals)
+		final.innerUnique, final.outerMatchFrac, final.matchCount = true, f.outerMatchFrac, 1
+		if f.outerMatchFrac > 0 {
+			sel, _ := s.innerUniqueMatchFactors(inner, joinQuals)
+			final.matchCount = max(1, sel*inner.Rows/f.outerMatchFrac)
+		}
+	}
 	bucket := s.estimateHashBucketSize(keys, inner.Relids)
 	addHashJoinPath(joinrel, outer, inner, cp, rjt, keys, residual, bucket, final, uniqueSideNone, sjinfo)
 	// hash_inner_and_outer's parallel block admits JOIN_RIGHT_ANTI as a

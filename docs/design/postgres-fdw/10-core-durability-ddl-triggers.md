@@ -130,7 +130,7 @@ After a clean stop, and equally after `kill -9`, these are gone:
 | user triggers, `tgenabled` | `tbl.Triggers` only (`execCreateTrigger`, `operators_ddl.go:22785`) | pg_trigger 2620 (§9), pg_class.relhastriggers |
 | indexes of partitioned tables, their pg_inherits links, `relispartition` | written, but skipped by `loadUserIndexesFromHeapForDB` (`initdb/open.go:4782`); a partition created later gets **no index** and its primary key is not enforced | read relkind `I`, then `IndexPartitionChildren` from pg_inherits |
 | foreign key to a partitioned table | loads as `REFERENCES p()` because the key above is missing | follows from the line above |
-| rules | `tbl.Rules` and a compat registry (`execCreateRule` 23054) | pg_rewrite 2618; views already do (`sys_pg_rewrite.go`) |
+| rules | `tbl.Rules` and a compat registry (`execCreateRule`) | pg_rewrite 2618; views already do (`sys_pg_rewrite.go`) |
 | comments | `catalog.SetComment` | pg_description 2609, pg_shdescription 2396 |
 | default privileges | `catalog/default_acl.go` | pg_default_acl 826 |
 | `GRANT ... ON PARAMETER` | `parameterACLOIDs` | pg_parameter_acl 6243 |
@@ -151,10 +151,15 @@ partitions. An index created again under the name of one that was not loaded sup
 (`initdb/catalog_heap_reload.go:2399`) that runs after tables and functions. Order: trigger → index of partitioned table → description → the rest. The action of a rule is stored as text in `ev_action` in
 the form the view writer uses for non-canonical trees; which rules goopg executes does not change here.
 A generic guard: `TestCatalogRestartParity` creates one object of every kind, compares a fixed list of catalog queries before and after a restart, and fails on any difference. The kinds of the table and of the list above are its start.
-As built: it covers all kinds that have rows. Rules, comments, languages, default and parameter privileges are added to it by P14-8.
+As built: it covers all kinds that have rows, with P14-8 also rules (tables and views), comments, languages, casts and default and parameter privileges.
 
-**Also seen.** After a clean stop, sequences and identity columns skip up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. The reload must take
-`last_value` from the page; `sys_pg_sequence.go`. `nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
+**As built (P14-8, P14-38).** `ev_qual` and `ev_action` hold the text of the condition and of the action as it was written (`catalog.RuleInfo`), and `<>` where there is none; a rule stays under its name when it is replaced. So `pg_get_ruledef` shows the action as the user wrote it, not in PostgreSQL's layout, a name
+without a schema stays one, and a column renamed later is not followed. Rules are still not applied to queries; COPY refuses the tables that have them as PostgreSQL does. pg_language has a row for each language of the database, also those of initdb. A cast belongs to its database (`Cast.DBOid`): before, the same CREATE CAST in
+a second database replaced the function of the first one's. DROP FUNCTION and DROP TYPE take or refuse the casts that depend on them. The function of a cast is stored but not called: that is not part of this document.
+
+**Also seen.** After a clean stop, sequences and identity columns skipped up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. In goopg the page
+holds the logged value while the server runs, which saves a page write per `nextval`; a clean stop writes the true counters, logged, before the shutdown checkpoint (`executor.WriteSequenceCounters`, P14-52).
+`nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
 
 ## 5. Names are case-sensitive
 
@@ -285,10 +290,10 @@ Change: the append's children emit `tableoid` and `ctid` as resjunk columns (`ad
 **Recheck.** `recheckChildren` (`optimizer/epqplan.go:223`) and `canRecheckRows` (308) do not know set operations, function scans and materialized CTEs. There goopg returns a row that no longer matches. PostgreSQL gives these relations `ROW_MARK_COPY`: the whole row is carried
 and handed to the recheck plan (`EvalPlanQualFetchRowMark`). Change: `RecheckLeaves` gets the kind "copy", whose row comes from the current join row; Append over partitions uses the locked child.
 **As built.** Rows of a subquery, function, VALUES, WITH query or set operation are copied as junk columns, one for each field (`copyRows`), and not as one composite value: goopg has no whole-row datum that keeps the types of a subquery's columns.
-The inner side of a semi or anti join has no mark and is read again. PostgreSQL marks it: with `EXISTS` the recheck takes the row that was found before, and does not look for another one that fits the new version; with `NOT EXISTS` it finds none, so the row stays also if one fits now. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
+A semi join returns the junk columns of its inner side behind the outer row (`Join.marks`): the recheck takes the row that was found before, and does not look for another one that fits the new version. With `NOT EXISTS` there is none, so the row stays also if one fits now. An inner side that cannot be marked (a system catalog, an index scan by a row comparison, a UNION ALL) is read again. UPDATE and DELETE have no join for `IN` and `EXISTS` in WHERE; they evaluate the subquery again for the new version, so they change a row that has another match now, which PostgreSQL leaves out. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
 Not computed again, and so checked only with the scan's own condition: plans with an index scan by a row comparison, a lateral semi join over a copied relation, and system catalogs.
 One difference is left on purpose: PostgreSQL gives the relation of a pulled-up UNION ALL a mark for a copy, but no member of it finds that mark, so the recheck reads *all* members again and joins the first row that fits.
-goopg checks the row that the join had. The row counts can differ if the locked row's join column was changed concurrently.
+goopg does the same if the members have the join condition (a parameterised Append, or a LATERAL subquery) and if a semi join made their rows unique (`ReadsUnionAgain`). Otherwise it checks the row that the join had. The row counts can differ if the locked row's join column was changed concurrently.
 
 **Risk.** Plan shape of FOR UPDATE queries through the new junk columns; compare the plan gates. **Tests.** `lockp`-style pairs of sessions per node kind as isolation specs; regress `select_distinct`, `privileges`, `updatable_views`.
 
@@ -447,7 +452,7 @@ Found on the way: an index on a `serial` column was written with a collation in 
 
 **WAL of older versions.** There the image is the next record that names the page. When a change meets a page whose checksum fails, `restoreTornFromNextImage` takes that image first, with its own LSN; the change is then older than the page and is skipped. If the next record that names the page has no image of it, the error stays. That hides nothing: the image replaces the page in any case. A standby that streams old WAL does not do it; its restart does.
 
-**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` have no change record, only the image on the first change; they are lost by a crash, as before.
+**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` had no change record, only the image on the first change; §18 has them now.
 
 **Tests.** `testport/recovery_torn_page_test.go`: every page changed since the redo pointer is torn after a kill, with and without checksums; PostgreSQL 18.3 recovers such a directory. `change_record_image_test.go`: each record over torn pages, tuple kept or not, old WAL.
 
@@ -463,8 +468,25 @@ It writes through: a multi is in the files before CreateFromMembers returns, so
 before a page can have it, and a killed server loses none. A checkpoint makes the
 files durable after it has written the heap pages. Members are written first and the
 end of the multi, which is the start of the next one, last: a multi whose end is set
-is complete, and the start goes on from pg_control's counters over the complete
-ones. Memory has up to 8192 multis.
+is complete. Memory has up to 8192 multis.
+
+**WAL.** The records are PostgreSQL's (`multixact/wal.go`): ZERO_OFF_PAGE,
+ZERO_MEM_PAGE and CREATE_ID come before the change of any page that has the multi, and
+redo knows TRUNCATE_ID too. The records of delete, update and lock have the xmax and
+the flags that the page has after the change (`storage.TupleXmax`), with the
+transaction's own number in the header; the record of a HOT update also has the xmax of
+the new version, which are the lockers of the old one. The counters are pg_control's,
+moved on by redo; the files are not asked, since they can have multis that WAL lost.
+Only for a directory without `multixact-wal` in `goopg_features` the start looks into
+them.
+
+**Lockers of the old version.** An update keeps the KEY SHARE locks of others: the old
+version's xmax has them besides the updater, and the new version gets them, also if it is
+on another page (`lockNewVersion`).
+
+**Limits.** As in GetNewMultiXactId: error 54000 when the ids come within 3 million of
+half of the number space after the oldest one, or the members within a segment of the
+oldest one's.
 
 **Older directories.** The first start looks at all tables once (`repairLostMultiXacts`)
 and replaces each multi that is not in the files. The new version that the row points
@@ -473,12 +495,47 @@ is visible again. Without a new version the row was deleted, or its update was r
 back and pruned. A dead entry in a btree index, or none in the primary key, proves the
 delete, since older versions never took a row with an unknown multi for dead. The
 other rows cannot be decided; they are visible again. The server log names the table
-and the ctids of the rows that are visible again, before their pages change. `multixact-files` in
+and the ctids of the rows that are visible again, before their pages change. `multixact-wal` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
-Open: WAL records (after a crash of the operating system the files can lack what
-heap pages have; a standby gets no multis), freezing and truncation, and with them the
-limits for the wraparound.
+Freezing and truncation: next section.
+
+### Freezing, relfrozenxid and truncation
+
+goopg kept relfrozenxid in memory. The oldest one of the tables that had one was the
+limit up to which a checkpoint removed pg_xact, so a table that no VACUUM had frozen
+was left out: after a million transactions a rolled back row of such a table was
+visible. relminmxid did not exist.
+
+- `commands/vacuum/cutoffs.go` is `vacuum_get_cutoffs`, `freeze.go` is
+  `heap_prepare_freeze_tuple` and `FreezeMultiXactId`. xmin stays and gets
+  `HEAP_XMIN_FROZEN`. A page is frozen if one of its tuples has to be; PostgreSQL also
+  does it when that costs no extra image, goopg does not. A tuple whose xmin has
+  aborted or whose multi is not known is no error, but stays and holds the table's
+  horizon back; the log names the relation. An all-frozen page has no ids at all.
+- A new table starts with the oldest running transaction. VACUUM writes relfrozenxid and
+  relminmxid into the pg_class row and datfrozenxid and datminmxid, the minimum of
+  pg_class, into pg_database, in place with `XLOG_HEAP_INPLACE`
+  (`executor/frozen_ids.go`). They never go back. goopg's TOAST tables have no pg_class
+  row, so the horizon of the table is that of both. A VACUUM of the database takes
+  the catalogs too, and `goopg_relstats`, which is in no catalog and is read
+  for the minimum.
+- The autovacuum launcher takes the database with the oldest datfrozenxid or datminmxid
+  if that is older than autovacuum_freeze_max_age or its multixact sibling, also
+  template0.
+- VACUUM warns about a horizon that is held back and about multixacts near wraparound as
+  `vacuum_get_cutoffs` does. A full pg_multixact/members lowers the age
+  (`MultiXactMemberFreezeThreshold`).
+- A standby of goopg takes both ids into its catalog when it replays the in-place change
+  of a pg_class row (`StreamReplayer.SetInplaceReplayHook`).
+- After a checkpoint pg_xact is truncated up to the oldest datfrozenxid, pg_subtrans up to
+  the oldest running transaction, and pg_multixact up to the oldest datminmxid with
+  `XLOG_MULTIXACT_TRUNCATE_ID`. A transaction can have read a multi just before
+  VACUUM removed it from the row, so those that run when the horizon is seen must end
+  first, and a later checkpoint truncates. pg_control has oldestXid and oldestMulti, and a start
+  takes older transactions for committed.
+- A directory without `frozen-ids` in `goopg_features` gets datfrozenxid from its pg_class
+  rows at the first start. Until then nothing is truncated.
 
 ## 19. Locks of the logical replication workers
 
@@ -507,7 +564,39 @@ does not wait. If the table is locked, it is tried again after
 `wal_retrieve_retry_interval`; the retry waits for the lock, visibly, before it stops the
 apply worker. `lock_timeout` does not apply to that wait.
 
-## 20. Roles by OID
+## 20. Foreign key queries lock the rows they find
+
+The queries of `ri_triggers.c` end with `FOR KEY SHARE`. goopg only looked at the
+referenced row, and waited if another transaction was deleting it at that moment. For the
+other order (the reference is there, not committed, and somebody deletes the parent) each
+DELETE and key UPDATE of a referenced table first read the whole referencing table for
+rows of open transactions. Between those two looks a reference could get lost, and in
+REPEATABLE READ a reference that was committed after the snapshot was not seen at all.
+
+`lockMatchingRow` (`operators_fk.go`) is now that query for one row: it finds the row by
+the unique index, or by a scan of the table, and locks it with `lockRowsOp.stampLock`. A
+row that was deleted meanwhile is not there; one that was updated has to match again; in
+REPEATABLE READ both are 40001. The check of a new reference, NO ACTION and RESTRICT use
+it, and the lock is all that a concurrent DELETE has to wait for. ADD CONSTRAINT and
+ATTACH PARTITION check without row locks as before (`assertParentExists`), like
+`RI_Initial_Check`.
+
+**Snapshots** (`beginRIQuery`, for `ri_PerformCheck`). In REPEATABLE READ the check of a
+new reference uses the transaction's snapshot, unless the referenced table is partitioned.
+The other queries see all that is committed; if they come to change a row that the
+transaction's snapshot does not see, that is 40001 (`riCrosscheck`). A trigger function
+that they fire has the transaction's snapshot.
+
+**Deferred.** The session keeps the events, one per row, not the names of the constraints:
+at COMMIT or SET CONSTRAINTS each is checked as it would have been at the end of its
+statement, and a deleted parent gives the message of a deleted parent. PostgreSQL refuses to
+rewrite or truncate a table with pending events. goopg does not yet, so if the file of the
+table is another one than when the event was queued, the whole table is checked.
+
+**Cost.** One row lock with its WAL record per new reference, as in PostgreSQL; none if the
+transaction has the lock already.
+
+## 21. Roles by OID
 
 Owners, privileges, default privileges, policies, user mappings and memberships have the
 OID of the role in memory, as the catalogs on disk do; a name is looked up when a
@@ -539,6 +628,22 @@ and for entries without a grantor or with a number for a name,
 
 there REVOKE ALL and GRANT again; then repeat the grants to the role itself. The ACLs of
 functions and types are right.
+
+## 21. Former definitions for logical decoding
+
+**Defect.** A walsender decodes a change with the names, columns and publications of its time. goopg's catalog has only the present, so DDL kept what it replaced in memory. After a restart or a crash of the publisher that was gone: rows changed before an `ALTER TABLE ... RENAME` or `ALTER PUBLICATION ... DROP TABLE` and not yet sent came under the new name, or not at all. DDL over the extended protocol or in a function was never kept, and a standby had nothing.
+
+**PostgreSQL** reads its versioned catalogs with a historic snapshot, and keeps the old rows with the slot's `catalog_xmin`.
+
+**Change (P14-54).** At `wal_level = logical` each DDL statement logs the definitions that it replaced (`xlog.DecodingHistory`), as JSON in a logical message with the prefix `goopg.decoding_history` and database 0. The record is ordinary: PostgreSQL replays it as nothing, and its decoding skips it because no slot has database 0 (`logicalmsg_decode`). A slot keeps the WAL from its `restart_lsn` on, which is all that it can still decode, so the entries that it needs are always there.
+
+- In memory are the entries since the server started, while a logical slot exists. A decoder that begins earlier first reads the WAL between its `restart_lsn` and that point (`Load`), once.
+- A standby takes the entries while it replays. The primary logs them also without a slot of its own, because the standby may have one.
+- Entries of a rolled back or crashed transaction do no harm: the changes after them are not decoded.
+
+**Cost.** Two passes over the tables of the database for each DDL statement; with 3000 tables an `ALTER TABLE` takes 170 ms instead of 134 ms. Nothing below `wal_level = logical`.
+
+**Not covered.** A change that another transaction makes between a DDL and its commit is decoded with the new definition. A running standby does not see an `ALTER` of a table that it knows (`RefreshCatalogAfterReplay`), so it decodes the changes after the last DDL with the old names until it is restarted.
 
 ## 22. Objects in pg_temp
 

@@ -177,6 +177,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column
@@ -449,6 +464,14 @@ a temporary type cannot have the name of a permanent one.
   A trigger whose function does not exist, or is one that goopg does not have
   (`tsvector_update_trigger`, `suppress_redundant_updates_trigger`), now raises an
   error when it fires; before, it did nothing.
+- **Comments**, **rules** and languages made with `CREATE LANGUAGE` were not stored
+  either. Give them again. goopg stores and dumps rules, but does not apply them to
+  queries.
+- **Casts** from or to composite types and enums were stored as casts from or to
+  `text`. `SELECT oid, castsource::regtype, casttarget::regtype, castfunc::regprocedure
+  FROM pg_cast WHERE oid >= 16384;` shows them; drop each as it is listed, for example
+  `DROP CAST (text AS text);`, and create it again. A cast with a function is stored
+  and dumped, but the function is not called.
 - `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
   `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
 - Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read
@@ -610,6 +633,17 @@ its own `SET search_path`.
 
 **`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
 standby reports only when the other side asks. Before, 0 was 10 seconds.
+
+**Subscribers no longer flush at each commit.** Apply workers now run with the subscription's
+`synchronous_commit`, which is `off` unless you set it, as in PostgreSQL. Nothing is lost when
+the subscriber crashes: it reports a commit to the publisher only after the flush, and the
+publisher sends the rest again. But a publisher that names the subscription in
+`synchronous_standby_names` waits for that flush, up to about `wal_writer_delay` (200 ms) for
+each commit. If it does, set on the subscriber:
+
+```sql
+ALTER SUBSCRIPTION s SET (synchronous_commit = on);
+```
 
 ## Directories that PostgreSQL uses too
 

@@ -78,7 +78,7 @@ func TestFieldSelection(t *testing.T) {
 	}
 	for _, c := range []struct{ sql, code, msg string }{
 		{"SELECT (c).nope FROM (SELECT ROW(1,'z')::ctyp AS c) s", "42703", `column "nope" not found in data type ctyp`},
-		{"SELECT (b).zz FROM wb b", "42703", `column "zz" not found in data type wb`},
+		{"SELECT (b).zz FROM wb b", "42703", `column b.zz does not exist`},
 		{"SELECT (1).x", "42809", "column notation .x applied to type integer, which is not a composite type"},
 		{"SELECT (ROW(1,2)).f3", "42703", `could not identify column "f3" in record data type`},
 		// A whole-row reference no grouping column covers: PG's error, where

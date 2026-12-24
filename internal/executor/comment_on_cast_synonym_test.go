@@ -19,7 +19,7 @@ func TestCommentOnCastResolvesTypeNameSynonym(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	if err := runDDL(t, ctx, `CREATE CAST (float4 AS text) WITHOUT FUNCTION`); err != nil {
+	if err := runDDL(t, ctx, `CREATE CAST (float4 AS text) WITH INOUT`); err != nil {
 		t.Fatalf("CREATE CAST (float4 AS text): %v", err)
 	}
 	// "real" is PG's built-in synonym for float4; a real pg_dump cluster

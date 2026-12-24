@@ -434,7 +434,10 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			if bs, ok := unwrapNLIInner(v.inner).(*bitmapHeapScanOp); ok {
 				return bs, nil
 			}
-			return nliInnerIndexScan(v.inner), nil
+			if is := nliInnerIndexScan(v.inner); is != nil {
+				return is, nil
+			}
+			return nil, nil // the cache of an index-only scan
 		// Known non-TID terminals — legitimate, no error.
 		// A LockRows above one of these gets only the relation-level lock
 		// and the slot side-channel (drainAndStamp fallback).
@@ -459,6 +462,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			*tsTokenTypeOp,
 			*callOp,
 			*foreignScanOp,
+			*memoizeScanOp, // no scan stands on a cached row
 			*recursiveUnionOp:
 			return nil, nil
 		// Barrier / DML / utility operators — with the M0128-P6.1
@@ -548,6 +552,8 @@ func disableFilterReadAhead(op Operator) {
 			// The inner is an index probe (nliInner), not an operator tree —
 			// no filterOp can sit there.
 			op = v.outer
+		case *memoizeScanOp:
+			op = v.child
 		default:
 			return
 		}
@@ -729,6 +735,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	case *projectSetOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *materializeOp:
+		return markJoinPreserveCTID(v.child, targetRel)
+	case *memoizeScanOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *instrumentedOp:
 		return markJoinPreserveCTID(v.inner, targetRel)
@@ -2108,7 +2116,7 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2116,16 +2124,7 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// MultiXact membership is process-shared in-memory state, not yet persisted
-	// through the heap-lock WAL record (which carries a single xid + strength, so
-	// logging one record for the strongest holder would mis-describe the multi on
-	// replay). Mark the page dirty without a logical lock record. Lock-only
-	// multixact state is transient — the holders' transactions do not survive a
-	// crash — so losing it on recovery is correct. WAL persistence of multixact
-	// members is deferred (see docs/design/0118-0002). M0118-0003.
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // stampMultiUpdaterLock is the updater-bearing MultiXact producer
@@ -2195,7 +2194,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2203,13 +2202,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// Same WAL-persistence caveat as stampMultiLock: membership is in-memory
-	// process-shared state, marked dirty without a logical heap-lock record (the
-	// record carries a single xid + strength and cannot describe a multi). WAL
-	// persistence of multixact members is deferred (docs/design/0118-0002).
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // updaterXID returns the transaction id of the *updater* recorded in a tuple's
@@ -2480,9 +2473,16 @@ func markHeapLockDirty(
 	rel storage.RelFileNode, blk storage.BlockNumber,
 	lineSlot uint16, xmax storage.TransactionID,
 ) error {
-	// No forward link of an update that rolled back (heap_lock_tuple).
-	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
 		return err
+	}
+	// No forward link of an update that rolled back. That of an update whose
+	// transaction is a member of the MultiXactId stays (heap_lock_tuple).
+	if stamped.Infomask&storage.HeapXmaxLockOnly != 0 {
+		if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+			return err
+		}
 	}
 	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
@@ -2490,13 +2490,8 @@ func markHeapLockDirty(
 		ctx.Pool.MarkDirty(slot)
 		return nil
 	}
-	tup, err := storage.PageGetHeapTupleNoCopy(slot.Page(), lineSlot)
-	if err != nil {
-		return err
-	}
-	infomask, infomask2 := tup.Header.Infomask, tup.Header.Infomask2
 	if err := ctx.Pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-		return logLock(rel, blk, lineSlot, xmax, infomask, infomask2, image)
+		return logLock(rel, blk, lineSlot, stamped, image)
 	}); err != nil {
 		return err
 	}

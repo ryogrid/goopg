@@ -34,7 +34,11 @@ import (
 // test asserts the two agree. Threaded from the session at path-generation time
 // (C3.2/C4); until then the defaults are used.
 type costParams struct {
-	ctx               context.Context // of the statement
+	ctx context.Context // of the statement
+	// innerUnique is extra->inner_unique of the pair of relations whose join
+	// paths are being made (JoinPathExtraData): the inner one has at most one
+	// row for a row of the outer one. Each join path keeps it.
+	innerUnique       bool
 	seqPageCost       float64
 	randomPageCost    float64
 	cpuTupleCost      float64
@@ -537,6 +541,21 @@ func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal floa
 func costAgg(cp costParams, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, nAggs int, inWidth int) Cost {
 	return costAggClause(cp, strategy, inputRows, inputStartup, inputTotal, numGroupCols, numGroups, nAggs, inWidth,
 		legacyAggCosts(cp, nAggs))
+}
+
+// costAggNode is costAggClause for one of the arms of agg. A GROUP BY of
+// constants only (GroupedNoKeys) goes through the arms of the plain aggregate,
+// but PostgreSQL has AGG_SORTED with no columns there, or a Group without
+// aggregates: the group starts with its first row. Serial, partial and finalize
+// arms have to agree, or one of them wins by its startup cost alone.
+func costAggNode(cp costParams, agg *Aggregate, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, inWidth int, ac aggCosts) Cost {
+	if agg.GroupedNoKeys && numGroupCols == 0 {
+		if len(agg.Aggs) == 0 {
+			return Cost{Startup: inputStartup, Total: inputTotal}
+		}
+		strategy = AggStrategySorted
+	}
+	return costAggClause(cp, strategy, inputRows, inputStartup, inputTotal, numGroupCols, numGroups, len(agg.Aggs), inWidth, ac)
 }
 
 // costAggClause is cost_agg (costsize.c) over the AggClauseCosts that

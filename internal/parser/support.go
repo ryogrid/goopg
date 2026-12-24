@@ -3550,7 +3550,7 @@ func commentConstraint(name string, onDomain bool, table ObjectName) *CommentOnS
 
 func commentCast(src, dst string) *CommentOnStmt {
 	cs := NewCommentOnStmt(0, "cast", ObjectName{}, "")
-	cs.CastSource, cs.CastTarget = src, dst
+	cs.CastSource, cs.CastTarget = strings.ReplaceAll(src, " . ", "."), strings.ReplaceAll(dst, " . ", ".")
 	return cs
 }
 

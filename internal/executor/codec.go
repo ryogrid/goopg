@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -1778,6 +1779,9 @@ func decodePhysicalPGValueMctxStyled(t catalog.Type, data []byte, sctx *mmgr.Con
 // pointer here would turn a copy into silent aliasing.
 func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sctx *mmgr.Context, st array.OutputStyle) (Datum, int, error) {
 	if t.IsArray {
+		if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer, as for text below
+			return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+		}
 		// The array path is rare and not hot; a copy here keeps the change
 		// contained to this signature rather than cascading through the
 		// array decoder.

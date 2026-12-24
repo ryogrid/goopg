@@ -13,8 +13,18 @@ import (
 
 func openAt(t *testing.T, dir string, next MultiXactId, offset uint32) *Store {
 	t.Helper()
-	s, err := Open(dir, next, offset)
+	s, err := Open(dir, Counters{Next: next, NextOffset: offset})
 	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// openFiles opens a directory whose multis have no WAL records.
+func openFiles(t *testing.T, dir string, next MultiXactId, offset uint32) *Store {
+	t.Helper()
+	s := openAt(t, dir, next, offset)
+	if err := s.CatchUp(true); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -69,8 +79,14 @@ func TestFilesHavePostgresLayout(t *testing.T) {
 	}
 }
 
+type walRecord struct {
+	info uint8
+	data []byte
+}
+
 // Multis outlive the store, also those made after the last checkpoint: next and
-// offset are then too low in pg_control.
+// offset are then too low in pg_control. Redo of the records gives the same in
+// another directory, over what an earlier use left there, and when done twice.
 func TestStoreReopened(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -86,6 +102,11 @@ func TestStoreReopened(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			s := openAt(t, dir, tc.next, tc.offset)
+			var wal []walRecord
+			s.SetWAL(func(info uint8, data []byte) error {
+				wal = append(wal, walRecord{info, data})
+				return nil
+			})
 			want := map[MultiXactId][]Member{}
 			for i := range 300 {
 				members := set(uint32(1000*i+3), 2+i%9)
@@ -97,17 +118,40 @@ func TestStoreReopened(t *testing.T) {
 			if len(want) != 300 {
 				t.Fatalf("%d ids for 300 sets", len(want))
 			}
-			again := openAt(t, dir, tc.next, tc.offset)
-			n1, o1, _ := s.Counters()
-			if n2, o2, _ := again.Counters(); n1 != n2 || o1 != o2 {
-				t.Fatalf("next %d at %d, want %d at %d", n2, o2, n1, o1)
+			same := func(again *Store) {
+				t.Helper()
+				before := s.Counters()
+				if after := again.Counters(); after != before {
+					t.Fatalf("counters %+v, want %+v", after, before)
+				}
+				for id, members := range want {
+					wantMembers(t, again, id, members)
+				}
+				if id := create(t, again, set(7, 3)); id != before.Next {
+					t.Fatalf("new id %d, want %d", id, before.Next)
+				}
 			}
-			for id, members := range want {
-				wantMembers(t, again, id, members)
+			same(openFiles(t, dir, tc.next, tc.offset))
+
+			standby := t.TempDir()
+			again := openAt(t, standby, tc.next, tc.offset)
+			for page := range uint32(3) {
+				garbage := bytes.Repeat([]byte{0x7f}, storage.BlockSize)
+				if err := again.files.offsets.write(uint32(tc.next)/offsetsPerPage+1+page, 0, garbage); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if id := create(t, again, set(7, 3)); uint32(id) != n1 {
-				t.Fatalf("new id %d, want %d", id, n1)
+			for range 2 {
+				for _, rec := range wal {
+					if err := Redo(standby, rec.info, rec.data); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
+			if err := again.CatchUp(false); err != nil {
+				t.Fatal(err)
+			}
+			same(again)
 		})
 	}
 }
@@ -121,7 +165,7 @@ func TestStoreTrimsOffsets(t *testing.T) {
 	}
 	create(t, s, set(100, 2))
 	create(t, s, set(200, 2))
-	if next := openAt(t, dir, 10, 0).Next(); next != 12 {
+	if next := openFiles(t, dir, 10, 0).Next(); next != 12 {
 		t.Fatalf("next id %d, want 12", next)
 	}
 }
@@ -158,5 +202,44 @@ func TestUnknownMultis(t *testing.T) {
 	wantMembers(t, s, id, set(5, 2))
 	if _, ok := openAt(t, dir, 20, 0).Members(19); ok {
 		t.Error("multi 19 is known")
+	}
+}
+
+// Servers before 18.2 wrote the record for the new offsets page after the multi
+// whose end is on it.
+func TestRedoOfLateZeroPageRecord(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, offsetsPerPage-1, 10)
+	var wal []walRecord
+	s.SetWAL(func(info uint8, data []byte) error {
+		wal = append(wal, walRecord{info, data})
+		return nil
+	})
+	id := create(t, s, set(100, 2))
+	if len(wal) != 2 || wal[0].info != RecordZeroOffsetsPage || wal[1].info != RecordCreate {
+		t.Fatalf("records %v", wal)
+	}
+	standby := t.TempDir()
+	for _, rec := range []walRecord{wal[1], wal[0]} {
+		if err := Redo(standby, rec.info, rec.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantMembers(t, openAt(t, standby, offsetsPerPage-1, 10), id, set(100, 2))
+}
+
+func TestRedoRefusesDamagedRecords(t *testing.T) {
+	dir := t.TempDir()
+	for _, rec := range []walRecord{
+		{RecordZeroOffsetsPage, make([]byte, 7)},
+		{RecordZeroMembersPage, bytes.Repeat([]byte{0xff}, 8)},
+		{RecordCreate, make([]byte, 11)},
+		{RecordCreate, append([]byte{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}, 5, 0, 0, 0, 6, 0, 0, 0)},
+		{RecordCreate, []byte{1, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+		{0x40, nil},
+	} {
+		if err := Redo(dir, rec.info, rec.data); err == nil {
+			t.Errorf("no error for record %#x %x", rec.info, rec.data)
+		}
 	}
 }

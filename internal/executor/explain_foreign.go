@@ -227,10 +227,14 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 	return text, true
 }
 
+// onlyColumns also allows the NULLs that stand for the inner side of a semi join.
 func onlyColumns(list []optimizer.Expr) bool {
 	return !slices.ContainsFunc(list, func(e optimizer.Expr) bool {
-		_, ok := e.(*optimizer.ColumnRef)
-		return !ok
+		switch e.(type) {
+		case *optimizer.ColumnRef, *optimizer.NullConst:
+			return false
+		}
+		return true
 	})
 }
 

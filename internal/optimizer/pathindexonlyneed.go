@@ -66,6 +66,9 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 // relation by the same alias still counts for A: over-stating, never under.
 const neededMarkersKey = "\x00markers"
 
+// neededWholeRowKey marks a relation that is read as a whole row.
+func neededWholeRowKey(qual string) string { return "\x00w\x00" + strings.ToLower(qual) }
+
 func neededUnqualKey(col string) string { return "\x00u\x00" + strings.ToLower(col) }
 
 func neededQualKey(qual, col string) string {
@@ -236,6 +239,9 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			if visible[strings.ToLower(qual)] {
 				continue
 			}
+			for _, set := range sets {
+				set[neededWholeRowKey(qual)] = true
+			}
 			keep(rv, 0)
 		}
 	}
@@ -252,6 +258,9 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	expandBodies(ctx.pulledDerived)
 	for _, set := range sets {
 		addTableColumnNames(set, ctx.bindings)
+	}
+	if ctx.neededColsKnown {
+		addVirtualSources(ctx, cat)
 	}
 }
 

@@ -663,6 +663,9 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 		// eval_const_expressions over the sublink before pull-up — so a
 		// `d_moy BETWEEN 3 AND 3+3` bound costs one operator in
 		// order_qual_clauses' sort, as PG's `(d_moy <= 6)` does.
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
+			return nil, "where-not-resolvable", false
+		}
 		if where, err = foldQualConstants(where); err != nil {
 			return nil, "where-not-resolvable", false
 		}
@@ -814,7 +817,7 @@ func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, c
 	st := mustPlanState(cat)
 	defer func(prev *resolveContext, lock lockScope) { st.parent, st.lock = prev, lock }(st.parent, st.lock)
 	// The locking clauses of the query do not cover the tables of a sublink.
-	st.parent, st.lock = parent, lockScope{}
+	st.parent, st.lock = parent, lockScope{marks: len(st.lock.clauses) > 0 || st.lock.marks}
 	var node Node
 	var bodyCtx *resolveContext
 	var err error
@@ -848,8 +851,10 @@ func bindingOfColumn(bs []rangeBinding, idx int) (rangeBinding, bool) {
 func opaqueLeaves(leaves []Node) []bool {
 	out := make([]bool, len(leaves))
 	for i, l := range leaves {
-		switch l.(type) {
+		switch x := l.(type) {
 		case *SeqScan, *ForeignScan, *CTEScan:
+		case *SetOp:
+			out[i] = !setOpExpandsTableHierarchy(x)
 		default:
 			out[i] = true
 		}
@@ -2002,6 +2007,9 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 			return nil, "any-where-not-resolvable", false
 		}
 		// M0146-0042: constant folding, as the EXISTS arm above.
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
+			return nil, "any-where-not-resolvable", false
+		}
 		if where, err = foldQualConstants(where); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}

@@ -655,9 +655,10 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		Algo: JoinAlgoHash,
 		// Outer drives the probe, inner is hashed — see the doc comment for
 		// why BuildLeft stays false rather than being re-decided here.
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
 		// M0146-0002: the build side is partial and built cooperatively.
 		ParallelHash: p.ParallelHash,
 		// `HashKeys[0] IS (LeftKey, RightKey), by pointer` (plan.go:840) — the
@@ -801,7 +802,7 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 //     FULL JOIN on a constant (generate_mergejoin_paths);
 //   - a parameterised merge path is undischargeable for the same reason the hash
 //     one is — `calc_non_nestloop_required_outer` (:1071) propagates rather than
-//     binds — and `tryMergeJoinPath` already refuses to build one;
+//     binds — unless a nested loop above binds it (createNestLoopParamJoinPlan);
 //   - a result ordering the operator does not emit is a LIE about the node.
 //     goopg's merge comparator takes each key's direction from the path
 //     (`Path.MergeDesc`, M0148-0001c3a3 slice 4) but files NULL-keyed rows
@@ -815,7 +816,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	if len(p.HashKeys) == 0 && p.Jointype != parser.JoinFull {
 		panic("createPlan: PathMergeJoin with no merge clauses; a merge join has no ordering to merge on")
 	}
-	if p.RequiredOuter != 0 {
+	if p.RequiredOuter != 0 && p.paramSink == nil { // as for a hash join
 		panic(fmt.Sprintf("createPlan: parameterised PathMergeJoin over relset %#08x; a merge join propagates a parameter rather than binding it",
 			uint32(p.Rel.Relids)))
 	}
@@ -851,11 +852,12 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// Same child convention as the hash arm: Children[0] is the outer
 		// (streaming left) side. A merge join has no build side, so BuildLeft
 		// is meaningless here and stays false.
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
-		HashKeys:  pairs,
-		schema:    in.publishedSchema(jt),
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
+		HashKeys:    pairs,
+		schema:      in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.

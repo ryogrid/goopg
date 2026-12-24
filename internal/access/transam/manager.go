@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -74,6 +75,7 @@ type Manager struct {
 	xidMu    sync.Mutex
 	ended    endedXIDs
 	lastXmin atomic.Uint64
+	multis   atomic.Pointer[multixact.Store] // see OldestMulti
 
 	// twoPhase is the prepared-transaction registry (twophase_registry.go).
 	twoPhase twoPhaseRegistry
@@ -282,6 +284,9 @@ func (m *Manager) SetCLog(c *CLog) {
 // in this manager's own in-progress list, as PG's KnownAssignedXids are not
 // in its ProcArray (procarray.c). M0149-0012.
 func (m *Manager) SetInRecovery(on bool) { m.inRecovery.Store(on) }
+
+// InRecovery says whether the manager serves a hot standby.
+func (m *Manager) InRecovery() bool { return m.inRecovery.Load() }
 
 // CLog returns the manager's commit log, or nil when none is wired. The
 // standby's live catalog refresh reads catalog rows through it (M0149-0010a).
@@ -759,6 +764,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	// Populate the dedicated slot fully BEFORE clearing the old one so a
 	// concurrent OldestXmin/snapshot reader always observes the XID as active in
 	// at least one slot (it may briefly appear in both — harmless).
+	ns.oldestMulti.Store(old.oldestMulti.Load())
 	ns.xid.Store(xid)
 	ns.xmin.Store(old.xmin.Load())
 	ns.firstSnap = old.firstSnap

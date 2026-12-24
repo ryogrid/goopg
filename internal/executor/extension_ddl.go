@@ -155,7 +155,9 @@ func (c *createExtension) create(name string, wanted *string, parents []string) 
 		return none, err
 	}
 	if control.Comment != "" {
-		c.d.im.SetComment(pgExtensionRelOID, e.OID, 0, control.Comment, commentDBOid(c.ctx))
+		if err := setComment(c.ctx, pgExtensionRelOID, e.OID, 0, control.Comment); err != nil {
+			return none, err
+		}
 	}
 	if err := c.runExtensionScript(c.d, e.OID, control, "", start, requiredSchemas, schema); err != nil {
 		return none, err

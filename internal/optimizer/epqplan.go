@@ -119,18 +119,17 @@ func withLocalJoins(n Node) Node {
 	return n
 }
 
-// rowCopies are the relations whose rows the scan of c copies. The inner side of
-// a semi join has no row marks here (doc 10 §10).
+// CopiesRows reports row marks in the relation: rows of its tables are needed
+// above it as a whole.
+func (c *FdwRelContext) CopiesRows() bool { return len(c.rowCopies()) > 0 }
+
+// rowCopies are the relations whose rows the scan of c copies.
 func (c *FdwRelContext) rowCopies() []*FdwRelContext {
 	switch {
 	case c.Upper != nil:
 		return nil
 	case c.Join != nil:
-		out := c.Join.Outer.rowCopies()
-		if c.Join.Type != parser.JoinSemi {
-			out = append(out, c.Join.Inner.rowCopies()...)
-		}
-		return out
+		return append(c.Join.Outer.rowCopies(), c.Join.Inner.rowCopies()...)
 	case c.Scan.copiesRow():
 		return []*FdwRelContext{c}
 	}
@@ -254,33 +253,40 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 	case *Memoize:
 		return []Node{x.Child}, false, true
 	case *Join:
+		// The marks are there once the leaves have them.
+		if x.Type == JoinTypeSemi && (len(x.marks) > 0 || markable(x.Right)) {
+			return []Node{x.Left, x.Right}, false, true
+		}
+		if x.Type == JoinTypeRightSemi && (len(x.marks) > 0 || markable(x.Left)) {
+			return []Node{x.Right, x.Left}, false, !x.Lateral
+		}
 		if x.Type == JoinTypeSemi || x.Type == JoinTypeAnti {
-			// No row mark is on the inner side, and it is read again. With the
-			// outer row bound that needs nodes that find it on the stack.
-			if x.Lateral && !rebindable(x.Right) {
-				return nil, false, false
-			}
-			return []Node{x.Left}, false, true
+			return []Node{x.Left}, false, true // the inner side is read again
 		}
 		if x.Type.IsRightSemiAnti() {
 			return []Node{x.Right}, false, !x.Lateral
 		}
 		return []Node{x.Left, x.Right}, false, true
 	case *NestedLoopIndexJoin:
+		marked := len(x.marks) > 0
+		switch inner := x.Inner.(type) {
+		case *IndexScan:
+			marked = marked || inner.RowCompare == nil && (x.Type != JoinTypeSemi || isRecheckedHeap(inner.Table, inner.schema))
+		case *BitmapHeapScan:
+			marked = marked || len(inner.BitmapQual) > 0 && (x.Type != JoinTypeSemi || isRecheckedHeap(inner.Table, inner.schema))
+		}
 		switch x.Type {
-		case JoinTypeSemi, JoinTypeAnti:
+		case JoinTypeAnti:
 			return []Node{x.Outer}, false, true
+		case JoinTypeSemi:
+			if !marked {
+				return []Node{x.Outer}, false, true // the inner side is read again
+			}
 		case JoinTypeInner, JoinTypeLeft:
 		default:
 			return nil, false, false
 		}
-		switch inner := x.Inner.(type) {
-		case *IndexScan:
-			return []Node{x.Outer, x.Inner}, false, inner.RowCompare == nil
-		case *BitmapHeapScan:
-			return []Node{x.Outer, x.Inner}, false, len(inner.BitmapQual) > 0
-		}
-		return nil, false, false
+		return []Node{x.Outer, x.Inner}, false, marked
 	case *SeqScan:
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *IndexScan:
@@ -313,6 +319,20 @@ func recheckable(n Node) bool {
 	return ok
 }
 
+// markable says whether the inner side of a semi join gets marks. PostgreSQL has
+// one for a UNION ALL too, but its members do not find it and are read again.
+func markable(inner Node) bool {
+	if !recheckable(inner) {
+		return false
+	}
+	for _, leaf := range RecheckLeaves(inner) {
+		if s, ok := leaf.(*SetOp); ok && s.All && s.Op == parser.SetOpUnion {
+			return false
+		}
+	}
+	return true
+}
+
 // RecheckLeaves are the scans of a plan that is recheckable.
 func RecheckLeaves(n Node) []Node {
 	kids, leaf, _ := recheckChildren(n)
@@ -324,19 +344,6 @@ func RecheckLeaves(n Node) []Node {
 		out = append(out, RecheckLeaves(k)...)
 	}
 	return out
-}
-
-// rebindable reports a plan without copied leaves, whose operators read the
-// outer row from the stack.
-func rebindable(n Node) bool {
-	if copiedLeaf(n) {
-		return false
-	}
-	kids, _, ok := recheckChildren(n)
-	for _, k := range kids {
-		ok = ok && rebindable(k)
-	}
-	return ok
 }
 
 // copiedLeaf reports a node whose rows are carried to LockRows as a whole
@@ -466,6 +473,75 @@ func (p *Project) RowCopyWidth() int {
 		return -1
 	}
 	return len(p.Child.Output())
+}
+
+// ReadsUnionAgain says whether the recheck of a join reads its inner side again:
+// a UNION ALL that PostgreSQL pulls up, if its members have the condition of a
+// lateral join, or if a semi join made its rows unique. The copy of the row is of
+// no use then. In the one case nothing checks it against another version of the
+// outer row, in the other it stands for rows that can fit as well.
+func ReadsUnionAgain(inner Node, lateral bool) bool {
+	for {
+		switch x := inner.(type) {
+		case *Materialize:
+			inner = x.Child
+			continue
+		case *Memoize:
+			inner = x.Child
+			continue
+		case *Project:
+			if !x.rowCopy {
+				return false
+			}
+			child := x.Child
+			if u, ok := child.(*DistinctOn); ok && u.semiJoin {
+				child, lateral = belowSort(u.Child), true
+			}
+			if sub, ok := child.(*SubqueryScan); ok {
+				child = sub.Child
+			}
+			return lateral && simpleUnionAll(child)
+		}
+		return false
+	}
+}
+
+func belowSort(n Node) Node {
+	for {
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *Project:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// simpleUnionAll is is_simple_union_all for a plan. The Append of a table's
+// partitions or children is none: they have the table's row mark.
+func simpleUnionAll(n Node) bool {
+	s, ok := n.(*SetOp)
+	if !ok || !s.All || s.Op != parser.SetOpUnion || s.TlistTypesDiffer || isMemberAppend(s) {
+		return false
+	}
+	for _, m := range [...]Node{s.Left, s.Right} {
+		var unique Node // of a UNION without ALL
+		switch d := m.(type) {
+		case *Distinct:
+			unique = d.Child
+		case *DistinctOn:
+			unique = d.Child
+		}
+		if _, ok := belowSort(unique).(*SetOp); ok {
+			return false
+		}
+		if s, ok := m.(*SetOp); ok && !isMemberAppend(s) && !simpleUnionAll(s) {
+			return false
+		}
+	}
+	return true
 }
 
 // copyRows is a projection of n that carries its rows for EvalPlanQual.

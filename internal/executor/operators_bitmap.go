@@ -528,6 +528,7 @@ type bitmapHeapScanOp struct {
 	// narrows, so a bound equal to the column count takes the exact
 	// pre-EX1-02b path.
 	deformBound int
+	enumTypes   []*catalog.EnumType // see indexScanOp
 	// mctx is the per-page byte arena for varlena payloads.
 	mctx *mmgr.Context
 	// slot is the embedded MaterializedSlot reused every Next().
@@ -714,6 +715,7 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	// from a string. seqScanOp already threaded its memo; this is the same
 	// divergence. See decodeRowIntoInfo for the positional precondition.
 	o.colInfo = resolveColTypeInfo(o.cols)
+	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
 	o.arrayStyleLive = colsHaveArray(o.cols)
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
@@ -1093,7 +1095,19 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 
 	storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
 	if err := o.decodeScanRow(tuple.Data, tuple.Bitmap, storedNatts); err != nil {
-		return nil, read, nil // decode failure, skip
+		return nil, read, unreadableTuple(o.rel, storage.ItemPointer{Block: block, Offset: liveSlot}, err)
+	}
+	bound := len(o.cols)
+	if o.deformBound > 0 {
+		bound = min(bound, o.deformBound)
+	}
+	applyEnumColumns(o.scanRow[:bound], o.enumTypes)
+	if needsDetoastPrefix(o.scanRow, bound) {
+		full, err := DetoastRowBound(o.ctx, o.rel, o.cols, o.scanRow, bound)
+		if err != nil {
+			return nil, read, err
+		}
+		copy(o.scanRow, full)
 	}
 
 	// If recheck is required, evaluate the original index qual.
@@ -1127,10 +1141,11 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 		}
 	}
 
-	return o.emitRow(block, offset), read, nil
+	return o.emitRow(block, liveSlot), read, nil
 }
 
-// emitRow builds the output slot for a fetched tuple at (block, offset).
+// emitRow builds the output slot for a fetched tuple at (block, offset), the
+// place of the version itself and not of its HOT chain's root.
 // Two stampings make the op a full sibling of seqScanOp/indexScanOp for
 // rowmark (FOR UPDATE) TID surfacing:
 //
@@ -1244,10 +1259,19 @@ func (o *bitmapHeapScanOp) nextLossyTuple(block storage.BlockNumber) (TupleSlot,
 			return nil, nil
 		}
 		o.pinned.RLock()
-		_, err := storage.PageGetItemID(o.pageBuf, o.lossyOff)
+		id, err := storage.PageGetItemID(o.pageBuf, o.lossyOff)
+		heapOnly := false
+		if err == nil && id.Flags == storage.ItemIDNormal {
+			if tup, terr := storage.PageGetHeapTuple(o.pageBuf, o.lossyOff); terr == nil {
+				heapOnly = tup.Header.IsHeapOnly()
+			}
+		}
 		o.pinned.RUnlock()
 		if err != nil {
 			return nil, nil // past the last line pointer: page exhausted
+		}
+		if heapOnly {
+			continue // the chain's root leads to it
 		}
 		slot, err := o.fetchOneTuple(block, o.lossyOff, true)
 		if err != nil {

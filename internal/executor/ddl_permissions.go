@@ -564,6 +564,8 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		return p.createIn(role, orPublic(s.Name.Schema))
 	case *parser.AlterCollationStmt:
 		return p.alter(p.named("collation", s.Name, nil, ""), s.NewName, s.NewOwner, s.NewSchema)
+	case *parser.AlterOpClassStmt:
+		return p.alter(p.named(s.Kind, s.Name, nil, s.Method), s.NewName, s.NewOwner, s.NewSchema)
 	case *parser.AlterConversionStmt:
 		return p.alter(p.named("conversion", s.Name, nil, ""), s.NewName, s.NewOwner, s.NewSchema)
 	case *parser.AlterOperatorSetStmt:
@@ -1052,8 +1054,6 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 			return err
 		}
 		return mustBeSuperuser("must be superuser to create an operator family")
-	case "rule":
-		return p.owns(p.relation(s.TableName))
 	case "cast":
 		if len(s.ArgTypes) != 2 {
 			return nil

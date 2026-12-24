@@ -760,12 +760,24 @@ type LogBtreeInsertFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, it
 // childBlk's incomplete-split flag, in one record (XLOG_BTREE_INSERT_UPPER).
 type LogBtreeInsertUpperFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber, images ...Page) (LSN, error)
 
-// LogHeapDeleteFunc emits one logical heap-delete (xmax stamp) redo record.
-type LogHeapDeleteFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, oldTuple []byte, images ...Page) (LSN, error)
+// TupleXmax is the xmax of a tuple as the records of delete, update and lock have
+// it, and the transaction that writes the record. The xmax can be a MultiXactId.
+type TupleXmax struct {
+	Xid, Xmax            TransactionID
+	Infomask, Infomask2 uint16
+}
 
-// LogHeapLockFunc emits one row-lock WAL record. infomask and infomask2 are
-// the locked tuple's.
-type LogHeapLockFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, infomask, infomask2 uint16, images ...Page) (LSN, error)
+// PageTupleXmax reads the xmax that xid has set. The caller holds the page's lock.
+func PageTupleXmax(p Page, slot uint16, xid TransactionID) (TupleXmax, error) {
+	tup, err := PageGetHeapTupleNoCopy(p, slot)
+	return TupleXmax{xid, tup.Header.Xmax, tup.Header.Infomask, tup.Header.Infomask2}, err
+}
+
+// LogHeapDeleteFunc emits one logical heap-delete (xmax stamp) redo record.
+type LogHeapDeleteFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TupleXmax, oldTuple []byte, images ...Page) (LSN, error)
+
+// LogHeapLockFunc emits one row-lock WAL record.
+type LogHeapLockFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TupleXmax, images ...Page) (LSN, error)
 
 // LogHeapVacuumFunc emits one logical heap-vacuum (page prune) redo record.
 type LogHeapVacuumFunc func(rel RelFileNode, blk BlockNumber, deadSlots []uint16) (LSN, error)
@@ -869,8 +881,8 @@ type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenS
 
 // LogHeapHotUpdateFunc emits one atomic HOT-update redo record. newSlot is the
 // line-pointer slot the new tuple version landed at (PG's xl_heap_update
-// new_offnum).
-type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TransactionID, tupleBytes, oldTuple []byte, images ...Page) (LSN, error)
+// new_offnum), and xmax the old version's.
+type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TupleXmax, tupleBytes, oldTuple []byte, images ...Page) (LSN, error)
 
 // LogHeapUpdateFunc emits one atomic NON-HOT heap-update redo record (B0.2,
 // catalog ALTERs): old version at (oldBlk, oldSlot) gets xmax + forward ctid,

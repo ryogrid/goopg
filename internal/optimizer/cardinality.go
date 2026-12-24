@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -2666,6 +2667,23 @@ func indexProbeHasOuterRef(is *IndexScan) bool {
 	return exprHasOuterRef(is.Key) || exprHasOuterRefList(is.Keys) || exprHasOuterRefList(is.RangePrefix)
 }
 
+// bitmapProbeHasOuterRef is indexProbeHasOuterRef for the indexes of a bitmap.
+func bitmapProbeHasOuterRef(n Node) bool {
+	var inputs []Node
+	switch x := n.(type) {
+	case *BitmapIndexScan:
+		return exprHasOuterRef(x.Key) || exprHasOuterRef(x.LowKey) || exprHasOuterRef(x.HighKey) ||
+			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(x.SAOPKeys)
+	case *BitmapAnd:
+		inputs = x.Inputs
+	case *BitmapOr:
+		inputs = x.Inputs
+	default:
+		return true
+	}
+	return slices.ContainsFunc(inputs, bitmapProbeHasOuterRef)
+}
+
 func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 	if n == nil {
 		return 0, false, false
@@ -2685,6 +2703,9 @@ func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 		// collapsed the grouping estimate 3911 -> 60).
 		if ios, ok := n.(*IndexOnlyScan); ok && ios != nil &&
 			(exprHasOuterRef(ios.Key) || exprHasOuterRefList(ios.Keys)) {
+			return 0, false, false
+		}
+		if bhs, ok := n.(*BitmapHeapScan); ok && bitmapProbeHasOuterRef(bhs.Outer) {
 			return 0, false, false
 		}
 		return float64(EstimateRows(n)), true, false

@@ -246,8 +246,11 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 }
 
 func (c *Catalog) loadUserCasts() {
-	for _, uc := range c.mem.ListCasts() {
-		src, dst := c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+	for _, uc := range c.mem.ListCasts(c.db) {
+		src, dst := uc.SourceOID, uc.TargetOID
+		if src == 0 || dst == 0 {
+			src, dst = c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+		}
 		if src == 0 || dst == 0 || uc.Method == "" {
 			c.castsUnknown = true
 			continue
@@ -377,6 +380,25 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
 	}
 	return true
+}
+
+// RowFunction reports whether `relation.name` can be the call name(relation.*),
+// which ParseFuncOrColumn makes of the name of no column.
+func (c *Catalog) RowFunction(t *catalog.Table, name string) bool {
+	row := uint32(RecordOID)
+	if t.OID != 0 || t.RowTypeOID != 0 {
+		row, _ = c.rowType(t)
+	}
+	return c.RowTypeFunction(row, name)
+}
+
+// RowTypeFunction is RowFunction for a value of the row type.
+func (c *Catalog) RowTypeFunction(row uint32, name string) bool {
+	if len(builtins().procByName[name]) == 0 && !c.HasUserRoutine("", name) {
+		return false
+	}
+	fn, err := c.ResolveFunction(FuncName{Name: name}, []Arg{{Type: row}})
+	return err == nil && fn.Coercion == nil && fn.Kind != 'w'
 }
 
 // inherits is typeInheritsFrom.

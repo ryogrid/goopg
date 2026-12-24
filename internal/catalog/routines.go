@@ -1209,6 +1209,13 @@ func (rs *Routines) List() []*Routine {
 	return out
 }
 
+// ListInDB is List for the routines of one database. What looks for routines by
+// the names they use must not find those of another one.
+func (rs *Routines) ListInDB(dbOid uint32) []*Routine {
+	db := NamespaceDBOid(dbOid)
+	return slices.DeleteFunc(rs.List(), func(r *Routine) bool { return NamespaceDBOid(r.DBOid) != db })
+}
+
 // normalizeDropType normalizes type aliases to canonical names for DROP matching.
 func normalizeDropType(t string) string {
 	switch strings.ToLower(t) {

@@ -185,7 +185,7 @@ type Path struct {
 
 	// paramAppend is a PathParamAppend's member carrier (paramappend.go).
 	paramAppend *paramAppendInfo
-	// pwParents is a PathPartitionwiseAppend's two parent appendrels
+	// pwParents are a PathPartitionwiseAppend's parent appendrels
 	// (partitionwisejoin.go).
 	pwParents []*SetOp
 	// pwFills, per child join, are the parent-layout columns the child's
@@ -212,6 +212,8 @@ type Path struct {
 	// not a MaterialPath: PG plans that inner under the join's own flags, so
 	// it gets no CP_SMALL_TLIST (Materialize.mergeJoinInner).
 	mergeJoinMaterial bool
+	// InnerUnique is JoinPath.inner_unique (costParams.innerUnique).
+	InnerUnique bool
 	// ParamFilter is a parameterised hash join's ppi clauses that no input
 	// enforces — get_joinrel_parampathinfo's equivalence-class clause between
 	// the required-outer rel and the probe side (M0146-0135). Applied as a
@@ -627,6 +629,15 @@ type RelOptInfo struct {
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext
+	// part is the partitioning, once partKnown is set (partitionOf).
+	part      *relPartition
+	partKnown bool
+	// memberScan is the scan of a member of an appendrel, and memberOf the way
+	// from its columns to those of the relation.
+	memberScan *RelOptInfo
+	memberOf   *appendMember
+	// partItem makes part if the relation is a join search of its own.
+	partItem func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
 
 	// memberKeys and memberNeeded are for the table of an appendrel's member:
 	// the query's path keys by the name of the column, and the columns that the

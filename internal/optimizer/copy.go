@@ -237,42 +237,51 @@ func returningSchemaOf(n Node) Schema {
 	return nil
 }
 
-// copyDMLRuleError checks whether the DML statement's target table has any
-// registered rule and returns the appropriate rule-specific COPY error message.
-// Returns "" when no rule is registered, in which case the generic "must have
-// a RETURNING clause" error applies. M0097-0140.
+// copyDMLRuleError is what BeginCopyTo (copyto.c) says of a statement that a
+// rule changes, "" without one.
 func copyDMLRuleError(dml parser.Stmt, cat catalog.Catalog) string {
-	im := inMemoryCat(cat)
-	if im == nil {
-		return ""
-	}
-	// Extract target table name from INSERT/UPDATE/DELETE.
-	var tableName string
+	var target parser.RangeVar
+	var event string
 	switch s := dml.(type) {
 	case *parser.InsertStmt:
-		tableName = s.Target.Name
+		target, event = s.Target, "INSERT"
 	case *parser.UpdateStmt:
-		tableName = s.Target.Name
+		target, event = s.Target, "UPDATE"
 	case *parser.DeleteStmt:
-		tableName = s.Target.Name
-	}
-	if tableName == "" {
+		target, event = s.Target, "DELETE"
+	default:
 		return ""
 	}
-	kind := im.TableRuleKind(tableName)
-	switch kind {
-	case "DO ALSO":
-		return "DO ALSO rules are not supported for COPY"
-	case "DO INSTEAD NOTHING":
+	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: target.Schema, Name: target.Name})
+	if !ok || tbl == nil {
+		return ""
+	}
+	nothing := false
+	for _, r := range tbl.Rules {
+		actions, _ := parser.RuleActions(r.Action)
+		switch {
+		case r.Event != event || r.EvEnabled() == 'D' || r.EvEnabled() == 'R':
+		case len(actions) == 0:
+			nothing = nothing || r.Instead && r.Qual == ""
+		case !r.Instead:
+			return "DO ALSO rules are not supported for COPY"
+		case isNotify(actions[0]):
+			return "COPY query must not be a utility command"
+		case r.Qual != "":
+			return "conditional DO INSTEAD rules are not supported for COPY"
+		case len(actions) > 1:
+			return "multi-statement DO INSTEAD rules are not supported for COPY"
+		}
+	}
+	if nothing {
 		return "DO INSTEAD NOTHING rules are not supported for COPY"
-	case "conditional DO INSTEAD":
-		return "conditional DO INSTEAD rules are not supported for COPY"
-	case "multi-statement DO INSTEAD":
-		return "multi-statement DO INSTEAD rules are not supported for COPY"
-	case "utility":
-		return "COPY query must not be a utility command"
 	}
 	return ""
+}
+
+func isNotify(s parser.Stmt) bool {
+	_, ok := s.(*parser.NotifyStmt)
+	return ok
 }
 
 func toPlannerEndpoint(e parser.CopyEndpoint) CopyEndpoint {

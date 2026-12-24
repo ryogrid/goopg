@@ -37,7 +37,7 @@ type dmlMember struct {
 	setRefsAll bool
 
 	// match is a condition besides those of the statement.
-	match func(Row) bool
+	match func(Row) (bool, error)
 
 	// quals are the conditions of the statement for a joined row; own are those
 	// of them that read the target only, joint those that read more.
@@ -307,8 +307,10 @@ func allHold(ctx *Context, quals []optimizer.Expr, slot SlotView) (bool, error) 
 // rowQualifies evaluates conditions of the statement for a version of a row of m,
 // joined with from. at is what ctid reads.
 func rowQualifies(ctx *Context, m *dmlMember, quals []optimizer.Expr, version, from Row, at storage.ItemPointer) (bool, error) {
-	if m.match != nil && !m.match(version) {
-		return false, nil
+	if m.match != nil {
+		if ok, err := m.match(version); err != nil || !ok {
+			return false, err
+		}
 	}
 	if len(quals) == 0 {
 		return true, nil
@@ -500,11 +502,6 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			if err := o.checkMoveReferences(m); err != nil {
 				return false, err
 			}
-			if dst != nil && m.referenced(ctx) {
-				if err := waitForReferencingInserts(ctx, o.plan.Table, inParentOrder(row, m.colMap), remapRowForPartition(dst.Columns, o.plan.Table.Columns, dstRow)); err != nil {
-					return false, err
-				}
-			}
 			moved, err := t.stamp(true)
 			if err != nil {
 				return false, err
@@ -519,11 +516,6 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		} else {
 			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow); err != nil {
 				return false, err
-			}
-			if o.keyMayChange(m) && m.referenced(ctx) {
-				if err := waitForReferencingInserts(ctx, m.tbl, row, newRow); err != nil {
-					return false, err
-				}
 			}
 			hot := o.hot && m.tbl == o.plan.Table
 			if otherColumns || o.keysChanged {
@@ -888,11 +880,6 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		}
 	}
 	for {
-		if m.referenced(ctx) {
-			if err := waitForReferencingInserts(ctx, m.tbl, row, nil); err != nil {
-				return false, err
-			}
-		}
 		if ok, err := t.stamp(false); err != nil {
 			return false, err
 		} else if ok {

@@ -16,6 +16,8 @@ import (
 
 type rowRecheck struct {
 	ctx *Context
+	// outer is the row of the lateral join whose inner side is computed.
+	outer Row
 	// rows are the rows of the scans. A table that an outer join found no row of
 	// has none, nor has a member of an Append that the row is not from.
 	rows map[recheckRow]Row
@@ -232,7 +234,8 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		if !ok || err != nil || x.Type == optimizer.JoinTypeAnti {
 			return outer, ok && err == nil, err
 		}
-		if x.Type == optimizer.JoinTypeSemi {
+		marks := x.InnerMarks()
+		if x.Type == optimizer.JoinTypeSemi && len(marks) == 0 {
 			_, ok, err = r.probe(x, outer)
 			return outer, ok, err
 		}
@@ -250,6 +253,9 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		if ok {
 			merged := concatRows(outer, inner)
 			if ok, err = r.holds(x.Predicate, merged); ok || err != nil {
+				if x.Type == optimizer.JoinTypeSemi {
+					return concatRows(outer, nullRow(len(marks))), ok, err
+				}
 				return merged, ok, err
 			}
 		}
@@ -495,9 +501,25 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 		}
 		tid := r.tid
 		r.tid = nil
+		if marks := x.InnerMarks(); len(marks) > 0 {
+			left, ok, err := r.row(x.Left)
+			if r.tid = nil; ok && err == nil {
+				ok, err = r.holds(x.Predicate, concatRows(left, right))
+			}
+			r.tid = tid
+			return concatRows(right, nullRow(len(marks))), ok, err
+		}
 		found, err := r.anyMatch(x.Left, x.Predicate, func(inner Row) Row { return concatRows(inner, right) })
 		r.tid = tid
 		return right, found, err
+	}
+	if x.Type == optimizer.JoinTypeInner && !x.Lateral && optimizer.ReadsUnionAgain(x.Left, false) {
+		right, ok, err := r.row(x.Right)
+		r.tid = nil
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		return r.firstMatch(x.Left, x.Predicate, func(left Row) Row { return concatRows(left, right) })
 	}
 	left, hasLeft, err := r.row(x.Left)
 	if err != nil {
@@ -522,10 +544,25 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 	if x.Lateral {
 		defer r.bind(left)()
 	}
+	if marks := x.InnerMarks(); len(marks) > 0 {
+		right, ok, err := r.row(x.Right)
+		if r.tid = nil; ok && err == nil {
+			ok, err = r.holds(x.Predicate, concatRows(left, right))
+		}
+		r.tid = leftTid
+		return concatRows(left, nullRow(len(marks))), ok, err
+	}
 	if x.Type == optimizer.JoinTypeSemi {
 		found, err := r.anyMatch(x.Right, x.Predicate, func(inner Row) Row { return concatRows(left, inner) })
 		r.tid = leftTid
 		return left, found, err
+	}
+	if hasLeft && optimizer.ReadsUnionAgain(x.Right, x.Lateral) {
+		merged, ok, err := r.firstMatch(x.Right, x.Predicate, func(right Row) Row { return concatRows(left, right) })
+		if !ok && keepLeft {
+			merged = concatRows(left, nullRow(len(x.Right.Output())))
+		}
+		return merged, (ok || keepLeft) && err == nil, err
 	}
 	right, hasRight, err := r.row(x.Right)
 	r.tid = nil
@@ -550,10 +587,11 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 // bind makes row the outer row of the expressions below a lateral join until the
 // function it returns is called (lateralJoinStream.bindOuter).
 func (r *rowRecheck) bind(row Row) func() {
-	saved := r.ctx.CTERowCache
-	r.ctx.CTERowCache = nil
+	saved, outer := r.ctx.CTERowCache, r.outer
+	r.ctx.CTERowCache, r.outer = nil, row
 	r.ctx.OuterRows = append(r.ctx.OuterRows, row)
 	return func() {
+		r.outer = outer
 		r.ctx.OuterRows = r.ctx.OuterRows[:len(r.ctx.OuterRows)-1]
 		r.ctx.CTERowCache = saved
 	}
@@ -569,10 +607,19 @@ func (r *rowRecheck) notIn(x *optimizer.Join, left Row) (bool, error) {
 	return !found, err
 }
 
-// anyMatch runs the inner side of a semi join: its tables are read as the
-// statement sees them. PostgreSQL checks only the inner row that was found first.
+// anyMatch runs the inner side of a semi join that has no marks: its tables are
+// read as the statement sees them.
 func (r *rowRecheck) anyMatch(inner optimizer.Node, cond optimizer.Expr, merge func(Row) Row) (bool, error) {
 	return r.anyRow(inner, func(row Row) (bool, error) { return r.holds(cond, merge(row)) })
+}
+
+// firstMatch is the first joined row with a row of one side, which is read again.
+func (r *rowRecheck) firstMatch(side optimizer.Node, cond optimizer.Expr, merge func(Row) Row) (joined Row, ok bool, err error) {
+	ok, err = r.anyRow(side, func(row Row) (bool, error) {
+		joined = merge(row)
+		return r.holds(cond, joined)
+	})
+	return joined, ok && err == nil, err
 }
 
 func (r *rowRecheck) anyRow(inner optimizer.Node, cond func(Row) (bool, error)) (found bool, err error) {
@@ -585,6 +632,9 @@ func (r *rowRecheck) anyRow(inner optimizer.Node, cond func(Row) (bool, error)) 
 			err = cerr
 		}
 	}()
+	if b, ok := asLateralBindable(op); ok && r.outer != nil {
+		b.BindLateralOuter(&MaterializedSlot{row: r.outer})
+	}
 	if err := op.Open(r.ctx); err != nil {
 		return false, err
 	}

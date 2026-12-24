@@ -289,6 +289,8 @@ type Writer struct {
 	// op channel.
 	writeLSNAtomic atomic.Uint64
 
+	history atomic.Pointer[DecodingHistory]
+
 	// flushedLSNAtomic mirrors state.flushedLSN — the highest LSN whose
 	// bytes have been fdatasync'd to the segment files. Published by the
 	// writer goroutine AFTER each sync barrier so a reader that observes
