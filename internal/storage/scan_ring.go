@@ -30,7 +30,7 @@ type ScanRing struct {
 	bufHead int
 
 	// activeSlot is non-nil when the current page came from the pool
-	// (cache hit path).  Its RLock is held until ReleasePage.
+	// (cache hit path).  It is pinned until ReleasePage.
 	activeSlot *Slot
 
 	// activePage is the current page bytes (from pool or ring buffer).
@@ -48,9 +48,9 @@ func NewScanRing(pool *Pool, rel RelFileNode) *ScanRing {
 
 // AcquirePage makes the page for blk available and returns it.
 //
-// Cache hit (block already in pool): the pool slot is pinned and its
-// shared content lock held; the caller reads from the returned page while
-// it is valid.
+// Cache hit (block already in pool): the pool slot is pinned, and Slot returns
+// it. The caller takes its content lock for each read, and not longer: the
+// statement itself may change the page between two rows.
 //
 // Cache miss: the block is read into the next ring buffer; no pool slot
 // is touched, so no hot page is evicted.
@@ -63,7 +63,6 @@ func (r *ScanRing) AcquirePage(blk BlockNumber) (Page, error) {
 
 	// Cache hit: use the pool slot directly.
 	if slot, ok := r.pool.TryPin(tag); ok {
-		slot.RLock()
 		r.activeSlot = slot
 		r.activePage = slot.Page()
 		return r.activePage, nil
@@ -84,11 +83,13 @@ func (r *ScanRing) AcquirePage(blk BlockNumber) (Page, error) {
 // AcquirePage and ReleasePage calls.
 func (r *ScanRing) ActivePage() Page { return r.activePage }
 
-// ReleasePage releases the currently held page and its pool lock
+// Slot is the pool's slot of the current page, nil if the page is a private copy.
+func (r *ScanRing) Slot() *Slot { return r.activeSlot }
+
+// ReleasePage releases the currently held page and its pin
 // (if any).  It is safe to call when no page is held.
 func (r *ScanRing) ReleasePage() {
 	if r.activeSlot != nil {
-		r.activeSlot.RUnlock()
 		r.pool.Unpin(r.activeSlot)
 		r.activeSlot = nil
 	}
