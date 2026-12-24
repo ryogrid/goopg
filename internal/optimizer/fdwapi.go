@@ -69,6 +69,9 @@ type FdwRelContext struct {
 	// read is Needed without the columns that are fetched only as a part of the
 	// row's copy, or nil if that is the same.
 	read []bool
+	// joined are the columns that conditions of the join search on this and other
+	// relations read. They are not all in the statement.
+	joined []int
 	// costing is set while the paths of a join are made: only later the target of
 	// the whole query's join becomes the select list
 	// (apply_scanjoin_target_to_paths).

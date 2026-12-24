@@ -1,0 +1,395 @@
+-- The columns of UNION, INTERSECT and EXCEPT have the common type of the branches
+-- (select_common_type) and a typmod only if all branches have the same.
+SET TimeZone = 'UTC';
+SET
+CREATE TABLE p (c char(5), c3 char(3), t text, d date, ts timestamp, tz timestamptz, v varchar(3), tm time, i int, n numeric(6,2), n1 numeric(6,1), f float8);
+CREATE TABLE
+INSERT INTO p VALUES ('a', 'a', 'a', '2020-01-01', '2020-01-01', '2020-01-01', 'a', '00:00', 1, 1, 1, 1);
+INSERT 0 1
+SELECT c FROM p UNION SELECT t FROM p;
+   c   
+-------
+ a    
+(1 row)
+
+SELECT t FROM p UNION SELECT c FROM p;
+ t 
+---
+ a
+(1 row)
+
+SELECT pg_typeof(x), x FROM (SELECT d AS x FROM p UNION ALL SELECT ts FROM p) s;
+          pg_typeof          |          x          
+-----------------------------+---------------------
+ timestamp without time zone | 2020-01-01 00:00:00
+ timestamp without time zone | 2020-01-01 00:00:00
+(2 rows)
+
+SELECT d AS x FROM p UNION SELECT ts FROM p;
+          x          
+---------------------
+ 2020-01-01 00:00:00
+(1 row)
+
+SELECT ts AS x FROM p UNION SELECT d FROM p;
+          x          
+---------------------
+ 2020-01-01 00:00:00
+(1 row)
+
+SELECT d AS x FROM p INTERSECT SELECT ts FROM p;
+          x          
+---------------------
+ 2020-01-01 00:00:00
+(1 row)
+
+SELECT d AS x FROM p EXCEPT SELECT tz FROM p;
+ x 
+---
+(0 rows)
+
+SELECT c FROM p EXCEPT SELECT t FROM p;
+ c 
+---
+(0 rows)
+
+SELECT t FROM p EXCEPT SELECT c FROM p;
+ t 
+---
+(0 rows)
+
+SELECT d FROM p UNION SELECT ts FROM p UNION SELECT tz FROM p ORDER BY 1;
+           d            
+------------------------
+ 2020-01-01 00:00:00+00
+(1 row)
+
+SELECT pg_typeof(x), length(x) FROM (SELECT c AS x FROM p UNION SELECT v FROM p) s;
+ pg_typeof | length 
+-----------+--------
+ character |      1
+(1 row)
+
+-- literals
+SELECT 'b' UNION SELECT c FROM p ORDER BY 1;
+ ?column? 
+----------
+ a    
+ b
+(2 rows)
+
+SELECT c FROM p UNION SELECT 'bcdefghij' ORDER BY 1;
+     c     
+-----------
+ a    
+ bcdefghij
+(2 rows)
+
+SELECT '2021-01-01' UNION SELECT d FROM p ORDER BY 1;
+  ?column?  
+------------
+ 2020-01-01
+ 2021-01-01
+(2 rows)
+
+SELECT NULL UNION SELECT d FROM p ORDER BY 1;
+  ?column?  
+------------
+ 2020-01-01
+ 
+(2 rows)
+
+SELECT pg_typeof(x), x FROM (SELECT NULL AS x UNION ALL SELECT 1) s;
+ pg_typeof | x 
+-----------+---
+ integer   |  
+ integer   | 1
+(2 rows)
+
+SELECT n FROM p UNION ALL SELECT '2.345';
+   n   
+-------
+  1.00
+ 2.345
+(2 rows)
+
+SELECT 'x' UNION SELECT d FROM p;
+ERROR:  invalid input syntax for type date: "x"
+LINE 1: SELECT 'x' UNION SELECT d FROM p;
+               ^
+SELECT d FROM p UNION SELECT 'x';
+ERROR:  invalid input syntax for type date: "x"
+LINE 1: SELECT d FROM p UNION SELECT 'x';
+                                     ^
+-- types that do not match
+SELECT d FROM p UNION SELECT i FROM p;
+ERROR:  UNION types date and integer cannot be matched
+LINE 1: SELECT d FROM p UNION SELECT i FROM p;
+                                     ^
+SELECT i FROM p UNION SELECT t FROM p;
+ERROR:  UNION types integer and text cannot be matched
+LINE 1: SELECT i FROM p UNION SELECT t FROM p;
+                                     ^
+SELECT t FROM p INTERSECT SELECT i FROM p;
+ERROR:  INTERSECT types text and integer cannot be matched
+LINE 1: SELECT t FROM p INTERSECT SELECT i FROM p;
+                                         ^
+SELECT tm FROM p EXCEPT SELECT ts - ts FROM p;
+ERROR:  EXCEPT types time without time zone and interval cannot be matched
+LINE 1: SELECT tm FROM p EXCEPT SELECT ts - ts FROM p;
+                                       ^
+SELECT array[1] UNION SELECT 1;
+ERROR:  UNION types integer[] and integer cannot be matched
+LINE 1: SELECT array[1] UNION SELECT 1;
+                                     ^
+SELECT i FROM p UNION (SELECT 'a' UNION SELECT 'b');
+ERROR:  UNION types integer and text cannot be matched
+LINE 1: SELECT i FROM p UNION (SELECT 'a' UNION SELECT 'b');
+                                      ^
+VALUES (1), (2) UNION VALUES ('3'), ('4') ORDER BY 1;
+ERROR:  UNION types integer and text cannot be matched
+SELECT '1'::money UNION SELECT 5;
+ERROR:  UNION could not convert type integer to money
+LINE 1: SELECT '1'::money UNION SELECT 5;
+                                       ^
+-- typmods
+CREATE TABLE q AS SELECT c, n, v, i FROM p UNION SELECT 'bcdefghij', 2.345, 'bcdefghij', 2;
+SELECT 2
+CREATE TABLE q2 AS SELECT c, n, v FROM p UNION SELECT c, n, v FROM p;
+SELECT 1
+CREATE TABLE q3 AS SELECT c, n, v FROM p UNION SELECT c3, n1, 'x'::varchar(9) FROM p;
+SELECT 2
+SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute
+  WHERE attrelid IN ('q'::regclass, 'q2'::regclass, 'q3'::regclass) AND attnum > 0 ORDER BY attrelid, attnum;
+ attrelid | attname |     format_type      
+----------+---------+----------------------
+ q        | c       | bpchar
+ q        | n       | numeric
+ q        | v       | character varying
+ q        | i       | integer
+ q2       | c       | character(5)
+ q2       | n       | numeric(6,2)
+ q2       | v       | character varying(3)
+ q3       | c       | bpchar
+ q3       | n       | numeric
+ q3       | v       | character varying
+(10 rows)
+
+SELECT * FROM q ORDER BY 1;
+     c     |   n   |     v     | i 
+-----------+-------+-----------+---
+ a         |  1.00 | a         | 1
+ bcdefghij | 2.345 | bcdefghij | 2
+(2 rows)
+
+-- a length that is missing is not one
+SELECT format_type(1560,-1), format_type(1560,NULL), format_type(1561,-1),format_type(1014,-1),format_type(1014,NULL),format_type(1042,3);
+ format_type | format_type | format_type | format_type | format_type | format_type 
+-------------+-------------+-------------+-------------+-------------+-------------
+ "bit"       | bit         | "bit"[]     | bpchar[]    | character[] | character
+(1 row)
+
+-- arrays
+SELECT array[1] UNION SELECT array[1.0];
+ array 
+-------
+ {1}
+(1 row)
+
+SELECT array[1.0] UNION SELECT array[1];
+ array 
+-------
+ {1.0}
+(1 row)
+
+SELECT array[1] UNION ALL SELECT array[1.5::float8];
+ array 
+-------
+ {1}
+ {1.5}
+(2 rows)
+
+SELECT pg_typeof(x) FROM (SELECT array[1] AS x UNION ALL SELECT array[1.0]) s;
+ pg_typeof 
+-----------
+ numeric[]
+ numeric[]
+(2 rows)
+
+SELECT array['a'::char(3)] UNION SELECT array['a'::text];
+  array  
+---------
+ {"a  "}
+(1 row)
+
+SELECT array[date '2020-01-01'] UNION SELECT array[timestamp '2020-01-01'];
+          array          
+-------------------------
+ {"2020-01-01 00:00:00"}
+(1 row)
+
+SELECT array[1] UNION SELECT array['a'::text];
+ERROR:  UNION could not convert type text[] to integer[]
+LINE 1: SELECT array[1] UNION SELECT array['a'::text];
+                                     ^
+SELECT array[1] EXCEPT SELECT NULL;
+ array 
+-------
+ {1}
+(1 row)
+
+SELECT NULL UNION SELECT array[1] ORDER BY 1;
+ ?column? 
+----------
+ {1}
+ 
+(2 rows)
+
+SELECT '{1,2}' UNION SELECT array[1] ORDER BY 1;
+ ?column? 
+----------
+ {1}
+ {1,2}
+(2 rows)
+
+SELECT array[]::int[] UNION SELECT array[1.0] ORDER BY 1;
+ array 
+-------
+ {}
+ {1.0}
+(2 rows)
+
+SELECT pg_typeof(x) FROM (SELECT array[c] AS x FROM p UNION ALL SELECT array[t] FROM p) s;
+  pg_typeof  
+-------------
+ character[]
+ character[]
+(2 rows)
+
+-- the recursive term must not change a type
+WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type integer in non-recursive term but type numeric overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FR...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT 1::int2 UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type smallint in non-recursive term but type integer overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1::int2 UNION ALL SELECT x + ...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT 1.0 UNION ALL SELECT 2 FROM r WHERE x < 2) SELECT * FROM r;
+  x  
+-----
+ 1.0
+   2
+(2 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, c FROM p UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 2 has type character(5) in non-recursive term but type bpchar overall
+LINE 1: WITH RECURSIVE r(x, y) AS (SELECT 1, c FROM p UNION ALL SELE...
+                                             ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a' UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x |  y  
+---+-----
+ 1 | a
+ 2 | ab
+ 3 | abb
+(3 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x |  y  
+---+-----
+ 1 | a
+ 2 | ab
+ 3 | abb
+(3 rows)
+
+WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar(3) UNION ALL SELECT x + 1, (y || 'b')::varchar(5) FROM r WHERE x < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 2 has type character varying(3) in non-recursive term but type character varying overall
+LINE 1: WITH RECURSIVE r(x, y) AS (SELECT 1, 'a'::varchar(3) UNION A...
+                                             ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x, y) AS (SELECT 1, NULL UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT * FROM r;
+ x | y 
+---+---
+ 1 | 
+ 2 | 
+ 3 | 
+(3 rows)
+
+WITH RECURSIVE r(x) AS (SELECT date '2020-01-01' UNION ALL SELECT x + interval '1 day' FROM r WHERE x < '2020-01-03') SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type date in non-recursive term but type timestamp without time zone overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT date '2020-01-01' UNION ALL S...
+                                            ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x || 1.5 FROM r WHERE cardinality(x) < 3) SELECT * FROM r;
+ERROR:  recursive query "r" column 1 has type integer[] in non-recursive term but type numeric[] overall
+LINE 1: WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x |...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+WITH RECURSIVE r(x) AS (SELECT array[1] UNION ALL SELECT x || 2 FROM r WHERE cardinality(x) < 3) SELECT * FROM r;
+    x    
+---------
+ {1}
+ {1,2}
+ {1,2,2}
+(3 rows)
+
+WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT 'a'::text FROM r) SELECT * FROM r;
+ERROR:  UNION types integer and text cannot be matched
+LINE 1: WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT 'a'::text ...
+                                                          ^
+WITH RECURSIVE r(x) AS ((SELECT 1 UNION ALL SELECT 2.5) UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r;
+  x  
+-----
+   1
+ 2.5
+   2
+ 3.5
+   3
+(5 rows)
+
+-- two literals are text
+SELECT pg_typeof(x), x FROM (SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT 1) s;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: ...ELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT 1) s;
+                                                                  ^
+SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 1;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 1;
+                                                           ^
+SELECT 'a' UNION ALL SELECT 'b' UNION ALL SELECT 1;
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: SELECT 'a' UNION ALL SELECT 'b' UNION ALL SELECT 1;
+                                                         ^
+SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 'x';
+ ?column? 
+----------
+ 
+ 
+ x
+(3 rows)
+
+SELECT pg_typeof(x) FROM (SELECT NULL AS x UNION ALL SELECT NULL) s;
+ pg_typeof 
+-----------
+ text
+ text
+(2 rows)
+
+-- RECURSIVE without a reference to itself is an ordinary query
+WITH RECURSIVE r(x) AS (SELECT 'x'::char(20) UNION SELECT 'x'::char(5)) SELECT pg_typeof(x), octet_length(x) FROM r;
+ pg_typeof | octet_length 
+-----------+--------------
+ character |           20
+(1 row)
+
+WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT 2.5 UNION ALL SELECT 3 ORDER BY 1 DESC) SELECT * FROM r;
+  x  
+-----
+   3
+ 2.5
+   1
+(3 rows)
+

@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -211,7 +210,7 @@ func markForeignLeavesOf(p *Project, sourceIdx int16, name string, schema Schema
 
 // narrow applies outer, the need of the query around the subquery of n. The search
 // of the subquery has planned the scan already when that is known.
-func (n *ForeignScan) narrow(outer *foreignNeed, cat catalog.Catalog) error {
+func (n *ForeignScan) narrow(outer *foreignNeed) error {
 	c := n.ctx
 	if n.Planned && (c == nil || c.Join != nil || c.Upper != nil || n.limited || n.path == nil || n.path.RequiredOuter != 0) {
 		return nil
@@ -227,21 +226,22 @@ func (n *ForeignScan) narrow(outer *foreignNeed, cat catalog.Catalog) error {
 	}
 	scan := *c.Scan
 	scan.need, scan.outputs = need, nil
-	rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
-	rel.NCols, rel.baseLeaf = len(scan.schema), c.Rel.baseLeaf
-	again := newFdwRelContext(cat, rel, &scan, c.Restrict)
-	if err := again.setForeignSize(); err != nil {
-		return err
+	rel, path := *c.Rel, *n.path
+	path.Rel = &rel
+	again := *c
+	again.Scan, again.Rel = &scan, &rel
+	again.setNeeded(c.Restrict)
+	if rel.Width == c.NeededWidth() {
+		rel.Width = again.NeededWidth()
 	}
-	if err := again.setForeignPathlist(); err != nil {
-		return err
-	}
-	// The conditions checked here are those of the first plan, in the filter above.
-	planned, _, err := again.plan(rel.CheapestTotal)
+	// The path stays, as the plan of the subquery can rely on its order. The
+	// conditions checked here are those of the first plan, in the filter above.
+	planned, _, err := again.plan(&path)
 	if err != nil {
 		return err
 	}
-	stampPlanCost(planned, rel.CheapestTotal)
+	stampPlanCost(planned, &path)
+	planned.searchedTree = n.searchedTree
 	*n = *planned
 	return nil
 }

@@ -10,7 +10,8 @@ import (
 
 // The join search declines some FROM lists, such as those with a LATERAL item
 // that is not flattened. Their joins stay as written. This pass
-// then offers each of them to the foreign data wrapper, from the bottom up.
+// then offers each of them to the foreign data wrapper, from the bottom up. What
+// the search has planned stays: it can rely on the order of a foreign join.
 
 // foreignTree is a part of such a FROM list: a relation or a join.
 type foreignTree struct {
@@ -42,6 +43,9 @@ type foreignTree struct {
 // pushForeignJoinTrees replaces joins of unplanned foreign scans in the FROM
 // list n by foreign joins.
 func pushForeignJoinTrees(n Node, ctx *resolveContext, cat catalog.Catalog) (Node, error) {
+	if len(searchedTreePathkeys(n)) > 0 {
+		return n, nil
+	}
 	b, t, err := foreignTreeOf(n, ctx, cat, false)
 	if t == nil || err != nil {
 		return n, noteFdwError(cat, err)
@@ -424,7 +428,7 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 }
 
 func (b *foreignTreeBuilder) subqueryScan(scan *ForeignScan, quals []Expr) *foreignTree {
-	if scan.need == nil || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
+	if scan.need == nil || scan.need == b.need || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
 		return nil
 	}
 	cp := *scan
