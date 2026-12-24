@@ -338,11 +338,11 @@ func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) error {
 }
 
 // reach is called before a row of the local member tbl is changed.
-func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
+func (p *foreignParts) reach(tbl *catalog.Table, ret *returned) error {
 	if p.tree == nil {
 		return nil
 	}
-	if err := p.tree.reach(tbl, retRows); err != nil {
+	if err := p.tree.reach(tbl, ret); err != nil {
 		return err
 	}
 	p.retFrom = tbl
@@ -354,11 +354,11 @@ func (p *foreignParts) reach(tbl *catalog.Table, retRows *[]Row) error {
 
 // end makes the changes that are left, and returns how many rows were changed on
 // servers.
-func (p *foreignParts) end(retRows *[]Row) (int64, error) {
+func (p *foreignParts) end(ret *returned) (int64, error) {
 	if p.tree == nil {
 		return 0, nil
 	}
-	n, err := p.tree.finish(retRows)
+	n, err := p.tree.finish(ret)
 	if err != nil {
 		return 0, err
 	}

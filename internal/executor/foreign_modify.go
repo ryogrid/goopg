@@ -110,10 +110,8 @@ type foreignModify struct {
 	updCols map[string]bool
 
 	processed int64
-	done      bool
 	failed    bool
-	retRows   []Row
-	retIdx    int
+	returned
 }
 
 func newForeignInsertOp(p *optimizer.Insert, child Operator) *foreignInsertOp {
@@ -223,18 +221,11 @@ func (o *foreignModify) Close() error {
 
 // run does all the work at the first call, between the statement's triggers.
 func (o *foreignModify) run(rows func() error) (TupleSlot, error) {
-	if !o.done {
-		o.done = true
-		if err := o.runStatement(rows); err != nil {
-			o.failed = true
-			return nil, err
-		}
-	}
-	if o.retIdx >= len(o.retRows) {
-		return nil, EOF
-	}
-	o.retIdx++
-	return SlotFromRow(o.schema, o.retRows[o.retIdx-1]), nil
+	return o.give(o.schema, func() error {
+		err := o.runStatement(rows)
+		o.failed = err != nil
+		return err
+	})
 }
 
 func (o *foreignModify) runStatement(rows func() error) error {
@@ -358,8 +349,7 @@ func (o *foreignModify) project(oldRow, stored, extras Row) error {
 		}
 	}
 	// The values can point into memory of the scan that made extras.
-	o.retRows = append(o.retRows, cloneRowOwned(out))
-	return nil
+	return o.add(cloneRowOwned(out))
 }
 
 // foreignInsertOp is INSERT on a foreign table.
@@ -498,7 +488,6 @@ func (o *foreignChangeOp) change() error {
 	if o.direct != nil {
 		rows = o.runDirect
 	}
-	o.done = true
 	err := rows()
 	o.failed = err != nil
 	return err

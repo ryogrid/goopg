@@ -424,7 +424,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 // found.
 func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
-	if err := o.reach(m.tbl, &o.retRows); err != nil {
+	if err := o.reach(m.tbl, &o.returned); err != nil {
 		return false, err
 	}
 	newRow, err := o.newVersion(m, row, from, ptr)
@@ -850,7 +850,7 @@ func (o *updateOp) updateLocal() error {
 // deleteRow deletes the row at ptr, whose version row the scan found.
 func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
-	if err := o.reach(m.tbl, &o.retRows); err != nil {
+	if err := o.reach(m.tbl, &o.returned); err != nil {
 		return false, err
 	}
 	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusUpdate}

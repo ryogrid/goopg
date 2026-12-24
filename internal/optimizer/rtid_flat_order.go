@@ -134,6 +134,10 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 					branches(x)
 					return
 				}
+			case *CTEDMLPrefix:
+				subs = append(subs, x.DMls...)
+				walk(x.Body)
+				return
 			case *CTEScan:
 				if x.Inlined() {
 					// An inlined single-reference CTE is a subquery RTE

@@ -2301,12 +2301,8 @@ type insertOp struct {
 	ctx          *Context
 	child        Operator
 	rowsAffected int64
-	done         bool
 
-	// retRows / retIdx: collected RETURNING rows; iterated via Next()
-	// after all inserts are applied (M0100-0005).
-	retRows []Row
-	retIdx  int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
@@ -2410,8 +2406,7 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 // dmlPrivilegePermitted reports whether the session's effective role may run
@@ -2856,15 +2851,10 @@ func applyDefaultNumericTypmods(cols []catalog.Column, row Row, missing []bool, 
 }
 
 func (o *insertOp) Next() (TupleSlot, error) {
-	if o.done {
-		if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-			row := o.retRows[o.retIdx]
-			o.retIdx++
-			return SlotFromRow(o.plan.ReturningSchema, row), nil
-		}
-		return nil, EOF
-	}
-	o.done = true
+	return o.give(o.plan.ReturningSchema, o.insertRows)
+}
+
+func (o *insertOp) insertRows() error {
 	rel := o.ctx.Catalog.RelFileNode(o.plan.Table)
 	cols := o.plan.Table.Columns
 	isPartitioned := o.plan.Table.PartitionMethod != ""
@@ -2877,7 +2867,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			defer bsess.UnmarkTableActive(o.plan.Table.OID)
 		}
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	// insertMissing[i]=true for every target column the source row does
@@ -2909,7 +2899,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		src := slotRow(srcSlot)
 		// Reorder source row -> table column order via plan.ColumnIndex.
@@ -2930,7 +2920,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// ordering. The same helper rung 13 uses on the apply path applies
 		// here: missing[i]=true for every column NOT in plan.ColumnIndex.
 		if err := fillMissingDefaults(o.ctx, o.plan.Table, row, insertMissing); err != nil {
-			return nil, err
+			return err
 		}
 
 		// Auto-generate values for SERIAL / BIGSERIAL / SMALLSERIAL columns
@@ -2941,7 +2931,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// auto-generation — it falls through to the NOT NULL check below.
 		// Shared with the upsert (INSERT ... ON CONFLICT) sibling path (root-0020).
 		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, cols, row, insertMissing); err != nil {
-			return nil, err
+			return err
 		}
 
 		// Type coercion: coerce explicitly-provided literal values to the
@@ -2959,20 +2949,20 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		if err := coerceAssigned(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
 			return assignedBy(o.plan, o.child, i)
 		}); err != nil {
-			return nil, err
+			return err
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
-			return nil, err
+			return err
 		}
 		if o.plan.Table.View != nil {
 			newRow, ok, err := insteadOfTriggers(o.ctx, o.plan.Table, "insert", nil, row, o.plan.ViewCheckQual, o.plan.ViewCheckNames)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if ok {
 				o.rowsAffected++
 				if err := o.appendInsertRetRow(newRow); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			continue
@@ -2983,17 +2973,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// one has only the former.
 			leaf, err := o.route.foreignLeafFor(row)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if leaf != nil {
 				if err := o.route.insert(leaf, row, o.storedForeign(leaf)); err != nil {
-					return nil, err
+					return err
 				}
 				continue
 			}
 			if len(o.plan.Table.Triggers) > 0 {
 				if err := o.route.flush(); err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
@@ -3002,21 +2992,21 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		if len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
 			}
 			row = newRow
 			if err := o.route.localStays(row); err != nil {
-				return nil, err
+				return err
 			}
 		}
 
 		if parts != nil {
 			newRow, ok, err := parts.beforeRow(row, o.route.flush)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if !ok {
 				continue
@@ -3029,20 +3019,20 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// there: the partition can have other expressions and constraints.
 		if !isPartitioned {
 			if err := computeStoredGenerated(o.ctx, o.plan.Table, cols, row); err != nil {
-				return nil, err
+				return err
 			}
 		}
 
 		if !isPartitioned {
 			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row); err != nil {
-				return nil, err
+				return err
 			}
 		}
 
 		// WITH CHECK OPTION of the view that the INSERT named.
 		if o.plan.ViewCheckQual != nil && !isPartitioned {
 			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-				return nil, withFailingRow(o.ctx, err, cols, row)
+				return withFailingRow(o.ctx, err, cols, row)
 			}
 		}
 
@@ -3058,7 +3048,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				var routeErr error
 				routedPart, routeErr = routeToPartition(o.plan.Table, row, im, o.ctx)
 				if routeErr != nil {
-					return nil, routeErr
+					return routeErr
 				}
 				// Lock every intermediate partition along the routing path (esp. a
 				// sub-partitioned DEFAULT) so a concurrent ATTACH PARTITION that holds
@@ -3069,7 +3059,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 					if ee, ok := lerr.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.plan.Pos()
 					}
-					return nil, lerr
+					return lerr
 				}
 			}
 		}
@@ -3083,7 +3073,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
 			// The partition may have another generation expression.
 			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
-				return nil, err
+				return err
 			}
 			// Default-partition constraint (M0118-0008, design 0118-0078): a row
 			// routed to (or directly inserted into) a default partition must not
@@ -3092,25 +3082,25 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
 			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
-				return nil, cerr
+				return cerr
 			}
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
-				return nil, err
+				return err
 			}
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
-				return nil, err
+				return err
 			}
 			if o.plan.ViewCheckQual != nil {
 				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-					return nil, withFailingRow(o.ctx, err, cols, row)
+					return withFailingRow(o.ctx, err, cols, row)
 				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
-				return nil, uerr
+				return uerr
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
-				return nil, werr
+				return werr
 			}
 			o.retTID, o.hasRetTID = ptr, true
 			// M0104-0007 / M0118-0001: SSI write-path hook on the newly
@@ -3119,40 +3109,40 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// lock (page or relation grain), and aborts this INSERT in place
 			// (40001) when it closes a dangerous structure to a committed pivot.
 			if serr := ssiRecordTupleInsert(o.ctx, targetRel, ptr.Block); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI hash-index bucket conflict-in (design 0118-0099): forms the
 			// rw-edge against a SERIALIZABLE reader holding the inserted value's
 			// bucket SIREAD on a hash index.
 			if serr := ssiRecordHashIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI GiST grid-cell conflict-in (design 0118-0137): forms the rw-edge
 			// against a SERIALIZABLE reader holding the inserted point's grid-cell
 			// SIREAD on a GiST index.
 			if serr := ssiRecordGistIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI GIN key-grain conflict-in (design 0118-0140): forms the rw-edge
 			// against a SERIALIZABLE reader holding a matching search-key SIREAD on
 			// a GIN index.
 			if serr := ssiRecordGinIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
-				return nil, err
+				return err
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
-				return nil, err
+				return err
 			}
 			if len(o.plan.Table.Triggers) > 0 {
 				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {
-				return nil, err
+				return err
 			}
 			o.rowsAffected++
 			continue
@@ -3163,73 +3153,65 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// not write a row owned by a non-default sibling (design 0118-0078). No-op
 		// for non-partition-child tables (the walk exits when there is no parent).
 		if cerr := checkPartitionConstraint(o.ctx, o.plan.Table, cols, row, nil); cerr != nil {
-			return nil, cerr
+			return cerr
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
-			return nil, uerr
+			return uerr
 		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
-			return nil, werr
+			return werr
 		}
 		o.retTID, o.hasRetTID = ptr, true
 		// M0104-0007 / M0118-0001: SSI write-path hook for the non-partitioned
 		// insert path; aborts in place (40001) on a committed-pivot structure.
 		if serr := ssiRecordTupleInsert(o.ctx, targetRel, ptr.Block); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI hash-index bucket conflict-in (design 0118-0099): forms the rw-edge
 		// against a SERIALIZABLE reader holding the inserted value's bucket SIREAD
 		// on a hash index.
 		if serr := ssiRecordHashIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI GiST grid-cell conflict-in (design 0118-0137): forms the rw-edge
 		// against a SERIALIZABLE reader holding the inserted point's grid-cell
 		// SIREAD on a GiST index.
 		if serr := ssiRecordGistIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI GIN key-grain conflict-in (design 0118-0140): forms the rw-edge
 		// against a SERIALIZABLE reader holding a matching search-key SIREAD on a
 		// GIN index.
 		if serr := ssiRecordGinIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr); err != nil {
-			return nil, err
+			return err
 		}
 		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
 		// end of the query (M0146-0076).
 		if err := queueAfterRowEvent(o.ctx, o.plan.Table, "insert", nil, row, nil, fkCheckOf(o.ctx, o.plan.Table, o.plan.Table, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := o.appendInsertRetRow(row); err != nil {
-			return nil, err
+			return err
 		}
 		o.rowsAffected++
 	}
 	if o.route != nil {
 		n, err := o.route.finish()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		o.rowsAffected += n
 	}
 	if len(o.plan.Table.Triggers) > 0 {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	// Yield the first RETURNING row inline (subsequent rows come from the
-	// done-branch in Next()). Without RETURNING, return EOF as before so
-	// the wire layer issues `INSERT N`.
-	if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // formatRowForDetail formats a row for NOT NULL violation DETAIL messages.
@@ -4596,7 +4578,6 @@ type updateOp struct {
 	pred         optimizer.Expr
 	ctx          *Context
 	rowsAffected int64
-	done         bool
 
 	// idxScan, when non-nil, is the IndexScan from the child plan.
 	// updateOp uses the B-tree to find matching tuples (O(log n))
@@ -4604,10 +4585,7 @@ type updateOp struct {
 	// when the planner produced an IndexScan.
 	idxScan *optimizer.IndexScan
 
-	// retRows / retIdx: collected RETURNING rows; iterated via Next()
-	// after all updates are applied (M0100-0005).
-	retRows []Row
-	retIdx  int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
@@ -4732,8 +4710,7 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 // storedForeign takes a row that was moved to foreign table leaf.
@@ -4787,7 +4764,7 @@ func (o *updateOp) Close() error {
 	return o.tree.close()
 }
 
-// nextVirtualPgDatabase implements `UPDATE pg_database SET ... WHERE ...`
+// updateVirtualPgDatabase implements `UPDATE pg_database SET ... WHERE ...`
 // against the Virtual (no physical heap) pg_database table. goopg's
 // pg_database is entirely computed by VirtualRows() — there is no
 // RelFileNode/heap-tuple machinery to scan or rewrite, so this reads the
@@ -4799,11 +4776,11 @@ func (o *updateOp) Close() error {
 // datconnlimit errors rather than silently discarding the write, since
 // pretending an unsupported column persisted would be worse than refusing it.
 // M-NIGHTLY AI-20260707-000712-004 follow-up / AC-002 residual #1.
-func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
+func (o *updateOp) updateVirtualPgDatabase() error {
 	tbl := o.plan.Table
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_database UPDATE requires an InMemory catalog"}
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_database UPDATE requires an InMemory catalog"}
 	}
 	datnameOrd, connLimitOrd := -1, -1
 	for i, c := range tbl.Columns {
@@ -4820,7 +4797,7 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			if i < len(tbl.Columns) {
 				colName = tbl.Columns[i].Name
 			}
-			return nil, &ExecError{Code: "0A000", Pos: o.plan.Pos(),
+			return &ExecError{Code: "0A000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("UPDATE pg_database is only supported for the datconnlimit column (got %q)", colName)}
 		}
 	}
@@ -4833,14 +4810,14 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			}
 			v, err := evalExpr(optimizer.TypedVirtualCell(o.plan.Pos(), cell, tbl.Columns[j].Type.Name), nil, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			row[j] = v
 		}
 		if o.pred != nil {
 			v, err := evalExpr(o.pred, row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
 				continue
@@ -4854,10 +4831,10 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 		if connLimitOrd >= 0 && o.plan.Set[connLimitOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[connLimitOrd], row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if newVal.IsNull() {
-				return nil, &ExecError{Code: "23502", Pos: o.plan.Pos(),
+				return &ExecError{Code: "23502", Pos: o.plan.Pos(),
 					Message: "null value in column \"datconnlimit\" violates not-null constraint"}
 			}
 			datname := ""
@@ -4874,16 +4851,16 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			row[connLimitOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return nil, EOF
+	return nil
 }
 
-// nextVirtualPgAmproc implements `UPDATE pg_amproc SET amproc = ... WHERE
+// updateVirtualPgAmproc implements `UPDATE pg_amproc SET amproc = ... WHERE
 // ...` against the Virtual (no physical heap) pg_amproc table — the same
 // "read from VirtualRows(), evaluate o.pred/o.plan.Set, persist through a
-// dedicated InMemory mutator" shape as nextVirtualPgDatabase above. This is
+// dedicated InMemory mutator" shape as updateVirtualPgDatabase above. This is
 // the exact statement pg_amcheck's upstream 005_opclass_damage.pl uses to
 // inject corruption (`UPDATE pg_catalog.pg_amproc SET amproc =
 // 'int4_desc_cmp'::regproc WHERE amproc = 'int4_asc_cmp'::regproc`); only
@@ -4892,11 +4869,11 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 // M0119-0006 (005_opclass_damage UPDATE-path prerequisite — the btree AM
 // still has no per-index comparator dispatch to make a corrupted amproc
 // observable, a separate, larger gap tracked in the deferral ledger).
-func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
+func (o *updateOp) updateVirtualPgAmproc() error {
 	tbl := o.plan.Table
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_amproc UPDATE requires an InMemory catalog"}
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_amproc UPDATE requires an InMemory catalog"}
 	}
 	oidOrd, amprocOrd := -1, -1
 	for i, c := range tbl.Columns {
@@ -4913,7 +4890,7 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			if i < len(tbl.Columns) {
 				colName = tbl.Columns[i].Name
 			}
-			return nil, &ExecError{Code: "0A000", Pos: o.plan.Pos(),
+			return &ExecError{Code: "0A000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("UPDATE pg_amproc is only supported for the amproc column (got %q)", colName)}
 		}
 	}
@@ -4926,14 +4903,14 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			}
 			v, err := evalExpr(optimizer.TypedVirtualCell(o.plan.Pos(), cell, tbl.Columns[j].Type.Name), nil, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			row[j] = v
 		}
 		if o.pred != nil {
 			v, err := evalExpr(o.pred, row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
 				continue
@@ -4947,10 +4924,10 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 		if amprocOrd >= 0 && o.plan.Set[amprocOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[amprocOrd], row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if newVal.IsNull() {
-				return nil, &ExecError{Code: "23502", Pos: o.plan.Pos(),
+				return &ExecError{Code: "23502", Pos: o.plan.Pos(),
 					Message: "null value in column \"amproc\" violates not-null constraint"}
 			}
 			oid := uint32(0)
@@ -4963,10 +4940,10 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			row[amprocOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return nil, EOF
+	return nil
 }
 
 // Next fires the statement-level triggers around the operator's single
@@ -4974,21 +4951,19 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *updateOp) Next() (TupleSlot, error) {
-	if o.done || len(o.plan.Table.Triggers) == 0 {
-		return o.next()
-	}
-	updCols := o.updateColumns()
-	if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
-		return nil, err
-	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
-	}
-	if qerr := queueAfterStatementTriggers(o.ctx, o.plan.Table, "update", updCols); qerr != nil {
-		return nil, qerr
-	}
-	return slot, err
+	return o.give(o.plan.ReturningSchema, func() error {
+		if len(o.plan.Table.Triggers) == 0 {
+			return o.updateRows()
+		}
+		updCols := o.updateColumns()
+		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
+			return err
+		}
+		if err := o.updateRows(); err != nil {
+			return err
+		}
+		return queueAfterStatementTriggers(o.ctx, o.plan.Table, "update", updCols)
+	})
 }
 
 // updateColumns is the UPDATE's target column set, which decides whether a
@@ -5000,17 +4975,7 @@ func (o *updateOp) updateColumns() map[string]bool {
 	return o.updCols
 }
 
-func (o *updateOp) next() (TupleSlot, error) {
-	if o.done {
-		// Subsequent calls: iterate through RETURNING rows (M0100-0005).
-		if o.retIdx >= len(o.retRows) {
-			return nil, EOF
-		}
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	o.done = true
+func (o *updateOp) updateRows() error {
 	// pg_database has no physical heap backing (Table.Virtual, rows come
 	// from VirtualRows()) — route through a dedicated read/match/write path
 	// instead of the physical-heap machinery below. Scoped to pg_database
@@ -5020,30 +4985,24 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if tbl := o.plan.Table; tbl.Virtual && tbl.Schema == "pg_catalog" {
 		switch tbl.Name {
 		case "pg_database":
-			return o.nextVirtualPgDatabase()
+			return o.updateVirtualPgDatabase()
 		case "pg_amproc":
-			return o.nextVirtualPgAmproc()
+			return o.updateVirtualPgAmproc()
 		}
 	}
 	// The transaction id has to be known before the first look at a row's xmax.
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := o.updateLocal(); err != nil {
-		return nil, err
+		return err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end(&o.returned)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	o.rowsAffected += n
-	// M0100-0005: yield first RETURNING row inline.
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // deleteOp scans the target relation and stamps xmax on visible
@@ -5054,10 +5013,8 @@ type deleteOp struct {
 	pred         optimizer.Expr
 	ctx          *Context
 	rowsAffected int64
-	done         bool
 	idxScan      *optimizer.IndexScan
-	retRows      []Row
-	retIdx       int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
@@ -5200,8 +5157,7 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 func (o *deleteOp) Open(ctx *Context) error {
@@ -5252,33 +5208,21 @@ func (o *deleteOp) Close() error {
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *deleteOp) Next() (TupleSlot, error) {
-	if o.done || len(o.plan.Table.Triggers) == 0 {
-		return o.next()
-	}
-	if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
-		return nil, err
-	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
-	}
-	if qerr := queueAfterStatementTriggers(o.ctx, o.plan.Table, "delete", nil); qerr != nil {
-		return nil, qerr
-	}
-	return slot, err
+	return o.give(o.plan.ReturningSchema, func() error {
+		if len(o.plan.Table.Triggers) == 0 {
+			return o.deleteRows()
+		}
+		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
+			return err
+		}
+		if err := o.deleteRows(); err != nil {
+			return err
+		}
+		return queueAfterStatementTriggers(o.ctx, o.plan.Table, "delete", nil)
+	})
 }
 
-func (o *deleteOp) next() (TupleSlot, error) {
-	if o.done {
-		// Subsequent calls: iterate RETURNING rows (M0100-0005).
-		if o.retIdx >= len(o.retRows) {
-			return nil, EOF
-		}
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	o.done = true
+func (o *deleteOp) deleteRows() error {
 	// intra-grant-inplace perm 10: `DELETE FROM pg_class WHERE relname = '<rel>'`
 	// is a virtual-catalog tuple delete. goopg serves pg_class from the virtual
 	// builder (no heap), so the generic scan below would match nothing; handle it
@@ -5286,31 +5230,25 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	// xmax a concurrent rowmark (SELECT … FROM pg_class … FOR UPDATE) waits on.
 	// Design 0118-0117.
 	if handled, herr := o.tryPgClassCatalogDelete(); herr != nil {
-		return nil, herr
+		return herr
 	} else if handled {
-		return nil, EOF
+		return nil
 	}
 	// M0093: DELETE is unconditionally a write — materialise the
 	// transaction's XID before the scan so foreign-lock checks see
 	// the real XID.
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := o.deleteLocal(); err != nil {
-		return nil, err
+		return err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end(&o.returned)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	o.rowsAffected += n
-	// M0100-0005: yield first RETURNING row inline.
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // collectNodeRows opens the given plan node, drains it into a Row slice, then

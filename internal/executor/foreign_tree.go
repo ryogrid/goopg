@@ -109,40 +109,39 @@ func (t *foreignTree) locals(tables []*catalog.Table) []*catalog.Table {
 
 // reach makes the changes of the foreign members before tbl, whose row is the
 // next to be changed.
-func (t *foreignTree) reach(tbl *catalog.Table, retRows *[]Row) error {
+func (t *foreignTree) reach(tbl *catalog.Table, ret *returned) error {
 	if t == nil || t.next < len(t.ops) && t.ops[t.next] == nil && t.members[t.next].Table.OID == tbl.OID {
 		return nil
 	}
 	for i := t.next; i < len(t.ops); i++ {
 		if t.members[i].Table.OID == tbl.OID {
-			return t.run(i, retRows)
+			return t.run(i, ret)
 		}
 	}
 	return nil
 }
 
 // finish makes all changes that are left.
-func (t *foreignTree) finish(retRows *[]Row) (int64, error) {
+func (t *foreignTree) finish(ret *returned) (int64, error) {
 	if t == nil {
 		return 0, nil
 	}
-	err := t.run(len(t.ops), retRows)
+	err := t.run(len(t.ops), ret)
 	t.complete = err == nil
 	return t.changed, err
 }
 
-func (t *foreignTree) run(end int, retRows *[]Row) error {
+func (t *foreignTree) run(end int, ret *returned) error {
 	for ; t.next < end; t.next++ {
 		op := t.ops[t.next]
 		if op == nil {
 			continue
 		}
+		op.into = ret
 		if err := op.change(); err != nil {
 			return err
 		}
 		t.changed += op.processed
-		*retRows = append(*retRows, op.retRows...)
-		op.retRows = nil
 	}
 	return nil
 }
