@@ -9206,6 +9206,31 @@ func viewAllowedAlterAction(kind parser.AlterTableActionKind) bool {
 	}
 }
 
+// matviewAllowedAlterAction lists the actions with ATT_MATVIEW in ATPrepCmd,
+// and the renames, which are statements of their own in PostgreSQL.
+func matviewAllowedAlterAction(kind parser.AlterTableActionKind) bool {
+	switch kind {
+	case parser.AlterTableNoOp,
+		parser.AlterTableRenameTable,
+		parser.AlterTableRenameColumn,
+		parser.AlterTableRenameConstraint,
+		parser.AlterTableSetStatistics,
+		parser.AlterTableAlterColumnSet,
+		parser.AlterTableAlterColumnReset,
+		parser.AlterTableSetStorage,
+		parser.AlterTableSetCompression,
+		parser.AlterTableClusterOn,
+		parser.AlterTableSetWithoutCluster,
+		parser.AlterTableSetAccessMethod,
+		parser.AlterTableSetTablespace,
+		parser.AlterTableSetReloptions,
+		parser.AlterTableResetReloptions,
+		parser.AlterTableReplicaIdentity:
+		return true
+	}
+	return false
+}
+
 // alterActionName renders the PG `alter_table_type_to_string` text for an
 // ALTER TABLE subcommand, used in the "ALTER action %s cannot be performed
 // on relation %q" 42809 message. postgres/src/backend/commands/tablecmds.c:6596
@@ -9293,6 +9318,8 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 		return "SET"
 	case parser.AlterTableResetReloptions:
 		return "RESET"
+	case parser.AlterTableSetDefault, parser.AlterTableDropDefault:
+		return "ALTER COLUMN ... SET DEFAULT"
 	default:
 		return "ALTER COLUMN"
 	}
@@ -9309,6 +9336,17 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	if s.Foreign {
 		if tbl, ok := o.lookupTableWithSearch(s.Name); ok && tbl.ForeignServerName == "" {
 			return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a foreign table", tbl.Name)}
+		}
+	}
+	// RENAME COLUMN has its own callback, which takes any relation.
+	if len(s.Actions) == 0 || s.Actions[0].Kind != parser.AlterTableRenameColumn {
+		if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
+			switch kind := catalog.TableRelkind(tbl); {
+			case s.TagOverride == "ALTER VIEW" && kind != "v":
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a view", tbl.Name)}
+			case s.TagOverride == "ALTER MATERIALIZED VIEW" && kind != "m":
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a materialized view", tbl.Name)}
+			}
 		}
 	}
 	// Handle SET LOGGED / SET UNLOGGED.
@@ -9613,17 +9651,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// Dropped or replaced while the statement waited.
 		return o.execAlterTable(s)
 	}
-	// View-relkind guard (ATT_VIEW). PG checks every subcommand's permission
-	// (ATSimplePermissions, called from ATPrepCmd) BEFORE Phase 2 executes any
-	// of them, so a multi-action ALTER TABLE fails atomically on the first
-	// disallowed subcommand without partially applying the earlier ones. A
-	// materialized view (tbl.IsMatView) is a distinct relkind (ATT_MATVIEW,
-	// a different allow-set) and tbl.View is never populated for one
-	// (execCreateMatView never sets it) — this guard only ever fires for a
-	// plain view. postgres/src/backend/commands/tablecmds.c:6739
-	// ATSimplePermissions + the ATT_VIEW bit in the AT_* switch,
-	// tablecmds.c:4943-5282. M0134-0002 C11a.
-	if tbl.View != nil {
+	// ATSimplePermissions checks every action before the first is executed.
+	if tbl.View != nil && !tbl.IsMatView {
 		for _, act := range s.Actions {
 			if !viewAllowedAlterAction(act.Kind) {
 				// ATSimplePermissions/errdetail_relkind_not_supported never call
@@ -9632,6 +9661,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42809", Pos: 0,
 					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation %q", alterActionName(act.Kind), tbl.Name),
 					Detail:  "This operation is not supported for views."}
+			}
+		}
+	}
+	if tbl.IsMatView {
+		for _, act := range s.Actions {
+			if !matviewAllowedAlterAction(act.Kind) {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
 			}
 		}
 	}
@@ -10597,7 +10635,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
 			rename := func() error {
 				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-					return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
+					return &ExecError{Code: "42P07", Message: err.Error()}
 				}
 				return nil
 			}

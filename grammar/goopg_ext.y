@@ -3751,13 +3751,37 @@ unlisten_stmt:
 		UNLISTEN ColId            { $$ = NewUnlistenStmt($<p>1, $2, false) }
 	| UNLISTEN '*'                { $$ = NewUnlistenStmt($<p>1, "", true) }
 
-/* Only SET SCHEMA has a real AST; legacy answers every other ALTER
-   MATERIALIZED VIEW form with a CompatNoopStmt, so the dispatcher gates on it. */
+/* gram.y has ALTER MATERIALIZED VIEW ... alter_table_cmds, too: the executor
+   refuses the actions that a materialized view does not take. */
 alter_matview_stmt:
-		ALTER MATERIALIZED VIEW qualified_name SET SCHEMA ColId
+		ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name alter_action_list
 			{
-				st := NewAlterIndexStmt($<p>1, objectNameFromQn($4), "ALTER MATERIALIZED VIEW")
-				st.SetSchema = $7
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.Actions = $6.([]AlterTableAction)
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name OWNER TO alter_fn_owner
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.OwnerTo = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET SCHEMA ColId
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				st.SetSchema = $8
+				$$ = st
+			}
+	| ALTER MATERIALIZED VIEW opt_if_exists_drop qualified_name SET '(' str_pair_list ')'
+			{
+				st := NewAlterIndexStmt($<p>1, objectNameFromQn($5), "ALTER MATERIALIZED VIEW")
+				st.IfExists = $4
+				a := NewATActionAt(AlterTableSetReloptions, $<p>6)
+				a.With = strPairMap($8)
+				st.Actions = []AlterTableAction{*a}
 				$$ = st
 			}
 
