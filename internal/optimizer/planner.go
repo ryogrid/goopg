@@ -918,6 +918,7 @@ type rangeBinding struct {
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
+	usingReads  []usingRead     // of all joins of a FROM item, at its first binding
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -9192,11 +9193,7 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 func buildUsingPredicate(pos int, cols []string, leftCtx, rightCtx *resolveContext) (Expr, error) {
 	var pred Expr
 	for _, col := range cols {
-		l, err := resolveColumnRef(&parser.ColumnRef{Column: col}, leftCtx)
-		if err != nil {
-			return nil, err
-		}
-		r, err := resolveColumnRef(&parser.ColumnRef{Column: col}, rightCtx)
+		l, r, err := usingColumns(pos, col, leftCtx, rightCtx)
 		if err != nil {
 			return nil, err
 		}
