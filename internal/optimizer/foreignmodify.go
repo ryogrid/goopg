@@ -389,7 +389,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		t.OldRow = len(ch.assigned()) + 1
 	}
 	for _, scan := range foreignLeavesOf(from) {
-		if scan.RTIndex != t.RTIndex {
+		if scan.RTID != b.rtid { // RTIndex counts anew in each subquery
 			// A row mark carries the whole row (ROW_MARK_COPY).
 			if scan.need == nil {
 				scan.need = &foreignNeed{all: true, wholeRow: true}

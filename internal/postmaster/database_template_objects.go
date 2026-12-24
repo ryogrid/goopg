@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -117,18 +118,26 @@ func copyRelationOwner(im *catalog.InMemory, src, dst *catalog.Table) {
 	im.CopyObjectACL(catalog.ObjectACLKey(src.DBOid, src.OID), catalog.ObjectACLKey(dst.DBOid, dst.OID))
 }
 
-// otherBackendsStay is CountOtherDBBackends: sessions of the template other
-// than this one get 5 seconds to end.
-func (s *Server) otherBackendsStay(name, liveDBName string) bool {
+// otherBackendsStay is CountOtherDBBackends: sessions of the database other than
+// this one get 5 seconds to end. It returns the number of those that stay.
+func (s *Server) otherBackendsStay(name, liveDBName string) int32 {
 	own := int32(0)
 	if name == liveDBName {
 		own = 1
 	}
-	for tries := 0; s.cfg.Activity.CountByDatName(name) > own; tries++ {
-		if tries == 50 {
-			return true
+	for tries := 0; ; tries++ {
+		n := s.cfg.Activity.CountByDatName(name) - own
+		if n <= 0 || tries == 50 {
+			return max(n, 0)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return false
+}
+
+// busyDatabaseDetail is errdetail_busy_db.
+func busyDatabaseDetail(sessions int32) string {
+	if sessions == 1 {
+		return "There is 1 other session using the database."
+	}
+	return fmt.Sprintf("There are %d other sessions using the database.", sessions)
 }

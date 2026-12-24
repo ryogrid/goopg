@@ -137,9 +137,31 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 	return err
 }
 
+// readsIn marks the columns of the relation that conditions on several relations
+// read. One of an equivalence class is not in the statement: with a.x = a.y and
+// a.x = b.z it can be a.y = b.z (generate_base_implied_equalities_no_const).
+func (c *FdwRelContext) readsIn(conds []Expr) {
+	for _, e := range conds {
+		var own []int
+		others := false
+		walkForeignExpr(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				if at := cr.Index - c.Offset; at >= 0 && at < len(c.Needed) {
+					own = append(own, at)
+				} else {
+					others = true
+				}
+			}
+		})
+		for _, at := range own {
+			c.Needed[at] = c.Needed[at] || others
+		}
+	}
+}
+
 // sizeForeignRels runs GetForeignRelSize for the foreign relations of the
 // problem, before anything reads the size of a relation.
-func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
+func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, conjuncts []Expr) (bool, error) {
 	found := false
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
@@ -156,6 +178,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
 		c.search, c.Offset = s, rel.baseOffset
+		c.readsIn(conjuncts)
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -722,11 +745,16 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{}
 	need.addStatement(s, &needCollector{ctx: ctx})
-	for _, r := range ctx.pulledDerived {
-		body := *r.body
-		body.Targets = nil
-		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+	var bodies func([]*pulledDerivedRel)
+	bodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			body := *r.body
+			body.Targets = nil
+			need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+			bodies(r.inner)
+		}
 	}
+	bodies(ctx.pulledDerived)
 	need.resolvePulled(ctx.pulledDerived)
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true

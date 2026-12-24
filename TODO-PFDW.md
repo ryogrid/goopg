@@ -350,6 +350,20 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-51 (done) A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
 - [x] P15-57 (done) The branches of UNION, INTERSECT and EXCEPT were compared without a conversion to their common type: `text UNION char(n)` kept duplicates, `date UNION integer` was no error; the same for WITH RECURSIVE
 - [x] P15-58 (done) An EXISTS inside IN or = ANY took the table of the outer query if both have the same name: rows were missing
+- [x] P15-59 (done) A merge LEFT or ANTI join returned the rows with a NULL in a key at the end: wrong ORDER BY, groups returned twice
+- [x] P15-62 (done) DROP DATABASE and ALTER DATABASE SET TABLESPACE refused at once a database whose last session was just ending; they wait up to 5 s, and CREATE DATABASE refuses any template in use
+- [x] P18-13 (done) A foreign join below a local join lost its ORDER BY, and a column that only a derived equality reads was fetched as NULL (found by random statements)
+- [x] P18-14 (done) `TestPort_PostgresFdwRandomQueries`: random statements over local, foreign and partitioned foreign tables, compared with PostgreSQL (`GOOPG_RANDOM_QUERIES=<first seed>:<number>`)
+- [x] P18-15 (done) A window function above a semijoin or a right join read other columns
+- [x] P18-16 (done) `a IS DISTINCT FROM b + 1` and other expressions on the right were syntax errors
+- [x] P18-17 (done) DISTINCT ON with an expression of the select list was refused with ORDER BY
+- [x] P18-18 (done) UPDATE of a partitioned table ran an uncorrelated subquery once for each foreign partition, which saw the rows changed before
+- [x] P18-19 (done) The merged column of JOIN USING and NATURAL JOIN had the type of one side: `id / 2` of an integer and a numeric column divided integers
+- [x] P18-20 (done) `GROUP BY t1.id, id` after `USING (id)` was refused
+- [x] P18-21 (done) Conditions of a view inside of a subquery, and a hashed EXISTS with a class of several columns, compared columns that were not fetched
+- [x] P18-22 (done) DELETE or UPDATE of a foreign table with a subquery over foreign tables in USING or FROM took a scan of the subquery for the target and changed nothing
+- [x] P18-23 (done) A subquery with LATERAL in a condition sent as a parameter: "scan of foreign table was not planned"; LATERAL below a full join: "outer column ref out of range"
+- [x] P18-24 (done) DELETE or UPDATE of a partitioned table with foreign partitions changed nothing if the plan had an Incremental Sort
 - [x] P15-43 `int[] = array[1,2]` fails with "operator does not exist: integer = int8[]"
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
@@ -457,6 +471,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
 - [ ] P15-15 Stage B: types, parser, simple dictionary, functions, `@@`
 - [ ] P15-16 Stage C: generated stemmers, stop words
+- [x] P15-60 (done) An integer, smallint or decimal column times an interval was refused; IN lists of all types print as one array constant
+- [ ] P15-61 `t IN (constants, expression)` prints as one list; PostgreSQL makes an array of the constants and ORs of the rest. The number of `number * interval` lacks its cast `::double precision`. The error of `text * interval` over a VALUES list has another text
 - [ ] G-W5 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Open differences

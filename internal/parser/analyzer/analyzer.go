@@ -1213,6 +1213,19 @@ func exprHasCall(e parser.Expr, match func(*parser.FuncCall) bool) bool {
 	return false
 }
 
+// checkComparable is an error if no built-in operator op compares the types.
+func checkComparable(pos int, op parser.OpCode, left, right parser.Expr, l, r catalog.Type) error {
+	// The type of an array is exact only in the planner, which looks its
+	// operator up (checkArrayOperator).
+	isArr := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if isArr(l) || isArr(r) || isComparable(l, r) || xidIntEquality(op, l, r) {
+		return nil
+	}
+	return analyzeErrorWithHint(pos, "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+		operandTypeDisplayName(left, l), op, operandTypeDisplayName(right, r)),
+		"No operator matches the given name and argument types. You might need to add explicit type casts.")
+}
+
 func analyzeStar(star *parser.StarExpr, ctx *scope) error {
 	if ctx == nil {
 		return analyzeError(star.Pos(), "42601", "SELECT * with no FROM clause")
@@ -1370,11 +1383,18 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		return catalog.Type{Name: "bool"}, nil
 	case *parser.IsDistinctFromExpr:
 		// IS [NOT] DISTINCT FROM always returns bool (null-safe equality).
-		if _, err := analyzeExpr(x.Left, ctx); err != nil {
+		leftTyp, err := analyzeExpr(x.Left, ctx)
+		if err != nil {
 			return catalog.Type{}, err
 		}
-		if _, err := analyzeExpr(x.Right, ctx); err != nil {
+		rightTyp, err := analyzeExpr(x.Right, ctx)
+		if err != nil {
 			return catalog.Type{}, err
+		}
+		if !userOperatorNamed(scopeCatalog(ctx), parser.OpEq) {
+			if err := checkComparable(x.Pos(), parser.OpEq, x.Left, x.Right, leftTyp, rightTyp); err != nil {
+				return catalog.Type{}, err
+			}
 		}
 		return catalog.Type{Name: "bool"}, nil
 	case *parser.NullConst:
@@ -1496,13 +1516,8 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			// The type of an array is exact only in the planner, which looks its
-			// operator up (checkArrayOperator).
-			isArr := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
-			if !isArr(leftTyp) && !isArr(rightTyp) && !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
-				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
-					"No operator matches the given name and argument types. You might need to add explicit type casts.")
+			if err := checkComparable(x.Pos(), x.Op, x.Left, x.Right, leftTyp, rightTyp); err != nil {
+				return catalog.Type{}, err
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -4307,7 +4322,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	name := func(e parser.Expr, t catalog.Type) string {
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
-			switch n := strings.ToLower(c.Type.Name); n {
+			switch n := numberTypeName(strings.ToLower(c.Type.Name)); n {
 			case "timestamp", "timestamptz", "interval", "date",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
@@ -4327,7 +4342,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 			}
 			return ""
 		}
-		return strings.ToLower(t.Name)
+		return numberTypeName(strings.ToLower(t.Name))
 	}
 	kind := func(n string) string {
 		switch n {
@@ -4337,6 +4352,12 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
+		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
+			// The planner knows the type of the operand and looks for the operator.
+			return catalog.Type{Name: "interval"}, true, nil
+		}
+	}
 	result, _, status := parser.ResolveDateTimeLiteralOperator(x.Op, kind(ln), kind(rn))
 	switch status {
 	case parser.TimeOperatorNone:
@@ -4369,6 +4390,26 @@ func castFamily(name string) string {
 		return "string"
 	}
 	return ""
+}
+
+// numberTypeName is the name in pg_type of a number type, which a column can have as
+// it was written.
+func numberTypeName(name string) string {
+	switch name {
+	case "smallint", "smallserial", "serial2":
+		return "int2"
+	case "int", "integer", "serial", "serial4":
+		return "int4"
+	case "bigint", "bigserial", "serial8":
+		return "int8"
+	case "decimal":
+		return "numeric"
+	case "real":
+		return "float4"
+	case "double precision", "float":
+		return "float8"
+	}
+	return name
 }
 
 // pgTypeDisplayName is format_type's spelling for the modelled types.
