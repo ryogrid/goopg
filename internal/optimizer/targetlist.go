@@ -41,6 +41,9 @@ const (
 	listExact = 1 << iota
 	listSmall
 	listLabel
+	// listMerged: the Materialize below is one that a merge join puts above its
+	// inner input, and asks its input for nothing (create_mergejoin_plan).
+	listMerged
 )
 
 type targetWalker struct {
@@ -924,7 +927,12 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *Limit:
 		out = w.walk(x.Child, need, extra, flags, target)
 	case *Materialize:
-		out = w.walk(x.Child, need, extra, flags|listSmall, target)
+		if flags&listMerged != 0 {
+			flags &^= listMerged
+		} else {
+			flags |= listSmall
+		}
+		out = w.walk(x.Child, need, extra, flags, target)
 	case *Memoize:
 		out = w.walk(x.Child, need, extra, flags|listSmall, target)
 	case *Gather:
@@ -1408,6 +1416,9 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 			} else {
 				rightFlags = listSmall
 			}
+		}
+		if _, ok := PrintedNode(right).(*Materialize); ok && j.Algo == JoinAlgoMerge {
+			rightFlags = listMerged
 		}
 		switch j.Type {
 		case JoinTypeRight, JoinTypeRightSemi, JoinTypeRightAnti:
