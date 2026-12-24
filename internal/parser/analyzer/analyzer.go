@@ -4341,6 +4341,26 @@ func numberTypeName(name string) string {
 	return name
 }
 
+// numberTypeName is the name in pg_type of a number type, which a column can have as
+// it was written.
+func numberTypeName(name string) string {
+	switch name {
+	case "smallint", "smallserial", "serial2":
+		return "int2"
+	case "int", "integer", "serial", "serial4":
+		return "int4"
+	case "bigint", "bigserial", "serial8":
+		return "int8"
+	case "decimal":
+		return "numeric"
+	case "real":
+		return "float4"
+	case "double precision", "float":
+		return "float8"
+	}
+	return name
+}
+
 // pgTypeDisplayName is format_type's spelling for the modelled types.
 // operandTypeDisplayName is an operand's type as PG's operator errors print
 // it. An integer literal that fits in int4 is integer (make_const), though the
