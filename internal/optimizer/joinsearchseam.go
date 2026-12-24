@@ -734,7 +734,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(conjuncts, synth...)
 	}
 	foreign := planStateOf(cat).hasForeignLeaves()
-	outerRefs := !ctx.existsSublinkBody || foreign
+	outerRefs := !ctx.existsSublinkBody
 	conjuncts = constantClasses(conjuncts, scans, outerRefs)
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
@@ -2763,10 +2763,10 @@ func chainCarriesLateral(n Node) bool {
 		return false
 	}
 	// C-04a/b: it descends exactly the links `extractSearchLeaves` flattens,
-	// which now includes LEFT and RIGHT. An admitted LATERAL outer link must
+	// which now includes LEFT, RIGHT and FULL. An admitted LATERAL outer link must
 	// not reorder across its dependency any more than an inner one may, and
 	// the marker lives on the chain node the flattening discards.
-	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight) {
+	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull) {
 		return j.Lateral || chainCarriesLateral(j.Left) || chainCarriesLateral(j.Right)
 	}
 	// M0142-0008a-3i-plumbing-c14 (design doc §48/§49): `extractSearchLeaves`

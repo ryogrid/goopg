@@ -620,13 +620,8 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 		switch f.Type {
 		case libpq.MsgCopyData:
 			if from.IsBinary() {
-				done, perr := from.PushBinaryData(f.Payload)
-				if perr != nil {
+				if _, perr := from.PushBinaryData(f.Payload); perr != nil {
 					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
-				}
-				if done {
-					// Binary trailer seen inside CopyData — same as CopyDone.
-					return w.WriteCommandComplete(fmt.Sprintf("COPY %d", from.RowsInserted()))
 				}
 				continue
 			}
@@ -654,10 +649,8 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 				}
 			}
-			if !from.IsBinary() {
-				if perr := from.Finish(); perr != nil {
-					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
-				}
+			if perr := from.Finish(); perr != nil {
+				return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 			}
 			return w.WriteCommandComplete(fmt.Sprintf("COPY %d", from.RowsInserted()))
 		case libpq.MsgCopyFail:
@@ -754,13 +747,8 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 			return false, nil
 		}
 		if st.fromExec.IsBinary() {
-			done, err := st.fromExec.PushBinaryData(f.Payload)
-			if err != nil {
+			if _, err := st.fromExec.PushBinaryData(f.Payload); err != nil {
 				return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-			}
-			if done {
-				// Trailer found inside CopyData — treat as CopyDone.
-				return true, st.complete(w, st.fromExec.RowsInserted())
 			}
 			return false, nil
 		}

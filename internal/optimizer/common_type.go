@@ -247,7 +247,12 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	default:
 		return nil
 	}
-	ptype, types, modelled, err := selectCommonType(context, fc.Args)
+	return coerceCommonType(context, fc.Args)
+}
+
+// coerceCommonType casts the expressions to their common type.
+func coerceCommonType(context string, args []Expr) error {
+	ptype, types, modelled, err := selectCommonType(context, args)
 	if err != nil || !modelled {
 		return err
 	}
@@ -256,21 +261,21 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		// NULLs there is no literal to cast, so the first NULL carries it.
 		ptype = "text"
 		onlyNulls := true
-		for _, a := range fc.Args {
+		for _, a := range args {
 			if _, isNull := a.(*NullConst); !isNull {
 				onlyNulls = false
 				break
 			}
 		}
-		if onlyNulls && len(fc.Args) > 0 {
-			fc.Args[0] = &CastExpr{pos: fc.Args[0].Pos(), Operand: fc.Args[0], TargetType: "text", SourceType: "unknown"}
+		if onlyNulls && len(args) > 0 {
+			args[0] = &CastExpr{pos: args[0].Pos(), Operand: args[0], TargetType: "text", SourceType: "unknown"}
 			return nil
 		}
 		if context == "ARRAY" {
 			return nil // text, which is also what untyped literals are
 		}
 	}
-	for i, a := range fc.Args {
+	for i, a := range args {
 		if _, isNull := a.(*NullConst); isNull {
 			continue
 		}
@@ -284,7 +289,7 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		if source == "" {
 			source = "unknown"
 		}
-		fc.Args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
+		args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
 	}
 	return nil
 }
