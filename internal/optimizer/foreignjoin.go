@@ -180,7 +180,10 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	}
 	c.Needed = s.foreignJoinNeed(c, joinrel.Relids)
 	joinrel.Width = c.NeededWidth()
-	if err := r.GetForeignJoinPaths(c); err != nil {
+	c.costing = true
+	err := r.GetForeignJoinPaths(c)
+	c.costing = false
+	if err != nil {
 		return noteFdwError(c.Env.Cat, err)
 	}
 	return nil
@@ -495,7 +498,7 @@ func (c *FdwRelContext) ToOutput(list []Expr) ([]Expr, error) {
 // with RTIndex n.
 func (c *FdwRelContext) Target() []int {
 	var out []int
-	if c.Join != nil && (c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
+	if c.Join != nil && (c.costing || c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
 		for _, in := range []*FdwRelContext{c.Join.Outer, c.Join.Inner} {
 			for _, i := range in.Target() {
 				if i < 0 {

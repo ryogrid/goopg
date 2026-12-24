@@ -53,7 +53,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
 		`\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
 	"window functions sort what is sorted": {

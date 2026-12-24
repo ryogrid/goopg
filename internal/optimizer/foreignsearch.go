@@ -41,14 +41,22 @@ func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 	return env
 }
 
+// setNeeded finds the columns that something besides quals reads.
+func (c *FdwRelContext) setNeeded(quals []Expr) {
+	c.Needed, c.read = c.Scan.need.columns(c.Scan, quals), nil
+	if c.Scan.copiesRow() {
+		c.read = c.Scan.need.columnsBut(c.Scan, quals, nil)
+	}
+}
+
 func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, quals []Expr) *FdwRelContext {
 	c := &FdwRelContext{
 		Env:      newFdwEnv(cat),
 		Rel:      rel,
 		Scan:     scan,
 		Restrict: quals,
-		Needed:   scan.need.columns(scan, quals),
 	}
+	c.setNeeded(quals)
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
 	c.wholeRow = scan.copiesRow() || scan.need != nil && scan.need.wholeRow
 	return c
@@ -270,7 +278,7 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 		rel.baseLeaf = n
 		c := newFdwRelContext(cat, rel, scan, quals)
 		if once := slices.DeleteFunc(slices.Clone(quals), above.checks); len(once) < len(quals) {
-			c.Needed = scan.need.columns(scan, once)
+			c.setNeeded(once)
 		}
 		planned, local, err := func() (*ForeignScan, []Expr, error) {
 			if err := c.setForeignSize(); err != nil {
