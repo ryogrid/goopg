@@ -297,7 +297,7 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	c := newFdwRelContext(s.cat, scan, fs, quals)
 	c.Offset = scan.baseOffset
 	back := map[Expr]Expr{}
-	for _, pk := range s.queryPathkeys {
+	for _, pk := range s.queryKeysOf(parent.Relids) {
 		e, ok := m.toMember(pk.Expr, parent.baseOffset)
 		if !ok {
 			c.QueryPathkeys = nil

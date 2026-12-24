@@ -161,11 +161,53 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	return found, nil
 }
 
+// queryKeysOf is the order that the query wants in expressions of the relations
+// rels: a key of another relation is replaced by a member of its equivalence
+// class (find_em_for_rel). It is nil if a key has none.
+func (s *searchCtx) queryKeysOf(rels RelSet) []PathKey {
+	out := slices.Clone(s.queryPathkeys)
+	if s.foreignPathkeys || s.clauses == nil {
+		return out
+	}
+	for i, k := range out {
+		if in, ok := relidsOfExpr(k.Expr, s.itemSpans); !ok || in == 0 || relsSubset(in, rels) {
+			continue
+		}
+		class := noEquivClass
+		for _, ri := range s.clauses.all {
+			if ri != nil && ri.isEquijoin && (exprEqual(ri.leftKey, k.Expr) || exprEqual(ri.rightKey, k.Expr)) {
+				if class = ri.ecID; class != noEquivClass {
+					break
+				}
+			}
+		}
+		var member Expr
+		for _, ri := range s.clauses.all {
+			if ri == nil || !ri.isEquijoin || class == noEquivClass || ri.ecID != class {
+				continue
+			}
+			if relsSubset(ri.leftRelids, rels) {
+				member = ri.leftKey
+				break
+			} else if relsSubset(ri.rightRelids, rels) {
+				member = ri.rightKey
+				break
+			}
+		}
+		if member == nil {
+			return nil
+		}
+		out[i].Expr = member
+	}
+	return out
+}
+
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
+			rel.foreign.QueryPathkeys = s.queryKeysOf(rel.Relids)
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}
