@@ -47,8 +47,9 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	}
 
 	// Each database's pg_ts_config view sees only its own rows.
-	rowsDefault := c.PGTSConfigRowsForDBOid(DefaultDBOid)
-	rowsOther := c.PGTSConfigRowsForDBOid(otherDB)
+	userRows := func(dbOid uint32) [][]string { return c.PGTSConfigRowsForDBOid(dbOid)[len(builtinTSConfigs()):] }
+	rowsDefault := userRows(DefaultDBOid)
+	rowsOther := userRows(otherDB)
 	if len(rowsDefault) != 1 {
 		t.Errorf("PGTSConfigRowsForDBOid(DefaultDBOid) rows = %d, want 1", len(rowsDefault))
 	}
@@ -76,10 +77,10 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	if !c.DropTSConfig("my_cfg", "public", DefaultDBOid) {
 		t.Fatal("DropTSConfig(my_cfg) under DefaultDBOid = false, want true")
 	}
-	if rows := c.PGTSConfigRowsForDBOid(otherDB); len(rows) != 1 {
+	if rows := userRows(otherDB); len(rows) != 1 {
 		t.Error("otherDB's my_cfg vanished after dropping DefaultDBOid's own copy")
 	}
-	if rows := c.PGTSConfigRowsForDBOid(DefaultDBOid); len(rows) != 0 {
+	if rows := userRows(DefaultDBOid); len(rows) != 0 {
 		t.Error("DefaultDBOid's my_cfg still resolvable after DropTSConfig")
 	}
 }

@@ -33,6 +33,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -4870,6 +4871,8 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 			return Datum{}, &ee
 		}
 		return NewStringDatum(pointCanonicalText(px, py)), nil
+	case "tsvector":
+		return tsvectorIn(x.Value, x.Pos())
 	case "polygon":
 		// M0134-0151: `polygon '...'` shares the same validate+canonicalize
 		// chokepoint as a polygon column's assignment coercion
@@ -6469,6 +6472,11 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return Datum{}, &ee
 			}
 			return NewStringDatum(pathCanonicalText(pts, closed)), nil
+		}
+		return d, nil
+	case "tsvector":
+		if s, ok := datumAsString(d); ok {
+			return tsvectorIn(s, pos)
 		}
 		return d, nil
 	case "polygon":
@@ -12850,6 +12858,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// parsePointLiteral.
 				_, _, perr := parsePointLiteral(v)
 				return NewBoolDatum(perr == nil), nil
+			case "tsvector":
+				_, err := tsvectorIn(v, 0)
+				return NewBoolDatum(err == nil), nil
 			case "polygon":
 				// M0134-0151: agrees with the column-coercion path, same
 				// parsePolygonLiteral.
@@ -14019,6 +14030,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Returns the relation for a given filenode. Stub: returns NULL.
 		return NullDatum, nil
 
+	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter":
+		return evalTextSearchFunc(name, x, slot, ctx)
+
 	case "macaddr8_set7bit":
 		// macaddr8_set7bit(macaddr8) → macaddr8 (mac8.c:499-521): sets the
 		// 2nd-lowest bit of the first octet, converting a MAC address to the
@@ -14623,6 +14637,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Only valid for text/varchar/char/bytea — integer/numeric/etc. must error
 		// because PostgreSQL does not define length(integer). M0097-0063.
 		if len(x.Args) == 1 {
+			if optimizer.ExprType(x.Args[0]).Name == "tsvector" {
+				return evalTextSearchFunc(name, x, slot, ctx)
+			}
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
 				return NullDatum, err
@@ -22233,6 +22250,20 @@ func evalConcat(left, right Datum, pos int, ctx *Context, mode concatMode) (Datu
 	// "operator does not exist" — match that behaviour. M0097-0063.
 	if left.IsNull() || right.IsNull() {
 		return NullDatum, nil
+	}
+	if mode == concatTSVector {
+		v, err := tsearch.ParseVector(left.StringValue())
+		if err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		w, err := tsearch.ParseVector(right.StringValue())
+		if err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		if v, err = v.Concat(w); err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		return NewStringDatum(v.String()), nil
 	}
 	leftIsStr := left.Kind == KindString || left.Kind == KindBytes
 	rightIsStr := right.Kind == KindString || right.Kind == KindBytes

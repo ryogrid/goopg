@@ -315,9 +315,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
 		}
-		ectx.SetSetting = func(name, value string, isLocal bool) error {
-			return sess.Set(name, value, isLocal)
-		}
+		ectx.SetSetting = sessionSetSetting(ectx, sess)
 		ectx.PushFunctionConfig = sessionPushFunctionConfig(sess)
 		ectx.PushSessionRole = func(role string) func() {
 			sess.PushRole(role)

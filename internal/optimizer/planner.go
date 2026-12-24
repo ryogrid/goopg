@@ -8261,19 +8261,19 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planPgGetCatalogForeignKeys(rv, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_get_sequence_data") {
-		return planPgGetSequenceData(rv, cat, sourceIdx, lateralCtx)
+		return planPgGetSequenceData(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
-		return planPgWalSummaryContents(rv, cat, sourceIdx, lateralCtx)
+		return planPgWalSummaryContents(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, cat, sourceIdx, lateralCtx)
+		return planPgSequenceParameters(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
-		return planTSTokenType(rv, cat, sourceIdx, lateralCtx)
+		return planTSTokenType(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "verify_heapam") {
-		return planVerifyHeapam(rv, cat, sourceIdx, lateralCtx)
+		return planVerifyHeapam(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_partition_tree") || strings.EqualFold(tf.Name, "pg_partition_ancestors") {
 		// pg_partition_tree / pg_partition_ancestors — multi-row SRF that traverses
@@ -9290,6 +9290,21 @@ func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx
 	node := &PgSequenceParameters{pos: tf.Pos(), Arg: arg, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	return node, b, nil
+}
+
+// typedText tells a character string from a literal, which can still be of any type.
+func typedText(e Expr) bool {
+	c, literal := e.(*StringConst)
+	return isTextLikeType(exprType(e).Name) && !(literal && c.IsUntyped())
+}
+
+// funcArgContext is the context of the arguments of a function in FROM: without siblings
+// they can still use the outer query.
+func funcArgContext(cat catalog.Catalog, lateralCtx *resolveContext) *resolveContext {
+	if lateralCtx != nil {
+		return lateralCtx
+	}
+	return &resolveContext{cat: cat, parent: planParentOf(cat)}
 }
 
 // planTSTokenType routes a FROM-clause invocation of ts_token_type(oid) into
@@ -11793,6 +11808,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
@@ -12069,6 +12085,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
@@ -18861,6 +18878,9 @@ func exprType(e Expr) catalog.Type {
 			if strings.EqualFold(lt.Name, "bytea") || strings.EqualFold(rt.Name, "bytea") {
 				return catalog.Type{Name: "bytea"}
 			}
+			if lt.Name == "tsvector" && !typedText(x.Right) || rt.Name == "tsvector" && !typedText(x.Left) {
+				return catalog.Type{Name: "tsvector"}
+			}
 			return catalog.Type{Name: "text"}
 		case parser.OpAnd, parser.OpOr, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe, parser.OpLike, parser.OpNotLike,
 			parser.OpILike, parser.OpNotILike, parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
@@ -21140,6 +21160,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}

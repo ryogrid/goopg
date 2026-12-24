@@ -19,7 +19,7 @@ func TestCreateTSDictCrossDatabaseIsolation(t *testing.T) {
 
 	// The BKI-pinned "simple" builtin is always row 0 of every database's
 	// pg_ts_dict view; user dictionaries follow it.
-	const builtinRows = 1
+	builtinRows := len(builtinTSDicts())
 
 	first := &UserTSDict{Name: "simple_dict", Owner: 10, Template: BuiltinTSTemplateOID["simple"]}
 	firstOID, err := c.CreateTSDict(first, "public", DefaultDBOid)

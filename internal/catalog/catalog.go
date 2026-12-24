@@ -24,6 +24,7 @@ import (
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -4329,47 +4330,41 @@ var BuiltinTSTemplateOID = map[string]uint32{
 	"synonym":   3730,
 	"ispell":    3733,
 	"thesaurus": 3742,
+	"snowball":  13214,
 }
 
-// tsDictTemplateOptionSpec mirrors each built-in template's own init
-// function's option-name whitelist — dsimple_init (dict_simple.c),
-// dsynonym_init (dict_synonym.c), dispell_init (dict_ispell.c), and
-// thesaurus_init (dict_thesaurus.c) — the target of verify_dictoptions
-// (tsearchcmds.c). Both the allowed key set and the literal "unrecognized
-// ... parameter" message text differ per template in real PG; there is no
-// shared format string to derive this from. DU-002 CREATE/ALTER TEXT SEARCH
-// DICTIONARY option-validation follow-up (M0119-0004).
+// tsDictTemplateOptionSpec has the options that the init functions of dict_synonym.c,
+// dict_ispell.c and dict_thesaurus.c take, and the name their messages use.
 var tsDictTemplateOptionSpec = map[string]struct {
 	allowed []string
 	label   string
 }{
-	"simple":    {allowed: []string{"stopwords", "accept"}, label: "simple dictionary"},
 	"synonym":   {allowed: []string{"synonyms", "casesensitive"}, label: "synonym"},
 	"ispell":    {allowed: []string{"dictfile", "afffile", "stopwords"}, label: "Ispell"},
 	"thesaurus": {allowed: []string{"dictfile", "dictionary"}, label: "Thesaurus"},
 }
 
-// ValidateTSDictOptions mirrors verify_dictoptions (tsearchcmds.c): rejects
-// any option key the named template's own init function doesn't recognize,
-// using the exact same message text real PG's four init functions raise
-// (e.g. dsimple_init's `unrecognized simple dictionary parameter: "%s"`).
-// tmplName is a no-op key (returns nil) for any name not in
-// tsDictTemplateOptionSpec — CREATE/ALTER already reject an unresolved
-// template name earlier, so this only ever sees the four built-ins here.
+// ValidateTSDictOptions is verify_dictoptions (tsearchcmds.c): the init function of the
+// template must take the options. Of the templates that internal/tsearch does not have only
+// the names of the options are checked.
 func ValidateTSDictOptions(tmplName string, opts []parser.TSDictOption) error {
-	spec, ok := tsDictTemplateOptionSpec[tmplName]
-	if !ok {
+	if spec, ok := tsDictTemplateOptionSpec[tmplName]; ok {
+		for _, opt := range opts {
+			if !slices.Contains(spec.allowed, opt.Key) {
+				return &tsearch.Error{Code: "22023", Message: fmt.Sprintf("unrecognized %s parameter: \"%s\"", spec.label, opt.Key)}
+			}
+		}
 		return nil
 	}
-	for _, opt := range opts {
-		if !slices.Contains(spec.allowed, opt.Key) {
-			return fmt.Errorf("unrecognized %s parameter: %q", spec.label, opt.Key)
-		}
+	options := make([]tsearch.Option, len(opts))
+	for i, o := range opts {
+		options[i] = tsearch.Option{Name: strings.ToLower(o.Key), Value: o.Value}
 	}
-	return nil
+	_, err := tsearch.NewDictionary(tmplName, options)
+	return err
 }
 
-// builtinTSTemplateNameForOID reverse-looks-up BuiltinTSTemplateOID (only 4
+// builtinTSTemplateNameForOID reverse-looks-up BuiltinTSTemplateOID (only 5
 // entries, so a linear scan is simplest) — used by AlterTSDictOptions, which
 // only has the dictionary's stored Template OID, not the name given at
 // CREATE time.
@@ -4424,62 +4419,6 @@ type UserTSDict struct {
 // (M0119-0004).
 var BuiltinTSParserOID = map[string]uint32{
 	"default": 3722,
-}
-
-// BuiltinTSDictOID maps the fixed real-PG OID (pg_ts_dict.dat) of the one
-// built-in text search dictionary goopg surfaces in pg_ts_dict, keyed by
-// lower-case dictionary name. A CREATE TEXT SEARCH CONFIGURATION's ADD
-// MAPPING ... WITH simple clause names this dictionary; dumpTSConfig's
-// mapdict::regdictionary cast needs a live pg_ts_dict row (by OID) to
-// resolve it back to a bare name. Only "simple" is modeled — it is the only
-// dictionary with no external data-file dependency, and the overwhelmingly
-// common default in practice. DU-002 slice 446 (M0119-0004).
-var BuiltinTSDictOID = map[string]uint32{
-	"simple": 3765,
-}
-
-// BuiltinTSConfigLanguages is the set of snowball-stemmer language names real
-// PG's initdb creates as pg_ts_config rows (each `CREATE TEXT SEARCH
-// CONFIGURATION pg_catalog.<lang> (PARSER = default);` + a mapping to
-// `<lang>_stem`, `postgres/src/backend/snowball/snowball_create.sql`) — unlike
-// `simple` (the only *bootstrap* pg_ts_config.dat row, `postgres/src/include/
-// catalog/pg_ts_config.dat`), these are not static catalog constants with
-// fixed OIDs, so goopg does not model them as real catalog rows. This set only
-// lets `CREATE TEXT SEARCH CONFIGURATION x (COPY = <lang>)` resolve a valid
-// COPY source name (with an empty mapping set, since goopg implements no
-// snowball stemming) instead of erroring 42704 "does not exist". DU-002
-// follow-up (M0134-0068).
-var BuiltinTSConfigLanguages = map[string]bool{
-	"simple": true,
-	"arabic":     true,
-	"armenian":   true,
-	"basque":     true,
-	"catalan":    true,
-	"danish":     true,
-	"dutch":      true,
-	"english":    true,
-	"estonian":   true,
-	"finnish":    true,
-	"french":     true,
-	"german":     true,
-	"greek":      true,
-	"hindi":      true,
-	"hungarian":  true,
-	"indonesian": true,
-	"irish":      true,
-	"italian":    true,
-	"lithuanian": true,
-	"nepali":     true,
-	"norwegian":  true,
-	"portuguese": true,
-	"romanian":   true,
-	"russian":    true,
-	"serbian":    true,
-	"spanish":    true,
-	"swedish":    true,
-	"tamil":      true,
-	"turkish":    true,
-	"yiddish":    true,
 }
 
 // TSTokenType is one row of ts_token_type()'s fixed output for the "default"
@@ -12548,16 +12487,7 @@ func (c *InMemory) registerSystemTables() {
 	pgOpfamily.rowsFor = func(c *InMemory) [][]string { return pgOpfamily.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opfamily"] = pgOpfamily
 
-	// pg_ts_parser — text-search parser catalog (OID 3601). pg_dump's
-	// getTSParsers runs `SELECT tableoid, oid, prsname, prsnamespace,
-	// prsstart::oid, prstoken::oid, prsend::oid, prsheadline::oid,
-	// prslextype::oid FROM pg_ts_parser` — it reads ALL TS parsers and filters
-	// out system-defined ones at dump-out time by namespace dumpability. goopg
-	// defines no user TS parsers, and the built-ins are in pg_catalog (never
-	// dumped), so this view is correctly empty (0 rows). The ::oid casts in the
-	// query are no-ops since the prs* columns are regproc (oid-compatible).
-	// Schema matches PG's pg_ts_parser (pg_ts_parser.h). M0110-0001 (DU-002
-	// slice 12).
+	// pg_ts_parser: CREATE TEXT SEARCH PARSER needs functions in C, so users have none.
 	pgTSParser := &Table{
 		Schema: "pg_catalog", Name: "pg_ts_parser", Virtual: true,
 		Columns: []Column{
@@ -12572,61 +12502,10 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3601,
 	}
-	// As of DU-002 slice 446 this view is no longer unconditionally empty: it
-	// surfaces the one real built-in parser (BuiltinTSParserOID["default"]) in
-	// the pg_catalog namespace, because dumpTSConfig's own query (`SELECT
-	// nspname, prsname FROM pg_ts_parser p, pg_namespace n WHERE p.oid =
-	// '<cfgparser>' ...`) needs a live row to resolve a user-created
-	// configuration's PARSER = ... clause by OID — namespace dumpability
-	// still filters it out of getTSParsers' own dump list, matching the
-	// previous "always empty" behavior for that query. goopg has no real
-	// start/token/end/headline/lextype routines behind this built-in, so all
-	// four surface as OID 0 (InvalidOid) — never read by dumpTSConfig.
-	pgTSParser.rowsFor = func(c *InMemory) [][]string {
-		names := make([]string, 0, len(BuiltinTSParserOID))
-		for name := range BuiltinTSParserOID {
-			names = append(names, name)
-		}
-		sort.Strings(names) // deterministic row order
-		rows := make([][]string, 0, len(names))
-		for _, name := range names {
-			rows = append(rows, []string{
-				strconv.FormatUint(uint64(BuiltinTSParserOID[name]), 10), // oid
-				name, // prsname
-				"11", // prsnamespace (pg_catalog OID=11)
-				"0",  // prsstart
-				"0",  // prstoken
-				"0",  // prsend
-				"0",  // prsheadline
-				"0",  // prslextype
-			})
-		}
-		return rows
-	}
+	pgTSParser.rowsFor = func(*InMemory) [][]string { return pgTSParserRows() }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_parser"] = pgTSParser
 
-	// pg_ts_template — text-search template catalog (OID 3764). pg_dump's
-	// getTSTemplates runs `SELECT tableoid, oid, tmplname, tmplnamespace,
-	// tmplinit::oid, tmpllexize::oid FROM pg_ts_template` — it reads ALL TS
-	// templates and filters out system-defined ones at dump-out time by
-	// namespace dumpability. goopg defines no user TS templates (CREATE TEXT
-	// SEARCH TEMPLATE stays a parsed-and-discarded compat no-op — a
-	// C-function-loading feature with no analog here), so getTSTemplates'
-	// own dump output is correctly empty either way. As of DU-002 slice 437
-	// this view is no longer unconditionally empty, though: it now surfaces
-	// the four real built-in templates (BuiltinTSTemplateOID) in the
-	// pg_catalog namespace, because dumpTSDictionary's own query
-	// (`SELECT nspname, tmplname FROM pg_ts_template p, pg_namespace n WHERE
-	// p.oid = '<dicttemplate>' ...`) needs a live row to resolve a
-	// user-created dictionary's TEMPLATE = ... clause by OID — namespace
-	// dumpability still filters all four out of getTSTemplates' own dump
-	// list, matching the previous "always empty" behavior for that query.
-	// The ::oid casts in the query are no-ops since the tmpl* columns are
-	// regproc (oid-compatible); goopg has no init/lexize routines behind
-	// these built-ins, so both surface as OID 0 (InvalidOid) — never read by
-	// dumpTSDictionary, only tmplname/tmplnamespace are. Schema matches PG's
-	// pg_ts_template (pg_ts_template.h). M0110-0001 (DU-002 slice 13, slice
-	// 437 follow-up).
+	// pg_ts_template: the same holds for templates.
 	pgTSTemplate := &Table{
 		Schema: "pg_catalog", Name: "pg_ts_template", Virtual: true,
 		Columns: []Column{
@@ -12638,33 +12517,15 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3764,
 	}
-	pgTSTemplate.rowsFor = func(c *InMemory) [][]string {
-		names := make([]string, 0, len(BuiltinTSTemplateOID))
-		for name := range BuiltinTSTemplateOID {
-			names = append(names, name)
-		}
-		sort.Strings(names) // deterministic row order
-		rows := make([][]string, 0, len(names))
-		for _, name := range names {
-			rows = append(rows, []string{
-				strconv.FormatUint(uint64(BuiltinTSTemplateOID[name]), 10), // oid
-				name, // tmplname
-				"11", // tmplnamespace (pg_catalog OID=11)
-				"0",  // tmplinit (no real init routine)
-				"0",  // tmpllexize (no real lexize routine)
-			})
-		}
-		return rows
-	}
+	pgTSTemplate.rowsFor = func(*InMemory) [][]string { return pgTSTemplateRows() }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_template"] = pgTSTemplate
 
 	// pg_ts_dict — text-search dictionary catalog (OID 3600). pg_dump's
 	// getTSDictionaries runs `SELECT tableoid, oid, dictname, dictnamespace,
 	// dictowner, dicttemplate, dictinitoption FROM pg_ts_dict` — it reads ALL
 	// TS dictionaries and filters out system-defined ones at dump-out time by
-	// namespace dumpability. goopg defines no built-in TS dictionaries so this
-	// view was previously always empty (0 rows); as of DU-002 slice 437 it
-	// surfaces user-created dictionaries (CREATE TEXT SEARCH DICTIONARY),
+	// namespace dumpability. It
+	// surfaces the built-in and the user-created dictionaries, the latter
 	// stored in InMemory.userTSDicts, so pg_dump's getTSDictionaries /
 	// dumpTSDictionary round-trip them. dicttemplate is an oid FK to
 	// pg_ts_template (not a regproc); dictinitoption is text (NULL when no
@@ -12682,10 +12543,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3600,
 	}
-	// The base virtual view always reflects DefaultDBOid's dictionaries plus
-	// the BKI-pinned "simple" builtin (namespace dumpability still filters the
-	// builtin out of getTSDictionaries' own dump list, matching the previous
-	// "always empty" behavior there). A per-connection dbOid-scoped row-set is
+	// The base virtual view reflects DefaultDBOid's dictionaries. A per-connection
+	// dbOid-scoped row-set is
 	// wired in via executor.Context.PgTSDictRows so a pg_dump restoring into a
 	// non-default database sees only its own dictionaries (DU-002 slice 446;
 	// dbOid scoping: M0122-0007 4e follow-up).
@@ -12746,35 +12605,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3603,
 	}
-	// The base virtual view always reflects DefaultDBOid's configuration
-	// mappings. A per-connection dbOid-scoped row-set is wired in via
-	// executor.Context.PgTSConfigMapRows (see wireExtensionRows).
-	// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-	pgTSConfigMap.rowsFor = func(c *InMemory) [][]string {
-		cfgs := c.ListUserTSConfigs(DefaultDBOid)
-		var rows [][]string
-		for _, uc := range cfgs {
-			tokIDByName := make(map[string]int, len(DefaultParserTokenTypes))
-			for _, tt := range DefaultParserTokenTypes {
-				tokIDByName[tt.Alias] = tt.TokID
-			}
-			for _, m := range uc.Mappings {
-				tokID, ok := tokIDByName[m.TokenType]
-				if !ok {
-					continue
-				}
-				for seq, dictOID := range m.DictOIDs {
-					rows = append(rows, []string{
-						strconv.FormatUint(uint64(uc.OID), 10),  // mapcfg
-						strconv.Itoa(tokID),                     // maptokentype
-						strconv.Itoa(seq + 1),                   // mapseqno (1-based)
-						strconv.FormatUint(uint64(dictOID), 10), // mapdict
-					})
-				}
-			}
-		}
-		return rows
-	}
+	pgTSConfigMap.rowsForDB = func(c *InMemory, dbOid uint32) [][]string { return c.pgTSConfigMapRows(NamespaceDBOid(dbOid)) }
+	pgTSConfigMap.rowsFor = func(c *InMemory) [][]string { return c.pgTSConfigMapRows(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_config_map"] = pgTSConfigMap
 
 	// pg_foreign_data_wrapper — foreign-data wrapper catalog (OID 2328).
@@ -16227,45 +16059,6 @@ func (c *InMemory) ListUserTSDictsForDBOid(dbOid uint32) []*UserTSDict {
 	return out
 }
 
-// PGTSDictRowsForDBOid builds the pg_ts_dict catalog row-set for dbOid: the
-// one BKI-pinned built-in dictionary ("simple", in pg_catalog) always
-// prepended — a CREATE TEXT SEARCH CONFIGURATION's ADD MAPPING ... WITH simple
-// clause names it and dumpTSConfig's mapdict::regdictionary cast needs a live
-// row (by OID) to resolve it back — followed by dbOid's own registered user
-// dictionaries. The virtual pg_ts_dict view calls this with DefaultDBOid so
-// every existing caller (server dispatch without a per-connection PgTSDictRows
-// wire-up, every test) sees byte-identical behavior; a per-connection dbOid is
-// wired in via executor.Context.PgTSDictRows (internal/server/dispatch.go's
-// wireExtensionRows). Mirrors PGConversionRowsForDBOid. M0122-0007 4e
-// follow-up (DU-002 round-trip probe unblock).
-func (c *InMemory) PGTSDictRowsForDBOid(dbOid uint32) [][]string {
-	dicts := c.ListUserTSDictsForDBOid(dbOid)
-	rows := make([][]string, 0, len(dicts)+1)
-	rows = append(rows, []string{
-		strconv.FormatUint(uint64(BuiltinTSDictOID["simple"]), 10), // oid
-		"simple", // dictname
-		"11",     // dictnamespace (pg_catalog OID=11)
-		"10",     // dictowner (bootstrap superuser)
-		strconv.FormatUint(uint64(BuiltinTSTemplateOID["simple"]), 10), // dicttemplate
-		VirtualNull, // dictinitoption
-	})
-	for _, ud := range dicts {
-		initOpt := VirtualNull
-		if ud.InitOption != "" {
-			initOpt = ud.InitOption
-		}
-		rows = append(rows, []string{
-			strconv.FormatUint(uint64(ud.OID), 10), // oid
-			ud.Name,                                // dictname
-			strconv.FormatUint(uint64(ud.NamespaceOID), 10), // dictnamespace
-			strconv.FormatUint(uint64(ud.Owner), 10),        // dictowner
-			strconv.FormatUint(uint64(ud.Template), 10),     // dicttemplate
-			initOpt, // dictinitoption
-		})
-	}
-	return rows
-}
-
 // CreateTSDictDuringRecovery is the idempotent version of CreateTSDict used
 // by the WAL-replay driver (internal/initdb/tsdict_ddl_recovery.go). Unlike
 // CreateTSDict it takes the OID from the WAL record (so the recovered
@@ -16957,32 +16750,6 @@ func (c *InMemory) CreateTSConfigDuringRecovery(uc *UserTSConfig, schema string)
 	if uc.OID >= c.nextOID {
 		c.nextOID = uc.OID + 1
 	}
-}
-
-// PGTSConfigRowsForDBOid builds the pg_ts_config catalog row-set for dbOid:
-// only the configurations registered in dbOid's own registry are included.
-// The virtual pg_ts_config view calls this with DefaultDBOid so every existing
-// caller (server dispatch without a per-connection PgTSConfigRows wire-up,
-// every test) sees byte-identical behavior; a per-connection dbOid is wired
-// in via executor.Context.PgTSConfigRows (internal/server/dispatch.go's
-// wireExtensionRows). Mirrors PGTSDictRowsForDBOid. M0122-0007 4e follow-up
-// (DU-002 round-trip probe unblock).
-func (c *InMemory) PGTSConfigRowsForDBOid(dbOid uint32) [][]string {
-	cfgs := c.ListUserTSConfigs(dbOid)
-	if len(cfgs) == 0 {
-		return nil
-	}
-	rows := make([][]string, 0, len(cfgs))
-	for _, uc := range cfgs {
-		rows = append(rows, []string{
-			strconv.FormatUint(uint64(uc.OID), 10), // oid
-			uc.Name,                                // cfgname
-			strconv.FormatUint(uint64(uc.NamespaceOID), 10), // cfgnamespace
-			strconv.FormatUint(uint64(uc.Owner), 10),        // cfgowner
-			strconv.FormatUint(uint64(uc.Parser), 10),       // cfgparser
-		})
-	}
-	return rows
 }
 
 // AddTSConfigMappingDuringRecovery is the discard-result recovery

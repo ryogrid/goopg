@@ -4794,6 +4794,8 @@ type explainEnv struct {
 	regOID func(typ, text string) (uint32, bool)
 	// constant prints a constant that is coerced to a type.
 	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
+	// regText is what the output function writes for such a literal.
+	regText func(typ, text string) string
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4813,7 +4815,13 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 		}
 		oid, err := regIdentifierOIDFromDatum(v, typ)
 		return oid, err == nil
-	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }}
+	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }, func(typ, text string) string {
+		v, err := regIdentifierInput(NewStringDatum(text), typ, ctx, 0)
+		if err != nil {
+			return text
+		}
+		return OutputText(ctx, catalog.Type{Name: strings.ToLower(typ)}, v)
+	}}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -5969,6 +5977,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// even when the operator resolution added it implicitly.
 		if isTimeOfDaySource(x.SourceType) && strings.EqualFold(x.TargetType, "interval") {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::interval"
+		}
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok && isRegIdentifierTypeName(x.TargetType) {
+			text := lit.Value
+			if reg != nil && reg.regText != nil {
+				text = reg.regText(x.TargetType, text)
+			}
+			return quoteLiteral(text) + "::" + strings.ToLower(x.TargetType)
 		}
 		if x.Explicit {
 			if txt, ok := explicitCastText(x, reg, qualify); ok {

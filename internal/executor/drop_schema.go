@@ -122,16 +122,14 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 	}
 	for _, c := range d.im.ListUserTSConfigs(d.dbOid) {
 		if in(c.NamespaceOID) {
-			out = append(out, d.registered(pgTSConfigRelOID, c.OID, "text search configuration", schema, c.Name,
-				func() bool { return d.im.DropTSConfig(c.Name, schema, d.dbOid) },
-				func() { deleteTSConfigCatalogRows(d.ctx, c.OID) }))
+			const kind = "text search configuration"
+			out = append(out, d.dropTextSearchObject(kind, d.textSearchMember(kind, pgTSConfigRelOID, c.OID, c.Name, c.NamespaceOID, c.Owner)))
 		}
 	}
 	for _, c := range d.im.ListUserTSDictsForDBOid(d.dbOid) {
 		if in(c.NamespaceOID) {
-			out = append(out, d.registered(pgTSDictRelOID, c.OID, "text search dictionary", schema, c.Name,
-				func() bool { return d.im.DropTSDict(c.Name, schema, d.dbOid) },
-				func() { deleteTSDictCatalogRow(d.ctx, c.OID) }))
+			const kind = "text search dictionary"
+			out = append(out, d.dropTextSearchObject(kind, d.textSearchMember(kind, pgTSDictRelOID, c.OID, c.Name, c.NamespaceOID, c.Owner)))
 		}
 	}
 	for _, op := range d.im.ListUserOperators(d.dbOid) {

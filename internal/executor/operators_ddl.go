@@ -30,6 +30,7 @@ import (
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -20538,6 +20539,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.dropLanguages(s)
 	case "schema":
 		return o.execDropSchema(s)
+	case "text search configuration", "text search dictionary":
+		return o.dropTextSearchObjects(s, objType)
 	}
 
 	// DROP USER / DROP ROLE / DROP GROUP — check catalog role registry.
@@ -21225,8 +21228,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 // its catalog row know. It reports whether there was one.
 func (o *ddlOp) dropRegisteredObject(objType string, name parser.ObjectName) bool {
 	switch objType {
-	case "conversion", "text search configuration", "text search dictionary",
-		"text search parser", "text search template":
+	case "conversion", "text search parser", "text search template":
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			// Drop the dump-visible pg_conversion registry entry too so a
 			// dropped conversion stops round-tripping through pg_dump
@@ -21243,8 +21245,7 @@ func (o *ddlOp) dropRegisteredObject(objType string, name parser.ObjectName) boo
 					if convOID != 0 {
 						deleteConversionCatalogRow(o.ctx, convOID)
 					}
-					// M0134-0106: must return here, mirroring the
-					// text-search-dictionary/-configuration cases below.
+					// M0134-0106: must return here.
 					// Without it, a successful drop fell through to the
 					// DropCompatObject gate, which is keyed by the
 					// CREATE-time name string (schema-qualified, e.g.
@@ -21253,46 +21254,6 @@ func (o *ddlOp) dropRegisteredObject(objType string, name parser.ObjectName) boo
 					// drop raise a spurious "conversion ... does not
 					// exist" (real PG: DropConversionById always
 					// succeeds once name resolution finds the object).
-					im.DropCompatObject(objType, name.String())
-					return true
-				}
-			}
-			if objType == "text search dictionary" {
-				// B3.5: capture the OID before the registry drop, then
-				// stamp xmax on the pg_ts_dict heap row (kind 105 retired).
-				var dictOID uint32
-				if ud := im.FindTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ud != nil {
-					dictOID = ud.OID
-				}
-				if im.DropTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					// Return on a successful registry drop rather than
-					// falling through to the DropCompatObject gate below,
-					// which is keyed by the CURRENT name — a renamed
-					// dictionary's compat entry is stale, so rename-then-
-					// drop otherwise failed 42704 (pre-existing gap,
-					// surfaced by the B3.5 waldump workload).
-					if dictOID != 0 {
-						deleteTSDictCatalogRow(o.ctx, dictOID)
-					}
-					im.DropCompatObject(objType, name.String())
-					return true
-				}
-			}
-			if objType == "text search configuration" {
-				// B3.6: capture the OID before the registry drop, then
-				// stamp xmax on the pg_ts_config base row + all its
-				// pg_ts_config_map rows (kind 108 retired). Return on a
-				// successful drop rather than falling through to the
-				// current-name-keyed DropCompatObject gate (the B3.5
-				// rename-then-drop fix, applied here too).
-				var cfgOID uint32
-				if cfg := im.FindTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); cfg != nil {
-					cfgOID = cfg.OID
-				}
-				if im.DropTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					if cfgOID != 0 {
-						deleteTSConfigCatalogRows(o.ctx, cfgOID)
-					}
 					im.DropCompatObject(objType, name.String())
 					return true
 				}
@@ -22487,7 +22448,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// verify_dictoptions (tsearchcmds.c): reject any option name the
 		// chosen template's own init function doesn't recognize.
 		if verr := catalog.ValidateTSDictOptions(tmplName, s.TSDictOptions); verr != nil {
-			return &ExecError{Code: "22023", Message: verr.Error()}
+			return tsError(verr, 0)
 		}
 		im.RegisterCompatObject(s.ObjType, s.ObjName.String())
 		schema := s.ObjName.Schema
@@ -22543,25 +22504,14 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		var parserOID uint32
 		var copySource *catalog.UserTSConfig
 		if copySourceName != "" {
-			for _, existing := range im.ListUserTSConfigs(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if strings.EqualFold(existing.Name, copySourceName) {
-					copySource = existing
-					break
+			oid, err := lookupTextSearch(o.ctx, "regconfig", objectNameParts(s.TSConfigCopySource), 0, false)
+			if err != nil {
+				return err
+			}
+			for _, c := range im.TSConfigs(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if c.OID == oid {
+					copySource = c
 				}
-			}
-			if copySource == nil && catalog.BuiltinTSConfigLanguages[strings.ToLower(copySourceName)] {
-				// COPY = <snowball language> (e.g. "english"): real PG's
-				// initdb seeds one pg_ts_config row per language (see
-				// catalog.BuiltinTSConfigLanguages doc comment); goopg has no
-				// such row, so synthesize an equivalent COPY source here
-				// (default parser, no mappings — no snowball stemming
-				// modeled) rather than erroring 42704. This synthetic value
-				// is never registered in the catalog; only the new
-				// configuration being created is. M0134-0068.
-				copySource = &catalog.UserTSConfig{Parser: catalog.BuiltinTSParserOID["default"]}
-			}
-			if copySource == nil {
-				return &ExecError{Code: "42704", Message: fmt.Sprintf("text search configuration %q does not exist", copySourceName)}
 			}
 			parserOID = copySource.Parser
 		} else {
@@ -22759,10 +22709,7 @@ func resolveTSTokenTypes(tokenTypes []string) ([]string, error) {
 // ADD MAPPING FOR tokentype [, ...] WITH dictionary [, ...] — appends one
 // pg_ts_config_map entry per named token type so pg_dump's dumpTSConfig
 // re-emits the mapping (its own direct `pg_ts_config_map` query, not the
-// getTSConfigurations dump-list query). Each dictionary name resolves against
-// the one built-in dictionary (catalog.BuiltinTSDictOID — "simple") first,
-// then user-created dictionaries (CREATE TEXT SEARCH DICTIONARY) in the same
-// schema as the configuration. DU-002 slice 446 (M0119-0004).
+// getTSConfigurations dump-list query). DU-002 slice 446 (M0119-0004).
 func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.AlterTSConfigStmt, schema string) error {
 	tokenTypes, err := resolveTSTokenTypes(s.TokenTypes)
 	if err != nil {
@@ -22770,7 +22717,7 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 	}
 	dictOIDs := make([]uint32, 0, len(s.Dictionaries))
 	for _, dn := range s.Dictionaries {
-		oid, err := resolveTSDictOID(im, dn)
+		oid, err := o.resolveTSDictOID(dn)
 		if err != nil {
 			return err
 		}
@@ -22806,25 +22753,16 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 	return nil
 }
 
-// resolveTSDictOID resolves an ALTER TEXT SEARCH CONFIGURATION dictionary
-// reference to its pg_ts_dict OID: the one built-in dictionary
-// (catalog.BuiltinTSDictOID — "simple") first, then user-created
-// dictionaries (CREATE TEXT SEARCH DICTIONARY) by name. Raises 42704 if
-// neither resolves, mirroring get_ts_dict_oid(names, missing_ok=false) in
-// tsearchcmds.c. Shared by execAlterTSConfigAddMapping and
-// execAlterTSConfigReplaceDict's old/new dictionary lookups. DU-002 slice
-// 446 (M0119-0004); factored out as a replacedict follow-up.
-func resolveTSDictOID(im *catalog.InMemory, dn parser.ObjectName) (uint32, error) {
-	dictNameLower := strings.ToLower(dn.Name)
-	if oid, ok := catalog.BuiltinTSDictOID[dictNameLower]; ok {
-		return oid, nil
+func objectNameParts(n parser.ObjectName) []string {
+	if n.Schema == "" {
+		return []string{n.Name}
 	}
-	for _, ud := range im.ListUserTSDicts() {
-		if strings.EqualFold(ud.Name, dn.Name) {
-			return ud.OID, nil
-		}
-	}
-	return 0, &ExecError{Code: "42704", Message: fmt.Sprintf("text search dictionary %q does not exist", dn.Name)}
+	return []string{n.Schema, n.Name}
+}
+
+// resolveTSDictOID finds a dictionary that a mapping names.
+func (o *ddlOp) resolveTSDictOID(dn parser.ObjectName) (uint32, error) {
+	return lookupTextSearch(o.ctx, "regdictionary", objectNameParts(dn), 0, false)
 }
 
 // execAlterTSConfigReplaceDict implements ALTER TEXT SEARCH CONFIGURATION
@@ -22843,11 +22781,11 @@ func (o *ddlOp) execAlterTSConfigReplaceDict(im *catalog.InMemory, s *parser.Alt
 	if err != nil {
 		return err
 	}
-	oldOID, err := resolveTSDictOID(im, s.OldDict)
+	oldOID, err := o.resolveTSDictOID(s.OldDict)
 	if err != nil {
 		return err
 	}
-	newOID, err := resolveTSDictOID(im, s.NewDict)
+	newOID, err := o.resolveTSDictOID(s.NewDict)
 	if err != nil {
 		return err
 	}
@@ -22877,7 +22815,7 @@ func (o *ddlOp) execAlterTSConfigAlterMapping(im *catalog.InMemory, s *parser.Al
 	}
 	dictOIDs := make([]uint32, 0, len(s.Dictionaries))
 	for _, dn := range s.Dictionaries {
-		oid, err := resolveTSDictOID(im, dn)
+		oid, err := o.resolveTSDictOID(dn)
 		if err != nil {
 			return err
 		}
@@ -22975,11 +22913,11 @@ func (o *ddlOp) execAlterTSDict(s *parser.AlterTSDictStmt) error {
 			// verify_dictoptions' rejection (ValidateTSDictOptions) surfaces as
 			// ERRCODE_INVALID_PARAMETER_VALUE (22023); any other failure here is
 			// the pre-existing "dictionary does not exist" lookup miss (42704).
-			code := "42704"
-			if strings.Contains(err.Error(), "unrecognized") {
-				code = "22023"
+			var e *tsearch.Error
+			if errors.As(err, &e) {
+				return tsError(err, 0)
 			}
-			return &ExecError{Code: code, Message: err.Error()}
+			return &ExecError{Code: "42704", Message: err.Error()}
 		}
 		_ = newInitOption
 		// B3.5: ALTER OPTIONS is a canonical pg_ts_dict heap UPDATE (kind

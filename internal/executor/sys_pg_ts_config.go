@@ -162,7 +162,8 @@ func syncTSConfigMapRows(ctx *Context, uc *catalog.UserTSConfig) error {
 		if !ok {
 			continue
 		}
-		for seq, dictOID := range m.DictOIDs {
+		for i, dictOID := range m.DictOIDs {
+			seq := i + 1 // counts from 1
 			row := Row{
 				NewIntDatum(int64(uc.OID)),
 				NewIntDatum(int64(tokID)),

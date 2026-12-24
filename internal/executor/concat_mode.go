@@ -43,6 +43,8 @@ const (
 	concatArrayCat
 	concatArrayAppend
 	concatArrayPrepend
+	// concatTSVector: tsvector_concat.
+	concatTSVector
 )
 
 // concatModeOf is the `||` operator PG resolves for operands l and r. An
@@ -77,6 +79,10 @@ func concatModeOf(l, r optimizer.Expr) concatMode {
 	lj, rj := lok && isJSONBType(lt), rok && isJSONBType(rt)
 	if (lj && (rj || isBareStringLit(r))) || (rj && isBareStringLit(l)) {
 		return concatJSONB
+	}
+	lv, rv := lok && lt.Name == "tsvector", rok && rt.Name == "tsvector"
+	if lv && (rv || isBareStringLit(r)) || rv && isBareStringLit(l) {
+		return concatTSVector
 	}
 	if !lok || !rok || isArrayOrPolymorphicType(lt) || isArrayOrPolymorphicType(rt) {
 		return concatGuess

@@ -172,3 +172,14 @@ func (a jsonAggregate) args(name string, args []Expr, distinct bool, pos int) er
 	}
 	return nil
 }
+
+// regconfigArg makes the literal that names the configuration a regconfig, as parse
+// analysis does: it is looked up once, and a foreign scan can tell whether to ship it.
+func regconfigArg(fc *FuncCall) {
+	if len(fc.Args) != 2 || strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.") != "to_tsvector" {
+		return
+	}
+	if c, ok := fc.Args[0].(*StringConst); ok && c.IsUntyped() {
+		fc.Args[0] = NewCastExpr(c.Pos(), c, "regconfig", true)
+	}
+}

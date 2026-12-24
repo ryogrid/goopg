@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
@@ -442,6 +443,9 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+
+	// tsConfigs has the text search configurations that the statement uses.
+	tsConfigs map[uint32]*tsearch.Config
 
 	// replacedClassFlags has, between deleteCatalogRowsForOID and
 	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
