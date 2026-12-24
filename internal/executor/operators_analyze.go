@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
@@ -72,6 +74,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		return nil, &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "ANALYZE requires Pool/Catalog/TxnMgr in Context"}
 	}
+	o.ctx.VacuumDelay = commandDelay(o.ctx)
 	targets, terr := o.expandAnalyzeTargets()
 	if terr != nil {
 		return nil, terr
@@ -143,13 +146,17 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 // set (M0146-0009j).
 func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 	if ctx.Pool != nil {
-		_, release, _, err := ctx.gateRelation(tbl, lmgr.ShareUpdateExclusiveLock, false)
+		_, release, ok, err := ctx.gateRelation(tbl, lmgr.ShareUpdateExclusiveLock, ctx.Autovacuum)
 		if err != nil {
 			return err
 		}
+		if !ok {
+			return errLockNotAvailable
+		}
 		defer release()
 	}
-	stats, err := analyzeRelationCtx(ctx, tbl)
+	start := time.Now()
+	stats, dead, err := analyzeRelationCtx(ctx, tbl)
 	if err != nil {
 		return err
 	}
@@ -165,10 +172,7 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 		// Non-fatal: stats are in memory; log and continue.
 		_ = werr
 	}
-	relStats.resetAnalyzeTriggers(tbl.OID)
-	// The shared stats entry gets the same report (pgstat_report_analyze):
-	// mod_since_analyze resets to zero.
-	relStats.reportAnalyze(tbl.OID)
+	reportAnalyze(ctx, tbl, stats.RowCount, dead, start)
 	return nil
 }
 
@@ -284,9 +288,8 @@ func (o *analyzeOp) Close() error { return nil }
 
 // persistStatsToPGStatistic writes per-column statistics to the pg_statistic
 // heap table (OID 2619) so they survive a server restart (M0112). One row is
-// written per column that has statistics. Existing rows for the same
-// (starelid, staattnum, stainherit) are not deleted first — the heap grows
-// monotonically; startup reads the most recent live tuple. Non-fatal on error.
+// written per column that has statistics, in place of the column's old one.
+// Non-fatal on error.
 //
 // Both heaps route to the CONNECTION's database (tableCatalogHeapDBOid, the
 // same routing pg_class/pg_attribute writes use): pg_statistic is a per-
@@ -328,7 +331,15 @@ func persistStatsToPGStatistic(ctx *Context, tbl *catalog.Table, stats *catalog.
 	// tail dropped — scalar fields never touched; see truncateColumnStatsToFit)
 	// and the TRUNCATED row is what persists, instead of dropping the column
 	// entirely. A row that fits is written byte-identical (no cap engaged).
-	var firstErr error
+	written := func(attnum int16, inherited bool) bool {
+		for i := range min(len(stats.Columns), len(tbl.Columns)) {
+			if c := &tbl.Columns[i]; int16(c.Ordinal+1) == attnum {
+				return !inherited && (c.StatTarget == nil || *c.StatTarget != 0)
+			}
+		}
+		return false
+	}
+	firstErr := removeStatisticsRows(ctx, tbl.OID, written)
 	for i, cs := range stats.Columns {
 		if i >= len(tbl.Columns) {
 			break
@@ -369,7 +380,10 @@ func writeColumnStatRow(ctx *Context, statRel storage.RelFileNode, cols []catalo
 // persistInhStats writes the pg_statistic rows of a table's inheritance tree.
 func persistInhStats(ctx *Context, tbl *catalog.Table, stats *catalog.TableStats) error {
 	statRel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: catalog.StatisticRelationId, Fork: storage.MainFork}
-	var first error
+	first := removeStatisticsRows(ctx, tbl.OID, func(attnum int16, inherited bool) bool {
+		i := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return int16(c.Ordinal+1) == attnum })
+		return inherited && i >= 0 && i < len(stats.InhColumns) && (tbl.Columns[i].StatTarget == nil || *tbl.Columns[i].StatTarget != 0)
+	})
 	for i, cs := range stats.InhColumns {
 		col := tbl.Columns[i]
 		if col.Dropped || col.StatTarget != nil && *col.StatTarget == 0 {
@@ -392,6 +406,12 @@ func persistColumnStats(ctx *Context, tbl *catalog.Table, col catalog.Column, cs
 		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: catalog.StatisticRelationId,
 		Fork:   storage.MainFork,
+	}
+	err := removeStatisticsRows(ctx, tbl.OID, func(attnum int16, inherited bool) bool {
+		return !inherited && attnum == int16(col.Ordinal+1)
+	})
+	if err != nil {
+		return err
 	}
 	return writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs, false)
 }
@@ -533,11 +553,6 @@ func persistRelSize(ctx *Context, tbl *catalog.Table, rowCount int64, pages int)
 	if ctx == nil || ctx.Pool == nil || tbl == nil {
 		return nil
 	}
-	relStatsRel := storage.RelFileNode{
-		DBOid:  tableCatalogHeapDBOid(ctx),
-		RelOid: catalog.GoopgRelStatsRelationId,
-		Fork:   storage.MainFork,
-	}
 	// relallvisible: the stored value, or NULL when none is set (an old
 	// three-column row reads the same way). M0146-0216.
 	allVisible := NullDatum
@@ -550,7 +565,7 @@ func persistRelSize(ctx *Context, tbl *catalog.Table, rowCount int64, pages int)
 		NewIntDatum(int64(pages)),   // pages (relpages)
 		allVisible,                  // relallvisible (M0146-0216)
 	}
-	if _, err := writeHeapRowCanonical(ctx, relStatsRel, GoopgRelStatsColumns(), sizeRow); err != nil {
+	if err := storeRelSize(ctx, tbl.OID, sizeRow); err != nil {
 		return fmt.Errorf("goopg_relstats %q: %w", tbl.Name, err)
 	}
 	return nil
@@ -774,7 +789,9 @@ func analyzeSeedFor(tbl *catalog.Table) int64 {
 
 // analyzeRelationCtx is the Context-aware entry point that
 // honours StatsTarget / AnalyzeRandSeed.
-func analyzeRelationCtx(ctx *Context, tbl *catalog.Table) (*catalog.TableStats, error) {
+//
+// dead is the estimated number of dead rows.
+func analyzeRelationCtx(ctx *Context, tbl *catalog.Table) (stats *catalog.TableStats, dead int64, err error) {
 	target := ctx.StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
@@ -792,7 +809,8 @@ func analyzeRelationCtx(ctx *Context, tbl *catalog.Table) (*catalog.TableStats, 
 func analyzeRelation(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table) (*catalog.TableStats, error) {
 	// nil store: analyzeRelation is the test-only convenience wrapper with no
 	// executor.Context (hence no MultiXact) in scope. M0118-0003.
-	return analyzeRelationWith(pool, mgr, cat, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(analyzeSeedFor(tbl))), nil, nil)
+	stats, _, err := analyzeRelationWith(pool, mgr, cat, tbl, upstreamDefaultStatsTarget, rand.New(rand.NewSource(analyzeSeedFor(tbl))), nil, nil)
+	return stats, err
 }
 
 // analyzeRelationWith runs PG's two-stage acquire_sample_rows
@@ -807,12 +825,12 @@ func analyzeRelation(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catal
 // histogram-bound rendering (formatDatumDateStyle); pass nil where no
 // session context is available (falls back to ISO/MDY, matching
 // Datum.Format()'s pre-existing hardcoded default).
-func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (*catalog.TableStats, error) {
+func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (stats *catalog.TableStats, dead int64, err error) {
 	sample, err := acquireSampleRows(pool, mgr, cat, tbl, target*upstreamSampleMultiplier, rng, mxs, dsCtx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	stats := &catalog.TableStats{
+	stats = &catalog.TableStats{
 		RowCount: sample.totalRows,
 		Pages:    sample.pages,
 		AvgWidth: sample.avgWidth,
@@ -827,7 +845,7 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 		if tbl.Stats != nil {
 			stats.Columns = tbl.Stats.Columns
 		}
-		return stats, nil
+		return stats, sample.deadRows, nil
 	}
 	stats.Columns = computeSampleStats(tbl, sample.rows, target, stats.RowCount, false, dsCtx)
 	// B-05a: extended statistics (pg_statistic_ext_data _data write path).
@@ -838,13 +856,14 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 	if dsCtx != nil {
 		_ = buildAndStoreExtStatistics(dsCtx, tbl, target, sample.rows, stats.RowCount)
 	}
-	return stats, nil
+	return stats, sample.deadRows, nil
 }
 
 // relationSample is what an acquisition function of ANALYZE returns.
 type relationSample struct {
 	rows      []Row
 	totalRows int64 // estimated number of live rows
+	deadRows  int64 // and of dead ones
 	pages     int
 	avgWidth  float64
 }
@@ -873,7 +892,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	// executor fixture's "ANALYZE sees nothing" report (M0146-0005 task:
 	// fixture ANALYZE RowCount 0). The nested tx above exists only to mint
 	// the snapshot, so its own XID can never appear on a tuple; when no
-	// session context exists (autovacuum's AnalyzeRelationSampled and the
+	// session context exists (an autovacuum worker and the
 	// test-only analyzeRelation wrapper, dsCtx == nil) ownXID stays the
 	// nested tx's, preserving the scan-only-committed behaviour PG's
 	// autovacuum worker exhibits in its own transaction.
@@ -907,12 +926,12 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	out := &relationSample{pages: int(nBlocks)}
 	var totalBytes int64
 	// PG: liverows == samplerows. acquire_sample_rows keeps these as two
-	// counters because heapam_scan_analyze_next_tuple can also report
-	// deadrows (skipped without reaching the reservoir logic at all); goopg
-	// has no dead-row bookkeeping yet (ledger row
-	// m0138-0002-deadrows-not-tracked — nothing downstream consumes a dead
-	// count), so one counter serves both roles here.
-	var liverows float64
+	// counters because its caller can change them; one serves both roles here.
+	var liverows, deadrows float64
+	var delay *vacuum.Delay
+	if dsCtx != nil {
+		delay = dsCtx.VacuumDelay
+	}
 	var rowstoskip float64 = -1
 
 	// M0138-0002: PG's two-stage acquire_sample_rows (analyze.c:1199) — stage
@@ -927,21 +946,23 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	blkSampler := newBlockSampler(uint32(nBlocks), sampleCap, uint64(rng.Int63()))
 	rstate := newReservoirState(sampleCap, uint64(rng.Int63()))
 
-	for blkSampler.hasMore() {
-		blk := storage.BlockNumber(blkSampler.next())
-		slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return nil, err
-		}
+	// samplePage does one block with its content lock held.
+	samplePage := func(slot *storage.Slot, blk storage.BlockNumber) error {
 		page := slot.Page()
 		if storage.IsNew(page) {
-			pool.Unpin(slot)
-			continue
+			return nil
 		}
 		count, err := storage.PageLinePointerCount(page)
 		if err != nil {
-			pool.Unpin(slot)
-			return nil, err
+			return err
+		}
+		// VACUUM never frees the items of a system catalog.
+		if tbl.OID >= firstNormalObjectOID {
+			items, err := storage.PageDeadItems(page)
+			if err != nil {
+				return err
+			}
+			deadrows += float64(len(items))
 		}
 		for s := uint16(1); s <= uint16(count); s++ {
 			t, perr := storage.PageGetHeapTuple(page, s)
@@ -949,8 +970,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 				if errors.Is(perr, storage.ErrUnsupportedItem) || errors.Is(perr, storage.ErrInvalidSlot) {
 					continue
 				}
-				pool.Unpin(slot)
-				return nil, perr
+				return perr
 			}
 			// MultiXact store threaded from the caller (ctx.MultiXact for the
 			// live SQL ANALYZE path; nil for the test-only analyzeRelation
@@ -964,6 +984,9 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 				combo = dsCtx.comboStore()
 			}
 			if !transam.TupleVisible(t.Header, snap, ownXID, curcid, combo, mxs) {
+				if t.Header.Xmin == ownXID || !mgr.IsXIDActive(t.Header.Xmin) {
+					deadrows++
+				}
 				continue
 			}
 			totalBytes += int64(int(t.Header.Hoff) + len(t.Data))
@@ -1005,13 +1028,31 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 			row := make(Row, len(tbl.Columns))
 			natts := int(t.Header.Infomask2 & 0x07FF)
 			if derr := DecodeRowIntoMctxPGTuple(row, tbl.Columns, t.Data, t.Bitmap, natts, nil); derr != nil {
-				pool.Unpin(slot)
-				return nil, fmt.Errorf("ANALYZE %s slot=%d: %w", tbl.QualifiedName(), s, derr)
+				return fmt.Errorf("ANALYZE %s slot=%d: %w", tbl.QualifiedName(), s, derr)
 			}
 			reservoir[keep] = row
 			reservoirTID[keep] = analyzeSampleTID{block: uint32(blk), offset: s}
 		}
+		return nil
+	}
+
+	for blkSampler.hasMore() {
+		if err := delay.Point(); err != nil {
+			return nil, err
+		}
+		blk := storage.BlockNumber(blkSampler.next())
+		slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			return nil, err
+		}
+		slot.RLock()
+		err = samplePage(slot, blk)
+		slot.RUnlock()
 		pool.Unpin(slot)
+		if err != nil {
+			return nil, err
+		}
+		delay.Page(false)
 	}
 
 	// R30 / PG analyze.c:1312-1322: restore physical order. Upstream sorts
@@ -1033,6 +1074,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	// the same case PG's BlockSampler_Next degrades to a full scan.
 	if blkSampler.m > 0 {
 		out.totalRows = int64(math.Floor((liverows/float64(blkSampler.m))*float64(nBlocks) + 0.5))
+		out.deadRows = int64(math.Floor((deadrows/float64(blkSampler.m))*float64(nBlocks) + 0.5))
 	}
 
 	if liverows > 0 {
@@ -1695,17 +1737,4 @@ func sortDatumsAscending(ds []Datum) error {
 		return cmp < 0
 	})
 	return firstErr
-}
-
-// AnalyzeRelationSampled runs the executor-grade sampled analyzer for one
-// relation without an executor Context: upstream-default stats target,
-// wall-clock-seeded reservoir (pinned when `GOOPG_ANALYZE_SEED` is set),
-// full column stats (NDistinct/NullFrac/MCV/histogram/correlation). The autovacuum launcher calls this instead of the
-// simplified commands/vacuum.Analyze so autoanalyze produces planner-grade
-// statistics. pg_statistic heap persistence still requires a Context and is
-// therefore skipped here; the catalog TableStats sidecar (which the planner
-// consumes via internal/optimizer/relsize.go) IS updated by the caller.
-func AnalyzeRelationSampled(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table) (*catalog.TableStats, error) {
-	return analyzeRelationWith(pool, mgr, cat, tbl, upstreamDefaultStatsTarget,
-		rand.New(rand.NewSource(analyzeSeedFor(tbl))), nil, nil)
 }

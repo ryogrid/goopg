@@ -403,6 +403,10 @@ the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go
 
 ## 8. Plans: joins, sorts, upper relations
 
+**Query order and merge joins (P16-18, first part done).** The keys that the query wants lose those that repeat an equivalence class (`pathkeyUsefulness.dropRedundant`, make_canonical_pathkey). A foreign relation or join gets them in its own columns (`searchCtx.queryPathkeysIn`, find_em_for_rel); a member that an outer join separates from the key does not count, and if the search does not know all keys (`queryPathkeysCut`) no sorted foreign path is offered. Semi and anti joins have merge paths, except the null aware anti join of NOT IN, and merge keys follow the query's order and direction (`selectOuterPathkeys`). Left: the merge join returns NULL keys last, so an order with NULLS FIRST above an outer or anti join sorts; no Merge Right Anti Join; an IN list that returns an expression is not made unique (`createUniquePath` takes columns only).
+
+**Derived tables below an outer join (open).** `expandDerivedPullups` takes only items of the FROM list and operands of inner joins. PostgreSQL pulls a simple subquery up below an outer join too, so entries 1383 and 1473 send one statement where goopg joins two foreign scans.
+
 **FULL joins (P16-10, done).** They took no part in the search: always a merge join or a nested loop, wide inputs, and `a FULL JOIN b ON a.a<b.id` returned rows where PostgreSQL has 0A000. Now a FULL join is a special join as any other
 (`JOIN_FULL` in `make_outerjoininfo`), its two sides are a problem of their own (`deconstruct_recurse`), and hash and merge paths are offered in both directions. 0A000 is raised when no path was found.
 - A WHERE condition above a FULL join, or one that reads the nullable side of any outer join from inside a semijoin, is a `delayedQual`: it waits for the outer join that `required_relids` names.

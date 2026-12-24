@@ -102,6 +102,9 @@ type queryPathkeySets struct {
 	distinct []PathKey
 	sort     []PathKey
 	setop    []PathKey
+	// cut says that the statement orders by more than the chosen list, whose next
+	// key the search does not know.
+	cut bool
 }
 
 // chooseQueryPathkeys is the tail of `standard_qp_callback` (planner.c:3600):
@@ -161,7 +164,7 @@ func deriveQueryPathkeys(s *parser.SelectStmt, ctx *resolveContext) []PathKey {
 // `distinct_pathkeys` (M0146-0223).
 func (ctx *resolveContext) setQueryPathkeys(s *parser.SelectStmt) {
 	sets := deriveQueryPathkeySets(s, ctx)
-	ctx.queryPathkeys = chooseQueryPathkeys(sets)
+	ctx.queryPathkeys, ctx.queryPathkeysCut = chooseQueryPathkeys(sets), sets.cut
 	ctx.groupPathkeys, ctx.distinctPathkeys = sets.group, sets.distinct
 }
 
@@ -173,15 +176,24 @@ func deriveQueryPathkeySets(s *parser.SelectStmt, ctx *resolveContext) queryPath
 		return queryPathkeySets{}
 	}
 	sets := queryPathkeySets{}
-	sets.sort = presearchPathkeys(sortClauseItems(s), s, ctx)
-	sets.group = presearchPathkeys(groupClauseItems(s), s, ctx)
+	var cutSort, cutGroup, cutWindow, cutDistinct bool
+	sets.sort, cutSort = presearchPathkeys(sortClauseItems(s), s, ctx)
+	sets.group, cutGroup = presearchPathkeys(groupClauseItems(s), s, ctx)
 	if s.GroupingSets == nil {
 		// remove_useless_groupby_columns returns early for grouping sets.
 		sets.group = pruneUselessGroupPathkeys(sets.group, ctx)
 		sets.group = adjustGroupPathkeysForGroupAgg(s, ctx, sets.group)
 	}
-	sets.window = presearchPathkeys(windowClauseItems(s), s, ctx)
-	sets.distinct = presearchPathkeys(distinctClauseItems(s), s, ctx)
+	sets.window, cutWindow = presearchPathkeys(windowClauseItems(s), s, ctx)
+	sets.distinct, cutDistinct = presearchPathkeys(distinctClauseItems(s), s, ctx)
+	switch {
+	case len(sets.group) > 0:
+		sets.cut = cutGroup
+	case len(sets.window) > 0:
+		sets.cut = cutGroup || cutWindow
+	default:
+		sets.cut = cutGroup || cutWindow || cutDistinct || cutSort
+	}
 	// `setop_pathkeys` is upstream's `qp_extra->setop`: the grouping order a
 	// subquery being planned AS A SET-OPERATION CHILD could usefully deliver
 	// to its parent's merge/unique step. goopg plans a set-op operand through
@@ -593,27 +605,28 @@ func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
 // BEFORE resolution is also what keeps this derivation free of side effects:
 // `resolveColumnRef` is a lexical-scope lookup, while the general
 // `resolveExpr` plans subqueries.
-func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *resolveContext) []PathKey {
+func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *resolveContext) (_ []PathKey, cut bool) {
 	var keys []PathKey
 	for _, it := range items {
+		if parserIsPlainConst(resolveOrderBySubstitution(it.expr, s.Targets)) {
+			continue // orders nothing
+		}
 		col, ok := resolvePresearchSortExpr(it.expr, s, ctx)
 		if !ok {
-			break
+			return keys, true
 		}
 		pk, ok := it.pathKey(col, ctx)
 		if !ok {
 			break
 		}
 		// `make_pathkeys_for_sortclauses` appends only a non-redundant key.
-		// Only case 2 of `pathkey_is_redundant` can fire on a column
-		// reference; case 1 (a constant EquivalenceClass) cannot, which is
-		// why the shape filter above loses nothing.
+		// The search drops the keys that its equivalence classes make redundant.
 		if pathkeyRedundantIn(pk, keys) {
 			continue
 		}
 		keys = append(keys, pk)
 	}
-	return keys
+	return keys, false
 }
 
 // resolvePresearchSortExpr resolves one clause item to a column of the

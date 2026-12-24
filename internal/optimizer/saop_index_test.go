@@ -114,6 +114,10 @@ func TestSAOPMovedShapes(t *testing.T) {
 		{"single element", "SELECT i_item_id FROM item WHERE i_item_sk IN (7)", 0},
 		{"null element kept", "SELECT i_item_id FROM item WHERE i_item_sk IN (7, NULL)", 2},
 		{"duplicate elements kept", "SELECT i_item_id FROM item WHERE i_item_sk IN (7, 7, 8)", 3},
+		// The only key is the array itself; the executor takes it apart.
+		{"array parameter", "SELECT i_item_id FROM item WHERE i_item_sk = ANY ($1::integer[])", 1},
+		{"text array parameter on varchar", "SELECT i_item_sk FROM item WHERE i_item_id = ANY ($1::text[])", 1},
+		{"parameter elements", "SELECT i_item_id FROM item WHERE i_item_sk IN ($1, $2)", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,5 +363,33 @@ func TestSAOPNumSAScansCost(t *testing.T) {
 	bmMulti, _ := costBitmapIndexScan(cp, in, 1)
 	if want := bmBase.Total + 9*descent - onePage + mlPages(10); math.Abs(bmMulti.Total-want) > 1e-9 {
 		t.Fatalf("bitmap SAOP total = %v, want bitmap base + 9 descents + ML(10) pages - 1 page = %v", bmMulti.Total, want)
+	}
+}
+
+// TestSAOPArrayParameter: an array of unknown contents counts as ten elements of
+// unknown value (scalararraysel, estimate_array_length), and an array of another
+// type than the column's is no key.
+func TestSAOPArrayParameter(t *testing.T) {
+	for e, want := range map[Expr]bool{
+		&ParamRef{Number: 1, Type: catalog.Type{Name: "int4", IsArray: true}}: true,
+		&ParamRef{Number: 1}: true, // takes the column's type
+		&ParamRef{Number: 1, Type: catalog.Type{Name: "int8", IsArray: true}}: false,
+		&ParamRef{Number: 1, Type: catalog.Type{Name: "int4"}}:                false,
+		&CastExpr{Operand: &ParamRef{Number: 1}, TargetType: "integer[]"}:     true,
+		&CastExpr{Operand: &ParamRef{Number: 1}, TargetType: "text[]"}:        false,
+		&CastExpr{Operand: &IntegerConst{Value: 1}, TargetType: "integer[]"}:  false,
+	} {
+		keys, ok := saopArrayKey(catalog.Column{Type: catalog.Type{Name: "int4"}}, e)
+		if ok != want || ok && !SAOPArrayKey(keys) {
+			t.Errorf("%#v: key %v, want %v", e, ok, want)
+		}
+	}
+	if n := saopDescents(indexPathClause{saop: []Expr{&ParamRef{Number: 1, Type: catalog.Type{Name: "int4", IsArray: true}}}}); n != 10 {
+		t.Errorf("%v descents, want 10", n)
+	}
+	in := &InExpr{Operand: &ColumnRef{}, Quantified: true, List: []Expr{&ParamRef{Number: 1}}}
+	s1 := inListElementSelectivity(in, &ColumnRef{}, &ParamRef{}, nil, 0, nil)
+	if got, want := runtimeArraySelectivity(in, &ColumnRef{}, nil), 1-math.Pow(1-s1, 10); math.Abs(got-want) > 1e-12 {
+		t.Errorf("selectivity %v, want %v", got, want)
 	}
 }

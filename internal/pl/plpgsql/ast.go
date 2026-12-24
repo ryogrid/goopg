@@ -258,6 +258,8 @@ type ReturnNextStmt struct {
 type ReturnQueryStmt struct {
 	pos        int
 	QuerySrc   string // raw SQL text of the SELECT
+	// Dynamic is RETURN QUERY EXECUTE; QuerySrc is empty then.
+	Dynamic *ExecuteStmt
 }
 
 func (s *ReturnQueryStmt) Pos() int           { return s.pos }

@@ -28,7 +28,6 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -50,10 +49,10 @@ type cursorEntry struct {
 	// row" (Pos == len(Rows) is ambiguous today: a past-end forward fetch
 	// leaves Pos unchanged). M0134-0074.
 	AtEnd bool
-	// TIDs holds the per-row self-tid captured at materialization, in
-	// lockstep with Rows: TIDs[i] is the ctid of Rows[i]. Used to resolve
-	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
-	TIDs []storage.ItemPointer
+	// madeOf has the table rows that each of Rows was made of, for WHERE
+	// CURRENT OF, and tables says where to look for them.
+	madeOf [][]executor.CursorRow
+	tables *executor.CursorTables
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.

@@ -69,6 +69,20 @@ func attachIndexMatches(parent, child *catalog.Index) bool {
 		(!isConstraintIndex(parent) || isConstraintIndex(child) && child.Primary == parent.Primary)
 }
 
+// completePartition gives an attached partition what its partitioned table has:
+// indexes and row triggers.
+func (o *ddlOp) completePartition(pos int, parent, part *catalog.Table) error {
+	for _, idx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
+		if idx.Method != "btree" || part.ForeignServerName != "" {
+			continue
+		}
+		if err := o.ensurePartitionIndex(pos, part, idx); err != nil {
+			return err
+		}
+	}
+	return cloneRowTriggers(o.ctx, parent, part)
+}
+
 // ensurePartitionIndex gives the partition part an index that belongs to
 // parentIdx: a matching one of its own or a new one.
 func (o *ddlOp) ensurePartitionIndex(pos int, part *catalog.Table, parentIdx *catalog.Index) error {

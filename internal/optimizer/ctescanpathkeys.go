@@ -216,7 +216,7 @@ func (s *searchCtx) addSubqueryAltPaths(rel *RelOptInfo) {
 	}
 	added := false
 	for _, p := range rec.rel.Pathlist {
-		if p == rec.best || p.Kind != PathAgg || p.Agg == nil || len(p.Children) != 1 {
+		if p == rec.best || p.Kind != PathAgg || p.Agg == nil || p.Agg.Mode != rec.best.Agg.Mode || len(p.Children) != 1 {
 			continue
 		}
 		if !sameAggSpec(p.Agg, rec.best.Agg) {

@@ -411,6 +411,13 @@ var exprSwitchInventory = map[string]walkerRole{
 	"planwalk.go:countSublinksInExpr": nonRecursiveClassifier,
 	"appendrel_pushdown.go:appendRelConjunctMovable": nonRecursiveClassifier,
 	"appendrel_pushdown.go:replaceMemberColumns":     boundedQualSpine,
+	// The conditions of a Tid Scan: the shape of `ctid = …` itself. What is below it
+	// goes through walkExprRefs, of which readsRow is the Visit callback.
+	"tidscan.go:TidQualValues": nonRecursiveClassifier,
+	"tidscan.go:isTidQual":     nonRecursiveClassifier,
+	"tidscan.go:isTidValue":    nonRecursiveClassifier,
+	"tidscan.go:readsRow":      nonRecursiveClassifier,
+	"tidscan.go:typedTidQuals": nonRecursiveClassifier,
 	// deepVisitSublinkChildren descends through walkExprTreeDeep, which is a
 	// PLAN walker with no Expr switch of its own, so the census's mutual-
 	// recursion pass reports it non-recursive. It is a walker.

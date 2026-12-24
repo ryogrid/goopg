@@ -45,7 +45,7 @@ func recordCatalogChanges(ctx *Context, inPlace bool) func() {
 func altersRelationsInPlace(stmt parser.Stmt) bool {
 	switch stmt.(type) {
 	case *parser.AlterTableStmt,
-		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
+		*parser.CreateTriggerStmt, *parser.DropTriggerStmt, *parser.AlterTriggerRenameStmt,
 		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.AlterTypeStmt, *parser.AlterDomainStmt, *parser.DropCompatStmt,

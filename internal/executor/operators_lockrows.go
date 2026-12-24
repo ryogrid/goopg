@@ -122,6 +122,8 @@ type lockRowsOp struct {
 	// non-rightmost leaf sits mid-row, so the trailing-NumCtidCols trim is
 	// only a fallback for hand-built plans without marks. M0143-0009.
 	junkPos map[int]bool
+	// keepRows makes each entry remember its rows, for WHERE CURRENT OF.
+	keepRows bool
 	// marks are the junk columns of plan.Locks, if plan.Recheck is set.
 	marks []lockMark
 
@@ -176,6 +178,7 @@ type pendingLockedRow struct {
 	// row from newPtr so callers see the post-update values.
 	newPtr      storage.ItemPointer
 	newPtrValid bool
+	rows        []CursorRow // if keepRows is set
 }
 
 func newLockRowsOp(p *optimizer.LockRows, child Operator) *lockRowsOp {
@@ -382,6 +385,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return v, nil
 		case *bitmapHeapScanOp:
 			return v, nil
+		case *tidScanOp:
+			return v, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
 			op = v.child
@@ -585,6 +590,11 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			return nil, nil
 		case *bitmapHeapScanOp:
 			if v.rel == targetRel || (v.tbl != nil && ctx != nil && ctx.Catalog.RelFileNode(v.tbl) == targetRel) {
+				return v, nil
+			}
+			return nil, nil
+		case *tidScanOp:
+			if v.rel == targetRel || ctx != nil && ctx.Catalog.RelFileNode(v.plan.Table) == targetRel {
 				return v, nil
 			}
 			return nil, nil
@@ -1356,6 +1366,7 @@ func (o *lockRowsOp) drainAndStamp() error {
 				entry.newPtrValid = true
 			}
 		}
+		o.noteRows(&entry)
 		o.pending = append(o.pending, entry)
 		successCount++
 	}
@@ -1450,6 +1461,7 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 			}
 			tid, newest[name] = successor, successor
 		}
+		o.noteRow(entry, tbl, tid)
 		if !entry.haveTID {
 			entry.rel, entry.ptr, entry.haveTID = rel, tid, true
 		}

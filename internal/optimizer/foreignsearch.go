@@ -111,8 +111,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
 	}
-	// Those of a parameterized scan are also for partitionPruneFor.
-	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil) {
+	// partitionPruneFor reads those of a parameterized scan and those with an
+	// InitPlan, which lowering changes here.
+	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil || c.Scan.LockParentOID != 0 && slices.ContainsFunc(c.Restrict, exprHasSublinkPlan)) {
 		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
 			return nil, nil, err
 		}
@@ -134,7 +135,7 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 
 // sizeForeignRels runs GetForeignRelSize for the foreign relations of the
 // problem, before anything reads the size of a relation.
-func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey) (bool, error) {
+func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 	found := false
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
@@ -150,7 +151,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 		}
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
-		c.search, c.Offset, c.QueryPathkeys = s, rel.baseOffset, queryPathkeys
+		c.search, c.Offset = s, rel.baseOffset
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -161,11 +162,41 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	return found, nil
 }
 
+// queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
+// is replaced by a member of its equivalence class (find_em_for_rel). It is nil if
+// the search knows only the first of the keys.
+func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
+	if s.queryPathkeysCut || len(s.queryPathkeys) == 0 {
+		return nil
+	}
+	u := s.pathkeyUsefulnessFor(rel.Relids)
+	out := slices.Clone(s.queryPathkeys)
+	for i := range out {
+		rs, ok := relidsOfExpr(out[i].Expr, s.itemSpans)
+		if !ok || rs == 0 || relsSubset(rs, rel.Relids) {
+			continue
+		}
+		at := slices.IndexFunc(u.ecMembers, func(m classMember) bool {
+			if m.relids == 0 || !relsSubset(m.relids, rel.Relids) || !u.sameClass(m.expr, out[i].Expr) {
+				return false
+			}
+			// The clause of an outer join makes its sides no members of one class.
+			_, sameSide := s.nullableSidesOf(m.relids | rs)
+			return sameSide
+		})
+		if at >= 0 {
+			out[i].Expr = u.ecMembers[at].expr
+		}
+	}
+	return out
+}
+
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
+			rel.foreign.QueryPathkeys = s.queryPathkeysIn(rel)
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}
@@ -430,6 +461,7 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 	for _, rv := range s.From {
 		item(rv)
 	}
+	using := by.usingReads()
 	var chain func(fe parser.FromExpr)
 	chain = func(fe parser.FromExpr) {
 		item(fe.Base)
@@ -439,17 +471,27 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 			} else {
 				item(j.Right)
 			}
-			if j.Natural {
+			if slices.ContainsFunc(using, func(u usingRead) bool { return u.pos == j.Pos() }) {
+				// added below
+			} else if j.Natural {
 				n.all = true
-			}
-			for _, u := range j.Using {
-				n.refs.add("", u)
+			} else {
+				for _, u := range j.Using {
+					n.refs.add("", u)
+				}
 			}
 			n.addQual(j.On, by)
 		}
 	}
 	for _, fe := range s.FromExprs {
 		chain(fe)
+	}
+	for _, u := range using {
+		c := foreignConjunct{pos: u.pos}
+		c.refs.addResolved(u.left)
+		c.refs.addResolved(u.right)
+		c.nrefs = c.refs.n
+		n.addConjunct(c)
 	}
 }
 
@@ -465,6 +507,10 @@ func (n *foreignNeed) addQual(e parser.Expr, by *needCollector) {
 	c := foreignConjunct{pos: e.Pos()}
 	c.sublink = by.collect(&c.refs, reflect.ValueOf(e))
 	c.nrefs = c.refs.n
+	n.addConjunct(c)
+}
+
+func (n *foreignNeed) addConjunct(c foreignConjunct) {
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
 		if o.pos == c.pos {
@@ -629,10 +675,14 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	}
 	leaves := unannotatedForeign(from)
 	need := statementNeed(s, ctx)
+	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.setNeed(need)
+			if l.setNeed(need); l.ownNeed != nil {
+				l.setNeed(l.ownNeed)
+			}
+			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
 		}
 	}

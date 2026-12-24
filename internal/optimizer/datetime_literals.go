@@ -118,14 +118,12 @@ func walkStatementExprs(n Node, fn func(Expr)) {
 	case *Update:
 		nodes(x.Child)
 		nodes(x.FromScans...)
-		nodes(x.Members...)
 		exprs(x.Set...)
 		exprs(x.FromPred)
 		exprs(x.Returning...)
 	case *Delete:
 		nodes(x.Child)
 		nodes(x.UsingScans...)
-		nodes(x.Members...)
 		exprs(x.UsingPred)
 		exprs(x.Returning...)
 	case *Merge:

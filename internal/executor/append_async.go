@@ -475,9 +475,7 @@ func (a *asyncAppendOp) checkInterrupts() error {
 // currentTID is that of the member the last row came from.
 func (a *asyncAppendOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
 	if a.emitted != nil {
-		if src, err := findScanLeaf(a.emitted); err == nil && src != nil {
-			return src.currentTID()
-		}
+		return memberTID(a.emitted)
 	}
 	return storage.RelFileNode{}, storage.ItemPointer{}, false
 }

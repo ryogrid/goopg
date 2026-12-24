@@ -198,6 +198,8 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 				add(q, x)
 			}
 			n = nil
+		case *TidScan:
+			n = nil // ctid does not select partitions
 		case *ForeignScan:
 			if x.ctx != nil {
 				for _, c := range x.ctx.Restrict {
@@ -429,6 +431,8 @@ func memberTable(n Node) *catalog.Table {
 		case *IndexOnlyScan:
 			return x.Table
 		case *BitmapHeapScan:
+			return x.Table
+		case *TidScan:
 			return x.Table
 		default:
 			return scannedTable(n)

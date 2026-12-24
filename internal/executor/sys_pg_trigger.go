@@ -189,7 +189,7 @@ func missingTriggerFunction(t *catalog.Trigger) error {
 }
 
 // removeTriggers takes the triggers for which gone holds from tbl and from
-// pg_trigger.
+// pg_trigger, with their copies on the partitions.
 func removeTriggers(ctx *Context, tbl *catalog.Table, gone func(*catalog.Trigger) bool) error {
 	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
 	keep := func(list []catalog.Trigger) []catalog.Trigger {
@@ -199,18 +199,24 @@ func removeTriggers(ctx *Context, tbl *catalog.Table, gone func(*catalog.Trigger
 	if len(triggers) == len(was) && len(internal) == len(wasInternal) {
 		return nil
 	}
-	recordCatalogUndo(ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
-	tbl.Triggers, tbl.InternalTriggers = triggers, internal
+	changeTable(ctx, tbl, func() { tbl.Triggers, tbl.InternalTriggers = triggers, internal })
 	var dropped []dependObject
+	originals := map[uint32]bool{}
 	for _, t := range slices.Concat(was, wasInternal) {
 		if gone(&t) {
 			dropped = append(dropped, dependObject{class: pgTriggerRelOID, oid: t.OID})
+			originals[t.OID] = t.ForEachRow
 		}
 	}
 	if err := dropDependRows(ctx, dropped...); err != nil {
 		return err
 	}
-	return replaceTriggerRows(ctx, tbl)
+	if err := replaceTriggerRows(ctx, tbl); err != nil {
+		return err
+	}
+	return eachPartition(ctx, tbl, func(part *catalog.Table) error {
+		return removeTriggers(ctx, part, func(t *catalog.Trigger) bool { return t.ParentOID != 0 && originals[t.ParentOID] })
+	})
 }
 
 // removeInternalTriggers drops the kept rows of dropped constraints, which are
@@ -250,7 +256,7 @@ func (d *foreignDDL) triggersOfFunction(oid uint32) (out []*dropObject) {
 	for _, tbl := range d.im.TablesWithTriggers(d.dbOid) {
 		for i := range tbl.Triggers {
 			t := tbl.Triggers[i]
-			if r := lookupTriggerRoutine(d.ctx, &t); r == nil || r.OID != oid {
+			if r := lookupTriggerRoutine(d.ctx, &t); r == nil || r.OID != oid || t.ParentOID != 0 { // a copy goes with its original
 				continue
 			}
 			out = append(out, d.dropTriggerObject(tbl, t))

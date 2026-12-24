@@ -38,6 +38,7 @@ func TestPort_PostgresFdwEvalPlanQual(t *testing.T) {
 		"postgres/contrib/postgres_fdw/specs/eval_plan_qual.spec",
 		"internal/testport/testdata/isolation/specs/postgres_fdw_recheck.spec",
 		"internal/testport/testdata/isolation/specs/postgres_fdw_locked_partitions.spec",
+		"internal/testport/testdata/isolation/specs/postgres_fdw_tree_change.spec",
 	} {
 		t.Run(strings.TrimSuffix(filepath.Base(spec), ".spec"), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)

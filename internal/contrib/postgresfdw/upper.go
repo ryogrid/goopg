@@ -272,7 +272,7 @@ func (p *relPrivate) groupingCosts(c *optimizer.FdwRelContext, ps *optimizer.Pla
 		rows = clampRowEst(p.retrievedRows * p.localCondsSel)
 	}
 	c.Rel.Rows = rows
-	p.relStartup = in.relStartup + (u.TransCost+ps.CPUOperatorCost*float64(len(u.GroupBy)))*inputRows
+	p.relStartup = in.relStartup + (u.TransCost+ps.CPUOperatorCost*float64(u.NumGroupKeys()))*inputRows
 	run := in.relTotal - in.relStartup + u.InputCost*inputRows
 	run += (u.FinalCost + ps.CPUTupleCost) * numGroups
 	_, remote := c.QualCost(p.remoteHaving)

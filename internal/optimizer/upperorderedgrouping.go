@@ -87,7 +87,7 @@ func groupingEmissionPathkeys(aggNode *Aggregate, cand *Path) []PathKey {
 		return nil
 	}
 	if cand.AggStrategy != AggStrategySorted || spec.GroupingSets != nil ||
-		len(spec.GroupExprs) == 0 || spec.Mode != AggModeSimple ||
+		len(spec.GroupExprs) == 0 || spec.Mode != AggModeSimple && !spec.PartialEmit ||
 		spec.GroupKeyOrder != nil {
 		traceGroupDecline("strategy-or-mode", cand)
 		return nil
@@ -123,12 +123,15 @@ func groupingEmissionPathkeys(aggNode *Aggregate, cand *Path) []PathKey {
 		return nil
 	}
 	switch cand.Children[0].Kind {
-	case PathSort, PathGatherMerge, PathIncrementalSort, PathPrebuilt:
+	case PathSort, PathGatherMerge, PathIncrementalSort, PathPrebuilt, PathPartitionwiseAppend:
 	default:
 		traceGroupDecline("no-sort-or-gathermerge-child", cand)
 		return nil
 	}
 	childPK := cand.Children[0].Pathkeys
+	if spec.Mode == AggModeFinal {
+		childPK = cand.Pathkeys // the child has the columns of partial groups
+	}
 	groups := spec.GroupExprs
 	// M0145-0008d: the input is sorted in the processed group clause's order
 	// (groupKeysSortKeys), so the j-th child sort key is the group key at
@@ -251,10 +254,14 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 	// It may be a chain of positional-identity `*Project`s (a rename) and
 	// `*Filter`s (the HAVING quals) over it. A window stage, a min-max wrap,
 	// a ProjectSet re-wrap or a non-identity projection still declines.
-	wrapped := node != agg.node
+	chain := node
+	if agg.appended != nil && node == agg.appended {
+		chain = agg.serial
+	}
+	wrapped := chain != agg.node
 	var havingQuals []Expr
 	if wrapped {
-		qs, ok := seeThroughChainTo(node, agg.node)
+		qs, ok := seeThroughChainTo(chain, agg.node)
 		if !ok {
 			return decline("gate-precondition")
 		}
@@ -269,6 +276,12 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 		switch p.Kind {
 		case PathFinalizeAgg:
 			return decline("parallel-finalize-agg-present")
+		case PathPartitionwiseAppend:
+			// It has the filter of HAVING, but no projection above it.
+			if len(p.Rel.baseLeaf.Output()) != len(agg.node.Output()) || !onlyFiltersAbove(chain) {
+				continue
+			}
+			cands = append(cands, p)
 		case PathAgg:
 			cands = append(cands, p)
 		}
@@ -292,6 +305,9 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 	// So decline, and let the normal ordered arm sort over `agg.node` itself,
 	// which carries the passthrough.
 	for _, c := range cands {
+		if c.Kind == PathPartitionwiseAppend {
+			continue
+		}
 		if c.Agg == nil || len(c.Agg.Passthrough) != len(agg.node.Passthrough) ||
 			len(c.Agg.Output()) != len(agg.node.Output()) {
 			return decline("agg-surface-grew-after-snapshot")
@@ -300,7 +316,11 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 	translated := make([][]PathKey, len(cands))
 	anyTranslated := false
 	for i, c := range cands {
-		translated[i] = groupingEmissionPathkeys(agg.node, c)
+		if c.Kind == PathPartitionwiseAppend {
+			translated[i] = c.mergeKeys
+		} else {
+			translated[i] = groupingEmissionPathkeys(agg.node, c)
+		}
 		if translated[i] != nil {
 			anyTranslated = true
 		}
@@ -378,7 +398,9 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 		// call shape blindly.
 		offer := *c
 		offer.Pathkeys = translated[i]
-		applyHavingQualsToOffer(&offer, havingQuals, agg.node, cp)
+		if c.Kind != PathPartitionwiseAppend {
+			applyHavingQualsToOffer(&offer, havingQuals, agg.node, cp)
+		}
 		addOrderedPaths(ordered, &offer, node, sortKeys, cp, limitTuples)
 	}
 	// M0140-0006b-2: the upper-rel Gather reader (same funnel as
@@ -393,10 +415,16 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 	}
 	built, _ := createPlanNode(best)
 	switch b := built.(type) {
+	case *SetOp:
+		return built, true
 	case *Sort:
 		// Winners from `addOrderedPaths` are Sort-over-candidate or
 		// the candidate itself — descend exactly one level. Deeper
 		// shapes cannot arise here; anything else restores.
+		if _, ok := b.Child.(*SetOp); ok {
+			b.pos = stmtPos
+			return built, true
+		}
 		ba, ok := b.Child.(*Aggregate)
 		if !ok {
 			return restore("sort-child-not-aggregate")
@@ -416,6 +444,10 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 		// descend-one-level rule as the *Sort case above
 		// (`createIncrementalSortPlan` wraps exactly one child, built from
 		// the `PathAgg` candidate `addIncrementalSortPaths` offered).
+		if _, ok := b.Child.(*SetOp); ok {
+			b.pos = stmtPos
+			return built, true
+		}
 		ba, ok := b.Child.(*Aggregate)
 		if !ok {
 			return restore("incrementalsort-child-not-aggregate")
@@ -451,15 +483,26 @@ func electOrderedGrouping(u *upperRels, agg *aggregateSurface, node Node, keys [
 		// columns on either side of it.
 		switch b := built.(type) {
 		case *Sort:
-			b.Child = node
+			b.Child = chain
 		case *IncrementalSort:
-			b.Child = node
+			b.Child = chain
 		default:
-			return node, true
+			return chain, true
 		}
 		return built, true
 	}
 	return built, true
+}
+
+func onlyFiltersAbove(n Node) bool {
+	for {
+		f, ok := n.(*Filter)
+		if !ok {
+			_, ok = n.(*Aggregate)
+			return ok
+		}
+		n = f.Child
+	}
 }
 
 // seeThroughChainTo reports whether `top` reaches `target` through nodes the

@@ -1144,6 +1144,9 @@ func exprHasSRF(e parser.Expr, cat catalog.Catalog) bool {
 	return exprHasCall(e, func(fc *parser.FuncCall) bool { return isSRFCall(fc, cat) })
 }
 
+// IsSRFCall reports whether fc itself returns a set.
+func IsSRFCall(fc *parser.FuncCall, cat catalog.Catalog) bool { return isSRFCall(fc, cat) }
+
 func isSRFCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	if builtinSRFNames[strings.ToLower(fc.Name.Name)] {
 		return true

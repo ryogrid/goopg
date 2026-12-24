@@ -229,7 +229,7 @@ func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) error {
 			p.rel.AttrsUsed[ctidAttNo] = true
 		}
 	}
-	if c.Scan.NeedCtid && !c.Scan.CtidColumn {
+	if (c.Scan.NeedCtid || c.Scan.MarkCtid) && !c.Scan.CtidColumn {
 		p.rel.AttrsUsed[ctidAttNo] = true
 	}
 	return nil

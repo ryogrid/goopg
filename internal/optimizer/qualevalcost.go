@@ -100,7 +100,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				return true
 			}
 			length := len(n.List)
-			if length == 0 || length == 1 && n.Quantified && !n.SplicedArray && arrayOfUnknownLength(n.List[0]) {
+			if length == 0 || runtimeArrayOperand(n) {
 				length = defaultArrayLength
 			}
 			if length >= minArraySizeForHashedSAOP && allConstExprs(n.List) {
@@ -422,6 +422,9 @@ func inSubPlanHashed(x *InExpr) bool {
 // the further arrays merged into it as column quals (M0148-0001c3a4 (i)).
 func saopDescents(c indexPathClause) float64 {
 	n := math.Max(float64(len(c.saop)), 1)
+	if SAOPArrayKey(c.saop) {
+		n = defaultArrayLength
+	}
 	for _, q := range c.saopColQuals {
 		if l := float64(len(q.array)); l > 1 {
 			n *= l

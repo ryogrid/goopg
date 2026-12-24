@@ -511,8 +511,10 @@ func (o *joinOp) Open(ctx *Context) error {
 			// Materialize's lazy fill exists for (07 §4). No ctid capture —
 			// the array path never captured one here either.
 			return o.openNestedLoop(ctx, false)
+		case optimizer.JoinAlgoMerge:
+			return o.openMergeJoin(ctx)
 		default:
-			return fmt.Errorf("internal error: semi/anti join requires hash or nested-loop algorithm, got %d", o.plan.Algo)
+			return fmt.Errorf("internal error: semi/anti join with the algorithm %d", o.plan.Algo)
 		}
 	}
 	if o.plan.Algo == optimizer.JoinAlgoHash {

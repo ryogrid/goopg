@@ -133,6 +133,7 @@ type VacuumStmt struct {
 	NoIndexCleanup      bool
 	ForceIndexCleanup   bool
 	NoTruncate          bool
+	ForceTruncate       bool
 	NoProcessMain       bool
 	NoProcessToast      bool
 	SkipDatabaseStats   bool
@@ -368,6 +369,7 @@ const (
 // M0096-0012.
 type CreateTriggerStmt struct {
 	pos        int
+	Replace    bool // OR REPLACE
 	Name       string
 	Table      ObjectName
 	Timing     TriggerTiming
@@ -439,6 +441,17 @@ type DropRuleStmt struct {
 
 func (s *DropRuleStmt) Pos() int  { return s.pos }
 func (s *DropRuleStmt) stmtNode() {}
+
+// AlterTriggerRenameStmt is ALTER TRIGGER Name ON Table RENAME TO NewName.
+type AlterTriggerRenameStmt struct {
+	pos     int
+	Name    string
+	Table   ObjectName
+	NewName string
+}
+
+func (s *AlterTriggerRenameStmt) Pos() int  { return s.pos }
+func (s *AlterTriggerRenameStmt) stmtNode() {}
 
 // AlterRuleRenameStmt — `ALTER RULE name ON table RENAME TO newname`. This is
 // the only ALTER RULE form in PG's grammar (gram.y AlterRuleStmt). Mirrors
@@ -4246,6 +4259,7 @@ type CopyStmt struct {
 	Endpoint   CopyEndpoint
 	Filename   string // filename or program command, when applicable
 	Options    []CopyOption
+	Where      Expr // of COPY FROM
 }
 
 func (s *CopyStmt) Pos() int  { return s.pos }

@@ -278,7 +278,7 @@ type Config struct {
 	RecoveredPrepared []initdb.RecoveredPrepared
 
 	// AutovacuumLauncher, when set, is started as a background
-	// goroutine during Run. nil disables autovacuum.
+	// goroutine during Run. It follows the setting autovacuum itself.
 	AutovacuumLauncher *autovacuum.Launcher
 
 	// WalSummarizer, when set, runs the WAL summarizer while summarize_wal
@@ -763,7 +763,7 @@ func (s *Server) Run(ctx context.Context) error {
 		defer s.cfg.WalSummarizer.Stop()
 	}
 	if s.cfg.AutovacuumLauncher != nil {
-		s.cfg.AutovacuumLauncher.SetLogger(s.cfg.Logger)
+		s.wireAutovacuum(s.cfg.AutovacuumLauncher)
 		go func() {
 			if err := s.cfg.AutovacuumLauncher.Run(runCtx); err != nil &&
 				!errors.Is(err, context.Canceled) {
@@ -2284,13 +2284,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// pgstat_shutdown_hook: the backend's pending statistics are flushed at
 	// exit. Registered early so it runs after the teardown defers below (the
 	// open-transaction rollback folds its staged counts first). M0149-0032e.
-	defer func() {
-		var dbOid uint32
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
-			dbOid = im.DatabaseOid(connTx.DBName)
-		}
-		executor.FlushSessionStats(sess.UniqueID(), dbOid)
-	}()
+	var dbOid uint32
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
+		dbOid = im.DatabaseOid(connTx.DBName)
+	}
+	stats := executor.NewStatsReporter(sess.UniqueID(), dbOid)
+	defer stats.Close()
 	// Map this connection's transaction-scoped lock identity to its backend PID
 	// so transaction-scoped relation locks (LOCK TABLE / DDL / scan-read ACCESS
 	// SHARE) held on the executor's tableLockMgr surface in pg_locks with a PID
@@ -2349,6 +2348,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
 	}
+	ready := true
 	for {
 		if ctx.Err() != nil {
 			if s.immediateStopping.Load() {
@@ -2358,7 +2358,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			return
 		}
+		idle := ready && copyIn == nil && !connTx.InExplicit()
+		if idle {
+			stats.Idle()
+		}
 		f, err := r.ReadFrame()
+		if idle {
+			stats.Busy()
+		}
+		ready = f.Type == libpq.MsgQuery || f.Type == libpq.MsgSync
 		if err != nil {
 			if errors.Is(err, libpq.ErrFrameTooLarge) {
 				// The oversized payload was already drained by ReadFrame so the

@@ -22,19 +22,12 @@ var fdwPartitionDiffers = differs(map[string][]string{
 		"\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
 		"\\copy tr FROM STDIN | 2\tcopy",
 	},
-	"other tables are read once for each foreign member, and once for the local ones": {
-		`UPDATE bar SET f2 = f2 + 100 WHERE f1 IN (SELECT f1 FROM foo)`,
-		`UPDATE bar SET f2 = f2 + 100 FROM (SELECT f1 FROM foo UNION ALL SELECT f1 + 3 FROM foo) ss WHERE bar.f1 = ss.f1`,
+	"the columns added to identify rows do not count in the width of a table without statistics, so the join has its sides exchanged": {
 		`UPDATE parent SET b = parent.b || remt2.b FROM remt2 WHERE parent.a = remt2.a RETURNING *`,
-		`DELETE FROM parent USING remt2 WHERE parent.a = remt2.a RETURNING parent`,
 	},
-	"a local table keeps its rows in another order": {
-		`UPDATE bar SET f2 = f2 + 100 RETURNING *`, `UPDATE bar SET f2 = f2 + 100 RETURNING tableoid::regclass, *`,
-	},
-	"this trigger does not fire, for local children too": {`UPDATE bar SET f2 = f2 + 1`},
-	"EXPLAIN has other properties, for local tables too, and no counts for the append and the local members": {
+	"a trigger with transition tables is refused when it should fire (P14-17)": {`UPDATE bar SET f2 = f2 + 1`, `UPDATE tt SET b = b + 1 WHERE b = 0`},
+	"EXPLAIN has other properties, for local tables too": {
 		`EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1`,
-		`EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET b = b || 'y'`,
 	},
 })
 
@@ -81,7 +74,7 @@ func TestPostgresFdwPartition(t *testing.T) {
 
 // withoutScanOrder leaves out of a reply when cursors are opened, read and
 // closed, and statements deallocated: an append here ends one scan before the
-// next, and the foreign members of a target are read before the first change.
+// next.
 // ORDER BY is not pushed into an append.
 func withoutScanOrder(reply string) string {
 	var first, rest []string

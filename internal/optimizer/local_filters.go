@@ -114,6 +114,11 @@ func partitionConjunctsForJoinPlanningScoped(
 			continue
 		}
 		bidx := tableForCol(c, spans)
+		if bidx < 0 && len(spans) == 1 && readsOwnCtid(c) {
+			if rs, ok := relidsOfExpr(c, spans); ok && rs == 0 {
+				bidx = 0 // ctid is a column of the one relation
+			}
+		}
 		if bidx < 0 {
 			// Multi-binding (or ColumnRef-out-of-range — rare but
 			// possible during error recovery). Treat as join-side.
@@ -127,6 +132,17 @@ func partitionConjunctsForJoinPlanningScoped(
 		locals.byBinding[b] = equivalenceClausesLast(cs, places)
 	}
 	return joinConjuncts, locals
+}
+
+// readsOwnCtid reports an expression with the ctid of the row scanned.
+func readsOwnCtid(e Expr) bool {
+	reads := false
+	walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
+		_, isCtid := x.(*CTIDExpr)
+		reads = reads || isCtid
+		return !reads
+	}})
+	return reads
 }
 
 // leafBit is the set of one leaf, empty for an index below 0.

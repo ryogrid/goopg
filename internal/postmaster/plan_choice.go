@@ -121,14 +121,13 @@ func (c *planChoice) counts() (generic, custom int64) {
 	return c.numPlans, c.numCustom
 }
 
-// parsed parses the statement once; planning leaves the tree as it is, except where a
-// cursor's position is put into it.
+// parsed parses the statement once; planning leaves the tree as it is.
 func (c *planChoice) parsed(query string) ([]parser.Stmt, bool, error) {
 	if c != nil && c.stmt != nil {
 		return []parser.Stmt{c.stmt}, false, nil
 	}
 	stmts, move, err := parseWithMove(query)
-	if c != nil && err == nil && len(stmts) == 1 && analyzableStmt(stmts[0]) == stmts[0] && !isCurrentOfDML(stmts[0]) {
+	if c != nil && err == nil && len(stmts) == 1 && analyzableStmt(stmts[0]) == stmts[0] {
 		c.stmt = stmts[0]
 	}
 	return stmts, move, err

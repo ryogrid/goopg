@@ -437,7 +437,7 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 			// multi-descent probe skips it (ScalarArrayOp semantics), so it
 			// does not stop the list from being an index qual — PG keeps
 			// `col = ANY ('{7,NULL}')` as the Index Cond (M0146-0060).
-			if _, isNull := e.(*NullConst); isNull {
+			if _, isNull := e.(*NullConst); isNull || SAOPArrayKey(list) {
 				continue
 			}
 			if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
@@ -1196,6 +1196,9 @@ func outerParamKeyType(e Expr) (catalog.Type, bool) {
 func indexKeyEqSelectivity(stats *catalog.ColumnStats, key Expr, rawRows float64, typeName string) float64 {
 	_, isOuter := outerParamKeyType(key)
 	if _, isParam := key.(*ParamRef); isOuter || isParam {
+		return varEqNonConstSelectivity(stats, rawRows)
+	}
+	if _, isParam := key.(*ParamRef); isParam {
 		return varEqNonConstSelectivity(stats, rawRows)
 	}
 	return eqSelectivityForColumn(stats, key, rawRows, typeName)

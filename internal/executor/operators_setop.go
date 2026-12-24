@@ -505,10 +505,7 @@ func (o *setOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
 	} else {
 		active = o.right
 	}
-	if src, err := findScanLeaf(active); err == nil && src != nil {
-		return src.currentTID()
-	}
-	return storage.RelFileNode{}, storage.ItemPointer{}, false
+	return memberTID(active)
 }
 
 // nextSorted is nodeSetOp.c's sorted mode for INTERSECT / EXCEPT: both inputs

@@ -442,19 +442,9 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	if uniq != uniqueSideNone {
 		jt = parser.JoinInner
 	}
-	// M0142-0008a-3(iii): SEMI/ANTI remain MERGE-declined — goopg's merge-join
-	// executor (join_merge_stream.go) has no early-exit/dedup handling for
-	// Semi/Anti (grep-confirmed zero references), so a merge path built for
-	// either would multiply rows exactly the way this file used to warn ALL
-	// keyed operators would. HASH is no longer declined: the design doc's §5
-	// trace-through (docs/design/0100-0149/m0142-0008a-1-semi-anti-sji-design.md)
-	// confirms `createHashJoinPlan`/`planJoinTypeFor` lower Semi/Anti on the
-	// same footing as INNER/LEFT, the executor's hash-join operator
-	// (`join_batch.go:340,363`) already implements Semi/Anti semantics, and
-	// `hashJoinFinalCostInputFor` fails closed for non-INNER (skips one
-	// PG-specific refinement, never wrong). See jointypeForDirection's
-	// contract note above.
-	mergeDeclined := jt == parser.JoinSemi || jt == parser.JoinAnti
+	// PostgreSQL never plans NOT IN as an anti join; its NULL semantics are in the
+	// hash join and the nested loop only.
+	mergeDeclined := jt == parser.JoinAnti && sjinfo != nil && sjinfo.NullAware
 	// M0146-0224: the unique-inner and semi/anti factor tests read the join
 	// quals only; the pushed-down restrictions stay in `clauses` for the
 	// producers to price.
@@ -549,13 +539,6 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		// order arms are offered in IS the tie-break, and a tie between a merge
 		// and a hash path must resolve the way PG resolves it.
 		//
-		// C-03b: the keyed arms are split into two independently-gated
-		// groups. MERGE (both arms + its partial twin) stays gated on
-		// mergeDeclined — untraced for SEMI/ANTI, see above. HASH (the
-		// serial arm and its partial twin) is now unconditional: M0142-0008a-3(iii)
-		// lifted its SEMI/ANTI decline once the design doc's §5 trace-through
-		// confirmed the lowering/execution path is generic (see mergeDeclined's
-		// comment above for the citation).
 		// M0146-0207: a SubPlan key is a hash clause only; the merge arms
 		// evaluate it with the residual.
 		mkeys, mres := mergeableKeys(keys, residual)

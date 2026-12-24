@@ -1054,7 +1054,7 @@ func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *mis
 			if perr != nil {
 				return nil, false
 			}
-			if !schemaOnly && planCacheIsCacheable(node) && !isCurrentOfDML(stmts[0]) {
+			if !schemaOnly && planCacheIsCacheable(node) {
 				s.pc.put(planCacheKey(query, connDBOid, cacheFP), cachedPlan{node: node, epoch: lockEpoch,
 					forAll: valuesDoNotMatter(stmts[0], query, planCat)})
 			}

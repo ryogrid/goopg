@@ -2,20 +2,19 @@ package autovacuum
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // TestLauncherStartStop verifies the launcher runs and stops cleanly.
 func TestLauncherStartStop(t *testing.T) {
 	cat := catalog.NewInMemory()
 	l := NewLauncher(nil, nil, cat)
-	l.NapInterval = 10 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -26,115 +25,131 @@ func TestLauncherStartStop(t *testing.T) {
 	}
 }
 
-// TestNeedsVacuumRespectsAutovacuumEnabledReloption verifies that
-// WITH (autovacuum_enabled=false) suppresses both vacuum and analyze,
-// mirroring PostgreSQL's relation_needs_vacanalyze (autovacuum.c).
-func TestNeedsVacuumRespectsAutovacuumEnabledReloption(t *testing.T) {
+func databases(t *testing.T, names ...string) (*catalog.InMemory, []uint32) {
+	t.Helper()
 	cat := catalog.NewInMemory()
-	l := NewLauncher(nil, nil, cat)
-
-	tbl := &catalog.Table{
-		OID: 202, Schema: "public",
-		Name:   "t",
-		Stats:  &catalog.TableStats{RowCount: 100},
+	oids := []uint32{5}
+	for _, n := range names {
+		oid, err := cat.CreateDatabase(n, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oids = append(oids, oid)
 	}
-
-	// Formula-based triggers: RowCount alone no longer fires; the dead-tuple
-	// counter must cross threshold + scale_factor·reltuples (50+0.2·100=70).
-	executor.BumpTriggersForTest(tbl.OID, 100, 0, 0)
-	if !l.needsVacuum(tbl) {
-		t.Fatalf("needsVacuum: expected true with dead=100 > 50+0.2*100")
+	for _, oid := range oids {
+		executor.FlushSessionStats(1, oid)
 	}
-	if l.needsAnalyze(tbl) {
-		t.Fatalf("needsAnalyze: expected false with mod=0 <= 50+0.1*100")
-	}
-	executor.ResetVacuumTriggers(tbl.OID)
-	executor.BumpTriggersForTest(tbl.OID, 0, 0, 200)
-	if !l.needsAnalyze(tbl) {
-		t.Fatalf("needsAnalyze: expected true with mod=200 > 50+0.1*100")
-	}
-	executor.ResetAnalyzeTriggers(tbl.OID)
-
-	tbl.AutovacuumEnabledSet = true
-	tbl.AutovacuumEnabled = false
-	executor.BumpTriggersForTest(tbl.OID, 500, 0, 500)
-	defer executor.ResetVacuumTriggers(tbl.OID)
-	defer executor.ResetAnalyzeTriggers(tbl.OID)
-	// needsVacuum is now purely NUMERIC (parity bundle F4): the
-	// autovacuum_enabled=off bypass lives in the tick() caller, matching
-	// autovacuum.c where relation_needs_vacanalyze computes thresholds and
-	// the "ignore if at risk" override happens around it.
-	if !l.needsVacuum(tbl) {
-		t.Fatalf("needsVacuum: expected true with dead=500 > 70 regardless of reloption")
-	}
-
-	tbl.AutovacuumEnabled = true
-	if !l.needsVacuum(tbl) {
-		t.Fatalf("needsVacuum: expected true when autovacuum_enabled=true")
-	}
+	return cat, oids
 }
 
-// TestNeedsVacuumAntiWraparoundOverridesDisabledReloption verifies that
-// anti-wraparound forcing still fires even when autovacuum_enabled=false,
-// matching autovacuum.c's "ignore [the disable] if at risk" comment.
-func TestNeedsVacuumAntiWraparoundOverridesDisabledReloption(t *testing.T) {
-	cat := catalog.NewInMemory()
-	txnMgr := transam.NewManager()
-	l := NewLauncher(nil, txnMgr, cat)
-
-	txnMgr.SetNextXID(autovacuumFreezeMaxAge + 1_000)
-
-	tbl := &catalog.Table{
-		Schema:               "public",
-		Name:                 "t",
-		Stats:                &catalog.TableStats{RowCount: 100},
-		RelFrozenXID:         3,
-		AutovacuumEnabledSet: true,
-		AutovacuumEnabled:    false,
+func order(l *Launcher) (oids []uint32) {
+	for _, t := range l.list {
+		oids = append(oids, t.oid)
 	}
-
-	if !l.needsVacuum(tbl) {
-		t.Fatalf("needsVacuum: expected true (anti-wraparound) even with autovacuum_enabled=false")
-	}
+	return oids
 }
 
-// TestLoadTablesPeelsWrappedCatalog verifies that loadTables reaches the
-// underlying *catalog.InMemory even when the launcher holds a wrapper catalog
-// (e.g. *catalog.SearchPathCatalog). A bare `l.Cat.(*catalog.InMemory)`
-// assertion silently fails on such a wrapper and no-ops autovacuum entirely;
-// loadTables now peels the Unwrap() chain, so a table created in the base
-// catalog is still discovered through the wrapper.
-func TestLoadTablesPeelsWrappedCatalog(t *testing.T) {
-	base := catalog.NewInMemory()
-	name := parser.ObjectName{Schema: "public", Name: "widgets"}
-	cols := []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}
-	if _, err := base.CreateTable(name, cols); err != nil {
-		t.Fatalf("CreateTable: %v", err)
-	}
-
-	// Sanity: a launcher over the bare InMemory sees the table.
-	if got := NewLauncher(nil, nil, base).loadTables(); len(got) != 1 {
-		t.Fatalf("loadTables(InMemory) = %d tables, want 1", len(got))
-	}
-
-	// The real regression: a launcher over a SearchPathCatalog wrapper must
-	// peel to the InMemory and still see the table (previously returned nil).
-	wrapped := catalog.WithSearchPath(base, func() []string { return []string{"public"} })
-	got := NewLauncher(nil, nil, wrapped).loadTables()
-	if len(got) != 1 || got[0].Name != "widgets" {
-		t.Fatalf("loadTables(SearchPathCatalog) = %v, want the one wrapped table", got)
-	}
-}
-
-func TestLoadTablesSkipsForeignTables(t *testing.T) {
-	base := catalog.NewInMemory()
-	cols := []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}
-	tbl, err := base.CreateTable(parser.ObjectName{Schema: "public", Name: "ft"}, cols)
+// Every database that somebody has used gets its turn within
+// autovacuum_naptime, also through a catalog that wraps another.
+func TestDatabasesTakeTurns(t *testing.T) {
+	cat, oids := databases(t, "av1", "av2")
+	unused, err := cat.CreateDatabase("av_unused", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl.ForeignServerName = "s"
-	if got := NewLauncher(nil, nil, base).loadTables(); len(got) != 0 {
-		t.Fatalf("%d tables", len(got))
+	reg := misc.BuildDefaultRegistry()
+	l := NewLauncher(nil, nil, catalog.WithSearchPath(cat, func() []string { return []string{"public"} }))
+	l.GUCs = reg
+	l.rebuild(0)
+	if want := []uint32{oids[2], oids[1], oids[0]}; !slices.Equal(order(l), want) {
+		t.Fatalf("list %v, want %v (not %d)", order(l), want, unused)
+	}
+	step := l.list[1].next.Sub(l.list[2].next)
+	if step != 20*time.Second {
+		t.Errorf("%v between two databases, want a third of a minute", step)
+	}
+	if s := l.sleepTime(); s < 19*time.Second || s > 20*time.Second {
+		t.Errorf("sleeps for %v", s)
+	}
+
+	// It is the turn of the last one, and then of the one before it.
+	var got []uint32
+	for range 4 {
+		last := &l.list[len(l.list)-1]
+		last.next = time.Now().Add(-time.Second)
+		want := last.oid
+		l.tick(context.Background())
+		l.wg.Wait()
+		if l.list[0].oid != want {
+			t.Errorf("%d is not at the head of %v", want, order(l))
+		}
+		got = append(got, l.list[0].oid)
+	}
+	if want := []uint32{oids[0], oids[1], oids[2], oids[0]}; !slices.Equal(got, want) {
+		t.Errorf("workers in %v, want %v", got, want)
+	}
+
+	// A dropped database leaves the list.
+	if err := cat.DropDatabase("av1"); err != nil {
+		t.Fatal(err)
+	}
+	l.rebuild(0)
+	if slices.Contains(order(l), oids[1]) {
+		t.Errorf("%v still has %d", order(l), oids[1])
+	}
+}
+
+// With autovacuum off no database gets a worker.
+func TestAutovacuumOff(t *testing.T) {
+	cat, _ := databases(t, "av3")
+	reg := misc.BuildDefaultRegistry()
+	l := NewLauncher(nil, nil, cat)
+	l.GUCs = reg
+	l.rebuild(0)
+	if _, ok := l.choose(time.Now().Add(time.Hour)); !ok {
+		t.Error("nothing to do with autovacuum on")
+	}
+	for _, name := range []string{"autovacuum", "track_counts"} {
+		if err := reg.Set(name, "off", misc.SourceConfigFile); err != nil {
+			t.Fatal(err)
+		}
+		if db, ok := l.choose(time.Now().Add(time.Hour)); ok {
+			t.Errorf("%s off: %v", name, db)
+		}
+		if err := reg.Set(name, "on", misc.SourceConfigFile); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Two workers do not take the same table; the cost limit is shared by those that
+// work with the general settings.
+func TestWorkersClaimTables(t *testing.T) {
+	l := NewLauncher(nil, nil, catalog.NewInMemory())
+	a, b, c := &worker{db: 5, balance: true}, &worker{db: 5, balance: true}, &worker{db: 6, balance: true}
+	l.workers = map[*worker]bool{a: true, b: true, c: true}
+	release, ok := l.claim(a, 100, false)
+	if !ok {
+		t.Fatal("a free table")
+	}
+	if _, ok := l.claim(b, 100, false); ok {
+		t.Error("a table that another worker has")
+	}
+	if _, ok := l.claim(c, 100, false); !ok {
+		t.Error("the table with this OID in another database")
+	}
+	release()
+	if _, ok := l.claim(b, 100, false); !ok {
+		t.Error("a table that was released")
+	}
+	if _, ok := l.claim(a, 1262, true); !ok {
+		t.Fatal("a shared table")
+	}
+	if _, ok := l.claim(c, 1262, true); ok {
+		t.Error("a shared table that a worker of another database has")
+	}
+	b.balance = false
+	if n := l.sharing(); n != 2 {
+		t.Errorf("%d workers share the limit", n)
 	}
 }
