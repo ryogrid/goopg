@@ -349,7 +349,9 @@ func isEquivalenceClause(c Expr) bool {
 }
 
 // isECConstant is em_is_const: a constant, or the Param of an InitPlan.
-func isECConstant(e Expr) bool { return isEquivalenceConst(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e) }
+func isECConstant(e Expr) bool {
+	return isEquivalenceConst(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e) || typedLiteralText(e) != nil
+}
 
 // isInitPlanValue reports a scalar subquery that reads no outer row.
 func isInitPlanValue(e Expr) bool {

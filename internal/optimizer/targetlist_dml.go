@@ -247,14 +247,14 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 		marks, identity := lock.RowMarkOutputs()
 		add := func(columns []RelOutput) {
 			for _, c := range columns {
-				list = addEntries(list, OutputEntry{Column: c})
+				list = addEntries(list, markEntry(c))
 			}
 		}
 		add(marks)
 		list = addEntries(list, w.othersIn(out, r)...)
 		add(identity)
 		w.addedLate(identity)
-		w.members, w.tree = lock.members, r.tree
+		w.members, w.roots, w.tree = lock.members, foreignRoots(r.rows, lock.members), r.tree
 		if proj, _ := r.tree.Result(r.rows); proj != nil {
 			w.level.lists[proj] = list
 			list = w.inputsOf(list, home)

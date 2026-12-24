@@ -40,28 +40,13 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 	"tableoid and ctid of the target are those of the row; the original returns 0 and an invalid ctid from a join": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
-		`\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'`,
 		`DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'`,
 	},
 	"the columns of a row are fetched, not the row": {
-		`\plan UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
-		`UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
-		`\plan UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls`,
-		`UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls`,
-		`\plan UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1`,
-		`UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1`,
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
-		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
-		`DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL`,
-	},
-	"a function is not evaluated while planning": {
-		`\plan UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
-		`UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x`,
 	},
 	"another plan or way to write it, of local tables too": {
-		`\plan UPDATE t1 SET b = o.b || o.id FROM t1 o WHERE t1.id = o.id + 1`,
-		`\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL`,
 		`\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1`,
 		`\plan DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,
 		`DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,

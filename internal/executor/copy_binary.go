@@ -314,12 +314,12 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		s := d.StringValue()
 		if !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		raw, ok := uuidBytesFromCanonical(normalizeUUIDStr(s))
 		if !ok {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "bool", "boolean":

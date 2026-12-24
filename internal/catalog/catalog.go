@@ -4165,6 +4165,8 @@ type RangeType struct {
 	OID                uint32 // pg_type.oid of the range type
 	ArrayOID           uint32 // pg_type.oid of the range's auto-generated `_name` array type
 	SubtypeName        string // subtype name as declared (e.g. "int4", "timestamp with time zone")
+	SubtypeOID         uint32 // pg_range.rngsubtype
+	Align              byte   // pg_type.typalign, 0 to take it from a built-in subtype
 	OpclassOID         uint32 // btree opclass OID for the subtype, explicit `subtype_opclass` or resolved default (pg_range.rngsubopc)
 	CollationOID       uint32 // collation OID for the subtype, explicit `collation` or the subtype's own typcollation; 0 (InvalidOid) if the subtype is not collatable (pg_range.rngcollation)
 	MultirangeOID      uint32 // pg_type.oid of the auto-generated multirange type
@@ -13052,10 +13054,9 @@ func (c *InMemory) registerSystemTables() {
 		out := make([][]string, 0, len(seedPgRangeRows)+len(rts))
 		out = append(out, seedPgRangeRows...)
 		for _, rt := range rts {
-			subtypeOID := TypeNameToOID(rt.SubtypeName)
 			out = append(out, []string{
 				strconv.FormatUint(uint64(rt.OID), 10),           // rngtypid
-				strconv.FormatUint(uint64(subtypeOID), 10),       // rngsubtype
+				strconv.FormatUint(uint64(rt.SubtypeOID), 10),    // rngsubtype
 				strconv.FormatUint(uint64(rt.MultirangeOID), 10), // rngmultitypid
 				strconv.FormatUint(uint64(rt.CollationOID), 10),  // rngcollation
 				strconv.FormatUint(uint64(rt.OpclassOID), 10),    // rngsubopc
@@ -24191,9 +24192,20 @@ func (c *InMemory) RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName
 	if rerr != nil {
 		return nil, rerr
 	}
-	oid := resolveDBOid(dbOid)
-	k := strings.ToLower(name)
-	mrName := strings.ToLower(explicitMultirangeName)
+	return c.RegisterRange(RangeType{Name: name, SubtypeName: subtypeName, SubtypeOID: subtypeOID, OpclassOID: opclassOID,
+		CollationOID: collationOID, MultirangeName: explicitMultirangeName, NamespaceOID: nsOID}, dbOid...), nil
+}
+
+// RangeCollationOID is the collation that a range type names.
+func (c *InMemory) RangeCollationOID(name string) (uint32, *RangeTypeOptionError) {
+	return c.resolveRangeCollation(OIDText, name)
+}
+
+// RegisterRange adds a range type whose subtype, operator class and collation are known.
+func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
+	oid, nsOID := resolveDBOid(dbOid), def.NamespaceOID
+	k := strings.ToLower(def.Name)
+	mrName := strings.ToLower(def.MultirangeName)
 	if mrName == "" {
 		mrName = deriveMultirangeTypeName(k)
 	}
@@ -24215,11 +24227,11 @@ func (c *InMemory) RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName
 		c.rangeTypes[key] = rt
 	}
 	rt.NamespaceOID = nsOID
-	rt.SubtypeName = subtypeName
-	rt.OpclassOID = opclassOID
-	rt.CollationOID = collationOID
+	rt.SubtypeName, rt.SubtypeOID, rt.Align = def.SubtypeName, def.SubtypeOID, def.Align
+	rt.OpclassOID = def.OpclassOID
+	rt.CollationOID = def.CollationOID
 	rt.MultirangeName = mrName
-	return rt, nil
+	return rt
 }
 
 // LookupRangeType finds a user-defined range type by name (case-insensitive),

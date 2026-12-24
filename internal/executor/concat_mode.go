@@ -355,7 +355,7 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 	for _, v := range []string{ls, rs} {
 		if !isArrayText(v) {
 			// array_in on an untyped literal that is not an array.
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", v),
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: \"%s\"", v),
 				Detail: `Array value must start with "{" or dimension information.`}
 		}
 	}

@@ -298,7 +298,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 						}
 					}
 					if !valid {
-						message = fmt.Sprintf("invalid input value for enum %s: %q", et.Name, v)
+						message = fmt.Sprintf("invalid input value for enum %s: \"%s\"", et.Name, v)
 						sqlCode = "22P02"
 					}
 				}

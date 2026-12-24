@@ -192,13 +192,21 @@ func TestExecHashKeyPlanBpcharFamily(t *testing.T) {
 		}
 	})
 
+	t.Run("the only pair is not checked again if the same key means equal", func(t *testing.T) {
+		for _, name := range []string{"float8", "float4", "interval", "oid"} {
+			j := mkJoin(tn(name), tn(name))
+			fillOneJoinHashKeys(j, nil)
+			if ek := j.ExecHashKeyPlan(); len(ek.Keys) != 1 || ek.Residual != nil {
+				t.Errorf("%s: %d keys, residual %v", name, len(ek.Keys), ek.Residual)
+			}
+		}
+	})
+
 	t.Run("declined pairs keep their per-match re-check", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			ltyp, rtyp catalog.Type
 		}{
-			{"float8", tn("float8"), tn("float8")},
-			{"float4", tn("float4"), tn("float4")},
 			// Cross-spelling identity decline: the rule requires the SAME
 			// whitelisted name on both sides (machine-int family excepted),
 			// so char-vs-character stays conservative — a missed

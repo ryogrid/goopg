@@ -486,6 +486,7 @@ func createWindowPlan(p *Path) (Node, outputLayout) {
 	if child == nil {
 		panic("createPlan: PathWindow over a child path that built no node")
 	}
+	unsorted := child
 	out := *p.Window
 	// R6 (plan-parity-fix-take2): stack the Sort PG's
 	// `create_one_window_path` (planner.c:4620) stacks, instead of leaving
@@ -521,6 +522,11 @@ func createWindowPlan(p *Path) (Node, outputLayout) {
 			child = &Sort{Child: child, Keys: keys}
 			out.Presorted = true
 		}
+	}
+	if srt, ok := child.(planCostSetter); ok && child != unsorted {
+		in := p.Children[0]
+		srt.setPlanCost(PlanCost{StartupCost: p.WindowInput.Startup, TotalCost: p.WindowInput.Total,
+			PlanRows: in.Rows, PlanWidth: TupleWidth(child.Output())})
 	}
 	out.Child = child
 	return &out, nil

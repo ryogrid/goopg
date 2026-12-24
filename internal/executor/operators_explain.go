@@ -563,7 +563,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanFiltered(p.Child, indent, rows, opts, attachedFilter, attachedFilterNode, reg)
+		walkPlanFiltered(p.Child, indent, rows, opts, reg.filterBelow(attachedFilter, p), attachedFilterNode, reg)
 		return
 	}
 	// Skip Filter wrappers and push their predicate down to be
@@ -591,6 +591,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// already scales through every inner wrapper below it.
 		if attachedFilter != nil {
 			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		walkPlanFiltered(f.Child, indent, rows, opts, next, nextNode, reg)
@@ -1121,9 +1124,18 @@ func synthAggCall(call *optimizer.AggregateCall) (optimizer.Expr, bool) {
 	}
 	args = append(args, call.ExtraArgs...)
 	if call.Distinct {
-		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true}, true
+		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true, Variadic: call.ExplicitArray}, true
 	}
-	return &optimizer.FuncCall{Name: call.Name, Args: args}, true
+	return &optimizer.FuncCall{Name: call.Name, Args: args, Variadic: call.ExplicitArray}, true
+}
+
+// isArrayExpr reports a VARIADIC array that was not split into its elements.
+func isArrayExpr(e optimizer.Expr) bool {
+	if f, ok := e.(*optimizer.FuncCall); ok && f.Name == "array_construct" {
+		return true
+	}
+	t := optimizer.ExprType(e)
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 // groupingMaskCall rebuilds the GROUPING(...) call an Aggregate's grouping-
@@ -2601,6 +2613,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				}
 			}
 		}
+		resolved := false
 		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
 			if agg := childAggregateThroughFilters(child); agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
@@ -2615,14 +2628,14 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				cout := proj.Output()
 				if j := col.Index; j >= 0 && j < len(cout) && cout[j].Name == col.Name {
 					if chased, ok := resolveKeySource(col, proj, reg); ok {
-						keyExpr = chased
+						keyExpr, resolved = chased, true
 					}
 				}
 			} else if chased, ok := resolveKeySource(col, child, reg); ok {
 				// Entry (iii) — M0146-0005bz: any other child (a join, a
 				// scan): the same OUTER_VAR chase, which now crosses joins
 				// down to the relation or aggregate that computes the key.
-				keyExpr = chased
+				keyExpr, resolved = chased, true
 			}
 		}
 		if w, wkey, isWin := windowUnderNarrowing(child, k.Expr); isWin {
@@ -2632,6 +2645,11 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				full = append(full, txt+sortOrderSuffix(k))
 				continue
 			}
+		}
+		if txt, ok := reg.keyEntryText(k.Expr, child, qualify); ok && !resolved && keyExpr == k.Expr {
+			bare = append(bare, txt)
+			full = append(full, txt+sortOrderSuffix(k))
+			continue
 		}
 		if _, isCol := keyExpr.(*optimizer.ColumnRef); !isCol {
 			if chased, ok := chaseJoinKeyExprColumns(keyExpr, child, reg, qualify); ok {
@@ -2649,6 +2667,13 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				// column deparse lands on the Result's initplan Param target,
 				// printing `(((InitPlan 1).col1 + 1))`.
 				keyExpr = ch
+			}
+			if _, collated := keyExpr.(*optimizer.CollateExpr); !collated && keyExpr == k.Expr {
+				if txt, ok := reg.computedKeyText(keyExpr, child, qualify); ok {
+					bare = append(bare, txt)
+					full = append(full, txt+sortOrderSuffix(k))
+					continue
+				}
 			}
 		}
 		using, _ := k.Expr.(*optimizer.SortUsing)
@@ -3111,6 +3136,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				}
 				full, ok := appendRelMergeKeyParts(p, reg, qualify)
 				if !ok {
+					// An expression over the rows of a table's members is one over the
+					// table.
+					if reg != nil {
+						reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
+						defer func() { reg.rowMerge = false }()
+					}
 					full, _ = sortKeyParts(keyNode, keys, reg, qualify)
 				}
 				*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
@@ -3700,7 +3731,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// (`select 1 where false` → `One-Time Filter: false`). A multi-row
 		// Values Scan prints its scan qual as `Filter:`.
 		if attachedFilter != nil {
-			if len(p.Rows) <= 1 {
+			if len(p.Rows) <= 1 && !p.IsCatalogScan() {
 				otf := formatExprQual(attachedFilter, reg, qualify)
 				if !isLiteralOneTimeFilterConst(attachedFilter) {
 					otf = wrapParen(otf)
@@ -3879,7 +3910,7 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		// qualified stays (TPC-DS Q97's FULL join keys print right by name,
 		// and the positional walk misreads that join's merged columns).
 		bareKey := func(e optimizer.Expr, txt string) string {
-			if _, isCol := e.(*optimizer.ColumnRef); !isCol || !qualify || strings.Contains(txt, ".") {
+			if !qualify {
 				return txt
 			}
 			out := txt
@@ -3915,6 +3946,9 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 				r = "(" + r + ")::text"
 			}
 		}
+		if p.Algo == optimizer.JoinAlgoMerge {
+			l, r = sortedKeyText(k.Left, p.Left, l), sortedKeyText(k.Right, p.Right, r)
+		}
 		parts = append(parts, "("+l+" = "+r+")")
 	}
 	if len(parts) == 0 {
@@ -3924,6 +3958,25 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		return parts[0]
 	}
 	return "(" + strings.Join(parts, " AND ") + ")"
+}
+
+// sortedKeyText puts parentheses around a key that the Sort below a merge join has
+// computed, as get_special_variable does.
+func sortedKeyText(key optimizer.Expr, input optimizer.Node, text string) string {
+	if m, ok := input.(*optimizer.Materialize); ok {
+		input = m.Child
+	}
+	switch key.(type) {
+	case *optimizer.ColumnRef, *optimizer.OuterColumnRef:
+		return text
+	}
+	switch input.(type) {
+	case *optimizer.Sort, *optimizer.IncrementalSort:
+		if !isConstExpr(key) {
+			return "(" + text + ")"
+		}
+	}
+	return text
 }
 
 // formatJoinFilter renders the conjuncts of a join's Predicate that the
@@ -4896,6 +4949,12 @@ type subPlanReg struct {
 	// subquery scans).
 	filterSrc optimizer.Node
 	filterRow optimizer.Node
+	// movedFilter is a filter that filterBelow moved, and movedRow the node whose
+	// row its columns index.
+	movedFilter optimizer.Expr
+	movedRow    optimizer.Node
+	// rowMerge: the keys are those of a Merge Append of a table's members.
+	rowMerge bool
 	// inChase is set while an expression a chase returned is rendered: its
 	// columns belong to the node the chase landed on and are never chased
 	// again from the line's own row.
@@ -5287,6 +5346,38 @@ func namesRowColumn(row optimizer.Node, x *optimizer.ColumnRef) bool {
 	return x.Index < len(out) && out[x.Index].Name == x.Name
 }
 
+// filterBelow is the condition filter on the rows of p in the columns of its child,
+// as it is after the pull-up of the subquery that p was. It prints below p. One
+// with a sublink stays as it is: those are known by their address.
+func (r *subPlanReg) filterBelow(filter optimizer.Expr, p *optimizer.Project) optimizer.Expr {
+	if filter == nil || r == nil {
+		return filter
+	}
+	plain := optimizer.WalkExprHostScope(filter, func(optimizer.Expr) {}) && !exprHasSubplan(filter)
+	if !plain {
+		return filter
+	}
+	inside := true
+	out, ok := optimizer.CloneExprReplacingColumnRefs(filter, func(c *optimizer.ColumnRef) optimizer.Expr {
+		if c.Index < 0 || c.Index >= len(p.Targets) || exprHasSubplan(p.Targets[c.Index]) {
+			inside = false
+			return c
+		}
+		return p.Targets[c.Index]
+	})
+	if !ok || !inside {
+		return filter
+	}
+	r.movedFilter, r.movedRow = out, p.Child
+	return out
+}
+
+func exprHasSubplan(e optimizer.Expr) bool {
+	found := false
+	optimizer.WalkExprHostScope(e, func(x optimizer.Expr) { found = found || len(optimizer.ExprSubplans(x)) > 0 })
+	return found
+}
+
 // formatAttachedJoinFilter renders a join's attached Filter with filterRow set
 // to the collapsed Filter's child, the row its columns index.
 func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
@@ -5295,6 +5386,9 @@ func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) s
 		if f, ok := reg.filterSrc.(*optimizer.Filter); ok {
 			row = f.Child
 		}
+	}
+	if reg != nil && reg.movedFilter == e {
+		row = reg.movedRow
 	}
 	if row == nil {
 		return formatExprQual(e, reg, qualify)
@@ -5782,6 +5876,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 					return out
 				}
 			}
+			if text, ok := reg.computedInJoin(join, x.Index); ok {
+				return text
+			}
 		}
 		if !qualify || reg == nil || reg.names() == nil {
 			return reg.names().columnIn(reg.currentNode(), x.SourceTableIdx, x.Name, qualify)
@@ -5796,6 +5893,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// computed target is parenthesised.
 		if reg.joinRow == nil && reg.filterRow != nil && !reg.inChase && namesRowColumn(reg.filterRow, x) {
 			row := reg.filterRow
+			below := row
+			for f, ok := below.(*optimizer.Filter); ok; f, ok = below.(*optimizer.Filter) {
+				below = f.Child
+			}
+			if join, ok := below.(*optimizer.Join); ok {
+				if s := reg.names().joinResidualColumn(join, x.Index); s != "" {
+					return s
+				}
+			}
 			if chased, hit := resolveKeySourceDepth(x, row, reg, false, 8); hit {
 				var out string
 				reg.withFilterRow(nil, func() { out = reg.formatChased(chased, qualify) })
@@ -6154,6 +6260,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				args[i] = "(" + args[i] + ")::text"
 			}
 		}
+		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
+			args[n-1] = "VARIADIC " + args[n-1]
+		}
 		if x.Distinct {
 			return x.Name + "(DISTINCT " + strings.Join(args, ", ") + ")"
 		}
@@ -6253,11 +6362,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Operand, reg, qualify) + " IS " + not + what + ")"
 	case *optimizer.IsDistinctFromExpr:
-		op := " IS DISTINCT FROM "
+		text := "(" + formatExprQual(x.Left, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(x.Right, reg, qualify) + ")"
 		if x.Negated {
-			op = " IS NOT DISTINCT FROM "
+			return "(NOT " + text + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + op + formatExprQual(x.Right, reg, qualify) + ")"
+		return text
 	case *optimizer.CaseExpr:
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
@@ -7664,11 +7773,16 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 		typ = "bpchar"
 	case "date":
 		for i, e := range list {
-			sc, isStr := e.(*optimizer.StringConst)
-			if !isStr {
+			var text string
+			switch c := e.(type) {
+			case *optimizer.StringConst:
+				text = c.Value
+			case *optimizer.TypedStringLit:
+				text = c.Value
+			default:
 				return "", "", false
 			}
-			d, ok := canonicalISODateText(sc.Value)
+			d, ok := canonicalISODateText(text)
 			if !ok {
 				return "", "", false
 			}
@@ -8025,7 +8139,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, attachedFilter, attachedFilterNode, filterRowsRemoved, reg)
+		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, reg.filterBelow(attachedFilter, p), attachedFilterNode, filterRowsRemoved, reg)
 		return
 	}
 	if f, ok := n.(*optimizer.Filter); ok {
@@ -8047,7 +8161,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		next := f.Predicate
 		nextNode := optimizer.Node(f)
 		if attachedFilter != nil {
-			next = attachedFilter
+			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		// A Filter node wraps a scan/join to apply qual(s). Its own
@@ -8969,6 +9086,9 @@ func explainCostFields(n optimizer.Node, rows int64) (est int64, startup, total 
 		}
 	}
 	d := optimizer.DeriveLegacyDisplayCost(n, rows)
+	if optimizer.ModifiesWithoutRows(n) {
+		return 0, d.StartupCost + ch, d.TotalCost + ch, 0
+	}
 	return planCostRows(d.PlanRows, rows), d.StartupCost + ch, d.TotalCost + ch, d.PlanWidth
 }
 
@@ -9260,6 +9380,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// with several rows; a single row is a plain targetlist), and a
 		// multi-row VALUES as `Values Scan on "*VALUES*"`, the RTE's name
 		// as set_rtable_names numbers it (`"*VALUES*_1"` for the next).
+		if p.IsCatalogScan() {
+			return catalogScanLabel(p, verbose, nm)
+		}
 		if len(p.Rows) <= 1 {
 			return "Result"
 		}
@@ -10127,6 +10250,18 @@ func seqScanLabel(p *optimizer.SeqScan) string {
 		return "Tid Scan"
 	}
 	return "Seq Scan"
+}
+
+// catalogScanLabel is the label of a scan of a catalog that goopg makes.
+func catalogScanLabel(p *optimizer.Values, verbose bool, nm *explainNames) string {
+	rel := explainRelName(p.VirtualSource, verbose)
+	if name := nm.disambiguatedName(p); name != "" {
+		return "Seq Scan on " + scanTargetRef(rel, name)
+	}
+	if p.Alias != "" && p.Alias != p.VirtualSource.Name {
+		return "Seq Scan on " + rel + " " + explainIdent(p.Alias)
+	}
+	return "Seq Scan on " + rel
 }
 
 // formatTableSample renders the `Sampling:` line's payload —

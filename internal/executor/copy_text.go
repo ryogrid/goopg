@@ -636,7 +636,7 @@ func wrapTimeTZError(err error, orig string) error {
 		return ee
 	}
 	return &ExecError{Code: "22007",
-		Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", orig)}
+		Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", orig)}
 }
 
 // tsZoneMode says what a timestamp text-input path must do with a time zone
@@ -786,7 +786,7 @@ func dateTimeInputError(err error, typeName, input string, pos int) *ExecError {
 			Message: fmt.Sprintf("date/time field value out of range: %q", input)}
 	}
 	return &ExecError{Code: "22007", Pos: pos,
-		Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, input)}
+		Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, input)}
 }
 
 // timestampInputTypeName is the type name PG's input errors use.

@@ -2861,11 +2861,13 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 	// One pg_type pass collecting the user rows the linkage needs
 	// (names, array peers, owner).
 	typeCols := executor.PGTypeColumnsPG18()
+	alignCol := slices.IndexFunc(typeCols, func(c catalog.Column) bool { return c.Name == "typalign" })
 	type typeInfo struct {
 		name      string
 		namespace uint32 // typnamespace (pg_type col 2)
 		arrayOID  uint32
 		owner     uint32
+		align     string
 	}
 	typeRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
 	typeRows, err := scanCatalogHeapRows(mgr, typeRel, clog, "pg_type",
@@ -2884,6 +2886,7 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 				namespace: uint32(decoded[2].Int),
 				arrayOID:  uint32(decoded[14].Int),
 				owner:     uint32(decoded[3].Int),
+				align:     decoded[alignCol].StringValue(),
 			}}, committedOnly, nil
 		})
 	if err != nil {
@@ -2902,16 +2905,14 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			continue // pg_type row dead (dropped range) — skip
 		}
 		multiT := types[rr.multitypid]
-		subtypeName := "text"
-		if name := reloadTypeNameForOID(cat, rr.subtype); name != "" {
-			subtypeName = name
-		}
 		cat.RegisterRangeTypeDuringRecovery(&catalog.RangeType{
 			Name:               rangeT.name,
 			OID:                rr.typid,
 			DBOid:              nsDBOid,
 			ArrayOID:           rangeT.arrayOID,
-			SubtypeName:        subtypeName,
+			SubtypeName:        builtinTypeName(rr.subtype), // of a type of a user see nameRangeSubtypes
+			SubtypeOID:         rr.subtype,
+			Align:              cmp.Or(rangeT.align, "i")[0],
 			OpclassOID:         rr.subopc,
 			CollationOID:       rr.collation,
 			MultirangeOID:      rr.multitypid,
@@ -3084,6 +3085,7 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	if err := reloadUserDomainsFromHeap(mgr, cat, clog, dbOid, committedOnly); err != nil {
 		return fmt.Errorf("domain reload: %w", err)
 	}
+	nameRangeSubtypes(cat, dbOid)
 	if len(composites) == 0 {
 		return nil
 	}
@@ -3097,6 +3099,16 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	}
 	cat.ReplaceCompositeTypes(dbOid, complete)
 	return nil
+}
+
+// nameRangeSubtypes gives the range types the names of subtypes that users made.
+func nameRangeSubtypes(cat *catalog.InMemory, dbOid uint32) {
+	for _, rt := range cat.ListRangeTypes() {
+		if rt.DBOid == dbOid && rt.SubtypeName == "" {
+			catalog.Track(cat, rt)
+			rt.SubtypeName = spelledType(cat, rt.SubtypeOID, -1)
+		}
+	}
 }
 
 // scanRowTypes finds the names of the row types of a database's relations.
@@ -3239,31 +3251,36 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog *transam.CLog, dbOid uint
 func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []catalog.CompositeField {
 	fields := make([]catalog.CompositeField, len(attrs))
 	for i, a := range attrs {
-		typ, declared := columnTypeFromCatalog(cat, a.typOID, a.typmod)
-		spelled := typ.Name
-		if declared != "" {
-			_, isArray, _ := executor.UserTypeByOID(cat, a.typOID)
-			spelled, typ.Args, typ.IsArray = declared, nil, isArray
-		}
-		if row, ok := cat.StoredRowType(a.typOID); ok && typ.RowTypeOID != 0 && row.Schema != "" && row.Schema != "public" {
-			spelled = row.Schema + "." + spelled
-		}
-		if len(typ.Args) > 0 {
-			args := make([]string, len(typ.Args))
-			for j, n := range typ.Args {
-				args[j] = strconv.FormatInt(n, 10)
-			}
-			spelled += "(" + strings.Join(args, ",") + ")"
-		}
-		if typ.IsArray {
-			spelled += "[]"
-		}
-		fields[i] = catalog.CompositeField{Name: a.name, ColType: spelled}
+		fields[i] = catalog.CompositeField{Name: a.name, ColType: spelledType(cat, a.typOID, a.typmod)}
 		if a.collation != 0 && a.collation != defaultCollationOID {
 			fields[i].Collation = cat.ResolveIndexColumnCollationName(a.collation)
 		}
 	}
 	return fields
+}
+
+// spelledType is a type as CREATE TYPE names it.
+func spelledType(cat *catalog.InMemory, typOID uint32, typmod int64) string {
+	typ, declared := columnTypeFromCatalog(cat, typOID, typmod)
+	spelled := typ.Name
+	if declared != "" {
+		_, isArray, _ := executor.UserTypeByOID(cat, typOID)
+		spelled, typ.Args, typ.IsArray = declared, nil, isArray
+	}
+	if row, ok := cat.StoredRowType(typOID); ok && typ.RowTypeOID != 0 && row.Schema != "" && row.Schema != "public" {
+		spelled = row.Schema + "." + spelled
+	}
+	if len(typ.Args) > 0 {
+		args := make([]string, len(typ.Args))
+		for j, n := range typ.Args {
+			args[j] = strconv.FormatInt(n, 10)
+		}
+		spelled += "(" + strings.Join(args, ",") + ")"
+	}
+	if typ.IsArray {
+		spelled += "[]"
+	}
+	return spelled
 }
 
 // defaultCollationOID is DEFAULT_COLLATION_OID (pg_collation.dat).

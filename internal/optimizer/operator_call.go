@@ -300,13 +300,15 @@ func hasArrayType(e Expr) bool {
 // checkArrayList is checkArrayOperator for an array compared with the members of a
 // list or by ANY and ALL.
 func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
-	if !hasArrayType(l) {
+	if !hasArrayType(l) && !(x.Quantified && hasCertainType(l) && !slices.ContainsFunc(list, func(e Expr) bool { return !hasCertainType(e) })) {
 		return nil
 	}
 	op := parser.OperatorName{Name: "="}
 	switch {
 	case x.AnyOp != 0:
-		op.Name = x.AnyOp.String()
+		if op.Name = parsefunc.BinaryOpNames[x.AnyOp]; op.Name == "" {
+			return nil
+		}
 	case x.Negated || x.NotEqualAny:
 		op.Name = "<>"
 	}
@@ -317,6 +319,9 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 		if x.SplicedArray {
 			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
+			if len(x.SplicedCasts) > 0 {
+				list[0] = NewCastExpr(x.Pos(), list[0], x.SplicedCasts[0], true)
+			}
 		}
 	}
 	for _, e := range list {
@@ -325,6 +330,13 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 	}
 	return nil
+}
+
+// hasCertainType is isConditionLeaf, or a cast or a string.
+func hasCertainType(e Expr) bool {
+	_, cast := e.(*CastExpr)
+	_, literal := e.(*StringConst)
+	return cast || literal || isConditionLeaf(e)
 }
 
 // arrayOperatorError reports an operator that does not exist, unless a type is not
@@ -476,7 +488,7 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 	if call.Quantifier != "" {
 		right = &CastExpr{Operand: right, TargetType: call.Elem}
 	}
-	impl := builtinOperatorImpl(pos, code, in[0], right)
+	impl := builtinOperatorImpl(cat, pos, code, in[0], right)
 	if _, ok := impl.(*BinaryOp); ok {
 		call.Code = code
 	} else if f, ok := impl.(*FuncCall); ok {
@@ -507,7 +519,7 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 		if code == parser.OpUnknown {
 			break
 		}
-		impl := builtinOperatorImpl(0, code, in[0], in[1])
+		impl := builtinOperatorImpl(c.Source(), 0, code, in[0], in[1])
 		if _, ok := impl.(*BinaryOp); ok {
 			fc.Op = &OperatorCall{Code: code}
 			return fc.BinaryForm(in[0], in[1])
@@ -520,7 +532,7 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that
 // is not a call with the same operands.
-func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
+func builtinOperatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r Expr) Expr {
 	same := func(e Expr) Expr {
 		if fc, ok := e.(*FuncCall); ok && len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r {
 			return fc
@@ -536,7 +548,7 @@ func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
 		return same(e)
 	}
-	if e, ok := rangeOpCall(pos, code, l, r); ok {
+	if e, ok := rangeOpCall(cat, pos, code, l, r); ok {
 		return same(e)
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}

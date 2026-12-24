@@ -79,6 +79,20 @@ func ParserColumnRefs(e parser.Expr, visit func(*parser.ColumnRef)) {
 	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(parser.Expr) bool { return false }, 0)
 }
 
+// collectParserColumns visits the columns of a query level that e reads, also in
+// aggregates.
+func collectParserColumns(e parser.Expr, visit func(*parser.ColumnRef)) {
+	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(x parser.Expr) bool {
+		if fc, ok := x.(*parser.FuncCall); ok && isAggregateFunc(fc) {
+			for _, a := range fc.Args {
+				collectParserColumns(a, visit)
+			}
+			return true
+		}
+		return false
+	}, 0)
+}
+
 // walkParserColumnRefs visits every *parser.ColumnRef reachable from v through
 // exported fields, stopping at aggregate calls, nested SELECTs and any
 // expression `stop` claims (a grouping expression).

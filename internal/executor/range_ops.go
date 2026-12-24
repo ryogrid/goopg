@@ -261,7 +261,7 @@ func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotV
 		return rangeDeserialize(rangeType, d.StringValue(), pos, ctx)
 	}
 	elemOf := func(r rangeValue, d Datum) (Datum, error) {
-		return evalCast(d, r.info.subtype, pos, ctx)
+		return rangeElement(r.info, d, pos, ctx)
 	}
 	boolean := func(ok bool, err error) (Datum, error) {
 		if err != nil {

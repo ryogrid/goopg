@@ -344,7 +344,7 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 			for _, c := range e.schema {
 				x.names = append(x.names, c.Name)
 			}
-			once := e.astRefs == 1 && e.inlineEligible && e.selectOwned &&
+			once := e.astRefs == 1 && e.inlineEligible &&
 				e.materialized != "materialized" && !e.volatile && !e.isDML
 			if (once || e.inlinesEachReference()) && e.query != nil && len(e.aliasColumns) == 0 &&
 				len(rv.Columns) == 0 && cteBodyNamesResolveAsDeclared(e, cat) {

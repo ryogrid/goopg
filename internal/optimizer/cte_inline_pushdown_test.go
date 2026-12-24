@@ -31,7 +31,6 @@ func cipScan(refs int, eligible bool) (*CTEScan, *SeqScan) {
 		schema:         Schema{ijCol("y"), ijCol("cnt")},
 		refs:           refs,
 		inlineEligible: eligible,
-		selectOwned:    eligible,
 	}
 	return &CTEScan{Name: "s", Alias: "s", Child: body, schema: ce.schema, cte: ce}, body
 }
@@ -137,7 +136,6 @@ func TestCTEBodyPushCrossesGatherMerge(t *testing.T) {
 		schema:         Schema{ijCol("y"), ijCol("total")},
 		refs:           1,
 		inlineEligible: true,
-		selectOwned:    true,
 	}
 	scan := &CTEScan{Name: "s", Alias: "s", Child: agg, schema: ce.schema, cte: ce}
 	f := &Filter{Child: scan, Predicate: ijEq(0, "y", 1998)}
@@ -476,7 +474,7 @@ func TestCTEBodyPushEndToEndDeclinesAggOutput(t *testing.T) {
 // body), as PG does.
 func TestCTEInlinableFollowsInlineCTEGate(t *testing.T) {
 	base := func() *plannedCTE {
-		return &plannedCTE{name: "s", refs: 1, inlineEligible: true, selectOwned: true}
+		return &plannedCTE{name: "s", refs: 1, inlineEligible: true}
 	}
 	if !base().inlinable() {
 		t.Fatal("a single-reference plain SELECT CTE must inline")
@@ -485,7 +483,6 @@ func TestCTEInlinableFollowsInlineCTEGate(t *testing.T) {
 		"two references":     func(e *plannedCTE) { e.refs = 2 },
 		"MATERIALIZED":       func(e *plannedCTE) { e.materialized = "materialized" },
 		"volatile body":      func(e *plannedCTE) { e.volatile = true },
-		"DML-owned WITH":     func(e *plannedCTE) { e.selectOwned = false },
 		"recursive/DML body": func(e *plannedCTE) { e.inlineEligible = false },
 	}
 	for name, mut := range cases {
@@ -527,7 +524,7 @@ func TestCTEBodyPushGroupingSetsKeepsCopy(t *testing.T) {
 		schema:       Schema{ijCol("y"), ijCol("total")},
 	}
 	ce := &plannedCTE{name: "s", body: agg, schema: Schema{ijCol("y"), ijCol("total")},
-		refs: 1, inlineEligible: true, selectOwned: true}
+		refs: 1, inlineEligible: true}
 	scan := &CTEScan{Name: "s", Alias: "s", Child: agg, schema: ce.schema, cte: ce}
 	f := &Filter{Child: scan, Predicate: ijEq(0, "y", 1998)}
 	pushQualsThroughSingleRefCTEs(f)

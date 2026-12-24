@@ -3863,7 +3863,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		for _, f := range ct.Fields {
 			derived = append(derived, parser.ColumnDef{
 				Name:      f.Name,
-				Type:      compositeFieldColumnType(f.ColType),
+				Type:      splitTypeName(compositeFieldColumnType(f.ColType)),
 				Collation: f.Collation,
 			})
 		}
@@ -15058,12 +15058,12 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 					typ = "integer"
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type %s: %q", typ, v.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typ, v.StringValue())}
 			}
 		case isNumericType(col.Type.Name):
 			if v = tryParseStringAs(KindNumeric, v.StringValue()); v.Kind != KindNumeric {
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", v.StringValue())}
 			}
 		case isTimestampType(col.Type.Name) || isTimestamptzType(col.Type.Name) || isDateType(col.Type.Name):
 			// Leave unparseable strings as-is; the kind checks below produce
@@ -15193,7 +15193,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 					}
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input value for enum %s: %q", col.Type.Name, label)}
+					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, label)}
 			}
 		}
 	}
@@ -15239,7 +15239,7 @@ func encodeInetBTreeKey(v Datum, col *catalog.Column, pos int) ([]byte, *ExecErr
 	family, addr, bits, err := parseInetKeyText(v.StringValue(), isCidrType(col.Type.Name))
 	if err != nil {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typName, v.StringValue())}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typName, v.StringValue())}
 	}
 	width := len(addr)
 	key := make([]byte, 1+width+1+width)
@@ -15397,7 +15397,7 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 	family, addr, bits, err := parseInetKeyText(s, isCidr)
 	if err != nil {
 		return "", &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typName, s)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typName, s)}
 	}
 	if isCidr {
 		masked := maskInetAddr(addr, bits)
@@ -15416,7 +15416,7 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 func inetToCidr(s string) (Datum, error) {
 	family, addr, bits, err := parseInetKeyText(s, false)
 	if err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: %q", s)}
+		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: \"%s\"", s)}
 	}
 	return NewStringDatum(formatInetAddr(family, maskInetAddr(addr, bits), bits, true)), nil
 }
@@ -16755,6 +16755,15 @@ func checkRoutineTypes(ctx *Context, args []parser.FunctionArg, ret *parser.Colu
 }
 
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	if c.ReturnType, err = columnTypeReference(o.ctx, s.ReturnType); err != nil {
+		return err
+	}
+	c.Args, s = args, &c
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
 	for _, a := range s.Args {
@@ -17076,6 +17085,17 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 
 	if err := checkStatementCasts(o.ctx, stmts, body); err != nil {
 		return err
+	}
+	if strings.Contains(body, "'") {
+		for _, stmt := range stmts {
+			switch stmt.(type) {
+			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
+				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
+					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+				}
+			}
+		}
 	}
 
 	// Check for unsupported operator combinations (e.g. date > integer).
@@ -17585,6 +17605,12 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	c.Args, s = args, &c
 	for _, a := range s.Args {
 		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
 			return err
@@ -24184,7 +24210,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
-			if err := attributeTypeName(o.ctx, s.RangeSubtype, 0); err != nil {
+			def, err := rangeDefinition(o.ctx, cat, s)
+			if err != nil {
 				return err
 			}
 			// Resolve the type's schema to a namespace OID so pg_type
@@ -24199,19 +24226,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if nsOID == 0 {
 				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
-			rt, err := cat.RegisterRangeTypeIn(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, nsOID, o.ctx.CurrentDatabaseOid)
-			if err != nil {
-				// RegisterRangeType reports option-resolution failures (missing
-				// default/named opclass, datatype mismatch, unsupported/missing
-				// collation) via *catalog.RangeTypeOptionError carrying PG's own
-				// SQLSTATE; fall back to 42704 for anything else. DU-002
-				// (M0110-0001, slice 429 follow-up sub-item (a)).
-				code := "42704"
-				if rte, ok := err.(*catalog.RangeTypeOptionError); ok {
-					code = rte.Code
-				}
-				return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
-			}
+			def.NamespaceOID = nsOID
+			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
 			rt.Owner = o.currentDDLOwnerOID()
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err

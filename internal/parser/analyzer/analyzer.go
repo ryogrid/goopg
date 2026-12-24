@@ -530,6 +530,16 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	// INSERT … SELECT: analyze the SELECT sub-statement and skip VALUES checks.
 	// Pass cteCtx as parent so the SELECT sees modifying CTE names.
 	if s.Select != nil {
+		// checkInsertTargets comes first.
+		if _, err := resolveInsertTargetColumns(tbl, cat, s); err != nil {
+			return err
+		}
+		for i, name := range s.Columns {
+			whole := i >= len(s.ColumnPaths) || len(s.ColumnPaths[i]) == 0
+			if at := slices.Index(s.Columns, name); whole && at < i && i < len(s.ColumnPos) && (at >= len(s.ColumnPaths) || len(s.ColumnPaths[at]) == 0) {
+				return analyzeError(s.ColumnPos[i], "42701", fmt.Sprintf("column %q specified more than once", name))
+			}
+		}
 		return analyzeSelectWithParent(s.Select, cat, cteCtx)
 	}
 	if len(s.Rows) == 0 {
@@ -1613,6 +1623,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if strings.EqualFold(leftTyp.Name, "interval") && strings.EqualFold(rightTyp.Name, "date") && x.Op == parser.OpAdd {
 				return catalog.Type{Name: "timestamp"}, nil
 			}
+			if t, ok := rangeSetResultType(scopeCatalog(ctx), x.Op, leftTyp, rightTyp); ok {
+				return t, nil
+			}
 			// money arithmetic (pg_operator.dat: cash_pl / cash_mi /
 			// cash_mul_* / *_mul_cash / cash_div_* / cash_div_cash). The
 			// planner rewrites these into the cash_* builtins. M0149-0001k1.
@@ -1628,6 +1641,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				// (42883, oper_select_candidate), M0149-0001h1a43.
 				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
 					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray ||
+					isRangeType(scopeCatalog(ctx), leftTyp) || isRangeType(scopeCatalog(ctx), rightTyp) ||
 					isUserType(scopeCatalog(ctx), leftTyp) || isUserType(scopeCatalog(ctx), rightTyp) {
 					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
 						operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)))
@@ -4605,4 +4619,33 @@ func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column
 // isRowType is type_is_rowtype: all such types are compared as records.
 func isRowType(cat catalog.Catalog, t catalog.Type) bool {
 	return !t.IsArray && (strings.EqualFold(t.Name, "record") || cat != nil && catalog.RowTypeColumns(cat, t) != nil)
+}
+
+// rangeSetResultType is the result of +, - and * of two ranges of one type, of which one
+// can be a literal.
+func rangeSetResultType(cat catalog.Catalog, op parser.OpCode, l, r catalog.Type) (catalog.Type, bool) {
+	if op != parser.OpAdd && op != parser.OpSub && op != parser.OpMul {
+		return catalog.Type{}, false
+	}
+	if isUnknownType(l) {
+		l = r
+	} else if isUnknownType(r) {
+		r = l
+	}
+	if l.IsArray || r.IsArray || !strings.EqualFold(l.Name, r.Name) {
+		return catalog.Type{}, false
+	}
+	return l, isRangeType(cat, l)
+}
+
+func isRangeType(cat catalog.Catalog, t catalog.Type) bool {
+	switch strings.ToLower(t.Name) {
+	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+		return !t.IsArray
+	}
+	if t.IsArray || cat == nil || !isUserType(cat, t) {
+		return false
+	}
+	_, ok := cat.LookupRangeType(t.Name)
+	return ok
 }
