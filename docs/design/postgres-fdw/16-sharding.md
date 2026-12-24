@@ -232,7 +232,7 @@ Oracle: `plancache.c` (`GetCachedPlan`, `choose_custom_plan`, `cached_plan_cost`
 Why: with `enable_partitionwise_join` a join on `k = $1` asks all shards in a generic plan, because an Append of joins is not pruned at run time. With the
 value known the planner keeps one partition and sends it the whole join. Estimates of `$1` conditions are better too.
 
-**Today.** The planner never sees a value.
+**Before.** The planner never saw a value.
 | Statement | Planned | Then |
 |---|---|---|
 | SQL `EXECUTE`, `EXPLAIN EXECUTE`, `CREATE TABLE AS EXECUTE` | at each execution, not cached | custom plans cost no more planning |
@@ -240,13 +240,13 @@ value known the planner keeps one partition and sends it the whole join. Estimat
 | extended protocol, local tables | once, in the cache of the server (`plancache.go`), shared by the sessions | see below |
 | PL/pgSQL statements | at each execution, with the values as text in the statement | already custom |
 
-**The choice** is a function of its own, `choosePlan` in `postmaster/customplan.go`, as in PostgreSQL: no parameters: generic; `plan_cache_mode`; the
+**The choice** is `planSource` in `postmaster/customplan.go` (`wantsCustom` is `choose_custom_plan`, `get` is `GetCachedPlan`), as in PostgreSQL: no parameters: generic; `plan_cache_mode`; the
 caller's option (`CURSOR_OPT_CUSTOM_PLAN`, `CURSOR_OPT_GENERIC_PLAN`); five custom plans; then generic if its cost is below the average of the custom ones.
 Custom costs include `1000 * cpu_operator_cost * (nrelations + 1)`. If the first generic plan loses, it is not executed.
 The counters and costs belong to the prepared statement of the session (`preparedStatement`, `preparedStatementDef`), not to the shared cache.
 A generic plan comes from the shared cache or is put there, as now; a custom plan is never cached.
 
-**The values** go to the planner with the planning catalog, next to `ParamTypes`. Names and operators are resolved with the parameter's type, as in the
+**The values** go to the planner with the planning catalog (`ParamValueOf`, next to `ParamTypes`), read only when a parameter is met. Names and operators are resolved with the parameter's type, as in the
 analysis of PostgreSQL; only then a Param becomes a Const of that type (`eval_const_expressions`). Doing it earlier would resolve `$1` as a literal of
 unknown type. The planner core does this for all relations. A wrapper sees constants or parameters and nothing of the choice, so `boundParams` goes away.
 `EXPLAIN EXECUTE` shows the constants, and selectivities and pruning use them without further changes.
@@ -259,7 +259,12 @@ index with an equality for every key column: its choice does not depend on the v
 **Invalidation.** The counters stay when a relation changes, as in PostgreSQL; the generic cost is that of the last generic plan. The shared cache is cleared
 by DDL and ANALYZE as now, and the epoch check of `planCache.Get` stays. A statement with a changed result type fails as now.
 
-**PL/pgSQL, SPI, SQL functions.** Nothing changes in PL/pgSQL while variables are text in the statement. When they become bound parameters (P15-28), each
+Costs are compared, so an UPDATE, DELETE, INSERT or MERGE now costs what its input costs (`create_modifytable_path`); it was a constant.
+
+**Utility statements** with a query inside (`CREATE TABLE AS`, `DECLARE CURSOR`, `EXPLAIN`) are always planned with the values, as they are not cached.
+
+**PL/pgSQL, SPI, SQL functions.** A statement of a SQL function, and one of PL/pgSQL with `$n`, is planned at each call and therefore always with the
+values, unless `plan_cache_mode` asks for the generic plan. Nothing else changes in PL/pgSQL while variables are text in the statement. When they become bound parameters (P15-28), each
 statement gets the same counters, and `EXECUTE ... USING` the option CUSTOM. One-shot statements (simple protocol) have no parameters.
 
 **Views and columns.** `pg_prepared_statements.generic_plans` and `custom_plans` show the counters.
