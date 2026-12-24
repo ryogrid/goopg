@@ -187,22 +187,24 @@ func namesOutput(e parser.Expr, targets []parser.ResTarget) bool {
 }
 
 // subqueryOutputs are the columns of a subquery in FROM over the scans of its FROM
-// list, and the number of the subquery there.
+// list, and the number of the subquery there. Its name is what a reference has that
+// is not resolved, as one to the right side of an anti join.
 type subqueryOutputs struct {
 	sourceIdx int16
+	name      string
 	names     []string
 	exprs     []Expr
 }
 
 // markForeignLeavesOf notes for the foreign scans below p, the select list of a
 // simple subquery, how the query around it names their columns.
-func markForeignLeavesOf(p *Project, sourceIdx int16, schema Schema) {
+func markForeignLeavesOf(p *Project, sourceIdx int16, name string, schema Schema) {
 	if sourceIdx == 0 || len(schema) != len(p.Targets) {
 		return
 	}
 	for _, l := range foreignLeavesOf(p.Child) {
 		if l.need != nil && l.Operation == ForeignSelect {
-			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, names: outputNames(schema), exprs: p.Targets}
+			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: p.Targets}
 		}
 	}
 }
@@ -256,7 +258,7 @@ func (n *foreignNeed) readBy(outer *foreignNeed, scan *ForeignScan) *foreignNeed
 	known := true
 	through := func(refs *foreignRefs) (out foreignRefs) {
 		for _, r := range refs.seq {
-			mine := r.qual == "" || r.qual == relationKey(o.sourceIdx)
+			mine := r.qual == "" || r.qual == o.name || r.qual == relationKey(o.sourceIdx)
 			switch {
 			case mine && (r.col == "*" || r.col == foreignRowRef):
 				known = false

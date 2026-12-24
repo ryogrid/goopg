@@ -214,6 +214,14 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		return out
 	}
 	switch x := n.(type) {
+	case *SeqScan:
+		if x.Table == nil || x.Table.Virtual {
+			out.TotalCost = perRow
+			break
+		}
+		pages, tuples := memberSeqScanSize(x, x.Table, false)
+		c := costSeqscan(cp, pages, tuples, 0)
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
 	case *Project:
 		// M0149-0001h1a78a: a Project returning a SELECT-list ProjectSet's
 		// columns unchanged is the ProjectSet's own target list to PG — no
@@ -307,6 +315,18 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 			in := float64(EstimateRows(x.Child))
 			out.StartupCost = st + qs*cp.cpuOperatorCost
 			out.TotalCost = out.StartupCost + (cp.cpuTupleCost+qp*cp.cpuOperatorCost)*in
+			break
+		}
+		input := x.Child
+		if p, ok := input.(*Project); ok { // adds the ctid
+			input = p.Child
+		}
+		if scan, ok := input.(*SeqScan); ok && scan.Table != nil && !scan.Table.Virtual {
+			// cost_seqscan charges the qual on every tuple.
+			tuples := float64(EstimateRows(x.Child))
+			qs, qp := qualEvalOps(x.Predicate)
+			out.StartupCost = childStartup + qs*cp.cpuOperatorCost
+			out.TotalCost = childTotal + (qs+qp*tuples)*cp.cpuOperatorCost
 			break
 		}
 		if agg, ok := x.Child.(*Aggregate); ok {

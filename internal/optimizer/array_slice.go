@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -139,7 +138,7 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 			}
 		}
 		t := exprType(base).Name
-		switch strings.ToLower(t) { // transformContainerType
+		switch t { // transformContainerType
 		case "int2vector":
 			t = "int2[]"
 		case "oidvector":

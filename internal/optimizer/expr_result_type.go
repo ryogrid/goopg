@@ -50,7 +50,7 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		if x.TargetType == "" {
 			return catalog.Type{}, false
 		}
-		return catalog.Type{Name: strings.ToLower(x.TargetType)}, true
+		return catalog.Type{Name: x.TargetType}, true
 	case *CollateExpr:
 		// COLLATE changes the collation, never the type (exprType() recurses
 		// into CollateExpr's arg the same way).
@@ -79,7 +79,7 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		if x.Type == "" {
 			return catalog.Type{}, false
 		}
-		return catalog.Type{Name: strings.ToLower(x.Type)}, true
+		return catalog.Type{Name: x.Type}, true
 	case *IntervalLit:
 		return catalog.Type{Name: "interval"}, true
 	case *SubqueryExpr:
@@ -167,7 +167,7 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 		}
 	}
 	if x.ResultType != "" {
-		return catalog.Type{Name: strings.ToLower(x.ResultType)}, true
+		return catalog.Type{Name: x.ResultType}, true
 	}
 	return catalog.Type{}, false
 }
@@ -178,7 +178,7 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 // built-in seed.
 func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	if x.ReturnType != "" {
-		return catalog.Type{Name: strings.ToLower(x.ReturnType)}, true
+		return catalog.Type{Name: x.ReturnType}, true
 	}
 	// Functions whose result type pg_proc cannot key from the argument
 	// list (M0146-0074, for `||` resolution):
@@ -238,7 +238,7 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 			if et.IsArray {
 				return et, true
 			}
-			name := strings.ToLower(et.Name)
+			name := et.Name
 			if strings.HasSuffix(name, "]") {
 				return catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: true}, true
 			}
@@ -291,7 +291,7 @@ func exactTypeOID(t catalog.Type) (uint32, bool) {
 	if t.IsArray || t.Name == "" {
 		return 0, false
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	oid := catalog.TypeNameToOID(name)
 	if oid == 0 {
 		return 0, false

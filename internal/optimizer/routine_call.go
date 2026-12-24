@@ -93,7 +93,7 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 	}
 	b := rangeBinding{table: &catalog.Table{Name: alias, Columns: cols}, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if c := parsefunc.NewCatalog(cat); c.IsComplex(c.TypeOID(r.ReturnType)) {
-		b.returns, b.returnsOID = strings.ToLower(r.ReturnType.Name), c.TypeOID(r.ReturnType)
+		b.returns, b.returnsOID = r.ReturnType.Name, c.TypeOID(r.ReturnType)
 	}
 	if tf.WithOrdinality {
 		n, nb := wrapOrdinality(node, b, rv, sourceIdx)

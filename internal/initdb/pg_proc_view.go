@@ -19,7 +19,7 @@ import (
 
 // typeNameToOIDStr maps a Go/SQL type name to its PostgreSQL OID string.
 func typeNameToOIDStr(typName string) string {
-	switch strings.ToLower(typName) {
+	switch typName {
 	case "bool", "boolean":
 		return "16"
 	case "bytea":
@@ -145,7 +145,7 @@ func userRoutineTypeOIDStr(cat *catalog.InMemory, name string, resolved, routine
 		return s
 	}
 	oid := executor.PGProcTypeOID(cat, name, routineDB)
-	if oid == catalog.OIDText && !strings.EqualFold(strings.TrimSpace(name), "text") {
+	if oid == catalog.OIDText && strings.TrimSpace(name) != "text" {
 		// PGProcTypeOID's text fallback for an unresolved name: the view's
 		// convention for an unmapped spelling stays 0.
 		return "0"

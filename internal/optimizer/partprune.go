@@ -690,7 +690,7 @@ func pruneArgType(k *partition.Key, i int, e Expr) (from, to string, mutable, ok
 		return name, name, false, key.IsArray && isArray && commonTypeCanonical(elem) == name
 	}
 	from = commonTypeCanonical(t.Name)
-	if from == name || strings.EqualFold(t.Name, name) {
+	if from == name || t.Name == name {
 		return name, name, false, true
 	}
 	hash := k.Strategy == partition.Hash

@@ -112,12 +112,12 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	}
 
 	typ := exprType(arg)
-	if p, isParam := arg.(*ParamRef); isParam && strings.EqualFold(typ.Name, UnknownTypeName) && paramTyper(ctx.cat) == nil {
+	if p, isParam := arg.(*ParamRef); isParam && typ.Name == UnknownTypeName && paramTyper(ctx.cat) == nil {
 		if _, declared := paramDeclaredType(ctx.cat, p.Number); !declared {
 			return nil, &PlanError{Pos: p.pos, Code: "42P02", Message: fmt.Sprintf("there is no parameter $%d", p.Number)}
 		}
 	}
-	if p, isParam := arg.(*ParamRef); isParam && (typ.Name == "" || strings.EqualFold(typ.Name, "unknown")) {
+	if p, isParam := arg.(*ParamRef); isParam && (typ.Name == "" || typ.Name == "unknown") {
 		// Inside a SQL function body $n carries the argument's declared type
 		// (sql_fn_parser_setup), so `($1).f` / `(s).f` selects from the
 		// argument's composite type. M0148-0001j4 item (3).
@@ -142,7 +142,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 		}
 		return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42809",
 			Message: fmt.Sprintf("column notation .%s applied to type %s, which is not a composite type",
-				field, catalog.ArgTypeDisplayAlias(strings.ToLower(display)))}
+				field, catalog.ArgTypeDisplayAlias(display))}
 	}
 	idx := -1
 	for i, f := range fields {
@@ -157,7 +157,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 				Message: fmt.Sprintf("could not identify column %q in record data type", field)}
 		}
 		return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703",
-			Message: fmt.Sprintf("column %q not found in data type %s", field, strings.ToLower(typ.Name))}
+			Message: fmt.Sprintf("column %q not found in data type %s", field, typ.Name)}
 	}
 	ft := fields[idx].typ
 

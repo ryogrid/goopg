@@ -240,8 +240,7 @@ func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 		}
 		typ.Name = t.Schema + "." + t.Name
 	}
-	// The registries of user-defined types ignore the case of a quoted name.
-	if o := c.paramType(typ, nil, 0, nil); o != 0 && (o >= catalog.FirstUserOID || t.Name == strings.ToLower(t.Name)) && (t.Schema != "" || c.typeIsVisible(o) && !catalog.IsSerialTypeName(t.Name)) {
+	if o := c.paramType(typ, nil, 0, nil); o != 0 && (t.Schema != "" || c.typeIsVisible(o) && !catalog.IsSerialTypeName(t.Name)) {
 		return o, nil
 	}
 	name := typ.Name

@@ -45,6 +45,8 @@ type viewDeparser struct {
 	rtes        []*vdRTE
 	useprefix   bool
 	ok          bool
+	// printer prints the expressions it can; the rest has aggregates and the like.
+	printer *exprPrinter
 }
 
 // vdRTE is one FROM item: its printed refname and output columns.
@@ -58,6 +60,7 @@ type vdRTE struct {
 	// shown is the name to print, if it is not refname: a relation without an
 	// alias is called as it is now.
 	shown string
+	tbl *catalog.Table // relation RTEs only
 	// now has the present names of the columns in cols, if they can be others.
 	now map[string]string
 }
@@ -68,7 +71,7 @@ type vdRTE struct {
 // PRETTYFLAG_PAREN elides operator parentheses by precedence (isSimpleNode).
 // visible is RelationIsVisible over the session's search_path (schema ""
 // is public); a relation it does not reach prints schema-qualified.
-func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, db uint32, visible func(schema, name string) bool, pretty bool) (string, bool) {
+func deparseViewDef(ctx *Context, view *catalog.Table, cat *catalog.InMemory, db uint32, visible func(schema, name string) bool, pretty bool) (string, bool) {
 	if view == nil || view.ViewDef == "" || cat == nil {
 		return "", false
 	}
@@ -81,6 +84,7 @@ func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, db uint32, visib
 		colnames = append(colnames, c.Name)
 	}
 	d := &viewDeparser{cat: cat, db: db, visible: visible, ok: true, pretty: pretty}
+	d.printer = &exprPrinter{ctx: ctx, pretty: pretty, column: d.columnType}
 	d.selectQuery(sel, colnames)
 	if !d.ok {
 		return "", false
@@ -213,7 +217,7 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 			if i > 0 {
 				d.appendString(", ")
 			}
-			d.sortGroupExpr(g, targets)
+			d.sortGroupExpr(g, targets, nil)
 		}
 	}
 	if sel.Having != nil {
@@ -226,7 +230,7 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 			if i > 0 {
 				d.appendString(", ")
 			}
-			d.sortGroupExpr(sb.Expr, targets)
+			d.sortGroupExpr(sb.Expr, targets, targets)
 			d.sortOptions(sb)
 		}
 	}
@@ -261,7 +265,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 				}
 			} else {
 				for _, t := range rv.Subquery.Targets {
-					r.cols = append(r.cols, figureColname(t))
+					r.cols = append(r.cols, parser.OutputName(t))
 				}
 			}
 		case rv.TableFunc != nil:
@@ -315,14 +319,15 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 			if schema == "" {
 				schema = "public"
 			}
+			r.tbl = tbl
 			r.system = catalog.HasSystemColumns(tbl)
-			r.relname = pgQuoteIdent(strings.ToLower(tbl.Name))
-			if !d.visible(schema, strings.ToLower(tbl.Name)) {
+			r.relname = pgQuoteIdent(tbl.Name)
+			if !d.visible(schema, tbl.Name) {
 				r.relname = pgQuoteIdent(schema) + "." + r.relname
 			}
 			r.refname = rv.Alias
 			if r.refname == "" {
-				r.refname = strings.ToLower(rv.Name)
+				r.refname = rv.Name
 			}
 			if catalog.IsStoredName(rv.Schema) && rv.Alias == rv.Name {
 				r.shown = tbl.Name
@@ -347,22 +352,6 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 		d.rtes = append(d.rtes, r)
 	}
 	d.useprefix = len(d.rtes) != 1
-}
-
-// figureColname is FigureColname's default output name for a target.
-func figureColname(t parser.ResTarget) string {
-	if t.Alias != "" {
-		return t.Alias
-	}
-	switch e := t.Expr.(type) {
-	case *parser.ColumnRef:
-		return e.Column
-	case *parser.FuncCall:
-		if e.Operator == nil {
-			return e.Name.Name
-		}
-	}
-	return "?column?"
 }
 
 // expandStar replaces each `*` over one relation by the columns it stood for
@@ -407,34 +396,38 @@ func (d *viewDeparser) targetList(targets []parser.ResTarget, colnames []string)
 		}
 		d.appendString(sep)
 		sep = ", "
-		mark := len(d.buf)
+		before := d.buf
+		d.buf = nil
 		attname := ""
 		isVar := false
 		if c, ok := t.Expr.(*parser.ColumnRef); ok {
-			from := len(d.buf)
 			d.columnRef(c)
 			attname, isVar = c.Column, true
-			if text := string(d.buf[from:]); !strings.HasSuffix("."+text, "."+pgQuoteIdent(attname)) {
+			if text := string(d.buf); !strings.HasSuffix("."+text, "."+pgQuoteIdent(attname)) {
 				attname = "" // renamed since
 			}
 		} else {
 			d.expr(t.Expr)
 		}
-		colname := figureColname(t)
+		colname := parser.OutputName(t)
 		if i < len(colnames) {
 			colname = colnames[i]
 		}
 		if !isVar || attname != colname {
 			d.appendString(" AS " + pgQuoteIdent(colname))
 		}
-		if i > 0 {
-			// colno > 1 with wrapColumn 0: always wrap. The target text was
-			// appended already; move it behind the line break.
-			item := append([]byte(nil), d.buf[mark:]...)
-			d.buf = d.buf[:mark]
-			d.contextKeyword("", -prettyIndentStd, prettyIndentStd, prettyIndentVar)
-			d.buf = append(d.buf, item...)
+		if !d.ok {
+			return
 		}
+		item := d.buf
+		d.buf = before
+		if item[0] == '\n' {
+			d.removeTrailingSpaces()
+		} else if i > 0 {
+			// colno > 1 with wrapColumn 0: always wrap.
+			d.contextKeyword("", -prettyIndentStd, prettyIndentStd, prettyIndentVar)
+		}
+		d.buf = append(d.buf, item...)
 	}
 }
 
@@ -721,12 +714,29 @@ func vdTypeName(t vdType) string {
 	return "text"
 }
 
+// columnType is the type of a column of a relation, and its name as columnRef
+// prints it.
+func (d *viewDeparser) columnType(c *parser.ColumnRef) (typ uint32, typmod int32, name string, ok bool) {
+	mark := len(d.buf)
+	owner := d.columnRef(c)
+	name = string(d.buf[mark:])
+	d.buf = d.buf[:mark]
+	if !d.ok || owner == nil || owner.tbl == nil {
+		d.ok = true
+		return 0, 0, "", false
+	}
+	was := *c
+	was.Column = cmp.Or(owner.now[c.Column], c.Column)
+	typ, typmod, _, ok = tableColumn(d.printer.ctx, owner.tbl, &was)
+	return typ, typmod, name, ok
+}
+
 // columnRef is get_variable: the column, qualified by its RTE's refname when
-// the range table holds more than one entry.
-func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
+// the range table holds more than one entry. It returns the entry.
+func (d *viewDeparser) columnRef(c *parser.ColumnRef) *vdRTE {
 	if c.Schema != "" || c.Column == "" || c.Column == "*" {
 		d.fail()
-		return
+		return nil
 	}
 	var owner *vdRTE
 	if c.Table != "" {
@@ -742,7 +752,7 @@ func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
 				if col == c.Column {
 					if owner != nil && owner != r {
 						d.fail() // ambiguous; the analyzer would have refused it
-						return
+						return nil
 					}
 					owner = r
 				}
@@ -754,7 +764,7 @@ func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
 			if r.system {
 				if owner != nil {
 					d.fail()
-					return
+					return nil
 				}
 				owner = r
 			}
@@ -762,18 +772,38 @@ func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
 	}
 	if owner == nil {
 		d.fail()
-		return
+		return nil
 	}
 	if d.useprefix {
 		d.appendString(pgQuoteIdent(cmp.Or(owner.shown, owner.refname)) + ".")
 	}
 	d.appendString(pgQuoteIdent(cmp.Or(owner.now[c.Column], c.Column)))
+	return owner
+}
+
+// typedExpr prints e if it has only what exprPrinter knows.
+func (d *viewDeparser) typedExpr(e parser.Expr) (*ruleNode, bool) {
+	p := d.printer
+	if p == nil || p.ctx == nil {
+		return nil, false
+	}
+	n, err := p.analyze(e)
+	if err != nil {
+		return nil, false
+	}
+	p.buf, p.indent = d.buf, d.indentLevel
+	p.expr(n, false)
+	d.buf = p.buf
+	return n, true
 }
 
 // expr is get_rule_expr for the supported node kinds (non-pretty
 // parenthesisation: every operator expression is wrapped).
 func (d *viewDeparser) expr(e parser.Expr) {
 	if !d.ok {
+		return
+	}
+	if _, ok := d.typedExpr(e); ok {
 		return
 	}
 	switch x := e.(type) {
@@ -1019,8 +1049,17 @@ func (d *viewDeparser) sortOptions(sb parser.SortBy) {
 }
 
 // sortGroupExpr is get_rule_sortgroupclause: a positional reference names a
-// target entry, printed as its expression.
-func (d *viewDeparser) sortGroupExpr(e parser.Expr, targets []parser.ResTarget) {
+// target entry, printed as its expression, and so does a name that one of named
+// has (findTargetlistEntrySQL92).
+func (d *viewDeparser) sortGroupExpr(e parser.Expr, targets, named []parser.ResTarget) {
+	if c, ok := e.(*parser.ColumnRef); ok && c.Table == "" {
+		for _, t := range named {
+			if parser.OutputName(t) == c.Column {
+				e = t.Expr
+				break
+			}
+		}
+	}
 	if ic, ok := e.(*parser.IntegerConst); ok {
 		if ic.Value < 1 || int(ic.Value) > len(targets) {
 			d.fail()
@@ -1032,7 +1071,20 @@ func (d *viewDeparser) sortGroupExpr(e parser.Expr, targets []parser.ResTarget) 
 			return
 		}
 	}
-	d.expr(e)
+	mark := len(d.buf)
+	n, typed := d.typedExpr(e)
+	if !typed {
+		d.expr(e)
+	}
+	_, column := e.(*parser.ColumnRef)
+	_, call := e.(*parser.FuncCall)
+	if column || typed && (n.kind == ruleVar || n.kind == ruleConst) {
+		return
+	}
+	// A function would look like the start of ROLLUP and such.
+	if d.pretty || typed && (n.kind == ruleFunc || n.kind == ruleSyntax || n.kind == ruleCastFunc) || !typed && call {
+		d.buf = append(slices.Insert(d.buf, mark, '('), ')')
+	}
 }
 
 // orderedSetCall is get_agg_expr for an ordered-set aggregate:
@@ -1135,7 +1187,7 @@ func (d *viewDeparser) exprColumnType(e parser.Expr) string {
 		}
 		for i, col := range r.cols {
 			if col == c.Column && i < len(r.types) {
-				return strings.ToLower(r.types[i])
+				return r.types[i]
 			}
 		}
 	}

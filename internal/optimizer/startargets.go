@@ -3,7 +3,6 @@ package optimizer
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -229,11 +228,11 @@ func fieldTargets(is *parser.IndirectionStar, n int, ctx *resolveContext) ([]par
 			fields, ok = outParamRecordFields(ctx.cat, arg)
 		}
 		if !ok {
-			if strings.EqualFold(typ.Name, "record") {
+			if typ.Name == "record" {
 				return nil, &PlanError{Code: "42809", Message: "record type has not been registered"}
 			}
 			return nil, &PlanError{Code: "42809",
-				Message: fmt.Sprintf("type %s is not composite", catalog.ArgTypeDisplayAlias(strings.ToLower(typeNameWithArray(typ))))}
+				Message: fmt.Sprintf("type %s is not composite", catalog.ArgTypeDisplayAlias(typeNameWithArray(typ)))}
 		}
 		for _, f := range fields {
 			names = append(names, f.name)

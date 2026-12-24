@@ -1,0 +1,31 @@
+-- the columns of the condition of an outer join that became an anti join are fetched for a subquery, too
+set client_min_messages=warning;
+create extension postgres_fdw;
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+create table l1(k int, v int); create table l2(k int, w int);
+insert into l1 select i, i%7 from generate_series(1,49) i; insert into l2 select i, i%5 from generate_series(1,49,2) i;
+create foreign table a(k int, v int) server lb options (table_name 'l1');
+create foreign table b(k int, w int) server lb options (table_name 'l2');
+create view vb as select k, w from b where w > 1;
+analyze l1; analyze l2; analyze a; analyze b;
+select count(*) from a x left join (select k from b) y on x.k = y.k where y.k is null;
+select count(*) from a x left join (select k from b) y using (k) where y.k is null;
+select count(*) from a x natural left join (select k from b) y where y.k is null;
+select count(*) from a x left join (select k as j from b) y on k = j where j is null;
+select count(*) from a x left join vb on x.k = vb.k where vb.k is null;
+select count(*) from a x left join vb y on x.k = y.k and y.w < 4 where y.k is null;
+select count(*) from (select k from b) y right join a x on x.k = y.k where y.k is null;
+select count(*) from a x left join (select k + 1 as k, w from b) y on x.k = y.k and x.v <> y.w where y.k is null;
+select count(*) from a x left join (select k, w from b) y on x.k = y.k and y.w is null where y.k is null;
+select count(*) from a x left join (select b.k, a.v from b join a on a.k = b.k) y on x.k = y.k where y.k is null;
+select count(*) from a x left join (select k from (select k, w from b) z) y on x.k = y.k where y.k is null;
+select count(*) from a x left join (select k, w from b) y on x.k = y.k left join (select k from b) z on z.k = x.k + 1 where z.k is null;
+select count(*) from a x left join (with c as (select k from b) select * from c) y on x.k = y.k where y.k is null;
+with c as (select k from b) select count(*) from a x left join c on x.k = c.k where c.k is null;
+select count(*) from a x where not exists (select 1 from (select k from b) y where y.k = x.k);
+select count(*) from a x where exists (select 1 from a z left join (select k from b) y on z.k = y.k where y.k is null and z.k = x.k);
+explain (verbose, costs off) select x.k from a x left join (select k, w from b) y on x.k = y.k where y.k is null;
+explain (verbose, costs off) select x.k from a x left join vb on x.k = vb.k where vb.k is null;

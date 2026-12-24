@@ -13,7 +13,7 @@ import (
 // aliases included: integer, bigint, double precision, character varying,
 // timestamp with time zone, ...) to the internal type name.
 func commonTypeCanonical(name string) string {
-	switch n := strings.ToLower(strings.TrimSpace(name)); n {
+	switch n := strings.TrimSpace(name); n {
 	case "smallint", "smallserial", "serial2":
 		return "int2"
 	case "integer", "int", "serial", "serial4":
@@ -48,7 +48,7 @@ func commonTypeCanonical(name string) string {
 // commonTypeCategory is pg_type.typcategory for the types select_common_type
 // is modelled over here, with the category's preferred type.
 func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "int4", "int8", "numeric", "float4":
 		return 'N', false, true
 	case "float8":
@@ -72,7 +72,6 @@ func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
 // implicitlyCoercible reports pg_cast's implicit (or binary-coercible)
 // conversions among the modelled types — can_coerce_type(..., COERCION_IMPLICIT).
 func implicitlyCoercible(from, to string) bool {
-	from, to = strings.ToLower(from), strings.ToLower(to)
 	if from == to {
 		return true
 	}
@@ -96,7 +95,7 @@ func implicitlyCoercible(from, to string) bool {
 
 // commonTypeDisplayName is format_type_be's spelling for the error text.
 func commonTypeDisplayName(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2":
 		return "smallint"
 	case "int4":
@@ -122,7 +121,7 @@ func commonTypeDisplayName(name string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 // isUnknownTypedArg reports a NULL or an untyped string literal — the
@@ -415,7 +414,7 @@ func coerceLiteralOperand(e, other Expr) Expr {
 	if !ok || t.IsArray {
 		return e
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	switch name {
 	case "cidr":
 		name = "inet"

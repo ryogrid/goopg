@@ -13,7 +13,7 @@ import (
 // of a jsonb object reads as an array too, so the values do not tell.
 func isJSONBContains(x *optimizer.BinaryOp) bool {
 	return (x.Op == parser.OpContains || x.Op == parser.OpContainedBy) &&
-		(strings.EqualFold(optimizer.ExprType(x.Left).Name, "jsonb") || strings.EqualFold(optimizer.ExprType(x.Right).Name, "jsonb"))
+		(optimizer.ExprType(x.Left).Name == "jsonb" || optimizer.ExprType(x.Right).Name == "jsonb")
 }
 
 // evalJSONBContains is jsonb_contains(l, r) (jsonb_op.c).

@@ -4962,7 +4962,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if !arg.IsNull() {
 				// For integer inputs, use exact big.Int arithmetic (matching PG int4_accum/int8_accum).
 				inputIsInt := func() bool {
-					switch strings.ToLower(call.InputType.Name) {
+					switch call.InputType.Name {
 					case "int2", "int4", "int8", "int", "integer", "smallint", "bigint",
 						"serial", "bigserial", "smallserial":
 						return true
@@ -4991,10 +4991,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// For pure numeric inputs (not float4/float8 cast), use exact rational
 				// arithmetic matching PG's numeric_accum path. M0097-0125.
 				if arg.Kind == KindNumeric && !isFloat4TypeName(call.InputType.Name) &&
-					strings.ToLower(call.InputType.Name) != "float4" &&
-					strings.ToLower(call.InputType.Name) != "float8" &&
-					strings.ToLower(call.InputType.Name) != "real" &&
-					strings.ToLower(call.InputType.Name) != "double precision" {
+					call.InputType.Name != "float4" &&
+					call.InputType.Name != "float8" &&
+					call.InputType.Name != "real" &&
+					call.InputType.Name != "double precision" {
 					if st.numericSx == nil {
 						st.numericExact = true
 						st.numericSx = new(big.Rat)
@@ -5251,7 +5251,7 @@ func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimi
 }
 
 func isFloat4TypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float4", "real":
 		return true
 	default:
@@ -5340,7 +5340,7 @@ func inputIsInt32(name string) bool {
 	case "int2", "int4", "int", "integer", "smallint", "serial", "smallserial":
 		return true
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "int4", "int", "integer", "smallint", "serial", "smallserial":
 		return true
 	}
@@ -6386,7 +6386,7 @@ func userAggInitState(ua *catalog.UserAggregate, ctx *Context) (Datum, error) {
 		return NullDatum, nil
 	}
 	ic := NewStringDatum(*ua.InitCond)
-	switch t := strings.ToLower(ua.SType); {
+	switch t := ua.SType; {
 	case strings.HasSuffix(t, "[]"), strings.HasPrefix(t, "any"), t == "internal":
 		return ic, nil // arrays are kept as text
 	default:
@@ -6490,7 +6490,7 @@ func (o *aggregateOp) userAggArgs(call *optimizer.AggregateCall, arg Datum, slot
 	}
 	ua := call.UserAgg
 	fixed := len(ua.ArgTypes) - 1
-	if !ua.Variadic || call.ExplicitArray || fixed < 0 || fixed >= len(args) || strings.EqualFold(ua.ArgTypes[fixed], "any") {
+	if !ua.Variadic || call.ExplicitArray || fixed < 0 || fixed >= len(args) || ua.ArgTypes[fixed] == "any" {
 		return args, nil
 	}
 	elems, nulls := make([]string, len(args)-fixed), make([]bool, len(args)-fixed)
@@ -6726,7 +6726,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		float4Input := isFloat4TypeName(call.WithinGroupKeyType.Name)
 		var lerpErr error
 		one := func(pf float64) string { return percentileContOneFloat(orderedVals, n, pf, float4Input) }
-		isInterval := strings.EqualFold(call.WithinGroupKeyType.Name, "interval")
+		isInterval := call.WithinGroupKeyType.Name == "interval"
 		if isInterval {
 			one = func(pf float64) string {
 				d, err := percentileContInterval(orderedVals, pf, call.Pos())

@@ -9,7 +9,7 @@ import "strings"
 func NumericMath(name string, args []Expr) bool {
 	numeric := strings.EqualFold(name, "log") && len(args) == 2
 	for _, a := range args {
-		switch strings.ToLower(exprType(a).Name) {
+		switch exprType(a).Name {
 		case "numeric", "decimal":
 			numeric = true
 		case "float8", "float4", "real", "double precision", "double", "float":

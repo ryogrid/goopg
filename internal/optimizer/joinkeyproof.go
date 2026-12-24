@@ -35,7 +35,6 @@ package optimizer
 
 import (
 	"math"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -145,7 +144,7 @@ func sameBtreeFamily(a, b catalog.Type) bool {
 	if a.Name == "" || b.Name == "" || a.IsArray != b.IsArray {
 		return false
 	}
-	an, bn := strings.ToLower(a.Name), strings.ToLower(b.Name)
+	an, bn := a.Name, b.Name
 	if an == bn {
 		return true
 	}

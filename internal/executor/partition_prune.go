@@ -100,14 +100,14 @@ func pruneArgOf(ctx *Context, key *partition.Key, i int, d Datum, from, to strin
 	switch {
 	case from == optimizer.UnknownTypeName && d.Kind == KindString:
 		// The type of the operator has no length or precision.
-		if isCharType(strings.ToLower(typ.Name)) && len(typ.Args) > 0 {
+		if isCharType(typ.Name) && len(typ.Args) > 0 {
 			typ.Name = "bpchar"
 		}
 		typ.Args = nil
 		d, err = typedFieldInput(ctx, typ, d.StringValue(), 0)
 	case from == optimizer.UnknownTypeName:
 		if !typ.IsArray {
-			d, err = evalCast(d, strings.ToLower(typ.Name), 0, ctx)
+			d, err = evalCast(d, typ.Name, 0, ctx)
 		}
 	case from == "bpchar" && to == "text":
 		d = NewStringDatum(strings.TrimRight(d.StringValue(), " "))
@@ -117,7 +117,7 @@ func pruneArgOf(ctx *Context, key *partition.Key, i int, d Datum, from, to strin
 	if err != nil {
 		return arg, err
 	}
-	name := strings.ToLower(typ.Name)
+	name := typ.Name
 	switch {
 	case typ.IsArray || from == optimizer.UnknownTypeName:
 	case to == "timestamptz" && isPlainTimeTypeName(name):

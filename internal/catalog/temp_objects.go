@@ -87,7 +87,7 @@ func (c *InMemory) HasPermanentType(name string, dbOid uint32) bool {
 		return true
 	}
 	for _, t := range c.ns(dbOid).tables {
-		if !t.Temp && !t.Virtual && strings.EqualFold(t.Name, name) {
+		if !t.Temp && !t.Virtual && t.Name == name {
 			return true
 		}
 	}

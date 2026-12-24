@@ -51,7 +51,7 @@ func planJSONRecord(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 			}
 		} else {
 			types[i] = pgTypeofDisplayName(t)
-			matches = matches && strings.EqualFold(t.Name, typ) && !t.IsArray
+			matches = matches && t.Name == typ && !t.IsArray
 		}
 		args[i] = e
 	}

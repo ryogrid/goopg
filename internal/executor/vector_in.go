@@ -8,7 +8,7 @@ import (
 // vectorIn is int2vectorin or oidvectorin.
 func vectorIn(typeName, s string, pos int) (string, error) {
 	elem, bits := "smallint", 16
-	if strings.EqualFold(typeName, "oidvector") {
+	if typeName == "oidvector" {
 		elem, bits = "oid", 0
 	}
 	var out []string

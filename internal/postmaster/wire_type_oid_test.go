@@ -89,7 +89,7 @@ func TestWireTypeOID(t *testing.T) {
 		{catalog.Type{Name: "regclass"}, 2205},
 		{catalog.Type{Name: "record"}, 2249},
 		{catalog.Type{Name: "int4range"}, 3904},
-		{catalog.Type{Name: "BYTEA"}, 17},
+		{catalog.Type{Name: "BYTEA"}, 25},
 		// Types PG resolves away stay text.
 		{catalog.Type{Name: "text"}, 25},
 		{catalog.Type{Name: ""}, 25},
