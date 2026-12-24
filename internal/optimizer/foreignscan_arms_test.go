@@ -18,6 +18,7 @@ var seqScanOnly = map[string]struct {
 	n   int
 	why string
 }{
+	"backwardscan.go:SupportsBackwardScan":            {1, "a foreign scan cannot step back"},
 	"cardinality.go:IsSmallDimensionSide":              {1, "reads a size hint that only heap scans get"},
 	"scan_input_rewrite.go:findSeqScanOfColumn":        {1, "looks for a scan to make an index scan of"},
 	"considerparallel.go:addBaseRelPartialPaths":       {1, "no parallel foreign scans"},

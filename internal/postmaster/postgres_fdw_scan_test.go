@@ -50,19 +50,14 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
 	"EXPLAIN writes the filter or the join differently for local tables too": {
-		`EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)`,
-		`\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)`,
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
-		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`,
-		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`,
-		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
 		`\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
 		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
-	"DISTINCT and window functions sort what is sorted": {
-		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
+	"window functions sort what is sorted": {
+		`\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
 	"another join method, and the column b of both": {
 		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,

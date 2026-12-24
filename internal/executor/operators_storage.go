@@ -1518,7 +1518,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// Two consequences worth stating rather than discovering: this removes
 	// pool-pollution protection for exactly the large relations the ring
 	// exists to protect, and — because the hint-bit path is gated on
-	// `o.pinned != nil`, which is nil under the ring — it turns hint-bit
+	// `o.pinned != nil`, which is nil for the ring's private pages — it turns hint-bit
 	// writing ON for those scans. Both are latched and PG-consistent, but
 	// neither is implied by the phrase "disable a buffering strategy".
 	if o.pscan == nil && ctx.Pool != nil && int(n) > ctx.Pool.Capacity()/4 {
@@ -1533,24 +1533,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 // Open so the two release paths cannot drift. Position fields are left to
 // the caller.
 func (o *seqScanOp) releaseScanState() {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		// M0100-0005e: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released before
-		// yielding the slot). At Close-time we hold only the pin
-		// — drop it. A double-RUnlock here surfaces as
-		// `sync: RUnlock of unlocked RWMutex` for any consumer
-		// (e.g. Limit, top-N Sort, or any client that closes
-		// before exhausting the scan). M0100-0005y caught this
-		// via `SELECT tableoid::regclass FROM t LIMIT 1`.
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: scrub tail poison before the pooled row is released so
 		// a poisoned buffer never leaks into a later flag-off scan.
@@ -1576,16 +1560,8 @@ func (o *seqScanOp) releaseScanState() {
 // scan is not finished; statReturned keeps accumulating and Close
 // records the total once.
 func (o *seqScanOp) rewind() error {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: same poison scrub as releaseScanState.
 		scrubDeformPoison(o.scanRow)
@@ -1678,13 +1654,16 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			if o.ring != nil {
-				// Ring strategy: cache hit → pool slot (with RLock);
+				// Ring strategy: cache hit → pool slot (pinned);
 				// cache miss → private ring buffer (no pool eviction).
 				page, err := o.ring.AcquirePage(o.curBlock)
 				if err != nil {
 					return nil, err
 				}
 				o.activePage = page
+				if o.pinned = o.ring.Slot(); o.pinned != nil {
+					o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
+				}
 			} else {
 				slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 				if err != nil {
@@ -2278,13 +2257,16 @@ func (o *seqScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool
 
 func (o *seqScanOp) releasePinned() {
 	if o.ring != nil {
+		o.dropPin()
 		o.ring.ReleasePage()
-		o.activePage = nil
+		o.pinned, o.activePage = nil, nil
 	} else if o.pinned != nil {
 		// M0100-0005: page RLock is now scoped per tuple inside
 		// Next() (acquired before PageGetHeapTuple, released
 		// before yielding the slot). When releasePinned runs we
-		// hold only the pin — drop it.
+		// hold only the pin — drop it. A double-RUnlock here surfaces as
+		// `sync: RUnlock of unlocked RWMutex` for any consumer that closes
+		// the scan before its end (M0100-0005y).
 		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
@@ -2902,7 +2884,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
-	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -2991,35 +2972,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := o.route.flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 
-		// BEFORE INSERT triggers (M0096-0012).
-		if len(o.plan.Table.Triggers) > 0 {
+		// BEFORE INSERT triggers (M0096-0012). Those for a partition are its own,
+		// below.
+		if !isPartitioned && len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
-			}
-			row = newRow
-			if err := o.route.localStays(row); err != nil {
-				return nil, err
-			}
-		}
-
-		if parts != nil {
-			newRow, ok, err := parts.beforeRow(row, o.route.flush)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
 			}
 			row = newRow
 		}
@@ -3081,6 +3044,13 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			partRow, ok, err := beforeInsertInPartition(o.ctx, partTable, partRow, o.route.flush)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 			// The partition may have another generation expression.
 			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
@@ -3091,7 +3061,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
+			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return nil, cerr
 			}
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
@@ -3144,11 +3114,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 				return nil, err
-			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
-				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {

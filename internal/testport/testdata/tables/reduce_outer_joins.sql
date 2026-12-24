@@ -1,0 +1,48 @@
+-- Conditions that need a column not to be NULL make an outer join an inner one
+-- (find_nonnullable_rels), others must not.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE a (x int, t text);
+CREATE TABLE b (x int, y int, t text, f bool);
+INSERT INTO a VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+INSERT INTO b VALUES (1, 1, 'ab', true), (2, NULL, 'b', false), (3, 3, NULL, NULL);
+CREATE FUNCTION strictf(int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 > 0';
+CREATE FUNCTION laxf(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 IS NULL; END';
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y IN (1, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y NOT IN (1, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR b.y > 2 OR b.t LIKE 'b%';
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR a.x > 2;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.t NOT LIKE 'b%';
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.f;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE NOT b.f;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.f IS FALSE;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT UNKNOWN;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT TRUE;
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE laxf(b.y);
+EXPLAIN (COSTS OFF) SELECT * FROM a FULL JOIN b ON a.x = b.x WHERE b.y IN (1, 3) AND length(a.t) = 1;
+EXPLAIN (COSTS OFF) SELECT * FROM a FULL JOIN b ON a.x = b.x WHERE a.x IN (1, 3);
+-- a row that has no partner has NULL in b.y, but so has the one of 2
+EXPLAIN (COSTS OFF) SELECT a.x FROM a LEFT JOIN b ON a.x = coalesce(b.y, b.x) WHERE b.y IS NULL;
+SELECT a.x, b.x FROM a LEFT JOIN b ON a.x = coalesce(b.y, b.x) WHERE b.y IS NULL ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y IN (1, 2) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y NOT IN (1, 2) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y = 1 OR a.x > 2 ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE NOT (b.y = 1 AND a.t = 'x') ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y > 1) IS NOT TRUE ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE laxf(b.y) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE strictf(b.y) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(b.y, 1) <> ROW(1, 2) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(1, b.y) < ROW(2, 2) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE ROW(b.y, 1) = ROW(1, 1) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y, 5) NOT IN ((1, 1), (3, 3)) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE (b.y, 1) IN ((1, 1), (3, 3)) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL ('{}'::int[]) ORDER BY 1;
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL (ARRAY[1]) ORDER BY 1;
+PREPARE p(int[]) AS SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y <> ALL ($1) ORDER BY 1;
+EXECUTE p('{}');
+EXECUTE p('{1}');
+PREPARE q(int[]) AS SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE NOT (b.y = ANY ($1) AND a.x > 0) ORDER BY 1;
+EXECUTE q('{1}');
+DROP TABLE a, b;
+DROP FUNCTION strictf, laxf;

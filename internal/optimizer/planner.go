@@ -493,7 +493,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.TruncateStmt, *parser.AlterTableStmt,
 		*parser.CreateFunctionStmt, *parser.DropFunctionStmt, *parser.AlterFunctionStmt,
 		*parser.CreateProcedureStmt, *parser.DropProcedureStmt,
-		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
+		*parser.CreateTriggerStmt, *parser.DropTriggerStmt, *parser.AlterTriggerRenameStmt,
 		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.DropCompatStmt,
@@ -919,6 +919,7 @@ type rangeBinding struct {
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
+	usingReads  []usingRead     // of all joins of a FROM item, at its first binding
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -2615,8 +2616,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// aggregate joins the Passthrough list BEFORE the election, so no
 		// candidate that narrows the aggregate's input can omit it.
 		prefetchFuncDepPassthroughs(s, agg)
-		if _, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction); gerr != nil {
+		grouped, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction)
+		if gerr != nil {
 			return nil, gerr
+		}
+		if grouped != Node(agg.node) { // partition by partition, with HAVING
+			agg.serial, agg.appended, node = node, grouped, grouped
 		}
 		// B-01c second cut: the producer above may replace the
 		// Aggregate's child with a narrower IndexOnlyScan and remap the
@@ -3042,6 +3047,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	if agg != nil && agg.appended != nil && len(agg.appended.Output()) != len(agg.node.Output()) {
+		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column was added to a partitionwise grouping"}
+	}
 	entries := targets
 	if selectSrfPending != nil {
 		entries = selectSrfPending.OtherExprs
@@ -8137,6 +8145,10 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		node := &PgPartitionTree{pos: tf.Pos(), FuncName: tf.Name, Arg: arg, schema: schema}
 		tbl := &catalog.Table{Name: alias, Columns: cols}
 		b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
+		if tf.WithOrdinality { // psql's \d
+			node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
+			return node2, b2, nil
+		}
 		return node, b, nil
 	}
 	if strings.EqualFold(tf.Name, "pg_options_to_table") {
@@ -9242,11 +9254,7 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 func buildUsingPredicate(pos int, cols []string, leftCtx, rightCtx *resolveContext) (Expr, error) {
 	var pred Expr
 	for _, col := range cols {
-		l, err := resolveColumnRef(&parser.ColumnRef{Column: col}, leftCtx)
-		if err != nil {
-			return nil, err
-		}
-		r, err := resolveColumnRef(&parser.ColumnRef{Column: col}, rightCtx)
+		l, r, err := usingColumns(pos, col, leftCtx, rightCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -9479,6 +9487,9 @@ type aggregateSurface struct {
 	// i.e. every slot is common. Only these slots may prove a functional
 	// dependency; see isColumnFunctionallyDetermined. M0125-0048.
 	groupCommonSlots map[int]bool
+	// appended is the plan of the grouping if it is an Append of the grouped
+	// partitions, and serial the plan without, with HAVING above node.
+	appended, serial Node
 	// node is the Aggregate plan node; mutated by resolveExprAfterAggregate
 	// when functionally-determined passthrough columns are discovered.
 	node *Aggregate
@@ -12725,6 +12736,20 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		}
 	case "min", "max":
 		outType = minMaxType(exprType(argExpr))
+	case "bool_and", "bool_or", "every":
+		outType = catalog.Type{Name: "bool"}
+	case "bit_and", "bit_or", "bit_xor", "any_value":
+		outType = typeWithoutTypmod(exprType(argExpr))
+		if outType.Name == "" || outType.Name == "unknown" {
+			outType = catalog.Type{Name: "text"}
+		}
+	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
+		outType = catalog.Type{Name: "numeric"}
+		if isFloatTypeName(exprType(argExpr).Name) {
+			outType = catalog.Type{Name: "float8"}
+		}
+	case "xmlagg":
+		outType = catalog.Type{Name: "xml"}
 	case "regr_count":
 		outType = catalog.Type{Name: "int8"}
 	case "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",

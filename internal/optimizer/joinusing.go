@@ -186,6 +186,32 @@ func readsOwnRow(e Expr) bool {
 	return reads
 }
 
+// usingRead is the equality that USING or NATURAL stands for.
+type usingRead struct {
+	pos         int
+	left, right Expr
+}
+
+// usingColumns are the columns with a merged name, of the join at pos. PostgreSQL
+// gives them no position; here it tells where a condition comes from
+// (foreignNeed), and so the two sides have different ones, both in the word JOIN.
+func usingColumns(pos int, name string, left, right *resolveContext) (l, r Expr, err error) {
+	if l, err = resolveColumnRef(&parser.ColumnRef{Column: name}, left); err != nil {
+		return nil, nil, err
+	}
+	if r, err = resolveColumnRef(&parser.ColumnRef{Column: name}, right); err != nil {
+		return nil, nil, err
+	}
+	for i, e := range []Expr{l, r} {
+		walkExprTree(e, func(x Expr) {
+			if c, ok := x.(*ColumnRef); ok {
+				c.pos = pos + i
+			}
+		})
+	}
+	return l, r, nil
+}
+
 // joinedBindings is what the joins of one FROM item make of its n bindings: the
 // columns of *. nil means all columns, binding by binding.
 type joinedBindings struct {
@@ -255,6 +281,15 @@ func joinedContext(j *parser.JoinExpr, left, right *resolveContext) (*resolveCon
 	j.Using = using
 	bindings := slices.Concat(left.bindings, right.bindings)
 	bindings[n].joined, bindings[0].joined = nil, joined
+	reads := slices.Concat(left.bindings[0].usingReads, right.bindings[0].usingReads)
+	for _, col := range using {
+		l, r, err := usingColumns(j.Pos(), col, left, right)
+		if err != nil {
+			return nil, err
+		}
+		reads = append(reads, usingRead{j.Pos(), l, r})
+	}
+	bindings[n].usingReads, bindings[0].usingReads = nil, reads
 	if len(using) > 0 {
 		// buildMergedJoinVar (parse_clause.c): the merged column is the
 		// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN

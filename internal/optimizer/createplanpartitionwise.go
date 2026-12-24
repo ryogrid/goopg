@@ -52,7 +52,11 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 		// Slice 5: the merge compares the children's rows on the pathkeys,
 		// read from the Append's layout every child is projected to.
 		index := lay.bindingIndex()
-		for _, pk := range p.Pathkeys {
+		keys := p.Pathkeys
+		if p.mergeKeys != nil {
+			keys = p.mergeKeys
+		}
+		for _, pk := range keys {
 			e := translateToLayout("merge append key", pk.Expr, lay, index)
 			mergeKeys = append(mergeKeys, SortKey{Expr: e, Desc: !pk.SortAsc, NullsFirst: pk.NullsFirst})
 		}
@@ -72,6 +76,15 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 	}
 	if so, ok := root.(*SetOp); ok {
 		so.ordered = !p.pwMerge && len(p.Pathkeys) > 0
+		l := p.pwLevel
+		if l == nil && len(p.pwParents) == 1 {
+			if parent := p.pwParents[0]; parent.partitioned != nil && parent.subpartRTIDs[parent.partitioned.root.OID] != 0 {
+				l = parent
+			}
+		}
+		if l != nil {
+			so.AppendRelName, so.RTID, so.SubpartitionMerge = l.AppendRelName, l.subpartRTIDs[l.partitioned.root.OID], true
+		}
 	}
 	if len(p.pwParents) == 1 && !isInheritanceAppendRel(p.pwParents[0]) {
 		labelUnionAll(root, p.pwParents[0], p.pwNumbers)

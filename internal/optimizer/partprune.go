@@ -824,7 +824,7 @@ func immutableInput(typ, value string) bool {
 // except between strings and dates.
 func isPureTypeName(name string) bool {
 	switch commonTypeCanonical(name) {
-	case "int2", "int4", "int8", "numeric", "float4", "float8", "bool", "text", "varchar", "bpchar", "name", "oid", "date", "timestamp", "interval":
+	case "int2", "int4", "int8", "numeric", "float4", "float8", "bool", "text", "varchar", "bpchar", "name", "oid", "uuid", "date", "timestamp", "interval":
 		return true
 	}
 	return false

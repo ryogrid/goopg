@@ -150,7 +150,7 @@ func newForeignTarget(cat catalog.Catalog, tbl *catalog.Table, only bool, op For
 		return nil, err
 	}
 	planStateOf(cat).foreignLeaves = true
-	return &ForeignTarget{Op: op, Table: withPartitionTriggers(cat, tbl), Server: srv, Routine: mod, RTIndex: 1, OldRow: -1}, nil
+	return &ForeignTarget{Op: op, Table: tbl, Server: srv, Routine: mod, RTIndex: 1, OldRow: -1}, nil
 }
 
 // ForeignInsertOptions is what NewForeignInsertTarget has to know of the
