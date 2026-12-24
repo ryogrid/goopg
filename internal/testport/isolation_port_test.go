@@ -170,7 +170,7 @@ func TestPort_IsolationLockedRows(t *testing.T) {
 	c := newCluster(t, "iso_locked_rows")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	for _, spec := range []string{"locked_plan_nodes", "locked_partitions", "locked_semi_join"} {
+	for _, spec := range []string{"locked_plan_nodes", "locked_partitions", "locked_semi_join", "locked_lateral"} {
 		runIsoSpecStrict(t, root, c, "internal/testport/testdata/isolation/specs/"+spec+".spec")
 	}
 }

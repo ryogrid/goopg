@@ -4118,6 +4118,8 @@ type DistinctOn struct {
 	Child   Node
 	KeyCols []int // indices into the output schema for DISTINCT ON keys
 	schema  Schema
+	// semiJoin: it makes the inner side of a semi join unique (create_unique_path).
+	semiJoin bool
 	// PartialUnique marks the per-worker dedup node of the parallel
 	// `Unique -> Gather Merge -> Unique` distinct shape (M0146-0027 slice
 	// 2) — the `*Aggregate.PartialGroup` counterpart. A marked node

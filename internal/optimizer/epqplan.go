@@ -261,12 +261,7 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 			return []Node{x.Right, x.Left}, false, !x.Lateral
 		}
 		if x.Type == JoinTypeSemi || x.Type == JoinTypeAnti {
-			// The inner side is read again. With the outer row bound that needs
-			// nodes that find it on the stack.
-			if x.Lateral && !rebindable(x.Right) {
-				return nil, false, false
-			}
-			return []Node{x.Left}, false, true
+			return []Node{x.Left}, false, true // the inner side is read again
 		}
 		if x.Type.IsRightSemiAnti() {
 			return []Node{x.Right}, false, !x.Lateral
@@ -349,19 +344,6 @@ func RecheckLeaves(n Node) []Node {
 		out = append(out, RecheckLeaves(k)...)
 	}
 	return out
-}
-
-// rebindable reports a plan without copied leaves, whose operators read the
-// outer row from the stack.
-func rebindable(n Node) bool {
-	if copiedLeaf(n) {
-		return false
-	}
-	kids, _, ok := recheckChildren(n)
-	for _, k := range kids {
-		ok = ok && rebindable(k)
-	}
-	return ok
 }
 
 // copiedLeaf reports a node whose rows are carried to LockRows as a whole
@@ -491,6 +473,75 @@ func (p *Project) RowCopyWidth() int {
 		return -1
 	}
 	return len(p.Child.Output())
+}
+
+// ReadsUnionAgain says whether the recheck of a join reads its inner side again:
+// a UNION ALL that PostgreSQL pulls up, if its members have the condition of a
+// lateral join, or if a semi join made its rows unique. The copy of the row is of
+// no use then. In the one case nothing checks it against another version of the
+// outer row, in the other it stands for rows that can fit as well.
+func ReadsUnionAgain(inner Node, lateral bool) bool {
+	for {
+		switch x := inner.(type) {
+		case *Materialize:
+			inner = x.Child
+			continue
+		case *Memoize:
+			inner = x.Child
+			continue
+		case *Project:
+			if !x.rowCopy {
+				return false
+			}
+			child := x.Child
+			if u, ok := child.(*DistinctOn); ok && u.semiJoin {
+				child, lateral = belowSort(u.Child), true
+			}
+			if sub, ok := child.(*SubqueryScan); ok {
+				child = sub.Child
+			}
+			return lateral && simpleUnionAll(child)
+		}
+		return false
+	}
+}
+
+func belowSort(n Node) Node {
+	for {
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *Project:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// simpleUnionAll is is_simple_union_all for a plan. The Append of a table's
+// partitions or children is none: they have the table's row mark.
+func simpleUnionAll(n Node) bool {
+	s, ok := n.(*SetOp)
+	if !ok || !s.All || s.Op != parser.SetOpUnion || s.TlistTypesDiffer || isMemberAppend(s) {
+		return false
+	}
+	for _, m := range [...]Node{s.Left, s.Right} {
+		var unique Node // of a UNION without ALL
+		switch d := m.(type) {
+		case *Distinct:
+			unique = d.Child
+		case *DistinctOn:
+			unique = d.Child
+		}
+		if _, ok := belowSort(unique).(*SetOp); ok {
+			return false
+		}
+		if s, ok := m.(*SetOp); ok && !isMemberAppend(s) && !simpleUnionAll(s) {
+			return false
+		}
+	}
+	return true
 }
 
 // copyRows is a projection of n that carries its rows for EvalPlanQual.
