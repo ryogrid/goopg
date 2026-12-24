@@ -1132,6 +1132,8 @@ type rangeBinding struct {
 	// reachable by name from the parent query. Name resolution skips it;
 	// the derived alias resolves through resolveContext.pulledDerived.
 	pulledHidden bool
+	// pulledLock is then the lock on the subquery.
+	pulledLock inheritedLock
 }
 
 func tableSchema(t *catalog.Table) Schema {
@@ -3684,7 +3686,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			for _, b := range ctx.bindings {
 				// transformLockingClause's all-rels loop ignores RTE_CTE:
 				// a WITH query's rows are not locked. M0146-0007g.
-				if b.cteRef {
+				if b.cteRef || b.pulledHidden {
 					continue
 				}
 				emit(b, strength, policy)
@@ -3697,6 +3699,12 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			if b, ok := findBindingByName(ctx.bindings, name); ok {
 				emit(b, strength, policy)
 			}
+		}
+	}
+	// pull_up_simple_subquery appends the row marks of the subquery.
+	for _, b := range ctx.bindings {
+		if b.pulledHidden && b.pulledLock.strength != 0 && !b.cteRef {
+			emit(b, b.pulledLock.strength, lockWaitPolicyFromParser(b.pulledLock.wait))
 		}
 	}
 	return out, nil
@@ -3736,7 +3744,7 @@ func lockWaitPolicyFromParser(p parser.LockWaitPolicy) LockWaitPolicy {
 
 func findBindingByName(bindings []rangeBinding, name string) (rangeBinding, bool) {
 	for _, b := range bindings {
-		if b.qualifiedOnly {
+		if b.qualifiedOnly || b.pulledHidden {
 			continue
 		}
 		if b.alias != "" {
@@ -4938,7 +4946,14 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		if owner != nil && owner.view != nil {
 			restoreOwner = setViewOwner(cat, owner.view)
 		}
+		st := mustPlanState(cat)
+		lock := st.lock
+		if owner != nil {
+			st.lock = owner.lockIn(lock)
+		}
 		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
+		bodyLock := st.lock.inherited
+		st.lock = lock
 		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
@@ -4956,6 +4971,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			if itemIdx >= c.itemLo && itemIdx < c.itemHi {
 				for i := range itemBindings {
 					itemBindings[i].pulledHidden = true
+					itemBindings[i].pulledLock = bodyLock
 				}
 			}
 			if itemIdx == c.itemHi-1 {
@@ -5039,8 +5055,12 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		}
 	}
 	if lock := mustPlanState(cat).lock; lock.inherited.strength != 0 || len(lock.clauses) > 0 {
-		for _, it := range items {
-			if err := checkLockedNullable(it, lock, bindings, cat); err != nil {
+		for i, it := range items {
+			lock, owner := lock, pulledCandidateOwning(cands, i)
+			if owner != nil {
+				lock = owner.lockIn(lock)
+			}
+			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat)); err != nil {
 				return nil, nil, false, err
 			}
 		}

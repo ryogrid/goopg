@@ -1,0 +1,253 @@
+-- Subqueries and views in FROM are pulled up in a statement with a locking clause too.
+\set VERBOSITY terse
+set client_min_messages = warning;
+SET
+create table a (i int primary key, x text);
+CREATE TABLE
+create table b (i int primary key, x text);
+CREATE TABLE
+create table c (i int, x text);
+CREATE TABLE
+insert into a select i, 'a' || i from generate_series(1, 2000) i;
+INSERT 0 2000
+insert into b select i, 'b' || i from generate_series(1, 1500) i;
+INSERT 0 1500
+insert into c select i, 'c' || i from generate_series(1, 1000) i;
+INSERT 0 1000
+create view va as select i, x from a where i < 100;
+CREATE VIEW
+analyze a, b, c;
+ANALYZE
+set max_parallel_workers_per_gather = 0;
+SET
+\set q 'explain (verbose, costs off)'
+:q select * from (select i from a where i = 50) s for update;
+                QUERY PLAN                 
+-------------------------------------------
+ LockRows
+   Output: a.i, a.ctid
+   ->  Index Scan using a_pkey on public.a
+         Output: a.i, a.ctid
+         Index Cond: (a.i = 50)
+(5 rows)
+
+:q select * from (select i from a where i = 50) s, b where s.i = b.i for update of s;
+                   QUERY PLAN                    
+-------------------------------------------------
+ LockRows
+   Output: a.i, b.i, b.x, a.ctid, b.ctid
+   ->  Nested Loop
+         Output: a.i, b.i, b.x, a.ctid, b.ctid
+         ->  Index Scan using a_pkey on public.a
+               Output: a.i, a.ctid
+               Index Cond: (a.i = 50)
+         ->  Index Scan using b_pkey on public.b
+               Output: b.i, b.x, b.ctid
+               Index Cond: (b.i = 50)
+(10 rows)
+
+:q select * from (select i from a where i = 50) s, b where s.i = b.i for update of b;
+                   QUERY PLAN                    
+-------------------------------------------------
+ LockRows
+   Output: a.i, b.i, b.x, b.ctid, a.ctid
+   ->  Nested Loop
+         Output: a.i, b.i, b.x, b.ctid, a.ctid
+         ->  Index Scan using a_pkey on public.a
+               Output: a.i, a.ctid
+               Index Cond: (a.i = 50)
+         ->  Index Scan using b_pkey on public.b
+               Output: b.i, b.x, b.ctid
+               Index Cond: (b.i = 50)
+(10 rows)
+
+-- The names inside of the subquery are not those of the clause.
+:q select * from (select i from a where i < 50) b1, b where b1.i = b.i for update of b for share of b1;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ LockRows
+   Output: a.i, b.i, b.x, b.ctid, a.ctid
+   ->  Hash Join
+         Output: a.i, b.i, b.x, b.ctid, a.ctid
+         Inner Unique: true
+         Hash Cond: (b.i = a.i)
+         ->  Seq Scan on public.b
+               Output: b.i, b.x, b.ctid
+         ->  Hash
+               Output: a.i, a.ctid
+               ->  Index Scan using a_pkey on public.a
+                     Output: a.i, a.ctid
+                     Index Cond: (a.i < 50)
+(13 rows)
+
+:q select * from (select i from a where i < 50) a, b where a.i = b.i for update of b;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ LockRows
+   Output: a.i, b.i, b.x, b.ctid, a.ctid
+   ->  Hash Join
+         Output: a.i, b.i, b.x, b.ctid, a.ctid
+         Inner Unique: true
+         Hash Cond: (b.i = a.i)
+         ->  Seq Scan on public.b
+               Output: b.i, b.x, b.ctid
+         ->  Hash
+               Output: a.i, a.ctid
+               ->  Index Scan using a_pkey on public.a
+                     Output: a.i, a.ctid
+                     Index Cond: (a.i < 50)
+(13 rows)
+
+:q select * from (select a.i, c.x from a, c where a.i = c.i) s join b on s.i = b.i for no key update skip locked;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ LockRows
+   Output: a.i, c.x, b.i, b.x, b.ctid, a.ctid, c.ctid
+   ->  Hash Join
+         Output: a.i, c.x, b.i, b.x, b.ctid, a.ctid, c.ctid
+         Hash Cond: (a.i = c.i)
+         ->  Hash Join
+               Output: a.i, a.ctid, b.i, b.x, b.ctid
+               Inner Unique: true
+               Hash Cond: (a.i = b.i)
+               ->  Seq Scan on public.a
+                     Output: a.i, a.ctid
+               ->  Hash
+                     Output: b.i, b.x, b.ctid
+                     ->  Seq Scan on public.b
+                           Output: b.i, b.x, b.ctid
+         ->  Hash
+               Output: c.x, c.ctid, c.i
+               ->  Seq Scan on public.c
+                     Output: c.x, c.ctid, c.i
+(19 rows)
+
+:q select * from va, b where va.i = b.i for update;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ LockRows
+   Output: a.i, a.x, b.i, b.x, b.ctid, a.ctid
+   ->  Hash Join
+         Output: a.i, a.x, b.i, b.x, b.ctid, a.ctid
+         Inner Unique: true
+         Hash Cond: (b.i = a.i)
+         ->  Seq Scan on public.b
+               Output: b.i, b.x, b.ctid
+         ->  Hash
+               Output: a.i, a.x, a.ctid
+               ->  Index Scan using a_pkey on public.a
+                     Output: a.i, a.x, a.ctid
+                     Index Cond: (a.i < 100)
+(13 rows)
+
+:q select * from va v, b where v.i = b.i for update of v;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ LockRows
+   Output: a.i, a.x, b.i, b.x, a.ctid, b.ctid
+   ->  Hash Join
+         Output: a.i, a.x, b.i, b.x, a.ctid, b.ctid
+         Inner Unique: true
+         Hash Cond: (b.i = a.i)
+         ->  Seq Scan on public.b
+               Output: b.i, b.x, b.ctid
+         ->  Hash
+               Output: a.i, a.x, a.ctid
+               ->  Index Scan using a_pkey on public.a
+                     Output: a.i, a.x, a.ctid
+                     Index Cond: (a.i < 100)
+(13 rows)
+
+-- WITH queries are not locked, neither are the tables in them.
+:q with w as (select * from a) select * from w, b where w.i = b.i for update;
+                     QUERY PLAN                     
+----------------------------------------------------
+ LockRows
+   Output: a.i, a.x, b.i, b.x, b.ctid, a.ctid
+   ->  Hash Join
+         Output: a.i, a.x, b.i, b.x, b.ctid, a.ctid
+         Inner Unique: true
+         Hash Cond: (a.i = b.i)
+         ->  Seq Scan on public.a
+               Output: a.i, a.x, a.ctid
+         ->  Hash
+               Output: b.i, b.x, b.ctid
+               ->  Seq Scan on public.b
+                     Output: b.i, b.x, b.ctid
+(12 rows)
+
+:q select * from (select * from (select i from b) t) s, a where s.i = a.i for update of s;
+                  QUERY PLAN                   
+-----------------------------------------------
+ LockRows
+   Output: b.i, a.i, a.x, b.ctid, a.ctid
+   ->  Hash Join
+         Output: b.i, a.i, a.x, b.ctid, a.ctid
+         Inner Unique: true
+         Hash Cond: (a.i = b.i)
+         ->  Seq Scan on public.a
+               Output: a.i, a.x, a.ctid
+         ->  Hash
+               Output: b.i, b.ctid
+               ->  Seq Scan on public.b
+                     Output: b.i, b.ctid
+(12 rows)
+
+-- outer joins
+:q select * from a left join (select i from b) s on a.i = s.i for update;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+:q select * from (select a.i, b.i j from a left join b on a.i = b.i) z for update of z;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+-- not pulled up
+:q select * from (select i, count(*) from b group by i) s, a where s.i = a.i for update of s;
+ERROR:  FOR UPDATE is not allowed with GROUP BY clause
+-- rows
+begin;
+BEGIN
+select * from (select i, x from a where i < 4) s, b where s.i = b.i for update of s;
+ i | x  | i | x  
+---+----+---+----
+ 1 | a1 | 1 | b1
+ 2 | a2 | 2 | b2
+ 3 | a3 | 3 | b3
+(3 rows)
+
+select i, xmax::text <> '0' as locked from a where i < 6 order by i;
+ i | locked 
+---+--------
+ 1 | t
+ 2 | t
+ 3 | t
+ 4 | f
+ 5 | f
+(5 rows)
+
+select count(*) from b where xmax::text <> '0';
+ count 
+-------
+     0
+(1 row)
+
+update a set x = s.x from (select i, x from b where i < 3) s where s.i = a.i returning *;
+ i | x  | i | x  
+---+----+---+----
+ 1 | b1 | 1 | b1
+ 2 | b2 | 2 | b2
+(2 rows)
+
+UPDATE 2
+delete from a using (select b.i from b, c where b.i = c.i) s where s.i = a.i and a.i > 997 returning *;
+  i   |   x   |  i   
+------+-------+------
+  998 | a998  |  998
+  999 | a999  |  999
+ 1000 | a1000 | 1000
+(3 rows)
+
+DELETE 3
+rollback;
+ROLLBACK
+drop view va;
+DROP VIEW
+drop table a, b, c;
+DROP TABLE

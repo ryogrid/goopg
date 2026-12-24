@@ -792,6 +792,12 @@ func locksForeignRel(s *parser.SelectStmt, ctx *resolveContext) bool {
 	}
 	for _, b := range ctx.bindings {
 		if b.table != nil && b.table.ForeignServerName != "" {
+			if b.pulledHidden {
+				if b.pulledLock.strength != 0 {
+					return true
+				}
+				continue
+			}
 			for _, lc := range s.Locking {
 				if len(lc.Targets) == 0 {
 					return true
