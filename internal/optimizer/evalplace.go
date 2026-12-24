@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -779,6 +780,20 @@ func checkDistinctOn(s *parser.SelectStmt, clause []parser.Expr, written int, ct
 			return err
 		}
 	}
+	// entry is the entry of the select list an item names, or the first one that
+	// is equal to it (findTargetlistEntrySQL99).
+	entry := func(item parser.Expr, e Expr) int {
+		if j := slices.IndexFunc(s.Targets, func(t parser.ResTarget) bool { return t.Expr == item }); j >= 0 {
+			return j
+		}
+		return slices.IndexFunc(s.Targets, func(t parser.ResTarget) bool {
+			if _, star := t.Expr.(*parser.StarExpr); star {
+				return false
+			}
+			own, err := resolveKey(t.Expr, ctx, agg, win)
+			return parserExprsSame(t.Expr, item) || err == nil && exprEqual(own, e)
+		})
+	}
 	other := false
 	for _, sb := range s.OrderBy[:written] {
 		e, err := resolveKey(sb.Expr, ctx, agg, win)
@@ -787,7 +802,12 @@ func checkDistinctOn(s *parser.SelectStmt, clause []parser.Expr, written int, ct
 		}
 		found := false
 		for i, d := range s.DistinctOn {
-			if exprEqual(on[i], e) || parserExprsSame(d, sb.Expr) {
+			same := exprEqual(on[i], e) || parserExprsSame(d, sb.Expr)
+			// Two entries of the select list differ even if they are the same expression.
+			if m, n := entry(d, on[i]), entry(sb.Expr, e); m >= 0 && n >= 0 {
+				same = m == n
+			}
+			if same {
 				if other {
 					return mismatch(i)
 				}

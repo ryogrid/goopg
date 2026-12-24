@@ -237,6 +237,8 @@ func nodeOwnExprs(n Node) []Expr {
 		if t.OneTimeFilter != nil {
 			exprs = append(exprs, t.OneTimeFilter)
 		}
+	case *ForeignScan:
+		exprs = append(exprs, t.FdwExprs...)
 	case *Filter:
 		if t.Predicate != nil {
 			exprs = append(exprs, t.Predicate)

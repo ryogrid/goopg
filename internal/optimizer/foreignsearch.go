@@ -745,11 +745,16 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{}
 	need.addStatement(s, &needCollector{ctx: ctx})
-	for _, r := range ctx.pulledDerived {
-		body := *r.body
-		body.Targets = nil
-		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+	var bodies func([]*pulledDerivedRel)
+	bodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			body := *r.body
+			body.Targets = nil
+			need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+			bodies(r.inner)
+		}
 	}
+	bodies(ctx.pulledDerived)
 	need.resolvePulled(ctx.pulledDerived)
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
