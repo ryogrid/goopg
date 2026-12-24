@@ -95,6 +95,62 @@ func (s *searchCtx) partitionOf(rel *RelOptInfo) *relPartition {
 	return rel.part
 }
 
+// sameConstantKeys reports that a key of each list is compared with the same
+// constant. There is no clause of the two then: an equivalence class with a
+// constant compares each member with that.
+func (s *searchCtx) sameConstantKeys(a, b []Expr) bool {
+	constants := func(list []Expr) (out []Expr) {
+		for _, k := range list {
+			c, ok := k.(*ColumnRef)
+			if !ok {
+				continue
+			}
+			i := slices.IndexFunc(s.relInfos, func(r baseRelInfo) bool { return r.sourceIdx == c.SourceTableIdx })
+			if i < 0 {
+				continue
+			}
+			rel := s.findRel(RelSet(1) << uint(i))
+			if rel == nil {
+				continue
+			}
+			for _, q := range restrictionsOf(rel) {
+				if m, value, _ := memberIsFixed(q, true); m != nil {
+					if cr, ok := m.(*ColumnRef); ok && strings.EqualFold(cr.Name, c.Name) {
+						out = append(out, value)
+					}
+				}
+			}
+		}
+		return out
+	}
+	left := constants(a)
+	return len(left) > 0 && slices.ContainsFunc(constants(b), func(e Expr) bool {
+		return slices.ContainsFunc(left, func(o Expr) bool { return exprEqual(o, e) })
+	})
+}
+
+// restrictionsOf are the conditions on the rows of the base relation rel.
+func restrictionsOf(rel *RelOptInfo) []Expr {
+	leaf := rel.baseLeaf
+	if so, f := appendRelLeaf(rel); so != nil && f == nil {
+		leaf = unionAllMembers(so)[0] // each has them
+	}
+	var out []Expr
+	for {
+		switch x := leaf.(type) {
+		case *Filter:
+			out, leaf = append(out, splitAnd(x.Predicate)...), x.Child
+		case *Project:
+			leaf = x.Child
+		default:
+			if rel.foreign != nil {
+				out = append(out, rel.foreign.Restrict...)
+			}
+			return out
+		}
+	}
+}
+
 // partitionBuilder makes the relations of the partitions of rel, of which parts
 // are the leaves.
 type partitionBuilder struct {
@@ -438,7 +494,7 @@ func (s *searchCtx) joinedOnPartitions(p1, p2 *relPartition, clauses []*restrict
 	}
 	for k := range matched {
 		// exprs_known_equal: an equivalence class can have both without a clause.
-		if !matched[k] && !s.sameClassKeys(p1.keys[k], p2.keys[k]) {
+		if !matched[k] && !s.sameClassKeys(p1.keys[k], p2.keys[k]) && !s.sameConstantKeys(p1.keys[k], p2.keys[k]) {
 			return false
 		}
 	}
