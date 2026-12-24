@@ -327,6 +327,9 @@ func TestE2E_MultiXactReplication(t *testing.T) {
 			check(s, "standby", 100, 200, 300)
 			// Frozen, no row has a multi or an unfrozen id.
 			p.SafePSQL("postgres", "vacuum freeze m")
+			// VACUUM has no transaction id, so nobody waits until its last records are
+			// written, and waitForCatchup looks at what is written. This commit is flushed.
+			p.SafePSQL("postgres", "create table flushed()")
 			waitForCatchup(t, p, s)
 			check(p, "primary, frozen", 100, 200, 300)
 			check(s, "standby, frozen", 100, 200, 300)
