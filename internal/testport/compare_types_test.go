@@ -1,0 +1,23 @@
+package testport
+
+import (
+	"testing"
+
+	"github.com/goopg/goopg/internal/testutil/tapnode"
+)
+
+func runCompareScript(t *testing.T, name string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, name, "--encoding=UTF8", "--locale=C")
+	n.Start()
+	defer n.Stop("fast")
+	compareScript(t, n.ConnStr(), name)
+}
+
+// TestPort_CompareTimestamptz: timestamptz with timestamp and date.
+func TestPort_CompareTimestamptz(t *testing.T) { runCompareScript(t, "compare_timestamptz") }

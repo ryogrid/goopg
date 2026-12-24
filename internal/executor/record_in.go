@@ -210,6 +210,53 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 	return b.String(), nil
 }
 
+// castNeedsElementType tells whether the elements of an array have to be cast
+// from their type, because the text of one means another value in the type to.
+func castNeedsElementType(from, to string) bool {
+	switch strings.TrimSuffix(strings.ToLower(from), "[]") {
+	case "timestamptz", "timestamp with time zone":
+		switch to {
+		case "date", "timestamp", "timestamp without time zone":
+			return true
+		}
+	}
+	return false
+}
+
+// castArrayElements is the cast of an array by that of its elements.
+func castArrayElements(ctx *Context, text, from, to string, pos int) (string, error) {
+	s := strings.TrimSpace(text)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return text, nil
+	}
+	var out []string
+	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
+		for _, sub := range splitArrayElements(s) {
+			c, err := castArrayElements(ctx, sub, from, to, pos)
+			if err != nil {
+				return "", err
+			}
+			out = append(out, c)
+		}
+		return "{" + strings.Join(out, ",") + "}", nil
+	}
+	for _, e := range parseTextArrayElemsDelim(s, ',') {
+		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+			out = append(out, "NULL")
+			continue
+		}
+		d, err := typedFieldInput(ctx, catalog.Type{Name: from}, e.Text, pos)
+		if err == nil {
+			d, err = evalCastTyped(d, to, from, pos, ctx)
+		}
+		if err != nil {
+			return "", err
+		}
+		out = append(out, quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: to}, d)))
+	}
+	return "{" + strings.Join(out, ",") + "}", nil
+}
+
 // capitalizeDetail turns the record tokenizer's lower-case reason into PG's
 // DETAIL spelling ("Missing left parenthesis.").
 func capitalizeDetail(s string) string {

@@ -17450,7 +17450,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e2 != nil {
 				return Datum{}, e2
 			}
-			if !a.IsNull() && !b.IsNull() && a.Format() == b.Format() {
+			if a.IsNull() || b.IsNull() {
+				return a, nil
+			}
+			ca := a
+			if to, at, bt := optimizer.MixedOperandType(x.Args[0], x.Args[1]); to != "" {
+				if ca, e1 = evalCastTyped(a, to, at, x.Pos(), ctx); e1 != nil {
+					return Datum{}, e1
+				}
+				if b, e2 = evalCastTyped(b, to, bt, x.Pos(), ctx); e2 != nil {
+					return Datum{}, e2
+				}
+			}
+			if ca.Format() == b.Format() {
 				return NullDatum, nil
 			}
 			return a, nil
@@ -20637,6 +20649,10 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			}
 			v = result
 		}
+	}
+	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
+		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
+		return NewStringDatum(text), err
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if err != nil {
