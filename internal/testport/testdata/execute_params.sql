@@ -17,3 +17,12 @@ create table ea(x) as execute k(2+1); select * from ea;
 select id from z where c = any(array['a7 ']); select id from z where c = any(array['a7 ','a8 ']::bpchar[]); select id from z where c = any(array['a7 ']::text[]); select id from z where c = any(array['a7','a8 ']); select id from z where c in ('a7 ','a8 ');  select id from z where c = any('{"a7 "}'); select id from z where c = any(array['a7 ', c]); select id from z where c <> all(array['a7 ','a8']);
 select id from z where t = any(array['a7 ']::bpchar[]); select id from z where t = any(array['a7 '::bpchar]);
 execute k(-3); execute a(-1.1::float4); prepare q as select $1::int + 1; execute q(1); execute q(1.6);
+-- the cast of an argument has to be one of assignment
+prepare w1(text, int, float, boolean, smallint) as select $1, $2, $3, $4, $5;
+execute w1(5::smallint, 10.5::float, false, 4::bigint, 'bytea');
+execute w1('a', 5::smallint, 10.5::float, false, 4::bigint);
+prepare w2(int) as select $1; execute w2('x'); execute w2(true); execute w2('1'::text); execute w2(1.5);
+prepare w3(int[]) as select $1; execute w3('{1,x}'); execute w3(1); execute w3(array['1']);
+prepare w4(boolean) as select $1; execute w4(1); execute w4('q'); execute w4('t'::text);
+prepare w5(date) as select $1; execute w5(timestamp '2020-02-02 10:00');
+prepare w6(float8[]) as select $1; select parameter_types from pg_prepared_statements where name = 'w6';

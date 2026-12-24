@@ -6,6 +6,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // EvalExecuteParam is the value of the argument e of EXECUTE for a parameter of
@@ -16,8 +17,11 @@ func EvalExecuteParam(ctx *Context, e parser.Expr, target string) (v Datum, from
 	if i := strings.IndexByte(target, '('); i >= 0 {
 		target = strings.TrimSpace(target[:i])
 	}
-	if target == "char" || target == "character" {
+	switch target {
+	case "char", "character":
 		target = "bpchar" // a parameter has no length
+	case "float":
+		target = "float8"
 	}
 	target = strings.Trim(target, `"`)
 	switch c := e.(type) {
@@ -25,6 +29,9 @@ func EvalExecuteParam(ctx *Context, e parser.Expr, target string) (v Datum, from
 		return NullDatum, from, true, nil
 	case *parser.StringConst:
 		v, err = CoerceParamToDeclaredType(NewStringDatum(c.Value), target+arraySuffix(isArray), ctx)
+		if ee, isExec := err.(*ExecError); isExec && ee.Pos == 0 {
+			ee.Pos = c.Pos()
+		}
 		return v, from, true, err
 	case *parser.IntegerConst:
 		if isInt4Type(target) && !isArray && int64(int32(c.Value)) == c.Value {
@@ -45,12 +52,12 @@ func EvalExecuteParam(ctx *Context, e parser.Expr, target string) (v Datum, from
 		v, err = CoerceParamToDeclaredType(v, target+arraySuffix(isArray), ctx)
 		return v, from, true, err
 	}
-	if !assignableParam(from, catalog.Type{Name: target, IsArray: isArray}) {
+	if !assignableParam(ctx, from, catalog.Type{Name: target, IsArray: isArray}) {
 		from.Name = catalog.ArgTypeDisplayAlias(from.Name) + arraySuffix(from.IsArray)
 		return NullDatum, from, false, nil
 	}
 	x := &optimizer.CastExpr{Operand: &optimizer.ColumnRef{Name: "?column?", Type: from},
-		TargetType: target + arraySuffix(isArray), SourceType: from.Name}
+		TargetType: target + arraySuffix(isArray), SourceType: from.Name + arraySuffix(from.IsArray)}
 	v, err = evalCastValue(ctx, x, v)
 	return v, from, true, err
 }
@@ -62,16 +69,12 @@ func arraySuffix(isArray bool) string {
 	return ""
 }
 
-// assignableParam is can_coerce_type with COERCION_ASSIGNMENT for built-in types.
-// What it does not know it allows, and the cast decides.
-func assignableParam(from, to catalog.Type) bool {
-	s, known := catalog.BuiltinTypeOIDByFormatName(catalog.ArgTypeDisplayAlias(from.Name))
-	t, knownTo := catalog.BuiltinTypeOIDByFormatName(catalog.ArgTypeDisplayAlias(to.Name))
-	if !known || !knownTo {
-		return true
+// assignableParam is can_coerce_type with COERCION_ASSIGNMENT.
+func assignableParam(ctx *Context, from, to catalog.Type) bool {
+	c := functionCatalog(ctx)
+	s, t := c.TypeOID(from), c.TypeOID(to)
+	if s == 0 || t == 0 {
+		return true // the cast decides
 	}
-	if isStringTargetType(to.Name) && !to.IsArray {
-		return true
-	}
-	return from.IsArray == to.IsArray && (s == t || catalog.BuiltinCastContext(s, t) != 'e')
+	return c.CanCoerceType([]uint32{s}, []uint32{t}, parsefunc.CoerceAssignment)
 }
