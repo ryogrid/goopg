@@ -17,6 +17,7 @@ create table c(x int references b);
 truncate b restart identity cascade; insert into b(x) values (3) returning *;
 begin; truncate b, r, rp, c restart identity; insert into b(x) values (4) returning *; rollback; insert into b(x) values (5) returning *;
 create table par(id serial); create table ch(k serial) inherits(par); insert into ch default values; truncate par restart identity; insert into ch default values returning *;
+create table f1(a int primary key); create table f2(a int primary key references f1); create table f3(a int references f2); create table f4(a int references f1); truncate f1, f2; truncate f2, f1;
 create view v as select 1; truncate v; truncate nosuch; truncate pg_class; create sequence s; truncate s;
 create temp table t1(a int primary key) on commit delete rows; create temp table t2(a int references t1) on commit delete rows; begin; insert into t1 values(1); insert into t2 values (1); commit; select count(*) from t1;
 create temp table t3(a int primary key) on commit delete rows; create temp table t4() inherits (t3); create trigger b before truncate on t3 execute function tg(); begin; insert into t3 values(1); insert into t4 values (1); commit; select tableoid::regclass,* from t3;

@@ -16234,9 +16234,8 @@ func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
 
 // truncateReferencers is heap_truncate_find_FKs: the tables outside of rels with
 // a foreign key to one of from, by OID. The keys of a partitioned table are those
-// of its partitions, too, on both sides. each gets the tables with the one they
-// refer to.
-func truncateReferencers(im *catalog.InMemory, all, from []*catalog.Table, in map[uint32]bool, each func(ref, to *catalog.Table) error) error {
+// of its partitions, too, on both sides.
+func truncateReferencers(im *catalog.InMemory, all, from []*catalog.Table, in map[uint32]bool) (out []*catalog.Table) {
 	refers := func(ref, to *catalog.Table) bool {
 		for ; ref != nil; ref = partitionParentTable(im, ref) {
 			for _, fk := range ref.ForeignKeys {
@@ -16250,16 +16249,11 @@ func truncateReferencers(im *catalog.InMemory, all, from []*catalog.Table, in ma
 		return false
 	}
 	for _, ref := range all {
-		if in[ref.OID] {
-			continue
-		}
-		if i := slices.IndexFunc(from, func(to *catalog.Table) bool { return refers(ref, to) }); i >= 0 {
-			if err := each(ref, from[i]); err != nil {
-				return err
-			}
+		if !in[ref.OID] && slices.ContainsFunc(from, func(to *catalog.Table) bool { return refers(ref, to) }) {
+			out = append(out, ref)
 		}
 	}
-	return nil
+	return out
 }
 
 // execTruncate is ExecuteTruncate and ExecuteTruncateGuts. tempTables marks an
@@ -16342,11 +16336,7 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		all := im.UserRelations(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		slices.SortFunc(all, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
 		for from := rels; cascade && len(from) > 0; {
-			var refs []*catalog.Table
-			_ = truncateReferencers(im, all, from, in, func(ref, _ *catalog.Table) error {
-				refs = append(refs, ref)
-				return nil
-			})
+			refs := truncateReferencers(im, all, from, in)
 			for _, ref := range refs {
 				if err := o.ctx.lockForRewrite(ref); err != nil {
 					return err
@@ -16359,7 +16349,14 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 			}
 			from = refs
 		}
-		if err := truncateReferencers(im, all, rels, in, func(ref, to *catalog.Table) error {
+		// heap_truncate_check_FKs complains about the first table in the list
+		// that has one.
+		for _, to := range rels {
+			refs := truncateReferencers(im, all, []*catalog.Table{to}, in)
+			if len(refs) == 0 {
+				continue
+			}
+			ref := refs[0]
 			if tempTables {
 				return &ExecError{
 					Code:    "0A000",
@@ -16375,8 +16372,6 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 				Detail:  fmt.Sprintf("Table %q references %q.", ref.Name, to.Name),
 				Hint:    fmt.Sprintf("Truncate table %q at the same time, or use TRUNCATE ... CASCADE.", ref.Name),
 			}
-		}); err != nil {
-			return err
 		}
 	}
 
