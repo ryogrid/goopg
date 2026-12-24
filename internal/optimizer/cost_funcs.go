@@ -166,7 +166,6 @@ func defaultCostParams() costParams {
 		enableBitmapScan: true,
 		enableGatherMerge: true,
 		enableMemoize:   true,
-		enablePartitionwiseJoin: true,
 		enableMaterial:  true,
 		geqo:            GeqoEnabled(),
 		geqoThreshold:   GeqoThreshold(),
