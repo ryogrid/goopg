@@ -4367,7 +4367,7 @@ func triggerRow(ctx *Context, cols []catalog.Column, v Datum) (Row, error) {
 		}
 		n++
 	}
-	if n != len(fields) {
+	if n != len(fields) && !(n == 1 && len(fields) == 0) { // "()" is one NULL
 		return nil, &ExecError{Code: "42804", Message: msg,
 			Detail: fmt.Sprintf("Number of returned columns (%d) does not match expected column count (%d).", len(fields), n)}
 	}
