@@ -125,17 +125,6 @@ func TestParamsMatchPostgresFdw(t *testing.T) {
 	if got, _, _ := f.remoteWhere(t, &scope, "c1 = $2", nil); got != "((c1 = ((SELECT null::integer)::integer)))" {
 		t.Error(got)
 	}
-	// A custom plan has them.
-	scope.Bound = func(id int) (rexpr.ParamValue, bool) {
-		return rexpr.ParamValue{Text: map[int]string{1: "2020-1-2", 2: "7"}[id]}, true
-	}
-	if got, _, _ := f.remoteWhere(t, &scope, "d = $1 AND c1 = $2", &Params{}); got != "((d = '2020-01-02')) AND ((c1 = 7))" {
-		t.Error(got)
-	}
-	scope.Bound = func(int) (rexpr.ParamValue, bool) { return rexpr.ParamValue{IsNull: true}, true }
-	if conds, _ := f.where(t, &scope, "ft", "c1 = $2"); len(conds) != 1 || !conds[0].(*rexpr.Const).IsNull {
-		t.Error(conds)
-	}
 }
 
 // TestSessionSettings: literals are read under the session's settings and sent

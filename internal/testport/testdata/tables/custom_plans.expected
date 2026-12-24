@@ -1,0 +1,352 @@
+-- Plans of prepared statements with and without the values of the parameters.
+SET enable_partitionwise_join = on;
+SET
+SET max_parallel_workers_per_gather = 0;
+SET
+CREATE TABLE a (k int, v text) PARTITION BY RANGE (k);
+CREATE TABLE
+CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE a2 PARTITION OF a FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+CREATE TABLE b (k int, w text) PARTITION BY RANGE (k);
+CREATE TABLE
+CREATE TABLE b1 PARTITION OF b FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE b2 PARTITION OF b FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+INSERT INTO a SELECT i, 'a' || i FROM generate_series(0, 199) i;
+INSERT 0 200
+INSERT INTO b SELECT i, 'b' || i FROM generate_series(0, 199) i;
+INSERT 0 200
+ANALYZE a, b;
+ANALYZE
+-- five custom plans, then the cheaper one
+PREPARE j(int) AS SELECT v, w FROM a JOIN b USING (k) WHERE k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE j(5);
+       QUERY PLAN        
+-------------------------
+ Nested Loop
+   ->  Seq Scan on a1 a
+         Filter: (k = 5)
+   ->  Seq Scan on b1 b
+         Filter: (k = 5)
+(5 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE j(105);
+        QUERY PLAN         
+---------------------------
+ Nested Loop
+   ->  Seq Scan on a2 a
+         Filter: (k = 105)
+   ->  Seq Scan on b2 b
+         Filter: (k = 105)
+(5 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE j(NULL);
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE j(500);
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+EXECUTE j(105);
+  v   |  w   
+------+------
+ a105 | b105
+(1 row)
+
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements;
+ name | generic_plans | custom_plans 
+------+---------------+--------------
+ j    |             0 |            5
+(1 row)
+
+EXECUTE j(6);
+ v  | w  
+----+----
+ a6 | b6
+(1 row)
+
+EXECUTE j(107);
+  v   |  w   
+------+------
+ a107 | b107
+(1 row)
+
+EXECUTE j(NULL);
+ v | w 
+---+---
+(0 rows)
+
+SELECT name, generic_plans + custom_plans FROM pg_prepared_statements;
+ name | ?column? 
+------+----------
+ j    |        8
+(1 row)
+
+-- plan_cache_mode
+PREPARE m(int) AS SELECT v FROM a WHERE k = $1;
+PREPARE
+SET plan_cache_mode = force_generic_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE m(5);
+        QUERY PLAN        
+--------------------------
+ Append
+   Subplans Removed: 1
+   ->  Seq Scan on a1 a_1
+         Filter: (k = $1)
+(4 rows)
+
+EXECUTE m(5);
+ v  
+----
+ a5
+(1 row)
+
+SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'm';
+ generic_plans | custom_plans 
+---------------+--------------
+             2 |            0
+(1 row)
+
+SET plan_cache_mode = force_custom_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE m(5);
+    QUERY PLAN     
+-------------------
+ Seq Scan on a1 a
+   Filter: (k = 5)
+(2 rows)
+
+EXECUTE m(105);
+  v   
+------
+ a105
+(1 row)
+
+SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'm';
+ generic_plans | custom_plans 
+---------------+--------------
+             2 |            2
+(1 row)
+
+RESET plan_cache_mode;
+RESET
+-- a parameter without a declared type
+PREPARE u AS SELECT v FROM a WHERE k = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE u(5);
+    QUERY PLAN     
+-------------------
+ Seq Scan on a1 a
+   Filter: (k = 5)
+(2 rows)
+
+SELECT parameter_types FROM pg_prepared_statements WHERE name = 'u';
+ parameter_types 
+-----------------
+ {integer}
+(1 row)
+
+-- no parameters: always the generic plan
+PREPARE n AS SELECT count(*) FROM a;
+PREPARE
+EXECUTE n;
+ count 
+-------
+   200
+(1 row)
+
+EXECUTE n;
+ count 
+-------
+   200
+(1 row)
+
+SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'n';
+ generic_plans | custom_plans 
+---------------+--------------
+             2 |            0
+(1 row)
+
+-- the value decides between the plans: custom plans stay
+CREATE TABLE skew (x int, pad text);
+CREATE TABLE
+INSERT INTO skew SELECT CASE WHEN i <= 100 THEN i ELSE 0 END, repeat('x', 50) FROM generate_series(1, 20000) i;
+INSERT 0 20000
+CREATE INDEX skew_x ON skew (x);
+CREATE INDEX
+VACUUM ANALYZE skew;
+VACUUM
+SET enable_bitmapscan = off;
+SET
+PREPARE s(int) AS SELECT count(pad) FROM skew WHERE x = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE s(7);
+              QUERY PLAN               
+---------------------------------------
+ Aggregate
+   ->  Index Scan using skew_x on skew
+         Index Cond: (x = 7)
+(3 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE s(0);
+       QUERY PLAN        
+-------------------------
+ Aggregate
+   ->  Seq Scan on skew
+         Filter: (x = 0)
+(3 rows)
+
+EXECUTE s(7);
+ count 
+-------
+     1
+(1 row)
+
+EXECUTE s(0);
+ count 
+-------
+ 19900
+(1 row)
+
+EXECUTE s(8);
+ count 
+-------
+     1
+(1 row)
+
+EXECUTE s(9);
+ count 
+-------
+     1
+(1 row)
+
+EXECUTE s(10);
+ count 
+-------
+     1
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE s(11);
+              QUERY PLAN               
+---------------------------------------
+ Aggregate
+   ->  Index Scan using skew_x on skew
+         Index Cond: (x = $1)
+(3 rows)
+
+RESET enable_bitmapscan;
+RESET
+-- values of other types
+CREATE TABLE ty (i2 int2, i8 int8, n numeric, f float8, t text, vc varchar(10), c char(4), d date, ts timestamptz, bo bool, u uuid, ia int[], nm name);
+CREATE TABLE
+INSERT INTO ty VALUES (1, 5000000000, 1.50, 1e20, 'it''s \', 'v', 'c', '2020-02-03', '2020-02-03 04:05:06+00', true, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{1,NULL,3}', 'n');
+INSERT 0 1
+SET plan_cache_mode = force_custom_plan;
+SET
+SET timezone = 'Asia/Tokyo';
+SET
+SET datestyle = 'SQL, DMY';
+SET
+PREPARE t1(int2, int8, numeric, float8) AS SELECT count(*) FROM ty WHERE i2 = $1 AND i8 = $2 AND n = $3 AND f = $4;
+PREPARE
+EXECUTE t1(1, 5000000000, 1.5, 1e20);
+ count 
+-------
+     1
+(1 row)
+
+PREPARE t2(text, varchar, bpchar, name, bool) AS SELECT count(*) FROM ty WHERE t = $1 AND vc = $2 AND c = $3 AND nm = $4 AND bo = $5;
+PREPARE
+EXECUTE t2('it''s \', 'v', 'c', 'n', true);
+ count 
+-------
+     1
+(1 row)
+
+PREPARE t3(date, timestamptz, uuid, int[]) AS SELECT $1, $2, $3, $4, count(*) FROM ty WHERE d = $1 AND ts = $2 AND u = $3 AND ia = $4;
+PREPARE
+EXECUTE t3('03/02/2020', '03/02/2020 13:05:06', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{1,NULL,3}');
+  ?column?  |        ?column?         |               ?column?               |  ?column?  | count 
+------------+-------------------------+--------------------------------------+------------+-------
+ 03/02/2020 | 03/02/2020 13:05:06 JST | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {1,NULL,3} |     1
+(1 row)
+
+PREPARE t4(int8, int2, float4, text, numeric) AS SELECT pg_typeof($1), pg_typeof($2), pg_typeof($3), pg_typeof($4), pg_typeof($5), $3, $5, $1 * 1000000000, $4 || 'x';
+PREPARE
+EXECUTE t4(5, 6, 1.1, 'abc', 1.10);
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | ?column? | ?column? |  ?column?  | ?column? 
+-----------+-----------+-----------+-----------+-----------+----------+----------+------------+----------
+ bigint    | smallint  | real      | text      | numeric   |      1.1 |     1.10 | 5000000000 | abcx
+(1 row)
+
+EXECUTE t4(NULL, NULL, NULL, NULL, NULL);
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | ?column? | ?column? | ?column? | ?column? 
+-----------+-----------+-----------+-----------+-----------+----------+----------+----------+----------
+ bigint    | smallint  | real      | text      | numeric   |          |          |          | 
+(1 row)
+
+RESET plan_cache_mode;
+RESET
+-- CREATE TABLE AS and data changes (EXPLAIN of a local partitioned target differs with a literal, too)
+CREATE TABLE made AS EXECUTE j(5);
+SELECT 1
+SELECT * FROM made;
+ v  | w  
+----+----
+ a5 | b5
+(1 row)
+
+PREPARE up(int, text) AS UPDATE a SET v = $2 WHERE k = $1 RETURNING *;
+PREPARE
+EXECUTE up(5, 'new');
+ k |  v  
+---+-----
+ 5 | new
+(1 row)
+
+UPDATE 1
+EXECUTE up(105, NULL);
+  k  | v 
+-----+---
+ 105 | 
+(1 row)
+
+UPDATE 1
+PREPARE de(int) AS DELETE FROM a WHERE k = $1;
+PREPARE
+EXECUTE de(5);
+DELETE 1
+-- an error in a custom plan
+PREPARE er(int) AS SELECT 1 / $1;
+PREPARE
+EXECUTE er(0);
+ERROR:  division by zero
+EXECUTE er(1);
+ ?column? 
+----------
+        1
+(1 row)
+
+-- a function has a custom plan as well
+CREATE FUNCTION f(int) RETURNS text LANGUAGE sql AS 'SELECT v FROM a WHERE k = $1';
+CREATE FUNCTION
+SELECT f(6), f(106), f(NULL);
+ f  |  f   | f 
+----+------+---
+ a6 | a106 | 
+(1 row)
+
+DROP TABLE a, b, skew, ty, made CASCADE;
+DROP TABLE

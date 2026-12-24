@@ -119,6 +119,14 @@ func withParamTypes(cat catalog.Catalog, types []catalog.Type) catalog.Catalog {
 	return w
 }
 
+// paramValuesOf returns the values a planning catalog carries.
+func paramValuesOf(cat catalog.Catalog) func(int) *catalog.ParamValue {
+	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
+		return sp.ParamValueOf
+	}
+	return nil
+}
+
 // paramTypesOf returns the declared types a planning catalog carries.
 func paramTypesOf(cat catalog.Catalog) []catalog.Type {
 	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {

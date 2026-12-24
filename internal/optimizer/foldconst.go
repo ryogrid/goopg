@@ -50,6 +50,13 @@ func FoldConstants(e Expr) Expr {
 	// ── Cast expression ────────────────────────────────────────────────
 	case *CastExpr:
 		operand := FoldConstants(x.Operand)
+		if x.Typmod == 0 && isConstOfType(operand, x.TargetType) {
+			return operand
+		}
+		// varchar has the representation of text.
+		if lit, ok := operand.(*TypedStringLit); ok && x.Typmod == 0 && lit.Type == "varchar" && x.TargetType == "text" {
+			return &StringConst{pos: lit.pos, Value: lit.Value, Type: catalog.Type{Name: "text"}}
+		}
 		return &CastExpr{pos: x.pos, Operand: operand, TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
 
 	// ── Unary operator ─────────────────────────────────────────────────

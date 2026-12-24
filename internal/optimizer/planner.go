@@ -166,6 +166,12 @@ func PlanWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerS
 	return node, err
 }
 
+// PlanWithCost is PlanWithSettings that also reports what cached_plan_cost needs:
+// the size of the range table.
+func PlanWithCost(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (node Node, relations int, err error) {
+	return planWithRtableSize(stmt, cat, plannerSet)
+}
+
 // planWithRtableSize is PlanWithSettings that also reports the statement's
 // range-table size — PG's list_length(plannedstmt->rtable) less its RTE_GROUP
 // entry, which EXPLAIN reads as es->rtable_size (explain.c ExplainPrintPlan).
@@ -1229,14 +1235,14 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimitCount(s, ctx)
+			e, err := resolveLimitCount(s, ctx, cat)
 			if err != nil {
 				return nil, err
 			}
 			lim = e
 		}
 		if s.Offset != nil {
-			e, err := resolveLimit(s.Offset, ctx, "OFFSET")
+			e, err := resolveLimit(s.Offset, ctx, cat, "OFFSET")
 			if err != nil {
 				return nil, err
 			}
@@ -2066,6 +2072,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// Constant SELECT — `SELECT 1`. The target list resolves
 		// against the empty schema.
 		ctx = newResolveContext(nil, nil, plannerSet)
+		ctx.cat = cat
 		ctx.upper = upper
 		node = &Values{
 			pos:    s.Pos(),
@@ -2951,14 +2958,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimitCount(s, ctx)
+			e, err := resolveLimitCount(s, ctx, cat)
 			if err != nil {
 				return nil, err
 			}
 			lim = e
 		}
 		if s.Offset != nil {
-			e, err := resolveLimit(s.Offset, ctx, "OFFSET")
+			e, err := resolveLimit(s.Offset, ctx, cat, "OFFSET")
 			if err != nil {
 				return nil, err
 			}
@@ -4741,6 +4748,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		lateral := item.MayBeLateral()
 		if len(bindings) > 0 && lateral {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
+			lateralCtx.cat = cat
 			lateralCtx.parent = planParentOf(cat)
 			// A-01(ii) cut 2: carry the statement scope so a sublink in
 			// a later FROM item resolves its RTIDs from this statement.
@@ -4889,6 +4897,7 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 		var lateralCtx *resolveContext
 		if len(bindings) > 0 && rv.MayBeLateral() {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
+			lateralCtx.cat = cat
 			lateralCtx.parent = planParentOf(cat)
 			// A-01(ii) cut 2: carry the statement scope (see planFromClause).
 			lateralCtx.rtScope = scope
@@ -6629,14 +6638,14 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	if s.Limit != nil || s.Offset != nil {
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimitCount(s, sortCtx)
+			e, err := resolveLimitCount(s, sortCtx, cat)
 			if err != nil {
 				return nil, err
 			}
 			lim = e
 		}
 		if s.Offset != nil {
-			e, err := resolveLimit(s.Offset, sortCtx, "OFFSET")
+			e, err := resolveLimit(s.Offset, sortCtx, cat, "OFFSET")
 			if err != nil {
 				return nil, err
 			}
@@ -6656,16 +6665,21 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 }
 
 // resolveLimitCount resolves the LIMIT or FETCH count of s.
-func resolveLimitCount(s *parser.SelectStmt, ctx *resolveContext) (Expr, error) {
+func resolveLimitCount(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (Expr, error) {
 	if _, null := s.Limit.(*parser.NullConst); null && s.WithTies {
 		return nil, &PlanError{Pos: -1, Code: "2201W", Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
 	}
-	return resolveLimit(s.Limit, ctx, "LIMIT")
+	return resolveLimit(s.Limit, ctx, cat, "LIMIT")
 }
 
 // resolveLimit is transformLimitClause (parse_clause.c): the value is a bigint,
 // without columns of this query level.
-func resolveLimit(e parser.Expr, ctx *resolveContext, clause string) (Expr, error) {
+func resolveLimit(e parser.Expr, ctx *resolveContext, cat catalog.Catalog, clause string) (Expr, error) {
+	if ctx.cat == nil { // above an aggregate or a window function
+		c := *ctx
+		c.cat = cat
+		ctx = &c
+	}
 	r, err := resolveExpr(e, ctx)
 	if err != nil {
 		return nil, err
@@ -8076,10 +8090,10 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planUserTableFunc(rv, cat, bound, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_input_error_info") {
-		return planPgInputErrorInfo(rv, sourceIdx)
+		return planPgInputErrorInfo(rv, cat, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "parse_ident") {
-		return planScalarFuncScan(rv, sourceIdx, "text[]")
+		return planScalarFuncScan(rv, cat, sourceIdx, "text[]")
 	}
 	if strings.EqualFold(tf.Name, "pg_restore_attribute_stats") || strings.EqualFold(tf.Name, "pg_restore_relation_stats") {
 		// PG 18 statistics import in FROM position, the form pg_dump
@@ -8087,10 +8101,10 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		// a scalar boolean function scanned once for one row, as
 		// ExecMakeTableFunctionResult does for any non-SETOF function.
 		// M0146-0215.
-		return planScalarFuncScan(rv, sourceIdx, "bool")
+		return planScalarFuncScan(rv, cat, sourceIdx, "bool")
 	}
 	if strings.EqualFold(tf.Name, "pg_get_publication_tables") {
-		return planPgGetPublicationTables(rv, sourceIdx, lateralCtx)
+		return planPgGetPublicationTables(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "pg_available_wal_summaries") {
 		return planPgAvailableWalSummaries(rv, sourceIdx)
@@ -8109,31 +8123,31 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		// record of OUT parameters (lsn, labelfile, spcmapfile), and in FROM
 		// position ExecMakeTableFunctionResult scans it once, one column per
 		// OUT parameter (pg_proc.dat). M0149-0021.
-		return planRecordFuncScan(rv, sourceIdx, []string{"lsn", "labelfile", "spcmapfile"}, []string{"pg_lsn", "text", "text"})
+		return planRecordFuncScan(rv, cat, sourceIdx, []string{"lsn", "labelfile", "spcmapfile"}, []string{"pg_lsn", "text", "text"})
 	}
 	if strings.EqualFold(tf.Name, "pg_create_logical_replication_slot") || strings.EqualFold(tf.Name, "pg_create_physical_replication_slot") {
 		// Both return one record of OUT parameters (slot_name, lsn)
 		// (pg_proc.dat); `SELECT * FROM pg_create_logical_replication_slot(…)`
 		// scans it once. M0149-0060.
-		return planRecordFuncScan(rv, sourceIdx, []string{"slot_name", "lsn"}, []string{"name", "pg_lsn"})
+		return planRecordFuncScan(rv, cat, sourceIdx, []string{"slot_name", "lsn"}, []string{"name", "pg_lsn"})
 	}
 	if strings.EqualFold(tf.Name, "pg_get_catalog_foreign_keys") {
 		return planPgGetCatalogForeignKeys(rv, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_get_sequence_data") {
-		return planPgGetSequenceData(rv, sourceIdx, lateralCtx)
+		return planPgGetSequenceData(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
-		return planPgWalSummaryContents(rv, sourceIdx, lateralCtx)
+		return planPgWalSummaryContents(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, sourceIdx, lateralCtx)
+		return planPgSequenceParameters(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
-		return planTSTokenType(rv, sourceIdx, lateralCtx)
+		return planTSTokenType(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "verify_heapam") {
-		return planVerifyHeapam(rv, sourceIdx, lateralCtx)
+		return planVerifyHeapam(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "pg_partition_tree") || strings.EqualFold(tf.Name, "pg_partition_ancestors") {
 		// pg_partition_tree / pg_partition_ancestors — multi-row SRF that traverses
@@ -8232,7 +8246,7 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planBuiltinSRF(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "generate_subscripts") {
-		return planGenerateSubscripts(rv, sourceIdx, lateralCtx)
+		return planGenerateSubscripts(rv, cat, sourceIdx, lateralCtx)
 	}
 	if !strings.EqualFold(tf.Name, "generate_series") {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "0A000",
@@ -8354,13 +8368,13 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 // planScalarFuncScan plans a scalar function in FROM clause that returns one
 // planGenerateSubscripts plans generate_subscripts(arr, dim[, reverse]) FROM clause SRF.
 // Returns 1..array_length(arr, dim) integer subscripts. M0097-0117.
-func planGenerateSubscripts(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planGenerateSubscripts(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	if len(tf.Args) < 2 || len(tf.Args) > 3 {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883",
 			Message: "generate_subscripts requires 2 or 3 arguments"}
 	}
-	ctx := &resolveContext{}
+	ctx := &resolveContext{cat: cat}
 	if lateralCtx != nil {
 		ctx = lateralCtx
 	}
@@ -8470,7 +8484,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 	// `array(select quote_literal(x) from unnest(evttags) as t(x))` where
 	// evttags references the outer pg_event_trigger row — resolves up the
 	// lexical scope. Mirrors generate_series / pg_options_to_table. DU-002 slice 23.
-	ctx := &resolveContext{parent: planParentOf(cat)}
+	ctx := &resolveContext{cat: cat, parent: planParentOf(cat)}
 	if lateralCtx != nil {
 		if lateralCtx.parent == nil {
 			cp := *lateralCtx
@@ -8561,7 +8575,7 @@ func planFromRegexpMatches(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	// Build arg context: lateral siblings + outer-scope parent chain, mirrors
 	// planFromUnnest/planPgOptionsToTable so a correlated pattern/string
 	// argument resolves up the lexical scope.
-	ctx := &resolveContext{parent: planParentOf(cat)}
+	ctx := &resolveContext{cat: cat, parent: planParentOf(cat)}
 	if lateralCtx != nil {
 		if lateralCtx.parent == nil {
 			cp := *lateralCtx
@@ -8664,7 +8678,7 @@ func planFromRegexpSplitToTable(rv parser.RangeVar, cat catalog.Catalog, sourceI
 	// Build arg context: lateral siblings + outer-scope parent chain, mirrors
 	// planFromRegexpMatches so a correlated pattern/string argument resolves
 	// up the lexical scope.
-	ctx := &resolveContext{parent: planParentOf(cat)}
+	ctx := &resolveContext{cat: cat, parent: planParentOf(cat)}
 	if lateralCtx != nil {
 		if lateralCtx.parent == nil {
 			cp := *lateralCtx
@@ -8713,7 +8727,7 @@ func planFromRegexpSplitToTable(rv parser.RangeVar, cat catalog.Catalog, sourceI
 	return node, b, nil
 }
 
-func planScalarFuncScan(rv parser.RangeVar, sourceIdx int16, colType string) (Node, rangeBinding, error) {
+func planScalarFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, colType string) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	alias := rv.Alias
 	if alias == "" {
@@ -8723,7 +8737,7 @@ func planScalarFuncScan(rv parser.RangeVar, sourceIdx int16, colType string) (No
 	if len(rv.Columns) > 0 {
 		colName = rv.Columns[0]
 	}
-	ctx := &resolveContext{}
+	ctx := &resolveContext{cat: cat}
 	args := make([]Expr, 0, len(tf.Args))
 	for _, a := range tf.Args {
 		pa, err := resolveExpr(a, ctx)
@@ -8747,13 +8761,13 @@ func planScalarFuncScan(rv parser.RangeVar, sourceIdx int16, colType string) (No
 // parameters in FROM position: a ScalarFuncScan called once, whose composite
 // result the operator splits into one column per OUT parameter (colNames,
 // colTypes), with rv.Columns overriding the names positionally.
-func planRecordFuncScan(rv parser.RangeVar, sourceIdx int16, colNames, colTypes []string) (Node, rangeBinding, error) {
+func planRecordFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, colNames, colTypes []string) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	alias := rv.Alias
 	if alias == "" {
 		alias = strings.ToLower(tf.Name)
 	}
-	ctx := &resolveContext{}
+	ctx := &resolveContext{cat: cat}
 	args := make([]Expr, 0, len(tf.Args))
 	for _, a := range tf.Args {
 		pa, err := resolveExpr(a, ctx)
@@ -8783,13 +8797,13 @@ func planRecordFuncScan(rv parser.RangeVar, sourceIdx int16, colNames, colTypes 
 // planPgInputErrorInfo plans SELECT * FROM pg_input_error_info(value, type).
 // Returns a PgInputErrorInfo node with the standard 4-column output schema.
 // M0097-0003.
-func planPgInputErrorInfo(rv parser.RangeVar, sourceIdx int16) (Node, rangeBinding, error) {
+func planPgInputErrorInfo(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	if len(tf.Args) != 2 {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883",
 			Message: "pg_input_error_info requires 2 arguments"}
 	}
-	ctx := &resolveContext{}
+	ctx := &resolveContext{cat: cat}
 	val, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
 		return nil, rangeBinding{}, err
@@ -8828,11 +8842,11 @@ func planPgInputErrorInfo(rv parser.RangeVar, sourceIdx int16) (Node, rangeBindi
 // the VARIADIC marker is recorded at parse time but ignored here — the runtime
 // operator accepts either a text[] (the VARIADIC spread shape) or any number
 // of plain text arguments. M0103-0008 probe-survival.
-func planPgGetPublicationTables(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planPgGetPublicationTables(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	args := make([]Expr, 0, len(tf.Args))
 	for _, a := range tf.Args {
@@ -9024,11 +9038,11 @@ func planPgGetCatalogForeignKeys(rv parser.RangeVar, sourceIdx int16) (Node, ran
 // / planVerifyHeapam). goopg's pg_sequence view is empty, so the operator is
 // never executed and always returns 0 rows (last_value int8, is_called bool).
 // M0110-0001 (DU-002 slice 32).
-func planPgGetSequenceData(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planPgGetSequenceData(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	args := make([]Expr, 0, len(tf.Args))
 	for _, a := range tf.Args {
@@ -9067,11 +9081,11 @@ func planPgGetSequenceData(rv parser.RangeVar, sourceIdx int16, lateralCtx *reso
 // pg_wal_summary_contents(tli, start_lsn, end_lsn) into a PgWalSummaryContents
 // node. The arguments resolve against the lateral outer context, as for
 // planPgGetSequenceData. M0122-0009 S4a.
-func planPgWalSummaryContents(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planPgWalSummaryContents(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	if len(tf.Args) != 3 {
 		return nil, rangeBinding{}, fmt.Errorf("function pg_wal_summary_contents takes 3 arguments, got %d", len(tf.Args))
@@ -9112,11 +9126,11 @@ func planPgWalSummaryContents(rv parser.RangeVar, sourceIdx int16, lateralCtx *r
 // Takes a single, plain (non-lateral) regclass argument. PG oracle:
 // postgres/src/backend/commands/sequence.c:1740 pg_sequence_parameters;
 // pg_proc.dat:3426-3431. M0134-0069.
-func planPgSequenceParameters(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	if len(tf.Args) != 1 {
 		return nil, rangeBinding{}, &PlanError{
@@ -9158,7 +9172,7 @@ func planPgSequenceParameters(rv parser.RangeVar, sourceIdx int16, lateralCtx *r
 // resolved against lateralCtx (falling back to an empty context) to accept
 // either shape, mirroring planPgGetSequenceData. DU-002 slice 446
 // (M0119-0004).
-func planTSTokenType(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planTSTokenType(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	if len(tf.Args) != 1 {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883",
@@ -9166,7 +9180,7 @@ func planTSTokenType(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveCon
 	}
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	arg, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
@@ -9206,7 +9220,7 @@ func planTSTokenType(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveCon
 // argument list type-checks) but carry no semantics here — see the VerifyHeapam
 // node doc. Output schema is the upstream SETOF (blkno int8, offnum int8,
 // attnum int4, msg text). M0110-0003.
-func planVerifyHeapam(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+func planVerifyHeapam(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
 	if len(tf.Args) == 0 {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883",
@@ -9223,7 +9237,7 @@ func planVerifyHeapam(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveCo
 	// outer slot. M0110-0003 gap #6.
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{}
+		ctx = &resolveContext{cat: cat}
 	}
 	arg, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
@@ -11475,7 +11489,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(agg.input.cat, x.Number)}, nil
+		return newParam(x, agg.input.cat), nil
 	case *parser.CaseExpr:
 		// Resolve each sub-expression through the aggregate surface so that
 		// GROUP BY expressions inside the CASE are correctly remapped to the
@@ -17656,6 +17670,9 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
 		return "exists", exprType(e)
 	}
+	if _, ok := t.Expr.(*parser.ParamRef); ok { // whatever constant it is in a custom plan
+		return "?column?", exprType(e)
+	}
 	if _, ok := t.Expr.(*parser.RowExpr); ok {
 		return "row", exprType(e)
 	}
@@ -18414,6 +18431,9 @@ func exprType(e Expr) catalog.Type {
 	case *BooleanConst:
 		return catalog.Type{Name: "bool"}
 	case *NullConst:
+		if x.Type.Name != "" {
+			return x.Type
+		}
 		return catalog.Type{Name: "unknown"}
 	case *RowExpr:
 		if x.RowTypeName != "" {
@@ -20603,7 +20623,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(ctx.cat, x.Number)}, nil
+		return newParam(x, ctx.cat), nil
 	case *parser.CaseExpr:
 		return resolveCaseExpr(x, ctx)
 	case *parser.ColumnRef:

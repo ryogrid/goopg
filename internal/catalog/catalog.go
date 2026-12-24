@@ -25512,6 +25512,9 @@ type SearchPathCatalog struct {
 	// ParamDeclaredType). An entry without a name is an undeclared parameter;
 	// nil when the statement has no declared types.
 	ParamTypes []Type
+	// ParamValueOf gives the value of $n for a custom plan (boundParams of the
+	// planner), nil for a parameter that stays in the plan.
+	ParamValueOf func(n int) *ParamValue
 	// SnapshotPartitionDetachEpoch is the querying statement's snapshot
 	// partition-detach epoch (mvcc.Snapshot.PartitionDetachEpoch). The planner
 	// reads it via CurrentPartitionDetachEpoch to drop partition children that
@@ -25657,6 +25660,13 @@ func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggrega
 	return a, ok
 }
 
+// ParamValue is a value of the parameter's declared type in the text that its input
+// function reads the same in every session.
+type ParamValue struct {
+	Text string
+	Null bool
+}
+
 // CurrentTempOwner returns the querying session's temp-relation ownership token
 // so inheritance-expansion sites can apply AccessibleInheritanceChildren. The
 // planner discovers it via a tempOwnerCarrier interface walk over the catalog
@@ -25675,6 +25685,14 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 	}
 	t := c.ParamTypes[n-1]
 	return t, t.Name != ""
+}
+
+// ParamValue is the value that a custom plan has for parameter $n.
+func (c *SearchPathCatalog) ParamValue(n int) *ParamValue {
+	if c.ParamValueOf == nil {
+		return nil
+	}
+	return c.ParamValueOf(n)
 }
 
 // SeqScanDisabled reports the querying session's `enable_seqscan = off` GUC so
