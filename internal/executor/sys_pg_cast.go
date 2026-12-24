@@ -107,6 +107,25 @@ func deleteCastCatalogRow(ctx *Context, castOID uint32, xmax storage.Transaction
 	})
 }
 
+// dropCast removes a cast and its row.
+func dropCast(ctx *Context, im *catalog.InMemory, c *catalog.Cast) error {
+	if !im.DropCast(c.SourceType, c.TargetType, c.DBOid) || !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	deleteCastCatalogRow(ctx, c.OID, ctx.Tx.XID)
+	mirrorCastCatalogFiles(ctx)
+	return nil
+}
+
+// castDependencyDesc is getObjectDescription for a cast.
+func castDependencyDesc(ctx *Context, c *catalog.Cast) string {
+	source, target := c.TypeOIDs()
+	return "cast from " + formatTypeWithTypmod(ctx, source, -1) + " to " + formatTypeWithTypmod(ctx, target, -1)
+}
+
 // mirrorCastCatalogFiles propagates the pg_cast heap + both indexes to the
 // postgres DB's copies (reload reads base/5).
 func mirrorCastCatalogFiles(ctx *Context) {

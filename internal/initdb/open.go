@@ -3095,6 +3095,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
 	// (kinds 70/71, retired). Keyed by name, so order relative to schema
 	// replay does not matter.
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserLanguagesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_language reload: %w", err)
+	}
 	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()

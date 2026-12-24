@@ -130,7 +130,7 @@ After a clean stop, and equally after `kill -9`, these are gone:
 | user triggers, `tgenabled` | `tbl.Triggers` only (`execCreateTrigger`, `operators_ddl.go:22785`) | pg_trigger 2620 (§9), pg_class.relhastriggers |
 | indexes of partitioned tables, their pg_inherits links, `relispartition` | written, but skipped by `loadUserIndexesFromHeapForDB` (`initdb/open.go:4782`); a partition created later gets **no index** and its primary key is not enforced | read relkind `I`, then `IndexPartitionChildren` from pg_inherits |
 | foreign key to a partitioned table | loads as `REFERENCES p()` because the key above is missing | follows from the line above |
-| rules | `tbl.Rules` and a compat registry (`execCreateRule` 23054) | pg_rewrite 2618; views already do (`sys_pg_rewrite.go`) |
+| rules | `tbl.Rules` and a compat registry (`execCreateRule`) | pg_rewrite 2618; views already do (`sys_pg_rewrite.go`) |
 | comments | `catalog.SetComment` | pg_description 2609, pg_shdescription 2396 |
 | default privileges | `catalog/default_acl.go` | pg_default_acl 826 |
 | `GRANT ... ON PARAMETER` | `parameterACLOIDs` | pg_parameter_acl 6243 |
@@ -151,7 +151,11 @@ partitions. An index created again under the name of one that was not loaded sup
 (`initdb/catalog_heap_reload.go:2399`) that runs after tables and functions. Order: trigger → index of partitioned table → description → the rest. The action of a rule is stored as text in `ev_action` in
 the form the view writer uses for non-canonical trees; which rules goopg executes does not change here.
 A generic guard: `TestCatalogRestartParity` creates one object of every kind, compares a fixed list of catalog queries before and after a restart, and fails on any difference. The kinds of the table and of the list above are its start.
-As built: it covers all kinds that have rows. Rules, comments, languages, default and parameter privileges are added to it by P14-8.
+As built: it covers all kinds that have rows, with P14-8 also rules (tables and views), comments, languages, casts and default and parameter privileges.
+
+**As built (P14-8, P14-38).** `ev_qual` and `ev_action` hold the text of the condition and of the action as it was written (`catalog.RuleInfo`), and `<>` where there is none; a rule stays under its name when it is replaced. So `pg_get_ruledef` shows the action as the user wrote it, not in PostgreSQL's layout, a name
+without a schema stays one, and a column renamed later is not followed. Rules are still not applied to queries; COPY refuses the tables that have them as PostgreSQL does. pg_language has a row for each language of the database, also those of initdb. A cast belongs to its database (`Cast.DBOid`): before, the same CREATE CAST in
+a second database replaced the function of the first one's. DROP FUNCTION and DROP TYPE take or refuse the casts that depend on them. The function of a cast is stored but not called: that is not part of this document.
 
 **Also seen.** After a clean stop, sequences and identity columns skipped up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. In goopg the page
 holds the logged value while the server runs, which saves a page write per `nextval`; a clean stop writes the true counters, logged, before the shutdown checkpoint (`executor.WriteSequenceCounters`, P14-52).

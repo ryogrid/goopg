@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/nodes"
@@ -1590,6 +1591,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		rulename string
 		evClass  uint32
 		evAction string
+		rule     catalog.RuleInfo
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2618, Fork: storage.MainFork}
 	cols := executor.PGRewriteColumnsPG18()
@@ -1604,6 +1606,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 				rulename: decoded[1].StringValue(),
 				evClass:  uint32(decoded[2].Int),
 				evAction: decoded[7].StringValue(),
+				rule:     ruleOfRow(decoded),
 			}, false, nil
 		})
 	if err != nil {
@@ -1611,12 +1614,16 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	}
 	for _, raw := range rows {
 		r := raw.(rewriteRow)
-		if r.rulename != "_RETURN" || r.evClass < catalog.FirstUserOID || r.evAction == "" {
-			continue // bootstrap replication-view rules / non-SELECT rules
+		if r.evClass < catalog.FirstUserOID || r.evAction == "" {
+			continue
 		}
 		tbl, _, ok := tableOfHeapRow(cat, r.evClass, heapDBOid)
 		if !ok || tbl == nil {
 			continue // view dropped since the row was written
+		}
+		if r.rulename != "_RETURN" {
+			tbl.Rules = append(tbl.Rules, r.rule)
+			continue
 		}
 		sel, canonical, err := rebuildViewFromEvAction(r.evAction, func(oid uint32) *catalog.Table {
 			t, _, _ := tableOfHeapRow(cat, oid, heapDBOid)
@@ -1640,6 +1647,25 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		// unpopulated state across restart.
 	}
 	return nil
+}
+
+// ruleOfRow is a pg_rewrite row as a rule that is not the query of a view.
+func ruleOfRow(d executor.Row) catalog.RuleInfo {
+	r := catalog.RuleInfo{OID: uint32(d[0].Int), Name: d[1].StringValue(), Event: catalog.RuleEvent(d[3].StringValue()),
+		Instead: d[5].BoolValue(), Qual: d[6].StringValue(), Action: d[7].StringValue()}
+	if enabled := d[4].StringValue(); enabled != "" {
+		r.Enabled = enabled[0]
+	}
+	r.Tree = strings.HasPrefix(r.Action, "({") || nodes.IsOutOfLine(r.Action)
+	if !r.Tree {
+		if r.Qual == "<>" {
+			r.Qual = ""
+		}
+		if r.Action == "<>" {
+			r.Action = ""
+		}
+	}
+	return r
 }
 
 // reloadUserTablespacesFromHeap is B4.1e's pg_tablespace reload — the generic
@@ -3190,9 +3216,10 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	if err != nil || len(rows) == 0 {
 		return err
 	}
+	types := parsefunc.NewCatalog(cat)
 	// User-type OID → name (domains/enums/etc. as cast endpoints).
 	typeName := func(oid uint32) string {
-		if e, ok := pgTypeCanonical(oid); ok {
+		if e, ok := pgTypeCanonical(oid); ok && !strings.HasPrefix(e.Name, "_") {
 			return e.Name
 		}
 		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
@@ -3207,6 +3234,9 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
 			return ct.Name
 		}
+		if types.Type(oid) != nil { // the other built-in types, and arrays
+			return types.FormatType(oid, -1)
+		}
 		return ""
 	}
 	for _, raw := range rows {
@@ -3216,7 +3246,7 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 			continue // endpoint type gone (dropped) — dead cast
 		}
 		cat.CatalogRowDB(cr.oid, catalog.NamespaceDBOid(heapDBOid))
-		cat.RegisterCastDuringRecovery(src, tgt, cr.context, cr.method, cr.oid, cr.funcOID, cr.source, cr.target)
+		cat.RegisterCastDuringRecovery(src, tgt, cr.context, cr.method, cr.oid, cr.funcOID, cr.source, cr.target, heapDBOid)
 	}
 	return nil
 }
@@ -4565,6 +4595,32 @@ func buildTSConfigMappings(byTok map[int32]map[int32]uint32) []catalog.TSConfigM
 		out = append(out, catalog.TSConfigMapping{TokenType: alias, DictOIDs: dicts})
 	}
 	return out
+}
+
+// reloadUserLanguagesFromHeap restores the languages of CREATE LANGUAGE.
+func reloadUserLanguagesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	cols := executor.PGLanguageColumnsPG18()
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2612, Fork: storage.MainFork}
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_language",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			d := make(executor.Row, len(cols))
+			err := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil)
+			return d, false, err
+		})
+	if err != nil {
+		return err
+	}
+	for _, raw := range rows {
+		d := raw.(executor.Row)
+		if uint32(d[0].Int) < catalog.FirstUserOID {
+			continue
+		}
+		cat.RestoreUserLanguage(&catalog.UserLanguage{
+			DBOid: heapDBOid, OID: uint32(d[0].Int), Name: d[1].StringValue(), Owner: uint32(d[2].Int), Trusted: d[4].BoolValue(),
+			Handler: uint32(d[5].Int), Inline: uint32(d[6].Int), Validator: uint32(d[7].Int),
+		})
+	}
+	return nil
 }
 
 // reloadUserAccessMethodsFromHeap is B3.7's access-method reload — the

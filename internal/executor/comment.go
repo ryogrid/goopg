@@ -176,7 +176,7 @@ func (c *commentTargets) has(r catalog.CommentRow) bool {
 		_, ok := im.RoleNameAtOID(r.ObjOID)
 		return ok
 	case pgCastClassOID:
-		return slices.ContainsFunc(im.ListCasts(), func(x *catalog.Cast) bool { return x.OID == r.ObjOID })
+		return slices.ContainsFunc(im.ListCasts(db), func(x *catalog.Cast) bool { return x.OID == r.ObjOID })
 	case pgTransformClassOID:
 		return slices.ContainsFunc(im.ListTransforms(), func(x *catalog.Transform) bool { return x.OID == r.ObjOID })
 	case pgAmClassOID:
@@ -194,7 +194,7 @@ func (c *commentTargets) has(r catalog.CommentRow) bool {
 func (c *commentTargets) collect() {
 	c.subs = map[catalog.ObjectAddress]bool{}
 	add := func(class, oid uint32) { c.subs[catalog.ObjectAddress{Class: class, OID: oid}] = true }
-	for _, t := range c.d.im.AllTables() {
+	for _, t := range c.d.im.Relations(c.d.dbOid) {
 		for _, x := range t.NamedChecks {
 			add(2606, x.OID)
 		}

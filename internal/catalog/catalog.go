@@ -943,10 +943,7 @@ type Table struct {
 	// dumpPolicy). DU-002 slice 323.
 	Policies []PolicyInfo
 
-	// Rules holds the unconditional DO-NOTHING query-rewrite rules declared on
-	// this table via CREATE RULE. goopg does NOT implement the rewrite system;
-	// the rules are recorded so they round-trip through pg_dump (the pg_rewrite
-	// virtual catalog → pg_get_ruledef → dumpRule). DU-002 slice 324.
+	// Rules are the relation's rules, without the query of a view.
 	Rules []RuleInfo
 
 	// TempOwner identifies the session that owns this temporary relation. In
@@ -2114,40 +2111,25 @@ func PolicyExprSQL(e parser.Expr, src string) string {
 	return sql
 }
 
-// RuleInfo describes one unconditional DO-NOTHING query-rewrite rule created
-// with CREATE RULE. goopg does NOT implement the rewrite system; the rule is
-// recorded purely so it round-trips through pg_dump (the pg_rewrite virtual
-// catalog → pg_get_ruledef → dumpRule). The field set mirrors the pg_rewrite
-// columns pg_dump's getRules reads. DU-002 slice 324.
+// RuleInfo is one rule of a relation other than the query of a view, a row of
+// pg_rewrite. goopg stores rules but does not apply them.
 type RuleInfo struct {
-	// Name is pg_rewrite.rulename; OID is pg_rewrite.oid (assigned from the
-	// catalog OID counter at CREATE RULE time — a zero OID means the rule
-	// predates catalog tracking and is invisible to pg_dump).
 	Name string
 	OID  uint32
-	// Event is the firing event: "INSERT", "UPDATE" or "DELETE". pg_rewrite
-	// stores it as ev_type '3'/'2'/'4' (ON SELECT '1' view rules are not
-	// modelled here).
-	Event string
-	// Instead is pg_rewrite.is_instead: true for DO INSTEAD NOTHING, false for
-	// DO [ALSO] NOTHING.
+	// Event is "INSERT", "UPDATE" or "DELETE".
+	Event   string
 	Instead bool
-	// Qual is the deparsed WHERE qualification of a conditional DO-NOTHING rule,
-	// already rendered to the canonical pg_get_ruledef form (e.g.
-	// "(old.a <> new.a)", parens included). Empty for an unconditional rule.
-	// pg_rewrite stores it as ev_qual; goopg keeps the deparsed text since the
-	// rewrite system is not executed. DU-002 slice 359.
-	Qual string
-	// Enabled is pg_rewrite.ev_enabled set by `ALTER TABLE … {ENABLE|DISABLE}
-	// [REPLICA|ALWAYS] RULE`: 'O' (origin — the default), 'D' (disabled),
-	// 'R' (replica), 'A' (always). A zero value is treated as 'O'. pg_dump's
-	// dumpRule emits an `ALTER TABLE … {ENABLE ALWAYS|ENABLE REPLICA|DISABLE}
-	// RULE <name>;` whenever ev_enabled is not 'O'. DU-002 slice 325.
+	// Qual is the WHERE clause as SQL and Action the text of the actions, "" for
+	// NOTHING. With Tree set, PostgreSQL made the rule and they are the values of
+	// ev_qual and ev_action as they are.
+	Qual   string
+	Action string
+	Tree   bool
+	// Enabled is ev_enabled: 'O' (also 0), 'D', 'R' or 'A'.
 	Enabled byte
 }
 
-// EvEnabled returns the rule's pg_rewrite.ev_enabled char, mapping a zero value
-// to the 'O' (origin) default. DU-002 slice 325.
+// EvEnabled is pg_rewrite.ev_enabled.
 func (r RuleInfo) EvEnabled() byte {
 	if r.Enabled == 0 {
 		return 'O'
@@ -2155,18 +2137,17 @@ func (r RuleInfo) EvEnabled() byte {
 	return r.Enabled
 }
 
-// EvType maps the rule's firing event to its pg_rewrite.ev_type "char" code
-// (rewriteDefine.h: SELECT='1', UPDATE='2', INSERT='3', DELETE='4').
-func (r RuleInfo) EvType() string {
-	switch strings.ToUpper(r.Event) {
-	case "SELECT":
-		return "1"
-	case "UPDATE":
-		return "2"
-	case "INSERT":
-		return "3"
-	case "DELETE":
-		return "4"
+var ruleEvents = map[string]string{"SELECT": "1", "UPDATE": "2", "INSERT": "3", "DELETE": "4"}
+
+// EvType is pg_rewrite.ev_type.
+func (r RuleInfo) EvType() string { return ruleEvents[r.Event] }
+
+// RuleEvent is the event of a pg_rewrite.ev_type.
+func RuleEvent(evType string) string {
+	for event, t := range ruleEvents {
+		if t == evType {
+			return event
+		}
 	}
 	return ""
 }
@@ -3620,10 +3601,6 @@ type inMemoryState struct {
 	// has no re-create/replace form. DU-002 (M0119-0004) slice 411.
 	amOpMembers   []*AmOpMember
 	amProcMembers []*AmProcMember
-
-	// tableRuleKinds tracks the most-recently-registered rule kind per table.
-	// Key: lowercase table name; value: rule kind string used by planCopy. M0097-0140.
-	tableRuleKinds map[string]string
 
 	// comments stores COMMENT ON descriptions keyed by (classoid, objoid, objsubid).
 	// Populated by SetComment; read by pg_description VirtualRows. M0097-comments.
@@ -6165,6 +6142,27 @@ func (c *InMemory) PutUserLanguage(l *UserLanguage) *UserLanguage {
 	l.OID = c.allocOIDLocked()
 	c.userLanguages = append(c.userLanguages, l)
 	return l
+}
+
+// RestoreUserLanguage puts a language read from pg_language back.
+func (c *InMemory) RestoreUserLanguage(l *UserLanguage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l.DBOid = NamespaceDBOid(l.DBOid)
+	c.userLanguages = append(c.userLanguages, l)
+}
+
+// DropUserLanguage removes l.
+func (c *InMemory) DropUserLanguage(l *UserLanguage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := make([]*UserLanguage, 0, len(c.userLanguages))
+	for _, x := range c.userLanguages {
+		if x.DBOid != l.DBOid || x.OID != l.OID {
+			kept = append(kept, x)
+		}
+	}
+	c.userLanguages = kept
 }
 
 // PGLanguageRowsForTest returns database dbOid's user pg_language rows (the
@@ -9060,7 +9058,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// system-catalog virtual relations (RuleIsCanonical=false) stay 'f'.
 		// This mirrors the heap pg_class row buildUserPGClassRow writes so
 		// goopg's own introspection and the streamed catalog agree.
-		relHasRules := boolToPGChar(t.RuleIsCanonical)
+		relHasRules := boolToPGChar(t.RuleIsCanonical || len(t.Rules) > 0)
 		// relacl — NULL until a GRANT records non-owner privileges, then the
 		// materialized aclitem[] (owner full + each grantee). pg_dump's
 		// getTables reads this directly and re-emits GRANTs (buildACLCommands,
@@ -12201,8 +12199,8 @@ func (c *InMemory) registerSystemTables() {
 	// pg_type. castfunc=0 (WITHOUT FUNCTION / WITH INOUT) skips findFuncByOid; a
 	// WITH FUNCTION cast carries the resolved pg_proc OID so dumpCast re-emits the
 	// `WITH FUNCTION <ns>.<signature>` clause. DU-002 slices 395, 397.
-	pgCast.VirtualRows = func() [][]string {
-		casts := c.ListCasts()
+	pgCast.VirtualRowsForDB = func(dbOid uint32) [][]string {
+		casts := c.ListCasts(dbOid)
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgCastRows)+len(casts))
 		out = append(out, seedPgCastRows...)
@@ -12219,6 +12217,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgCast.VirtualRows = func() [][]string { return pgCast.VirtualRowsForDB(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_cast"] = pgCast
 
 	// pg_transform — transform catalog (OID 3576). Schema matches PG's
@@ -13181,16 +13180,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2618,
 	}
-	// A CREATE RULE … [WHERE qual] DO [INSTEAD] NOTHING rule is recorded on its
-	// table (catalog.Table.Rules) and projected here so pg_dump's getRules reads
-	// it and dumpRule re-emits the CREATE RULE (via pg_get_ruledef, reconstructed
-	// from the same RuleInfo, including the conditional WHERE — DU-002 slice 359).
-	// getRules selects only oid/rulename/ev_class/ev_type/is_instead/ev_enabled,
-	// so ev_qual/ev_action stay empty (→ SQL NULL) even for a conditional rule;
-	// the rule text (with its WHERE) comes from the executor's pg_get_ruledef
-	// handler, not from these columns. View _RETURN rules (ev_type '1') are still
-	// absent — goopg has no stored user views feeding this dump path. DU-002
-	// slice 324.
+	// The query of a view is not among the rows.
 	pgRewrite.VirtualRows = func() [][]string {
 		return c.PGRewriteRowsForDBOid(DefaultDBOid)
 	}
@@ -15489,29 +15479,18 @@ func (c *InMemory) DropTransformDuringRecovery(typeName, lang string) {
 // past it so subsequent allocations do not collide. Re-applying a record for
 // a cast that already exists just refreshes its fields. Mirrors
 // RegisterTransformDuringRecovery. DU-002 restart-persistence follow-up.
-func (c *InMemory) RegisterCastDuringRecovery(source, target, context, method string, oid, funcOID, sourceOID, targetOID uint32) {
+func (c *InMemory) RegisterCastDuringRecovery(source, target, context, method string, oid, funcOID, sourceOID, targetOID, dbOid uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.casts == nil {
 		c.casts = make(map[string]*Cast)
 	}
-	key := castKey(source, target)
+	key := castKey(source, target, []uint32{dbOid})
 	c.casts[key] = &Cast{OID: oid, SourceType: source, TargetType: target, Context: context, Method: method, FuncOID: funcOID,
-		SourceOID: sourceOID, TargetOID: targetOID}
+		SourceOID: sourceOID, TargetOID: targetOID, DBOid: NamespaceDBOid(dbOid)}
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
 	}
-}
-
-// DropCastDuringRecovery is the idempotent counterpart used for replaying
-// RecordKindDropCast. DU-002 restart-persistence follow-up.
-func (c *InMemory) DropCastDuringRecovery(source, target string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.casts == nil {
-		return
-	}
-	delete(c.casts, castKey(source, target))
 }
 
 // CreateCollation records a CREATE COLLATION in the runtime pg_collation
@@ -17855,20 +17834,44 @@ func (c *InMemory) PGSequenceRowsForDBOid(dbOid uint32) [][]string {
 	return rows
 }
 
-// PGRewriteRowsForDBOid builds the pg_rewrite catalog row-set for dbOid's own
-// tables' CREATE RULE DO-NOTHING rules (mirrors PGTriggerRowsForDBOid's
-// per-connection dbOid scoping above). registerSystemTables's VirtualRows
-// closure calls this with DefaultDBOid so every existing caller (server
-// dispatch without a per-connection PgRewriteRows wire-up, every test) sees
-// byte-identical behavior; a per-connection dbOid is wired in via
-// executor.Context.PgRewriteRows (internal/server/dispatch.go's
-// wireExtensionRows). M0122-0007 4e follow-up 31.
+// Relations are the tables and views of database dbOid as they are, without
+// the catalogs.
+func (c *InMemory) Relations(dbOid uint32) []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Table
+	for _, t := range c.ns(dbOid).tables {
+		if t != nil && t.OID >= FirstUserOID {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// RuleByOID finds a rule of database dbOid and its relation.
+func (c *InMemory) RuleByOID(oid, dbOid uint32) (*Table, RuleInfo, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, tbl := range c.ns(dbOid).tables {
+		if tbl == nil {
+			continue
+		}
+		for _, r := range tbl.Rules {
+			if r.OID == oid {
+				return tbl, r, true
+			}
+		}
+	}
+	return nil, RuleInfo{}, false
+}
+
+// PGRewriteRowsForDBOid has the pg_rewrite rows of the rules in database dbOid.
 func (c *InMemory) PGRewriteRowsForDBOid(dbOid uint32) [][]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var out [][]string
 	for _, tbl := range c.ns(dbOid).tables {
-		if tbl == nil || tbl.Virtual || tbl.OID == 0 || len(tbl.Rules) == 0 {
+		if tbl == nil || len(tbl.Rules) == 0 {
 			continue
 		}
 		for _, r := range tbl.Rules {
@@ -17890,8 +17893,8 @@ func (c *InMemory) PGRewriteRowsForDBOid(dbOid uint32) [][]string {
 				evType,                     // ev_type
 				string(r.EvEnabled()),      // ev_enabled ('O' default; ALTER TABLE … RULE sets D/R/A)
 				isInstead,                  // is_instead
-				"",                         // ev_qual  (NULL — unconditional rule)
-				"",                         // ev_action (NULL — DO NOTHING)
+				cmp.Or(r.Qual, "<>"),       // ev_qual
+				cmp.Or(r.Action, "<>"),     // ev_action
 			})
 		}
 	}
@@ -19527,6 +19530,7 @@ type Cast struct {
 	// SourceOID and TargetOID are castsource and casttarget; 0 where the cast
 	// was registered by name alone.
 	SourceOID, TargetOID uint32
+	DBOid                uint32 // namespace oid of its database
 
 	OID        uint32 // pg_cast.oid (assigned from the catalog OID counter; > last builtin so pg_dump dumps it)
 	SourceType string // the parsed source type name; resolved to castsource OID via TypeNameToOID at render time
@@ -19552,8 +19556,10 @@ type Cast struct {
 // (float4 AS text) and DROP CAST (real AS text) cross-resolve the same entry,
 // matching how the pg_cast virtual view already renders castsource/casttarget
 // (RegisterCast's registerer, ~getFormattedTypeName call site above).
-func castKey(source, target string) string {
-	return castKeyTypeName(source) + "\x00" + castKeyTypeName(target)
+//
+// dbOid is the database of the cast; as everywhere, none is the default one.
+func castKey(source, target string, dbOid []uint32) string {
+	return strconv.FormatUint(uint64(NamespaceDBOid(resolveDBOid(dbOid))), 10) + "\x00" + castKeyTypeName(source) + "\x00" + castKeyTypeName(target)
 }
 
 // TypeOIDs is castsource and casttarget.
@@ -19579,6 +19585,9 @@ func (c *Cast) TypeOIDs() (source, target uint32) {
 func castKeyTypeName(name string) string {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	lower = strings.TrimPrefix(strings.TrimPrefix(lower, "public."), "pg_catalog.")
+	if elem, ok := strings.CutSuffix(lower, "[]"); ok {
+		return castKeyTypeName(elem) + "[]"
+	}
 	oid := TypeNameToOID(lower)
 	if oid == OIDText && lower != "text" {
 		return lower
@@ -19591,13 +19600,13 @@ func castKeyTypeName(name string) string {
 // context/method/funcOID but keeps the OID. funcOID is pg_cast.castfunc — 0 for
 // WITHOUT FUNCTION / WITH INOUT, or the resolved pg_proc OID for WITH FUNCTION
 // casts (DU-002 slice 397). DU-002 slice 395.
-func (c *InMemory) RegisterCast(source, target, context, method string, funcOID uint32) *Cast {
+func (c *InMemory) RegisterCast(source, target, context, method string, funcOID uint32, dbOid ...uint32) *Cast {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.casts == nil {
 		c.casts = make(map[string]*Cast)
 	}
-	key := castKey(source, target)
+	key := castKey(source, target, dbOid)
 	if cs, ok := c.casts[key]; ok {
 		if context != "" {
 			cs.Context = context
@@ -19608,20 +19617,21 @@ func (c *InMemory) RegisterCast(source, target, context, method string, funcOID 
 		cs.FuncOID = funcOID
 		return cs
 	}
-	cs := &Cast{OID: c.allocOIDLocked(), SourceType: source, TargetType: target, Context: context, Method: method, FuncOID: funcOID}
+	cs := &Cast{OID: c.allocOIDLocked(), SourceType: source, TargetType: target, Context: context, Method: method, FuncOID: funcOID,
+		DBOid: NamespaceDBOid(resolveDBOid(dbOid))}
 	c.casts[key] = cs
 	return cs
 }
 
 // DropCast removes a user-defined cast from the registry. Returns true if found.
 // DU-002 slice 395.
-func (c *InMemory) DropCast(source, target string) bool {
+func (c *InMemory) DropCast(source, target string, dbOid ...uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.casts == nil {
 		return false
 	}
-	key := castKey(source, target)
+	key := castKey(source, target, dbOid)
 	if _, ok := c.casts[key]; ok {
 		delete(c.casts, key)
 		return true
@@ -19629,17 +19639,19 @@ func (c *InMemory) DropCast(source, target string) bool {
 	return false
 }
 
-// ListCasts returns all registered user casts sorted by OID (stable creation
-// order). DU-002 slice 395.
-func (c *InMemory) ListCasts() []*Cast {
+// ListCasts returns the user casts of a database sorted by OID.
+func (c *InMemory) ListCasts(dbOid ...uint32) []*Cast {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(c.casts) == 0 {
 		return nil
 	}
+	db := NamespaceDBOid(resolveDBOid(dbOid))
 	out := make([]*Cast, 0, len(c.casts))
 	for _, cs := range c.casts {
-		out = append(out, cs)
+		if cs.DBOid == db {
+			out = append(out, cs)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
 	return out
@@ -19649,13 +19661,13 @@ func (c *InMemory) ListCasts() []*Cast {
 // target type names (case-insensitive, same key as RegisterCast/DropCast), or
 // nil if none exists. Used by COMMENT ON CAST to resolve the cast's OID so the
 // comment is stored under pg_cast (classoid 2605). DU-002 slice 396.
-func (c *InMemory) CastByTypes(source, target string) *Cast {
+func (c *InMemory) CastByTypes(source, target string, dbOid ...uint32) *Cast {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.casts == nil {
 		return nil
 	}
-	key := castKey(source, target)
+	key := castKey(source, target, dbOid)
 	if cs, ok := c.casts[key]; ok {
 		return cs
 	}
@@ -21681,36 +21693,6 @@ func (c *InMemory) RegoperatorNameAndSchema(oid uint32) (schema, sig string, ok 
 		schema = "public"
 	}
 	return schema, op.Name + "(" + left + "," + right + ")", true
-}
-
-// RegisterTableRuleKind records the most recently created rule kind for a table.
-// Used by planCopy to return rule-specific errors. M0097-0140.
-func (c *InMemory) RegisterTableRuleKind(tableName, kind string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tableRuleKinds == nil {
-		c.tableRuleKinds = make(map[string]string)
-	}
-	c.tableRuleKinds[strings.ToLower(tableName)] = kind
-}
-
-// UnregisterTableRules removes the rule kind record for a table (on DROP RULE). M0097-0140.
-func (c *InMemory) UnregisterTableRules(tableName string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tableRuleKinds != nil {
-		delete(c.tableRuleKinds, strings.ToLower(tableName))
-	}
-}
-
-// TableRuleKind returns the most recently registered rule kind for a table, or "". M0097-0140.
-func (c *InMemory) TableRuleKind(tableName string) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.tableRuleKinds == nil {
-		return ""
-	}
-	return c.tableRuleKinds[strings.ToLower(tableName)]
 }
 
 func (c *InMemory) TablesInSchema(schemaName string, dbOid ...uint32) []parser.ObjectName {

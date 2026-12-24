@@ -40,7 +40,15 @@ CREATE FOREIGN DATA WRAPPER w; CREATE SERVER srv FOREIGN DATA WRAPPER w OPTIONS 
 CREATE PUBLICATION pub FOR TABLE s.child (id); CREATE TEXT SEARCH CONFIGURATION tsc (PARSER = "default");
 CREATE EVENT TRIGGER et_%db% ON sql_drop EXECUTE FUNCTION evf(); ALTER EVENT TRIGGER et_%db% DISABLE;
 GRANT SELECT, INSERT ON parent TO parity_%db%; GRANT USAGE ON SCHEMA "S x" TO PUBLIC; ALTER TABLE ul OWNER TO parity_%db%;
-ALTER TABLE parent RENAME COLUMN n TO num; ALTER SEQUENCE seq2 RENAME TO seq3; ALTER TABLE ul SET SCHEMA "S x"; ALTER INDEX expr_ix RENAME TO expr_ix2`
+ALTER TABLE parent RENAME COLUMN n TO num; ALTER SEQUENCE seq2 RENAME TO seq3; ALTER TABLE ul SET SCHEMA "S x"; ALTER INDEX expr_ix RENAME TO expr_ix2;
+CREATE RULE r1 AS ON INSERT TO "S x"."T" WHERE new."A b" > 5 DO INSTEAD (INSERT INTO inh (extra) VALUES (new."A b"); DELETE FROM inh); CREATE RULE "R 2" AS ON UPDATE TO v DO ALSO NOTHING;
+CREATE RULE r3 AS ON DELETE TO part DO INSTEAD NOTHING; ALTER TABLE part DISABLE RULE r3; CREATE RULE r4 AS ON DELETE TO part DO NOTHING; ALTER RULE r4 ON part RENAME TO r5;
+CREATE RULE r6 AS ON DELETE TO part DO NOTHING; CREATE OR REPLACE RULE r6 AS ON UPDATE TO part DO ALSO SELECT 1; CREATE RULE gone AS ON INSERT TO part DO NOTHING; DROP RULE gone ON part;
+ALTER TABLE "S x"."T" ADD COLUMN late int; COMMENT ON RULE "R 2" ON v IS 'rule'; COMMENT ON COLUMN parent.num IS 'column'; COMMENT ON TRIGGER t1 ON parent IS 'trigger'; COMMENT ON SCHEMA public IS NULL;
+CREATE LANGUAGE plx HANDLER plpgsql_call_handler; CREATE OR REPLACE TRUSTED LANGUAGE plx HANDLER plpgsql_call_handler INLINE plpgsql_inline_handler VALIDATOR plpgsql_validator; COMMENT ON LANGUAGE plx IS 'language';
+CREATE LANGUAGE ply HANDLER plpgsql_call_handler; DROP LANGUAGE ply;
+CREATE TYPE pair2 AS (x int, y text); CREATE FUNCTION pair12(pair) RETURNS pair2 LANGUAGE sql AS 'select row(($1).x + 1, ($1).y)::pair2';
+CREATE CAST (pair AS pair2) WITH FUNCTION pair12(pair); CREATE CAST (pair2 AS text) WITH INOUT AS IMPLICIT; COMMENT ON CAST (pair AS pair2) IS 'cast'`
 
 // catalogParityQueries reads every catalog that those objects have rows in,
 // with names in place of file numbers.
@@ -68,13 +76,15 @@ var catalogParityQueries = []string{
 	`SELECT oprname, oprleft::regtype, oprcode, oprcom FROM pg_operator WHERE oid >= 16384`,
 	`SELECT fdwname, fdwoptions FROM pg_foreign_data_wrapper`, `SELECT srvname, srvoptions FROM pg_foreign_server`, `SELECT umuser::regrole, umoptions FROM pg_user_mapping`, `SELECT ftrelid::regclass, ftoptions FROM pg_foreign_table`,
 	`SELECT pubname, puballtables, pubinsert FROM pg_publication`, `SELECT prrelid::regclass, prattrs FROM pg_publication_rel`,
+	`SELECT ev_class::regclass, rulename, ev_type, ev_enabled, is_instead, replace(pg_get_ruledef(oid), E'\n', ' ') FROM pg_rewrite WHERE rulename <> '_RETURN'`,
+	`SELECT lanname, lanowner, lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator FROM pg_language`,
+	`SELECT castsource::regtype, casttarget::regtype, castfunc::regprocedure, castcontext, castmethod FROM pg_cast WHERE oid >= 16384`, `SELECT row(1, 'a')::pair::pair2, row(1, 'a')::pair2::text`,
+	`SELECT classoid::regclass, objoid, objsubid, description FROM pg_description WHERE objoid >= 16384`, `SELECT obj_description(oid) FROM pg_namespace WHERE nspname = 'public'`,
 	`SELECT evtname, evtevent, evtenabled, evtfoid::regproc FROM pg_event_trigger`, `SELECT cfgname FROM pg_ts_config WHERE oid >= 16384`,
 }
 
 // TestCatalogRestartParity: what the catalogs say of an object, in the first
 // database and in another, is the same after a clean restart and after a crash.
-// Rules, comments, languages and the privileges of ALTER DEFAULT PRIVILEGES and
-// GRANT ON PARAMETER belong here too, once P14-8 stores them.
 func TestCatalogRestartParity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts servers")
@@ -96,8 +106,11 @@ func TestCatalogRestartParity(t *testing.T) {
 			before[db+q] = sortedLines(n.SafePSQL(db, q))
 		}
 	}
-	if got := before["other"+catalogParityQueries[7]]; strings.Count(got, "\n") != 3 {
-		t.Errorf("pg_trigger does not have four rows:\n%s", got)
+	for table, want := range map[string]int{"FROM pg_trigger": 4, "FROM pg_rewrite": 5, "FROM pg_language": 5, "FROM pg_cast": 2, "FROM pg_description": 5} {
+		i := slices.IndexFunc(catalogParityQueries, func(q string) bool { return strings.Contains(q, table) })
+		if got := before["other"+catalogParityQueries[i]]; strings.Count(got, "\n")+1 != want {
+			t.Errorf("%s does not have %d rows:\n%s", table, want, got)
+		}
 	}
 	n.SafePSQL("postgres", "INSERT INTO part SELECT g, g FROM generate_series(1, 9) g")
 	for _, how := range []string{"clean restart", "crash"} {

@@ -2297,12 +2297,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 	case p.acceptKeyword(KwConstraint):
 		cs.ObjKind = "constraint"
 		// constraint name
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected constraint name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		// ON table (or ON DOMAIN domain — mirrors the top-level COMMENT ON
 		// DOMAIN case above: an optional "domain" ident-keyword before the
 		// object name distinguishes a domain constraint from a table one, so
@@ -2325,12 +2324,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON CONSTRAINT — a bare trigger name followed by ON <table>.
 		// DU-002 slice 370.
 		cs.ObjKind = "trigger"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected trigger name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after trigger name in COMMENT ON TRIGGER")
 		}
@@ -2346,12 +2344,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON TRIGGER/CONSTRAINT — a bare policy name followed by ON
 		// <table>. DU-002 slice 371.
 		cs.ObjKind = "policy"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected policy name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after policy name in COMMENT ON POLICY")
 		}
@@ -2367,12 +2364,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON TRIGGER/POLICY — a bare rule name followed by ON <table>.
 		// DU-002 slice 372.
 		cs.ObjKind = "rule"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected rule name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after rule name in COMMENT ON RULE")
 		}

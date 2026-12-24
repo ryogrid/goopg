@@ -25,6 +25,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
@@ -8186,13 +8187,13 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 					}
 				}
 				// Direct function dependents (via TableDeps).
-				for _, r := range functionsDependingOnTable(o.ctx.Catalog, name) {
+				for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, name) {
 					dn := routineCascadeDisplayName(r)
 					deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
 				}
 				// Transitive function dependents via views being dropped.
 				for _, vn := range viewNames {
-					for _, r := range functionsDependingOnTable(o.ctx.Catalog, vn) {
+					for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, vn) {
 						dn := routineCascadeDisplayName(r)
 						deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
 					}
@@ -8365,14 +8366,14 @@ func selectAnyRangeVar(sel *parser.SelectStmt, fn func(*parser.RangeVar) bool) b
 
 // functionsDependingOnTable returns all routines whose TableDeps reference the given table/view name.
 // Used by DROP TABLE/VIEW CASCADE to cascade drops to dependent functions.
-func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName) []*catalog.Routine {
+func functionsDependingOnTable(cat catalog.Catalog, dbOid uint32, tableName parser.ObjectName) []*catalog.Routine {
 	rs := cat.Routines()
 	if rs == nil {
 		return nil
 	}
 	tblLower := strings.ToLower(tableName.Name)
 	var result []*catalog.Routine
-	for _, r := range rs.List() {
+	for _, r := range rs.ListInDB(dbOid) {
 		for _, td := range r.TableDeps {
 			if strings.ToLower(td.Name) == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
@@ -8387,14 +8388,14 @@ func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName)
 }
 
 // functionsDependingOnSequence returns all routines whose SequenceDeps reference the given sequence name.
-func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema string) []*catalog.Routine {
+func functionsDependingOnSequence(cat catalog.Catalog, dbOid uint32, seqName string, seqSchema string) []*catalog.Routine {
 	rs := cat.Routines()
 	if rs == nil {
 		return nil
 	}
 	seqLower := strings.ToLower(seqName)
 	var result []*catalog.Routine
-	for _, r := range rs.List() {
+	for _, r := range rs.ListInDB(dbOid) {
 		for _, sd := range r.SequenceDeps {
 			if strings.ToLower(sd.Name) == seqLower {
 				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
@@ -11753,26 +11754,16 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 		case parser.AlterTableEnableDisableRule:
-			// {ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name → pg_rewrite.ev_enabled
-			// for the named rule (ATExecEnableDisableRule, tablecmds.c). goopg
-			// implements no query rewrite, so this only records the flag for schema
-			// fidelity: pg_dump's dumpRule re-emits `ALTER TABLE <t> {ENABLE
-			// ALWAYS|ENABLE REPLICA|DISABLE} RULE <name>;` for any rule whose
-			// ev_enabled is not 'O'. pg_rewrite is a fully virtual catalog built live
-			// from tbl.Rules (unlike the heap-backed pg_class RLS flags above), so
-			// mutating the RuleInfo in place is immediately visible to pg_dump — no
-			// heap re-sync required. DU-002 slice 325.
-			found := false
-			for i := range tbl.Rules {
-				if tbl.Rules[i].Name == act.RuleName {
-					tbl.Rules[i].Enabled = act.RuleEnabledState
-					found = true
-					break
-				}
-			}
-			if !found {
+			// ATExecEnableDisableRule (tablecmds.c).
+			i := slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == act.RuleName })
+			if i < 0 {
 				return &ExecError{Code: "42704", Pos: s.Pos(),
 					Message: fmt.Sprintf("rule %q for relation %q does not exist", act.RuleName, tbl.Name)}
+			}
+			rules := slices.Clone(tbl.Rules)
+			rules[i].Enabled = act.RuleEnabledState
+			if err := o.replaceRules(tbl, rules, rules[i].OID); err != nil {
+				return err
 			}
 		case parser.AlterTableSetReloptions:
 			// SET (param = value, …) — merge table-level storage parameters into the
@@ -20318,6 +20309,11 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		if err := writeTriggerRows(ctx, tbl); err != nil {
 			return err
 		}
+		for i := range tbl.Rules {
+			if err := writeRuleRow(ctx, tbl, &tbl.Rules[i]); err != nil {
+				return fmt.Errorf("pg_rewrite %q: %w", tbl.Rules[i].Name, err)
+			}
+		}
 	}
 
 	// B5 Slice C: a view / materialized view's defining SELECT now journals as a
@@ -21163,52 +21159,72 @@ func (o *ddlOp) execDropPolicy(s *parser.DropPolicyStmt) error {
 	return stampPolicyRow(o.ctx, polOID)
 }
 
-// execCreateRule records an unconditional DO-NOTHING query-rewrite rule on its
-// table so it round-trips through pg_dump (pg_rewrite → pg_get_ruledef →
-// dumpRule). goopg does NOT implement the rewrite system — this is schema
-// fidelity only; the rule has no runtime effect beyond the COPY-DML rule-kind
-// bookkeeping the CompatNoop path also performed. DU-002 slice 324.
+// execCreateRule is DefineRule (rewriteDefine.c). The rule is stored, but goopg
+// does not apply it.
 func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
+		return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
 	}
-	switch catalog.TableRelkind(tbl) {
-	case "r", "p", "v", "m":
-	default:
-		return wrongRelkind(tbl, "relation \"%s\" cannot have rules")
+	kind := catalog.TableRelkind(tbl)
+	if kind == "m" {
+		return &ExecError{Code: "0A000", Message: "rules on materialized views are not supported"}
 	}
-	// A duplicate rule name on the same table is an error (PG: 42710).
-	for _, r := range tbl.Rules {
-		if r.Name == s.Name {
-			return &ExecError{Code: "42710", Pos: s.Pos(),
-				Message: fmt.Sprintf("rule %q for relation %q already exists", s.Name, tbl.Name)}
-		}
-	}
-	// DU-002 slice 359: deparse a conditional rule's WHERE qualification via the
-	// same defaultExprToSQL renderer the trigger WHEN and index-predicate paths
-	// use, so pg_dump round-trips it byte-identically. defaultExprToSQL already
-	// fully parenthesizes a top-level OpExpr (`old.a <> new.a` → `(old.a <>
-	// new.a)`), matching pg_get_ruledef's single-paren WHERE form — do NOT add
-	// another layer (that is the same convention pg_get_indexdef's WHERE uses).
 	var qual string
 	if s.Qual != nil {
 		qual = defaultExprToSQL(s.Qual)
 	}
-	tbl.Rules = append(tbl.Rules, catalog.RuleInfo{
-		Name:    s.Name,
-		OID:     o.ctx.Catalog.AllocOID(),
-		Event:   s.Event,
-		Instead: s.Instead,
-		Qual:    qual,
-	})
-	// Preserve the historical CompatNoop bookkeeping so DROP RULE existence
-	// checks and COPY-DML rule-kind handling behave exactly as before this slice
-	// modelled the DO-NOTHING form as a first-class statement.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		im.RegisterCompatObject("rule", s.Name+"@"+s.Table.String())
-		if s.RuleKind != "" {
-			im.RegisterTableRuleKind(s.Table.Name, s.RuleKind)
+	if actions, _ := parser.RuleActions(s.Action); s.Qual != nil && slices.ContainsFunc(actions, isNotify) {
+		return &ExecError{Code: "42P17", Message: "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions"}
+	}
+	switch kind {
+	case "r", "p", "v":
+	default:
+		return wrongRelkind(tbl, "relation \"%s\" cannot have rules")
+	}
+	if s.Event == "SELECT" {
+		switch {
+		case kind != "v":
+			return wrongRelkind(tbl, "relation \"%s\" cannot have ON SELECT rules")
+		case !s.Replace:
+			return &ExecError{Code: "55000", Message: fmt.Sprintf("%q is already a view", tbl.Name)}
+		}
+		return &ExecError{Code: "0A000", Message: "CREATE OR REPLACE RULE does not replace the query of a view", Hint: "Use CREATE OR REPLACE VIEW."}
+	}
+	if s.Name == viewRuleName {
+		return &ExecError{Code: "42P17", Message: fmt.Sprintf("non-view rule for %q must not be named %q", tbl.Name, viewRuleName)}
+	}
+	rule := catalog.RuleInfo{Name: s.Name, Event: s.Event, Instead: s.Instead, Qual: qual, Action: s.Action}
+	rules := slices.Clone(tbl.Rules) // a rollback puts the old ones back
+	i := slices.IndexFunc(rules, func(r catalog.RuleInfo) bool { return r.Name == s.Name })
+	switch {
+	case i < 0:
+		rule.OID = o.ctx.Catalog.AllocOID()
+		rules = append(rules, rule)
+	case !s.Replace:
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("rule %q for relation %q already exists", s.Name, tbl.Name)}
+	default:
+		rule.OID, rule.Enabled = rules[i].OID, rules[i].Enabled
+		rules[i] = rule
+	}
+	return o.replaceRules(tbl, rules, rule.OID)
+}
+
+func isNotify(s parser.Stmt) bool {
+	_, ok := s.(*parser.NotifyStmt)
+	return ok
+}
+
+// replaceRules gives tbl its new rules, of which the one with this OID is new,
+// changed or gone.
+func (o *ddlOp) replaceRules(tbl *catalog.Table, rules []catalog.RuleInfo, oid uint32) error {
+	tbl.Rules = rules
+	if err := deleteRuleRow(o.ctx, oid); err != nil {
+		return err
+	}
+	for i := range rules {
+		if rules[i].OID == oid {
+			return writeRuleRow(o.ctx, tbl, &rules[i])
 		}
 	}
 	return nil
@@ -21245,11 +21261,10 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
 
-// execDropRule handles DROP RULE: the rule exists when its `name@table` key is
-// in the compat-object registry (every CREATE RULE form registers it).
+// execDropRule is DROP RULE.
 func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
-	_, tblOk := o.lookupTableWithSearch(s.Table)
-	if !tblOk {
+	tbl, ok := o.lookupTableWithSearch(s.Table)
+	if !ok {
 		// When the table is schema-qualified and the schema is not a built-in,
 		// PG emits "schema X does not exist" rather than a rule/relation error.
 		if sc := s.Table.Schema; sc != "" {
@@ -21269,31 +21284,15 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	// Check compat registry: if the rule was registered via CREATE RULE (noop), succeed silently.
-	// IF EXISTS is decided AFTER the lookup: before 2026-09-23 it short-
-	// circuited here, so DROP RULE IF EXISTS on an EXISTING rule emitted the
-	// "does not exist, skipping" notice and dropped nothing.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		key := s.Name + "@" + s.Table.String()
-		if im.DropCompatObject("rule", key) {
-			// Also remove the table rule kind so future COPY DML sees no rule. M0097-0140.
-			im.UnregisterTableRules(s.Table.Name)
-			// Drop any modelled DO-NOTHING RuleInfo so it stops being dumped via
-			// pg_rewrite → pg_get_ruledef. DU-002 slice 324.
-			if tbl, ok := o.lookupTableWithSearch(s.Table); ok && tbl != nil {
-				filtered := tbl.Rules[:0]
-				for _, r := range tbl.Rules {
-					if r.Name == s.Name {
-						continue
-					}
-					filtered = append(filtered, r)
-				}
-				tbl.Rules = filtered
-			}
-			return nil
-		}
-	}
-	if s.IfExists {
+	i := slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == s.Name })
+	switch {
+	case i >= 0:
+		return o.replaceRules(tbl, slices.Delete(slices.Clone(tbl.Rules), i, i+1), tbl.Rules[i].OID)
+	case s.Name == viewRuleName && tbl.View != nil:
+		what := map[string]string{"v": "view", "m": "materialized view"}[catalog.TableRelkind(tbl)] + " " + tbl.Name
+		return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop rule %s on %s because %s requires it", s.Name, what, what),
+			Hint: fmt.Sprintf("You can drop %s instead.", what)}
+	case s.IfExists:
 		o.ctx.AddNotice(fmt.Sprintf("rule %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 		return nil
 	}
@@ -21301,62 +21300,30 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		Message: fmt.Sprintf("rule %q for relation %q does not exist", s.Name, s.Table.Name)}
 }
 
-// execAlterRuleRename handles `ALTER RULE name ON table RENAME TO newname`,
-// mirroring postgres/src/backend/rewrite/rewriteDefine.c:793
-// RenameRewriteRule (the reserved-name check for "_RETURN", the view SELECT
-// rule, and the duplicate-name collision check). M0134-0065.
-//
-// goopg tracks a rule's existence in two places: the DO-NOTHING form is
-// reified as a catalog.RuleInfo on the table (tbl.Rules, what pg_rewrite and
-// pg_get_ruledef read), and EVERY rule — including the DO INSTEAD/ALSO action
-// forms that stay CompatNoop — is registered in the compat-object registry
-// under `name@table`, which is what DROP RULE consults. The rename must move
-// both: renaming only tbl.Rules left DROP RULE newname failing "does not
-// exist" and DROP RULE oldname succeeding (2026-09-23, found live).
+// execAlterRuleRename is RenameRewriteRule (rewriteDefine.c).
 func (o *ddlOp) execAlterRuleRename(s *parser.AlterRuleRenameStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	oldKey := s.Name + "@" + s.Table.String()
-	newKey := s.NewName + "@" + s.Table.String()
-	idx := -1
-	for i := range tbl.Rules {
-		if tbl.Rules[i].Name == s.Name {
-			idx = i
-			break
-		}
+	named := func(name string) int {
+		return slices.IndexFunc(tbl.Rules, func(r catalog.RuleInfo) bool { return r.Name == name })
 	}
-	registered := im != nil && im.HasCompatObject("rule", oldKey)
-	if idx == -1 && !registered {
+	i := named(s.Name)
+	isView := tbl.View != nil
+	switch {
+	case i < 0 && !(s.Name == viewRuleName && isView):
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.Name, tbl.Name)}
-	}
-	// RenameRewriteRule disallows renaming a view's ON SELECT rule (which PG
-	// always names "_RETURN"), since that would break the invariant that a
-	// view's rewrite rule is discoverable by that fixed name.
-	if strings.EqualFold(s.Name, "_RETURN") {
-		return &ExecError{Code: "42939", Pos: s.Pos(),
-			Message: "renaming an ON SELECT rule is not allowed"}
-	}
-	collides := im != nil && s.NewName != s.Name && im.HasCompatObject("rule", newKey)
-	for i := range tbl.Rules {
-		if i != idx && tbl.Rules[i].Name == s.NewName {
-			collides = true
-		}
-	}
-	if collides {
+	case named(s.NewName) >= 0 || s.NewName == viewRuleName && isView:
 		return &ExecError{Code: "42710", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q already exists", s.NewName, tbl.Name)}
+	case i < 0:
+		return &ExecError{Code: "42P17", Message: "renaming an ON SELECT rule is not allowed"}
 	}
-	if idx >= 0 {
-		tbl.Rules[idx].Name = s.NewName
-	}
-	if registered {
-		im.RenameCompatObject("rule", oldKey, newKey)
-	}
-	return nil
+	rules := slices.Clone(tbl.Rules)
+	rules[i].Name = s.NewName
+	return o.replaceRules(tbl, rules, rules[i].OID)
 }
 
 // seqTypeBounds returns the min/max int64 bounds for a sequence data type.
@@ -22053,6 +22020,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.dropForeignObjects(s)
 	case "extension":
 		return o.execDropExtension(s)
+	case "language":
+		return o.dropLanguages(s)
 	}
 
 	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
@@ -22385,8 +22354,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// mytype)`) falsely raised "type does not exist" purely because
 		// dropCompatCanonicalType only recognizes PG's builtin names.
 		// M0134-0110.
-		im, _ := o.ctx.Catalog.(*catalog.InMemory)
-		if fromSchema == "" && fromCanon == "" && !isKnownUserType(im, fromType) {
+		if fromSchema == "" && fromCanon == "" && operandTypeOID(o.ctx, fromType) == 0 {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", fromType))
 				return nil
@@ -22394,7 +22362,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", fromType)}
 		}
-		if toSchema == "" && toCanon == "" && !isKnownUserType(im, toType) {
+		if toSchema == "" && toCanon == "" && operandTypeOID(o.ctx, toType) == 0 {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", toType))
 				return nil
@@ -22403,27 +22371,17 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				Message: fmt.Sprintf("type %q does not exist", toType)}
 		}
 		if fromCanon == "" {
-			fromCanon = fromType
+			fromCanon = formatTypeWithTypmod(o.ctx, operandTypeOID(o.ctx, fromType), -1)
 		}
 		if toCanon == "" {
-			toCanon = toType
+			toCanon = formatTypeWithTypmod(o.ctx, operandTypeOID(o.ctx, toType), -1)
 		}
 		// If goopg registered this user cast (CREATE CAST, DU-002 slice 395), drop
 		// it from the registry so it stops round-tripping through pg_dump. An
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			// B2.2a: capture the cast's OID before the registry drop, then
-			// stamp its pg_cast heap row (kind 39 retired).
-			var castOID uint32
-			if c := im.CastByTypes(fromType, toType); c != nil {
-				castOID = c.OID
-			}
-			if im.DropCast(fromType, toType) {
-				if castOID != 0 && catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-					deleteCastCatalogRow(o.ctx, castOID, o.ctx.Tx.XID)
-					mirrorCastCatalogFiles(o.ctx)
-				}
-				return nil
+			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+				return dropCast(o.ctx, im, c)
 			}
 		}
 		msg := fmt.Sprintf("cast from type %s to type %s does not exist", fromCanon, toCanon)
@@ -22670,7 +22628,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			}
 			// CASCADE: drop functions that depend on this sequence before dropping it.
 			if s.Behavior == parser.DropCascade {
-				funcDeps := functionsDependingOnSequence(o.ctx.Catalog, name.Name, name.Schema)
+				funcDeps := functionsDependingOnSequence(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, name.Name, name.Schema)
 				if len(funcDeps) == 1 {
 					dn := routineCascadeDisplayName(funcDeps[0])
 					o.ctx.AddNotice(fmt.Sprintf("drop cascades to function %s", dn))
@@ -23132,8 +23090,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 // base/"shell" form) resolves to its own OID instead of falling through
 // catalog.TypeNameToOID's "unknown name" default (OIDText), which previously
 // made every user type falsely compare equal to `text`. M0134-0110.
-func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
-	oa, ob := castResolveTypeOID(im, a), castResolveTypeOID(im, b)
+func castTypeOIDMatch(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
+	oa, ob := castResolveTypeOID(im, a, dbOid...), castResolveTypeOID(im, b, dbOid...)
 	if oa != 0 && ob != 0 {
 		if oa == ob {
 			return true
@@ -23141,7 +23099,7 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
 	} else if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
 		return true
 	}
-	return castUserBinaryCoercible(im, a, b)
+	return castUserBinaryCoercible(im, a, b, dbOid...)
 }
 
 // castSameTypeOID reports whether a and b name the same type for CREATE
@@ -23150,8 +23108,8 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string) bool {
 // consult pg_cast (a registered binary cast between distinct types must not
 // satisfy it). Unresolvable names fall back to spelling equality, matching
 // castTypeOIDMatch's unknown-name convention. M0134-0110.
-func castSameTypeOID(im *catalog.InMemory, a, b string) bool {
-	oa, ob := castResolveTypeOID(im, a), castResolveTypeOID(im, b)
+func castSameTypeOID(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
+	oa, ob := castResolveTypeOID(im, a, dbOid...), castResolveTypeOID(im, b, dbOid...)
 	if oa != 0 && ob != 0 {
 		return oa == ob
 	}
@@ -23167,11 +23125,11 @@ func castSameTypeOID(im *catalog.InMemory, a, b string) bool {
 // binary-coercible). PG additionally special-cases domains and a handful of
 // hard-wired pairs (anyarray, etc.); those are out of scope here — only the
 // explicit-cast-registry form CREATE CAST test cases exercise.
-func castUserBinaryCoercible(im *catalog.InMemory, a, b string) bool {
+func castUserBinaryCoercible(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 	if im == nil {
 		return false
 	}
-	cs := im.CastByTypes(a, b)
+	cs := im.CastByTypes(a, b, dbOid...)
 	return cs != nil && cs.Method == "b"
 }
 
@@ -23184,9 +23142,9 @@ func castUserBinaryCoercible(im *catalog.InMemory, a, b string) bool {
 // catalog.TypeNameToOID's switch statement itself maps to OIDText is the
 // literal "text" case; every other input reaches that value only through its
 // default arm, which is exactly what the EqualFold guard below distinguishes.
-func castResolveTypeOID(im *catalog.InMemory, name string) uint32 {
+func castResolveTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) uint32 {
 	if im != nil {
-		if oid, kind := resolveUserTypeOID(im, name); kind != typeKindNone {
+		if oid, kind := resolveUserTypeOID(im, name, dbOid...); kind != typeKindNone {
 			return oid
 		}
 	}
@@ -23307,6 +23265,91 @@ func builtinProcMatchesConversionSig(b catalog.BuiltinProc) bool {
 		catalog.TypeNameToOID(b.ArgTypes[5]) == catalog.OIDBool
 }
 
+// builtinCastFunction is the built-in function that WITH FUNCTION names, or nil.
+func builtinCastFunction(ctx *Context, s *parser.CompatNoopStmt) *catalog.Routine {
+	name := strings.ToLower(s.CastFuncName.Name)
+	var oid uint32
+	if len(s.CastFuncArgs) == 0 {
+		if all := catalog.BuiltinProcOIDsByName(name); len(all) == 1 {
+			oid = all[0]
+		}
+	} else {
+		args := make([]uint32, len(s.CastFuncArgs))
+		for i, a := range s.CastFuncArgs {
+			args[i] = operandTypeOID(ctx, a)
+		}
+		oid, _ = builtinProcByArgs(name, args)
+	}
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	p := c.Proc(oid)
+	if p == nil {
+		return nil
+	}
+	typ := func(oid uint32) catalog.Type { return catalog.Type{Name: formatTypeWithTypmod(ctx, oid, -1)} }
+	r := &catalog.Routine{OID: oid, Name: p.Name, ReturnType: typ(p.RetType), Volatile: string(p.Volatile),
+		ReturnsSet: p.RetSet, IsWindow: p.Kind == 'w' || p.Kind == 'a', IsProcedure: p.Kind == 'p'}
+	for _, a := range p.ArgTypes {
+		r.ArgTypes = append(r.ArgTypes, typ(a))
+	}
+	return r
+}
+
+// checkBinaryCast is what CreateCast (functioncmds.c) asks of the types of a
+// cast WITHOUT FUNCTION.
+func checkBinaryCast(ctx *Context, source, target uint32) error {
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	refuse := func(message string) error { return &ExecError{Code: "42P17", Message: message} }
+	type form struct {
+		length int16
+		byVal  bool
+		align  byte
+	}
+	// The layout of a base type that a user has made is not known here.
+	unknown := func(t *parsefunc.TypeInfo) bool { return t.OID >= catalog.FirstUserOID && t.TypType == 'b' && t.Elem == 0 }
+	var formOf func(oid uint32) form
+	formOf = func(oid uint32) form {
+		t := c.Type(oid)
+		switch {
+		case t == nil || oid < catalog.FirstUserOID:
+		case t.TypType == 'c':
+			return form{-1, false, 'd'}
+		case t.TypType == 'e':
+			return form{4, true, 'i'}
+		case t.TypType == 'd':
+			return formOf(t.BaseType)
+		case t.Elem != 0:
+			if formOf(t.Elem).align != 'd' {
+				return form{-1, false, 'i'}
+			}
+			return form{-1, false, 'd'}
+		}
+		a := userTypeAttrsForOID(oid)
+		return form{a.TypLen, a.TypByVal, a.TypAlign}
+	}
+	from, to := c.Type(source), c.Type(target)
+	if from == nil || to == nil {
+		return nil
+	}
+	either := func(kinds string) bool {
+		return strings.IndexByte(kinds, from.TypType) >= 0 || strings.IndexByte(kinds, to.TypType) >= 0
+	}
+	switch {
+	case !unknown(from) && !unknown(to) && formOf(source) != formOf(target):
+		return refuse("source and target data types are not physically compatible")
+	case either("c"):
+		return refuse("composite data types are not binary-compatible")
+	case from.Elem != 0 && from.Len == -1 || to.Elem != 0 && to.Len == -1:
+		return refuse("array data types are not binary-compatible")
+	case either("rm"):
+		return refuse("range data types are not binary-compatible")
+	case either("e"):
+		return refuse("enum data types are not binary-compatible")
+	case either("d"):
+		return refuse("domain data types must not be marked binary-compatible")
+	}
+	return nil
+}
+
 // validateCreateCast mirrors the argument/return-type rules PostgreSQL enforces
 // in CreateCast (src/backend/commands/functioncmds.c). routine is the resolved
 // WITH FUNCTION routine, or nil for WITHOUT FUNCTION / WITH INOUT (or a WITH
@@ -23318,7 +23361,7 @@ func builtinProcMatchesConversionSig(b catalog.BuiltinProc) bool {
 // is OIDText and previously made every user type falsely compare equal to
 // `text`. All errors use SQLSTATE 42P17 (invalid_object_definition), matching
 // PG. DU-002 slice 398, M0134-0110.
-func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory) error {
+func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory, dbOid ...uint32) error {
 	source, target := s.ArgTypes[0], s.ArgTypes[1]
 	nargs := 0
 	if routine != nil {
@@ -23338,8 +23381,8 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		// IsBinaryCoercible reduces a domain source to its base type
 		// (getBaseType), so a cast from a domain over int takes an int
 		// function argument. M0148-0001j3.
-		if !castTypeOIDMatch(im, source, inArgs[0].Name) &&
-			!(castDomainBase(im, source) != "" && castTypeOIDMatch(im, castDomainBase(im, source), inArgs[0].Name)) {
+		if !castTypeOIDMatch(im, source, inArgs[0].Name, dbOid...) &&
+			!(castDomainBase(im, source, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, source, dbOid...), inArgs[0].Name, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "argument of cast function must match or be binary-coercible from source data type"}
 		}
 		if nargs > 1 && catalog.TypeNameToOID(inArgs[1].Name) != catalog.OIDInt4 {
@@ -23348,8 +23391,8 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		if nargs > 2 && catalog.TypeNameToOID(inArgs[2].Name) != catalog.OIDBool {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "third argument of cast function must be type boolean"}
 		}
-		if !castTypeOIDMatch(im, routine.ReturnType.Name, target) &&
-			!(castDomainBase(im, routine.ReturnType.Name) != "" && castTypeOIDMatch(im, castDomainBase(im, routine.ReturnType.Name), target)) {
+		if !castTypeOIDMatch(im, routine.ReturnType.Name, target, dbOid...) &&
+			!(castDomainBase(im, routine.ReturnType.Name, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, routine.ReturnType.Name, dbOid...), target, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "return data type of cast function must match or be binary-coercible to target data type"}
 		}
 		if routine.IsProcedure || routine.IsWindow {
@@ -23364,7 +23407,7 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 	// The comparison is strict OID identity (sourcetypeid == targettypeid) —
 	// not binary-coercibility — so a registered binary cast between two
 	// distinct types does not trip it.
-	if castSameTypeOID(im, source, target) && nargs < 2 {
+	if castSameTypeOID(im, source, target, dbOid...) && nargs < 2 {
 		return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "source data type and target data type are the same"}
 	}
 	return nil
@@ -23520,12 +23563,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 
 // castDomainBase returns the base type name of the domain named name, or ""
 // when name is not a domain (or im is nil).
-func castDomainBase(im *catalog.InMemory, name string) string {
+func castDomainBase(im *catalog.InMemory, name string, dbOid ...uint32) string {
 	if im == nil {
 		return ""
 	}
 	base, _ := depTypeRef(name)
-	d, ok := im.LookupDomain(base)
+	d, ok := im.LookupDomain(base, dbOid...)
 	if !ok || d == nil {
 		return ""
 	}
@@ -24039,34 +24082,27 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 						for i, a := range s.CastFuncArgs {
 							argTypes[i] = catalog.Type{Name: strings.ToLower(a)}
 						}
-						if r, ok := rs.Lookup(s.CastFuncName, argTypes); ok && r != nil {
+						if r, ok := rs.Lookup(s.CastFuncName, argTypes, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && r != nil {
 							routine = r
 						}
 					}
 					if routine == nil {
-						if overloads := rs.LookupByName(s.CastFuncName); len(overloads) == 1 {
+						if overloads := rs.LookupByName(s.CastFuncName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); len(overloads) == 1 && len(s.CastFuncArgs) == 0 {
 							routine = overloads[0]
 						}
 					}
 					if routine == nil && (s.CastFuncName.Schema == "" || s.CastFuncName.Schema == "pg_catalog") {
-						// Not a user-created routine. Fall back to the hand-curated
-						// built-in pg_proc table (catalog.LookupBuiltinProc) before
-						// giving up — mirrors resolveTransformFunc's identical
-						// fallback (DU-002 slice 404 follow-up). Synthesized as a
-						// *catalog.Routine so validateCreateCast below runs its full
-						// argument/return-type checks against the builtin's real
-						// signature instead of skipping them.
-						if b, ok := catalog.LookupBuiltinProc(s.CastFuncName.Name); ok {
-							argTypes := make([]catalog.Type, len(b.ArgTypes))
-							for i, a := range b.ArgTypes {
-								argTypes[i] = catalog.Type{Name: a}
-							}
-							routine = &catalog.Routine{OID: b.OID, Name: b.Name, ArgTypes: argTypes, ReturnType: catalog.Type{Name: b.RetType}, Volatile: b.Volatile}
-						}
+						routine = builtinCastFunction(o.ctx, s)
 					}
 				}
 				if routine != nil {
 					funcOID = routine.OID
+				}
+				if funcOID == 0 {
+					if len(s.CastFuncArgs) == 0 {
+						return &ExecError{Code: "42883", Message: fmt.Sprintf("could not find a function named %q", s.CastFuncName.String())}
+					}
+					return &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(%s) does not exist", s.CastFuncName.String(), strings.Join(s.CastFuncArgs, ", "))}
 				}
 			}
 			// CreateCast: USAGE on the source, then the target type, before
@@ -24077,24 +24113,28 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				}
 			}
 			// "Domains are allowed for historical reasons, but we warn."
-			if castDomainBase(im, s.ArgTypes[0]) != "" {
+			if castDomainBase(im, s.ArgTypes[0], o.ctx.CurrentDatabaseOid) != "" {
 				o.ctx.AddWarning("cast will be ignored because the source data type is a domain")
-			} else if castDomainBase(im, s.ArgTypes[1]) != "" {
+			} else if castDomainBase(im, s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != "" {
 				o.ctx.AddWarning("cast will be ignored because the target data type is a domain")
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.
-			if err := validateCreateCast(s, routine, im); err != nil {
+			if err := validateCreateCast(s, routine, im, o.ctx.CurrentDatabaseOid); err != nil {
 				return err
 			}
-			cs := im.RegisterCast(s.ArgTypes[0], s.ArgTypes[1], s.CastContext, s.CastMethod, funcOID)
-			cs.SourceOID, cs.TargetOID = operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
-			// DU-002 restart-persistence follow-up: goopg's CREATE CAST is a
-			// catalog-only side effect with no per-cast file namespace, so
-			// record a WAL event the recovery driver
-			// (internal/initdb/cast_ddl_recovery.go) replays into the cast
-			// registry on the next startup. Mirrors CREATE TRANSFORM
-			// (M0119-0004).
+			source, target := operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
+			if s.CastMethod == "b" {
+				if err := checkBinaryCast(o.ctx, source, target); err != nil {
+					return err
+				}
+			}
+			if im.CastByTypes(s.ArgTypes[0], s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != nil || catalog.BuiltinCastOID(source, target) != 0 {
+				return &ExecError{Code: "42710", Message: fmt.Sprintf("cast from type %s to type %s already exists",
+					formatTypeWithTypmod(o.ctx, source, -1), formatTypeWithTypmod(o.ctx, target, -1))}
+			}
+			cs := im.RegisterCast(s.ArgTypes[0], s.ArgTypes[1], s.CastContext, s.CastMethod, funcOID, o.ctx.CurrentDatabaseOid)
+			cs.SourceOID, cs.TargetOID = source, target
 			// B2.2a: the cast journals as a real pg_cast heap row + both
 			// index entries (kind 38 retired); the startup reload
 			// reconstructs the registry from the heap.
@@ -24178,16 +24218,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 					im.UnregisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 					return fmt.Errorf("create-schema catalog heap: %w", err)
 				}
-			}
-		}
-	case "rule":
-		// Key format must match DROP RULE: ruleName@tableName.
-		if s.TableName.Name != "" {
-			key := s.ObjName.Name + "@" + s.TableName.String()
-			im.RegisterCompatObject("rule", key)
-			// Also record the rule kind for COPY DML rule-specific errors. M0097-0140.
-			if s.RuleKind != "" {
-				im.RegisterTableRuleKind(s.TableName.Name, s.RuleKind)
 			}
 		}
 	case "conversion":
@@ -24905,14 +24935,14 @@ const (
 // builder kind, searching the enum, domain, and composite registries in turn. A
 // name that resolves to none of them returns (0, typeKindNone) so a GRANT on an
 // unknown / built-in type is a successful no-op. M0119-0004-ACLHEAP.
-func resolveUserTypeOID(im *catalog.InMemory, name string) (uint32, userTypeKind) {
-	if et, ok := im.LookupEnum(name); ok && et != nil {
+func resolveUserTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) (uint32, userTypeKind) {
+	if et, ok := im.LookupEnum(name, dbOid...); ok && et != nil {
 		return et.OID, typeKindEnum
 	}
-	if d, ok := im.LookupDomain(name); ok && d != nil {
+	if d, ok := im.LookupDomain(name, dbOid...); ok && d != nil {
 		return d.OID, typeKindDomain
 	}
-	if ct := im.LookupCompositeType(name); ct != nil {
+	if ct := im.LookupCompositeType(name, dbOid...); ct != nil {
 		return ct.OID, typeKindComposite
 	}
 	return 0, typeKindNone
@@ -25254,7 +25284,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// objsubid 0, then re-emits `COMMENT ON CAST (<source> AS <target>)
 		// IS '...'`. Resolve the user cast's OID by its (source, target) type
 		// pair via the same registry getCasts dumps from. DU-002 slice 396.
-		cst := im.CastByTypes(s.CastSource, s.CastTarget)
+		cst := im.CastByTypes(s.CastSource, s.CastTarget, o.ctx.CurrentDatabaseOid)
 		if cst == nil || cst.OID == 0 {
 			fromCanon := dropCompatCanonicalType(s.CastSource)
 			if fromCanon == "" {

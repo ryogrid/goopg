@@ -1028,8 +1028,6 @@ func (p *ddlPermissions) compatNoop(s *parser.CompatNoopStmt) error {
 			return err
 		}
 		return mustBeSuperuser("must be superuser to create an operator family")
-	case "rule":
-		return p.owns(p.relation(s.TableName))
 	case "cast":
 		if len(s.ArgTypes) != 2 {
 			return nil
