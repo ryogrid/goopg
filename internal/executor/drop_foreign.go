@@ -18,7 +18,9 @@ import (
 // dropObject is an object to delete, and how to find what depends on it.
 type dropObject struct {
 	class, oid uint32
-	desc       string // getObjectDescription
+	sub        int            // the column, 0 for the whole object
+	table      *catalog.Table // the relation, or the one the object belongs to
+	desc       string         // getObjectDescription
 	auto       bool   // goes with what it depends on, unreported (a partition)
 	deps       func() []*dropObject
 	drop       func() error
@@ -28,25 +30,36 @@ type dropTarget struct{ obj, dependee *dropObject }
 
 // compareDropObjects is object_address_comparator: newest first.
 func compareDropObjects(x, y *dropObject) int {
-	return cmp.Or(cmp.Compare(y.oid, x.oid), cmp.Compare(x.class, y.class))
+	return cmp.Or(cmp.Compare(y.oid, x.oid), cmp.Compare(x.class, y.class), cmp.Compare(x.sub, y.sub))
 }
 
 // planDrop is findDependentObjects for every root: what is to be deleted, in
 // that order, dependents first. owner finds the extension an object belongs
 // to: it goes in the object's place, or the object cannot be a root.
-func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
-	type address struct{ class, oid uint32 }
+//
+// A table in gone was dropped by this transaction and goes at its end.
+func planDrop(roots []*dropObject, gone map[uint32]bool, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
+	type address struct {
+		class, oid uint32
+		sub        int
+	}
 	seen := map[address]*dropObject{}
 	var list []dropTarget
 	var failure error
 	var visit func(obj, dependee *dropObject)
 	visit = func(obj, dependee *dropObject) {
-		a := address{obj.class, obj.oid}
+		if dependee != nil && obj.table != nil && gone[obj.table.OID] {
+			return
+		}
+		a := address{obj.class, obj.oid, obj.sub}
 		if prior := seen[a]; prior != nil {
 			prior.auto = prior.auto || obj.auto
 			return
 		}
-		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid}] == nil {
+		if obj.sub != 0 && obj.class == depClassClass && seen[address{obj.class, obj.oid, 0}] != nil {
+			return // the column goes with its table
+		}
+		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid, 0}] == nil {
 			switch {
 			case dependee != nil:
 				visit(ext, dependee)
@@ -68,7 +81,10 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 	for _, r := range roots {
 		visit(r, nil)
 	}
-	return list, failure
+	return slices.DeleteFunc(list, func(t dropTarget) bool {
+		ofTable := t.obj.sub != 0 || t.obj.class == pgConstraintRelOID
+		return ofTable && t.obj.table != nil && seen[address{depClassClass, t.obj.table.OID, 0}] != nil
+	}), failure
 }
 
 // dropReport is the list of reportDependentObjects: everything in list that is
@@ -86,6 +102,18 @@ func dropReport(list []dropTarget, roots []*dropObject, cascade bool) []string {
 		}
 	}
 	return lines
+}
+
+func pendingTableDrops(ctx *Context) map[uint32]bool {
+	sess, ok := ctx.Session.(*BasicSession)
+	if !ok {
+		return nil
+	}
+	oids := map[uint32]bool{}
+	for _, d := range sess.pendingTableDrops {
+		oids[d.Table.OID] = true
+	}
+	return oids
 }
 
 func runDrop(list []dropTarget) error {
@@ -107,7 +135,7 @@ func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavi
 	if err != nil {
 		return err
 	}
-	list, err := planDrop(roots, func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
+	list, err := planDrop(roots, pendingTableDrops(o.ctx), func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
 	if err != nil {
 		return err
 	}
@@ -136,7 +164,9 @@ func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavi
 		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", total), detail)
 	}
 	for _, t := range list {
-		d.dropMembership(t.obj.class, t.obj.oid)
+		if t.obj.sub == 0 {
+			d.dropMembership(t.obj.class, t.obj.oid)
+		}
 	}
 	return runDrop(list)
 }
@@ -218,9 +248,7 @@ func (d *foreignDDL) dropMappingObject(um *catalog.UserMapping) *dropObject {
 // and functions.
 func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 	name := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-	named := *tbl
-	named.Name = dropCascadeObjectName(name, d.ctx)
-	return &dropObject{class: depClassClass, oid: tbl.OID, desc: relationDependencyDesc(&named),
+	return &dropObject{class: depClassClass, oid: tbl.OID, table: tbl, desc: d.relationDesc(tbl),
 		deps: func() (out []*dropObject) {
 			for _, c := range d.im.PartitionChildren(tbl.OID, d.dbOid) {
 				part := d.dropTableObject(o, c)
@@ -230,33 +258,46 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 			for _, c := range d.im.InheritanceChildren(tbl.OID, d.dbOid) {
 				out = append(out, d.dropTableObject(o, c))
 			}
-			views := viewsDependingOnTable(d.im, name, d.dbOid)
-			if tbl.View != nil {
-				views = viewsDependingOnView(d.im, name, d.dbOid)
+			for _, v := range viewsReading(d.im, tbl, d.dbOid) {
+				out = append(out, d.dropTableObject(o, v))
 			}
-			for _, vn := range append(views, matViewsDependingOnRelation(d.im, name, d.dbOid)...) {
-				if v, ok := d.im.LookupTable(catalog.ExplicitName(vn.Schema, vn.Name), d.dbOid); ok && v.Temp == tbl.Temp {
-					out = append(out, d.dropTableObject(o, v))
+			if tbl.RowTypeOID != 0 {
+				typ := userType{oid: tbl.RowTypeOID, arrayOID: tbl.RowTypeOID - 1}
+				if ownsRowType(d.im, tbl, d.dbOid) {
+					typ.name = strings.ToLower(tbl.Name) // what has no OID
 				}
+				row := d.typeDependents(o, typ,
+					"type "+d.qualified(tbl.Schema, tbl.Name))
+				out = append(out, &dropObject{class: depClassType, oid: tbl.RowTypeOID, desc: "type " + d.qualified(tbl.Schema, tbl.Name), auto: true,
+					deps: func() []*dropObject { return row }})
 			}
 			for _, r := range functionsDependingOnTable(d.im, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
-			return out
+			for _, seq := range ownedSequences(d.im, tbl.OID, "", d.dbOid) {
+				owned := d.dropSequenceObject(o, sequenceRelation(d.im, seq, d.dbOid))
+				owned.auto, owned.drop = true, nil // dropTableByRef drops it
+				out = append(out, owned)
+			}
+			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+				own := d.dropStatisticsObject(st)
+				own.auto = true
+				out = append(out, own)
+			}
+			return append(out, d.referencingKeys(o, tbl)...)
 		},
 		drop: func() error {
-			switch {
-			case tbl.IsMatView:
-				return o.execDropOneMatView(name, false, parser.DropDefault, 0, map[string]bool{}, false)
-			case tbl.View != nil:
-				return o.execDropOneView(tbl.ExplicitName(), false, parser.DropDefault, 0, map[string]bool{})
+			if tbl.View != nil {
+				return o.dropView(tbl)
 			}
 			return o.dropTableByRef(name, tbl, false)
 		}}
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + routineDependencyDesc(r),
+	args := routineDependencyDesc(r)
+	args = args[strings.IndexByte(args, '('):]
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.qualified(r.Schema, r.Name) + args,
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
@@ -266,6 +307,19 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
+			for _, op := range d.im.ListUserOperators(d.dbOid) {
+				if op.FuncOID == r.OID {
+					out = append(out, d.dropOperatorObject(op))
+				}
+			}
+			for _, a := range d.aggregates() {
+				if slices.ContainsFunc([]string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc}, func(f string) bool {
+					return f != "" && strings.EqualFold(depTypeBaseName(f), r.Name)
+				}) {
+					out = append(out, d.dropAggregateObject(a))
+				}
+			}
+			out = append(out, d.baseTypesUsing(o, r.OID)...)
 			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
@@ -278,14 +332,16 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 // dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger calls. The function itself is left to the caller.
+// wrapper's handler or validator, or that a trigger or type uses. The function itself is left to the caller.
 func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil
 	}
 	fn := d.dropFunctionObject(o, r)
-	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID })
+	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool {
+		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != depClassType
+	})
 	if len(wrappers) == 0 {
 		return nil
 	}

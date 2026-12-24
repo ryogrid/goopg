@@ -47,7 +47,8 @@ type Routine struct {
 	// resolution / ALTER/DROP lookups are unaffected.
 	ArgTypeSchemas   []string
 	// ArgTypeOIDs is parallel to ArgTypes: the resolved pg_type OID for each
-	// argument type, NON-ZERO only for the one ambiguous spelling `char` AND its
+	// argument type, NON-ZERO for user-defined types, which can be renamed and
+	// move to another schema, and else for the one ambiguous spelling `char` AND its
 	// array forms (a bare `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar
 	// 18 — deferral row 1351; bare `char[]` → OIDArrayBpChar 1014, quoted
 	// `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every other spelling
@@ -62,7 +63,7 @@ type Routine struct {
 	ArgDefaults     []string // parallel to ArgTypes; raw SQL expression for DEFAULT, "" = no default
 	ReturnType      Type
 	// ReturnTypeOID is the resolved pg_type OID for the RETURN type, NON-ZERO
-	// only for the one ambiguous spelling `char` AND its array forms (a bare
+	// for a user-defined type and else for the one ambiguous spelling `char` AND its array forms (a bare
 	// `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar 18 — deferral row
 	// 1361, sibling of ArgTypeOIDs/row 1351; bare `char[]` → OIDArrayBpChar
 	// 1014, quoted `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every
@@ -1012,6 +1013,25 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	return nil
 }
 
+// Retype changes the types in a routine's signature, after ALTER TYPE RENAME,
+// the schemas of the parameters' types and the parameters' defaults.
+func (rs *Routines) Retype(r *Routine, args []Type, schemas, defaults []string, result Type) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	oldKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	r.ArgTypes, r.ArgTypeSchemas, r.ArgDefaults, r.ReturnType = args, schemas, defaults, result
+	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	if newKey == oldKey || rs.byKey[oldKey] != r {
+		return
+	}
+	delete(rs.byKey, oldKey)
+	rs.byKey[newKey] = r
+	keys := rs.byName[nameKey(r.DBOid, r.Schema, r.Name)]
+	if i := slices.Index(keys, oldKey); i >= 0 {
+		keys[i] = newKey
+	}
+}
+
 // SetSchema changes the Schema of a routine (ALTER FUNCTION/PROCEDURE/
 // ROUTINE ... SET SCHEMA). Schema is part of both indices' keys, so this
 // re-keys byKey/byName exactly like RenameRoutine, just on Schema instead of
@@ -1262,6 +1282,13 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	if cat == nil || typ.IsArray || typ.Name == "" {
 		return nil, false
+	}
+	if typ.RowTypeOID != 0 {
+		if im := BaseInMemory(cat); im != nil {
+			if tbl, _, ok := im.LookupTableByRowTypeOID(typ.RowTypeOID); ok {
+				return tbl.Columns, true
+			}
+		}
 	}
 	name := strings.ToLower(typ.Name)
 	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {

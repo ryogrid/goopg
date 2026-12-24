@@ -21,6 +21,7 @@ type domainChecker struct {
 	notNull bool
 	checks  []compiledDomainCheck
 	enum    []*catalog.EnumType // of value, nil if it is not an enum
+	parts   bool                // elements or fields of base have domains, too
 }
 
 type compiledDomainCheck struct {
@@ -58,6 +59,10 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 	}
 	base, _ := im.DomainBaseType(name, ctx.CurrentDatabaseOid)
 	c.base = base
+	var err error
+	if c.parts, err = usesDomain(ctx, base); err != nil {
+		return nil, err
+	}
 	for i := len(levels) - 1; i >= 0; i-- {
 		checks := append([]catalog.DomainCheck(nil), levels[i].Checks...)
 		sort.SliceStable(checks, func(a, b int) bool { return checks[a].Name < checks[b].Name })
@@ -100,6 +105,11 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 			Code:    "23502",
 			Message: fmt.Sprintf("domain %s does not allow null values", formatTypeWithTypmod(ctx, c.domain.OID, -1)),
 		}).aboutDomain(ctx, c.domain, "")
+	}
+	if c.parts && !v.IsNull() {
+		if _, err := typedFieldInput(ctx, c.base, string(v.AppendValueText(nil)), 0); err != nil {
+			return err
+		}
 	}
 	row := Row{v}
 	applyEnumColumns(row, c.enum)
@@ -233,7 +243,7 @@ func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) 
 			if dc.domain, err = domainOfType(ctx, typ.Name); err != nil {
 				return nil, err
 			}
-			if dc.domain != nil && !dc.domain.notNull && len(dc.domain.checks) == 0 {
+			if dc.domain != nil && !dc.domain.notNull && !dc.domain.parts && len(dc.domain.checks) == 0 {
 				continue
 			}
 		}
@@ -267,9 +277,17 @@ func forgetDomains(ctx *Context) {
 	clear(ctx.domainColumns)
 }
 
-// declaredFieldType is the type of a field of a composite type.
-func declaredFieldType(f catalog.CompositeField) catalog.Type {
+// declaredFieldType is the type of a field of a composite type. A domain keeps
+// its schema: several may have the name.
+func declaredFieldType(ctx *Context, f catalog.CompositeField) catalog.Type {
 	_, _, base, isArray := parseCompositeFieldType(f.ColType)
+	if ctx != nil && strings.Contains(base, ".") {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if _, ok := im.LookupDomain(base, ctx.CurrentDatabaseOid); ok {
+				return catalog.Type{Name: base, IsArray: isArray}
+			}
+		}
+	}
 	return catalog.Type{Name: compositeFieldBaseTypeName(base), IsArray: isArray}
 }
 

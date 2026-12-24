@@ -3225,7 +3225,7 @@ type AlterDomainStmt struct {
 	// Action selects the form: "rename" | "owner" | "renameconstraint" |
 	// "addconstraint" | "dropconstraint" | "setdefault" | "dropdefault".
 	Action            string
-	NewName           string // for Action == "rename"
+	NewName           string // for Action == "rename"; the schema for "schema"
 	NewOwner          string // for Action == "owner"; "current_user" sentinel like ALTER SCHEMA
 	ConstraintName    string // for Action == "renameconstraint": the existing constraint name; also the (optional) explicit name for "addconstraint", and the target name for "dropconstraint"
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
@@ -4464,6 +4464,17 @@ type CreateTypeStmt struct {
 	// not exist" (with a shell-first hint) if no shell is present yet, or
 	// silently fills in an existing shell. M0134-0116.
 	HasOptions bool
+	Options    []TypeOption
+}
+
+// TypeOption is one element of CREATE TYPE name (...), a DefElem.
+type TypeOption struct {
+	Pos  int
+	Name string
+	// Kind is what the value was written as: 'n' a name, 's' a string, 'i' an
+	// integer, 'f' another number, 0 no value.
+	Kind          byte
+	Schema, Value string
 }
 
 func (s *CreateTypeStmt) Pos() int  { return s.pos }
@@ -4519,6 +4530,8 @@ type AlterTypeStmt struct {
 	// AlterType changes — receive, send, typmod_in, typmod_out, analyze,
 	// subscript, storage. nil when not a SET statement.
 	SetOptions map[string]string
+
+	NewSchema string `dump:"omitempty"` // SET SCHEMA
 }
 
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.

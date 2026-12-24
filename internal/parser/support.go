@@ -3889,6 +3889,10 @@ func altTypeOwner(name string) alterTypeOp {
 	return func(a *AlterTypeStmt) { a.NewOwner = n }
 }
 
+func altTypeSchema(name string) alterTypeOp {
+	return func(a *AlterTypeStmt) { a.NewSchema = name }
+}
+
 func altTypeAddAttr(name, typ, collation string) alterTypeOp {
 	n, ty, c := name, typ, collation
 	return func(a *AlterTypeStmt) {
@@ -3904,6 +3908,14 @@ func altDomAction(action string) alterDomainOp {
 	a := action
 	return func(name string) *AlterDomainStmt {
 		return NewAlterDomainStmt(0, name, a)
+	}
+}
+
+func altDomSchema(name string) alterDomainOp {
+	return func(domain string) *AlterDomainStmt {
+		st := NewAlterDomainStmt(0, domain, "schema")
+		st.NewName = name
+		return st
 	}
 }
 

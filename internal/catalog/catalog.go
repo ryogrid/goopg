@@ -401,6 +401,10 @@ type Type struct {
 	// _text/_int4/…) and pg_dump's format_type render the array type.
 	// DU-002 slice 62.
 	IsArray bool
+	// RowTypeOID is set when Name means the row type of a relation: its
+	// pg_class.reltype. The name alone is ambiguous, relations of two schemas
+	// may share it.
+	RowTypeOID uint32
 }
 
 // Column is one column of a table.
@@ -3125,6 +3129,8 @@ func newTableNamespace() *tableNamespace {
 // handle takes to read or change it. WithUndo makes a handle whose lock also
 // records how to reverse each change.
 type InMemory struct {
+	storedRowTypes map[uint32]StoredRowType
+
 	*inMemoryState
 	mu catalogLock
 
@@ -3369,7 +3375,6 @@ type inMemoryState struct {
 	// so pg_type (typtype='r'/'m') and pg_range heap/virtual rows can be
 	// synthesized for pg_dump / catalog parity. DU-002 (M0110-0001).
 	rangeTypes map[string]*RangeType
-
 
 	// opClassHashFuncs maps operator class name → hash extended routine name.
 	// Only FUNCTION 2 (hash extended) entries are registered; used by
@@ -4086,6 +4091,18 @@ type CompositeField struct {
 	Collation string // per-field COLLATE name (e.g. "C"); empty = type default
 }
 
+// BaseType is what pg_type has of a type made by CREATE TYPE name (...). A
+// shell type is not Defined, and the rest is empty.
+type BaseType struct {
+	Defined                                                                     bool
+	Len                                                                         int16
+	ByVal, Preferred, HasDefault                                                bool
+	Align, Storage, Category, Delim                                             byte
+	Input, Output, Receive, Send, TypmodIn, TypmodOut, Analyze, Subscript, Elem uint32
+	Collation                                                                   uint32
+	Default                                                                     string
+}
+
 // CompositeType describes a user-defined composite type created via
 // `CREATE TYPE x AS (a int, b text)`. PostgreSQL allocates a pg_type row
 // (typtype='c'), an auto-generated array type (`_x`), and an implicit
@@ -4094,10 +4111,9 @@ type CompositeField struct {
 // and its array); the implicit relation + pg_attribute rows are a follow-up
 // (see fix_plan DU-002). DU-002 slice 242.
 type CompositeType struct {
-	// SendFunc / ReceiveFunc are a user base type's typsend / typreceive
-	// function names (ALTER TYPE … SET (send = …, receive = …)); empty when
-	// it has none, so binary I/O of the type is refused as in PG.
-	SendFunc, ReceiveFunc string
+	// Base is set for a shell or base type, which has no fields and no
+	// relation.
+	Base *BaseType
 
 	Name     string           // lower-case type name
 	OID      uint32           // pg_type.oid of the composite type
@@ -4118,6 +4134,14 @@ type CompositeType struct {
 	// type was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+}
+
+// EffectiveNamespace is the type's schema, public where none was recorded.
+func (ct *CompositeType) EffectiveNamespace() uint32 {
+	if ct.NamespaceOID == 0 {
+		return PublicNamespaceOID
+	}
+	return ct.NamespaceOID
 }
 
 // OwnerOrDefault returns ct.Owner, falling back to the bootstrap superuser OID
@@ -9319,7 +9343,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	// DU-002 slice 243.
 	ctKeys := make([]string, 0, len(c.compositeTypes))
 	for k, ct := range c.compositeTypes {
-		if NamespaceDBOid(ct.DBOid) == NamespaceDBOid(dbOid) {
+		if ct.Base == nil && NamespaceDBOid(ct.DBOid) == NamespaceDBOid(dbOid) {
 			ctKeys = append(ctKeys, k)
 		}
 	}
@@ -9329,7 +9353,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		out = append(out, []string{
 			strconv.Itoa(int(ct.RelOID)), // 0:  oid
 			ct.Name,                      // 1:  relname
-			"2200",                       // 2:  relnamespace (public)
+			strconv.Itoa(int(ct.EffectiveNamespace())), // 2:  relnamespace
 			strconv.Itoa(int(ct.OID)),    // 3:  reltype (the composite pg_type OID)
 			"0",                          // 4:  reloftype
 			strconv.Itoa(int(ct.OwnerOrDefault())), // 5:  relowner
@@ -22937,6 +22961,17 @@ func (c *InMemory) lookupEnumByNameLocked(lowerName string) *EnumType {
 	return nil
 }
 
+// AllEnums returns every enum type of every database.
+func (c *InMemory) AllEnums() []*EnumType {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*EnumType, 0, len(c.enumTypes))
+	for _, e := range c.enumTypes {
+		out = append(out, e)
+	}
+	return out
+}
+
 // LookupEnumByOID finds an enum type by its pg_type OID. DU-002 slice 88
 // (pg_dump enum round-trip): format_type resolves an enum column's
 // pg_attribute.atttypid back to the enum's schema-qualified name, and the
@@ -24512,6 +24547,22 @@ func (c *InMemory) RenameDomain(oldName, newName string, dbOid ...uint32) error 
 	d.Name = strings.ToLower(newName)
 	c.domains[nk] = d
 	return nil
+}
+
+// SetDomainSchema moves a domain to another schema.
+func (c *InMemory) SetDomainSchema(d *Domain, namespace uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, have := range c.domains {
+		if have == d {
+			delete(c.domains, k)
+			d.NamespaceOID = namespace
+			db, _, _ := strings.Cut(k, "\x00")
+			oid, _ := strconv.ParseUint(db, 10, 32)
+			c.domains[domainKey(uint32(oid), namespace, d.Name)] = d
+			return
+		}
+	}
 }
 
 // RenameDomainConstraint renames one of a domain's CHECK constraints

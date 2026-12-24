@@ -1063,10 +1063,8 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 		return false
 	}
 	n := 0
-	if fields, ok := compositeCastTarget(ctx, r.ReturnType.Name); ok {
-		n = len(fields)
-	} else if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Name: strings.ToLower(r.ReturnType.Name)}); ok {
-		n = len(tbl.Columns)
+	if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok {
+		n = len(cols)
 	}
 	if n == 0 || len(sch) != n {
 		return false
@@ -1727,7 +1725,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if fieldIdx < 0 {
 				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", varName, fieldSpec)}
 			}
-			typ := declaredFieldType(fields[fieldIdx])
+			typ := declaredFieldType(ctx, fields[fieldIdx])
 			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx)
 			if err != nil {
 				return Datum{}, flowNone, err
@@ -3274,7 +3272,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if !ok {
 								return &optimizer.NullConst{}, nil
 							}
-							typ := declaredFieldType(f)
+							typ := declaredFieldType(nil, f)
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok && !typ.IsArray {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
 							}
@@ -3523,7 +3521,7 @@ func catalogTypeFromColumnType(t parser.ColumnType) catalog.Type {
 func normalizeCatalogType(t catalog.Type) catalog.Type {
 	// IsArray survives (M0146-0080): dropping it typed every array variable
 	// as its element type.
-	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
+	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray, RowTypeOID: t.RowTypeOID}
 }
 
 // plpgsqlAssignCoerce is a PL/pgSQL assignment's coercion: a variable's

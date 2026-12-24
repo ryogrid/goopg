@@ -236,11 +236,22 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 
 // dropIndexConstraint is ALTER TABLE ... DROP CONSTRAINT for a constraint that
 // is an index.
-func (o *ddlOp) dropIndexConstraint(tbl *catalog.Table, idx *catalog.Index) error {
+func (o *ddlOp) dropIndexConstraint(tbl *catalog.Table, idx *catalog.Index, restrict bool) error {
 	if idx.PartitionParentOID != 0 {
 		return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot drop inherited constraint %q of relation %q", idx.Name, tbl.Name)}
 	}
-	return o.dropConstraintIndex(tbl, idx)
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	behavior := parser.DropCascade
+	if restrict {
+		behavior = parser.DropDefault
+	}
+	return o.performDeletions([]*dropObject{{class: pgConstraintRelOID, oid: idx.OID,
+		desc: "constraint " + pgQuoteIdent(idx.Name) + " on " + d.relationDesc(tbl),
+		deps: func() []*dropObject { return append(d.primaryKeyViews(o, tbl, idx), d.dropIndexObject(o, idx)) },
+		drop: func() error { return o.dropConstraintIndex(tbl, idx) }}}, behavior)
 }
 
 // dropConstraintIndex removes a constraint that is an index, and the indexes

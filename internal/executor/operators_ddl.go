@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
@@ -334,7 +336,7 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	case *parser.DropIndexStmt:
 		return nil, o.execDropIndex(s)
 	case *parser.DropViewStmt:
-		return nil, o.execDropView(s)
+		return nil, o.dropRelations("view", s.Names, s.IfExists, s.Behavior, s.Pos())
 	case *parser.TruncateStmt:
 		return nil, o.execTruncate(s, false)
 	case *parser.AlterTableStmt:
@@ -6462,7 +6464,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		// its length — must not lose the length that tells it from the
 		// one-byte "char". M0149-0001h1a46.
 		cols[i] = catalog.Column{
-			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray},
+			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
@@ -7560,151 +7562,11 @@ func deriveTargetName(e parser.Expr) string {
 	return ""
 }
 
-// transitiveDep describes a single view or materialized view that will be
-// transitively dropped when its parent is dropped with CASCADE.
-type transitiveDep struct {
-	kind       string // "view" or "materialized view"
-	name       parser.ObjectName
-	parentKind string // "table", "view", or "materialized view"
-	parentName parser.ObjectName
-}
-
-// collectAllViewTransitiveDeps performs a BFS from startName and returns all
-// views and materialized views that transitively depend on it. startName
-// itself is NOT included in the result. The parentKind/parentName fields of
-// each entry record which immediate ancestor pulled the object in.
-func collectAllViewTransitiveDeps(im *catalog.InMemory, startName parser.ObjectName, dbOid uint32) []transitiveDep {
-	seen := map[string]bool{}
-	seen[startName.String()] = true
-	queue := []parser.ObjectName{startName}
-	var result []transitiveDep
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		// Determine the kind of curr.
-		currKind := "table"
-		if tbl, ok := im.LookupTable(curr, dbOid); ok {
-			if tbl.IsMatView {
-				currKind = "materialized view"
-			} else if tbl.View != nil {
-				currKind = "view"
-			}
-		}
-
-		// Views depending on curr.
-		for _, vn := range viewsDependingOnView(im, curr, dbOid) {
-			k := vn.String()
-			if !seen[k] {
-				seen[k] = true
-				result = append(result, transitiveDep{kind: "view", name: vn, parentKind: currKind, parentName: curr})
-				queue = append(queue, vn)
-			}
-		}
-
-		// MatViews depending on curr.
-		for _, mvn := range matViewsDependingOnRelation(im, curr, dbOid) {
-			k := mvn.String()
-			if !seen[k] {
-				seen[k] = true
-				result = append(result, transitiveDep{kind: "materialized view", name: mvn, parentKind: currKind, parentName: curr})
-				queue = append(queue, mvn)
-			}
-		}
-	}
-	return result
-}
-
-// execDropView removes a view from the catalog. No relation
-// file is involved — views are virtual.
-func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
-	dropped := make(map[string]bool)
-	for _, name := range s.Names {
-		name = o.resolveRelationBySearchPath(name)
-		if tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			if err := dropWrongRelkind(tbl, "view"); err != nil {
-				return err
-			}
-		}
-		// Before dropping, collect all transitive deps and emit ONE aggregate notice.
-		if s.Behavior == parser.DropCascade {
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				deps := collectAllViewTransitiveDeps(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if len(deps) == 1 {
-					d := deps[0]
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx)))
-				} else if len(deps) > 1 {
-					detail := make([]string, len(deps))
-					for i, d := range deps {
-						detail[i] = fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx))
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(deps)),
-						strings.Join(detail, "\n"),
-					)
-				}
-			}
-		}
-		if err := o.execDropOneView(name, s.IfExists, s.Behavior, s.Pos(), dropped); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// execDropOneView drops a single view, cascading to dependent views when
-// behavior == DropCascade. The dropped map prevents infinite recursion on
-// circular view definitions. M0097-0021.
-func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool) error {
-	key := strings.TrimPrefix(name.String(), "public.")
-	if dropped[key] {
-		return nil // already being dropped in this cascade
-	}
-	if ifExists && o.dropSchemaQualifiedNotice(name) {
-		return nil
-	}
-	tbl, ok := o.lookupTableWithSearch(name)
-	if !ok {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("view %q does not exist", name.String())}
-	}
-
-	// Mark as being dropped before recursing to break circular dependency cycles.
-	dropped[key] = true
-
-	// CASCADE: drop any dependent views and matviews before dropping this one.
-	// Notices are emitted by the top-level caller (execDropView), not here.
-	if behavior == parser.DropCascade {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			deps := viewsDependingOnView(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			for _, depName := range deps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneView(catalog.ExplicitName(depName.Schema, depName.Name), true, behavior, pos, dropped); err != nil {
-						return err
-					}
-				}
-			}
-			matDeps := matViewsDependingOnRelation(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			for _, depName := range matDeps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	if err := o.ctx.Catalog.DropView(name, ifExists, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
+// dropView removes one view or materialized view; performDeletions has seen to
+// what depends on it.
+func (o *ddlOp) dropView(tbl *catalog.Table) error {
+	if err := o.ctx.Catalog.DropView(tbl.ExplicitName(), false, ctxSeqDBOid(o.ctx)); err != nil {
+		return &ExecError{Code: "42P01", Message: err.Error()}
 	}
 	// Restart persistence (M0119-0004 follow-up): stamp xmax on the on-disk
 	// pg_class/pg_attribute rows this view's own CREATE VIEW wrote via
@@ -7723,528 +7585,108 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 			}
 		}
 	}
-	return nil
-}
-
-// execDropOneMatView drops a single materialized view, cascading to dependent matviews when
-// behavior == DropCascade. The dropped map prevents infinite recursion.
-// emitNotice controls whether this call emits its own NOTICE (false when called from execDropTable/View
-// which already emits the grouped notice at the top level).
-func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool, emitNotice bool) error {
-	key := strings.TrimPrefix(name.String(), "public.")
-	if dropped[key] {
-		return nil // already being dropped in this cascade
-	}
-	if ifExists && o.dropSchemaQualifiedNotice(name) {
+	if !tbl.IsMatView {
 		return nil
 	}
-	tbl, ok := o.lookupTableWithSearch(name)
-	if !ok {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("materialized view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("materialized view %q does not exist", name.String())}
-	}
-
-	// Mark as being dropped before recursing to break circular dependency cycles.
-	dropped[key] = true
-
-	// CASCADE: drop any dependent matviews before dropping this one.
-	// Only emit notices when emitNotice=true (top-level DROP MATERIALIZED VIEW only).
-	if behavior == parser.DropCascade {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			matDeps := matViewsDependingOnRelation(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if emitNotice {
-				// Emit cascade notice before dropping.
-				newDeps := make([]parser.ObjectName, 0, len(matDeps))
-				for _, dep := range matDeps {
-					if !dropped[strings.TrimPrefix(dep.String(), "public.")] {
-						newDeps = append(newDeps, dep)
-					}
-				}
-				if len(newDeps) == 1 {
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(newDeps[0], o.ctx)))
-				} else if len(newDeps) > 1 {
-					details := make([]string, len(newDeps))
-					for i, d := range newDeps {
-						details[i] = fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(d, o.ctx))
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(newDeps)),
-						strings.Join(details, "\n"),
-					)
-				}
-			}
-			for _, depName := range matDeps {
-				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
-					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	if err := o.ctx.Catalog.DropView(name, ifExists, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-		if ifExists {
-			o.ctx.AddNotice(fmt.Sprintf("materialized view %q does not exist, skipping", name.String()))
-			return nil
-		}
-		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
-	}
-	// Restart persistence: stamp xmax on the on-disk pg_class/pg_attribute
-	// rows this matview's own CREATE MATERIALIZED VIEW wrote via
-	// syncTableToCatalogHeap (M0119-0004's matview-persistence loop added the
-	// write side but never the drop-side cleanup — replayMatViewRecords's own
-	// "matview dropped since the snapshot" comment already anticipated this;
-	// it was simply never wired up). Without this, DROP MATERIALIZED VIEW
-	// followed by a restart resurrects the matview. Mirrors
-	// dropTableByRefImmediate / execDropOneView's identical cleanup.
-	if catalogHeapSyncAvailable(o.ctx) {
-		if xidErr := o.ctx.MaterializeWriterXID(); xidErr == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-			if err := dropRelationDepend(o.ctx, tbl.OID); err != nil {
-				return err
-			}
-		}
-	}
-	// Physical-storage cleanup: unlike DROP TABLE (dropTableByRefImmediate),
-	// DROP MATERIALIZED VIEW never released the matview's own heap file —
-	// it has real on-disk storage (populated by CREATE/REFRESH MATERIALIZED
-	// VIEW) despite living in the catalog's view-shaped Table entry. Without
-	// this the file leaks on every drop. DropRelation's os.IsNotExist guard
-	// makes this safe to call even for a never-materialized (WITH NO DATA)
-	// or restart-downgraded-to-virtual matview that has no backing file yet.
-	// The removal waits for commit (dropRelationStorage).
+	// The file goes at commit. A matview without data may have none.
 	return dropRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
 }
 
-// viewsDependingOnView returns all views whose body directly references the given view name.
-// Used by DROP VIEW CASCADE to find dependent views. M0097-0021.
-func viewsDependingOnView(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	targetName := target.Name
-	var deps []parser.ObjectName
-	for _, t := range im.AllUserViews(dbOid) {
-		if t.View == nil || t.IsMatView {
-			continue
-		}
-		if t.Name == target.Name && t.Schema == target.Schema {
-			continue // skip the view itself
-		}
-		if selectRefsViewName(t.View, targetName) {
-			deps = append(deps, parser.ObjectName{Schema: t.Schema, Name: t.Name})
-		}
-	}
-	return deps
-}
-
-// matViewsDependingOnRelation returns the names of materialized views that directly reference
-// the given table/view/matview name in their SELECT body. Used by CASCADE drops.
-func matViewsDependingOnRelation(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	targetName := strings.ToLower(target.Name)
-	var deps []parser.ObjectName
-	for _, t := range im.AllUserMatViews(dbOid) {
-		if t.View == nil {
-			continue
-		}
-		if strings.EqualFold(t.Name, target.Name) && t.Schema == target.Schema {
-			continue // skip the relation itself
-		}
-		if selectRefsViewName(t.View, targetName) {
-			deps = append(deps, parser.ObjectName{Schema: t.Schema, Name: t.Name})
-		}
-	}
-	return deps
-}
-
-// selectRefsViewName reports whether sel or any sub-select references the given view/table name.
-func selectRefsViewName(sel *parser.SelectStmt, name string) bool {
-	if sel == nil {
-		return false
-	}
-	for _, rv := range sel.From {
-		if rangeVarRefsName(&rv, name) {
-			return true
-		}
-	}
-	for _, fe := range sel.FromExprs {
-		if rangeVarRefsName(&fe.Base, name) {
-			return true
-		}
-		for _, j := range fe.Joins {
-			if rangeVarRefsName(&j.Right, name) {
-				return true
-			}
-		}
-	}
-	// Check set-op right branch (UNION/INTERSECT/EXCEPT).
-	if sel.SetOp != nil && selectRefsViewName(sel.SetOp.Right, name) {
-		return true
-	}
-	// A grouping node keeps its parenthesised operand below itself rather than
-	// in its own FROM/target slots. M0125-0020.
-	if sel.SetOpOperand != nil && selectRefsViewName(sel.SetOpOperand, name) {
-		return true
-	}
-	return false
-}
-
-// rangeVarRefsName checks if rv or its subquery references name.
-func rangeVarRefsName(rv *parser.RangeVar, name string) bool {
-	if rv.Subquery != nil {
-		return selectRefsViewName(rv.Subquery, name)
-	}
-	return strings.EqualFold(rv.Name, name)
-}
-
 func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
-	return o.dropTables(s, false)
-}
-
-// dropTables is execDropTable; DROP OWNED BY takes foreign tables too.
-func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 	if o.ctx.Pool == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP TABLE requires Pool in Context"}
 	}
-	// Track tables already dropped by cascade during this statement so we can skip
-	// them if they also appear explicitly in s.Names (avoids "does not exist" errors).
-	cascadeDropped := make(map[string]bool)
-	// Pre-build the explicit drop set so we can suppress cascade notices for tables
-	// that are also being dropped explicitly (PostgreSQL doesn't emit those notices).
-	explicitDropSet := make(map[string]bool, len(s.Names))
-	for _, n := range s.Names {
-		explicitDropSet[n.String()] = true
+	return o.dropRelations("table", s.Names, s.IfExists, s.Behavior, s.Pos())
+}
+
+// dropRelations is RemoveRelations for tables, views and materialized views.
+func (o *ddlOp) dropRelations(kind string, names []parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
 	}
-	for _, name := range s.Names {
-		if cascadeDropped[name.String()] {
-			continue // already removed by cascade from a prior table in this statement
-		}
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
+	var roots []*dropObject
+	for _, name := range names {
+		if ifExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
-			if s.IfExists {
-				o.ctx.AddNotice(fmt.Sprintf("table %q does not exist, skipping", name.String()))
+			if ifExists {
+				o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", kind, name.String()))
 				continue
 			}
-			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("table %q does not exist", name.String())}
+			return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("%s %q does not exist", kind, name.String())}
 		}
-		if !foreignToo {
-			if err := dropWrongRelkind(tbl, "table"); err != nil {
-				return err
-			}
-		}
-		// Drop dependent tables before dropping the parent:
-		// - Partition children: ALWAYS (they can't exist without the parent).
-		// - Inheritance children: only with CASCADE (M0100-0004).
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			// dropPartitionDescendants recurses depth-first so grandchild
-			// partitions are dropped before their parents. Without recursion,
-			// DROP TABLE on a 2-level partitioned hierarchy left grandchildren
-			// in the catalog, causing "relation already exists" on the next
-			// CREATE TABLE with the same name. M0097-0028.
-			var dropPartitionDescendants func(parent *catalog.Table) error
-			dropPartitionDescendants = func(parent *catalog.Table) error {
-				for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-					if err := dropPartitionDescendants(child); err != nil {
-						return err
-					}
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if err := o.dropTableByRef(childName, child, false); err != nil {
-						return err
-					}
-					// Record the cascade-dropped partition so a later EXPLICIT mention of
-					// the same partition in this multi-table DROP (e.g. teardown
-					// `DROP TABLE ppk, pfk, pfk1` where pfk1 is a partition of pfk) is
-					// skipped instead of raising "table ... does not exist". PostgreSQL
-					// resolves all DROP targets as one set, so a partition listed
-					// alongside its parent is dropped once, not twice. fk-partitioned-1.
-					cascadeDropped[childName.String()] = true
-					cascadeDropped[child.Name] = true
-				}
-				return nil
-			}
-			if err := dropPartitionDescendants(tbl); err != nil {
-				return err
-			}
-			if s.Behavior == parser.DropCascade {
-				// Recursively collect all inheritance descendants (depth-first) so that
-				// grandchildren of a child-that-is-also-explicit are also dropped.
-				// When ctla→ctlb→inhe and ctla+ctlb are explicit, dropping ctla cascades
-				// ctlb (explicit, no notice) but we must still cascade ctlb→inhe.
-				// M0097-0023.
-				visitedOIDs := map[uint32]bool{tbl.OID: true}
-				var collectInheritanceTree func(parent *catalog.Table) []*catalog.Table
-				collectInheritanceTree = func(parent *catalog.Table) []*catalog.Table {
-					var result []*catalog.Table
-					for _, child := range im.InheritanceChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-						childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-						if cascadeDropped[childName.String()] || visitedOIDs[child.OID] {
-							continue
-						}
-						visitedOIDs[child.OID] = true
-						result = append(result, child)
-						result = append(result, collectInheritanceTree(child)...)
-					}
-					return result
-				}
-				allDescendants := collectInheritanceTree(tbl)
-				// Emit cascade notices for descendants not in the explicit drop list.
-				var noticeChildren []*catalog.Table
-				for _, child := range allDescendants {
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if !explicitDropSet[childName.String()] && !cascadeDropped[childName.String()] {
-						noticeChildren = append(noticeChildren, child)
-					}
-				}
-				if len(noticeChildren) == 1 {
-					o.ctx.AddNotice("drop cascades to " + inheritedChildDesc(o.ctx, noticeChildren[0]))
-				} else if len(noticeChildren) > 1 {
-					// PostgreSQL emits summary NOTICE + DETAIL listing each child.
-					// Normalizer strips DETAIL prefix and moves all lines to error section.
-					detail := make([]string, len(noticeChildren))
-					for i, child := range noticeChildren {
-						detail[i] = "drop cascades to " + inheritedChildDesc(o.ctx, child)
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(noticeChildren)),
-						strings.Join(detail, "\n"),
-					)
-				}
-				for _, child := range allDescendants {
-					childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-					if cascadeDropped[childName.String()] {
-						continue
-					}
-					cascadeDropped[childName.String()] = true
-					if err := o.dropTableByRef(childName, child, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		// RESTRICT (default): if any views or matviews depend on this table, error with details.
-		// Include transitive deps (e.g. matviews that depend on a view that depends on this table).
-		if s.Behavior != parser.DropCascade {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				var depDescs []string
-				// M0134-0069: scan by the RESOLVED table identity (tbl.Schema/tbl.Name),
-				// not the raw parsed `name` (which may have an empty Schema for an
-				// unqualified DROP TABLE). viewsDependingOnTable/matViewsDependingOnRelation
-				// skip their schema filter entirely when tblSchema=="", so passing the raw
-				// name let a same-named table in an unrelated schema's dependent views
-				// falsely block this drop. PG walks pg_depend by OID (pg_depend.c
-				// findDependentObjects), never by bare name, so this can't happen upstream.
-				resolvedName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				directViews := viewsDependingOnTable(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				directMVs := matViewsDependingOnRelation(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				// M0134-0069: viewsDependingOnTable/matViewsDependingOnRelation
-				// match a dependent by bare relation NAME with no OID binding
-				// (selectRefsViewName does plain text FROM-clause comparison), so
-				// a TEMP table and a same-named PERMANENT table sharing the
-				// shadow-map slot (catalog.go key(), which drops Schema for both
-				// "public" and "pg_temp") key identically as unqualified "t1" and
-				// cannot be told apart by schema alone (sequence.sql's `t1` temp
-				// table shadows create_view.sql's permanent `t1`, which has real
-				// view dependents nontemp1/temporal1). PostgreSQL forbids a
-				// non-temp view from referencing a temp relation (a view over a
-				// temp table must itself be temp — createViewCommand.c
-				// "views cannot reference temporary tables"), so a genuinely
-				// non-temp view can never truly depend on a temp target and vice
-				// versa: drop any dependent whose own Temp-ness doesn't match the
-				// drop target's.
-				dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				filterTempMismatch := func(deps []parser.ObjectName) []parser.ObjectName {
-					var out []parser.ObjectName
-					for _, dn := range deps {
-						dep, ok3 := im.LookupTable(catalog.ExplicitName(dn.Schema, dn.Name), dropDBOid)
-						if ok3 && dep.Temp != tbl.Temp {
-							continue
-						}
-						out = append(out, dn)
-					}
-					return out
-				}
-				directViews = filterTempMismatch(directViews)
-				directMVs = filterTempMismatch(directMVs)
-				for _, vn := range directViews {
-					depDescs = append(depDescs, fmt.Sprintf("view %s depends on table %s", dropCascadeObjectName(vn, o.ctx), dropCascadeObjectName(name, o.ctx)))
-				}
-				for _, mvn := range directMVs {
-					depDescs = append(depDescs, fmt.Sprintf("materialized view %s depends on table %s", dropCascadeObjectName(mvn, o.ctx), dropCascadeObjectName(name, o.ctx)))
-				}
-				// Transitively reachable deps (views/matviews that depend on the direct views/matviews).
-				seenTransitive := map[string]bool{}
-				for _, vn := range directViews {
-					seenTransitive[vn.String()] = true
-				}
-				for _, mvn := range directMVs {
-					seenTransitive[mvn.String()] = true
-				}
-				allDirect := append(append([]parser.ObjectName{}, directViews...), directMVs...)
-				for _, directDep := range allDirect {
-					transitiveDeps := collectAllViewTransitiveDeps(im, directDep, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					for _, td := range transitiveDeps {
-						k := td.name.String()
-						if !seenTransitive[k] {
-							seenTransitive[k] = true
-							depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, dropCascadeObjectName(td.name, o.ctx), td.parentKind, dropCascadeObjectName(td.parentName, o.ctx)))
-						}
-					}
-				}
-				if len(depDescs) > 0 {
-					return &ExecError{
-						Code:    "2BP01",
-						Pos:     s.Pos(),
-						Message: fmt.Sprintf("cannot drop table %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
-						Detail:  strings.Join(depDescs, "\n"),
-						Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
-					}
-				}
-			}
-		}
-		// CASCADE: drop views, matviews, and functions that directly or transitively reference this table.
-		if s.Behavior == parser.DropCascade {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				// Collect all dependents in display order: views, matviews (including transitively
-				// reached via view chains), then functions.
-				type cascadeDep struct {
-					kind     string            // "view", "materialized view", or "function"
-					display  string            // full display text, e.g. "view functestv3"
-					viewName parser.ObjectName // for view/matview drops
-					routine  *catalog.Routine  // for function drops
-				}
-				var deps []cascadeDep
-				seen := map[string]bool{}
-
-				// Direct view dependents + all their transitive view/matview deps via BFS.
-				// M0148-0001h: by the RESOLVED table identity, as the RESTRICT
-				// path does (M0134-0069). The raw parsed name has an empty
-				// Schema for an unqualified DROP TABLE, which disables the
-				// schema filter below — so dropping one t1 also dropped every
-				// other schema's views over a different t1 (aggregates.sql's
-				// temp t1 took create_view.sql's testviewschm2 views). PG walks
-				// pg_depend by OID (findDependentObjects).
-				resolvedCascade := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				viewNames := viewsDependingOnTable(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, vn := range viewNames {
-					k := vn.String()
-					if !seen[k] {
-						seen[k] = true
-						deps = append(deps, cascadeDep{kind: "view", display: "view " + dropCascadeObjectName(vn, o.ctx), viewName: vn})
-					}
-					// Transitively reachable views/matviews from this view.
-					for _, td := range collectAllViewTransitiveDeps(im, vn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						k2 := td.name.String()
-						if !seen[k2] {
-							seen[k2] = true
-							deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
-						}
-					}
-				}
-				// Direct materialized view dependents + all their transitive deps via BFS.
-				matViewNames := matViewsDependingOnRelation(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, mvn := range matViewNames {
-					k := mvn.String()
-					if !seen[k] {
-						seen[k] = true
-						deps = append(deps, cascadeDep{kind: "materialized view", display: "materialized view " + dropCascadeObjectName(mvn, o.ctx), viewName: mvn})
-					}
-					// Transitively reachable matviews from this matview.
-					for _, td := range collectAllViewTransitiveDeps(im, mvn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						k2 := td.name.String()
-						if !seen[k2] {
-							seen[k2] = true
-							deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
-						}
-					}
-				}
-				// Direct function dependents (via TableDeps).
-				for _, r := range functionsDependingOnTable(o.ctx.Catalog, name) {
-					dn := routineCascadeDisplayName(r)
-					deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
-				}
-				// Transitive function dependents via views being dropped.
-				for _, vn := range viewNames {
-					for _, r := range functionsDependingOnTable(o.ctx.Catalog, vn) {
-						dn := routineCascadeDisplayName(r)
-						deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
-					}
-				}
-
-				// Emit NOTICE: 1 object → individual; N > 1 → "N other objects" + DETAIL.
-				if len(deps) == 1 {
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s", deps[0].display))
-				} else if len(deps) > 1 {
-					detail := make([]string, len(deps))
-					for i, d := range deps {
-						detail[i] = fmt.Sprintf("drop cascades to %s", d.display)
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(deps)),
-						strings.Join(detail, "\n"),
-					)
-				}
-
-				// Drop all dependents using a single shared dropped map to prevent double-drops.
-				droppedViews := map[string]bool{}
-				for _, d := range deps {
-					if d.kind == "view" {
-						if err := o.execDropOneView(catalog.ExplicitName(d.viewName.Schema, d.viewName.Name), true, parser.DropCascade, s.Pos(), droppedViews); err != nil {
-							return err
-						}
-					} else if d.kind == "materialized view" {
-						if err := o.execDropOneMatView(d.viewName, true, parser.DropCascade, s.Pos(), droppedViews, false); err != nil {
-							return err
-						}
-					} else if d.kind == "function" && d.routine != nil {
-						if rs := routineRegistry(o.ctx); rs != nil {
-							_ = rs.DropRoutine(d.routine)
-						}
-					}
-				}
-			}
-		}
-		// Defer the leaf removal to COMMIT inside an explicit transaction
-		// (transactional-DDL visibility, alter-table-4 perm 3). CASCADE already
-		// removed dependents immediately above, so a deferred table would be
-		// inconsistent with its (gone) dependents — keep CASCADE immediate.
-		if err := o.dropTableByRef(name, tbl, s.Behavior != parser.DropCascade); err != nil {
+		if err := dropWrongRelkind(tbl, kind); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// viewsDependingOnTable returns the names of views that directly reference tableName
-// in their FROM clause. Used by DROP TABLE CASCADE to cascade drops.
-// Only checks views in the same schema as the dropped table for performance.
-func viewsDependingOnTable(im *catalog.InMemory, tableName parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	var deps []parser.ObjectName
-	tblLower := strings.ToLower(tableName.Name)
-	tblSchema := normViewDepSchema(tableName.Schema)
-	for _, tbl := range im.AllUserViews(dbOid) {
-		if tbl.View == nil {
+		if slices.ContainsFunc(roots, func(r *dropObject) bool { return r.oid == tbl.OID }) {
 			continue
 		}
-		// M0148-0001h: an explicitly qualified reference matches only when
-		// its schema is the dropped table's (`vs2.t1` is not public.t1 — the
-		// catalog spells public as "", which the old filter read as "any
-		// schema", so dropping public.t1 took vs2's views over vs2.t1). An
-		// unqualified reference keeps the previous rule: any view when the
-		// table is in public, else views in the table's own schema. PG binds
-		// the dependency by OID at CREATE VIEW (pg_depend); this name
-		// heuristic is the ledgered stand-in.
-		if selectRefsRelation(tbl.View, tblSchema, tblLower, normViewDepSchema(tbl.Schema)) {
-			deps = append(deps, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
+		root := d.dropTableObject(o, tbl)
+		if kind == "table" {
+			root.drop = func() error {
+				// In a transaction block the table goes at COMMIT. CASCADE has
+				// changed what depends on it, so the table goes at once then.
+				return o.dropTableByRef(name, tbl, behavior != parser.DropCascade)
+			}
+		}
+		roots = append(roots, root)
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	return o.performDeletions(roots, behavior)
+}
+
+// viewsReading are the views and materialized views that name the relation in
+// their query.
+func viewsReading(im *catalog.InMemory, tbl *catalog.Table, dbOid uint32) (out []*catalog.Table) {
+	schema, name := normViewDepSchema(tbl.Schema), strings.ToLower(tbl.Name)
+	for _, v := range im.UserRelations(dbOid) {
+		if v.View != nil && v != tbl && (v.Temp || !tbl.Temp) && queryReads(v.View, schema, name, normViewDepSchema(v.Schema)) {
+			out = append(out, v)
 		}
 	}
-	return deps
+	return out
+}
+
+// queryReads reports whether a query below sel names the relation: with its
+// schema, or without one when that is public or the schema of the view.
+func queryReads(sel *parser.SelectStmt, schema, name, viewSchema string) bool {
+	ctes := map[string]bool{}
+	eachQuery(reflect.ValueOf(sel), func(q *parser.SelectStmt) bool {
+		if q.With != nil {
+			for _, c := range q.With.CTEs {
+				ctes[strings.ToLower(c.Name)] = true
+			}
+		}
+		return false
+	})
+	return eachQuery(reflect.ValueOf(sel), func(q *parser.SelectStmt) bool {
+		return slices.ContainsFunc(fromItems(q), func(rv parser.RangeVar) bool {
+			switch {
+			case rv.Subquery != nil || !strings.EqualFold(rv.Name, name):
+				return false
+			case rv.Schema != "":
+				return normViewDepSchema(rv.Schema) == schema
+			}
+			return !ctes[name] && (schema == "public" || viewSchema == schema)
+		})
+	})
+}
+
+// fromItems are the relations, functions and sub-selects in the FROM of q.
+func fromItems(q *parser.SelectStmt) []parser.RangeVar {
+	items := slices.Clone(q.From)
+	for _, f := range q.FromExprs {
+		items = append(items, f.Base)
+		for _, j := range f.Joins {
+			items = append(items, j.Right)
+		}
+	}
+	return items
 }
 
 // normViewDepSchema maps the catalog's empty public schema to "public".
@@ -8255,49 +7697,8 @@ func normViewDepSchema(s string) string {
 	return strings.ToLower(s)
 }
 
-// selectRefsRelation reports whether sel (or a sub-select, set-op branch or
-// join input) references schema.name: a qualified reference by its schema,
-// an unqualified one when the table is in public (any view) or the view is in the
-// table's schema.
-func selectRefsRelation(sel *parser.SelectStmt, schema, name, viewSchema string) bool {
-	if sel == nil {
-		return false
-	}
-	refs := func(rv *parser.RangeVar) bool {
-		if rv.Subquery != nil {
-			return selectRefsRelation(rv.Subquery, schema, name, viewSchema)
-		}
-		if !strings.EqualFold(rv.Name, name) {
-			return false
-		}
-		if rv.Schema != "" {
-			return normViewDepSchema(rv.Schema) == schema
-		}
-		return schema == "public" || viewSchema == schema
-	}
-	for i := range sel.From {
-		if refs(&sel.From[i]) {
-			return true
-		}
-	}
-	for _, fe := range sel.FromExprs {
-		if refs(&fe.Base) {
-			return true
-		}
-		for j := range fe.Joins {
-			if refs(&fe.Joins[j].Right) {
-				return true
-			}
-		}
-	}
-	if sel.SetOp != nil && selectRefsRelation(sel.SetOp.Right, schema, name, viewSchema) {
-		return true
-	}
-	return sel.SetOpOperand != nil && selectRefsRelation(sel.SetOpOperand, schema, name, viewSchema)
-}
-
 // viewQueryUsesTempRelation is isQueryUsingTempRelation over the FROM items
-// selectRefsRelation walks: true when one of them resolves to a temporary
+// selectAnyRangeVar walks: true when one of them resolves to a temporary
 // relation.
 func (o *ddlOp) viewQueryUsesTempRelation(sel *parser.SelectStmt) bool {
 	return selectAnyRangeVar(sel, func(rv *parser.RangeVar) bool {
@@ -8384,30 +7785,6 @@ func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema
 		}
 	}
 	return result
-}
-
-// columnDefaultsDependingOnSequence returns the columns whose default takes
-// its values from the sequence.
-func columnDefaultsDependingOnSequence(ctx *Context, seq *catalog.Table) []struct{ Table, Column string } {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok || seq == nil {
-		return nil
-	}
-	var deps []struct{ Table, Column string }
-	dbOid := ctxSeqDBOid(ctx)
-	name := sequenceName(seq)
-	for _, tbl := range im.AllTables(dbOid) {
-		for i := range tbl.Columns {
-			col := &tbl.Columns[i]
-			if !col.Dropped && (col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name)) && columnSequence(im, tbl, col.Name, dbOid) == name {
-				deps = append(deps, struct{ Table, Column string }{tbl.Name, col.Name})
-			}
-		}
-	}
-	for _, d := range sequenceDefaults(ctx, seq) {
-		deps = append(deps, struct{ Table, Column string }{d.table.Name, d.column})
-	}
-	return deps
 }
 
 // functionsDependingOnRoutineOID returns all routines whose RoutineCallOIDs include the given OID.
@@ -9338,7 +8715,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		idx, ok := o.ctx.Catalog.LookupIndex(name, dbOid)
+		idx, ok := o.lookupIndexWithSearch(name)
 		if !ok {
 			if queued[name.String()] {
 				continue // in the list, too
@@ -9359,7 +8736,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		if idx.PartitionParentOID != 0 && !withParent[idx.OID] && isIM {
 			parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, dbOid)
 			if ok && !slices.ContainsFunc(s.Names, func(n parser.ObjectName) bool {
-				other, ok := o.ctx.Catalog.LookupIndex(n, dbOid)
+				other, ok := o.lookupIndexWithSearch(n)
 				return ok && other.OID == parent.OID
 			}) {
 				return &ExecError{Code: "2BP01", Pos: s.Pos(),
@@ -9385,6 +8762,12 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 			}
 			return err
 		}
+		if !withParent[idx.OID] {
+			if err := o.dropIndexDependents(idx, s.Behavior); err != nil {
+				return err
+			}
+		}
+		name = idx.ExplicitName()
 		rel := o.ctx.Catalog.IndexRelFileNode(idx)
 		dropOID := idx.OID
 		dropSchema := idx.Schema
@@ -11212,8 +10595,19 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
-			if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
+			rename := func() error {
+				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
+					return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
+				}
+				return nil
+			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !tbl.IsSequence {
+				r := typeRenamer{old: tbl.Name, new: newName, row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
+				if err := o.renameType(im, r, rename); err != nil {
+					return err
+				}
+			} else if err := rename(); err != nil {
+				return err
 			}
 			if tbl.IsSequence {
 				if err := o.sequenceMoved(tbl, oldRegistered, defaults); err != nil {
@@ -11993,55 +11387,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 				act.DefaultExpr = def
 			}
-			found := false
-			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = act.DefaultExpr, ""
-					found = true
-					break
-				}
-			}
-			if !found {
-				return &ExecError{Code: "42703", Pos: act.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
-			}
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+			if err := o.setColumnDefault(tbl, act.ColumnName, act.DefaultExpr, !s.Only); err != nil {
+				return err
 			}
 		case parser.AlterTableDropDefault:
-			// DROP DEFAULT — clear the column's DEFAULT (same heap re-sync as
-			// SET DEFAULT). DROP DEFAULT on a column with no default is a no-op
-			// in PG; we mirror that (no error). DU-002 slice 269.
-			found := false
-			for i := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = nil, ""
-					found = true
-					break
-				}
-			}
-			if !found {
-				return &ExecError{Code: "42703", Pos: act.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
-			}
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+			if err := o.setColumnDefault(tbl, act.ColumnName, nil, !s.Only); err != nil {
+				return err
 			}
 		case parser.AlterTableSetNotNull:
 			// SET NOT NULL — mark the column NOT NULL (pg_attribute.attnotnull)
@@ -14196,7 +13547,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if uqIdx != nil {
-		return o.dropIndexConstraint(tbl, uqIdx)
+		return o.dropIndexConstraint(tbl, uqIdx, act.Restrict)
 	}
 
 	// 3.5. EXCLUDE constraints — also index-backed like UNIQUE/PRIMARY KEY, but
@@ -14212,7 +13563,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if exclIdx != nil {
-		return o.dropIndexConstraint(tbl, exclIdx)
+		return o.dropIndexConstraint(tbl, exclIdx, act.Restrict)
 	}
 
 	// 3.7. NOT NULL constraints (contype='n', PG 18+) — matched by constraint
@@ -14337,30 +13688,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 			Message: fmt.Sprintf("constraint %q of relation %q does not exist", act.ConstraintName, tbl.Name),
 		}
 	}
-	if isIM && act.Restrict {
-		if view := o.primaryKeyView(im, tbl, pkIdx); view != nil {
-			d, err := o.foreignDDL()
-			if err != nil {
-				return err
-			}
-			kind := "view"
-			if view.IsMatView {
-				kind = "materialized view"
-			}
-			return &ExecError{
-				Code: "2BP01",
-				Pos:  act.Pos(),
-				Message: fmt.Sprintf(
-					"cannot drop constraint %s on table %s because other objects depend on it",
-					act.ConstraintName, tbl.Name),
-				Detail: fmt.Sprintf(
-					"%s %s depends on constraint %s on table %s",
-					kind, d.visibleName(cmp.Or(view.Schema, "public"), view.Name), pkIdx.Name, tbl.Name),
-				Hint: "Use DROP ... CASCADE to drop the dependent objects too.",
-			}
-		}
-	}
-	return o.dropIndexConstraint(tbl, pkIdx)
+	return o.dropIndexConstraint(tbl, pkIdx, act.Restrict)
 }
 
 // execAlterTableAlterConstraint handles `ALTER TABLE t ALTER CONSTRAINT name
@@ -17707,12 +17035,6 @@ func charTypeOID(a parser.ColumnType) uint32 {
 	return 0
 }
 
-// argTypeOID resolves an argument type's OID for the ArgTypeOIDs capture.
-// charTypeOID is the shared implementation (the RETURN-type path reuses it).
-func argTypeOID(a parser.ColumnType) uint32 {
-	return charTypeOID(a)
-}
-
 // execCreateFunction registers a routine in the catalog's
 // Routines() registry (M0015 Stage A step 3). Body is stored
 // verbatim — the PL/pgSQL parser/interpreter that executes it
@@ -17858,6 +17180,10 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
 		return err
 	}
+	o.noticeShellArguments(s.Args)
+	if err := o.shellResultType(s.ReturnType, strings.ToLower(s.Language)); err != nil {
+		return err
+	}
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE FUNCTION requires routine registry"}
@@ -17910,10 +17236,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	argTypeSchemas := make([]string, len(s.Args))
 	argTypeOIDs := make([]uint32, len(s.Args))
 	for i, a := range s.Args {
-		argTypes[i] = catalog.Type{
-			Name: routineArgTypeName(a.Type),
-			Args: append([]int64(nil), a.Type.Args...),
-		}
+		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
 		// RegisterDomain/RegisterCompositeTypeWithFields/RegisterRangeType
@@ -17921,7 +17244,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		// normalizes via NamespaceDBOid — so a bare-name probe must use the same
 		// raw key the type was registered under (M0119-0006, deferral row 1343).
 		argTypeSchemas[i] = argTypeSchema(a.Type, o.ctx.Catalog, o.ctx.CurrentDatabaseOid)
-		argTypeOIDs[i] = argTypeOID(a.Type)
 		argNames[i] = a.Name
 		switch a.Mode {
 		case parser.FuncArgIn:
@@ -17977,10 +17299,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if s.ReturnType.IsArray {
 		retTypeName += "[]"
 	}
-	// Resolve the ambiguous `char` RETURN spelling to its pg_type OID (quoted
-	// `"char"` → 18, bare `char` → 1042, else 0) via the shared charTypeOID,
-	// sibling of the ArgTypeOIDs capture above (deferral row 1361).
-	retTypeOID := charTypeOID(s.ReturnType)
+	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:         schema,
@@ -17991,17 +17310,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		ArgTypeOIDs:    argTypeOIDs,
 		ArgModes:       argModes,
 		ArgDefaults:    argDefaults,
-		ReturnType: catalog.Type{
-			// Mirror the argument-type path above: the parser stores an array
-			// return type as the base name (e.g. "integer") with IsArray set,
-			// NOT as "integer[]". Without re-appending the "[]" suffix the
-			// pg_proc view's typeNameToOIDStr resolves prorettype to the SCALAR
-			// element OID (23) instead of the array OID (1007), so pg_dump emits
-			// `RETURNS integer` and silently drops the array — a sibling-path
-			// divergence from how ArgTypes are built (operators_ddl.go:5510).
-			Name: retTypeName,
-			Args: append([]int64(nil), s.ReturnType.Args...),
-		},
+		ReturnType:      catalog.Type{Name: retTypeName, Args: retType.Args, RowTypeOID: retType.RowTypeOID},
 		ReturnTypeOID:   retTypeOID,
 		ReturnsSet:      s.ReturnsSet,
 		ReturnsTable:    s.ReturnsTable,
@@ -18779,10 +18088,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		if a.Default != nil && (a.Mode == parser.FuncArgIn || a.Mode == 0) {
 			defaultSeen = true
 		}
-		argTypes[i] = catalog.Type{
-			Name: routineArgTypeName(a.Type),
-			Args: append([]int64(nil), a.Type.Args...),
-		}
+		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
 		// RegisterDomain/RegisterCompositeTypeWithFields/RegisterRangeType
@@ -18790,7 +18096,6 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		// normalizes via NamespaceDBOid — so a bare-name probe must use the same
 		// raw key the type was registered under (M0119-0006, deferral row 1343).
 		argTypeSchemas[i] = argTypeSchema(a.Type, o.ctx.Catalog, o.ctx.CurrentDatabaseOid)
-		argTypeOIDs[i] = argTypeOID(a.Type)
 		argNames[i] = a.Name
 		switch a.Mode {
 		case parser.FuncArgIn:
@@ -19736,6 +19041,10 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 	if ct == nil || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
+	if ct.Base != nil {
+		_ = writeBaseTypeRows(ctx, ct, prevBase, prevArray)
+		return
+	}
 	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForComposite(ct), buildUserPGTypeRowForCompositeArray(ct), false, prevBase, prevArray); err != nil {
 		return
 	}
@@ -19757,7 +19066,7 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 	if err := insertPgClassOidIndexEntry(ctx, ct.RelOID, classTID); err != nil {
 		return
 	}
-	if err := insertPgClassRelnameNspIndexEntry(ctx, ct.Name, catalog.PublicNamespaceOID, classTID); err != nil {
+	if err := insertPgClassRelnameNspIndexEntry(ctx, ct.Name, typeNamespace(ct.NamespaceOID), classTID); err != nil {
 		return
 	}
 
@@ -22032,213 +21341,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.dropForeignObjects(s)
 	case "extension":
 		return o.execDropExtension(s)
-	}
-
-	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
-	// Find all user tables in the schema and cascade-drop them.
-	if objType == "schema" {
-		for _, name := range s.Names {
-			schemaName := name.Name
-			if name.Schema != "" {
-				schemaName = name.Schema + "." + name.Name
-			}
-			// Use schema registry when available. If registered → exists (even if empty).
-			schemaRegistered := o.ctx.Catalog.SchemaExists(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			tables := o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if s.IfExists && !schemaRegistered {
-				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", schemaName))
-				continue
-			}
-			if !s.IfExists && !schemaRegistered {
-				return &ExecError{Code: "3F000", Pos: s.Pos(),
-					Message: fmt.Sprintf("schema %q does not exist", schemaName)}
-			}
-			if err := o.dropSchemaExtensions(schemaName, s.Behavior); err != nil {
-				return err
-			}
-			if s.Behavior == parser.DropCascade {
-				// Collect routines to drop for NOTICE detail.
-				var droppedRoutines []string
-				rs := routineRegistry(o.ctx)
-				if rs != nil {
-					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-					// Triggers of the schema's own tables go with the tables.
-					for _, name := range tables {
-						t, ok := o.ctx.Catalog.LookupTable(name, dropDBOid)
-						if !ok {
-							continue
-						}
-						if err := removeTriggers(o.ctx, t, func(*catalog.Trigger) bool { return true }); err != nil {
-							return err
-						}
-					}
-					for _, r := range rs.List() {
-						if r.DBOid == dropDBOid && r.Schema == schemaName {
-							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
-								return err
-							}
-							// Build canonical arg list for NOTICE.
-							argStr := r.Name + "(" + buildFunctionArgsList(r) + ")"
-							droppedRoutines = append(droppedRoutines, argStr)
-							// DropRoutine matches by r's own OID-keyed signature (r.ArgModes
-							// already populated), avoiding the OUT-param signature mismatch a
-							// rebuilt Drop(name, r.ArgTypes, ...) stub would hit (no ArgModes
-							// carried through that call) — see funcArgModes/LookupWithArgModes.
-							if rs.DropRoutine(r) == nil {
-								if err := o.walLogDropRoutine(r.OID); err != nil {
-									return err
-								}
-								funcStats.dropFunction(r.OID)
-								noteFunctionStatsDrop(o.ctx, r.OID)
-							}
-						}
-					}
-					sort.Strings(droppedRoutines)
-					// Dropping a wrapper's function may have dropped some.
-					tables = o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				}
-				// Collect views in the schema.
-				var droppedViews []string
-				var droppedOpClasses []string
-				if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-					for _, v := range im2.AllUserViews(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if v.Schema == schemaName {
-							droppedViews = append(droppedViews, v.Name)
-						}
-					}
-					sort.Strings(droppedViews)
-					// One dropped set for the whole schema: a member view an
-					// earlier member's cascade already removed is skipped, not
-					// reported as missing.
-					dropped := map[string]bool{}
-					for _, vn := range droppedViews {
-						_ = o.execDropOneView(parser.ObjectName{Schema: schemaName, Name: vn}, true, parser.DropCascade, s.Pos(), dropped)
-					}
-					// Collect operator classes in the schema. M0097-0022.
-					droppedOpClasses = im2.OpClassesInSchema(schemaName)
-				}
-				// Sort table names for deterministic DETAIL output.
-				sort.Slice(tables, func(i, j int) bool {
-					return tables[i].String() < tables[j].String()
-				})
-				// Build detail lines BEFORE dropping (IsMatView check needs table still in catalog).
-				total := len(tables) + len(droppedViews) + len(droppedRoutines) + len(droppedOpClasses)
-				var detailLines []string
-				if total > 0 {
-					for _, funcName := range droppedRoutines {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to function %s", funcName))
-					}
-					for _, opClass := range droppedOpClasses {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to operator family %s for access method hash", opClass))
-					}
-					for _, tbl := range tables {
-						kind := "table"
-						if t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && t.IsMatView {
-							kind = "materialized view"
-						} else if ok && t.ForeignServerName != "" {
-							kind = "foreign table"
-						}
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to %s %s", kind, dropCascadeObjectName(tbl, o.ctx)))
-					}
-					for _, vn := range droppedViews {
-						detailLines = append(detailLines, fmt.Sprintf("drop cascades to view %s", vn))
-					}
-				}
-				// Drop each table in the schema. A listed name that no longer
-				// resolves is skipped: TablesInSchema can report a stale name
-				// for a table renamed after ALTER … SET SCHEMA (deferral
-				// ledger 2026-11-03), and the namespace is unregistered only
-				// after this loop, so failing here would strand the schema.
-				// A partition of a dropped table goes with it even when it
-				// lives in another schema: it is an AUTO dependency of its
-				// parent (findDependentObjects), so it is dropped without a
-				// "drop cascades to" line. Deepest partitions first.
-				// M0149-0060.
-				var partitions []parser.ObjectName
-				if imp, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					inSchema := map[string]bool{}
-					for _, tbl := range tables {
-						inSchema[tbl.String()] = true
-					}
-					var walk func(oid uint32)
-					walk = func(oid uint32) {
-						for _, c := range imp.PartitionChildren(oid, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-							if c == nil {
-								continue
-							}
-							walk(c.OID)
-							n := c.ExplicitName()
-							if !inSchema[n.String()] {
-								partitions = append(partitions, n)
-							}
-						}
-					}
-					for _, tbl := range tables {
-						if t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-							walk(t.OID)
-						}
-					}
-				}
-				for _, tbl := range append(partitions, tables...) {
-					t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if !ok {
-						continue
-					}
-					idxs := o.ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if err := o.ctx.Catalog.DropTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-						return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
-					}
-					// pgstat_drop_relation for the table and its indexes, as
-					// dropTableByRefImmediate does. M0149-0032b.
-					for _, idx := range idxs {
-						relStats.dropTable(idx.OID)
-						noteRelationStatsDrop(o.ctx, idx.OID)
-					}
-					relStats.dropTable(t.OID)
-					noteRelationStatsDrop(o.ctx, t.OID)
-				}
-				// Emit NOTICE with total cascade count. reportDependentObjects
-				// (dependency.c) reports a single object in the message itself
-				// with no DETAIL (numReportedClient == 1): `drop cascades to
-				// table sa.t`, not `drop cascades to 1 other objects`.
-				if total == 1 && len(detailLines) == 1 {
-					o.ctx.AddNotice(detailLines[0])
-				} else if total > 0 {
-					detail := strings.Join(detailLines, "\n")
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", total),
-						detail,
-					)
-				}
-			}
-			// The namespace goes last, after its members (dependency.c
-			// deletes the dependents before the referenced object): the
-			// member views are dropped by schema-qualified name, and
-			// execDropOneView's IF EXISTS guard reports and skips a name
-			// whose schema is already gone — which left every view placed in
-			// the schema behind once CREATE VIEW honoured search_path.
-			// B1.1: journal the drop as a pg_namespace heap DELETE
-			// (xl_heap_delete) BEFORE unregistering — the TID cache entry
-			// is needed to locate the row. Replaces the bespoke
-			// RecordKindDropSchema record (M0110-0003, retired).
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && o.ctx.Pool != nil {
-				if err := deleteSchemaCatalogHeapRow(o.ctx, im, schemaName); err != nil {
-					return fmt.Errorf("drop-schema catalog heap: %w", err)
-				}
-			}
-			if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-				schemaOID := im.SchemaOID(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, d := range im.DefaultACLs(o.ctx.CurrentDatabaseOid) {
-					if d.SchemaOID == schemaOID {
-						if err := storeDefaultACL(o.ctx, im, d, true); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			o.ctx.Catalog.UnregisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
-		return nil
+	case "schema":
+		return o.execDropSchema(s)
 	}
 
 	// DROP USER / DROP ROLE / DROP GROUP — check catalog role registry.
@@ -22625,63 +21729,16 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.dropSchemaQualifiedNotice(name) {
 				continue
 			}
-			if tbl, ok := o.lookupTableWithSearch(name); ok && tbl.IsSequence {
+			if tbl, ok := o.lookupTableWithSearch(name); ok {
+				if err := dropWrongRelkind(tbl, "sequence"); err != nil {
+					return err
+				}
 				name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
 			}
-			// Wrong-relkind guard: a name that resolves to an existing
-			// catalog relation which isn't a sequence gets 42809, not the
-			// registry-miss 42704 below. Different message template than
-			// the nextval-family (no DETAIL). Mirrors PG's
-			// get_object_address_relobject, OBJECT_SEQUENCE case.
-			// postgres/src/backend/catalog/objectaddress.c:1362-1368.
-			if tbl := resolveSeqCatalogTable(o.ctx, name.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); tbl != nil && !tbl.IsSequence {
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%q is not a sequence", name.String())}
-			}
-			// CASCADE: drop functions that depend on this sequence before dropping it.
-			if s.Behavior == parser.DropCascade {
-				funcDeps := functionsDependingOnSequence(o.ctx.Catalog, name.Name, name.Schema)
-				if len(funcDeps) == 1 {
-					dn := routineCascadeDisplayName(funcDeps[0])
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to function %s", dn))
-					if rs := routineRegistry(o.ctx); rs != nil {
-						_ = rs.DropRoutine(funcDeps[0])
-					}
-				} else if len(funcDeps) > 1 {
-					detail := make([]string, len(funcDeps))
-					for i, r := range funcDeps {
-						dn := routineCascadeDisplayName(r)
-						detail[i] = fmt.Sprintf("drop cascades to function %s", dn)
-						if rs := routineRegistry(o.ctx); rs != nil {
-							_ = rs.DropRoutine(r)
-						}
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(funcDeps)),
-						strings.Join(detail, "\n"),
-					)
-				}
-			}
 			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			// RESTRICT (default): block the drop if any column DEFAULT
-			// (implicit SERIAL/IDENTITY-owned or explicit nextval(...))
-			// depends on this sequence. M0134-0069 bucket 3.
-			if s.Behavior != parser.DropCascade {
-				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					colDeps := columnDefaultsDependingOnSequence(o.ctx, sequenceRelation(im, name.String(), seqDBOid))
-					if len(colDeps) > 0 {
-						details := make([]string, len(colDeps))
-						for i, dep := range colDeps {
-							details[i] = fmt.Sprintf("default value for column %s of table %s depends on sequence %s", dep.Column, dep.Table, dropCascadeObjectName(name, o.ctx))
-						}
-						return &ExecError{
-							Code:    "2BP01",
-							Pos:     s.Pos(),
-							Message: fmt.Sprintf("cannot drop sequence %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
-							Detail:  strings.Join(details, "\n"),
-							Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
-						}
-					}
+			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
+				if err := o.dropSequenceDependents(seq, s.Behavior); err != nil {
+					return err
 				}
 			}
 			saveSequences(o.ctx, false, seqDBOid, name.String())
@@ -22707,14 +21764,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	}
 	// Handle DROP MATERIALIZED VIEW via the catalog's DropView. M0097-0038.
 	if objType == "materialized view" {
-		dropped := map[string]bool{}
-		for _, name := range s.Names {
-			name = o.resolveRelationBySearchPath(name)
-			if err := o.execDropOneMatView(name, s.IfExists, s.Behavior, s.Pos(), dropped, true); err != nil {
-				return err
-			}
-		}
-		return nil
+		return o.dropRelations(objType, s.Names, s.IfExists, s.Behavior, s.Pos())
 	}
 	// DROP AGGREGATE: validate the arg type and emit PG-style error messages.
 	// PG format: "aggregate name(canonicaltype) does not exist". M0097-regress.
@@ -23407,6 +22457,11 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if resolved := im.ResolveColumnType(name); resolved != name {
 		t.Name = resolved
 		return t, name, nil
+	}
+	if name != "text" && catalog.TypeNameToOID(name) == catalog.OIDText && im.UserTypeOID(name, ctx.CurrentDatabaseOid) == 0 {
+		if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Schema: schema, Name: name}, ctxSeqDBOid(ctx)); ok {
+			t.RowTypeOID = tbl.RowTypeOID
+		}
 	}
 	return t, "", nil
 }
@@ -25635,9 +24690,14 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 				defaults[seq.OID] = sequenceDefaults(o.ctx, seq)
 			}
 		}
-		moved, err := im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if err != nil {
-			return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+		var moved []*catalog.Table
+		if err := o.renameType(im, typeRenamer{refs: o.typesOfSchema(im, s.Name)}, func() (err error) {
+			if moved, err = im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
+				return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		// The registry finds routines by the name of their schema; pg_proc has
 		// its OID, so no row changes.
@@ -26524,7 +25584,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// succeed without error. If the type has a parsed field list, also
 		// store the fields to enable PL/pgSQL field access/assignment.
 		// M0097-0064, M0097-composite.
-		if s.IsComposite && len(s.CompositeFields) > 0 {
+		if s.IsComposite {
 			for _, f := range s.CompositeFields {
 				if strings.EqualFold(f.ColType, "unknown") {
 					return &ExecError{Code: "42P16", Pos: s.Pos(),
@@ -26554,7 +25614,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			// DefineCompositeType: 42710 for a name already taken. goopg keeps
 			// one type per name, whatever its schema, and replaced the old one.
-			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && len(old.Fields) > 0 && old.NamespaceOID == nsOID {
+			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
 			ct := cat.RegisterCompositeTypeWithFields(s.Name, fields, o.ctx.CurrentDatabaseOid)
@@ -26568,45 +25628,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			syncCompositeTypeToCatalogHeap(o.ctx, ct)
 		} else {
-			// Bare shell form (`CREATE TYPE name;`, HasOptions==false): PG's
-			// DefineType (typecmds.c ~236-266) always errors 42710 "already
-			// exists" if any type of that name (shell or fully defined) is
-			// already registered — CREATE TYPE never silently re-creates an
-			// existing shell. The option-list form (`CREATE TYPE name (input
-			// = ..., ...)`, HasOptions==true) is intentionally NOT given the
-			// mirror-image "errors if no shell exists yet" check here: goopg
-			// has no CREATE FUNCTION-triggered auto-shell side effect (PG's
-			// TypeShellMake call from parse_type.c's typenameType lookup
-			// failure), so several of this file's own base types (`widget`,
-			// `city_budget`, `base_type`) reach this form with no real
-			// pre-existing shell in goopg's registry despite being valid,
-			// shell-first-created types in the oracle; enforcing the
-			// pre-existing-shell requirement here would turn "does not
-			// exist" false negatives into false positives that break these
-			// types outright for the rest of the file. M0134-0116.
-			if !s.HasOptions {
-				if existing := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); existing != nil {
-					return &ExecError{Code: "42710", Pos: s.Pos(),
-						Message: fmt.Sprintf("type %q already exists", s.Name)}
-				}
-			}
-			cat.RegisterCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-			if ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); ct != nil {
-				ct.Owner = o.currentDDLOwnerOID()
-				// Resolve the type's schema to a namespace OID so pg_type
-				// typnamespace is recorded faithfully (mirrors
-				// execCreateAggregate's schema-with-public-fallback resolution).
-				// M0119-0006 (deferral ledger row 1355).
-				schema := s.Schema
-				if schema == "" {
-					schema = "public"
-				}
-				nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if nsOID == 0 {
-					nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				}
-				ct.NamespaceOID = nsOID
-			}
+			return o.execCreateBaseType(cat, s)
 		}
 		return nil
 	}
@@ -26678,30 +25700,7 @@ func (o *ddlOp) execAlterTypeSetOptions(cat *catalog.InMemory, s *parser.AlterTy
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("type \"%s\" does not exist", s.Name)}
 	}
-	catalog.Track(cat, ct)
-	for name, value := range s.SetOptions {
-		switch strings.ToLower(name) {
-		case "receive":
-			ct.ReceiveFunc = alterTypeFuncValue(value)
-		case "send":
-			ct.SendFunc = alterTypeFuncValue(value)
-		case "typmod_in", "typmod_out", "analyze", "subscript", "storage":
-			// Accepted; goopg does not act on them.
-		default:
-			return &ExecError{Code: "42601", Pos: s.Pos(),
-				Message: fmt.Sprintf("type attribute \"%s\" not recognized", name)}
-		}
-	}
-	return nil
-}
-
-// alterTypeFuncValue is an ALTER TYPE SET function value: NONE (any case)
-// clears it.
-func alterTypeFuncValue(v string) string {
-	if strings.EqualFold(v, "none") {
-		return ""
-	}
-	return v
+	return o.alterBaseType(cat, ct, s)
 }
 
 func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
@@ -26902,6 +25901,11 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 		}
 	}
+	if s.NewSchema != "" {
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			return o.setTypeSchema(cat, parser.ObjectName{Schema: s.Schema, Name: s.Name}, s.NewSchema)
+		})
+	}
 	// RENAME TO new_name — rename the type. Track enum renames for ROLLBACK.
 	// M0097-0022. Dispatched by type kind: a composite type's Name is only
 	// registered in cat.compositeTypes, not cat.enumTypes, so unconditionally
@@ -26909,41 +25913,43 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	// (42710) for `ALTER TYPE <composite> RENAME TO ...`. M0122-0005
 	// (m0097-0017 follow-up).
 	if s.RenameTo != "" {
-		if err := checkRenamedTypeName(o.ctx, "", s.RenameTo); err != nil {
+		if err := checkRenamedTypeName(o.ctx, userTypeNamespace(cat, s.Name, o.ctx.CurrentDatabaseOid), s.RenameTo); err != nil {
 			return err
 		}
-		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
-			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
+				if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+					return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+				}
+				o.resyncCompositeCatalogRows(cat, s.RenameTo)
+				return nil
+			}
+			if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
+				if err := cat.RenameRangeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
+					return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+				}
+				// B2.1c: the rename journals as non-HOT pg_type heap updates of
+				// all four rows (kind 117 retired).
+				o.resyncRangeHeapAfterAlter(cat, s.RenameTo)
+				return nil
+			}
+			err := cat.RenameEnum(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid)
+			if err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 			}
-			o.resyncCompositeCatalogRows(cat, s.RenameTo)
-			return nil
-		}
-		if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
-			if err := cat.RenameRangeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
-				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
+			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
+				oldK := strings.ToLower(s.Name)
+				newK := strings.ToLower(s.RenameTo)
+				// Update PendingCreatedEnums to track the current name so that
+				// isUnsafeEnumValue uses the right key.
+				if o.ctx.PendingCreatedEnums[oldK] {
+					delete(o.ctx.PendingCreatedEnums, oldK)
+					o.ctx.PendingCreatedEnums[newK] = true
+				}
 			}
-			// B2.1c: the rename journals as non-HOT pg_type heap updates of
-			// all four rows (kind 117 retired).
-			o.resyncRangeHeapAfterAlter(cat, s.RenameTo)
 			return nil
-		}
-		err := cat.RenameEnum(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid)
-		if err != nil {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-		}
-		o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
-		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			oldK := strings.ToLower(s.Name)
-			newK := strings.ToLower(s.RenameTo)
-			// Update PendingCreatedEnums to track the current name so that
-			// isUnsafeEnumValue uses the right key.
-			if o.ctx.PendingCreatedEnums[oldK] {
-				delete(o.ctx.PendingCreatedEnums, oldK)
-				o.ctx.PendingCreatedEnums[newK] = true
-			}
-		}
-		return nil
+		})
 	}
 	// OWNER TO role — update typowner on the enum or composite type. Was
 	// previously a complete no-op regardless of whether the target type
@@ -27162,74 +26168,19 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		} else if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok {
 			depOID, depArrayOID = rt.OID, rt.ArrayOID
 		}
+		if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil && depOID == ct.OID {
+			if err := o.dropBaseType(ct, s.Cascade); err != nil {
+				return err
+			}
+			continue
+		}
 		if depOID != 0 {
 			if err := o.dropTypeDependents(strings.ToLower(n), depOID, depArrayOID, s.Cascade, s.Pos()); err != nil {
 				return err
 			}
 		}
-		// Try to drop as enum first, then as composite type. M0097-0064.
-		// Stamp pg_type row before in-memory delete (need OID while et still exists).
-		// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
-		// does not call writeHeapRowReturningPG so the XID would otherwise
-		// remain InvalidTransactionID (0), which is a no-op stamp. M0097-0022.
-		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK && et.TempOwner == "" && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.OID, o.ctx.Tx.XID)
-				// Also stamp the auto-generated array type row (`_name`). DU-002 slice 89.
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.ArrayOID, o.ctx.Tx.XID)
-				// B2.1d: the enum's pg_enum label rows die with it.
-				deleteEnumLabelRowsByTypid(o.ctx, et.OID, o.ctx.Tx.XID)
-				// Mirror pg_type + pg_enum to postgres db so the xmax stamps
-				// are visible via SeqScan / the reload.
-				mirrorTypeCatalogFiles(o.ctx)
-				mirrorEnumCatalogFiles(o.ctx)
-			}
-		}
-		if enumOK {
-			if enumErr := cat.DropEnum(n, s.Cascade, o.ctx.CurrentDatabaseOid); enumErr == nil {
-				continue // successfully dropped as enum
-			}
-		}
-		// Stamp the composite type's pg_type rows (the type + its `_name` array)
-		// before the in-memory delete, so the OID is still resolvable. DU-002
-		// slice 242 — mirrors the enum branch above.
-		if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-				// Stamp xmax on the implicit pg_class relation + its pg_attribute
-				// field rows so the dropped composite type leaves no orphan rows
-				// for pg_dump's getTypes/dumpCompositeType. DU-002 slice 243.
-				deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-				_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-			}
-		}
-		compErr := cat.DropCompositeType(n, o.ctx.CurrentDatabaseOid)
-		if compErr == nil {
-			continue // successfully dropped as composite type
-		}
-		// Stamp the range type's pg_type rows (the range + its auto-generated
-		// multirange) before the in-memory delete, mirroring the enum/composite
-		// branches above. DU-002 (M0110-0001).
-		if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
-			if o.ctx.MaterializeWriterXID() == nil {
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.OID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.ArrayOID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeOID, o.ctx.Tx.XID)
-				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeArrayOID, o.ctx.Tx.XID)
-				// B2.1c: the pg_range row dies with the type.
-				deleteRangeCatalogRow(o.ctx, rt.OID, o.ctx.Tx.XID)
-				mirrorTypeCatalogFiles(o.ctx)
-				mirrorRangeCatalogFiles(o.ctx)
-			}
-		}
-		// B2.1c: no bespoke WAL record — the heap deletes above ARE the
-		// journal (kind 82 retired).
-		rangeErr := cat.DropRangeType(n, o.ctx.CurrentDatabaseOid)
-		if rangeErr == nil {
-			continue // successfully dropped as range type
+		if o.dropTypeByName(cat, n, enumOK) {
+			continue
 		}
 		// Neither enum, composite, nor range — report error or IF EXISTS notice.
 		if s.IfExists {
@@ -27239,6 +26190,78 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", n)}
 	}
 	return nil
+}
+
+// dropTypeByName drops the enum, composite, base or range type, whose
+// dependents are gone.
+func (o *ddlOp) dropTypeByName(cat *catalog.InMemory, n string, enumOK bool) bool {
+	// Try to drop as enum first, then as composite type. M0097-0064.
+	// Stamp pg_type row before in-memory delete (need OID while et still exists).
+	// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
+	// does not call writeHeapRowReturningPG so the XID would otherwise
+	// remain InvalidTransactionID (0), which is a no-op stamp. M0097-0022.
+	if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK && et.TempOwner == "" && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.OID, o.ctx.Tx.XID)
+			// Also stamp the auto-generated array type row (`_name`). DU-002 slice 89.
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.ArrayOID, o.ctx.Tx.XID)
+			// B2.1d: the enum's pg_enum label rows die with it.
+			deleteEnumLabelRowsByTypid(o.ctx, et.OID, o.ctx.Tx.XID)
+			// Mirror pg_type + pg_enum to postgres db so the xmax stamps
+			// are visible via SeqScan / the reload.
+			mirrorTypeCatalogFiles(o.ctx)
+			mirrorEnumCatalogFiles(o.ctx)
+		}
+	}
+	if enumOK {
+		if enumErr := cat.DropEnum(n, true, o.ctx.CurrentDatabaseOid); enumErr == nil {
+			return true // successfully dropped as enum
+		}
+	}
+	// Stamp the composite type's pg_type rows (the type + its `_name` array)
+	// before the in-memory delete, so the OID is still resolvable. DU-002
+	// slice 242 — mirrors the enum branch above.
+	if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
+			// Stamp xmax on the implicit pg_class relation + its pg_attribute
+			// field rows so the dropped composite type leaves no orphan rows
+			// for pg_dump's getTypes/dumpCompositeType. DU-002 slice 243.
+			if ct.RelOID != 0 {
+				deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
+			}
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
+			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
+		}
+	}
+	compErr := cat.DropCompositeType(n, o.ctx.CurrentDatabaseOid)
+	if compErr == nil {
+		return true // successfully dropped as composite type
+	}
+	// Stamp the range type's pg_type rows (the range + its auto-generated
+	// multirange) before the in-memory delete, mirroring the enum/composite
+	// branches above. DU-002 (M0110-0001).
+	if rt, ok := cat.LookupRangeType(n, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
+		if o.ctx.MaterializeWriterXID() == nil {
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.OID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.ArrayOID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeOID, o.ctx.Tx.XID)
+			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), rt.MultirangeArrayOID, o.ctx.Tx.XID)
+			// B2.1c: the pg_range row dies with the type.
+			deleteRangeCatalogRow(o.ctx, rt.OID, o.ctx.Tx.XID)
+			mirrorTypeCatalogFiles(o.ctx)
+			mirrorRangeCatalogFiles(o.ctx)
+		}
+	}
+	// B2.1c: no bespoke WAL record — the heap deletes above ARE the
+	// journal (kind 82 retired).
+	rangeErr := cat.DropRangeType(n, o.ctx.CurrentDatabaseOid)
+	if rangeErr == nil {
+		return true // successfully dropped as range type
+	}
+	return false
 }
 
 func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
@@ -27316,9 +26339,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
 	// would render `AS text` instead of `AS public.<enum>`. DU-002 slice 109.
 	// So does one over another domain, a composite or a range. P0-E25.
-	baseName, baseIsArray := depTypeRef(s.BaseType)
-	if oid := userTypeOID(cat, baseName, baseIsArray, o.ctx.CurrentDatabaseOid); oid != 0 {
+	_, _, baseName, baseIsArray := parseCompositeFieldType(s.BaseType)
+	named := catalog.Type{Name: baseName, IsArray: baseIsArray}
+	if oid := parsefunc.NewCatalog(ctxPlanCatalog(o.ctx)).TypeOID(named); oid >= catalog.FirstUserOID {
 		SetDomainBaseOID(cat, d, oid)
+	} else if d.Base.Name == "char" && len(d.Base.Args) == 0 {
+		d.BaseOID = catalog.OIDChar // char(n) has the same name
 	}
 	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
 	// collation on an uncollatable base type. M0110-0001e1.
@@ -27339,6 +26365,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.
 	d.Default = def
+	if base, ok := cat.LookupDomainByOID(d.BaseOID); ok && def == nil {
+		d.Default = base.Default
+	}
 	// Record every CHECK predicate (e.g. `VALUE > 0`) so pg_dump's
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
@@ -27389,9 +26418,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 
 // execAlterDomain drives every ALTER DOMAIN form goopg models — RENAME TO,
 // OWNER TO, RENAME CONSTRAINT, ADD/DROP CONSTRAINT, SET/DROP DEFAULT, and
-// SET/DROP NOT NULL — mirroring execAlterSchema's Action-switch shape. Only
-// SET SCHEMA is still parsed as a no-op (see parseAlter's "domain" branch)
-// and never reaches here. M0122-0005 (domain follow-up, closing the ledger's
+// SET/DROP NOT NULL — mirroring execAlterSchema's Action-switch shape.
+// M0122-0005 (domain follow-up, closing the ledger's
 // "ALTER DOMAIN wholly unparsed" gap for RENAME TO/OWNER TO); every other
 // case added in later follow-ups.
 func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
@@ -27408,15 +26436,23 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		qualify = func(n string) string { return s.Schema + "." + n }
 	}
 	switch s.Action {
+	case "schema":
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			return o.setTypeSchema(cat, parser.ObjectName{Schema: s.Schema, Name: s.Name}, s.NewName)
+		})
 	case "rename":
-		if err := checkRenamedTypeName(o.ctx, s.Schema, s.NewName); err != nil {
-			return err
+		if d, ok := cat.LookupDomain(name, dbOid); ok {
+			if err := checkRenamedTypeName(o.ctx, d.NamespaceOID, s.NewName); err != nil {
+				return err
+			}
 		}
-		if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-		}
-		o.resyncDomainHeapAfterAlter(cat, qualify(s.NewName), dbOid)
-		return nil
+		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
+			if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
+				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+			}
+			o.resyncDomainHeapAfterAlter(cat, qualify(s.NewName), dbOid)
+			return nil
+		})
 	case "owner":
 		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
@@ -27582,7 +26618,9 @@ func (o *ddlOp) deleteCompositeCatalogRows(ct *catalog.CompositeType) {
 	dbOid, xid := tableCatalogHeapDBOid(o.ctx), o.ctx.Tx.XID
 	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.OID, xid)
 	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.ArrayOID, xid)
-	deleteCatalogRowsForOID(o.ctx, dbOid, ct.RelOID, xid)
+	if ct.RelOID != 0 {
+		deleteCatalogRowsForOID(o.ctx, dbOid, ct.RelOID, xid)
+	}
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
 	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
@@ -27594,8 +26632,8 @@ func (o *ddlOp) deleteCompositeCatalogRows(ct *catalog.CompositeType) {
 // AlterTypeOwner_oid in typecmds.c). P0-E26.
 func (o *ddlOp) resyncCompositeCatalogRows(cat *catalog.InMemory, name string) {
 	ct := cat.LookupCompositeType(name, o.ctx.CurrentDatabaseOid)
-	if ct == nil || len(ct.Fields) == 0 {
-		return // a base or shell type has no catalog rows (M0150-0021)
+	if ct == nil {
+		return
 	}
 	prevBase, prevArray := pgTypeStoredName(o.ctx, ct.OID), pgTypeStoredName(o.ctx, ct.ArrayOID)
 	o.deleteCompositeCatalogRows(ct)
@@ -28232,6 +27270,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
+	if err := o.dropKeysToColumn(tbl, dropIdx, act.Behavior); err != nil {
+		return err
+	}
 	if err := dropTriggersOnColumn(o.ctx, tbl, dropIdx, act.Behavior == parser.DropCascade); err != nil {
 		return err
 	}

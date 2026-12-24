@@ -42,6 +42,12 @@ func (s *seqState) ownedBy(table uint32, column string) bool {
 	return s.owner.table == table && (column == "" || strings.EqualFold(s.owner.column, column))
 }
 
+func (s *seqState) ownedBySome() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.owner.table != 0
+}
+
 // ownedSequences returns the registered names of the sequences of a column, or
 // with column "" of the whole table.
 func ownedSequences(cat catalog.Catalog, table uint32, column string, dbOid uint32) []string {
@@ -217,6 +223,24 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 		}
 	}
 	return found
+}
+
+// serialDefaults returns the default of the serial column that owns the sequence.
+func serialDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	dbOid := ctxSeqDBOid(ctx)
+	name := sequenceName(seq)
+	for _, tbl := range im.UserTableHandles(dbOid) {
+		for _, c := range tbl.Columns {
+			if !c.Dropped && c.DefaultExpr == nil && catalog.IsSerialTypeName(c.Type.Name) && columnSequence(im, tbl, c.Name, dbOid) == name {
+				return []sequenceDefault{{table: tbl, column: c.Name}}
+			}
+		}
+	}
+	return nil
 }
 
 // nextvalNames calls f for the constant arguments of nextval in e. A cast to

@@ -18063,7 +18063,7 @@ func exprType(e Expr) catalog.Type {
 		return catalog.Type{Name: "unknown"}
 	case *RowExpr:
 		if x.RowTypeName != "" {
-			return catalog.Type{Name: x.RowTypeName}
+			return catalog.Type{Name: x.RowTypeName, RowTypeOID: x.RowTypeOID}
 		}
 		return catalog.Type{Name: "record"} // PG: ROW(...) is an anonymous record (M0146-0053)
 	case *MergeActionExpr:
@@ -18690,7 +18690,7 @@ func exprType(e Expr) catalog.Type {
 				// `c[1]` over an `interval[]` column reported text — which is what
 				// made the subscript's Datum text too. M0119-0006.
 				if arrT.IsArray && arrT.Name != "" {
-					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...)}
+					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...), RowTypeOID: arrT.RowTypeOID}
 				}
 				if strings.HasSuffix(arrT.Name, "[]") {
 					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}

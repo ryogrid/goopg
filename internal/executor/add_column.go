@@ -31,7 +31,7 @@ func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column,
 	}
 	col := catalog.Column{
 		Name:              c.Name,
-		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: typ.IsArray},
+		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: typ.IsArray, RowTypeOID: typ.RowTypeOID},
 		DeclaredTypeName:  declared,
 		NotNull:           c.NotNull || c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name),
 		GeneratedExpr:     c.GeneratedExpr,

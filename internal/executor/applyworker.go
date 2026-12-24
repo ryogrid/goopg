@@ -1526,7 +1526,7 @@ func BinaryInputUnavailable(cat catalog.Catalog, cols []catalog.Column, dbOid ui
 			continue
 		}
 		ct := im.LookupCompositeType(c.Type.Name, dbOid)
-		if ct == nil || len(ct.Fields) > 0 || ct.ReceiveFunc != "" {
+		if ct == nil || ct.Base == nil || ct.Base.Receive != 0 {
 			continue
 		}
 		name := ct.Name

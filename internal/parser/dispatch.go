@@ -576,12 +576,8 @@ func alterDomainRouted(frag []Token) bool {
 			continue
 		}
 		if seen == 3 && act == "set" {
-			// SET has three spellings and the grammar covers only two.
-			// `SET SCHEMA` is a relation operation ddl.go answers with a
-			// CompatNoopStmt from a skip-to-semicolon scan, so routing it
-			// turned a working statement into a 42601.
 			switch strings.ToLower(tok.Value) {
-			case "not", "default":
+			case "not", "default", "schema":
 				return true
 			}
 			return false

@@ -904,7 +904,10 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	compositeArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText && enumOID == 0 && enumArrayOID == 0 {
 		var ct *catalog.CompositeType
-		if inTableDB(func(db ...uint32) bool { ct = cat.LookupCompositeType(col.Type.Name, db...); return ct != nil }) {
+		if oid := col.Type.RowTypeOID; oid != 0 {
+			ct = &catalog.CompositeType{OID: oid, ArrayOID: oid - 1}
+		}
+		if ct != nil || inTableDB(func(db ...uint32) bool { ct = cat.LookupCompositeType(col.Type.Name, db...); return ct != nil }) {
 			if col.Type.IsArray {
 				compositeArrayOID = ct.ArrayOID
 			} else {
@@ -1998,6 +2001,15 @@ func pgTypeColumnsPG18() []catalog.Column {
 	}
 }
 
+// typeNamespace is the schema of a user-defined type, public where none was
+// recorded.
+func typeNamespace(oid uint32) uint32 {
+	if oid == 0 {
+		return catalog.PublicNamespaceOID
+	}
+	return oid
+}
+
 // buildUserPGTypeRowForEnum builds a 32-column pg_type Row for a user-defined
 // enum type. The row is PG18-canonical so that a PG18 standby attaching to a
 // goopg basebackup can read it correctly. M0097-0022.
@@ -2005,7 +2017,7 @@ func buildUserPGTypeRowForEnum(et *catalog.EnumType) Row {
 	return Row{
 		NewIntDatum(int64(et.OID)),                     // oid
 		NewStringDatum(et.Name),                        // typname (name type)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(et.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(et.OwnerOrDefault())),        // typowner
 		NewIntDatum(4),                                 // typlen (enum = 4 bytes, like oid)
 		NewBoolDatum(false),                            // typbyval
@@ -2052,7 +2064,7 @@ func buildUserPGTypeRowForEnumArray(et *catalog.EnumType) Row {
 	return Row{
 		NewIntDatum(int64(et.ArrayOID)),                // oid
 		NewStringDatum("_" + et.Name),                  // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(et.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(et.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -2096,7 +2108,7 @@ func buildUserPGTypeRowForComposite(ct *catalog.CompositeType) Row {
 	return Row{
 		NewIntDatum(int64(ct.OID)),                     // oid
 		NewStringDatum(ct.Name),                        // typname (name type)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(ct.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(ct.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena composite)
 		NewBoolDatum(false),                            // typbyval
@@ -2158,7 +2170,7 @@ func buildUserPGTypeRowForCompositeArray(ct *catalog.CompositeType) Row {
 	return Row{
 		NewIntDatum(int64(ct.ArrayOID)),                // oid
 		NewStringDatum("_" + ct.Name),                  // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(ct.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(ct.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -2238,7 +2250,8 @@ func parseCompositeFieldType(colType string) (uint32, int64, string, bool) {
 	// Collapse the parser's space-joined multi-word names ("double precision",
 	// "character varying", "timestamp with time zone") to a single-spaced form
 	// TypeNameToOID recognises.
-	base = strings.Join(strings.Fields(base), " ")
+	base = strings.ReplaceAll(strings.Join(strings.Fields(base), " "), " . ", ".")
+	base = strings.TrimPrefix(base, "pg_catalog.")
 	typOID := catalog.TypeNameToOID(base)
 	return typOID, pgAttTypmod(typOID, args), base, isArray
 }
@@ -2256,7 +2269,7 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 	return Row{
 		NewIntDatum(int64(ct.RelOID)),                  // oid
 		NewStringDatum(ct.Name),                        // relname (name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // relnamespace = public
+		NewIntDatum(int64(typeNamespace(ct.NamespaceOID))), // relnamespace
 		NewIntDatum(int64(ct.OID)),                     // reltype = the composite pg_type OID
 		NewIntDatum(0),                                 // reloftype
 		NewIntDatum(int64(ct.OwnerOrDefault())),        // relowner
@@ -2330,11 +2343,19 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.CompositeType, field catalog.CompositeField, attnum int) Row {
 	typOID, typmod, base, isArray := parseCompositeFieldType(field.ColType)
 	inTypeDB := func(found func(dbOid ...uint32) bool) bool { return foundInDB(ct.DBOid, found) }
+	// goopg finds domains by schema and name, the other types by name.
+	schema, name := "", base
+	if i := strings.LastIndexByte(base, '.'); i >= 0 {
+		schema, name = base[:i], base[i+1:]
+	}
+	inSchema := func(ns uint32) bool {
+		return schema == "" || strings.EqualFold(cat.SchemaNameForOID(typeNamespace(ns)), schema)
+	}
 	enumOID := uint32(0)
 	enumArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var et *catalog.EnumType
-		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(base, db...); return ok }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(name, db...); return ok && inSchema(et.NamespaceOID) }) {
 			if isArray {
 				enumArrayOID = et.ArrayOID
 			} else {
@@ -2391,7 +2412,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	compositeArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var ict *catalog.CompositeType
-		if inTypeDB(func(db ...uint32) bool { ict = cat.LookupCompositeType(base, db...); return ict != nil }) {
+		if inTypeDB(func(db ...uint32) bool { ict = fieldComposite(cat, field.ColType, name, db...); return ict != nil }) {
 			if isArray {
 				compositeArrayOID = ict.ArrayOID
 			} else {
@@ -2410,7 +2431,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	rangeSubtypeName := ""
 	if cat != nil && typOID == catalog.OIDText {
 		var rt *catalog.RangeType
-		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(base, db...); return ok }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
 			rangeSubtypeName = rt.SubtypeName
 			if isArray {
 				rangeArrayOID = rt.ArrayOID
@@ -2418,7 +2439,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				typOID = rt.OID
 				rangeOID = rt.OID
 			}
-		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(base, db...); return ok }) {
+		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
 			rangeSubtypeName = rt.SubtypeName
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
@@ -2695,7 +2716,7 @@ func buildUserPGTypeRowForRange(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.OID)),                     // oid
 		NewStringDatum(rt.Name),                        // typname
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (always varlena)
 		NewBoolDatum(false),                            // typbyval
@@ -2743,7 +2764,7 @@ func buildUserPGTypeRowForMultirange(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeOID)),           // oid
 		NewStringDatum(rt.MultirangeName),              // typname
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (always varlena)
 		NewBoolDatum(false),                            // typbyval
@@ -2790,7 +2811,7 @@ func buildUserPGTypeRowForRangeArray(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.ArrayOID)),                // oid
 		NewStringDatum("_" + rt.Name),                  // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -2836,7 +2857,7 @@ func buildUserPGTypeRowForMultirangeArray(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeArrayOID)),      // oid
 		NewStringDatum("_" + rt.MultirangeName),        // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -3072,4 +3093,24 @@ func indexOwnerOID(cat catalog.Catalog, idx *catalog.Index) int64 {
 		return int64(idx.Table.OwnerOID())
 	}
 	return bootstrapSuperuserOID
+}
+
+// fieldComposite is the composite type of a field, base being its name without
+// the schema: CREATE TYPE's or a relation's row type.
+func fieldComposite(cat catalog.Catalog, spelled, base string, dbOid ...uint32) *catalog.CompositeType {
+	schema := ""
+	if i := strings.LastIndexByte(spelled, '.'); i >= 0 {
+		schema = strings.TrimSpace(spelled[:i])
+	}
+	if ct := cat.LookupCompositeType(base, dbOid...); ct != nil &&
+		(schema == "" || strings.EqualFold(cat.SchemaNameForOID(typeNamespace(ct.NamespaceOID)), schema)) {
+		return ct
+	}
+	if base, _ = depTypeRef(base); base == "text" {
+		return nil
+	}
+	if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: base}, dbOid...); ok && tbl.RowTypeOID != 0 {
+		return &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1}
+	}
+	return nil
 }

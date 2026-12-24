@@ -2093,8 +2093,10 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 	}
 	seen := map[uint32]bool{}
 	type procRow struct {
-		r   *catalog.Routine
-		tid storage.ItemPointer
+		r      *catalog.Routine
+		tid    storage.ItemPointer
+		args   []uint32
+		result uint32
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 1255, Fork: storage.MainFork}
 	cols := executor.PGProcColumnsPG18()
@@ -2138,7 +2140,8 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			if r.KindChar == "a" {
 				return nil, false, errSkipBuiltinRow
 			}
-			return procRow{r: r, tid: tid}, replay, nil
+			args, _ := procArgOIDs(decoded)
+			return procRow{r: r, tid: tid, args: args, result: uint32(decoded[18].Int)}, replay, nil
 		})
 	if err != nil {
 		return err
@@ -2151,6 +2154,7 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			continue
 		}
 		pr.r.DBOid = dbOid
+		noteUserTypes(cat, pr.r, pr.args, pr.result)
 		rs.CreateDuringRecovery(pr.r)
 		rs.SetHeapTID(pr.r.OID, catalog.SchemaHeapTID{Block: uint32(pr.tid.Block), Offset: pr.tid.Offset})
 	}
@@ -2162,6 +2166,52 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 		}
 	}
 	return nil
+}
+
+// procArgOIDs is get_func_arg_info: the types of all parameters of a pg_proc
+// row.
+func procArgOIDs(d executor.Row) ([]uint32, bool) {
+	if d[20].IsNull() {
+		return parseOIDVector(d[19].StringValue())
+	}
+	var oids []uint32
+	for _, s := range executor.ParseTextArrayLiteral(d[20].StringValue()) {
+		oid, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return nil, false
+		}
+		oids = append(oids, uint32(oid))
+	}
+	return oids, true
+}
+
+// noteUserTypes takes the user-defined types of a routine from its row. The
+// names beside it may be of another time, or not unique.
+func noteUserTypes(cat *catalog.InMemory, r *catalog.Routine, args []uint32, result uint32) {
+	rowType := func(oid uint32) uint32 {
+		if row, ok := cat.StoredRowType(oid); ok && !row.Type.IsArray {
+			return oid
+		}
+		if _, array, ok := cat.LookupTableByRowTypeOID(oid); ok && !array {
+			return oid
+		}
+		return 0
+	}
+	if result >= catalog.FirstUserOID {
+		r.ReturnTypeOID, r.ReturnType.RowTypeOID = result, rowType(result)
+	}
+	if len(args) != len(r.ArgTypes) {
+		return
+	}
+	for i, oid := range args {
+		if oid < catalog.FirstUserOID {
+			continue
+		}
+		for len(r.ArgTypeOIDs) < len(args) {
+			r.ArgTypeOIDs = append(r.ArgTypeOIDs, 0)
+		}
+		r.ArgTypeOIDs[i], r.ArgTypes[i].RowTypeOID = oid, rowType(oid)
+	}
 }
 
 // parseOIDVector reads an oidvector datum either as its text form ("23 25")
@@ -2261,19 +2311,11 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 		return nil, false
 	}
 	r.ReturnType = ret
-	argOIDs, ok := parseOIDVector(d[19].StringValue()) // proargtypes
+	argOIDs, ok := procArgOIDs(d)
 	if !ok {
 		return nil, false
 	}
 	if !d[20].IsNull() { // proallargtypes, proargmodes
-		argOIDs = argOIDs[:0]
-		for _, s := range executor.ParseTextArrayLiteral(d[20].StringValue()) {
-			oid, err := strconv.ParseUint(s, 10, 32)
-			if err != nil {
-				return nil, false
-			}
-			argOIDs = append(argOIDs, uint32(oid))
-		}
 		modes := d[21].StringValue() // the ArrayType after its length word
 		if len(modes) != 20+len(argOIDs) {
 			return nil, false
@@ -2671,8 +2713,8 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		modOID := baseOID            // what typtypmod is read as
 		if elem, ok := catalog.BaseOIDForArray(baseOID); ok {
 			baseName, modOID = catalog.OIDToTypeName(elem)+"[]", elem
-		} else if e, ok := pgTypeCanonical(baseOID); ok {
-			baseName = e.Name
+		} else if name := builtinTypeName(baseOID); name != "" {
+			baseName = name
 		}
 		dom := &catalog.Domain{
 			Name: d[1].StringValue(),
@@ -2807,8 +2849,8 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 		}
 		multiT := types[rr.multitypid]
 		subtypeName := "text"
-		if e, ok := pgTypeCanonical(rr.subtype); ok {
-			subtypeName = e.Name
+		if name := reloadTypeNameForOID(cat, rr.subtype); name != "" {
+			subtypeName = name
 		}
 		cat.RegisterRangeTypeDuringRecovery(&catalog.RangeType{
 			Name:               rangeT.name,
@@ -2964,6 +3006,9 @@ func scanOwnAndLegacyCatalogRows(mgr *storage.Manager, cat *catalog.InMemory, cl
 // before that database's tables, whose columns name their types by OID only
 // (pg_attribute.atttypid). P0-E25.
 func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, committedOnly bool) error {
+	if err := scanRowTypes(mgr, cat, clog, dbOid, committedOnly); err != nil {
+		return fmt.Errorf("row type reload: %w", err)
+	}
 	// A domain may be over a composite type and a composite's attribute of any
 	// type, so the composites come first by name and get their attributes last.
 	composites, attrs, err := scanUserCompositeTypes(mgr, clog, dbOid, committedOnly)
@@ -2991,11 +3036,42 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	complete := make([]*catalog.CompositeType, len(composites))
 	for i, ct := range composites {
 		withFields := *ct
-		withFields.Fields = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
+		if ct.Base == nil {
+			withFields.Fields = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
+		}
 		complete[i] = &withFields
 	}
 	cat.ReplaceCompositeTypes(dbOid, complete)
 	return nil
+}
+
+// scanRowTypes finds the names of the row types of a database's relations.
+func scanRowTypes(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, committedOnly bool) error {
+	cols := executor.PGTypeColumnsPG18()
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_type",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			d := make(executor.Row, len(cols))
+			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+			if err := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, natts, nil); err != nil {
+				return nil, false, err
+			}
+			if uint32(d[0].Int) < catalog.FirstUserOID || d[6].StringValue() != "c" {
+				return nil, false, errSkipBuiltinRow
+			}
+			return d, committedOnly, nil
+		})
+	types := map[uint32]catalog.StoredRowType{}
+	for _, row := range rows {
+		d := row.(executor.Row)
+		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int)),
+			Type: catalog.Type{Name: strings.ToLower(d[1].StringValue()), RowTypeOID: uint32(d[0].Int)}}
+		types[t.Type.RowTypeOID] = t
+		t.Type.IsArray = true
+		types[uint32(d[14].Int)] = t
+	}
+	cat.SetStoredRowTypes(types)
+	return err
 }
 
 // compositeAttr is one pg_attribute row of a composite type's relation.
@@ -3007,7 +3083,7 @@ type compositeAttr struct {
 	collation uint32
 }
 
-// scanUserCompositeTypes reads the composite types of one database: pg_class
+// scanUserCompositeTypes reads the shell, base and composite types of one database: pg_class
 // rows of relkind 'c' with their pg_type and pg_attribute rows, the latter by
 // attrelid and in attnum order. A pg_type row of typtype 'c' alone does not
 // make one: every table has such a rowtype. P0-E26.
@@ -3026,7 +3102,7 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog *transam.CLog, dbOid uint
 			}
 			return row.OID, committedOnly, nil
 		})
-	if err != nil || len(classRows) == 0 {
+	if err != nil {
 		return nil, nil, err
 	}
 	attrs := make(map[uint32][]compositeAttr, len(classRows))
@@ -3041,6 +3117,11 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog *transam.CLog, dbOid uint
 			d, err := decode(typeCols, ht)
 			if err != nil {
 				return nil, false, err
+			}
+			if uint32(d[0].Int) >= catalog.FirstUserOID {
+				if ct := executor.BaseTypeFromRow(d); ct != nil {
+					return ct, committedOnly, nil
+				}
 			}
 			relOID := uint32(d[11].Int) // typrelid
 			if _, ok := attrs[relOID]; !ok || d[6].StringValue() != "c" {
@@ -3063,6 +3144,9 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog *transam.CLog, dbOid uint
 		composites[i] = r.(*catalog.CompositeType)
 	}
 
+	if len(attrs) == 0 {
+		return composites, attrs, nil
+	}
 	attrCols := executor.PGAttributeColumnsPG18()
 	collation := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attcollation" })
 	rel.RelOid = catalog.AttributeRelationId
@@ -3107,6 +3191,9 @@ func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []
 			_, isArray, _ := executor.UserTypeByOID(cat, a.typOID)
 			spelled, typ.Args, typ.IsArray = declared, nil, isArray
 		}
+		if row, ok := cat.StoredRowType(a.typOID); ok && typ.RowTypeOID != 0 && row.Schema != "" && row.Schema != "public" {
+			spelled = row.Schema + "." + spelled
+		}
 		if len(typ.Args) > 0 {
 			args := make([]string, len(typ.Args))
 			for j, n := range typ.Args {
@@ -3147,6 +3234,9 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	}
 	if kind != 0 {
 		return catalog.Type{Name: name, IsArray: isArray}, ""
+	}
+	if row, ok := cat.StoredRowType(typOID); ok {
+		return row.Type, ""
 	}
 	// An array column persists its array (_typename) OID in atttypid;
 	// reverse-map it to the element type and re-flag IsArray so the reloaded
@@ -3193,8 +3283,8 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	}
 	// User-type OID → name (domains/enums/etc. as cast endpoints).
 	typeName := func(oid uint32) string {
-		if e, ok := pgTypeCanonical(oid); ok {
-			return e.Name
+		if name := builtinTypeName(oid); name != "" {
+			return name
 		}
 		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
 			return tbl.Name
@@ -3361,6 +3451,21 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	return nil
 }
 
+// builtinTypeName is goopg's name of a type of PostgreSQL, "" for any other.
+func builtinTypeName(oid uint32) string {
+	if e, ok := pgTypeCanonical(oid); ok {
+		return e.Name
+	}
+	if oid >= catalog.FirstUserOID {
+		return ""
+	}
+	if name := catalog.OIDToTypeName(oid); name != "text" {
+		return name
+	}
+	name, _ := catalog.BuiltinFormatTypeName(oid)
+	return name
+}
+
 // reloadTypeNameForOID reverses a pg_type OID to the name the string-keyed
 // registries store — the cast-reload pattern (builtin → table/composite →
 // domain → enum). "" for InvalidOid (a unary operator's absent side).
@@ -3368,8 +3473,8 @@ func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 	if oid == 0 {
 		return ""
 	}
-	if e, ok := pgTypeCanonical(oid); ok {
-		return e.Name
+	if name := builtinTypeName(oid); name != "" {
+		return name
 	}
 	if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
 		return tbl.Name
