@@ -11633,7 +11633,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -11894,7 +11894,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -20627,7 +20627,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
