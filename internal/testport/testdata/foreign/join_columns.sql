@@ -21,3 +21,12 @@ select t1.id from fjc_l t1 where exists (select 1 from fjc_p t3 where t1.id = t3
 select t1.id from fjc_l t1 where not exists (select 1 from fjc_p t3 where t1.id = t3.id and t3.id = t3.v) order by 1;
 select t1.id from fjc_l t1 where t1.w in (select t3.id from fjc_p t3 join fjc_l t4 on t3.id = t4.v where t3.id = t3.v) order by 1;
 explain (verbose, costs off) select t1.s from fjc_l t1 join fjc_p1 t3 on t1.id = t3.id where t3.w = t3.v;
+-- The conditions of a view inside of a subquery.
+create view fjc_v as select a.id, b.w as bw, a.s from fjc_p a left join fjc_p b on a.w = b.w;
+select k from (select t2.id as k from fjc_v t2) t1 order by 1;
+select count(k), count(w) from (select k, w from (select t2.id as k, t2.bw as w from fjc_v t2) t1) t0;
+select count(k) from (select t2.id as k from (select a.id from fjc_p1 a, fjc_p b where a.w = b.w and b.v is not null) t2) t1;
+-- A subquery that is hashed reads the column of the condition only.
+select t1.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
+select t1.id, t2.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
+explain (verbose, costs off) select 1 from fjc_p1 t1 left join fjc_l t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id);

@@ -119,3 +119,78 @@ explain (verbose, costs off) select t1.s from fjc_l t1 join fjc_p1 t3 on t1.id =
                Remote SQL: SELECT id FROM public.fjc_r1 WHERE ((w = v))
 (10 rows)
 
+-- The conditions of a view inside of a subquery.
+create view fjc_v as select a.id, b.w as bw, a.s from fjc_p a left join fjc_p b on a.w = b.w;
+CREATE VIEW
+select k from (select t2.id as k from fjc_v t2) t1 order by 1;
+ k 
+---
+ 1
+ 1
+ 2
+ 2
+ 3
+ 5
+ 6
+ 7
+(8 rows)
+
+select count(k), count(w) from (select k, w from (select t2.id as k, t2.bw as w from fjc_v t2) t1) t0;
+ count | count 
+-------+-------
+     8 |     7
+(1 row)
+
+select count(k) from (select t2.id as k from (select a.id from fjc_p1 a, fjc_p b where a.w = b.w and b.v is not null) t2) t1;
+ count 
+-------
+     4
+(1 row)
+
+-- A subquery that is hashed reads the column of the condition only.
+select t1.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+select t1.id, t2.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
+ id | id 
+----+----
+  1 |  5
+  2 |  5
+  3 |  5
+(3 rows)
+
+explain (verbose, costs off) select 1 from fjc_p1 t1 left join fjc_l t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Nested Loop Left Join
+   Disabled: true
+   Output: 1
+   Join Filter: (ANY (t1.id = (hashed SubPlan 2).col1))
+   ->  Foreign Scan on public.fjc_p1 t1
+         Output: t1.id, t1.v, t1.w, t1.s
+         Remote SQL: SELECT id FROM public.fjc_r1
+   ->  Materialize
+         ->  Seq Scan on public.fjc_l t2
+   SubPlan 2
+     ->  Merge Join
+           Output: t4.id
+           Merge Cond: (t4.id = t5.id)
+           ->  Sort
+                 Output: t4.id
+                 Sort Key: t4.id
+                 ->  Foreign Scan on public.fjc_p1 t4
+                       Output: t4.id
+                       Remote SQL: SELECT id FROM public.fjc_r1
+           ->  Sort
+                 Output: t5.id
+                 Sort Key: t5.id
+                 ->  Foreign Scan on public.fjc_p1 t5
+                       Output: t5.id
+                       Remote SQL: SELECT id FROM public.fjc_r1
+(25 rows)
+
