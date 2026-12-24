@@ -271,3 +271,36 @@ statement gets the same counters, and `EXECUTE ... USING` the option CUSTOM. One
 
 Tests: the sharding statements with `$1` in the first five executions and in the sixth and seventh; `plan_cache_mode`; regress `plancache`; a table with skewed values, for
 which PostgreSQL keeps custom plans, and one for which it changes to the generic plan, compared by `pg_prepared_statements`; `pgbench` in all three modes.
+
+## 10. Parallel shards (S-9)
+
+With `async_capable` the scans of an Append run at the same time on all shards. The marks (`Async Foreign Scan`) are those of PostgreSQL for the 40
+statements compared, with partitionwise joins and aggregates off and on.
+
+**Sorted input.** Windows, `count(DISTINCT)` and ordered aggregates without GROUP BY look at every path of their input, not only the cheapest one, as
+`create_one_window_path` and `add_paths_to_grouping_rel` do. A Merge Append of sorted remote scans is then chosen over a sort at the coordinator.
+
+**Values.** The text of a remote value of a usual type is read directly (`serverText` in `executor/fdwvalue.go`), without a call of the input function.
+What it does not know for certain it leaves to that function.
+
+**Describe.** A plan with a foreign table is not kept for the next execution, but the columns of its result are (`planCache.results`, `resultDesc` upstream).
+Clients send Describe with every execution of a prepared statement, and each one planned the statement a second time.
+
+**Time**, best of three, ms. Three shards on one host, 300000 orders and 900000 items; the last two columns are the same data in local tables. The host was
+busy with other work, so only large differences mean anything.
+
+| Statement | goopg | PostgreSQL | goopg, one server | PostgreSQL, one server |
+|---|---|---|---|---|
+| all rows of `orders` | 708 | 739 | 534 | 193 |
+| `count(*)` | 185 | 173 | 13 | 13 |
+| `count(DISTINCT)` | 469 | 239 | 120 | 15 |
+| GROUP BY region | 317 | 421 | 48 | 58 |
+| GROUP BY key of `items` | 320 | 257 | 1659 | 266 |
+| join on the key, `count(*)` | 1498 | 1102 | 355 | 167 |
+| join on the key, sum by region | 2296 | 1699 | 533 | 293 |
+| join on the key, top 10 | 2710 | 2221 | 2485 | 985 |
+| rank over a window | 1674 | 1093 | 867 | 460 |
+| one order by key | 3.4 | 1.3 | 0.4 | 0.3 |
+
+**What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. goopg needs seven times the instructions at the coordinator (2.3
+against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row once; PostgreSQL does not copy it.

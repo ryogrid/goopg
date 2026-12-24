@@ -1,0 +1,180 @@
+-- Paths of the input that are sorted already feed window functions and
+-- aggregates with DISTINCT or ORDER BY, also when an unsorted path is cheaper.
+create table oi (id int, grp int, val int, note text) partition by range (id);
+CREATE TABLE
+create table oi_1 partition of oi for values from (0) to (10000);
+CREATE TABLE
+create table oi_2 partition of oi for values from (10000) to (20000);
+CREATE TABLE
+create table oi_3 partition of oi for values from (20000) to (30000);
+CREATE TABLE
+insert into oi select i, i / 1000, i * 2, repeat('x', 200) || i from generate_series(0, 29999) i;
+INSERT 0 30000
+create index on oi (val);
+CREATE INDEX
+create index on oi (grp, val);
+CREATE INDEX
+vacuum analyze oi;
+VACUUM
+set max_parallel_workers_per_gather = 0;
+SET
+set work_mem = '4MB';
+SET
+explain (costs off) select count(distinct val), max(note) from oi;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Aggregate
+   ->  Merge Append
+         Sort Key: oi.val
+         ->  Index Scan using oi_1_val_idx on oi_1
+         ->  Index Scan using oi_2_val_idx on oi_2
+         ->  Index Scan using oi_3_val_idx on oi_3
+(6 rows)
+
+select count(distinct val), max(note) from oi;
+ count |                                                                                                     max                                                                                                      
+-------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 30000 | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx9999
+(1 row)
+
+explain (costs off) select count(distinct val), max(note) from oi_1;
+                 QUERY PLAN                  
+---------------------------------------------
+ Aggregate
+   ->  Index Scan using oi_1_val_idx on oi_1
+(2 rows)
+
+select count(distinct val), max(note) from oi_1;
+ count |                                                                                                     max                                                                                                      
+-------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 10000 | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx9999
+(1 row)
+
+explain (costs off) select sum(id order by val desc), max(note) from oi;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Aggregate
+   ->  Merge Append
+         Sort Key: oi.val DESC
+         ->  Index Scan Backward using oi_1_val_idx on oi_1
+         ->  Index Scan Backward using oi_2_val_idx on oi_2
+         ->  Index Scan Backward using oi_3_val_idx on oi_3
+(6 rows)
+
+select sum(id order by val desc), max(note) from oi;
+    sum    |                                                                                                     max                                                                                                      
+-----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 449985000 | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx9999
+(1 row)
+
+explain (costs off) select string_agg(id::text, ',' order by val, id), max(note) from oi_1;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Aggregate
+   ->  Incremental Sort
+         Sort Key: val, id
+         Presorted Key: val
+         ->  Index Scan using oi_1_val_idx on oi_1
+(5 rows)
+
+select md5(string_agg(id::text, ',' order by val, id)), max(note) from oi_1;
+               md5                |                                                                                                     max                                                                                                      
+----------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ d7908f524e961b1bf427dba6bcbb20a4 | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx9999
+(1 row)
+
+explain (costs off) select note, row_number() over (order by val) from oi;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (ORDER BY oi.val ROWS UNBOUNDED PRECEDING)
+   ->  Merge Append
+         Sort Key: oi.val
+         ->  Index Scan using oi_1_val_idx on oi_1
+         ->  Index Scan using oi_2_val_idx on oi_2
+         ->  Index Scan using oi_3_val_idx on oi_3
+(7 rows)
+
+select max(n), count(*) from (select note, row_number() over (order by val) n from oi) s where n <= 5;
+ max | count 
+-----+-------
+   5 |     5
+(1 row)
+
+explain (costs off) select note, row_number() over (order by val desc) from oi_1;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (ORDER BY val ROWS UNBOUNDED PRECEDING)
+   ->  Index Scan Backward using oi_1_val_idx on oi_1
+(3 rows)
+
+explain (costs off) select note, rank() over (partition by grp order by val) from oi;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (PARTITION BY oi.grp ORDER BY oi.val ROWS UNBOUNDED PRECEDING)
+   ->  Merge Append
+         Sort Key: oi.grp, oi.val
+         ->  Index Scan using oi_1_grp_val_idx on oi_1
+         ->  Index Scan using oi_2_grp_val_idx on oi_2
+         ->  Index Scan using oi_3_grp_val_idx on oi_3
+(7 rows)
+
+explain (costs off) select note, rank() over (partition by grp order by id) from oi_1;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Sort Key: grp, id
+         ->  Seq Scan on oi_1
+(5 rows)
+
+select sum(r), count(note) from (select note, rank() over (partition by grp order by id) r from oi_1) s;
+   sum   | count 
+---------+-------
+ 5005000 | 10000
+(1 row)
+
+-- A disabled path is taken only when nothing else is left.
+set enable_indexscan = off;
+SET
+explain (costs off) select count(distinct val), max(note) from oi;
+             QUERY PLAN             
+------------------------------------
+ Aggregate
+   ->  Sort
+         Sort Key: oi.val
+         ->  Append
+               ->  Seq Scan on oi_1
+               ->  Seq Scan on oi_2
+               ->  Seq Scan on oi_3
+(7 rows)
+
+explain (costs off) select note, row_number() over (order by val) from oi_1;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (ORDER BY val ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Sort Key: val
+         ->  Seq Scan on oi_1
+(5 rows)
+
+reset enable_indexscan;
+RESET
+set enable_incremental_sort = off;
+SET
+explain (costs off) select note, rank() over (partition by grp order by id) from oi_1;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ WindowAgg
+   Window: w1 AS (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Sort Key: grp, id
+         ->  Seq Scan on oi_1
+(5 rows)
+
+drop table oi;
+DROP TABLE
