@@ -48,7 +48,7 @@ func newFixture(t *testing.T) *fixture {
 		if err != nil {
 			t.Fatalf("%T: %v", s, err)
 		}
-		if err := op.Open(&executor.Context{Catalog: mem}); err != nil {
+		if err := op.Open(&executor.Context{Catalog: mem, CurrentDatabaseOid: catalog.DefaultDBOid}); err != nil {
 			t.Fatalf("%T: %v", s, err)
 		}
 		if _, err := op.Next(); err != nil && err.Error() != "EOF" {

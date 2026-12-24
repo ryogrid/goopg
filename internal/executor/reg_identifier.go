@@ -429,6 +429,11 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			return NewIntDatum(int64(oid)), nil
 		}
 		if schema != "pg_catalog" {
+			if schema != "" { // several schemas can have a domain of the name
+				if d, ok := ctx.Catalog.LookupDomain(schema + "." + typeName); ok {
+					return NewIntDatum(int64(d.OID)), nil
+				}
+			}
 			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil
@@ -520,16 +525,6 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 				return NewIntDatum(int64(oid)), nil
 			}
-		}
-		// CREATE AGGREGATE routines never land in the Routines() registry
-		// (they live in their own userAggregates map — see
-		// InMemory.RegisterUserAggregate) even though writeAggregateCatalogRows
-		// gives them a real pg_proc heap row with prokind='a'. Without this
-		// fallback, `'myavg'::regproc` (and any pg_aggregate query keyed off
-		// it, per create_aggregate.sql) misses despite the pg_proc row being
-		// visible to a plain SELECT. M0134-0108.
-		if agg, ok := ctx.Catalog.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: schema, Name: fn})); ok {
-			return NewIntDatum(int64(agg.OID)), nil
 		}
 		return NullDatum, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %q does not exist", raw)}
@@ -856,11 +851,10 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// input-side fallback just above (Hard-won Rule #2). Without this,
 			// an aggfnoid::regproc render (create_aggregate.sql's catalog
 			// SELECTs) falls through to the raw-OID pass-through below instead
-			// of PG's resolved name. M0134-0108. UserAggregate carries no
-			// per-object schema today, so this always renders bare/unqualified
-			// (matching the common public-schema case the test exercises).
+			// of PG's resolved name. M0134-0108.
 			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
-				return pgQuoteIdent(agg.Name)
+				schema := aggregateSchemaName(cat, agg)
+				return regOutQualified(schema, agg.Name, qualify(schema))
 			}
 		}
 	case "regprocedure":
@@ -886,6 +880,15 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// regprocedureArglist implements that per-arg rule (deferral row
 			// 1342). Base RegOut passes a nil predicate (bare arglist).
 			return regOutQualified(schema, name, qualify(schema)) + "(" + regprocedureArglist(argTypes, argVisible) + ")"
+		}
+		if cat != nil {
+			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
+				args, schema := make([]string, len(agg.ArgTypes)), aggregateSchemaName(cat, agg)
+				for i, t := range agg.ArgTypes {
+					args[i] = RegtypeName(cat, RoutineTypeOID(cat, t), func(s string) bool { return argVisible != nil && !argVisible(s) })
+				}
+				return regOutQualified(schema, agg.Name, qualify(schema)) + "(" + strings.Join(args, ",") + ")"
+			}
 		}
 	case "regtype":
 		return RegtypeName(cat, oid, qualify)

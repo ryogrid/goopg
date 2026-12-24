@@ -965,6 +965,9 @@ func bitmapConstKey(e Expr) bool {
 	if _, ok := initPlanKeyType(e); ok {
 		return true
 	}
+	if c, isCast := e.(*CastExpr); isCast && c.Compared {
+		return isConstExpr(c.Operand)
+	}
 	_, ok := integerCastLiteral(e)
 	return ok
 }

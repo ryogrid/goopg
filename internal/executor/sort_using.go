@@ -11,7 +11,7 @@ import (
 func compareSortValues(ctx *Context, e optimizer.Expr, a, b Datum, pos int) (int, error) {
 	u, ok := e.(*optimizer.SortUsing)
 	if !ok {
-		return compareDatumTyped(a, b, pos, e)
+		return compareValues(ctx, a, b, pos, e)
 	}
 	d, err := evalExpr(u.Compare, Row{a, b}, ctx)
 	if err != nil {

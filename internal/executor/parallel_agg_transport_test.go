@@ -213,8 +213,8 @@ func TestAggRuntimeSerialization(t *testing.T) {
 		{"stddev-float", "stddev", aggRuntime{hasValue: true, count: 9,
 			floatSx: 12.5, floatM2: math.Float64frombits(math.Float64bits(3.25))}},
 		{"stddev-nan", "stddev", aggRuntime{hasValue: true, count: 1, floatSx: 1, floatM2: math.NaN()}},
-		{"regr_slope", "regr_slope", aggRuntime{regrN: 7, regrSumX: 2.5, regrSumY: -3.5,
-			regrSumXX: 9.25, regrSumXY: -8.125, regrSumYY: 17.75}},
+		{"regr_slope", "regr_slope", aggRuntime{regrN: 7, regrSx: 2.5, regrSy: -3.5,
+			regrSxx: 9.25, regrSxy: -8.125, regrSyy: 17.75}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.label, func(t *testing.T) {
@@ -278,8 +278,8 @@ func aggRuntimeStateEqual(name string, a, b aggRuntime) bool {
 		return bigEq(a.intSx, b.intSx) && bigEq(a.intSxx, b.intSxx) &&
 			ratEq(a.numericSx, b.numericSx) && ratEq(a.numericSxx, b.numericSxx)
 	default: // regr family
-		return a.regrN == b.regrN && a.regrSumX == b.regrSumX && a.regrSumY == b.regrSumY &&
-			a.regrSumXX == b.regrSumXX && a.regrSumXY == b.regrSumXY && a.regrSumYY == b.regrSumYY
+		return a.regrN == b.regrN && a.regrSx == b.regrSx && a.regrSy == b.regrSy &&
+			a.regrSxx == b.regrSxx && a.regrSxy == b.regrSxy && a.regrSyy == b.regrSyy
 	}
 }
 

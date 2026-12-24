@@ -15,6 +15,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
@@ -31,7 +32,24 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" {
 		return nil, false
 	}
-	return catalog.CompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: base})
+	return catalog.CompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})
+}
+
+// columnTypeName is the name by which the functions here find the type of a column. The
+// type of a table has its schema if another one is found by the name alone.
+func columnTypeName(ctx *Context, typ catalog.Type) string {
+	if typ.RowTypeOID == 0 || ctx == nil || ctx.Catalog == nil {
+		return typ.Name
+	}
+	if t, ok := ctxPlanCatalogBase(ctx).LookupTable(parser.ObjectName{Name: typ.Name}); ok && t.RowTypeOID == typ.RowTypeOID {
+		return typ.Name
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		if t, _, ok := im.LookupTableByRowTypeOID(typ.RowTypeOID); ok && t.Schema != "" {
+			return t.Schema + "." + t.Name
+		}
+	}
+	return typ.Name
 }
 
 // recordIn normalises a composite value's text s against the type's fields
@@ -81,6 +99,7 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 // array field re-renders element by element, a composite field recurses,
 // everything else goes through evalCast to the field type.
 func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datum, error) {
+	typ.Name = columnTypeName(ctx, typ)
 	if typ.IsArray {
 		s, err := arrayInElems(ctx, typ.Name, text, pos)
 		if err != nil {
@@ -192,6 +211,55 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 		}
 	}
 	return v.Text(delim), nil
+}
+
+// castNeedsElementType tells whether the elements of an array have to be cast
+// from their type, because the text of one means another value in the type to.
+func castNeedsElementType(from, to string) bool {
+	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
+	case "float4":
+		return canonicalNumberType(to) == "float8" || isNumberBelowFloat(to)
+	case "float8", "numeric", "decimal":
+		return isNumberBelowFloat(to) || canonicalNumberType(to) == "float4"
+	case "timestamptz", "timestamp with time zone":
+		switch to {
+		case "date", "timestamp", "timestamp without time zone":
+			return true
+		}
+	}
+	return false
+}
+
+// isNumberBelowFloat reports a type that rounds a float or a numeric.
+func isNumberBelowFloat(to string) bool {
+	switch to {
+	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "numeric", "decimal":
+		return true
+	}
+	return false
+}
+
+// castArrayElements is the cast of an array by that of its elements.
+func castArrayElements(ctx *Context, text, from, to string, pos int) (string, error) {
+	v, perr := array.Parse(text, array.ElemDelim(from))
+	if perr != nil {
+		return "", arrayInputError(perr, pos)
+	}
+	for i := range v.Elems {
+		e := &v.Elems[i]
+		if e.Null {
+			continue
+		}
+		d, err := typedFieldInput(ctx, catalog.Type{Name: from}, e.Text, pos)
+		if err == nil {
+			d, err = evalCastTyped(d, to, from, pos, ctx)
+		}
+		if err != nil {
+			return "", err
+		}
+		e.Text = fieldText(ctx, catalog.Type{Name: to}, d)
+	}
+	return v.Text(array.ElemDelim(to)), nil
 }
 
 // capitalizeDetail turns the record tokenizer's lower-case reason into PG's

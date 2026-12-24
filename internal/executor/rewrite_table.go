@@ -464,13 +464,13 @@ type columnTypeChange struct {
 
 // convert returns the new value of the changed column for one old row.
 func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, row Row) (Datum, error) {
-	src := row[col]
+	src, from := row[col], c.oldType
 	if using != nil {
 		val, err := evalExpr(using, row, ctx)
 		if err != nil {
 			return Datum{}, err
 		}
-		src = val
+		src, from = val, optimizer.ExprType(using)
 	}
 	// The coercion has no position in the statement by now: PG evaluates it in
 	// ATRewriteTable.
@@ -480,7 +480,10 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 	} else if using == nil && isTextTypeName(target) && src.Kind == KindString {
 		src = NewStringDatum(castText(ctx, c.oldType, src))
 	}
-	val, err := evalCast(src, target, 0, ctx)
+	val, done, err := assignTyped(ctx, src, from, c.newType)
+	if err == nil && !done {
+		val, err = evalCast(src, target, 0, ctx)
+	}
 	if err != nil {
 		if using != nil {
 			return Datum{}, &ExecError{Code: "42804",

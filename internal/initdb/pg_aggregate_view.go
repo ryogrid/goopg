@@ -31,14 +31,14 @@ var pgAggregateBKIRows = sync.OnceValue(func() [][]string {
 			fmt.Sprintf("%d", e.AggFnOID),
 			string(e.AggKind),
 			fmt.Sprintf("%d", e.AggNumDirectArgs),
-			aggBuiltinFuncName(e.AggTransFn),
-			aggBuiltinFuncName(e.AggFinalFn),
-			aggBuiltinFuncName(e.AggCombineFn),
-			aggBuiltinFuncName(e.AggSerialFn),
-			aggBuiltinFuncName(e.AggDeserialFn),
-			aggBuiltinFuncName(e.AggMTransFn),
-			aggBuiltinFuncName(e.AggMInvTransFn),
-			aggBuiltinFuncName(e.AggMFinalFn),
+			fmt.Sprint(e.AggTransFn),
+			fmt.Sprint(e.AggFinalFn),
+			fmt.Sprint(e.AggCombineFn),
+			fmt.Sprint(e.AggSerialFn),
+			fmt.Sprint(e.AggDeserialFn),
+			fmt.Sprint(e.AggMTransFn),
+			fmt.Sprint(e.AggMInvTransFn),
+			fmt.Sprint(e.AggMFinalFn),
 			boolToTF(e.AggFinalExtra),
 			boolToTF(e.AggMFinalExtra),
 			string(e.AggFinalModify),
@@ -66,108 +66,49 @@ func registerPgAggregateView(cat *catalog.InMemory) error {
 		OID:     catalog.AggregateRelationId,
 		Virtual: true,
 	}
-	tbl.SetRowsFor(cat, func(cat *catalog.InMemory, _ uint32) [][]string {
+	tbl.SetRowsFor(cat, func(cat *catalog.InMemory, dbOid uint32) [][]string {
 		// review/260831 IN-4: the 161 BKI rows are constant — they used to be
-		// rebuilt (and re-formatted into strings, with an OID->name lookup per
-		// column) on EVERY query against pg_aggregate. They are built once here
+		// rebuilt (and re-formatted into strings) on EVERY query against pg_aggregate. They are built once here
 		// and the live CREATE AGGREGATE rows appended per call.
 		bkiRows := pgAggregateBKIRows()
 		rows := make([][]string, 0, len(bkiRows)+16)
 		rows = append(rows, bkiRows...)
-		for _, agg := range cat.ListUserAggregates() {
+		for _, agg := range cat.ListUserAggregates(dbOid) {
+			text := func(s *string) string {
+				if s == nil {
+					return catalog.VirtualNull
+				}
+				return *s
+			}
 			rows = append(rows, []string{
 				fmt.Sprintf("%d", agg.OID),
-				"n",
-				"0",
-				aggFuncNameOrDash(agg.SFunc),
-				aggFuncNameOrDash(agg.FinalFunc),
-				aggFuncNameOrDash(agg.CombineFunc),
-				"-", // aggserialfn (not modeled)
-				"-", // aggdeserialfn (not modeled)
-				"-", // aggmtransfn (moving-aggregate not modeled)
-				"-", // aggminvtransfn (moving-aggregate not modeled)
-				"-", // aggmfinalfn (moving-aggregate not modeled)
-				"f", // aggfinalextra
-				"f", // aggmfinalextra
+				agg.KindChar(),
+				fmt.Sprint(agg.NumDirectArgs),
+				fmt.Sprint(agg.SFuncOID),
+				fmt.Sprint(agg.FinalFuncOID),
+				fmt.Sprint(agg.CombineFuncOID),
+				fmt.Sprint(agg.SerialFuncOID),
+				fmt.Sprint(agg.DeserialFuncOID),
+				fmt.Sprint(agg.MSFuncOID),
+				fmt.Sprint(agg.MInvFuncOID),
+				fmt.Sprint(agg.MFinalFuncOID),
+				boolToTF(agg.FinalFuncExtra),
+				boolToTF(agg.MFinalFuncExtra),
 				executor.AggFinalModifyChar(agg.FinalFuncModify),
-				"r", // aggmfinalmodify (moving-aggregate not modeled)
-				"0", // aggsortop
-				fmt.Sprintf("%d", executor.AggregateTypeOID(agg.SType)),
-				"0", // aggtransspace
-				"0", // aggmtranstype
-				"0", // aggmtransspace
-				nullableAggText(agg.InitCond),
-				catalog.VirtualNull, // aggminitval (NULL; no moving-aggregate initcond parsed)
+				executor.AggFinalModifyChar(agg.MFinalFuncModify),
+				fmt.Sprint(agg.SortOp),
+				fmt.Sprint(executor.RoutineTypeOID(cat, agg.SType)),
+				fmt.Sprint(agg.SSpace),
+				fmt.Sprint(executor.AggregateTypeOID(cat, agg.MSType)),
+				fmt.Sprint(agg.MSSpace),
+				text(agg.InitCond),
+				text(agg.MInitCond),
 			})
 		}
 		return rows
 	})
 
 	return cat.RegisterVirtualTable(tbl)
-}
-
-// aggFuncNameOrDash renders a CREATE AGGREGATE function-name reference
-// (SFUNC/FINALFUNC/COMBINEFUNC) the way real PostgreSQL's regprocout renders
-// a pg_aggregate.aggtransfn/aggfinalfn/aggcombinefn value: the bare function
-// name (unqualified — every curated builtin lives in pg_catalog, which is
-// always on the implicit search_path), or "-" for InvalidOid/unset (mirrors
-// the ::regproc cast's OID-0 handling in executor/expr.go). Unlike aggfnoid
-// (kept numeric so `a.aggfnoid = p.oid` type-checks/joins, DU-002 slice 405),
-// these columns are never joined on — dumpAgg reads them as opaque text, so
-// storing the resolved name directly (the same convention pg_conversion.conproc
-// already uses) sidesteps goopg not yet resolving a regproc OID back to a name
-// at generic column-output time.
-func aggFuncNameOrDash(name string) string {
-	if name == "" {
-		return "-"
-	}
-	return name
-}
-
-// pgProcOIDNameIndex is a reverse OID→proname lookup over the full 3397-row
-// generated pg_proc.dat (pgProcAllEntries), built lazily and cached: the
-// forward table (catalog.LookupBuiltinProc) only curates the handful of
-// builtins referenced by name in fixtures, but aggBuiltinFuncName needs
-// every built-in aggregate support function's OID resolved (161 distinct
-// transfn/finalfn/combinefn/... references across the BKI pg_aggregate
-// rows), so it is cheaper and more accurate to index the already-generated
-// full table than to hand-curate a second one. DU-002 slice 405 resume (b).
-var (
-	pgProcOIDNameIndexOnce sync.Once
-	pgProcOIDNameIndex     map[uint32]string
-)
-
-func pgProcNameForOID(oid uint32) (string, bool) {
-	pgProcOIDNameIndexOnce.Do(func() {
-		entries := pgProcAllEntries()
-		pgProcOIDNameIndex = make(map[uint32]string, len(entries))
-		for _, e := range entries {
-			pgProcOIDNameIndex[e.OID] = e.Name
-		}
-	})
-	name, ok := pgProcOIDNameIndex[oid]
-	return name, ok
-}
-
-// aggBuiltinFuncName resolves a BKI pg_aggregate row's aggtransfn/aggfinalfn/
-// aggcombinefn/aggserialfn/aggdeserialfn/aggmtransfn/aggminvtransfn/
-// aggmfinalfn OID to its pg_proc.proname, matching how real PostgreSQL's
-// regprocout renders a regproc column on a direct query (e.g. `SELECT
-// aggtransfn FROM pg_aggregate`) -- not just the ::regproc cast path already
-// handled in executor/expr.go. InvalidOid (0, the moving-aggregate columns
-// of a plain non-window aggregate) renders "-", mirroring aggFuncNameOrDash
-// above and PG's regproc.c. Every non-zero OID pg_aggregate.dat references
-// is guaranteed present in pgProcAllEntries (both generated from the same
-// PG18 .dat files); an unresolved OID falls back to its numeric text rather
-// than panicking, a defensive guard rather than an expected path.
-func aggBuiltinFuncName(oid uint32) string {
-	if oid == 0 {
-		return "-"
-	}
-	if name, ok := pgProcNameForOID(oid); ok {
-		return name
-	}
-	return fmt.Sprintf("%d", oid)
 }
 
 // nullableAggText maps an empty agginitval/aggminitval to the catalog.VirtualNull

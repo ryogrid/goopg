@@ -60,8 +60,8 @@ func (d *foreignDDL) visibleName(schema, name string) string {
 // temporary schema.
 func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
 	desc := routineDescription(r, func(i int) string {
-		if i < len(r.ArgTypeOIDs) && r.ArgTypeOIDs[i] >= catalog.FirstUserOID {
-			return formatTypeWithTypmod(d.ctx, r.ArgTypeOIDs[i], -1)
+		if i < len(r.ArgTypeOIDs) {
+			return d.argumentType(r.ArgTypeOIDs[i], r.ArgTypes[i].Name, r.ArgTypes[i].IsArray)
 		}
 		return dependencyTypeName(r.ArgTypes[i].Name, r.ArgTypes[i].IsArray)
 	})
@@ -69,6 +69,37 @@ func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
 		return desc
 	}
 	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + desc
+}
+
+// argumentType is format_type_be of the type oid, or of the type name if oid is
+// not known.
+func (d *foreignDDL) argumentType(oid uint32, name string, isArray bool) string {
+	base, suffixed := strings.CutSuffix(name, "[]")
+	isArray = isArray || suffixed
+	if oid == 0 {
+		oid = RoutineTypeOID(d.ctx.Catalog, name)
+		if isArray && !suffixed {
+			oid = RoutineTypeOID(d.ctx.Catalog, name+"[]")
+		}
+	}
+	switch oid {
+	case 0, catalog.OIDBpChar, catalog.OIDArrayBpChar, catalog.OIDBit, catalog.OIDArrayBit: // "bpchar" is the type with a modifier of -1
+	default:
+		if t := formatTypeWithTypmod(d.ctx, oid, -1); t != "???" {
+			return t
+		}
+	}
+	return dependencyTypeName(base, isArray)
+}
+
+// aggregateSignature is the name of an aggregate, without its schema, and its
+// arguments.
+func (d *foreignDDL) aggregateSignature(a *catalog.UserAggregate) string {
+	parts := make([]string, len(a.ArgTypes))
+	for i, t := range a.ArgTypes {
+		parts[i] = d.argumentType(0, t, false)
+	}
+	return sqlkeywords.QuoteIdentifier(a.Name) + "(" + strings.Join(parts, ",") + ")"
 }
 
 func quotedName(schema, name string) string {
@@ -87,7 +118,7 @@ func (d *foreignDDL) routineMember(r *catalog.Routine) *memberObject {
 func (d *foreignDDL) aggregateMember(a *catalog.UserAggregate) *memberObject {
 	schema := d.im.SchemaNameForOID(a.NamespaceOIDOrDefault())
 	return &memberObject{addr: catalog.ObjectAddress{Class: pgProcRelOID, OID: a.OID}, name: a.Name, schema: schema, owner: a.OwnerOrDefault(),
-		kind: "aggregate", desc: "function " + d.visibleName(schema, aggregateDependencyDesc(a)),
+		kind: "aggregate", desc: "function " + d.visibleName(schema, d.aggregateSignature(a)),
 		sql: "AGGREGATE " + quotedName(schema, a.Name) + "(" + strings.Join(a.ArgTypes, ", ") + ")"}
 }
 
@@ -425,11 +456,6 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			}
 		case "language":
 			m = d.languageMember(n.Name)
-		case "aggregate":
-			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := o.aggregateNamed(n); ok {
-				m = d.aggregateMember(a)
-			}
 		case "operator":
 			var left, right uint32
 			if args := stmt.(*parser.DropCompatStmt).ArgTypes; len(args) == 2 {
@@ -556,7 +582,12 @@ func requiredByExtension(desc, extension string) error {
 // moveMember is AlterObjectNamespace_oid.
 func (o *ddlOp) moveMember(m *memberObject, schema string) error {
 	switch {
-	case m.addr.Class == pgTypeRelOID, m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
+	case m.addr.Class == pgTypeRelOID:
+		im, _ := underlyingInMemory(o.ctx.Catalog)
+		return o.renameType(im, typeRenamer{refs: o.typesNamed(im, m.name)}, func() error {
+			return o.setTypeSchema(im, parser.ObjectName{Schema: m.schema, Name: m.name}, schema)
+		})
+	case m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
 		m.addr.Class == pgOpfamilyRelOID, m.addr.Class == pgProcRelOID && m.routine == nil:
 		// goopg accepts ALTER ... SET SCHEMA for these without effect.
 		return unsupported("SET SCHEMA is not supported for %s", m.desc)
@@ -588,6 +619,13 @@ func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser
 		obj = d.dropWrapperObject(o, m.fdw)
 	case m.server != nil:
 		obj = d.dropServerObject(o, m.server)
+	case m.addr.Class == pgTypeRelOID:
+		types := d.userTypes()
+		i := slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })
+		if i < 0 {
+			return nil
+		}
+		obj = d.dropTypeObject(o, types[i])
 	case m.table != nil && !m.table.IsSequence:
 		obj = d.dropTableObject(o, m.table)
 	default:
@@ -608,7 +646,9 @@ func (d *foreignDDL) dropExtensionObject(o *ddlOp, e catalog.Extension, behavior
 		deps: func() (out []*dropObject) {
 			for _, a := range d.im.ExtensionMembers(d.dbOid, e.OID) {
 				if m := d.memberByAddress(a); m != nil {
-					out = append(out, d.memberDropObject(o, m, behavior))
+					if obj := d.memberDropObject(o, m, behavior); obj != nil {
+						out = append(out, obj)
+					}
 				}
 			}
 			for _, dep := range d.dependentExtensions(e) {

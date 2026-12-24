@@ -1946,7 +1946,7 @@ type PartitionByClause struct {
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int
+	pos    int // of a HASH bound
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -1963,6 +1963,9 @@ type PartitionOfClause struct {
 	// the CreateTableStmt.
 	ColumnOptions []ColumnDef
 }
+
+// Pos is the position of a HASH bound.
+func (c *PartitionOfClause) Pos() int { return c.pos }
 
 // PartitionCheckConstraint is one CHECK constraint. M0097-0023.
 type PartitionCheckConstraint struct {
@@ -2109,6 +2112,7 @@ const (
 //	[NO CYCLE | CYCLE] [OWNED BY column]`. M0097-0009.
 type CreateSequenceStmt struct {
 	pos         int
+	typePos     int
 	Name        ObjectName
 	IfNotExists bool
 	Temporary   bool
@@ -2122,6 +2126,9 @@ type CreateSequenceStmt struct {
 	OwnedBy     string // "table.column" or empty
 	Unlogged    bool   // CREATE UNLOGGED SEQUENCE — M0134-0069
 }
+
+// TypePos is the position of DataType.
+func (s *CreateSequenceStmt) TypePos() int { return s.typePos }
 
 func (s *CreateSequenceStmt) Pos() int  { return s.pos }
 func (s *CreateSequenceStmt) stmtNode() {}
@@ -2482,8 +2489,7 @@ type DropCompatStmt struct {
 	IfExists bool
 	Names    []ObjectName
 	Behavior DropBehavior
-	// ArgTypes holds parsed argument types for AGGREGATE and OPERATOR.
-	// AGGREGATE: [argtype]; OPERATOR: [leftType, rightType] ("" = missing/NONE).
+	// ArgTypes holds [leftType, rightType] of an OPERATOR ("" = missing/NONE).
 	ArgTypes []string
 	// UsingMethod holds the access method name for DROP OPERATOR CLASS/FAMILY.
 	// E.g. "btree", "hash", "gist". M0097-0071.
@@ -2496,51 +2502,46 @@ type DropCompatStmt struct {
 	TransformLang string
 }
 
-// CreateAggregateStmt is a minimal representation of CREATE AGGREGATE used to
-// validate that the basetype (input type) is specified.  Full aggregate
-// implementation is out of scope; we just reject missing basetype. M0097-regress.
+// CreateAggregateStmt is CREATE AGGREGATE. Args is nil if no input type is given,
+// and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
+	Replace         bool `dump:"omitempty"`
 	Name            ObjectName
-	HasBaseType     bool
-	BaseType        string // e.g. "int4"
-	Variadic        bool   // true when declared with VARIADIC arg (variadic agg)
-	SType           string // state type (e.g. "int4")
+	Args            []FunctionArg
+	OrderedSet      bool        // ORDER BY among the arguments
+	NumDirect       int         // arguments before ORDER BY
+	Hypothetical    bool
+	Unknown         []string `dump:"omitempty"` // options to warn about
+	SType           *ColumnType // state type
 	SFunc           string // state transition function name
 	FinalFunc       string // final function name
 	CombineFunc     string // combine function name (for parallel aggregation)
-	InitCond        string // initial condition string (e.g. "0" or "{0,0}")
+	InitCond        *string // nil without INITCOND
 	FinalFuncModify string // FINALFUNC_MODIFY: "read_only"/"shareable"/"read_write" (lower-cased, "" if unspecified)
 	Parallel        string // PARALLEL: "safe"/"restricted"/"unsafe" (lower-cased, "" if unspecified = unsafe)
 	SerialFunc      string // SERIALFUNC name ("" if unspecified)
+	BaseType        *ColumnType `dump:"omitempty"` // BASETYPE
+	NewStyle        bool        `dump:"omitempty"` // arguments before the options
+	DeserialFunc    string `dump:"omitempty"`
+	FinalFuncExtra  bool   `dump:"omitempty"`
+	SortOp          *OperatorName `dump:"omitempty"`
+	SSpace          int64  `dump:"omitempty"`
+	// Moving is what the options of a moving aggregate say, SType nil without MSTYPE.
+	Moving AggregateMoving `dump:"omitempty"`
+}
+
+// AggregateMoving has the options of CREATE AGGREGATE that start with M.
+type AggregateMoving struct {
+	SType                                     *ColumnType
+	SFunc, InvFunc, FinalFunc, FinalFuncModify string
+	FinalFuncExtra                            bool
+	InitCond                                  *string
+	SSpace                                    int64
 }
 
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
 func (s *CreateAggregateStmt) stmtNode() {}
-
-// AlterAggregateRenameStmt renames a user-defined aggregate. M0097-0035.
-// ALTER AGGREGATE name(argtype_list) RENAME TO newname
-type AlterAggregateRenameStmt struct {
-	pos     int
-	OldName ObjectName
-	NewName string
-}
-
-func (s *AlterAggregateRenameStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateRenameStmt) stmtNode() {}
-
-// AlterAggregateOwnerStmt changes a user-defined aggregate's owner. M0119-0004
-// (DU-002, loop #57 ledger follow-up).
-// ALTER AGGREGATE name(argtype_list) OWNER TO { new_owner | CURRENT_ROLE |
-// CURRENT_USER | SESSION_USER }
-type AlterAggregateOwnerStmt struct {
-	pos      int
-	Name     ObjectName
-	NewOwner string // "current_user" sentinel resolves to the invoking role, mirrors AlterCollationStmt
-}
-
-func (s *AlterAggregateOwnerStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateOwnerStmt) stmtNode() {}
 
 // CreateOpClassStmt models CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE
 // type USING method [FAMILY family_name] AS entry [, entry ...]. Originally
@@ -4411,6 +4412,7 @@ type AlterFunctionStmt struct {
 	Args        []FunctionArg // nil means no arg list given (applies to all overloads)
 	IsProcedure bool
 	IsRoutine   bool   // ALTER ROUTINE: applies to both functions and procedures (M0097-0022)
+	IsAggregate bool   `dump:"omitempty"` // ALTER AGGREGATE
 	RenameTo    string // RENAME TO new_name (M0097-0022)
 	NewOwner    string // OWNER TO new_owner; "current_user" sentinel for CURRENT_USER/SESSION_USER/CURRENT_ROLE (M0097-0150)
 	NewSchema   string // SET SCHEMA new_schema (M0097-0150)
@@ -4503,7 +4505,7 @@ type DropProcedureStmt struct {
 	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
-	ObjKind  string // "procedure" or "routine" (default "procedure")
+	ObjKind  string // "procedure", "routine" or "aggregate" (default "procedure")
 }
 
 func (s *DropProcedureStmt) Pos() int  { return s.pos }
@@ -4634,12 +4636,16 @@ type AlterTypeStmt struct {
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
+	typePos   int
 	Kind      string // "add" | "drop" | "alter"
 	Name      string // target attribute name (lowercased)
 	Type      string // ADD/ALTER: the (space-joined) new type string
 	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
 	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
 }
+
+// TypePos is the position of the type.
+func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}

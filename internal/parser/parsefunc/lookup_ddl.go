@@ -95,10 +95,7 @@ func (c *Catalog) namedFunctions(schema, name string) []ddlFunction {
 		}
 	}
 	if c.mem != nil {
-		for _, a := range c.mem.ListUserAggregates() {
-			if a.Name != name {
-				continue
-			}
+		for _, a := range c.mem.UserAggregatesNamed(parser.ObjectName{Name: name}, c.db) {
 			s := c.schemaName(a.NamespaceOID)
 			pos := where(s)
 			if pos < 0 || schema == "" && c.session != nil && c.session.Hides(s, name) {
@@ -234,13 +231,17 @@ func (c *Catalog) LookupFuncWithArgs(kind string, name parser.ObjectName, args [
 // statementType is LookupTypeNameOid.
 func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 	typ := catalog.Type{Name: t.Name, IsArray: t.IsArray}
+	if t.Schema == "" && t.Name == "char" && len(t.Args) > 0 {
+		typ.Name = "bpchar" // not "char"
+	}
 	if t.Schema != "" {
 		if c.cat != nil && !c.cat.SchemaExists(t.Schema, c.db) {
 			return 0, &Error{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", t.Schema)}
 		}
 		typ.Name = t.Schema + "." + t.Name
 	}
-	if o := c.paramType(typ, nil, 0, nil); o != 0 {
+	// The registries of user-defined types ignore the case of a quoted name.
+	if o := c.paramType(typ, nil, 0, nil); o != 0 && (o >= catalog.FirstUserOID || t.Name == strings.ToLower(t.Name)) && (t.Schema != "" || c.typeIsVisible(o) && !catalog.IsSerialTypeName(t.Name)) {
 		return o, nil
 	}
 	name := typ.Name
@@ -250,10 +251,61 @@ func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 	return 0, &Error{Code: "42704", Message: fmt.Sprintf("type \"%s\" does not exist", name)}
 }
 
+// typeIsVisible reports whether search_path finds the type. Names in goopg's catalog
+// entries mean one that it does not find too.
+func (c *Catalog) typeIsVisible(oid uint32) bool {
+	t := c.Type(oid)
+	if t != nil && t.Elem != 0 && t.Schema == "" {
+		if elem := c.Type(t.Elem); elem != nil && elem.Array == oid {
+			t = elem
+		}
+	}
+	return t == nil || catalog.IsTempSchemaName(t.Schema) || c.schemaPosition(t.Schema) >= 0
+}
+
+// IsShellType reports a type that CREATE TYPE or CREATE FUNCTION only named.
+func (c *Catalog) IsShellType(t parser.ColumnType) bool {
+	oid, err := c.statementType(t)
+	typ := c.Type(oid)
+	return err == nil && typ != nil && typ.Shell
+}
+
+// PseudoTypeName is the name of a pseudo-type, "" for another type.
+func (c *Catalog) PseudoTypeName(t parser.ColumnType) string {
+	oid, err := c.statementType(t)
+	if err != nil {
+		return ""
+	}
+	if typ := c.Type(oid); typ == nil || typ.TypType != 'p' {
+		return ""
+	}
+	return c.FormatTypeBE(oid)
+}
+
 // CheckTypeName returns the error of a type name that means no type.
 func (c *Catalog) CheckTypeName(t parser.ColumnType) error {
 	_, err := c.statementType(t)
 	return err
+}
+
+// StoredTypeName is a type in the way goopg's catalog entries spell it.
+func (c *Catalog) StoredTypeName(t parser.ColumnType) (string, error) {
+	oid, err := c.statementType(t)
+	if err != nil {
+		return "", err
+	}
+	typ := c.Type(oid)
+	if typ == nil {
+		return t.Name, nil
+	}
+	name, suffix := typ.Name, ""
+	if elem := c.Type(typ.Elem); t.IsArray && elem != nil {
+		typ, name, suffix = elem, elem.Name, "[]"
+	}
+	if typ.OID >= catalog.FirstUserOID {
+		name = typ.Schema + "." + name
+	}
+	return name + suffix, nil
 }
 
 // FunctionSignature is funcname_signature_string of the function under a name.

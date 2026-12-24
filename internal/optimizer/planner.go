@@ -650,7 +650,6 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.CreateDomainStmt, *parser.DropDomainStmt, *parser.AlterDomainStmt,
 		*parser.AlterTSConfigStmt, *parser.AlterTSDictStmt,
 		*parser.CreateAggregateStmt,
-		*parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt,
 		*parser.CreateExtensionStmt, *parser.AlterExtensionStmt, *parser.AlterExtensionSchemaStmt,
 		*parser.AlterExtensionContentsStmt, *parser.LoadStmt,
 		*parser.CreateCollationStmt, *parser.AlterCollationStmt, *parser.AlterOpClassStmt, *parser.AlterConversionStmt,
@@ -1437,6 +1436,19 @@ func setOpNumericRank(name string) int {
 	return 0
 }
 
+// setOpDateTimeRank does it for date, timestamp and timestamptz.
+func setOpDateTimeRank(name string) int {
+	switch commonTypeCanonical(name) {
+	case "date":
+		return 1
+	case "timestamp":
+		return 2
+	case "timestamptz":
+		return 3
+	}
+	return 0
+}
+
 // setOpCommonTypeName is the subset of PostgreSQL's select_common_type
 // (postgres/src/backend/parser/parse_coerce.c:1342) that goopg models for set
 // operations, returning the resolved type name and whether the pair is modelled
@@ -1450,7 +1462,7 @@ func setOpNumericRank(name string) int {
 // declared type was wrong, which is why no row-count gate could see it.
 //
 // Modelled here: the all-same fast path (upstream's own first loop, and the
-// only way a domain survives unsmashed) and the numeric category. Outside that
+// only way a domain survives unsmashed), the numeric category and the dates. Outside that
 // the pair is declined and the caller keeps its previous behaviour, so this
 // narrows the divergence rather than trading it for a new one. Cross-category
 // pairs, which upstream REJECTS with 42804 "types %s and %s cannot be matched",
@@ -1461,6 +1473,9 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 		return l, true
 	}
 	lr, rr := setOpNumericRank(l), setOpNumericRank(r)
+	if lr == 0 && rr == 0 {
+		lr, rr = setOpDateTimeRank(l), setOpDateTimeRank(r)
+	}
 	if lr == 0 || rr == 0 {
 		return "", false
 	}
@@ -1682,13 +1697,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	checkInterrupts(plannerSet.ctx)
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
+	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
-		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil, marks: st.passMarks}
 		if st.passGroup != nil {
 			st.lock.clauses = st.passGroup
 		}
-		st.passLock, st.passGroup = inheritedLock{}, nil
+		st.passLock, st.passGroup, st.passMarks = inheritedLock{}, nil, false
 		defer func() { st.lock = saved }()
 		var err error
 		if s, err = withInheritedLock(s, st.lock.inherited, cat); err != nil {
@@ -3381,6 +3396,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members(), rowTypes: scope.rowTypes()}
 		}
 	}
+	if change != nil && change.target.tree == nil && change.joined() {
+		keepMarkedSubqueries(out)
+	}
+	if change != nil && change.target.OldRowCopied {
+		if err := change.target.wireOldRow(out, cat); err != nil {
+			return nil, err
+		}
+	}
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
@@ -3767,9 +3790,17 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	if len(locks) == 0 && !recheck {
 		return 0, 0, nil
 	}
+	return wireMarks(root, locks, recheck, scope)
+}
+
+// wireMarks also works without locks, for wireOldRow.
+func wireMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (numCtid, others int, oldW map[Node]int) {
 	tagScan := func(leaf Node) {
 		if fs, ok := leaf.(*ForeignScan); ok {
 			if fs.tree == nil {
+				if fs.copyOfTarget() >= 0 && addRecheckMark(fs, 1) {
+					others++
+				}
 				return
 			}
 			lk := lockOfRel(fs.Table, fs.Alias, fs.RTID, locks, scope)
@@ -3805,7 +3836,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		if n == nil {
 			return
 		}
-		if recheck && copiedLeaf(n) {
+		if (recheck || len(locks) == 0) && copiedLeaf(n) {
 			oldW[n] = len(n.Output())
 			return
 		}
@@ -3869,7 +3900,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 	}
 	walk(root)
 	if recheck {
-		others = markOtherLeaves(root, len(locks)+1, oldW, scope)
+		others += markOtherLeaves(root, len(locks)+1, oldW, scope)
 	}
 	if numCtid+others == 0 {
 		return 0, 0, nil
@@ -5627,7 +5658,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			}
 			if ce.isDML {
 				// DML CTE: rows are materialized at runtime in
-				// ctx.MaterializedCTEs; use MaterializedCTEScan.
+				// the CTE's operator; use MaterializedCTEScan.
 				scan := &MaterializedCTEScan{
 					pos:       rv.Pos(),
 					Name:      ce.name,
@@ -5635,6 +5666,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					schema:    schema,
 					RTID:      rtid,
 					SourceIdx: sourceIdx,
+					rows:      returnedRows(ce.body),
 				}
 				return scan, b, nil
 			}
@@ -7157,7 +7189,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
-	if st := mustPlanState(cat); rv.GroupedJoinUnaliased {
+	st := mustPlanState(cat)
+	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
+	if rv.GroupedJoinUnaliased {
 		st.passLock, st.passGroup = st.lock.inherited, st.lock.clauses
 		st.passLock.marked = true
 	} else {
@@ -9568,6 +9602,7 @@ func buildUsingPredicate(pos int, cols []string, leftCtx, rightCtx *resolveConte
 		if err != nil {
 			return nil, err
 		}
+		l, r = coerceMixedOperands(l, r)
 		eq := &BinaryOp{pos: pos, Op: parser.OpEq, Left: l, Right: r}
 		if pred == nil {
 			pred = eq
@@ -10030,7 +10065,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			}
 			idx := len(outputSchema)
 			funcs = append(funcs, wf)
-			outputSchema = append(outputSchema, SchemaColumn{Name: strings.ToLower(fc.Name.Name), Type: wf.Type})
+			outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: wf.Type})
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
@@ -10435,7 +10470,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 
 func windowCallKey(fc *parser.FuncCall) string {
 	b := strings.Builder{}
-	b.WriteString(strings.ToLower(fc.Name.String()))
+	b.WriteString(fc.Name.String())
 	b.WriteString("|")
 	if fc.Star {
 		b.WriteString("*")
@@ -11043,7 +11078,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		aggByKey[k] = aggregateBinding{index: idx, typ: pa.Type}
 		aggByKeyQual[qk] = aggregateBinding{index: idx, typ: pa.Type}
 		plannedAggs = append(plannedAggs, pa)
-		outputSchema = append(outputSchema, SchemaColumn{Name: strings.ToLower(fc.Name.Name), Type: pa.Type})
+		outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: pa.Type})
 	}
 
 	// Assign shared state slots for user-defined aggregates that share sfunc/stype/args/distinct/filter.
@@ -11055,7 +11090,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// DISTINCT / ORDER BY clauses are equal — `my_avg(x ORDER BY x DESC)`
 		// and `my_sum(x)` each run their own transition calls.
 		type stateKey struct {
-			sfunc, stype, argKey, initcond string
+			sfunc                          uint32
+			stype, argKey, initcond        string
+			noInitcond bool
 			distinct                       bool
 			filterKey                      string
 			orderKey                       string
@@ -11088,13 +11125,16 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				filterK = planExprContentKey(pa.Filter)
 			}
 			sk := stateKey{
-				sfunc:     strings.ToLower(pa.UserAgg.SFunc),
+				sfunc:     pa.UserAgg.SFuncOID,
 				stype:     strings.ToLower(pa.UserAgg.SType),
 				argKey:    argK,
 				distinct:  pa.Distinct,
 				filterKey: filterK,
 				orderKey:  orderK,
-				initcond:  pa.UserAgg.InitCond, // aggregates with different INITCONDs must not share state
+				noInitcond: pa.UserAgg.InitCond == nil,
+			}
+			if pa.UserAgg.InitCond != nil {
+				sk.initcond = *pa.UserAgg.InitCond // aggregates with different INITCONDs must not share state
 			}
 			if slot, exists := slotByKey[sk]; exists {
 				pa.SharedStateSlot = slot
@@ -11641,7 +11681,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		lv, rv = coerceTimestampOperands(lv, rv)
+		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
+			return nil, err
+		}
+		lv, rv = coerceComparisonOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.RowExpr:
 		row := &RowExpr{pos: x.Pos(), Constructor: true}
@@ -11736,7 +11779,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(agg.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -11746,6 +11789,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(agg.cat, l), overBaseType(agg.cat, r)
+		if isDateTimeComparison(x.Op) {
+			l, r = coerceComparisonOperands(l, r)
+		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
 		}
@@ -11766,8 +11812,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -11793,7 +11840,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		typeName := strings.ToLower(x.Type.Name)
+		typeName := castTypeName(agg.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		return resolveCast(agg.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.FuncCall:
@@ -12056,6 +12103,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(win.input.cat, l), overBaseType(win.input.cat, r)
+		if isDateTimeComparison(x.Op) {
+			l, r = coerceComparisonOperands(l, r)
+		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
 		}
@@ -12076,8 +12126,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -12103,7 +12154,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		typeName := strings.ToLower(x.Type.Name)
+		typeName := castTypeName(win.input.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		return resolveCast(win.input.cat, x.Pos(), operand, typeName, typmod)
 	case *parser.ExtractExpr:
@@ -12137,6 +12188,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 		}
+		coerceCaseOperands(out)
 		if x.Else != nil {
 			els, err := resolveExprAfterWindow(x.Else, win)
 			if err != nil {
@@ -12200,7 +12252,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}, nil
+		return coerceInList(&InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12227,7 +12279,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		lv, rv = coerceTimestampOperands(lv, rv)
+		lv, rv = coerceComparisonOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	}
 	if c, err := resolvedOperands(e, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); c != nil || err != nil {
@@ -12346,7 +12398,10 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 		return nil, err
 	}
-	return out, nil
+	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
+		return nil, err
+	}
+	return coerceInList(out), nil
 }
 
 // resolveInSubqueryAfterAggregate is planInExpr's subquery form over the
@@ -12373,6 +12428,7 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	if op, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 		return nil, err
 	}
+	op, inner = coerceAnySublink(op, inner)
 	return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
 		Plan: inner, Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner)}, nil
 }
@@ -12595,6 +12651,9 @@ func firstAggregatePos(e parser.Expr) int {
 // the caret must point at the expression's start, e.g. "in an aggregate with
 // DISTINCT, ORDER BY expressions must appear in argument list" (parse_clause.c:
 // parser_errposition(pstate, exprLocation(tle->expr))). M0134-0001 P3b.
+// ExprLocation is exprLocationPos for other packages.
+func ExprLocation(e parser.Expr) int { return exprLocationPos(e) }
+
 func exprLocationPos(e parser.Expr) int {
 	switch x := e.(type) {
 	case *parser.BinaryOp:
@@ -12620,18 +12679,6 @@ func exprLocationPos(e parser.Expr) int {
 	default:
 		return e.Pos()
 	}
-}
-
-// isUserAggregateFunc returns true if fc is a user-defined aggregate registered in cat.
-func isUserAggregateFunc(fc *parser.FuncCall, cat catalog.Catalog) bool {
-	if fc.Over != nil {
-		return false // window functions are not aggregates
-	}
-	if cat == nil {
-		return false
-	}
-	_, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name))
-	return ok
 }
 
 // exprHasUserAggregate returns true if the expression contains a call to a
@@ -12692,7 +12739,7 @@ func planExprContentKey(e Expr) string {
 
 func aggregateCallKey(fc *parser.FuncCall) string {
 	b := strings.Builder{}
-	b.WriteString(strings.ToLower(fc.Name.String()))
+	b.WriteString(fc.Name.String())
 	b.WriteString("|")
 	if fc.Star {
 		b.WriteString("*")
@@ -12755,6 +12802,41 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			return AggregateCall{}, ferr
 		}
 	}
+	// An aggregate of a user is found by the argument types; ua is nil for a
+	// built-in one. userArgs and userSorted are its resolved arguments.
+	var ua *catalog.UserAggregate
+	var userType catalog.Type
+	var userArgs, userSorted []Expr
+	if cat != nil && len(cat.UserAggregatesNamed(fc.Name)) > 0 {
+		for _, a := range fc.Args {
+			e, err := resolveExpr(a, inputCtx)
+			if err != nil {
+				return AggregateCall{}, err
+			}
+			userArgs = append(userArgs, e)
+		}
+		for _, sb := range fc.WithinGroup {
+			e, err := resolveExpr(sb.Expr, inputCtx)
+			if err != nil {
+				return AggregateCall{}, err
+			}
+			userSorted = append(userSorted, e)
+		}
+		var err error
+		if ua, userType, err = resolveUserAggregate(cat, fc, userArgs, userSorted); err != nil {
+			return AggregateCall{}, err
+		}
+		if ua != nil && isAggregateFuncName(fc) {
+			// What goes by the name must not take it for the built-in one.
+			name = cmp.Or(fc.Name.Schema, "public") + "." + name
+		}
+	}
+	resolveArg := func(i int) (Expr, error) {
+		if ua != nil {
+			return userArgs[i], nil
+		}
+		return resolveExpr(fc.Args[i], inputCtx)
+	}
 	// Validate WITHIN GROUP for non-ordered-set aggregates early (before arg checks).
 	// This fires before the zero-arg early return so sum() WITHIN GROUP gives the right error. M0097-0035.
 	if len(fc.WithinGroup) > 0 {
@@ -12763,14 +12845,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			"rank", "dense_rank", "cume_dist", "percent_rank":
 			// OK — ordered-set aggregates; validation continues below.
 		default:
-			// Also allow user-defined ordered-set aggregates (e.g. test_rank, test_percentile_disc).
-			isUserOSA := false
-			if cat != nil {
-				if _, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-					isUserOSA = true
-				}
-			}
-			if !isUserOSA {
+			if ua == nil {
 				return AggregateCall{}, &PlanError{Pos: fc.Pos(), Code: "42809",
 					Message: fmt.Sprintf("%s is not an ordered-set aggregate, so it cannot have WITHIN GROUP", name)}
 			}
@@ -12798,18 +12873,19 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	if fc.Star {
 		// User-defined star aggregates (e.g. newcnt(*)).
 		if name != "count" {
-			if cat != nil {
-				if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-					return AggregateCall{
-						pos:      fc.Pos(),
-						Name:     name,
-						Star:     true,
-						Distinct: fc.Distinct,
-						Type:     catalog.Type{Name: ua.SType},
-						Filter:   filterExpr,
-						UserAgg:  ua,
-					}, nil
-				}
+			if ua != nil {
+				transOps, finalOps := userAggOps(ua, cat)
+				return AggregateCall{
+					userTransOps: transOps,
+					userFinalOps: finalOps,
+					pos:          fc.Pos(),
+					Name:         name,
+					Star:         true,
+					Distinct:     fc.Distinct,
+					Type:         userType,
+					Filter:       filterExpr,
+					UserAgg:      ua,
+				}, nil
 			}
 			return AggregateCall{}, &PlanError{Pos: fc.Pos(), Code: "42601", Message: "only count(*) is supported with * aggregate arguments"}
 		}
@@ -12844,7 +12920,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	var argExpr Expr
 	var err error
 	if len(fc.Args) > 0 {
-		argExpr, err = resolveExpr(fc.Args[0], inputCtx)
+		argExpr, err = resolveArg(0)
 		if err != nil {
 			return AggregateCall{}, err
 		}
@@ -12852,12 +12928,12 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	// Resolve optional second argument (two-argument aggregates: regr_*, covar_*, corr).
 	var argExpr2 Expr
 	if len(fc.Args) >= 2 {
-		argExpr2, err = resolveExpr(fc.Args[1], inputCtx)
+		argExpr2, err = resolveArg(1)
 		if err != nil {
 			return AggregateCall{}, err
 		}
 	}
-	if len(fc.Args) < 3 && len(fc.WithinGroup) == 0 {
+	if ua == nil && len(fc.Args) < 3 && len(fc.WithinGroup) == 0 {
 		if err := castAggregateArgs(cat, fc.Pos(), fc.Name, &argExpr, &argExpr2); err != nil {
 			return AggregateCall{}, err
 		}
@@ -12872,17 +12948,8 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			"rank", "dense_rank", "cume_dist", "percent_rank":
 			// OK — these are built-in ordered-set / hypothetical-set aggregates.
 		default:
-			// User-defined ordered-set aggregates (e.g. test_rank with finalfunc=rank_final)
-			// are also allowed. Detect by checking if the aggregate is in the catalog.
-			// Any user-defined aggregate called with WITHIN GROUP is accepted here;
-			// the executor's finishWithinGroupAgg routes based on UserAgg.FinalFunc.
-			isUserOrderedSet := false
-			if cat != nil {
-				if _, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-					isUserOrderedSet = true
-				}
-			}
-			if !isUserOrderedSet {
+			// The executor's finishWithinGroupAgg goes by UserAgg.FinalFunc.
+			if ua == nil {
 				return AggregateCall{}, &PlanError{Pos: fc.Pos(), Code: "42809",
 					Message: fmt.Sprintf("%s is not an ordered-set aggregate, so it cannot have WITHIN GROUP", name)}
 			}
@@ -12898,9 +12965,12 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			return AggregateCall{}, &PlanError{Pos: pos, Code: "42P13",
 				Message: "cannot use multiple ORDER BY clauses with WITHIN GROUP"}
 		}
-		for _, sb := range fc.WithinGroup {
-			e, serr := resolveExpr(sb.Expr, inputCtx)
-			if serr != nil {
+		for i, sb := range fc.WithinGroup {
+			var e Expr
+			var serr error
+			if ua != nil {
+				e = userSorted[i]
+			} else if e, serr = resolveExpr(sb.Expr, inputCtx); serr != nil {
 				return AggregateCall{}, serr
 			}
 			// Validate: WITHIN GROUP ORDER BY cannot reference outer-scope columns.
@@ -12958,12 +13028,10 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		case "rank", "dense_rank", "cume_dist", "percent_rank":
 			isHypotheticalSet = true
 		default:
-			if cat != nil {
-				if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-					switch strings.ToLower(ua.FinalFunc) {
-					case "rank_final", "dense_rank_final", "percent_rank_final", "cume_dist_final":
-						isHypotheticalSet = true
-					}
+			if ua != nil {
+				switch ua.BuiltinFinalFunc() {
+				case "rank_final", "dense_rank_final", "percent_rank_final", "cume_dist_final":
+					isHypotheticalSet = true
 				}
 			}
 		}
@@ -13156,98 +13224,53 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			outType = catalog.Type{Name: "numeric"}
 		}
 	default:
-		// Check for user-defined aggregate in catalog.
-		if cat != nil {
-			if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-				// Determine return type: for ordered-set aggregates with known finalfuncs,
-				// use the same type as the corresponding built-in.
-				switch strings.ToLower(ua.FinalFunc) {
-				case "rank_final", "dense_rank_final":
-					outType = catalog.Type{Name: "int8"}
-				case "percent_rank_final", "cume_dist_final":
-					outType = catalog.Type{Name: "float8"}
-				case "percentile_disc_final":
-					if len(withinGroupKeys) > 0 {
-						wgType := exprType(withinGroupKeys[0].Expr)
-						if wgType.Name != "" && wgType.Name != "unknown" {
-							outType = wgType
-						} else {
-							outType = catalog.Type{Name: "numeric"}
-						}
-					} else {
-						outType = catalog.Type{Name: "numeric"}
-					}
-				case "percentile_cont_final":
-					outType = catalog.Type{Name: "float8"}
-				case "mode_final":
-					if len(withinGroupKeys) > 0 {
-						wgType := exprType(withinGroupKeys[0].Expr)
-						if wgType.Name != "" && wgType.Name != "unknown" {
-							outType = wgType
-						} else {
-							outType = catalog.Type{Name: "numeric"}
-						}
-					} else {
-						outType = catalog.Type{Name: "numeric"}
-					}
-				default:
-					// Non-ordered-set user-defined aggregate: use stype or numeric default.
-					if ua.FinalFunc != "" {
-						outType = catalog.Type{Name: "numeric"}
-					} else {
-						// For polymorphic stypes (anycompatible, anyelement, anyarray),
-						// resolve to the actual input-derived type. M0097-0035.
-						outType = resolvePolyAggOutputType(ua.SType, argExpr)
-					}
-					if t, ok := userAggregateType(cat, fc.Name, argExpr, argExpr2); ok && len(fc.Args) <= 2 {
-						outType = t
-					}
+		if ua != nil {
+			outType = userType
+			// Resolve ORDER BY inside the aggregate call.
+			var orderByKeys []SortKey
+			for _, sb := range fc.OrderBy {
+				e, serr := resolveExpr(sb.Expr, inputCtx)
+				if serr != nil {
+					return AggregateCall{}, serr
 				}
-				// Resolve ORDER BY inside the aggregate call.
-				var orderByKeys []SortKey
-				for _, sb := range fc.OrderBy {
-					e, serr := resolveExpr(sb.Expr, inputCtx)
-					if serr != nil {
-						return AggregateCall{}, serr
-					}
-					k, err := sortKey(inputCtx.cat, sb, e)
-					if err != nil {
+				k, err := sortKey(inputCtx.cat, sb, e)
+				if err != nil {
+					return AggregateCall{}, err
+				}
+				if fc.Distinct {
+					if err := checkOwnEquality(sb, k); err != nil {
 						return AggregateCall{}, err
 					}
-					if fc.Distinct {
-						if err := checkOwnEquality(sb, k); err != nil {
-							return AggregateCall{}, err
-						}
-					}
-					orderByKeys = append(orderByKeys, k)
 				}
-				// Resolve extra args beyond the second (e.g. aggfns(a,b,c) has c as ExtraArgs[0]).
-				var extraArgs []Expr
-				for i := 2; i < len(fc.Args); i++ {
-					ea, earr := resolveExpr(fc.Args[i], inputCtx)
-					if earr != nil {
-						return AggregateCall{}, earr
-					}
-					extraArgs = append(extraArgs, ea)
-				}
-				transOps, finalOps := userAggOps(ua, cat)
-				return AggregateCall{
-					userTransOps:       transOps,
-					userFinalOps:       finalOps,
-					pos:                fc.Pos(),
-					Name:               name,
-					Arg:                argExpr,
-					Arg2:               argExpr2,
-					ExtraArgs:          extraArgs,
-					Distinct:           fc.Distinct,
-					Type:               outType,
-					Filter:             filterExpr,
-					OrderBy:            orderByKeys,
-					WithinGroup:        len(withinGroupKeys) > 0,
-					WithinGroupOrderBy: withinGroupKeys,
-					UserAgg:            ua,
-				}, nil
+				orderByKeys = append(orderByKeys, k)
 			}
+			// Resolve extra args beyond the second (e.g. aggfns(a,b,c) has c as ExtraArgs[0]).
+			var extraArgs []Expr
+			for i := 2; i < len(fc.Args); i++ {
+				ea, earr := resolveArg(i)
+				if earr != nil {
+					return AggregateCall{}, earr
+				}
+				extraArgs = append(extraArgs, ea)
+			}
+			transOps, finalOps := userAggOps(ua, cat)
+			return AggregateCall{
+				userTransOps:       transOps,
+				userFinalOps:       finalOps,
+				pos:                fc.Pos(),
+				Name:               name,
+				Arg:                argExpr,
+				Arg2:               argExpr2,
+				ExtraArgs:          extraArgs,
+				ExplicitArray:      fc.ExplicitArray(),
+				Distinct:           fc.Distinct,
+				Type:               outType,
+				Filter:             filterExpr,
+				OrderBy:            orderByKeys,
+				WithinGroup:        len(withinGroupKeys) > 0,
+				WithinGroupOrderBy: withinGroupKeys,
+				UserAgg:            ua,
+			}, nil
 		}
 		// Extended aggregates (M0097-0007): accept but return null/stub type.
 		outType = catalog.Type{Name: "numeric"}
@@ -13719,7 +13742,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 		if col.Type.IsArray {
 			// An array column's key literal takes the array type
 			// (array_in), as the comparison coercion does
-			// (coerceDatetimeArrayOperands): '{1, 2, 3}' must probe and
+			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
 				TargetType: strings.ToLower(col.Type.Name) + "[]", SourceType: "unknown"}
@@ -17493,7 +17516,10 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 					return nil, false, nil
 				}
 				pe, err := resolveExpr(def, defaultCtx)
-				return pe, err == nil, err
+				if err != nil {
+					return nil, false, err
+				}
+				return pe, true, nil
 			}
 			for i, ve := range wc.InsertValues {
 				ord := ordinals[i]
@@ -18633,35 +18659,6 @@ func commonCompatibleType(exprs []Expr) catalog.Type {
 	return best
 }
 
-// resolvePolyAggOutputType resolves a polymorphic aggregate SType to an actual catalog type
-// based on the argument expression. Handles anycompatible, anyelement, anyarray.
-// M0097-0035: fixes pg_typeof(cleast_agg(...)) returning "integer" instead of "numeric".
-func resolvePolyAggOutputType(stype string, argExpr Expr) catalog.Type {
-	switch strings.ToLower(stype) {
-	case "anycompatible", "anyelement":
-		// Unwrap array_construct to get element type for variadic array aggregates.
-		if fc, ok := argExpr.(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
-			return commonCompatibleType(fc.Args)
-		}
-		et := exprType(argExpr)
-		if et.Name != "" && et.Name != "unknown" {
-			return et
-		}
-		return catalog.Type{Name: "numeric"}
-	case "anyarray":
-		et := exprType(argExpr)
-		if strings.HasSuffix(et.Name, "[]") {
-			return et
-		}
-		if et.Name != "" && et.Name != "unknown" {
-			return catalog.Type{Name: et.Name + "[]"}
-		}
-		return catalog.Type{Name: "text[]"}
-	default:
-		return catalog.Type{Name: stype}
-	}
-}
-
 // exprType returns the planner-level type tag for an expression. v0
 // only knows what ColumnRef carries; everything else gets the
 // "unknown" tag the executor coerces at runtime.
@@ -18777,6 +18774,11 @@ func exprType(e Expr) catalog.Type {
 		// fell to "unknown", so `(SELECT pg_typeof(v.x))` printed unknown
 		// where PG prints integer, and arithmetic on it lost its int4
 		// overflow check.
+		if x.Type.Name != "" {
+			return x.Type
+		}
+		return catalog.Type{Name: "unknown"}
+	case *ExecParamRef:
 		if x.Type.Name != "" {
 			return x.Type
 		}
@@ -20021,6 +20023,7 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 			if err != nil {
 				return nil, err
 			}
+			lhs, rhs = coerceComparisonOperands(lhs, rhs)
 			cmp := &BinaryOp{pos: pos, Op: parser.OpEq, Left: lhs, Right: rhs}
 			andTerms = append(andTerms, cmp)
 		}
@@ -20092,6 +20095,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if out.Operand, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 			return nil, err
 		}
+		out.Operand, inner = coerceAnySublink(out.Operand, inner)
 		out.Plan = inner
 		// Subquery: see ExistsExpr.Subquery (M0142-0008a-3i-route-a step 1).
 		out.Subquery = x.Subquery
@@ -20116,6 +20120,12 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 			return nil, err
 		}
+		if ctx != nil {
+			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
+				return nil, err
+			}
+		}
+		return coerceInList(out), nil
 	}
 	return out, nil
 }
@@ -20861,6 +20871,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
+	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExpr(x.Else, ctx)
 		if err != nil {
@@ -20902,6 +20913,7 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
+	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExprAfterAggregate(x.Else, agg)
 		if err != nil {
@@ -21062,7 +21074,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(ctx.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -21084,10 +21096,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		// of by declaration order. M0097-enum-cmp.
 		switch x.Op {
 		case parser.OpContains, parser.OpContainedBy, parser.OpOverlap:
-			l, r = coerceDatetimeArrayOperands(l, r)
+			l, r = coerceArrayLiterals(l, r)
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			l, r = coerceTimestampOperands(l, r)
-			l, r = coerceDatetimeArrayOperands(l, r)
+			l, r = coerceComparisonOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
 			if strings.EqualFold(lt.Name, "name") && !strings.EqualFold(rt.Name, "name") && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
@@ -21125,8 +21136,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = moneyConcatOperand(l), moneyConcatOperand(r)
+			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
+		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
 		switch x.Op {
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
@@ -21289,7 +21301,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		typeName := strings.ToLower(x.Type.Name)
+		typeName := castTypeName(ctx.cat, x.Type)
 		typmod := encodeTypmod(typeName, x.Typmods)
 		// R34 / K45: a cast whose operand is an UNTYPED string literal is
 		// resolved to a typed literal here, not left as a runtime cast.
@@ -21358,7 +21370,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		lv, rv = coerceTimestampOperands(lv, rv)
+		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
+			return nil, err
+		}
+		lv, rv = coerceComparisonOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.ArraySubscriptExpr:
 		return subscriptExpr(x, ctx.cat, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) })

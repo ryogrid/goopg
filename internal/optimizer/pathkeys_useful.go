@@ -297,6 +297,7 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 		if ri == nil || !ri.isEquijoin || ri.subplanKey || ri.leftKey == nil || ri.rightKey == nil {
 			continue
 		}
+		left, right := ri.mergeKeys()
 		id := ri.ecID
 		if id == noEquivClass {
 			id = next
@@ -311,14 +312,14 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 						nulledIDs[k] = n
 					}
 					u.classMembers = append(u.classMembers,
-						u.newClassMember(ri.leftKey, ri.leftRelids, n), u.newClassMember(ri.rightKey, ri.rightRelids, n))
+						u.newClassMember(left, ri.leftRelids, n), u.newClassMember(right, ri.rightRelids, n))
 				}
 			}
 		}
-		classes[id] = append(classes[id], member{ri.leftKey, ri.leftRelids}, member{ri.rightKey, ri.rightRelids})
+		classes[id] = append(classes[id], member{left, ri.leftRelids}, member{right, ri.rightRelids})
 		if ri.ecID != noEquivClass {
 			u.ecMembers = append(u.ecMembers,
-				u.newClassMember(ri.leftKey, ri.leftRelids, id), u.newClassMember(ri.rightKey, ri.rightRelids, id))
+				u.newClassMember(left, ri.leftRelids, id), u.newClassMember(right, ri.rightRelids, id))
 		}
 	}
 	for _, ms := range classes {

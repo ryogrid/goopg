@@ -46,6 +46,7 @@ type TypeInfo struct {
 	Collation uint32
 	Subscript byte // 'a' array, 'r' raw array, 'o' other handler, '-' none
 	HasTypmod bool // typmodin
+	Shell     bool // not typisdefined
 }
 
 // ProcInfo is the part of a pg_proc row resolution reads.
@@ -333,7 +334,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
 		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-', Shell: r.Base != nil && !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
@@ -489,6 +490,12 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 	} else if b != nil {
 		oid = b.OID // an array type by its own name
 	} else {
+		if t.RowTypeOID != 0 { // a column has the OID of its table type
+			if isArray {
+				return t.RowTypeOID - 1
+			}
+			return t.RowTypeOID
+		}
 		return c.userType(name, isArray)
 	}
 	if isArray {
@@ -702,7 +709,7 @@ var pseudoTypes = map[string]uint32{
 	"anyelement": AnyElementOID, "anynonarray": AnyNonArrayOID, "anyenum": AnyEnumOID, "anyrange": AnyRangeOID,
 	"anymultirange": AnyMultirangeOID, "anycompatible": AnyCompatibleOID, "anycompatiblearray": AnyCompatibleArrayOID,
 	"anycompatiblenonarray": AnyCompatibleNonArrayOID, "anycompatiblerange": AnyCompatibleRangeOID,
-	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": 2281, "event_trigger": 3838,
+	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": InternalOID, "event_trigger": 3838,
 	"language_handler": 2280, "fdw_handler": 3115, "index_am_handler": 325, "table_am_handler": 269, "tsm_handler": 3310,
 }
 
@@ -1030,18 +1037,21 @@ func (c *Catalog) HasUserRoutine(schema, name string) bool {
 	return len(c.userRoutines(schema, name)) > 0
 }
 
+// StoredTypeOID is the type that a name of StoredTypeName means.
+func (c *Catalog) StoredTypeOID(name string) uint32 {
+	if t := c.TypeOID(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")}); t != 0 {
+		return t
+	}
+	return pseudoTypes[strings.ToLower(name)]
+}
+
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
 // certain.
 func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 	if a.OID == 0 || a.Variadic && len(a.ArgTypes) == 0 {
 		return nil
 	}
-	typ := func(name string) uint32 {
-		if t := c.TypeOID(catalog.Type{Name: name}); t != 0 {
-			return t
-		}
-		return pseudoTypes[strings.ToLower(name)]
-	}
+	typ := c.StoredTypeOID
 	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
 	for _, n := range a.ArgTypes {
 		t := typ(n)
@@ -1065,30 +1075,10 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 			return nil // the entry does not always say that it is an array
 		}
 	}
-	state := typ(a.SType)
-	if state == 0 {
+	if p.RetType = typ(a.ResultType); p.RetType == 0 {
 		return nil
 	}
-	if a.FinalFunc == "" {
-		p.RetType = state
-		return p
-	}
-	schema, name := "", a.FinalFunc
-	if i := strings.IndexByte(name, '.'); i >= 0 {
-		schema, name = name[:i], name[i+1:]
-	}
-	for _, cd := range c.functions(FuncName{Schema: schema, Name: name, NArgs: 1, Variadic: true}) {
-		if cd.NDefault != 0 || cd.Args[0] != state && !IsPolymorphic(cd.Args[0]) {
-			continue
-		}
-		if f := c.Proc(cd.OID); f != nil {
-			if p.RetType = f.RetType; IsPolymorphic(p.RetType) && !IsPolymorphic(state) {
-				p.RetType = c.EnforceGenericTypeConsistency([]uint32{state}, []uint32{cd.Args[0]}, p.RetType)
-			}
-			return p
-		}
-	}
-	return nil
+	return p
 }
 
 // IsDomain reports whether oid is a domain, and its base type.

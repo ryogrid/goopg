@@ -30,23 +30,38 @@ import (
 //
 // The differences are listed as those of TestPort_PostgresFdwUpstream.
 func TestPort_PostgresFdwSharding(t *testing.T) {
+	compareFdwSharding(t, "steps.sql", "", "GOOPG_FDW_SHARDING_OUT")
+}
+
+// TestPort_PostgresFdwShardingPlacement does the same with placement.sql: where
+// INSERT, COPY and UPDATE of the key put rows, in which batches, with which
+// triggers and errors, and partitions that come and go.
+func TestPort_PostgresFdwShardingPlacement(t *testing.T) {
+	compareFdwSharding(t, "placement.sql", "placement_", "GOOPG_FDW_PLACEMENT_OUT")
+}
+
+// compareFdwSharding runs a script of testdata/fdwsharding. The lists of
+// differences have names with prefix; out names the variable with a file for what
+// PostgreSQL answers.
+func compareFdwSharding(t *testing.T, script, prefix, out string) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
 	repo := repoRoot(t)
 	bin := postgresFdwBin(t, repo)
-	script, err := os.ReadFile("testdata/fdwsharding/steps.sql")
+	text, err := os.ReadFile("testdata/fdwsharding/" + script)
 	if err != nil {
 		t.Fatal(err)
 	}
-	steps := splitFdwScript(string(script))
+	steps := splitFdwScript(string(text))
 	t.Setenv("PGHOST", "127.0.0.1")
 	t.Setenv("PGUSER", "postgres")
 	pg := func(name string) string { return startUpstreamPG(t, bin, name) }
 	goopg := func() string { return startUpstreamGoopg(t, repo) }
 
 	want := runFdwSharding(t, bin, pg("coordinator"), pg("shards"), steps)
-	if f := os.Getenv("GOOPG_FDW_SHARDING_OUT"); f != "" { // what PostgreSQL answers
+	if f := os.Getenv(out); f != "" { // what PostgreSQL answers
 		var b strings.Builder
 		for i, st := range steps {
 			b.WriteString(st.sql + "\n" + want[i].reply + want[i].sent + "\n\n")
@@ -56,6 +71,7 @@ func TestPort_PostgresFdwSharding(t *testing.T) {
 		}
 	}
 	report := func(t *testing.T, file string, got []fdwShardAnswer, answersOnly bool) {
+		file = "testdata/fdwsharding/" + prefix + file
 		w, g := make([]string, len(steps)), make([]string, len(steps))
 		for i, st := range steps {
 			if answersOnly && strings.HasPrefix(st.sql, "EXPLAIN") {
@@ -69,13 +85,13 @@ func TestPort_PostgresFdwSharding(t *testing.T) {
 		compareFdwUpstream(t, file, steps, w, g)
 	}
 	t.Run("coordinator", func(t *testing.T) {
-		report(t, "testdata/fdwsharding/coordinator.diff", runFdwSharding(t, bin, goopg(), pg("shards"), steps), false)
+		report(t, "coordinator.diff", runFdwSharding(t, bin, goopg(), pg("shards"), steps), false)
 	})
 	t.Run("shards", func(t *testing.T) {
-		report(t, "testdata/fdwsharding/shards.diff", runFdwSharding(t, bin, pg("coordinator"), goopg(), steps), false)
+		report(t, "shards.diff", runFdwSharding(t, bin, pg("coordinator"), goopg(), steps), false)
 	})
 	t.Run("both", func(t *testing.T) {
-		report(t, "testdata/fdwsharding/both.diff", runFdwSharding(t, bin, goopg(), goopg(), steps), true)
+		report(t, "both.diff", runFdwSharding(t, bin, goopg(), goopg(), steps), true)
 	})
 }
 

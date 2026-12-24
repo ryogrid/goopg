@@ -24,6 +24,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -908,6 +909,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// DU-002 slice 373.
 	compositeOID := uint32(0)
 	compositeArrayOID := uint32(0)
+	var baseType *catalog.BaseType
 	if cat != nil && typOID == catalog.OIDText && enumOID == 0 && enumArrayOID == 0 {
 		var ct *catalog.CompositeType
 		if oid := col.Type.RowTypeOID; oid != 0 {
@@ -920,6 +922,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 				typOID = ct.OID
 				compositeOID = ct.OID
 			}
+			baseType = ct.Base
 		}
 	}
 	// A column whose declared type is a user-defined DOMAIN is stored with its
@@ -1048,6 +1051,15 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// COLLATE clause may set (DefineDomain domaincoll; heap.c copies
 		// typcollation into attcollation). M0110-0001e1.
 		attrs.TypCollation = domainCollation(colDomain, attrs)
+	case baseType != nil:
+		// The heap has the text of the value, whatever length the type declares.
+		attrs = userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x', TypCollation: baseType.Collation}
+		if baseType.Align == 'd' {
+			attrs.TypAlign = 'd'
+		}
+		if baseType.Len == -1 && compositeArrayOID == 0 {
+			attrs.TypStorage = baseType.Storage
+		}
 	case compositeOID != 0:
 		// A composite type is a varlena, double-aligned, extended-storage,
 		// non-collatable value (mirrors buildUserPGTypeRowForComposite). The
@@ -2929,46 +2941,18 @@ func pgAggregateColumnsPG18() []catalog.Column {
 	}
 }
 
-// aggregateTypeOID resolves a CREATE AGGREGATE BASETYPE/STYPE name to a
-// pg_type OID, handling the underscore-prefixed internal array spelling
-// (`_int8`) as well as the SQL `int8[]` spelling — both are accepted by the
-// grammar (see parseAggregateOptions). Falls back to catalog.TypeNameToOID's
-// scalar table for a plain type name. DU-002 slice 405.
-func AggregateTypeOID(name string) uint32 {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if base, ok := strings.CutPrefix(name, "_"); ok {
-		if arr := catalog.ArrayOIDForBase(catalog.TypeNameToOID(base)); arr != 0 {
-			return arr
-		}
-	}
-	if base, ok := strings.CutSuffix(name, "[]"); ok {
-		if arr := catalog.ArrayOIDForBase(catalog.TypeNameToOID(base)); arr != 0 {
-			return arr
-		}
-	}
-	return catalog.TypeNameToOID(name)
+// RoutineTypeOID is the type that the name of a type of a function or aggregate
+// means.
+func RoutineTypeOID(cat catalog.Catalog, name string) uint32 {
+	return parsefunc.NewCatalog(cat).StoredTypeOID(name)
 }
 
-// resolveAggFuncOIDAndRetType resolves a CREATE AGGREGATE function-name
-// reference (SFUNC/FINALFUNC/COMBINEFUNC) to a pg_proc OID and its declared
-// return type name: goopg's user-defined routine registry first, then the
-// curated builtin table (mirrors pg_cast.castfunc / pg_conversion.conproc's
-// FuncOID resolution, catalog.LookupBuiltinProc). Returns (0, "") when
-// unresolved -- the caller stores InvalidOid, which regprocout renders "-".
-// DU-002 slice 405.
-func ResolveAggFuncOIDAndRetType(cat catalog.Catalog, name string) (uint32, string) {
+// AggregateTypeOID is RoutineTypeOID, 0 without a type.
+func AggregateTypeOID(cat catalog.Catalog, name string) uint32 {
 	if name == "" {
-		return 0, ""
+		return 0
 	}
-	if rs := cat.Routines(); rs != nil {
-		if candidates := rs.LookupByName(parseRoutineName(name)); len(candidates) > 0 {
-			return candidates[0].OID, candidates[0].ReturnType.Name
-		}
-	}
-	if bp, ok := catalog.LookupBuiltinProc(name); ok {
-		return bp.OID, bp.RetType
-	}
-	return 0, ""
+	return RoutineTypeOID(cat, name)
 }
 
 // aggFinalModifyChar maps a parsed FINALFUNC_MODIFY token to the
@@ -2988,40 +2972,37 @@ func AggFinalModifyChar(s string) string {
 }
 
 // buildUserPGAggregateRow builds the pg_aggregate heap row for a CREATE
-// AGGREGATE. aggkind is always 'n' (normal) and the moving-aggregate
-// (MSFUNC/MINVFUNC/...) columns are always zero/default -- goopg parses but
-// discards those clauses (parseAggregateOptions). DU-002 slice 405.
+// AGGREGATE. DU-002 slice 405.
 func buildUserPGAggregateRow(ctx *Context, agg *catalog.UserAggregate) Row {
-	transFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.SFunc)
-	finalFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.FinalFunc)
-	combineFnOID, _ := ResolveAggFuncOIDAndRetType(ctx.Catalog, agg.CombineFunc)
-	initCond := NullDatum
-	if agg.InitCond != "" {
-		initCond = NewStringDatum(agg.InitCond)
+	text := func(s *string) Datum {
+		if s == nil {
+			return NullDatum
+		}
+		return NewStringDatum(*s)
 	}
 	return Row{
 		NewIntDatum(int64(agg.OID)),      // aggfnoid
-		NewStringDatum("n"),              // aggkind
-		NewIntDatum(0),                   // aggnumdirectargs
-		NewIntDatum(int64(transFnOID)),   // aggtransfn
-		NewIntDatum(int64(finalFnOID)),   // aggfinalfn
-		NewIntDatum(int64(combineFnOID)), // aggcombinefn
-		NewIntDatum(0),                   // aggserialfn
-		NewIntDatum(0),                   // aggdeserialfn
-		NewIntDatum(0),                   // aggmtransfn
-		NewIntDatum(0),                   // aggminvtransfn
-		NewIntDatum(0),                   // aggmfinalfn
-		NewBoolDatum(false),              // aggfinalextra
-		NewBoolDatum(false),              // aggmfinalextra
-		NewStringDatum(AggFinalModifyChar(agg.FinalFuncModify)), // aggfinalmodify
-		NewStringDatum("r"), // aggmfinalmodify (moving-aggregate not modeled)
-		NewIntDatum(0),      // aggsortop
-		NewIntDatum(int64(AggregateTypeOID(agg.SType))), // aggtranstype
-		NewIntDatum(0), // aggtransspace
-		NewIntDatum(0), // aggmtranstype
-		NewIntDatum(0), // aggmtransspace
-		initCond,       // agginitval
-		NullDatum,      // aggminitval
+		NewStringDatum(agg.KindChar()),   // aggkind
+		NewIntDatum(int64(agg.NumDirectArgs)), // aggnumdirectargs
+		NewIntDatum(int64(agg.SFuncOID)),        // aggtransfn
+		NewIntDatum(int64(agg.FinalFuncOID)),    // aggfinalfn
+		NewIntDatum(int64(agg.CombineFuncOID)),  // aggcombinefn
+		NewIntDatum(int64(agg.SerialFuncOID)),   // aggserialfn
+		NewIntDatum(int64(agg.DeserialFuncOID)), // aggdeserialfn
+		NewIntDatum(int64(agg.MSFuncOID)),       // aggmtransfn
+		NewIntDatum(int64(agg.MInvFuncOID)),     // aggminvtransfn
+		NewIntDatum(int64(agg.MFinalFuncOID)),   // aggmfinalfn
+		NewBoolDatum(agg.FinalFuncExtra),        // aggfinalextra
+		NewBoolDatum(agg.MFinalFuncExtra),       // aggmfinalextra
+		NewStringDatum(AggFinalModifyChar(agg.FinalFuncModify)),    // aggfinalmodify
+		NewStringDatum(AggFinalModifyChar(agg.MFinalFuncModify)),   // aggmfinalmodify
+		NewIntDatum(int64(agg.SortOp)),                             // aggsortop
+		NewIntDatum(int64(RoutineTypeOID(ctx.Catalog, agg.SType))), // aggtranstype
+		NewIntDatum(agg.SSpace),                                    // aggtransspace
+		NewIntDatum(int64(AggregateTypeOID(ctx.Catalog, agg.MSType))), // aggmtranstype
+		NewIntDatum(agg.MSSpace), // aggmtransspace
+		text(agg.InitCond),       // agginitval
+		text(agg.MInitCond),      // aggminitval
 	}
 }
 

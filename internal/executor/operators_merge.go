@@ -24,16 +24,13 @@ type mergeOp struct {
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
 	rowsAffected int64
-	done         bool
+	returned
 
 	updates []*updateOp // for the clauses with UPDATE
 	deletes *deleteOp
 
 	when             []optimizer.Expr // the conditions of the clauses
 	conds, returning memberExprs
-
-	retRows      []Row // collected RETURNING rows
-	retIdx       int   // next retRows index to yield
 }
 
 func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
@@ -131,8 +128,7 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 // Next fires the statement-level triggers around the single processing
@@ -141,9 +137,13 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 // STATEMENT in INSERT, UPDATE, DELETE order, AFTER STATEMENT in DELETE,
 // UPDATE, INSERT order.
 func (o *mergeOp) Next() (TupleSlot, error) {
+	return o.nextReturned(o.plan.ReturningSchema, o.mergeWithTriggers)
+}
+
+func (o *mergeOp) mergeWithTriggers() error {
 	tbl := o.plan.Target
-	if o.done || tbl == nil || len(tbl.Triggers) == 0 {
-		return o.next()
+	if tbl == nil || len(tbl.Triggers) == 0 {
+		return o.mergeRows()
 	}
 	var has [3]bool // insert, update, delete
 	for _, c := range o.plan.Clauses {
@@ -161,22 +161,21 @@ func (o *mergeOp) Next() (TupleSlot, error) {
 	for i, ev := range events {
 		if has[i] {
 			if err := fireBeforeStatementTriggers(o.ctx, tbl, ev, cols[i]); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
+	if err := o.mergeRows(); err != nil {
+		return err
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		if has[i] {
 			if qerr := queueAfterStatementTriggers(o.ctx, tbl, events[i], cols[i]); qerr != nil {
-				return nil, qerr
+				return qerr
 			}
 		}
 	}
-	return slot, err
+	return nil
 }
 
 // updateColumns is the union of the UPDATE actions' target columns (the
@@ -195,20 +194,9 @@ func (o *mergeOp) updateColumns() map[string]bool {
 	return o.updCols
 }
 
-func (o *mergeOp) next() (TupleSlot, error) {
-	// Yield pre-collected RETURNING rows on subsequent calls.
-	if o.done {
-		if o.retIdx < len(o.retRows) {
-			row := o.retRows[o.retIdx]
-			o.retIdx++
-			return SlotFromRow(o.plan.ReturningSchema, row), nil
-		}
-		return nil, EOF
-	}
-	o.done = true
-
+func (o *mergeOp) mergeRows() error {
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
+		return err
 	}
 
 	tbl := o.plan.Target
@@ -217,23 +205,14 @@ func (o *mergeOp) next() (TupleSlot, error) {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 			ee.Pos = o.plan.Pos()
 		}
-		return nil, err
+		return err
 	}
 
 	if err := o.ctx.acquireWriteLockTxn(rel); err != nil {
-		return nil, err
+		return err
 	}
 	defer o.ctx.ownCommand()()
-	if err := o.merge(); err != nil {
-		return nil, err
-	}
-	// Yield first RETURNING row (if any); subsequent rows via retIdx.
-	if len(o.plan.Returning) > 0 && len(o.retRows) > 0 {
-		row := o.retRows[0]
-		o.retIdx = 1
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return o.merge()
 }
 
 // mergeTargetCondition is what ON asks of a target row, unless rows that do not

@@ -242,7 +242,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// pg_depend must list the connecting database's own dependency
 			// rows, not always DefaultDBOid's — mirrors the pg_attrdef
 			// branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgDependRows())
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, append(ctx.PgDependRows(), typeDependRows(ctx)...))
 		} else if tbl.Name == "pg_inherits" && ctx != nil && ctx.PgInheritsRows != nil {
 			// pg_inherits must list the connecting database's own
 			// inheritance/partition parent-child rows, not always
@@ -736,7 +736,9 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 
 func (o *filterOp) Open(ctx *Context) error {
 	o.ctx, o.opened = ctx, true
-	o.batchEnabled = !o.noReadAhead && batchFilterEligible(o.pred)
+	// A row of a data-modifying WITH query is not made before it is asked for:
+	// triggers and the main query see what was changed so far.
+	o.batchEnabled = !o.noReadAhead && ctx.pendingDMLCTEs == nil && batchFilterEligible(o.pred)
 	o.batchRows = o.batchRows[:0]
 	o.batchLeft = o.batchLeft[:0]
 	o.batchRight = o.batchRight[:0]
@@ -1855,8 +1857,16 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 	// same image the scalar `<`/`=` twins see. A char(20) 'x' and a
 	// char(5) 'x' must sort equal — and contiguous — or sorted-path
 	// grouping, DISTINCT ON and merge joins can never meet.
-	if declaredBpcharTypmod(e) > 0 {
-		v = trimStringDatum(v)
+	if v.Kind == KindString {
+		if declaredBpcharTypmod(e) > 0 {
+			return trimStringDatum(v), nil
+		}
+		if _, using := e.(*optimizer.SortUsing); using {
+			return v, nil // its function takes the value
+		}
+		if t, ok := keyImageType(e, nil); ok {
+			v = keyImage(ctx, t, v)
+		}
 	}
 	return v, nil
 }

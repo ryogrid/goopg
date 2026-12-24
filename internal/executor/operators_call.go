@@ -303,6 +303,9 @@ func routineArgTypeName(t parser.ColumnType) string {
 	// format_type_be (postgres/src/backend/utils/adt/format_type.c:343) emits
 	// pg_type.typname verbatim through quote_identifier.
 	name := t.Name
+	if charTypeOID(t) == catalog.OIDBpChar || charTypeOID(t) == catalog.OIDArrayBpChar {
+		name = "bpchar" // not "char"
+	}
 	if t.IsArray {
 		name += "[]"
 	}

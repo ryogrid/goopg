@@ -275,6 +275,8 @@ func EstimateRows(n Node) int64 {
 		// (A recursive CTE plans as *RecursiveUnion + *WorkTableScan,
 		// neither of which recurses back here.)
 		return EstimateRows(x.Child)
+	case *MaterializedCTEScan:
+		return x.rows
 	case *CTEDMLPrefix:
 		return EstimateRows(x.Body)
 	case *Result:

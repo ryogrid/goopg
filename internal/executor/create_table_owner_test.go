@@ -231,10 +231,11 @@ func TestNewObjectsFollowSearchPath(t *testing.T) {
 			t.Errorf("type %s is in %q, want %q", name, got, want)
 		}
 	}
-	a, ok := im.LookupUserAggregateByName("ag")
-	if !ok {
+	aggs := im.UserAggregatesNamed(parser.ObjectName{Name: "ag"})
+	if len(aggs) != 1 {
 		t.Fatal("no aggregate ag")
 	}
+	a := aggs[0]
 	if got := im.SchemaNameForOID(a.NamespaceOID); got != "open" {
 		t.Errorf("aggregate ag is in %q, want open", got)
 	}

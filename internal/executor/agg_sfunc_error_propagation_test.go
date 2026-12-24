@@ -183,16 +183,9 @@ func TestRaisingSFuncInWindowFrameDoesNotAnswerSilently(t *testing.T) {
 	}
 }
 
-// TestMissingSFuncStillFallsThrough pins the half of executeAggFunc's
-// behaviour that must NOT change, and is the reason the fix needed a
-// decidability distinction rather than a blanket propagate.
-//
-// "No routine of that name exists" is not a failure: executeAggFunc doubles
-// as the lookup for the built-in transition functions it models inline, and an
-// aggregate declared with no FINALFUNC finishes on its state alone. Propagating
-// 42883 from those paths would have turned every such aggregate into an error.
-// errSFuncNotFound / sfuncRaised exist exactly to keep this query green.
-func TestMissingSFuncStillFallsThrough(t *testing.T) {
+// TestAggregateWithoutFinalFunc: an aggregate without FINALFUNC, and a built-in
+// one, finish on their state alone.
+func TestAggregateWithoutFinalFunc(t *testing.T) {
 	ctx, cleanup := newRaisingAggFixture(t)
 	defer cleanup()
 

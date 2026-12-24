@@ -59,7 +59,6 @@ func TestRecursiveUnionCapsRunawaySingleIteration(t *testing.T) {
 	ctx.CommandCounterIncrement()
 	ctx.CmdID = ctx.GetCurrentCommandId(true)
 	ctx.CTERowCache = nil
-	ctx.MaterializedCTEs = nil
 
 	stmts, err := parser.Parse(sql)
 	if err != nil {

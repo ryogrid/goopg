@@ -343,8 +343,8 @@ func isEquivalenceClause(c Expr) bool {
 		return false
 	}
 	lc, rc := isECConstant(b.Left), isECConstant(b.Right)
-	_, lcol := b.Left.(*ColumnRef)
-	_, rcol := b.Right.(*ColumnRef)
+	_, lcol := BelowComparedCast(b.Left).(*ColumnRef)
+	_, rcol := BelowComparedCast(b.Right).(*ColumnRef)
 	return (lcol && (rc || rcol)) || (rcol && lc)
 }
 
