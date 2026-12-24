@@ -814,10 +814,10 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// EXCLUSIVE so the whole equal-key group is skipped. (Tuple-format
 		// compositeUpperBound is a no-op; this matters for blob-format indexes.)
 		if len(o.plan.Index.Columns) > 1 {
-			if loBytes != nil && o.plan.LowOp == parser.OpGt {
+			if loBytes != nil && o.rangeLoExcl {
 				loBytes = o.ctx.compositeUpperBound(o.plan.Index, loBytes)
 			}
-			if hiBytes != nil && o.plan.HighOp != parser.OpLt {
+			if hiBytes != nil && !o.rangeHiExcl {
 				hiBytes = o.ctx.compositeUpperBound(o.plan.Index, hiBytes)
 			}
 		}
@@ -1007,7 +1007,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		if !pfound {
 			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name)}
 		}
-		pv, perr := evalExprSlot(pe, outerSlot, ctx)
+		pv, _, perr := ctx.evalProbeBound(pcol, parser.OpEq, pe, outerSlot)
 		if perr != nil {
 			return nil, perr
 		}
@@ -1021,6 +1021,15 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		ke    optimizer.Expr
 		parts []indexProbeKeyPart
 		key   []byte
+		// clamped: the element lies beyond the column's range, on the side
+		// where an inequality with it holds for every value.
+		clamped bool
+	}
+	elemOp := sp.op
+	switch elemOp {
+	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	default:
+		elemOp = parser.OpEq
 	}
 	elemExprs, err := ctx.saopArrayElems(*col, sp.elems, outerSlot)
 	if err != nil {
@@ -1028,7 +1037,11 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	}
 	elems := make([]saopElem, 0, len(elemExprs))
 	for _, ke := range elemExprs {
-		v, err := evalExprSlot(ke, outerSlot, ctx)
+		raw, err := evalExprSlot(ke, outerSlot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		v, _, err := ctx.probeBound(col, elemOp, raw, ke)
 		if err != nil {
 			return nil, err
 		}
@@ -1040,7 +1053,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		if encErr != nil {
 			return nil, encErr
 		}
-		elems = append(elems, saopElem{ke: ke, parts: parts, key: key})
+		elems = append(elems, saopElem{ke: ke, parts: parts, key: key, clamped: v.Kind == KindInt && v.Int != raw.Int})
 	}
 	if tree != nil && len(elems) > 1 {
 		sort.SliceStable(elems, func(i, j int) bool { return tree.CompareLowBound(elems[i].key, elems[j].key) < 0 })
@@ -1048,6 +1061,8 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		for _, e := range elems[1:] {
 			if tree.CompareLowBound(e.key, uniq[len(uniq)-1].key) != 0 {
 				uniq = append(uniq, e)
+			} else if e.clamped {
+				uniq[len(uniq)-1] = e
 			}
 		}
 		elems = uniq
@@ -1060,23 +1075,23 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "ScalarArrayOp column quals without an index tree to compare them"}
 		}
 		reversed := rangeColumnReversed(ctx, sp.index, np)
-		qualKey := func(e optimizer.Expr) ([]byte, bool, error) {
-			v, err := evalExprSlot(e, outerSlot, ctx)
+		qualKey := func(op parser.OpCode, e optimizer.Expr) ([]byte, parser.OpCode, bool, error) {
+			v, op, err := ctx.evalProbeBound(col, op, e, outerSlot)
 			if err != nil || v.IsNull() {
-				return nil, false, err
+				return nil, op, false, err
 			}
 			k, encErr := ctx.indexProbeKey(sp.index, append(append(make([]indexProbeKeyPart, 0, np+1), prefixParts...), indexProbeKeyPart{col: col, val: v, pos: e.Pos()}))
 			if encErr != nil {
-				return nil, false, encErr
+				return nil, op, false, encErr
 			}
-			return k, true, nil
+			return k, op, true, nil
 		}
 		for _, q := range sp.colQuals {
 			var keep []saopElem
 			if q.Array != nil {
 				var keys [][]byte
 				for _, ae := range q.Array {
-					k, ok, err := qualKey(ae)
+					k, _, ok, err := qualKey(parser.OpEq, ae)
 					if err != nil {
 						return nil, err
 					}
@@ -1093,7 +1108,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 					}
 				}
 			} else {
-				k, ok, err := qualKey(q.Key)
+				k, op, ok, err := qualKey(q.Op, q.Key)
 				if err != nil {
 					return nil, err
 				}
@@ -1107,7 +1122,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 						c = -c
 					}
 					var admit bool
-					switch q.Op {
+					switch op {
 					case parser.OpLt:
 						admit = c < 0
 					case parser.OpLe:
@@ -1778,6 +1793,9 @@ func (o *indexScanOp) lookupKeys() ([]byte, bool, error) {
 				Message: fmt.Sprintf("indexed column %q not found on table %q", colName, o.plan.Table.Name),
 			}
 		}
+		if v, err = o.ctx.probeValue(col, v, ke); err != nil || v.IsNull() {
+			return nil, false, err
+		}
 		parts = append(parts, indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
 	}
 	probe, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
@@ -1803,6 +1821,9 @@ func (o *indexScanOp) lookupKey() ([]byte, bool, error) {
 	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index.Columns[0], 0)
 	if !ok {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", o.plan.Index.Columns[0], o.plan.Table.Name)}
+	}
+	if v, err = o.ctx.probeValue(col, v, o.plan.Key); err != nil || v.IsNull() {
+		return nil, false, err
 	}
 	parts := []indexProbeKeyPart{{col: col, val: v, pos: o.plan.Key.Pos()}}
 	key, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
@@ -1878,7 +1899,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 				Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name),
 			}
 		}
-		v, evalErr := evalExprSlot(ke, outerSlot, ctx)
+		v, _, evalErr := ctx.evalProbeBound(pcol, parser.OpEq, ke, outerSlot)
 		if evalErr != nil {
 			return nil, nil, false, false, false, evalErr
 		}
@@ -1910,8 +1931,9 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 	// DESC in its byte order, so it never swaps.) Before this the DESC case
 	// used the ascending ends: `a > 97` on (a DESC) returned 2910 of 3000
 	// rows instead of 60, and BETWEEN returned none.
-	valueKey := func(e optimizer.Expr) ([]byte, bool, error) {
-		v, evalErr := evalExprSlot(e, outerSlot, ctx)
+	valueKey := func(e optimizer.Expr, op *parser.OpCode) ([]byte, bool, error) {
+		v, boundOp, evalErr := ctx.evalProbeBound(col, *op, e, outerSlot)
+		*op = boundOp
 		if evalErr != nil {
 			return nil, false, evalErr
 		}
@@ -1927,7 +1949,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 	}
 	var vLo, vHi []byte
 	if sp.low != nil {
-		k, present, kerr := valueKey(sp.low)
+		k, present, kerr := valueKey(sp.low, &sp.lowOp)
 		if kerr != nil {
 			return nil, nil, false, false, false, kerr
 		}
@@ -1937,7 +1959,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 		vLo = k
 	}
 	if sp.high != nil {
-		k, present, kerr := valueKey(sp.high)
+		k, present, kerr := valueKey(sp.high, &sp.highOp)
 		if kerr != nil {
 			return nil, nil, false, false, false, kerr
 		}

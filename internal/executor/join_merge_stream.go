@@ -85,12 +85,9 @@ type mergeSortedSource struct {
 	child    Operator
 	isLeft   bool
 	keyExprs []optimizer.Expr
-	// keyTrims[i] flags a bpchar-typed key expression on this side: the
-	// merge's equality (compareMergeKeys on the evaluated key datums)
-	// must see the same bcTruelen image the scalar `=` sees, or a
-	// char(10) = char(20) merge pair can never meet — the merge-join
-	// sibling of the hash buildKeyTrim/probeKeyTrim flags. M0146.
-	keyTrims []bool
+	// forms are those of the keys on this side: the merge must see the same
+	// value as the operator =. M0146.
+	forms    keyForms
 	nkeys    int
 
 	// Widths of the merged column space this side's key expressions are
@@ -146,20 +143,16 @@ func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedS
 	// never disagree.
 	o.ensureMergeExprs()
 	other := o.mergeSideKeyExprs(!isLeft)
-	keyTrims := make([]bool, len(keyExprs))
+	forms := make(keyForms, len(keyExprs))
 	for i, e := range keyExprs {
-		otherBP := int64(0)
-		if i < len(other) {
-			otherBP = declaredBpcharTypmod(other[i])
-		}
-		keyTrims[i] = declaredBpcharTypmod(e) > 0 || (isBareStringLit(e) && otherBP > 0)
+		forms[i] = exprKeyForm(e, exprAt(other, i))
 	}
 	s := &mergeSortedSource{
 		o:        o,
 		child:    child,
 		isLeft:   isLeft,
 		keyExprs: keyExprs,
-		keyTrims: keyTrims,
+		forms:    forms,
 		nkeys:    len(keyExprs),
 		rowSlot:  SlotFromRow(child.Schema(), nil),
 	}
@@ -301,9 +294,7 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 			// stays in the stream and sorts behind every real key.
 			return keys, true, nil
 		}
-		if i < len(s.keyTrims) && s.keyTrims[i] {
-			v = trimStringDatum(v)
-		}
+		v = s.forms.of(s.o.ctx, i, v)
 		keys[i] = v
 	}
 	return keys, false, nil

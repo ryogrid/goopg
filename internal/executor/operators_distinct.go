@@ -24,10 +24,9 @@ type distinctOp struct {
 	// dedup key — a unique ctid datum would otherwise make every row
 	// distinct. M0143-0009.
 	junkPos map[int]bool
-	// colTrims flags bpchar-typed columns: dedup keys and the output-order
-	// comparison run on the bcTruelen image so a char(20) 'x' and a
-	// char(5) 'x' are one row — hashbpchar/bpcharlt parity. M0146.
-	colTrims []bool
+	// forms are those of the columns in dedup keys and in the output-order
+	// comparison: a char(20) 'x' and a char(5) 'x' are one row. M0146.
+	forms keyForms
 	// colText flags character-string columns, whose output-order
 	// comparison is plain text whatever the values look like (M0146-0053).
 	colText []bool
@@ -47,7 +46,7 @@ func newDistinctOp(p *optimizer.Distinct, child Operator) *distinctOp {
 		}
 	}
 	return &distinctOp{plan: p, child: child, schema: p.Output(), junkPos: junk,
-		colTrims: bpcharSchemaTrims(p.Output()), colText: characterStringSchemaCols(p.Output())}
+		forms: schemaKeyForms(p.Output()), colText: characterStringSchemaCols(p.Output())}
 }
 
 func (o *distinctOp) Schema() optimizer.Schema { return o.schema }
@@ -96,7 +95,7 @@ func (o *distinctOp) Open(ctx *Context) error {
 		// The key is built in a reused buffer and looked up without
 		// allocating; only a row that starts a new key is cloned (the child
 		// slot is reused) and keeps a key string (M0122-0012 slice 70).
-		keyBuf = appendRowKeyTrimmed(keyBuf[:0], row, o.junkPos, o.colTrims)
+		keyBuf = appendRowKeyTrimmed(ctx, keyBuf[:0], row, o.junkPos, o.forms)
 		if _, dup := seen[string(keyBuf)]; dup {
 			continue
 		}
@@ -121,9 +120,7 @@ func (o *distinctOp) Open(ctx *Context) error {
 			if b.IsNull() {
 				return true
 			}
-			if col < len(o.colTrims) && o.colTrims[col] {
-				a, b = trimStringDatum(a), trimStringDatum(b)
-			}
+			a, b = o.forms.of(ctx, col, a), o.forms.of(ctx, col, b)
 			cmp, err := compareDatumPlain(a, b, 0, col < len(o.colText) && o.colText[col])
 			if err != nil || cmp == 0 {
 				continue
@@ -160,11 +157,9 @@ type distinctOnOp struct {
 	schema  optimizer.Schema
 	prevKey string
 	started bool
-	// keyTrims[i] marks a bpchar-typed DISTINCT-ON key column: its key
-	// image is the bcTruelen form so padding-width variants of one value
-	// stay one key. Contiguity under that image is guaranteed by the
-	// child's pre-sort, whose keys evalSortKeyValue already trims.
-	keyTrims []bool
+	// forms are those of the DISTINCT ON keys. Equal keys are adjacent
+	// because the child's sort uses the same (evalSortKeyValue).
+	forms keyForms
 	// seen is the hashed mode's key set (plan.Hashed: PG's UNIQUE_PATH_HASH
 	// for a unique-ified semijoin RHS, M0146-0005dk) — the input is
 	// unsorted, so a key is a duplicate when it was ever seen, not only
@@ -175,8 +170,7 @@ type distinctOnOp struct {
 }
 
 // appendDistinctOnKey appends row's DISTINCT ON key to buf: for each key
-// column, datumKey of its value — bpchar padding stripped where keyTrims says
-// so, as trimStringDatum does — then a NUL. These are the bytes Next built by
+// column, datumKey of its value — in the form that o.forms says — then a NUL. These are the bytes Next built by
 // concatenating one datumKey string per column for every input row; the
 // buffer is reused and compared or looked up without allocating, so only a
 // row that starts a new key allocates its string (M0122-0012 slice 60,
@@ -187,10 +181,8 @@ func (o *distinctOnOp) appendDistinctOnKey(buf []byte, row Row) []byte {
 			continue
 		}
 		v := row[idx]
-		if ki < len(o.keyTrims) && o.keyTrims[ki] && v.Kind == KindString {
-			// trimStringDatum's result (it acts on KindString only).
-			buf = append(buf, 's', ':')
-			buf = append(buf, bcTrimRight(v.StringValue())...)
+		if ki < len(o.forms) {
+			buf = appendDatumKey(buf, o.forms.of(o.ctx, ki, v))
 		} else {
 			buf = appendDatumKey(buf, v)
 		}
@@ -200,17 +192,16 @@ func (o *distinctOnOp) appendDistinctOnKey(buf []byte, row Row) []byte {
 }
 
 func newDistinctOnOp(p *optimizer.DistinctOn, child Operator) *distinctOnOp {
-	var trims []bool
-	cs := child.Schema()
-	for i, idx := range p.KeyCols {
-		if idx >= 0 && idx < len(cs) && bpcharCatalogType(cs[idx].Type) {
-			if trims == nil {
-				trims = make([]bool, len(p.KeyCols))
+	var forms keyForms
+	if all := schemaKeyForms(child.Schema()); all != nil {
+		forms = make(keyForms, len(p.KeyCols))
+		for i, idx := range p.KeyCols {
+			if idx >= 0 && idx < len(all) {
+				forms[i] = all[idx]
 			}
-			trims[i] = true
 		}
 	}
-	return &distinctOnOp{plan: p, child: child, schema: p.Output(), keyTrims: trims}
+	return &distinctOnOp{plan: p, child: child, schema: p.Output(), forms: forms}
 }
 
 func (o *distinctOnOp) Schema() optimizer.Schema { return o.schema }

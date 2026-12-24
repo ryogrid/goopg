@@ -476,20 +476,13 @@ func matchBitmapIndexQuals(
 			var local Expr
 			if t, isOuter := outerParamKeyType(val); isOuter {
 				ct := tbl.Columns[cr.Index].Type
-				if t.Name != ct.Name || t.IsArray != ct.IsArray {
+				if (t.Name != ct.Name || t.IsArray != ct.IsArray) && !crossTypeKey(ct, t) {
 					continue
 				}
 				// M0146-0012: that same-type probe is exact, so the conjunct
 				// is the heap scan's recheck rather than a Filter beside it
 				// (createBitmapHeapScanPlan).
 				local = conj
-			} else if _, isIntCast := integerCastLiteral(val); isIntCast && !restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
-				// M0148-0001c3a6 (i): an integer Const outside the column
-				// type's range cannot be encoded into the column's key (PG's
-				// cross-type compare finds no match); it stays a Filter.
-				continue
-			} else if comparesBpcharAsText(tbl.Columns[cr.Index].Type, val) {
-				continue
 			} else if restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
 				// M0148-0001c3a1: a literal key the btree encoder takes
 				// exactly (restrictionKeyUsable — the plain restriction
@@ -498,6 +491,10 @@ func matchBitmapIndexQuals(
 				// list as PG's bitmapqualorig has it (create_bitmap_scan_plan):
 				// `Recheck Cond: (stringu1 = 'TVAAAA'::name)`, not a Filter.
 				local = conj
+			} else if !isEnumColumn(cat, tbl.Columns[cr.Index]) {
+				// The operator is not one of the index: the conjunct stays a
+				// Filter. A literal for an enum column can be probed.
+				continue
 			}
 			// Found an equality conjunct matching this index column.
 			stats := columnStatsByName(tbl, colName)
@@ -967,6 +964,9 @@ func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
 func bitmapConstKey(e Expr) bool {
 	if isConstExpr(e) {
 		return true
+	}
+	if c, isCast := e.(*CastExpr); isCast && c.Compared {
+		return isConstExpr(c.Operand)
 	}
 	_, ok := integerCastLiteral(e)
 	return ok

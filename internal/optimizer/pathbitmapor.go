@@ -202,7 +202,7 @@ func orInequalitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, c
 		}
 		c, val, colOnRight, ok := normalizeColumnIndexKey(ab.Left, ab.Right)
 		if !ok || c.Index < 0 || c.Index >= len(tbl.Columns) || tbl.Columns[c.Index].Name != colName ||
-			!isConstExpr(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) {
+			!isConstExpr(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) || keyChangesOperator(tbl.Columns[c.Index], val) {
 			return nil, parser.OpUnknown, false
 		}
 		armOp := ab.Op
@@ -532,7 +532,7 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 					continue
 				}
 				_, isParam := e.(*ParamRef)
-				if !isConstExpr(e) && !isParam || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
+				if !isConstExpr(e) && !isParam || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 					usable = false
 					break
 				}

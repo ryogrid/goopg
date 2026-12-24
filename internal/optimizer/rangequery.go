@@ -104,6 +104,7 @@ func rangeBoundOf(e Expr) (key string, isLo bool, col *ColumnRef, ok bool) {
 // estimate a non-Const), PG collapses it to DEFAULT_RANGE_INEQ_SEL 0.005
 // where two separate factors gave 0.111 (M0146-0184).
 func normalizeColumnPseudoConstRange(l, r Expr) (*ColumnRef, bool, bool) {
+	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isRangePseudoConstant(r) {
 		return cr, false, true
 	}

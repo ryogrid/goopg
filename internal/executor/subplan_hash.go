@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -76,9 +77,10 @@ func hashedSubPlanEnabled() bool { return !hashedSubPlanForceLinear.Load() }
 //   - hashFamBytes / hashFamBool / hashFamTime: exact-value kinds whose
 //     datumKey is injective (Time uses the carrier; compareEq uses
 //     Time.Equal — same instant relation).
+//   - hashFamInterval: datumKey is the value that interval_cmp compares.
 //
 // Everything else (enum-vs-string label coercion, int-vs-string
-// coercion, toast pointers, intervals, floats-in-string, arena kinds)
+// coercion, toast pointers, floats-in-string, arena kinds)
 // returns hashFamNone and takes the linear path, where compareEq's
 // coercion rules apply unchanged. A cross-family operand/value mix
 // (e.g. `5 IN ('5', ...)` — compareEq coerces, datumKey does not) is
@@ -92,6 +94,7 @@ const (
 	hashFamBytes
 	hashFamBool
 	hashFamTime
+	hashFamInterval
 )
 
 func subPlanHashFamilyOf(d Datum) subPlanHashFamily {
@@ -112,6 +115,8 @@ func subPlanHashFamilyOf(d Datum) subPlanHashFamily {
 		return hashFamBool
 	case KindTime:
 		return hashFamTime
+	case KindInterval:
+		return hashFamInterval
 	}
 	return hashFamNone
 }
@@ -196,7 +201,7 @@ func subPlanHashSize(key string, h *subPlanHash) int64 {
 //
 // Precondition: operand is non-NULL (evalInExpr handles the NULL
 // operand before reaching the plain-equality branch).
-func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, ctx *Context) (Datum, bool) {
+func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catalog.Type, ctx *Context) (Datum, bool) {
 	if !hashedSubPlanEnabled() || ctx == nil || x.Plan == nil || !x.IsNonCorrelated || len(values) == 0 {
 		return Datum{}, false
 	}
@@ -237,6 +242,9 @@ func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, ctx *Co
 		if !subPlanResultCacheable(ctx, x, x.Plan, false) {
 			h = &subPlanHash{family: hashFamNone}
 		} else {
+			if operand.Kind == KindBytes {
+				values = keyImages(ctx, t, values)
+			}
 			h = buildSubPlanHash(values, inBP)
 		}
 		store.Put(key, h, subPlanHashSize(key, h))
@@ -288,11 +296,9 @@ type subPlanRowHash struct {
 	set   map[string]struct{}
 	fams  []subPlanHashFamily // per column, only over fully non-NULL rows
 	width int
-	// trims[i] marks a bpchar-typed inner column: its key image is the
-	// bcTruelen form, so a probe element declared bpchar (or a bare
-	// literal opposite it) is trimmed before hashing — the tuple twin of
-	// the single-column trimKeys path. nil when no column is bpchar.
-	trims    []bool
+	// forms are those of the inner columns in the key; a probe element has the
+	// same (trimKeys for a row).
+	forms    keyForms
 	unusable bool
 }
 
@@ -319,8 +325,8 @@ func rowTupleKey(elems []Datum) string {
 // pinned by the first fully non-NULL row that supplies it; a later
 // disagreement, or an unkeyable kind, makes the whole set unhashable — the
 // coercion rules compareEq applies across kinds stay on the linear path.
-func buildSubPlanRowHash(rows [][]Datum, width int, trims []bool) *subPlanRowHash {
-	h := &subPlanRowHash{set: make(map[string]struct{}, len(rows)), width: width, trims: trims}
+func buildSubPlanRowHash(ctx *Context, rows [][]Datum, width int, forms keyForms) *subPlanRowHash {
+	h := &subPlanRowHash{set: make(map[string]struct{}, len(rows)), width: width, forms: forms}
 	fams := make([]subPlanHashFamily, width)
 	init := false
 	for _, r := range rows {
@@ -345,13 +351,10 @@ func buildSubPlanRowHash(rows [][]Datum, width int, trims []bool) *subPlanRowHas
 			fams[i] = f
 		}
 		init = true
-		if trims != nil {
+		if forms != nil {
 			r2 := make([]Datum, len(r))
-			copy(r2, r)
-			for i := range r2 {
-				if i < len(trims) && trims[i] {
-					r2[i] = trimStringDatum(r2[i])
-				}
+			for i := range r {
+				r2[i] = forms.of(ctx, i, r[i])
 			}
 			r = r2
 		}
@@ -406,18 +409,11 @@ func materializeSubPlanRowHash(x *optimizer.InExpr, width int, ctx *Context) (*s
 		// next op.Next() overwrites).
 		rows = append(rows, append([]Datum(nil), r...))
 	}
-	var trims []bool
+	var forms keyForms
 	if out := x.Plan.Output(); len(out) == width {
-		for i, c := range out {
-			if bpcharCatalogType(c.Type) {
-				if trims == nil {
-					trims = make([]bool, width)
-				}
-				trims[i] = true
-			}
-		}
+		forms = schemaKeyForms(out)
 	}
-	return buildSubPlanRowHash(rows, width, trims), nil
+	return buildSubPlanRowHash(ctx, rows, width, forms), nil
 }
 
 // rowHashFor returns the built tuple hash, building and caching it on the
@@ -501,10 +497,11 @@ func evalRowHashProbe(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotVi
 		// implicit bpchar->text rtrim applies whatever the inner column
 		// type is), or when it is a bare literal opposite a bpchar inner
 		// column — the same two arms comparisonOperandsAsBpchar applies.
-		if declaredBpcharTypmod(rowOp.Elems[i]) > 0 ||
-			(i < len(h.trims) && h.trims[i] && isBareStringLit(rowOp.Elems[i])) {
-			elems[i] = trimStringDatum(elems[i])
+		f := exprKeyForm(rowOp.Elems[i], nil)
+		if isBareStringLit(rowOp.Elems[i]) && i < len(h.forms) {
+			f = h.forms[i]
 		}
+		elems[i] = f.of(ctx, elems[i])
 	}
 	if _, hit := h.set[rowTupleKey(elems)]; hit {
 		return NewBoolDatum(!x.Negated), nil, true

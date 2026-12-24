@@ -3639,7 +3639,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		if !ok {
 			return nil
 		}
-		return &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: ix.Key}
+		return optimizer.NewComparison(parser.OpEq, ref, ix.Key)
 
 	case len(ix.Keys) != 0:
 		var combined optimizer.Expr
@@ -3655,7 +3655,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if !ok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, ref, key)
 			if combined == nil {
 				combined = eq
 			} else {
@@ -3684,7 +3684,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if !pok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: pref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, pref, key)
 			if combined == nil {
 				combined = eq
 			} else {
@@ -3704,6 +3704,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			// M0148-0001c3a4 (a): `col op ANY (keys)`.
 			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp, Quantified: quantified}
 		}
+		in = optimizer.CoerceInList(in.(*optimizer.InExpr))
 		if combined == nil {
 			combined = in
 		} else {
@@ -3715,7 +3716,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if q.Array != nil {
 				qe = &optimizer.InExpr{Operand: ref, List: append([]optimizer.Expr(nil), q.Array...)}
 			} else {
-				qe = &optimizer.BinaryOp{Op: q.Op, Left: ref, Right: q.Key}
+				qe = optimizer.NewComparison(q.Op, ref, q.Key)
 			}
 			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
 		}
@@ -3730,14 +3731,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 				if ix.LowOp == parser.OpGt {
 					op = parser.OpGt
 				}
-				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: &optimizer.BinaryOp{Op: op, Left: ref2, Right: ix.LowKey}}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: optimizer.NewComparison(op, ref2, ix.LowKey)}
 			}
 			if ix.HighKey != nil {
 				op := parser.OpLe
 				if ix.HighOp == parser.OpLt {
 					op = parser.OpLt
 				}
-				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: &optimizer.BinaryOp{Op: op, Left: ref2, Right: ix.HighKey}}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: optimizer.NewComparison(op, ref2, ix.HighKey)}
 			}
 		}
 		return combined
@@ -3763,7 +3764,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if !ok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, ref, key)
 			if combined == nil {
 				combined = eq
 			} else {
@@ -3779,7 +3780,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if ix.LowOp == parser.OpGt {
 				op = parser.OpGt
 			}
-			low := &optimizer.BinaryOp{Op: op, Left: ref, Right: ix.LowKey}
+			low := optimizer.NewComparison(op, ref, ix.LowKey)
 			if combined == nil {
 				combined = low
 			} else {
@@ -3795,7 +3796,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if ix.HighOp == parser.OpLt {
 				op = parser.OpLt
 			}
-			high := &optimizer.BinaryOp{Op: op, Left: ref, Right: ix.HighKey}
+			high := optimizer.NewComparison(op, ref, ix.HighKey)
 			if combined == nil {
 				combined = high
 			} else {

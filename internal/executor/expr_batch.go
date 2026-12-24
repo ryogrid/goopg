@@ -117,7 +117,8 @@ func batchFilterEligible(e optimizer.Expr) bool {
 	switch b.Op {
 	case parser.OpEq, parser.OpLt, parser.OpGt, parser.OpLe, parser.OpGe, parser.OpNe:
 		return batchFilterOperandEligible(b.Left) && batchFilterOperandEligible(b.Right) &&
-			(batchFilterColumnOperand(b.Left) || batchFilterColumnOperand(b.Right))
+			(batchFilterColumnOperand(b.Left) || batchFilterColumnOperand(b.Right)) &&
+			!comparesByImage(nil, b.Left, b.Right)
 	}
 	return false
 }

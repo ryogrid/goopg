@@ -520,6 +520,9 @@ func castTypmod(typ uint32, m int64) int32 {
 }
 
 func (r *resolver) cast(x *optimizer.CastExpr) Node {
+	if x.Compared {
+		return r.expr(x.Operand) // the operator takes the type or casts it
+	}
 	name := x.TargetType
 	isArray := strings.HasSuffix(name, "[]")
 	elemName := strings.TrimSuffix(name, "[]")

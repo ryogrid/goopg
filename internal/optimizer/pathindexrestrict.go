@@ -216,6 +216,12 @@ func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 		if pos == 0 {
 			return nil, 0
 		}
+		rangeCol, _ := tableColumnByName(tbl, idx.Columns[pos])
+		for _, c := range rng {
+			if c.local == nil || keyChangesOperator(rangeCol, c.key) {
+				return nil, 0
+			}
+		}
 		for i := 0; i < pos; i++ {
 			if i < len(idx.ColDescending) && idx.ColDescending[i] {
 				return nil, 0
@@ -294,7 +300,8 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 		if cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != lead {
 			continue
 		}
-		if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
+		exact := restrictionKeyUsable(cat, tbl.Columns[cr.Index], val)
+		if !exact && !lossyRangeKey(tbl.Columns[cr.Index], val) {
 			continue
 		}
 		op := bin.Op
@@ -302,7 +309,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 			op = swapInequalityOp(op)
 		}
 		c := &indexPathClause{indexCol: pos, key: val, op: op}
-		if withLocal {
+		if withLocal && exact {
 			c.local = conj
 		}
 		switch op {
@@ -361,7 +368,7 @@ func clauseSource(c indexPathClause, conjuncts []Expr) Expr {
 		return c.local
 	}
 	for _, conj := range conjuncts {
-		if bin, ok := conj.(*BinaryOp); ok && c.key != nil && (bin.Left == c.key || bin.Right == c.key) {
+		if bin, ok := conj.(*BinaryOp); ok && c.key != nil && (isKeyOperand(bin.Left, c.key) || isKeyOperand(bin.Right, c.key)) {
 			return conj
 		}
 	}
@@ -440,7 +447,7 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 			if _, isNull := e.(*NullConst); isNull || SAOPArrayKey(list) {
 				continue
 			}
-			if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
+			if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 				usable = false
 				break
 			}
@@ -497,7 +504,7 @@ func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClaus
 		}
 		for _, conj := range conjuncts {
 			bin, ok := conj.(*BinaryOp)
-			if ok && (bin.Left == c.key || bin.Right == c.key) {
+			if ok && (isKeyOperand(bin.Left, c.key) || isKeyOperand(bin.Right, c.key)) {
 				quals = append(quals, conj)
 				break
 			}
@@ -618,8 +625,11 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// with no Var of the indexed relation and no volatile function. The
 	// executor encodes the bound value against the column type at run time,
 	// as it always did for the rule-based producer's $n keys (M0146-0060).
-	if _, isParam := val.(*ParamRef); isParam {
-		return true
+	if p, isParam := val.(*ParamRef); isParam {
+		return indexKeyTypeFits(col.Type, p.Type)
+	}
+	if lit, isTyped := val.(*TypedStringLit); isTyped && !indexKeyTypeFits(col.Type, catalog.Type{Name: lit.Type}) {
+		return false
 	}
 	// A constant cast — `'reg_idx'` resolved as `'reg_idx'::regclass` — is a
 	// Const after PG's eval_const_expressions, so it is an index qual there.
@@ -627,7 +637,7 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// already produce the column's own type, since the probe encodes the
 	// key's Datum against the column with no further coercion (M0146-0060).
 	if c, isCast := val.(*CastExpr); isCast {
-		if isConstantPlanExpr(c) && castTargetIsColumnType(c, col) {
+		if (isConstantPlanExpr(c) || c.Compared) && (castTargetIsColumnType(c, col) || crossTypeKey(col.Type, catalog.Type{Name: c.TargetType})) {
 			return true
 		}
 		// M0148-0001c3a6 (i): `int4col = 3::int8` meets integer_ops'
@@ -652,8 +662,9 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if t, isOuter := outerParamKeyType(val); isOuter {
 		// The probe encodes the key's runtime Datum against the column's
 		// btree byte key with no cast in between, so an outer key must carry
-		// the column's own type; a cross-type comparison stays a filter.
-		return t.Name == col.Type.Name && t.IsArray == col.Type.IsArray
+		// the column's own type or one that probeBound converts; another
+		// comparison stays a filter.
+		return t.Name == col.Type.Name && t.IsArray == col.Type.IsArray || crossTypeKey(col.Type, t)
 	}
 	if !isConstExpr(val) {
 		return false
@@ -674,14 +685,19 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if comparesBpcharAsText(col.Type, val) {
 		return false
 	}
-	if _, isStr := val.(*StringConst); isStr {
-		if im := inMemoryCat(cat); im != nil {
-			if _, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				return false
-			}
-		}
+	if _, isStr := val.(*StringConst); isStr && isEnumColumn(cat, col) {
+		return false
 	}
 	return true
+}
+
+func isEnumColumn(cat catalog.Catalog, col catalog.Column) bool {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return false
+	}
+	_, isEnum := im.LookupEnum(col.Type.Name)
+	return isEnum
 }
 
 // comparesBpcharAsText reports whether a comparison of a bpchar column with val
@@ -1127,11 +1143,11 @@ func indexUnboundKeysNotNull(tbl *catalog.Table, idx *catalog.Index, bound int) 
 // shared `normalizeColumnConst` keeps its literal-only contract: the
 // selectivity code reads MCVs and histograms through it.
 func normalizeColumnIndexKey(l, r Expr) (*ColumnRef, Expr, bool, bool) {
-	if cr, ok := l.(*ColumnRef); ok && isIndexKeyOperand(r) {
-		return cr, coercedLiteralKey(r), false, true
+	if cr, to, ok := comparedColumn(l); ok && isIndexKeyOperand(r) {
+		return cr, keyComparedAs(coercedLiteralKey(r), to), false, true
 	}
-	if cr, ok := r.(*ColumnRef); ok && isIndexKeyOperand(l) {
-		return cr, coercedLiteralKey(l), true, true
+	if cr, to, ok := comparedColumn(r); ok && isIndexKeyOperand(l) {
+		return cr, keyComparedAs(coercedLiteralKey(l), to), true, true
 	}
 	return nil, nil, false, false
 }
@@ -1145,7 +1161,7 @@ func normalizeColumnIndexKey(l, r Expr) (*ColumnRef, Expr, bool, bool) {
 // An explicit or non-literal cast is kept as is (M0146-0060).
 func coercedLiteralKey(e Expr) Expr {
 	c, ok := e.(*CastExpr)
-	if !ok || c.Explicit {
+	if !ok || c.Explicit || c.Compared {
 		return e
 	}
 	if _, isStr := c.Operand.(*StringConst); isStr {
@@ -1165,7 +1181,7 @@ func isIndexKeyOperand(e Expr) bool {
 	if _, isParam := e.(*ParamRef); isParam {
 		return true
 	}
-	if c, isCast := e.(*CastExpr); isCast && isConstantPlanExpr(c) {
+	if c, isCast := e.(*CastExpr); isCast && (isConstantPlanExpr(c) || c.Compared && isIndexKeyOperand(c.Operand)) {
 		return true
 	}
 	// `-3::int8` (M0148-0001c3a6 (i)): restrictionKeyUsable decides.
@@ -1464,7 +1480,7 @@ func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 			if _, isNull := v.(*NullConst); isNull {
 				continue
 			}
-			if !bitmapConstKey(v) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], v) {
+			if !bitmapConstKey(v) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], v) || keyChangesOperator(tbl.Columns[cr.Index], v) {
 				match = false
 				break
 			}

@@ -372,10 +372,10 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// a bare prefix. The lo side is symmetric: pad only when EXCLUSIVE so
 		// the whole equal-key group is skipped.
 		if len(o.plan.Index.Columns) > 1 {
-			if loBytes != nil && o.plan.LowOp == parser.OpGt {
+			if loBytes != nil && o.rangeLoExcl {
 				loBytes = o.ctx.compositeUpperBound(o.plan.Index, loBytes)
 			}
-			if hiBytes != nil && o.plan.HighOp != parser.OpLt {
+			if hiBytes != nil && !o.rangeHiExcl {
 				hiBytes = o.ctx.compositeUpperBound(o.plan.Index, hiBytes)
 			}
 		}
@@ -1254,6 +1254,9 @@ func (o *indexOnlyScanOp) lookupKeys() ([]byte, bool, error) {
 				Message: fmt.Sprintf("indexed column %q not found on table %q", colName, o.plan.Table.Name),
 			}
 		}
+		if v, err = o.ctx.probeValue(col, v, ke); err != nil || v.IsNull() {
+			return nil, false, err
+		}
 		parts = append(parts, indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
 	}
 	probe, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
@@ -1280,6 +1283,9 @@ func (o *indexOnlyScanOp) lookupKey() ([]byte, bool, error) {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: fmt.Sprintf("indexed column %q not found", o.plan.Index.Columns[0])}
 	}
+	if v, err = o.ctx.probeValue(col, v, o.plan.Key); err != nil || v.IsNull() {
+		return nil, false, err
+	}
 	parts := []indexProbeKeyPart{{col: col, val: v, pos: o.plan.Key.Pos()}}
 	k, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
 	if encErr != nil {
@@ -1305,8 +1311,10 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	// Value bounds → index-order bounds, as the index scan does
 	// (indexScanOp.lookupRangeBounds): a DESC column of a tuple-format index
 	// swaps the ends and their strictness.
-	valueKey := func(e optimizer.Expr) ([]byte, bool, error) {
-		v, evalE := evalExprSlot(e, o.outerSlot, o.ctx)
+	lowOp, highOp := o.plan.LowOp, o.plan.HighOp
+	valueKey := func(e optimizer.Expr, op *parser.OpCode) ([]byte, bool, error) {
+		v, boundOp, evalE := o.ctx.evalProbeBound(col, *op, e, o.outerSlot)
+		*op = boundOp
 		if evalE != nil {
 			return nil, false, evalE
 		}
@@ -1321,7 +1329,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	}
 	var vLo, vHi []byte
 	if o.plan.LowKey != nil {
-		k, present, kerr := valueKey(o.plan.LowKey)
+		k, present, kerr := valueKey(o.plan.LowKey, &lowOp)
 		if kerr != nil {
 			return nil, nil, false, kerr
 		}
@@ -1331,7 +1339,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 		vLo = k
 	}
 	if o.plan.HighKey != nil {
-		k, present, kerr := valueKey(o.plan.HighKey)
+		k, present, kerr := valueKey(o.plan.HighKey, &highOp)
 		if kerr != nil {
 			return nil, nil, false, kerr
 		}
@@ -1340,7 +1348,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 		}
 		vHi = k
 	}
-	loExcl, hiExcl := o.plan.LowOp == parser.OpGt, o.plan.HighOp == parser.OpLt
+	loExcl, hiExcl := lowOp == parser.OpGt, highOp == parser.OpLt
 	if rangeColumnReversed(o.ctx, o.plan.Index, 0) {
 		vLo, vHi = vHi, vLo
 		loExcl, hiExcl = hiExcl, loExcl
