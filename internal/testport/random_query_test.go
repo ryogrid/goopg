@@ -75,6 +75,9 @@ type queryMaker struct {
 	aliases int
 	with    []sqlRel
 	budget  int // of joins and subqueries
+	// target is the table that the statement changes. Nothing else in it reads the
+	// table: a remote query sees the rows that were changed before it.
+	target string
 }
 
 var baseRels = []sqlRel{
@@ -92,6 +95,8 @@ var baseViews = []sqlRel{
 	{"vd", []sqlColumn{{"k", sqlInt}, {"s", sqlText}}},
 	{"vn", []sqlColumn{{"id", sqlInt}, {"one", sqlInt}, {"s", sqlText}}},
 }
+
+var viewReads = map[string][]string{"va": {"a"}, "vj": {"a", "b"}, "vg": {"b"}, "vu": {"a", "c"}, "vd": {"d"}, "vn": {"b"}}
 
 // baseViewSQL has the definitions, made in the schema of each kind of tables.
 var baseViewSQL = []string{
@@ -397,6 +402,11 @@ func (q *queryMaker) item(outer *sqlScope, depth int, lateral bool) fromItem {
 		return of("lateral ("+sql+") "+name, cols)
 	}
 	kind := q.n(20)
+	readable := func(rels []sqlRel) []sqlRel {
+		return slices.DeleteFunc(slices.Clone(rels), func(r sqlRel) bool {
+			return q.target != "" && (r.alias == q.target || slices.Contains(viewReads[r.alias], q.target))
+		})
+	}
 	switch {
 	case kind < 11 || depth <= 0 || q.budget <= 0:
 	case kind < 16:
@@ -409,10 +419,12 @@ func (q *queryMaker) item(outer *sqlScope, depth int, lateral bool) fromItem {
 	case kind == 17:
 		return of("(values (1, 'a'), (2, null), (null, 'b')) "+name+"(k, s)", []sqlColumn{{"k", sqlInt}, {"s", sqlText}})
 	default:
-		v := baseViews[q.n(len(baseViews))]
+		views := readable(baseViews)
+		v := views[q.n(len(views))]
 		return of(v.alias+" "+name, v.cols)
 	}
-	r := baseRels[q.n(len(baseRels))]
+	rels := readable(baseRels)
+	r := rels[q.n(len(rels))]
 	return of(r.alias+" "+name, r.cols)
 }
 
@@ -554,6 +566,11 @@ func (q *queryMaker) selectList(outer *sqlScope, depth int, cols []sqlColumn, na
 func (q *queryMaker) statement() []string {
 	q.budget = 6
 	depth := 1 + q.n(3)
+	change := q.rare(18)
+	target := baseRels[q.n(3)]
+	if change {
+		q.target = target.alias
+	}
 	var with string
 	if q.rare(20) {
 		for i := range 1 + q.n(2) {
@@ -565,18 +582,18 @@ func (q *queryMaker) statement() []string {
 		}
 		with += " "
 	}
-	if !q.rare(18) {
+	if !change {
 		sql, _ := q.query(nil, depth, nil, true)
 		return []string{with + sql}
 	}
-	target := baseRels[q.n(3)]
 	name := q.alias()
 	s := &sqlScope{rels: []sqlRel{{name, target.cols}}, names: target.cols}
 	// Each row has at most one partner.
 	var source, match string
 	switch q.n(3) {
 	case 1:
-		other := baseRels[q.n(3)]
+		others := slices.DeleteFunc(slices.Clone(baseRels[:3]), func(r sqlRel) bool { return r.alias == target.alias })
+		other := others[q.n(len(others))]
 		o := q.alias()
 		source, match = other.alias+" "+o, name+".id = "+o+".id"
 		s.rels = append(s.rels, sqlRel{o, other.cols})
