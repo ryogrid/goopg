@@ -12,7 +12,7 @@
 +   Output: c1, c2, c3, c4, c5, c6, c7, c8
 +   ->  Incremental Sort
 +         Output: c1, c2, c3, c4, c5, c6, c7, c8
-+         Sort Key: t1.c3, t1.c1, (tableoid)
++         Sort Key: t1.c3, t1.c1, (t1.tableoid)
 +         Presorted Key: t1.c3, t1.c1
           ->  Foreign Scan on public.ft1 t1
 -               Output: c1, c2, c3, c4, c5, c6, c7, c8, tableoid
@@ -162,24 +162,6 @@
 +                     Relations: (public.ft1 t2) FULL JOIN (public.ft2 t3)
 +                     Remote SQL: SELECT r2."C 1", r3."C 1" FROM ("S 1"."T 1" r2 FULL JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1"))))
 +(14 rows)
-#### 366 names
-# EXPLAIN (VERBOSE, COSTS OFF)
-#   SELECT * FROM ft2 a, ft2 b
-#   WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);
-                                                  QUERY PLAN                                                  
- -------------------------------------------------------------------------------------------------------------
-  Nested Loop
-    Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
-    ->  Foreign Scan on public.ft2 a
-          Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8
-          Filter: (a.c8 = 'foo'::user_enum)
-          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c2 = 6))
-    ->  Foreign Scan on public.ft2 b
-          Output: b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
--         Filter: ((b.c7)::text = upper((a.c7)::text))
-+         Filter: (b.c7 = upper((a.c7)::text))
-          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
- (10 rows)
 #### 428 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES;
@@ -1229,20 +1211,6 @@
 +   Output: c1, c2, c3
     Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
  (3 rows)
-#### 817 names
-# explain (verbose, costs off)
-# select sum(t1.c1), count(t2.c1) from ft1 t1 inner join ft2 t2 on (t1.c1 = t2.c1) where ((t1.c1 * t2.c1)/(t1.c1 * t2.c1)) * random() <= 1;
-                                                          QUERY PLAN                                                         
- ----------------------------------------------------------------------------------------------------------------------------
-  Aggregate
-    Output: sum(t1.c1), count(t2.c1)
-    ->  Foreign Scan
-          Output: t1.c1, t2.c1
--         Filter: (((((t1.c1 * t2.c1) / (t1.c1 * t2.c1)))::double precision * random()) <= '1'::double precision)
-+         Filter: ((((t1.c1 * t2.c1) / (t1.c1 * t2.c1)) * random()) <= '1'::double precision)
-          Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
-          Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
- (7 rows)
 #### 827 output
 # explain (verbose, costs off)
 # select count(x.a), sum(x.a) from (select c2 a, sum(c1) b from ft1 group by c2, sqrt(c1) order by 1, 2) x;
@@ -1331,9 +1299,8 @@
     Output: count(*)
     ->  Foreign Scan
 -         Output: ft1.c5, NULL::bigint, (sqrt((ft1.c2)::double precision))
--         Filter: (((((avg(ft1.c1)) / (avg(ft1.c1))))::double precision * random()) <= '1'::double precision)
 +         Output: ft1.c5, (count(ft1.c1)), (sqrt(ft1.c2))
-+         Filter: ((((avg(ft1.c1)) / (avg(ft1.c1))) * random()) <= '1'::double precision)
+          Filter: (((((avg(ft1.c1)) / (avg(ft1.c1))))::double precision * random()) <= '1'::double precision)
           Relations: Aggregate on (public.ft1)
 -         Remote SQL: SELECT c5, NULL::bigint, sqrt(c2), avg("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 HAVING ((avg("C 1") < 500::numeric))
 +         Remote SQL: SELECT c5, count("C 1"), sqrt(c2), avg("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 HAVING ((avg("C 1") < 500::numeric))
@@ -1640,89 +1607,49 @@
 +         Output: c1, c2
           Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
  (6 rows)
-#### 1014 opclass,output
+#### 1014 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
--                                            QUERY PLAN                                            
----------------------------------------------------------------------------------------------------
-- GroupAggregate
+                                             QUERY PLAN                                            
+ --------------------------------------------------------------------------------------------------
+  GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
--   ->  Sort
++   Output: array_agg
+    ->  Sort
 -         Output: c1, c2
--         Sort Key: ft2.c1 USING <^
--         ->  Foreign Scan on public.ft2
--               Output: c1, c2
--               Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
--(8 rows)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 2: select array_agg(c1 order by c1 using operator(public.<^)) f...
-+                                              ^
-#### 1018 opclass,output
-# explain (verbose, costs off)
-# select * from ft2 order by c1 using operator(public.<^);
--                                  QUERY PLAN                                   
---------------------------------------------------------------------------------
-- Sort
--   Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Sort Key: ft2.c1 USING <^
--   ->  Foreign Scan on public.ft2
--         Output: c1, c2, c3, c4, c5, c6, c7, c8
--         Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
--(6 rows)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 2: select * from ft2 order by c1 using operator(public.<^);
-+                                            ^
-#### 1035 opclass,output
++         Output: c1
+          Sort Key: ft2.c1 USING <^
+          ->  Foreign Scan on public.ft2
+                Output: c1, c2
+                Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
+ (8 rows)
+#### 1035 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
--                                                                           QUERY PLAN                                                                           
------------------------------------------------------------------------------------------------------------------------------------------------------------------
-- Foreign Scan
+                                                                            QUERY PLAN                                                                           
+ ----------------------------------------------------------------------------------------------------------------------------------------------------------------
+  Foreign Scan
 -   Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)), c2
--   Relations: Aggregate on (public.ft2)
--   Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
--(4 rows)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 2: select array_agg(c1 order by c1 using operator(public.<^)) f...
-+                                              ^
-#### 1037 opclass
-# select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
--           array_agg            
----------------------------------
-- {6,16,26,36,46,56,66,76,86,96}
--(1 row)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 1: select array_agg(c1 order by c1 using operator(public.<^)) f...
-+                                              ^
-#### 1041 opclass,output
-# explain (verbose, costs off)
-# select * from ft2 order by c1 using operator(public.<^);
--                                                         QUERY PLAN                                                          
-------------------------------------------------------------------------------------------------------------------------------
-- Foreign Scan on public.ft2
--   Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST
--(3 rows)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 2: select * from ft2 order by c1 using operator(public.<^);
-+                                            ^
-#### 1054 opclass,output
++   Output: array_agg
+    Relations: Aggregate on (public.ft2)
+    Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
+ (4 rows)
+#### 1054 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
--                                            QUERY PLAN                                            
----------------------------------------------------------------------------------------------------
-- GroupAggregate
+                                             QUERY PLAN                                            
+ --------------------------------------------------------------------------------------------------
+  GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
--   ->  Sort
++   Output: array_agg
+    ->  Sort
 -         Output: c1, c2
--         Sort Key: ft2.c1 USING <^
--         ->  Foreign Scan on public.ft2
--               Output: c1, c2
--               Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
--(8 rows)
-+ERROR:  sorting by the operator class of operator <^ is not supported
-+LINE 2: select array_agg(c1 order by c1 using operator(public.<^)) f...
-+                                              ^
++         Output: c1
+          Sort Key: ft2.c1 USING <^
+          ->  Foreign Scan on public.ft2
+                Output: c1, c2
+                Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
+ (8 rows)
 #### 1067 output,names
 # explain (verbose, costs off)
 # select count(t1.c3) from ft2 t1 left join ft2 t2 on (t1.c1 = random() * t2.c2);
@@ -1734,9 +1661,8 @@
     Output: count(t1.c3)
     ->  Nested Loop Left Join
 -         Output: t1.c3
--         Join Filter: ((t1.c1)::double precision = (random() * (t2.c2)::double precision))
 +         Output: t1.c1, t1.c2, t1.c3, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8
-+         Join Filter: (t1.c1 = (random() * t2.c2))
+          Join Filter: ((t1.c1)::double precision = (random() * (t2.c2)::double precision))
           ->  Foreign Scan on public.ft2 t1
 -               Output: t1.c3, t1.c1
 +               Output: t1.c1, t1.c3
@@ -2171,19 +2097,6 @@
 -         Output: NULL::integer, 1001, 101, 'foo'::text, NULL::timestamp with time zone, NULL::timestamp without time zone, NULL::character varying(10), 'ft1       '::character(10), NULL::user_enum
 +         Output: c1, c2, c3, c7
  (5 rows)
-#### 1235 names
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT * FROM ft1 t1 WHERE t1.tableoid = 'pg_class'::regclass LIMIT 1;
-                                   QUERY PLAN                                   
- -------------------------------------------------------------------------------
-  Limit
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
-    ->  Foreign Scan on public.ft1 t1
-          Output: c1, c2, c3, c4, c5, c6, c7, c8
--         Filter: (t1.tableoid = '1259'::oid)
-+         Filter: (tableoid = 'pg_class')
-          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
- (6 rows)
 #### 1238 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT tableoid::regclass, * FROM ft1 t1 LIMIT 1;
@@ -2215,26 +2128,6 @@
           Output: f.f1, f.f2, f.f3
           Remote SQL: SELECT f1, f2, f3 FROM public.loct3 WHERE ((f3 = $1::character varying(10)))
  (8 rows)
-#### 1348 names
-# explain (verbose, costs off) select * from ft3 where f1 = 'foo' COLLATE "C";
-                     QUERY PLAN                     
- ---------------------------------------------------
-  Foreign Scan on public.ft3
-    Output: f1, f2, f3
--   Filter: (ft3.f1 = 'foo'::text COLLATE "C")
-+   Filter: (ft3.f1 = ('foo')::text)
-    Remote SQL: SELECT f1, f2, f3 FROM public.loct3
- (4 rows)
-#### 1350 names
-# explain (verbose, costs off) select * from ft3 where f2 = 'foo' COLLATE "C";
-                     QUERY PLAN                     
- ---------------------------------------------------
-  Foreign Scan on public.ft3
-    Output: f1, f2, f3
--   Filter: (ft3.f2 = 'foo'::text COLLATE "C")
-+   Filter: (ft3.f2 = ('foo')::text)
-    Remote SQL: SELECT f1, f2, f3 FROM public.loct3
- (4 rows)
 #### 1351 output
 # explain (verbose, costs off) select * from ft3 f, loct3 l
 #   where f.f3 = l.f3 COLLATE "POSIX" and l.f1 = 'foo';
@@ -4328,26 +4221,26 @@
 # SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER;
 -                           QUERY PLAN                           
 -----------------------------------------------------------------
-+                                 QUERY PLAN                                  
-+-----------------------------------------------------------------------------
++                                  QUERY PLAN                                   
++-------------------------------------------------------------------------------
   Append
     ->  Result
 -         Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
-+         Output: async_pt_1.a, async_pt_1.b, async_pt_1.c, async_pt.tableoid
++         Output: async_pt_1.a, async_pt_1.b, async_pt_1.c, async_pt_1.tableoid
           One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Foreign Scan on public.async_p1 async_pt_1
                 Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
                 Remote SQL: SELECT a, b, c FROM public.base_tbl1
     ->  Result
 -         Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
-+         Output: async_pt_2.a, async_pt_2.b, async_pt_2.c, async_pt.tableoid
++         Output: async_pt_2.a, async_pt_2.b, async_pt_2.c, async_pt_2.tableoid
           One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Foreign Scan on public.async_p2 async_pt_2
                 Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
                 Remote SQL: SELECT a, b, c FROM public.base_tbl2
     ->  Result
 -         Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
-+         Output: async_pt_3.a, async_pt_3.b, async_pt_3.c, async_pt.tableoid
++         Output: async_pt_3.a, async_pt_3.b, async_pt_3.c, async_pt_3.tableoid
           One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Seq Scan on public.async_p3 async_pt_3
                 Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
@@ -4550,16 +4443,3 @@
 +                 Output: foreign_tbl_2.b
 +                 Remote SQL: SELECT b FROM public.base_tbl
  (11 rows)
-#### 4276 activity
-# SELECT count(*) FROM remote_application_name
-#   WHERE application_name =
-#     substring('fdw_' || current_setting('cluster_name') ||
-#       to_hex(trunc(EXTRACT(EPOCH FROM (SELECT backend_start FROM
-#       pg_stat_get_activity(pg_backend_pid()))))::integer) || '.' ||
-#       to_hex(pg_backend_pid())
-#       for current_setting('max_identifier_length')::int);
--ERROR:  relation "public.my_application_name" does not exist
--CONTEXT:  remote SQL command: SELECT application_name FROM public.my_application_name
-+ERROR:  column "backend_start" does not exist
-+LINE 4:       to_hex(trunc(EXTRACT(EPOCH FROM (SELECT backend_start ...
-+                                                      ^

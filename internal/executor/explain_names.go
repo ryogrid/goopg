@@ -313,7 +313,7 @@ func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName stri
 	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
-			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
+			if rel := nm.bySource[rtid]; rel != "" && (nm.cols[rtid][colName] || colName == "tableoid") {
 				return rtid, true
 			}
 		}

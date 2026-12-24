@@ -73,3 +73,10 @@ insert into public.t values ('zz');
 ERROR:  invalid input value for enum public.ue: "zz"
 LINE 1: insert into public.t values ('zz');
                                      ^
+begin; declare x cursor for select * from public.t where c like 'foo'; end;
+BEGIN
+ERROR:  operator does not exist: public.ue ~~ unknown
+LINE 1: ...clare x cursor for select * from public.t where c like 'foo'...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ROLLBACK

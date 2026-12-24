@@ -63,6 +63,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{Name: "int4"}, true
 		}
 		return catalog.Type{Name: "int8"}, true
+	case *TableOidExpr:
+		return catalog.Type{Name: "oid"}, true
 	case *NumericConst:
 		return catalog.Type{Name: "numeric"}, true
 	case *StringConst:

@@ -2025,6 +2025,10 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 		}
 		return parseSearchPathSchemas(sp)
 	})
+	wrapped.OperatorSchemas = func() []string {
+		sp, ok := getSetting("search_path")
+		return operatorSchemas(sp, ok)
+	}
 	// Seed the connection's real database oid so LookupTable/LookupIndex key
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.

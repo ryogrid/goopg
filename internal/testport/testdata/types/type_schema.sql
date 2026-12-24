@@ -15,3 +15,4 @@ select -c from public.t;
 select * from public.t3 where c = 1;
 select 'zz'::public.ue;
 insert into public.t values ('zz');
+begin; declare x cursor for select * from public.t where c like 'foo'; end;
