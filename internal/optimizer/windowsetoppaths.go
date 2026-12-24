@@ -124,7 +124,11 @@ func createWindowPaths(u *upperRels, windows []*WindowAgg, input Node, ps Planne
 	narrowWindowRelWidth(winRel, top, relKeep)
 
 	seed := seedPathForNode(winRel, input)
+	if sr := searchedRelOf(input); sr != nil && sr.CheapestTotal != nil {
+		seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+	}
 	addWindowPaths(winRel, seed, windows, input, cp, chainKeep)
+	addSortedInputWindowPaths(winRel, windows, input, cp, chainKeep)
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer
 	// files partial paths on the WINDOW rel), wired so a future one does
 	// not repeat 0006b's "producer with no reader" trap.
@@ -143,6 +147,35 @@ func createWindowPaths(u *upperRels, windows []*WindowAgg, input Node, ps Planne
 			Message: "createWindowPaths: PathWindow built no window node"}
 	}
 	return win, nil
+}
+
+// addSortedInputWindowPaths starts the window chain from the paths of the search
+// that deliver the order of the first window, or a part of it: the other paths
+// of create_window_paths' loop over input_rel->pathlist. A Merge Append over
+// scans that are sorted remotely comes from here.
+func addSortedInputWindowPaths(winRel *RelOptInfo, windows []*WindowAgg, input Node, cp costParams, chainKeep [][]int) {
+	sr := searchedRelOf(input)
+	required := pathkeysForSortKeys(windowSortKeys(windows[0]))
+	if sr == nil || len(required) == 0 {
+		return
+	}
+	for i, keys := range validatedSearchCandidateKeys(sr.Pathlist, input.Output()) {
+		cand := sr.Pathlist[i]
+		if cand == sr.CheapestTotal {
+			continue
+		}
+		if _, common := pathkeysCountContainedIn(keys, required); common == 0 {
+			continue
+		}
+		node := searchedCandidateInput(input, cand)
+		if node == nil {
+			continue
+		}
+		seed := newPrebuiltPath(winRel, node)
+		seed.Rows, seed.Cost = cand.Rows, cand.Cost
+		seed.DisabledNodes, seed.disabledBelow = cand.DisabledNodes, true
+		addWindowPaths(winRel, seed, windows, node, cp, chainKeep)
+	}
 }
 
 // sizeWindowRelFromNode sizes the WINDOW rel from the chain's TOP node (the

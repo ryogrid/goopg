@@ -779,6 +779,46 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, split)),
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
+		if !presorted {
+			return
+		}
+		// The other paths of the input that deliver the order or a part of it
+		// (make_ordered_path): a Merge Append over remote sorts is one.
+		sr := searchedJoinInputRelOf(child)
+		if sr == nil {
+			return
+		}
+		wantKeys := pathkeysForSortKeys(presortedKeys)
+		for i, candKeys := range validatedSearchCandidateKeys(sr.Pathlist, child.Output()) {
+			cand := sr.Pathlist[i]
+			contained, nCommon := sr.usefulKeys.countContainedIn(candKeys, wantKeys)
+			if cand == sr.CheapestTotal || nCommon == 0 || !contained && !cp.enableIncrementalSort {
+				continue
+			}
+			cNode := searchedCandidateInput(child, cand)
+			if cNode == nil {
+				continue
+			}
+			in := newPrebuiltPath(grouped, cNode)
+			in.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
+			in.Rows, in.Cost, in.Pathkeys = inputRows, cand.Cost, candKeys
+			// The seed does not count its disabled nodes: only what is more counts.
+			in.DisabledNodes = cand.DisabledNodes
+			if sr.CheapestTotal != nil {
+				in.DisabledNodes -= sr.CheapestTotal.DisabledNodes
+			}
+			if !contained {
+				in = incrementalSortPathOver(grouped, in, child, wantKeys, nCommon, cp, -1)
+			}
+			candSpec := *aggNode
+			addAggPath(grouped, &Path{
+				Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &candSpec,
+				Rel: grouped, Rows: 1,
+				Cost: costAggNode(cp, &candSpec, AggStrategyHashed, inputRows, in.Cost.Startup, in.Cost.Total,
+					0, 1, inWidth, aggClauseCosts(cp, &candSpec, split)),
+				Pathkeys: in.Pathkeys, Children: []*Path{in},
+			}, groupAggSearchProducer)
+		}
 		return
 	}
 
