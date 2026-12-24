@@ -548,57 +548,57 @@
 +        ->  Append
 +              ->  Foreign Scan on public.notes_1
 +                    Output: notes_1.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +              ->  Foreign Scan on public.notes_2
 +                    Output: notes_2.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +              ->  Foreign Scan on public.notes_3
 +                    Output: notes_3.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +        ->  Hash
 +              Output: orders.oid
 +              ->  Append
 +                    ->  Foreign Scan on public.orders_1
 +                          Output: orders_1.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +                    ->  Foreign Scan on public.orders_2
 +                          Output: orders_2.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +                    ->  Foreign Scan on public.orders_3
 +                          Output: orders_3.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 #### 169 partitionwise
 # SELECT count(*) FROM (SELECT * FROM notes WHERE oid < 100) n FULL JOIN (SELECT * FROM orders WHERE cust = 10) o ON n.oid = o.oid;
  19
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s6(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s9(c1) ON (((s6.c1 = s9.c1))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s1 < bind: 
 +s1 < FETCH 100 FROM c4
 +s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s7(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s10(c1) ON (((s7.c1 = s10.c1))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s2 < bind: 
 +s2 < FETCH 100 FROM c5
 +s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s8(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s11(c1) ON (((s8.c1 = s11.c1))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s3 < bind: 
 +s3 < FETCH 100 FROM c6
 +s3 < CLOSE c6
@@ -965,7 +965,7 @@
 -        Output: ev_2.v, ev2_2.w
 -        Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
++        Hash Cond: (((ev2_2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
                      Output: ev2_2.w, ev2_2.tenant, ev2_2.day
@@ -987,7 +987,7 @@
 -        Output: ev_5.v, ev2_5.w
 -        Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
++        Hash Cond: (((ev2_5.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
                      Output: ev2_5.w, ev2_5.tenant, ev2_5.day
@@ -1009,7 +1009,7 @@
 -        Output: ev_8.v, ev2_8.w
 -        Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
++        Hash Cond: (((ev2_8.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
                      Output: ev2_8.w, ev2_8.tenant, ev2_8.day
@@ -2244,57 +2244,57 @@
 +        ->  Append
 +              ->  Foreign Scan on public.notes_1
 +                    Output: notes_1.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +              ->  Foreign Scan on public.notes_2
 +                    Output: notes_2.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +              ->  Foreign Scan on public.notes_3
 +                    Output: notes_3.oid
-+                    Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                    Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +        ->  Hash
 +              Output: orders.oid
 +              ->  Append
 +                    ->  Foreign Scan on public.orders_1
 +                          Output: orders_1.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +                    ->  Foreign Scan on public.orders_2
 +                          Output: orders_2.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +                    ->  Foreign Scan on public.orders_3
 +                          Output: orders_3.oid
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                          Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 #### 277 partitionwise
 # SELECT count(*) FROM (SELECT * FROM notes WHERE oid < 100) n FULL JOIN (SELECT * FROM orders WHERE cust = 10) o ON n.oid = o.oid;
  19
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s6(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s9(c1) ON (((s6.c1 = s9.c1))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s1 < bind: 
 +s1 < FETCH 100 FROM c4
 +s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s7(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s10(c1) ON (((s7.c1 = s10.c1))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s2 < bind: 
 +s2 < FETCH 100 FROM c5
 +s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT NULL FROM ((SELECT oid FROM public.notes WHERE ((oid < 100))) s8(c1) FULL JOIN (SELECT oid FROM public.orders WHERE ((cust = 10))) s11(c1) ON (((s8.c1 = s11.c1))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, note FROM public.notes WHERE ((oid < 100))
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.notes WHERE ((oid < 100))
 +s3 < bind: 
 +s3 < FETCH 100 FROM c6
 +s3 < CLOSE c6
@@ -2575,7 +2575,7 @@
 -        Output: ev_2.v, ev2_2.w
 -        Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
++        Hash Cond: (((ev2_2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
                      Output: ev2_2.w, ev2_2.tenant, ev2_2.day
@@ -2597,7 +2597,7 @@
 -        Output: ev_5.v, ev2_5.w
 -        Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
++        Hash Cond: (((ev2_5.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
                      Output: ev2_5.w, ev2_5.tenant, ev2_5.day
@@ -2619,7 +2619,7 @@
 -        Output: ev_8.v, ev2_8.w
 -        Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
 +        Output: ev.v, ev2.w
-+        Hash Cond: (((ev2.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
++        Hash Cond: (((ev2_8.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
                      Output: ev2_8.w, ev2_8.tenant, ev2_8.day
@@ -3625,25 +3625,25 @@
 +        ->  Append
 +              ->  Foreign Scan on public.orders_1
 +                    Output: orders_1.oid
-+                    Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                    Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +              ->  Foreign Scan on public.orders_2
 +                    Output: orders_2.oid
-+                    Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                    Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +              ->  Foreign Scan on public.orders_3
 +                    Output: orders_3.oid
-+                    Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 10))
++                    Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 10))
 +        ->  Hash
 +              Output: notes.oid
 +              ->  Append
 +                    ->  Foreign Scan on public.notes_1
 +                          Output: notes_1.oid
-+                          Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                          Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +                    ->  Foreign Scan on public.notes_2
 +                          Output: notes_2.oid
-+                          Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                          Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
 +                    ->  Foreign Scan on public.notes_3
 +                          Output: notes_3.oid
-+                          Remote SQL: SELECT oid, note FROM public.notes WHERE ((oid < 100))
++                          Remote SQL: SELECT oid FROM public.notes WHERE ((oid < 100))
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
