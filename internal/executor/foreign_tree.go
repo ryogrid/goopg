@@ -117,6 +117,11 @@ func (t *foreignTree) change(ctx *Context, target *catalog.Table, local func(m *
 	if err := t.child.Open(ctx); err != nil {
 		return err
 	}
+	for _, op := range t.all {
+		if err := op.begin(); err != nil {
+			return err
+		}
+	}
 	for {
 		t.row = nil
 		row, err := t.next(ctx)
@@ -243,17 +248,21 @@ func (t *foreignTree) recheck(ctx *Context, ptr storage.ItemPointer) (ok bool, e
 	return ok, err
 }
 
-func (t *foreignTree) changeForeign(op *foreignChangeOp) error {
-	if op.state == nil {
-		routine, err := foreignModifyRoutine(op.target)
-		if err != nil {
-			return err
-		}
-		op.input = newForeignRowInput(op.ctx, op.target.Table.Columns)
-		if op.state, err = routine.BeginForeignModify(op.ctx, op.target); err != nil {
-			return err
-		}
+// begin prepares changes row by row.
+func (o *foreignChangeOp) begin() error {
+	if o.target.Direct {
+		return nil
 	}
+	routine, err := foreignModifyRoutine(o.target)
+	if err != nil {
+		return err
+	}
+	o.input = newForeignRowInput(o.ctx, o.target.Table.Columns)
+	o.state, err = routine.BeginForeignModify(o.ctx, o.target)
+	return err
+}
+
+func (t *foreignTree) changeForeign(op *foreignChangeOp) error {
 	var old Row
 	if d := t.junk(t.plan.RowAt); !d.IsNull() {
 		var err error

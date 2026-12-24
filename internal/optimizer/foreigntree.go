@@ -130,20 +130,15 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, Node, *foreignChange, error) {
 	tree := &ModifyTree{root: in.tbl, op: op, TableoidColumn: -1, oldRow: op == ForeignUpdate}
 	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
-	// The members are looked for before the plan is made: an error of one that
-	// cannot be changed comes also if no row of it is.
-	targets := map[uint32]*ForeignTarget{}
+	members := map[uint32]*catalog.Table{}
 	for _, m := range modifyTreeOf(cat, in.tbl, in.only) {
 		if m.ForeignServerName == "" {
 			continue
 		}
-		t, err := newForeignTarget(cat, readThrough(in.tbl, m), true, op)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		t.Root, t.Captured = in.tbl, capturesRows(in.tbl, op.event(), true)
-		targets[m.OID] = t
-		tree.oldRow = tree.oldRow || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete")
+		m = readThrough(in.tbl, m)
+		members[m.OID] = m
+		t := withPartitionTriggers(cat, m)
+		tree.oldRow = tree.oldRow || HasRowTrigger(t, catalog.TriggerBefore, "delete") || HasRowTrigger(t, catalog.TriggerAfter, "delete")
 	}
 	root := &ForeignTarget{Op: op, Table: in.tbl, OldRow: -1, tree: tree}
 	node, ch, err := planForeignChange(root, in, cat, ps, scope)
@@ -165,11 +160,16 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 	for _, leaf := range treeLeaves(child, tree.Ctid) {
 		m := ModifyMember{Table: ScanTable(leaf), Scan: leaf}
 		if fs, ok := leaf.(*ForeignScan); ok {
-			m.Table = fs.Table
-			if m.Foreign = targets[fs.Table.OID]; m.Foreign == nil {
+			tbl := members[fs.Table.OID]
+			if tbl == nil {
 				return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: fmt.Sprintf("foreign table \"%s\" is not a target", fs.Table.Name)}
 			}
-			m.Table = m.Foreign.Table
+			t, err := newForeignTarget(cat, tbl, true, op)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			t.Root, t.Captured = in.tbl, capturesRows(in.tbl, op.event(), true)
+			m.Table, m.Foreign = t.Table, t
 			if err := m.Foreign.setMember(root, ch.checkQual, fs); err != nil {
 				return nil, nil, nil, err
 			}
@@ -199,6 +199,9 @@ func (t *ModifyTree) bind(ch *foreignChange, from Node, ctx *resolveContext, all
 		if need == nil {
 			if need = statementNeed(&s, ctx); all {
 				need.all, need.wholeRow = true, true
+			}
+			if ch.proxy != nil {
+				need.renameColumns(ch, scan, t.root.Columns)
 			}
 		}
 		scan.ownNeed = need
@@ -273,6 +276,7 @@ func treeLeaves(n Node, ctid string) []Node {
 // setMember gives t, whose scan is scan, what the statement on root does with it.
 func (t *ForeignTarget) setMember(root *ForeignTarget, check Expr, scan *ForeignScan) error {
 	t.RTIndex, t.Alias = scan.RTIndex, scan.Alias
+	t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet = root.tree.CheckRole, root.tree.CheckRoleSet
 	cols := MemberColumns(root.Table, t.Table)
 	at := func(i int) int { // -1 if t does not have the column
 		if i < len(cols) {
@@ -487,7 +491,7 @@ func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Tab
 // RetargetTableOid returns exprs with to as the tableoid of a row from
 // partition or child to of from, the target of the statement. Other relations
 // of the statement keep theirs.
-func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
+func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
@@ -502,7 +506,11 @@ func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 		}
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
-				return &TableOidExpr{pos: t.pos, TableOID: to, SourceTableIdx: t.SourceTableIdx}
+				c := *t
+				if c.TableOID = to; t.Old {
+					c.TableOID = oldTo
+				}
+				return &c
 			}
 			return n
 		}}); ok {

@@ -286,7 +286,7 @@ func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes [
 		m.quals, m.own, m.joint = quals, own, joint
 		if m.tbl != target {
 			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
-				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID, m.tbl.OID)
 			}
 		}
 	}
@@ -358,7 +358,7 @@ func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []o
 	}
 	own, ok := (*e)[tbl.OID]
 	if !ok {
-		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID, tbl.OID)
 		if *e == nil {
 			*e = memberExprs{}
 		}
@@ -707,6 +707,8 @@ func (o *updateOp) checkMoveReferences(m *dmlMember) error {
 // moveRow inserts the row that was deleted from m into the partition dst.
 func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPointer, oldRow, row, joined Row) error {
 	ctx := o.ctx
+	o.retOldFrom = m.tbl
+	defer func() { o.retOldFrom = nil }()
 	oldParent, err := m.detoasted(ctx, oldRow)
 	if err != nil {
 		return err
@@ -727,7 +729,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if dst.ForeignServerName != "" {
 		// The router counts the row, if a trigger did not drop it, and has it for
 		// RETURNING.
-		return o.route.insert(dst, row, o.storedForeign(dst, oldParent, o.tree.in(dst, joined)))
+		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, oldParent, o.tree.in(dst, joined)))
 	}
 	if tableHasTrigger(dst, "before", "insert", true) {
 		ret, ok, err := fireTriggers(ctx, dst, "before", "insert", nil, row)

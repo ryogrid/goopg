@@ -279,8 +279,8 @@ func (o *mergeOp) merge() error {
 			m.inView = []optimizer.Expr{o.plan.TargetQual}
 		}
 		if m.tbl != tbl {
-			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID)
-			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID)
+			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID, m.tbl.OID)
+			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID, m.tbl.OID)
 		}
 	}
 

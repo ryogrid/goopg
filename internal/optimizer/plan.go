@@ -117,6 +117,8 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
+	// Old says that it is old.tableoid, that of a row's partition before it moved.
+	Old bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -1413,6 +1415,10 @@ type Memoize struct {
 	KeyExprs   []Expr
 	SingleRow  bool
 	EstEntries int64
+	// Binary asks for keys that are the same and not only equal, because the child
+	// may tell equal values apart. Only a Memoize below a lateral join has it, whose
+	// keys are OuterColumnRefs of level 1.
+	Binary bool
 }
 
 func (n *Memoize) Pos() int       { return n.pos }

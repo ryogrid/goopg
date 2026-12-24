@@ -2529,6 +2529,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// never reads its nullable side; PG plans that side as a dummy rel
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
+	memoizeLaterals(node, cat, plannerSet.costParams())
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
@@ -21329,7 +21330,7 @@ func resolveTableoidForBinding(b rangeBinding, level, pos int) Expr {
 	if b.singleLeafOID != 0 {
 		return &TableOidExpr{pos: pos, TableOID: b.singleLeafOID, SourceTableIdx: b.sourceIdx}
 	}
-	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx}
+	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx, Old: b.mergeRowKind == 1}
 }
 
 // errorMissingRTEPlan is the planner-side twin of the analyzer's

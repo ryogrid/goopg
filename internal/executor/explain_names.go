@@ -311,6 +311,15 @@ func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName stri
 	if nm == nil {
 		return 0, false
 	}
+	if src == 0 {
+		// see columnIn
+		switch at.(type) {
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+			if rtid, _ := explainNodeRTID(at); nm.bySource[rtid] != "" && nm.cols[rtid][colName] {
+				return rtid, true
+			}
+		}
+	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {

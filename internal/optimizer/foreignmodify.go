@@ -368,7 +368,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	}
 	b := &ctx.bindings[0]
 	if ch.proxy != nil {
-		b.table = ch.proxy
+		b.table, b.base = ch.proxy, t.Table
 		b.alias = ch.alias
 		b.star, b.viewCols = ch.star, ch.viewCols
 	}

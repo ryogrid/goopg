@@ -120,8 +120,7 @@ The target's joins stay local in these cases (`joinsOfTargetOK`):
 
 - The target would be on the nullable side of an outer join. Upstream cannot get there either, as the target is only inner-joined.
 - Semi joins (`EXISTS`, `IN`). Upstream does not send them in UPDATE and DELETE either.
-- The target is a member of a partitioned or inherited target. Upstream joins the append of the members, which is never sent. Here each member has a join of its
-  own, and one that also changed the rows would let the joins of the other members see the change.
+- The target is a member of a partitioned or inherited target. The append of the members is joined, as upstream (§6).
 
 `ctid` and `tableoid` of the target in RETURNING are those of the row. Upstream returns an invalid `ctid` and `tableoid` 0 from a direct modify of a join.
 
@@ -134,19 +133,19 @@ sends all partitions' rows. Partition bound, NOT NULL and CHECK are the server's
 MERGE, a trigger with transition tables on the parent, a BEFORE ROW trigger of the parent that changes the partition (goopg does not check the last one for tables with local
 partitions only).
 
-**UPDATE and DELETE** (`foreigntree.go`, `foreign_tree.go`). `Update.Tree`/`Delete.Tree` lists the members of the target in the order of PostgreSQL's append, and `Members` has a
-plan per foreign member, made like that of a statement on this table, with direct modification where it is possible. Local members are changed by the existing loops.
-PostgreSQL has one loop over an append of all members. goopg reads the foreign members first, then the local ones, and changes them in the order of the members, so
-RETURNING, row counts and the remote commands come in PostgreSQL's order. The differences:
+**UPDATE and DELETE** (`foreigntree.go`, `foreign_tree.go`). A target with foreign members is planned once, like a foreign target (§5): the internal SELECT reads the tree under
+`FOR UPDATE`, so its Append takes part in the join search, other tables are read once, and conditions are sent to the members and exclude partitions as in a SELECT.
+`Update.Tree`/`Delete.Tree` (`ModifyTree`) has the members that are left (`List`) and says where a plan row has the new values, the columns for RETURNING, `tableoid`, `ctid` and the
+old row of a foreign member. There is no `LockRows` in the plan; it is kept in the tree (`Locked`), because EvalPlanQual and EXPLAIN need what it knows of the row marks.
 
-- the scans of the foreign members are opened before the first change, and BEFORE ROW triggers of local members (which run while the rows are read) come before the changes
-  of a foreign member that is ahead of them;
-- the tables of FROM/USING are read once per foreign member and once for the local ones, so a volatile function there may give them different rows;
-- `WHERE CURRENT OF` is refused before a scan starts, and children are not excluded by their CHECK constraints.
+One loop (`foreignTree.change`) reads the plan and gives each row to its member by `tableoid`: a local member is changed by the row functions of the loops for local tables, a foreign one by
+`foreignChangeOp`. Row counts, RETURNING, triggers and remote commands so come in PostgreSQL's order. A foreign member whose rows need nothing else is changed directly, member by member: its scan in
+the Append runs the statement at its first row. A row of a local member that was changed meanwhile is computed again with the newest version (§7); one that was moved to another partition is an error 40001.
+
+Trees without a foreign member still have the loops of their own (P16-11). `WHERE CURRENT OF` is refused before a scan starts, and children are not excluded by their CHECK constraints.
 
 **Which partitions are members** matters, because moving a row into a foreign partition that the statement also changes is an error (`cannot route tuples into foreign table to be
-updated`, `postgresBeginForeignInsert` :2162). Partitions are left out for conditions that compare an integer or text key of LIST and RANGE partitions with constants or, when the
-statement starts, parameters. PostgreSQL knows more cases; in those goopg raises the error where PostgreSQL does not. A foreign row never moves: the server's CHECK decides.
+updated`, `postgresBeginForeignInsert` :2162). A partition that was excluded when the statement was planned is no member. A foreign row never moves: the server's CHECK decides.
 
 **Virtual generated columns** (`foreignvirtual.go`) are never the server's value. PostgreSQL replaces them by their expression before planning; goopg stores those of its own
 tables, so it does this for foreign tables only. The wrapper fetches the columns the expression reads, `foreignScanOp` (or, for RETURNING, the modification) computes the

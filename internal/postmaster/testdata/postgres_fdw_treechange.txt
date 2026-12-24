@@ -1,0 +1,982 @@
+# setup
+CREATE TABLE p (id int, k int, v text, n numeric) PARTITION BY RANGE (k)
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+CREATE FOREIGN TABLE f2 (v text, id int, k int, n numeric) SERVER s1 OPTIONS (schema_name 'r')
+ALTER TABLE p ATTACH PARTITION f2 FOR VALUES FROM (10) TO (20)
+CREATE TABLE p3 (n numeric, k int, junk int, v text, id int)
+ALTER TABLE p3 DROP COLUMN junk
+ALTER TABLE p ATTACH PARTITION p3 FOR VALUES FROM (20) TO (30)
+CREATE FOREIGN TABLE f4 PARTITION OF p FOR VALUES FROM (30) TO (40) SERVER s1 OPTIONS (schema_name 'r')
+INSERT INTO p SELECT g, g % 40, 'v' || g, g * 1.5 FROM generate_series(0, 79) g WHERE g % 40 < 10 OR g % 40 BETWEEN 20 AND 29
+CREATE TABLE d (k int, w text)
+INSERT INTO d SELECT g, 'w' || g FROM generate_series(0, 50, 5) g
+ANALYZE p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.f2'::pg_catalog.regclass) / 8192
+  s1: SELECT pg_catalog.pg_relation_size('r.f4'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.f2'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.f4'::pg_catalog.regclass
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.f2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.f2'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.f4'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.f4'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c1
+  s1: COMMIT TRANSACTION
+ANALYZE d
+CREATE VIEW state AS SELECT tableoid::regclass::text t, count(*), sum(id) sid, sum(k) sk, sum(n) sn, md5(string_agg(id || '/' || k || '/' || v || '/' || n, ',' ORDER BY id)) FROM p GROUP BY 1
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|1c44651d1b82d2dd8c23fcb1f18c1423
+  = f4|20|1090|690|1635.0|49512e3684ed663b6187290507918e05
+  = p1|20|490|90|735.0|2c4342b9b503b8911c5e5e4ac8bd3180
+  = p3|20|890|490|1335.0|1fa8bd359c96026bbbd9ab002c122aa6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+  s1: COMMIT TRANSACTION
+# plans
+\plan UPDATE p SET v = v || 'x' WHERE id < 20
+  = Update on public.p
+  =   Update on public.p1 p_1
+  =   Foreign Update on public.f2 p_2
+  =   Update on public.p3 p_3
+  =   Foreign Update on public.f4 p_4
+  =   ->  Append
+  =         ->  Seq Scan on public.p1 p_1
+  =               Filter: (p_1.id < 20)
+  =         ->  Foreign Update on public.f2 p_2
+  =               Remote SQL: UPDATE r.f2 SET v = (v || 'x') WHERE ((id < 20))
+  =         ->  Seq Scan on public.p3 p_3
+  =               Filter: (p_3.id < 20)
+  =         ->  Foreign Update on public.f4 p_4
+  =               Remote SQL: UPDATE r.f4 SET v = (v || 'x') WHERE ((id < 20))
+\plan UPDATE p SET n = random()
+  = Update on public.p
+  =   Update on public.p1 p_1
+  =   Foreign Update on public.f2 p_2
+  =     Remote SQL: UPDATE r.f2 SET n = $2 WHERE ctid = $1
+  =   Update on public.p3 p_3
+  =   Foreign Update on public.f4 p_4
+  =     Remote SQL: UPDATE r.f4 SET n = $2 WHERE ctid = $1
+  =   ->  Append
+  =         ->  Seq Scan on public.p1 p_1
+  =         ->  Foreign Scan on public.f2 p_2
+  =               Remote SQL: SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  =         ->  Seq Scan on public.p3 p_3
+  =         ->  Foreign Scan on public.f4 p_4
+  =               Remote SQL: SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+\plan DELETE FROM p WHERE k = 15
+  = Delete on public.p
+  =   Foreign Delete on public.f2 p_1
+  =   ->  Foreign Delete on public.f2 p_1
+  =         Remote SQL: DELETE FROM r.f2 WHERE ((k = 15))
+\plan DELETE FROM p WHERE k = 35 AND id > random()
+  = Delete on public.p
+  =   Foreign Delete on public.f4 p_1
+  =     Remote SQL: DELETE FROM r.f4 WHERE ctid = $1
+  =   ->  Foreign Scan on public.f4 p_1
+  =         Filter: ((p_1.id)::double precision > random())
+  =         Remote SQL: SELECT id, ctid FROM r.f4 WHERE ((k = 35)) FOR UPDATE
+\plan UPDATE p SET v = d.w FROM d WHERE d.k = p.k
+  = Update on public.p
+  =   Update on public.p1 p_1
+  =   Foreign Update on public.f2 p_2
+  =     Remote SQL: UPDATE r.f2 SET v = $2 WHERE ctid = $1
+  =   Update on public.p3 p_3
+  =   Foreign Update on public.f4 p_4
+  =     Remote SQL: UPDATE r.f4 SET v = $2 WHERE ctid = $1
+  =   ->  Hash Join
+  =         Hash Cond: (p.k = d.k)
+  =         ->  Append
+  =               ->  Seq Scan on public.p1 p_1
+  =               ->  Foreign Scan on public.f2 p_2
+  =                     Remote SQL: SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  =               ->  Seq Scan on public.p3 p_3
+  =               ->  Foreign Scan on public.f4 p_4
+  =                     Remote SQL: SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+  =         ->  Hash
+  =               ->  Seq Scan on public.d
+\plan UPDATE p SET v = d.w FROM d WHERE d.k = p.k AND d.k = 25
+  = Update on public.p
+  =   Update on public.p3 p_1
+  =   ->  Nested Loop
+  =         ->  Seq Scan on public.d
+  =               Filter: (d.k = 25)
+  =         ->  Seq Scan on public.p3 p_1
+  =               Filter: (p_1.k = 25)
+\plan DELETE FROM p USING d WHERE d.k = p.k AND d.w <> 'w5'
+  = Delete on public.p
+  =   Delete on public.p1 p_1
+  =   Foreign Delete on public.f2 p_2
+  =     Remote SQL: DELETE FROM r.f2 WHERE ctid = $1
+  =   Delete on public.p3 p_3
+  =   Foreign Delete on public.f4 p_4
+  =     Remote SQL: DELETE FROM r.f4 WHERE ctid = $1
+  =   ->  Hash Join
+  =         Hash Cond: (p.k = d.k)
+  =         ->  Append
+  =               ->  Seq Scan on public.p1 p_1
+  =               ->  Foreign Scan on public.f2 p_2
+  =                     Remote SQL: SELECT k, ctid FROM r.f2 FOR UPDATE
+  =               ->  Seq Scan on public.p3 p_3
+  =               ->  Foreign Scan on public.f4 p_4
+  =                     Remote SQL: SELECT k, ctid FROM r.f4 FOR UPDATE
+  =         ->  Hash
+  =               ->  Seq Scan on public.d
+  =                     Filter: (d.w <> 'w5'::text)
+\plan DELETE FROM p USING p q WHERE q.k = p.k AND q.id < 5
+  = Delete on public.p
+  =   Delete on public.p1 p_1
+  =   Foreign Delete on public.f2 p_2
+  =     Remote SQL: DELETE FROM r.f2 WHERE ctid = $1
+  =   Delete on public.p3 p_3
+  =   Foreign Delete on public.f4 p_4
+  =     Remote SQL: DELETE FROM r.f4 WHERE ctid = $1
+  =   ->  Hash Join
+  =         Hash Cond: (p.k = q.k)
+  =         ->  Append
+  =               ->  Seq Scan on public.p1 p_1
+  =               ->  Foreign Scan on public.f2 p_2
+  =                     Remote SQL: SELECT k, ctid FROM r.f2 FOR UPDATE
+  =               ->  Seq Scan on public.p3 p_3
+  =               ->  Foreign Scan on public.f4 p_4
+  =                     Remote SQL: SELECT k, ctid FROM r.f4 FOR UPDATE
+  =         ->  Hash
+  =               ->  Append
+  =                     ->  Seq Scan on public.p1 q_1
+  =                           Filter: (q_1.id < 5)
+  =                     ->  Foreign Scan on public.f2 q_2
+  =                           Remote SQL: SELECT v, id, k, n, ctid FROM r.f2 WHERE ((id < 5))
+  =                     ->  Seq Scan on public.p3 q_3
+  =                           Filter: (q_3.id < 5)
+  =                     ->  Foreign Scan on public.f4 q_4
+  =                           Remote SQL: SELECT id, k, v, n, ctid FROM r.f4 WHERE ((id < 5))
+\plan SELECT v, id FROM p WHERE k = 15 AND n > 1
+  = Foreign Scan on public.f2 p
+  =   Remote SQL: SELECT v, id FROM r.f2 WHERE ((n > 1::numeric)) AND ((k = 15))
+# simple
+BEGIN
+UPDATE p SET v = v || 'x' WHERE id < 20 RETURNING tableoid::regclass, *
+  = p1|0|0|v0x|0.0
+  = p1|1|1|v1x|1.5
+  = p1|2|2|v2x|3.0
+  = p1|3|3|v3x|4.5
+  = p1|4|4|v4x|6.0
+  = p1|5|5|v5x|7.5
+  (20 lines)
+  = f2|19|19|v19x|28.5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET v = (v || 'x') WHERE ((id < 20)) RETURNING v, id, k, n
+  s1: UPDATE r.f4 SET v = (v || 'x') WHERE ((id < 20)) RETURNING id, k, v, n
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|96ff2965caea4e048df7c6a7fcb01421
+  = f4|20|1090|690|1635.0|49512e3684ed663b6187290507918e05
+  = p1|20|490|90|735.0|1a1a579849e49f25ddc5b1dd9b24dbb1
+  = p3|20|890|490|1335.0|1fa8bd359c96026bbbd9ab002c122aa6
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE p SET n = n + k, v = 'q'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET v = 'q'::text, n = (n + k)
+  s1: UPDATE r.f4 SET v = 'q'::text, n = (n + k)
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1325.0|a80c33f7f0e41f779f8711880b58b3cb
+  = f4|20|1090|690|2325.0|c1002202b12d2e2a84880c05715d6eb9
+  = p1|20|490|90|825.0|22c522d4f31f1d54e5e0feaddbfa8213
+  = p3|20|890|490|1825.0|d8202b8cf1d2aa56cbbc5e74d86c3afa
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+DELETE FROM p WHERE id % 3 = 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.f2 WHERE (((id % 3) = 0))
+  s1: DELETE FROM r.f4 WHERE (((id % 3) = 0))
+SELECT * FROM state ORDER BY t
+  = f2|14|483|203|724.5|d69953f1a0085f32e73bd310f17ee0f3
+  = f4|13|727|447|1090.5|091ad35b0f4cfb549c5579accf7a7bae
+  = p1|13|337|57|505.5|7865af7f83ecfa3acb6a1bba1e8d741a
+  = p3|13|560|320|840.0|6ca8f3f123775936ee052b6eb9d6b691
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE p SET v = 'n' WHERE false RETURNING *
+UPDATE p SET v = 'n' WHERE k = 77
+DELETE FROM p WHERE k IS NULL
+ROLLBACK
+BEGIN
+DELETE FROM p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.f2
+  s1: DELETE FROM r.f4
+SELECT * FROM state ORDER BY t
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+# joins
+BEGIN
+UPDATE p SET v = d.w FROM d WHERE d.k = p.k RETURNING p.tableoid::regclass, p.*, d.*
+  = p1|0|0|w0|0.0|0|w0
+  = p1|5|5|w5|7.5|5|w5
+  = p1|40|0|w0|60.0|0|w0
+  = p1|45|5|w5|67.5|5|w5
+  = f2|10|10|w10|15.0|10|w10
+  = f2|15|15|w15|22.5|15|w15
+  (16 lines)
+  = f4|75|35|w35|112.5|35|w35
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,1)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,6)', $2 = 'w15']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,11)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,16)', $2 = 'w15']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,1)', $2 = 'w30']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,6)', $2 = 'w35']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,11)', $2 = 'w30']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,16)', $2 = 'w35']
+  s1: DEALLOCATE pgsql_fdw_prep_1
+  s1: DEALLOCATE pgsql_fdw_prep_2
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|453397de3315790a546922176f5b9edc
+  = f4|20|1090|690|1635.0|9651cb5fbb9441ed980fc83d5d521a04
+  = p1|20|490|90|735.0|6676460d06b0720ff5c6a53c4d438c60
+  = p3|20|890|490|1335.0|40c3db092212c56193b3b8ac72ed4181
+  s1: DECLARE c3 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c3
+  s1: DECLARE c4 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c4
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+DELETE FROM p USING d WHERE d.k = p.k RETURNING p.id, d.w, d
+  = 0|w0|(0,w0)
+  = 5|w5|(5,w5)
+  = 40|w0|(0,w0)
+  = 45|w5|(5,w5)
+  = 10|w10|(10,w10)
+  = 15|w15|(15,w15)
+  (16 lines)
+  = 75|w35|(35,w35)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT k, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,1)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,11)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,16)']
+  s1: DECLARE c2 CURSOR FOR SELECT k, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,1)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,11)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,16)']
+  s1: DEALLOCATE pgsql_fdw_prep_3
+  s1: DEALLOCATE pgsql_fdw_prep_4
+SELECT * FROM state ORDER BY t
+  = f2|16|560|240|840.0|72327f4c94d989012687b069c553ab51
+  = f4|16|880|560|1320.0|85b215b4d33cd4a44bb58aea0f46725d
+  = p1|16|400|80|600.0|b2a9038e0a9e61e049d470d464e21c91
+  = p3|16|720|400|1080.0|bbbef3cbfc30dd8387827cf8d6520964
+  s1: DECLARE c3 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c3
+  s1: DECLARE c4 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c4
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET v = d.w FROM d RIGHT JOIN generate_series(1, 3) g ON g * 5 = d.k WHERE p.k = d.k OR p.id = g RETURNING p.id, g, d.w
+  = 1|1|w5
+  = 2|2|w10
+  = 3|3|w15
+  = 5|1|w5
+  = 45|1|w5
+  = 10|2|w10
+  = 15|3|w15
+  = 50|2|w10
+  = 55|3|w15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,1)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,6)', $2 = 'w15']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,11)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,16)', $2 = 'w15']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DEALLOCATE pgsql_fdw_prep_5
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|453397de3315790a546922176f5b9edc
+  = f4|20|1090|690|1635.0|49512e3684ed663b6187290507918e05
+  = p1|20|490|90|735.0|e66c4c9b356b5bc79726b390eb5e43d0
+  = p3|20|890|490|1335.0|1fa8bd359c96026bbbd9ab002c122aa6
+  s1: DECLARE c3 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c3
+  s1: DECLARE c4 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c4
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET v = q.v FROM p q WHERE q.id = p.id + 40 RETURNING p.id, p.v, q.id
+  = 0|v40|40
+  = 1|v41|41
+  = 2|v42|42
+  = 3|v43|43
+  = 4|v44|44
+  = 5|v45|45
+  (40 lines)
+  = 39|v79|79
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c3 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2
+  s1: FETCH 100 FROM c3
+  s1: DECLARE c4 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4
+  s1: FETCH 100 FROM c4
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,1)', $2 = 'v50']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,2)', $2 = 'v51']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,3)', $2 = 'v52']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,4)', $2 = 'v53']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,5)', $2 = 'v54']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,6)', $2 = 'v55']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,7)', $2 = 'v56']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,8)', $2 = 'v57']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,9)', $2 = 'v58']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,10)', $2 = 'v59']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,1)', $2 = 'v70']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,2)', $2 = 'v71']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,3)', $2 = 'v72']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,4)', $2 = 'v73']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,5)', $2 = 'v74']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,6)', $2 = 'v75']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,7)', $2 = 'v76']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,8)', $2 = 'v77']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,9)', $2 = 'v78']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,10)', $2 = 'v79']
+  s1: DEALLOCATE pgsql_fdw_prep_6
+  s1: DEALLOCATE pgsql_fdw_prep_7
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+# sublinks
+BEGIN
+UPDATE p SET (v, n) = (SELECT w, k FROM d WHERE d.k = p.k) WHERE id > 30 RETURNING id, v, n
+  = 40|w0|0
+  = 41|NULL|NULL
+  = 42|NULL|NULL
+  = 43|NULL|NULL
+  = 44|NULL|NULL
+  = 45|w5|5
+  (49 lines)
+  = 79|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((id > 30)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,11)', $2 = 'w10', $3 = '10']
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,12)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,13)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,14)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,15)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,16)', $2 = 'w15', $3 = '15']
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,17)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,18)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,19)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f2 SET v = $2, n = $3 WHERE ctid = $1 RETURNING v, id, n [$1 = '(0,20)', $2 = NULL, $3 = NULL]
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 WHERE ((id > 30)) FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,2)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,3)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,4)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,5)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,6)', $2 = 'w35', $3 = '35']
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,7)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,8)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,9)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,10)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,11)', $2 = 'w30', $3 = '30']
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,12)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,13)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,14)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,15)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,16)', $2 = 'w35', $3 = '35']
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,17)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,18)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,19)', $2 = NULL, $3 = NULL]
+  s1: UPDATE r.f4 SET v = $2, n = $3 WHERE ctid = $1 RETURNING id, v, n [$1 = '(0,20)', $2 = NULL, $3 = NULL]
+  s1: DEALLOCATE pgsql_fdw_prep_8
+  s1: DEALLOCATE pgsql_fdw_prep_9
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+DELETE FROM p WHERE EXISTS (SELECT 1 FROM d WHERE d.k = p.k) RETURNING id
+  = 0
+  = 5
+  = 40
+  = 45
+  = 10
+  = 15
+  (16 lines)
+  = 75
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT k, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,1)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,11)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING id [$1 = '(0,16)']
+  s1: DECLARE c2 CURSOR FOR SELECT k, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,1)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,11)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id [$1 = '(0,16)']
+  s1: DEALLOCATE pgsql_fdw_prep_10
+  s1: DEALLOCATE pgsql_fdw_prep_11
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET v = (SELECT max(w) FROM d) WHERE k IN (SELECT k + 1 FROM d) RETURNING id, v
+  = 1|w50
+  = 6|w50
+  = 41|w50
+  = 46|w50
+  = 11|w50
+  = 16|w50
+  (16 lines)
+  = 76|w50
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,2)', $2 = 'w50']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,7)', $2 = 'w50']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,12)', $2 = 'w50']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id [$1 = '(0,17)', $2 = 'w50']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,2)', $2 = 'w50']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,7)', $2 = 'w50']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,12)', $2 = 'w50']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, v [$1 = '(0,17)', $2 = 'w50']
+  s1: DEALLOCATE pgsql_fdw_prep_12
+  s1: DEALLOCATE pgsql_fdw_prep_13
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+# old and new
+BEGIN
+UPDATE p SET v = v || 'x' WHERE k IN (5, 15, 25, 35) RETURNING old.*, new.v, old.tableoid::regclass, new.tableoid::regclass, old, new
+  = 5|5|v5|7.5|v5x|p1|p1|(5,5,v5,7.5)|(5,5,v5x,7.5)
+  = 45|5|v45|67.5|v45x|p1|p1|(45,5,v45,67.5)|(45,5,v45x,67.5)
+  = 15|15|v15|22.5|v15x|f2|f2|(15,15,v15,22.5)|(15,15,v15x,22.5)
+  = 55|15|v55|82.5|v55x|f2|f2|(55,15,v55,82.5)|(55,15,v55x,82.5)
+  = 25|25|v25|37.5|v25x|p3|p3|(25,25,v25,37.5)|(25,25,v25x,37.5)
+  = 65|25|v65|97.5|v65x|p3|p3|(65,25,v65,97.5)|(65,25,v65x,97.5)
+  = 35|35|v35|52.5|v35x|f4|f4|(35,35,v35,52.5)|(35,35,v35x,52.5)
+  = 75|35|v75|112.5|v75x|f4|f4|(75,35,v75,112.5)|(75,35,v75x,112.5)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((k = ANY ('{5,15,25,35}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,6)', $2 = 'v15x']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,16)', $2 = 'v55x']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 WHERE ((k = ANY ('{5,15,25,35}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,6)', $2 = 'v35x']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,16)', $2 = 'v75x']
+  s1: DEALLOCATE pgsql_fdw_prep_14
+  s1: DEALLOCATE pgsql_fdw_prep_15
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+DELETE FROM p WHERE k IN (5, 15, 25, 35) RETURNING old.*, new.v, old, new
+  = 5|5|v5|7.5|NULL|(5,5,v5,7.5)|NULL
+  = 45|5|v45|67.5|NULL|(45,5,v45,67.5)|NULL
+  = 15|15|v15|22.5|NULL|(15,15,v15,22.5)|NULL
+  = 55|15|v55|82.5|NULL|(55,15,v55,82.5)|NULL
+  = 25|25|v25|37.5|NULL|(25,25,v25,37.5)|NULL
+  = 65|25|v65|97.5|NULL|(65,25,v65,97.5)|NULL
+  = 35|35|v35|52.5|NULL|(35,35,v35,52.5)|NULL
+  = 75|35|v75|112.5|NULL|(75,35,v75,112.5)|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT ctid FROM r.f2 WHERE ((k = ANY ('{5,15,25,35}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,6)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,16)']
+  s1: DECLARE c2 CURSOR FOR SELECT ctid FROM r.f4 WHERE ((k = ANY ('{5,15,25,35}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,6)']
+  s1: DELETE FROM r.f4 WHERE ctid = $1 RETURNING id, k, v, n [$1 = '(0,16)']
+  s1: DEALLOCATE pgsql_fdw_prep_16
+  s1: DEALLOCATE pgsql_fdw_prep_17
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+# moved rows
+BEGIN
+UPDATE p SET k = k - 20 WHERE k >= 20 AND k < 30 RETURNING tableoid::regclass, *
+  = p1|20|0|v20|30.0
+  = p1|21|1|v21|31.5
+  = p1|22|2|v22|33.0
+  = p1|23|3|v23|34.5
+  = p1|24|4|v24|36.0
+  = p1|25|5|v25|37.5
+  (20 lines)
+  = p1|69|9|v69|103.5
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|1c44651d1b82d2dd8c23fcb1f18c1423
+  = f4|20|1090|690|1635.0|49512e3684ed663b6187290507918e05
+  = p1|40|1380|180|2070.0|cf1953eba407f8be774baf17bfe3d96c
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE p SET k = 35 WHERE k = 25 RETURNING old.tableoid::regclass, new.tableoid::regclass, tableoid::regclass, *
+  = p3|f4|f4|25|35|v25|37.5
+  = p3|f4|f4|65|35|v65|97.5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.f4(id, k, v, n) VALUES ($1, $2, $3, $4) RETURNING id, k, v, n [$1 = '25', $2 = '35', $3 = 'v25', $4 = '37.5']
+  s1: INSERT INTO r.f4(id, k, v, n) VALUES ($1, $2, $3, $4) RETURNING id, k, v, n [$1 = '65', $2 = '35', $3 = 'v65', $4 = '97.5']
+  s1: DEALLOCATE pgsql_fdw_prep_18
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|1035.0|1c44651d1b82d2dd8c23fcb1f18c1423
+  = f4|22|1180|760|1770.0|ddba06ccb5e5df44295672ffb3f174a1
+  = p1|20|490|90|735.0|2c4342b9b503b8911c5e5e4ac8bd3180
+  = p3|18|800|440|1200.0|a7f657717987328d7212e252fd740d14
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET k = 12 FROM d WHERE d.k = p.k AND d.k = 25
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v25', $2 = '25', $3 = '12', $4 = '37.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v65', $2 = '65', $3 = '12', $4 = '97.5']
+  s1: DEALLOCATE pgsql_fdw_prep_19
+SELECT * FROM state ORDER BY t
+  = f2|22|780|314|1170.0|ee5eaede13a3c2f8cc502e03590cb780
+  = f4|20|1090|690|1635.0|49512e3684ed663b6187290507918e05
+  = p1|20|490|90|735.0|2c4342b9b503b8911c5e5e4ac8bd3180
+  = p3|18|800|440|1200.0|a7f657717987328d7212e252fd740d14
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET k = k + 10 WHERE k < 10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v0', $2 = '0', $3 = '10', $4 = '0.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v1', $2 = '1', $3 = '11', $4 = '1.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v2', $2 = '2', $3 = '12', $4 = '3.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v3', $2 = '3', $3 = '13', $4 = '4.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v4', $2 = '4', $3 = '14', $4 = '6.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v5', $2 = '5', $3 = '15', $4 = '7.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v6', $2 = '6', $3 = '16', $4 = '9.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v7', $2 = '7', $3 = '17', $4 = '10.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v8', $2 = '8', $3 = '18', $4 = '12.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v9', $2 = '9', $3 = '19', $4 = '13.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v40', $2 = '40', $3 = '10', $4 = '60.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v41', $2 = '41', $3 = '11', $4 = '61.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v42', $2 = '42', $3 = '12', $4 = '63.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v43', $2 = '43', $3 = '13', $4 = '64.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v44', $2 = '44', $3 = '14', $4 = '66.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v45', $2 = '45', $3 = '15', $4 = '67.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v46', $2 = '46', $3 = '16', $4 = '69.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v47', $2 = '47', $3 = '17', $4 = '70.5']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v48', $2 = '48', $3 = '18', $4 = '72.0']
+  s1: INSERT INTO r.f2(v, id, k, n) VALUES ($1, $2, $3, $4) [$1 = 'v49', $2 = '49', $3 = '19', $4 = '73.5']
+  s1: DEALLOCATE pgsql_fdw_prep_20
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p1 SET k = 15 WHERE k = 6
+  ERROR 23514 new row for relation "p1" violates partition constraint
+      DETAIL Failing row contains (6, 15, v6, 9.0).
+ROLLBACK
+# triggers
+CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % % % old=% new=%', tg_table_name, tg_when, tg_level, tg_op, CASE WHEN tg_op <> 'INSERT' AND tg_level = 'ROW' THEN old::text END, CASE WHEN tg_op <> 'DELETE' AND tg_level = 'ROW' THEN new::text END; IF tg_level = 'STATEMENT' OR tg_when = 'AFTER' THEN RETURN NULL; END IF; IF tg_op = 'DELETE' THEN RETURN old; END IF; new.v := new.v || 'T'; RETURN new; END $$
+CREATE TRIGGER b BEFORE UPDATE OR DELETE OR INSERT ON f2 FOR EACH ROW EXECUTE FUNCTION tr()
+CREATE TRIGGER a AFTER UPDATE OR DELETE OR INSERT ON f2 FOR EACH ROW EXECUTE FUNCTION tr()
+CREATE TRIGGER b3 BEFORE UPDATE OR DELETE OR INSERT ON p3 FOR EACH ROW EXECUTE FUNCTION tr()
+CREATE TRIGGER s BEFORE UPDATE OR DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION tr()
+CREATE TRIGGER sa AFTER UPDATE OR DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION tr()
+\plan UPDATE p SET v = 'z' WHERE k IN (4, 14, 24, 34)
+  = Update on public.p
+  =   Update on public.p1 p_1
+  =   Foreign Update on public.f2 p_2
+  =     Remote SQL: UPDATE r.f2 SET v = $2, id = $3, k = $4, n = $5 WHERE ctid = $1 RETURNING v, id, k, n
+  =   Update on public.p3 p_3
+  =   Foreign Update on public.f4 p_4
+  =   ->  Append
+  =         ->  Seq Scan on public.p1 p_1
+  =               Filter: (p_1.k = ANY ('{4,14,24,34}'::integer[]))
+  =         ->  Foreign Scan on public.f2 p_2
+  =               Remote SQL: SELECT v, id, k, n, ctid FROM r.f2 WHERE ((k = ANY ('{4,14,24,34}'::integer[]))) FOR UPDATE
+  =         ->  Seq Scan on public.p3 p_3
+  =               Filter: (p_3.k = ANY ('{4,14,24,34}'::integer[]))
+  =         ->  Foreign Update on public.f4 p_4
+  =               Remote SQL: UPDATE r.f4 SET v = 'z'::text WHERE ((k = ANY ('{4,14,24,34}'::integer[])))
+BEGIN
+UPDATE p SET v = 'z' WHERE k IN (4, 14, 24, 34) RETURNING *
+  = 4|4|z|6.0
+  = 44|4|z|66.0
+  = 14|14|zT|21.0
+  = 54|14|zT|81.0
+  = 24|24|zT|36.0
+  = 64|24|zT|96.0
+  = 34|34|z|51.0
+  = 74|34|z|111.0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((k = ANY ('{4,14,24,34}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2, id = $3, k = $4, n = $5 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,5)', $2 = 'zT', $3 = '14', $4 = '14', $5 = '21.0']
+  s1: UPDATE r.f2 SET v = $2, id = $3, k = $4, n = $5 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,15)', $2 = 'zT', $3 = '54', $4 = '14', $5 = '81.0']
+  s1: UPDATE r.f4 SET v = 'z'::text WHERE ((k = ANY ('{4,14,24,34}'::integer[]))) RETURNING id, k, v, n
+  s1: DEALLOCATE pgsql_fdw_prep_21
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+DELETE FROM p WHERE k IN (4, 14, 24, 34) RETURNING *
+  = 4|4|v4|6.0
+  = 44|4|v44|66.0
+  = 14|14|v14|21.0
+  = 54|14|v54|81.0
+  = 24|24|v24|36.0
+  = 64|24|v64|96.0
+  = 34|34|v34|51.0
+  = 74|34|v74|111.0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((k = ANY ('{4,14,24,34}'::integer[]))) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,5)']
+  s1: DELETE FROM r.f2 WHERE ctid = $1 RETURNING v, id, k, n [$1 = '(0,15)']
+  s1: DELETE FROM r.f4 WHERE ((k = ANY ('{4,14,24,34}'::integer[]))) RETURNING id, k, v, n
+  s1: DEALLOCATE pgsql_fdw_prep_22
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE p SET k = k + 10 WHERE k = 24 RETURNING *
+  = 24|34|v24T|36.0
+  = 64|34|v64T|96.0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.f4(id, k, v, n) VALUES ($1, $2, $3, $4) RETURNING id, k, v, n [$1 = '24', $2 = '34', $3 = 'v24T', $4 = '36.0']
+  s1: INSERT INTO r.f4(id, k, v, n) VALUES ($1, $2, $3, $4) RETURNING id, k, v, n [$1 = '64', $2 = '34', $3 = 'v64T', $4 = '96.0']
+  s1: DEALLOCATE pgsql_fdw_prep_23
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+DROP TRIGGER s ON p
+DROP TRIGGER sa ON p
+DROP TRIGGER b ON f2
+DROP TRIGGER a ON f2
+DROP TRIGGER b3 ON p3
+# views
+CREATE VIEW vw AS SELECT id AS i, v AS vv, k FROM p WHERE k < 35 WITH CHECK OPTION
+BEGIN
+UPDATE vw SET vv = 'c' WHERE i < 40 AND i % 10 = 4 RETURNING *
+  = 4|c|4
+  = 14|c|14
+  = 24|c|24
+  = 34|c|34
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((id < 40)) AND ((k < 35)) AND (((id % 10) = 4)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k [$1 = '(0,5)', $2 = 'c']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 WHERE ((id < 40)) AND ((k < 35)) AND (((id % 10) = 4)) FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v [$1 = '(0,5)', $2 = 'c']
+  s1: DEALLOCATE pgsql_fdw_prep_24
+  s1: DEALLOCATE pgsql_fdw_prep_25
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+UPDATE vw SET k = 36 WHERE k = 34
+  ERROR 44000 new row violates check option for view "vw"
+      DETAIL Failing row contains (null, 36, null, null).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 WHERE ((k < 35)) AND ((k = 34)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f4 SET k = $2 WHERE ctid = $1 RETURNING k [$1 = '(0,5)', $2 = '36']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+ROLLBACK
+BEGIN
+DELETE FROM vw WHERE i % 10 = 4 RETURNING *
+  = 4|v4|4
+  = 44|v44|4
+  = 14|v14|14
+  = 54|v54|14
+  = 24|v24|24
+  = 64|v64|24
+  = 34|v34|34
+  = 74|v74|34
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.f2 WHERE ((k < 35)) AND (((id % 10) = 4)) RETURNING v, id, k
+  s1: DELETE FROM r.f4 WHERE ((k < 35)) AND (((id % 10) = 4)) RETURNING id, k, v
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE vw SET vv = d.w FROM d WHERE d.k = vw.k RETURNING vw.*, d.k
+  = 0|w0|0|0
+  = 5|w5|5|5
+  = 40|w0|0|0
+  = 45|w5|5|5
+  = 10|w10|10|10
+  = 15|w15|15|15
+  (14 lines)
+  = 70|w30|30|30
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 WHERE ((k < 35)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k [$1 = '(0,1)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k [$1 = '(0,6)', $2 = 'w15']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k [$1 = '(0,11)', $2 = 'w10']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 RETURNING v, id, k [$1 = '(0,16)', $2 = 'w15']
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n, ctid FROM r.f4 WHERE ((k < 35)) FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v [$1 = '(0,1)', $2 = 'w30']
+  s1: UPDATE r.f4 SET v = $2 WHERE ctid = $1 RETURNING id, k, v [$1 = '(0,11)', $2 = 'w30']
+  s1: DEALLOCATE pgsql_fdw_prep_27
+  s1: DEALLOCATE pgsql_fdw_prep_28
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+# inheritance
+CREATE TABLE ip (a int, b int)
+INSERT INTO ip VALUES (1, 1), (2, 2)
+CREATE FOREIGN TABLE ic (c text, b int, a int) INHERITS (ip) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE il (z int) INHERITS (ip)
+INSERT INTO il VALUES (1, 5, 9), (4, 4, 4)
+\plan UPDATE ip SET b = b + 100
+  = Update on public.ip
+  =   Update on public.ip ip_1
+  =   Foreign Update on public.ic ip_2
+  =   Update on public.il ip_3
+  =   ->  Result
+  =         ->  Append
+  =               ->  Seq Scan on public.ip ip_1
+  =               ->  Foreign Update on public.ic ip_2
+  =                     Remote SQL: UPDATE r.ic SET b = (b + 100)
+  =               ->  Seq Scan on public.il ip_3
+\plan DELETE FROM ip USING d WHERE d.k = ip.a
+  = Delete on public.ip
+  =   Delete on public.ip ip_1
+  =   Foreign Delete on public.ic ip_2
+  =     Remote SQL: DELETE FROM r.ic WHERE ctid = $1
+  =   Delete on public.il ip_3
+  =   ->  Hash Join
+  =         Hash Cond: (ip.a = d.k)
+  =         ->  Append
+  =               ->  Seq Scan on public.ip ip_1
+  =               ->  Foreign Scan on public.ic ip_2
+  =                     Remote SQL: SELECT a, ctid FROM r.ic FOR UPDATE
+  =               ->  Seq Scan on public.il ip_3
+  =         ->  Hash
+  =               ->  Seq Scan on public.d
+BEGIN
+UPDATE ip SET b = b + 100 RETURNING tableoid::regclass, *
+  = ip|1|101
+  = ip|2|102
+  = ic|1|110
+  = ic|3|130
+  = il|1|105
+  = il|4|104
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.ic SET b = (b + 100) RETURNING a, b
+SELECT * FROM ic ORDER BY a
+  = 1|110|x
+  = 3|130|y
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c FROM r.ic ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE ONLY ip SET b = b + 100 RETURNING *
+  = 1|101
+  = 2|102
+ROLLBACK
+BEGIN
+DELETE FROM ip WHERE a = 1 RETURNING tableoid::regclass, ctid, *
+  = ip|(0,1)|1|1
+  = ic|(0,1)|1|10
+  = il|(0,1)|1|5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.ic WHERE ((a = 1)) RETURNING a, b, ctid
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE ip SET b = ip.b + x.b FROM ip x WHERE x.a = ip.a + 1 RETURNING ip.*, x.*
+  = 1|3|2|2
+  = 1|12|2|2
+  = 1|7|2|2
+  = 2|32|3|30
+  = 3|34|4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, c, ctid FROM r.ic FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, b, c, ctid FROM r.ic
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.ic SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = '12']
+  s1: UPDATE r.ic SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '34']
+  s1: DEALLOCATE pgsql_fdw_prep_29
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+# errors
+UPDATE p SET v = 1 / (k - 15)
+  ERROR 22012 division by zero
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n, ctid FROM r.f2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = '0']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = '0']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = '0']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 [$1 = '(0,4)', $2 = '0']
+  s1: UPDATE r.f2 SET v = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = '-1']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+UPDATE p SET id = 'abc'
+  ERROR 22P02 invalid input syntax for type integer: "abc"
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+UPDATE p SET n = 1 WHERE CURRENT OF c
+  ERROR 24000 cursor "c" is not positioned on a row
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+ROLLBACK
+# prepared
+PREPARE q (int) AS UPDATE p SET n = $1 WHERE k = $1 RETURNING *
+EXECUTE q(5)
+  = 5|5|v5|5
+  = 45|5|v45|5
+EXECUTE q(15)
+  = 15|15|v15|15
+  = 55|15|v55|15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET n = 15::numeric WHERE ((k = 15)) RETURNING v, id, k, n
+  s1: COMMIT TRANSACTION
+EXECUTE q(5)
+  = 5|5|v5|5
+  = 45|5|v45|5
+EXECUTE q(15)
+  = 15|15|v15|15
+  = 55|15|v55|15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET n = 15::numeric WHERE ((k = 15)) RETURNING v, id, k, n
+  s1: COMMIT TRANSACTION
+EXECUTE q(5)
+  = 5|5|v5|5
+  = 45|5|v45|5
+EXECUTE q(15)
+  = 15|15|v15|15
+  = 55|15|v55|15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET n = 15::numeric WHERE ((k = 15)) RETURNING v, id, k, n
+  s1: COMMIT TRANSACTION
+EXECUTE q(35)
+  = 35|35|v35|35
+  = 75|35|v75|35
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f4 SET n = 35::numeric WHERE ((k = 35)) RETURNING id, k, v, n
+  s1: COMMIT TRANSACTION
+EXECUTE q(99)
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|960.0|8017e89594d89529780e7cf8f865091b
+  = f4|20|1090|690|1540.0|0d41da21fb30d7c7daeee9cb45906bb3
+  = p1|20|490|90|670.0|aa24f5fe838b8e5765b160ef61f3e504
+  = p3|20|890|490|1335.0|1fa8bd359c96026bbbd9ab002c122aa6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+  s1: COMMIT TRANSACTION
+# WITH
+WITH u AS (UPDATE p SET n = 0 WHERE k = 15 RETURNING id, tableoid::regclass), x AS (DELETE FROM p WHERE k = 25 RETURNING id) SELECT * FROM u UNION ALL SELECT id, NULL FROM x ORDER BY 1
+  = 15|f2
+  = 25|NULL
+  = 55|f2
+  = 65|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.f2 SET n = 0::numeric WHERE ((k = 15)) RETURNING id
+  s1: COMMIT TRANSACTION
+SELECT * FROM state ORDER BY t
+  = f2|20|690|290|930.0|f6a5b04e98ab794bac04be6be97a155e
+  = f4|20|1090|690|1540.0|0d41da21fb30d7c7daeee9cb45906bb3
+  = p1|20|490|90|670.0|aa24f5fe838b8e5765b160ef61f3e504
+  = p3|18|800|440|1200.0|a7f657717987328d7212e252fd740d14
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT v, id, k, n FROM r.f2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, k, v, n FROM r.f4
+  s1: FETCH 100 FROM c2
+  s1: COMMIT TRANSACTION
+# rows are changed while an index is read
+CREATE TABLE big (k int, a int) PARTITION BY LIST (k)
+CREATE TABLE big1 PARTITION OF big FOR VALUES IN (1)
+CREATE FOREIGN TABLE big2 PARTITION OF big FOR VALUES IN (2) SERVER s1 OPTIONS (schema_name 'r', table_name 'big2')
+INSERT INTO big SELECT 1, g FROM generate_series(1, 5000) g
+CREATE INDEX ON big1 (a)
+ANALYZE big1
+SET enable_seqscan = off
+SET enable_bitmapscan = off
+UPDATE big SET a = a + 3 WHERE a BETWEEN 10 AND 4000
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.big2 SET a = (a + 3) WHERE ((a >= 10)) AND ((a <= 4000))
+  s1: COMMIT TRANSACTION
+SELECT count(*), sum(a), max(a) FROM big
+  = 5002|12519496|5000
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM r.big2
+  s1: FETCH 100 FROM c1
+  s1: COMMIT TRANSACTION

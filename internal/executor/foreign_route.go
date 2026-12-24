@@ -319,7 +319,9 @@ type foreignParts struct {
 	// retFrom is the member that the next row for RETURNING is from, for
 	// tableoid.
 	retFrom *catalog.Table
-	retOf   map[uint32][]optimizer.Expr
+	// retOldFrom is the partition that this row was moved from, if it was.
+	retOldFrom *catalog.Table
+	retOf      map[[2]uint32][]optimizer.Expr
 }
 
 // begin prepares for moving rows to foreign partitions.
@@ -374,16 +376,23 @@ func (p *foreignParts) destination(row Row) (*catalog.Table, error) {
 // returningOf is the RETURNING list for a row of retFrom: the plan has the
 // parent for tableoid.
 func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr) []optimizer.Expr {
-	if p.retFrom == nil || p.retFrom.OID == parent.OID {
+	if p.retFrom == nil {
 		return exprs
 	}
-	out, ok := p.retOf[p.retFrom.OID]
+	of := [2]uint32{p.retFrom.OID, p.retFrom.OID}
+	if p.retOldFrom != nil {
+		of[1] = p.retOldFrom.OID
+	}
+	if of[0] == parent.OID && of[1] == parent.OID {
+		return exprs
+	}
+	out, ok := p.retOf[of]
 	if !ok {
-		out = optimizer.RetargetTableOid(exprs, parent.OID, p.retFrom.OID)
+		out = optimizer.RetargetTableOid(exprs, parent.OID, of[0], of[1])
 		if p.retOf == nil {
-			p.retOf = map[uint32][]optimizer.Expr{}
+			p.retOf = map[[2]uint32][]optimizer.Expr{}
 		}
-		p.retOf[p.retFrom.OID] = out
+		p.retOf[of] = out
 	}
 	return out
 }
