@@ -390,6 +390,10 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 		list := make([]string, len(keys))
 		for i, k := range keys {
 			list[i] = expr(k.Expr, over) + sortOrderSuffix(k)
+			if _, using := k.Expr.(*optimizer.SortUsing); using && k.NullsFirst == k.Desc {
+				// get_rule_orderby always names the place of the nulls after USING.
+				list[i] += map[bool]string{true: " NULLS FIRST", false: " NULLS LAST"}[k.NullsFirst]
+			}
 		}
 		return "ORDER BY " + strings.Join(list, ", ")
 	}

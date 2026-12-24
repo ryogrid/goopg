@@ -31,6 +31,8 @@ type ForeignScan struct {
 	// the end, for EXPLAIN.
 	RTIndex int
 	RTID    int32
+	// relIndex is that of its relation: a partition has a number of its own.
+	relIndex int
 	// rtableLen is the length of the query's range table.
 	rtableLen int
 	// EstRelRows is the number of rows the node returns.

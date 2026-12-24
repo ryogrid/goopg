@@ -1110,6 +1110,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
+	hashPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1669,6 +1670,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
+	hashPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -2187,7 +2189,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash = src.modulus, src.remainder, src.isHash
+		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {

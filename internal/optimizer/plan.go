@@ -843,6 +843,10 @@ type CastExpr struct {
 	// Elem converts one element of an array, which is a CaseTestExpr in it, where a
 	// user's cast does that (ArrayCoerceExpr).
 	Elem Expr
+	// Compared marks a cast of an operand to the type in which it is compared.
+	// A date or timestamp beyond the range of that type is no error then, but
+	// infinitely late or early (timestamp2timestamptz_opt_overflow).
+	Compared bool
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts.
@@ -872,16 +876,17 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // to return the bare operand for `*parser.CastExpr`, silently DROPPING every
 // cast written inside a PL/pgSQL expression (`i::text`, `n::numeric`), so the
 // expression evaluated at the operand's own type.
-func NewCastExprFromParser(x *parser.CastExpr, operand Expr) *CastExpr {
+// The types of cat give the fields of a row constructor theirs.
+func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := strings.ToLower(x.Type.Name)
-	return &CastExpr{
+	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   true,
-	}
+	})
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it

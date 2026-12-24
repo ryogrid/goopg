@@ -189,7 +189,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	}
 	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
 		b.scans = append(b.scans, scan)
-		if len(b.bodies) > 0 && scan.RTIndex >= b.bodies[0].first && scan.RTIndex <= b.bodies[0].last {
+		if len(b.bodies) > 0 && scan.relIndex >= b.bodies[0].first && scan.relIndex <= b.bodies[0].last {
 			b.bodies = b.bodies[1:]
 		}
 		first := b.next

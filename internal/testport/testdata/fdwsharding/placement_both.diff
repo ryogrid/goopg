@@ -1,0 +1,61 @@
+#### 58 multirange
+# SELECT * FROM hashed('h_multirange', 'int4multirange', 'int4multirange(int4range(g, g+1), int4range(g+3, null))');
+-h_multirange1|8 12
+-h_multirange2|2 3 5 6 7 9
+-h_multirange3|1 4 10 11
++ERROR:  function int4multirange does not exist
++LINE 1: SELECT * FROM hashed('h_multirange', 'int4multirange', 'int4...
++                                        ^
++CONTEXT:  SQL statement "INSERT INTO h_multirange SELECT int4multirange(int4range(g, g+1), int4range(g+3, null)), g FROM generate_series(1, 12) g"
+#### 61 context
+# SELECT * FROM hashed('h_money', 'money', 'g::int::money');
+ ERROR:  data type money has no default operator class for access method "hash"
+ HINT:  You must specify a hash operator class or define a default hash operator class for the data type.
+ CONTEXT:  SQL statement "CREATE TABLE h_money (k money, n int) PARTITION BY HASH (k)"
+-PL/pgSQL function hashed(text,text,text) line 3 at EXECUTE
+#### 197 route
+# UPDATE t SET k = 1 WHERE v = 'd';
+ NOTICE:  s BEFORE UPDATE on t
+ NOTICE:  b BEFORE UPDATE on t_l: (0,d) -> (1,d)
+-NOTICE:  b BEFORE DELETE on t_l: (0,d) -> <NULL>
+ ERROR:  cannot route tuples into foreign table to be updated "t_1"
+#### 198 route
+# UPDATE t SET k = 2 WHERE v = 'e' RETURNING tableoid::regclass, *;
+ NOTICE:  s BEFORE UPDATE on t
+ NOTICE:  b BEFORE UPDATE on t_l: (0,e) -> (2,e)
+-NOTICE:  b BEFORE DELETE on t_l: (0,e) -> <NULL>
+ ERROR:  cannot route tuples into foreign table to be updated "t_2"
+#### 221 transition
+# INSERT INTO t VALUES (0, 'l1'), (5, 'l2');
+ NOTICE:  s BEFORE INSERT on t
+ NOTICE:  s2 AFTER INSERT on t
+-NOTICE:  INSERT on t: 2 rows
++ERROR:  transition tables of a trigger are not supported
++DETAIL:  Trigger "tt" on table "t" has a REFERENCING clause.
+#### 225 transition
+# SELECT tableoid::regclass, * FROM t ORDER BY v;
+ t_1|1|a+
+ t_1|2|c+
+ t_l|0|d
+ t_l|0|e
+ t_1|1|f
+ t_1|1|g+
+ t_1|1|i
+ t_2|2|kept!
+-t_l|0|l1
+-t_l|5|l2
+ t_1|2|moved
+ t_1|1|plain
+#### 234 transition
+# SELECT tableoid::regclass, * FROM t WHERE v LIKE '_1%' ORDER BY v;
+ t_1|1|b1
+-t_l|0|l1
+#### 236 cteorder,transition
+# WITH gone AS (DELETE FROM t WHERE k = 0 RETURNING *) INSERT INTO t SELECT 1, v FROM gone RETURNING tableoid::regclass, *;
+ NOTICE:  s BEFORE INSERT on t
+ NOTICE:  s BEFORE DELETE on t
+ NOTICE:  s2 AFTER DELETE on t
+ NOTICE:  s2 AFTER INSERT on t
+ t_1|1|d
+ t_1|1|e
+-t_1|1|l1

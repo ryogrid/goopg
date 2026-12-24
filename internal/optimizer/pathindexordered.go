@@ -395,9 +395,9 @@ func mergeableColumnExprsFor(relids RelSet, clauses []*restrictInfo) map[string]
 		var key Expr
 		switch {
 		case ri.leftRelids == relids:
-			key = ri.leftKey
+			key, _ = ri.mergeKeys()
 		case ri.rightRelids == relids:
-			key = ri.rightKey
+			_, key = ri.mergeKeys()
 		default:
 			continue
 		}

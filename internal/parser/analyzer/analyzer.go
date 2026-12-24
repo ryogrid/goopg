@@ -760,6 +760,9 @@ func checkAssigned(a *parser.UpdateAssign, tbl *catalog.Table, alias string) err
 		if len(t.Path) > 0 && t.Column == alias {
 			hint = "SET target columns cannot be qualified with the relation name."
 		}
+		if _, is := catalog.SystemColumnType(t.Column); is && catalog.HasSystemColumns(tbl) {
+			return analyzeError(t.Pos, "0A000", fmt.Sprintf("cannot assign to system column %q", t.Column))
+		}
 		return analyzeErrorWithHint(t.Pos, "42703", fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, tbl.Name), hint)
 	}
 	return nil
@@ -2416,15 +2419,6 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		return catalog.Type{}, false, nil
 	}
 	return *found, true, nil
-}
-
-// unknownTargetColumn is the error for a column that UPDATE cannot assign to
-// (transformAssignedExpr).
-func unknownTargetColumn(pos int, name string, tbl *catalog.Table) *AnalyzeError {
-	if _, is := catalog.SystemColumnType(name); is && catalog.HasSystemColumns(tbl) {
-		return analyzeError(pos, "0A000", fmt.Sprintf("cannot assign to system column %q", name))
-	}
-	return analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 }
 
 // wholeRowTypeAt resolves an unqualified name as a whole-row reference to a

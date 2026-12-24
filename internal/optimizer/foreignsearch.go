@@ -767,7 +767,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		}
 	}
 	ctx.foreignNeed = need
-	ctx.foreignRTLen, ctx.foreignBodies = numberForeignLeaves(own, s, ctx.pulledDerived)
+	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx.pulledDerived, scope, cat)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.

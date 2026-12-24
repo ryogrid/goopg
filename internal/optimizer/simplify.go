@@ -321,8 +321,8 @@ func (f *folder) comparison(t argTyper, op parser.OpCode, l, r Expr) *foldProc {
 
 // castProc is what coerce_type and coerce_type_typmod make of a cast of x's operand.
 func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
-	if x.Assigned != nil || x.Typmod != 0 || x.Elem != nil {
-		return nil, 0 // the literals have no length
+	if x.Assigned != nil || x.Typmod != 0 || x.Elem != nil || x.Compared {
+		return nil, 0 // the literals have no length, and an operator of two types casts none
 	}
 	c := t.c
 	target := c.TypeOID(catalog.Type{Name: x.TargetType})

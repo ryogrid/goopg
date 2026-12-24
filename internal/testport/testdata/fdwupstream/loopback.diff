@@ -825,14 +825,14 @@
           Output: c2, c1
           Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
  (6 rows)
-#### 1014 opclass,output
+#### 1014 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                              QUERY PLAN                                            
  --------------------------------------------------------------------------------------------------
   GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
-+   Output: array_agg(c1 ORDER BY c1 USING <^)
++   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
 +         Output: c1, (c1)
@@ -842,7 +842,7 @@
 +               Output: c1, c1
                 Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6))
  (8 rows)
-#### 1018 opclass,output
+#### 1018 output
 # explain (verbose, costs off)
 # select * from ft2 order by c1 using operator(public.<^);
                                    QUERY PLAN                                   
@@ -856,18 +856,18 @@
 +         Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
           Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
  (6 rows)
-#### 1035 opclass,output
+#### 1035 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                                                             QUERY PLAN                                                                           
  ----------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
 -   Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)), c2
-+   Output: (array_agg(c1 ORDER BY c1 USING <^))
++   Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST))
     Relations: Aggregate on (public.ft2)
     Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
  (4 rows)
-#### 1041 opclass,output
+#### 1041 output
 # explain (verbose, costs off)
 # select * from ft2 order by c1 using operator(public.<^);
                                                           QUERY PLAN                                                          
@@ -877,14 +877,14 @@
 +   Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
     Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST
  (3 rows)
-#### 1054 opclass,output
+#### 1054 output
 # explain (verbose, costs off)
 # select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
                                              QUERY PLAN                                            
  --------------------------------------------------------------------------------------------------
   GroupAggregate
 -   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST), c2
-+   Output: array_agg(c1 ORDER BY c1 USING <^)
++   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
     ->  Sort
 -         Output: c1, c2
 +         Output: c1, (c1)
@@ -1130,7 +1130,7 @@
     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
     Relations: ((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r4.c1, r4.c2, r4.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r4 ON (((r1.c2 = r4.c1)) AND ((r1."C 1" > 900)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 4" r5 WHERE ((r4.c1 = r5.c1))) ORDER BY r1."C 1" ASC NULLS LAST
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r5.c1, r5.c2, r5.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r5 ON (((r1.c2 = r5.c1)) AND ((r1."C 1" > 900)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 4" r6 WHERE ((r1.c2 = r6.c1))) ORDER BY r1."C 1" ASC NULLS LAST
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r4.c1, r4.c2, r4.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r4 ON (((r1.c2 = r4.c1)) AND ((r1."C 1" > 900)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 4" r5 WHERE ((r1.c2 = r5.c1))) ORDER BY r1."C 1" ASC NULLS LAST
  (4 rows)
 #### 1398 limit,output,rtindex
 # EXPLAIN (verbose, costs off)
@@ -1145,14 +1145,14 @@
 #   ORDER BY ft2.c1 LIMIT 10;
 -                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                      
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                 
-+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                
++--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
 -   Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)) INNER JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r6.c1 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
 +   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)) SEMI JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r7.c1, r7.c2, r7.c3, r8.c1, r8.c2, r8.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r7 ON (((r1.c2 = r7.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r10 WHERE ((r8.c1 = r10.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r9 WHERE ((r1.c2 = r9.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3, r7.c1, r7.c2, r7.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r7 ON (((r1.c2 <= r7.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r7.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r8 WHERE ((r1.c2 = r8.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
 #### 1419 join,rtindex
 # EXPLAIN (verbose, costs off)
@@ -1185,14 +1185,14 @@
 # 	ORDER BY ft2.c1 LIMIT 10;
 -                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                     
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                    
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                                                                   
++---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
 -   Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)) INNER JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r7 WHERE ((r7.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
 +   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft2 ft2_1)) SEMI JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r8."C 1", r8.c2, r8.c3, r8.c4, r8.c5, r8.c6, r8.c7, r8.c8, r7.c1, r7.c2, r7.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r7 ON (((r1.c2 = r7.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r10 WHERE ((r1.c2 = r10.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r9 WHERE ((r9.c2 = r7.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r7."C 1", r7.c2, r7.c3, r7.c4, r7.c5, r7.c6, r7.c7, r7.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r7 ON (((r1.c2 = r7.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r8 WHERE ((r8.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
 #### 1473 join,output
 # EXPLAIN (verbose, costs off)
@@ -1704,62 +1704,6 @@
                 Output: t1_2.a, t1_2.*, t1_2.b
                 Remote SQL: SELECT a, b, c FROM public.pagg_tab_p3 ORDER BY a ASC NULLS LAST
  (23 rows)
-#### 3980 rtindex,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
-                                                                                            QUERY PLAN                                                                                            
- -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Insert on public.join_tbl
-    ->  Append
-          ->  Async Foreign Scan
-                Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
-                Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
--               Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
-+               Remote SQL: SELECT r1.a, r1.b, r1.c, r2.a, r2.b, r2.c FROM (public.base_tbl1 r1 INNER JOIN public.base_tbl1 r2 ON (((r1.a = r2.a)) AND ((r1.b = r2.b)) AND (((r1.b % 100) = 0))))
-          ->  Async Foreign Scan
-                Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
-                Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
--               Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
-+               Remote SQL: SELECT r3.a, r3.b, r3.c, r4.a, r4.b, r4.c FROM (public.base_tbl2 r3 INNER JOIN public.base_tbl2 r4 ON (((r3.a = r4.a)) AND ((r3.b = r4.b)) AND (((r3.b % 100) = 0))))
-          ->  Hash Join
-                Output: t1_3.a, t1_3.b, t1_3.c, t2_3.a, t2_3.b, t2_3.c
-                Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
-                ->  Seq Scan on public.async_p3 t2_3
-                      Output: t2_3.a, t2_3.b, t2_3.c
-                ->  Hash
-                      Output: t1_3.a, t1_3.b, t1_3.c
-                      ->  Seq Scan on public.async_p3 t1_3
-                            Output: t1_3.a, t1_3.b, t1_3.c
-                            Filter: ((t1_3.b % 100) = 0)
- (20 rows)
-#### 3987 rtindex,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
-                                                                                            QUERY PLAN                                                                                            
- -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Insert on public.join_tbl
-    ->  Append
-          ->  Async Foreign Scan
-                Output: t1_1.a, t1_1.b, ('AAA'::text || t1_1.c), t2_1.a, t2_1.b, ('AAA'::text || t2_1.c)
-                Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
--               Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
-+               Remote SQL: SELECT r1.a, r1.b, r1.c, r2.a, r2.b, r2.c FROM (public.base_tbl1 r1 INNER JOIN public.base_tbl1 r2 ON (((r1.a = r2.a)) AND ((r1.b = r2.b)) AND (((r1.b % 100) = 0))))
-          ->  Async Foreign Scan
-                Output: t1_2.a, t1_2.b, ('AAA'::text || t1_2.c), t2_2.a, t2_2.b, ('AAA'::text || t2_2.c)
-                Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
--               Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
-+               Remote SQL: SELECT r3.a, r3.b, r3.c, r4.a, r4.b, r4.c FROM (public.base_tbl2 r3 INNER JOIN public.base_tbl2 r4 ON (((r3.a = r4.a)) AND ((r3.b = r4.b)) AND (((r3.b % 100) = 0))))
-          ->  Hash Join
-                Output: t1_3.a, t1_3.b, ('AAA'::text || t1_3.c), t2_3.a, t2_3.b, ('AAA'::text || t2_3.c)
-                Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
-                ->  Seq Scan on public.async_p3 t2_3
-                      Output: t2_3.a, t2_3.b, t2_3.c
-                ->  Hash
-                      Output: t1_3.a, t1_3.b, t1_3.c
-                      ->  Seq Scan on public.async_p3 t1_3
-                            Output: t1_3.a, t1_3.b, t1_3.c
-                            Filter: ((t1_3.b % 100) = 0)
- (20 rows)
 #### 4155 cte,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *)

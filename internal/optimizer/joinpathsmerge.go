@@ -101,9 +101,9 @@ func mergeKeyGroups(keys []*restrictInfo, outer RelSet) []mergeKeyGroup {
 			// hash key and/or a residual on the other arms' paths.
 			return nil
 		}
-		outerExpr, innerExpr := ri.leftKey, ri.rightKey
+		outerExpr, innerExpr := ri.mergeKeys()
 		if !relsSubset(ri.leftRelids, outer) {
-			outerExpr, innerExpr = ri.rightKey, ri.leftKey
+			outerExpr, innerExpr = innerExpr, outerExpr
 		}
 
 		if ri.ecID != noEquivClass {
@@ -154,10 +154,11 @@ func mergeInnerExpr(ri *restrictInfo, outer RelSet) Expr {
 	if ri == nil || ri.leftKey == nil || ri.rightKey == nil {
 		return nil
 	}
+	left, right := ri.mergeKeys()
 	if relsSubset(ri.leftRelids, outer) {
-		return ri.rightKey
+		return right
 	}
-	return ri.leftKey
+	return left
 }
 
 // mergeInnerSortKeys is `make_inner_pathkeys_for_merge` (pathkeys.c:1858): the
