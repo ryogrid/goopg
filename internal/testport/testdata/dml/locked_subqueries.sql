@@ -26,6 +26,11 @@ set max_parallel_workers_per_gather = 0;
 -- outer joins
 :q select * from a left join (select i from b) s on a.i = s.i for update;
 :q select * from (select a.i, b.i j from a left join b on a.i = b.i) z for update of z;
+-- The row of a UNION ALL is computed by its members.
+create table e (i int);
+analyze e;
+:q select * from (select i, x from b union all select i + 1, 'c' from c) s, a where s.i = a.i for update of a;
+:q select * from c, (select i from e union all select i from b) s where s.i = c.i;
 -- not pulled up
 :q select * from (select i, count(*) from b group by i) s, a where s.i = a.i for update of s;
 -- rows
@@ -37,4 +42,4 @@ update a set x = s.x from (select i, x from b where i < 3) s where s.i = a.i ret
 delete from a using (select b.i from b, c where b.i = c.i) s where s.i = a.i and a.i > 997 returning *;
 rollback;
 drop view va;
-drop table a, b, c;
+drop table a, b, c, e;

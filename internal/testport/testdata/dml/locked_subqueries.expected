@@ -198,6 +198,48 @@ SET
 ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
 :q select * from (select a.i, b.i j from a left join b on a.i = b.i) z for update of z;
 ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+-- The row of a UNION ALL is computed by its members.
+create table e (i int);
+CREATE TABLE
+analyze e;
+ANALYZE
+:q select * from (select i, x from b union all select i + 1, 'c' from c) s, a where s.i = a.i for update of a;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ LockRows
+   Output: b.i, b.x, a.i, a.x, a.ctid, (ROW(b.i, b.x))
+   ->  Hash Join
+         Output: b.i, b.x, a.i, a.x, a.ctid, (ROW(b.i, b.x))
+         Inner Unique: true
+         Hash Cond: (b.i = a.i)
+         ->  Append
+               ->  Seq Scan on public.b
+                     Output: b.i, b.x, ROW(b.i, b.x)
+               ->  Seq Scan on public.c
+                     Output: (c.i + 1), 'c'::text, ROW((c.i + 1), 'c'::text)
+         ->  Hash
+               Output: a.i, a.x, a.ctid
+               ->  Seq Scan on public.a
+                     Output: a.i, a.x, a.ctid
+(15 rows)
+
+:q select * from c, (select i from e union all select i from b) s where s.i = c.i;
+            QUERY PLAN            
+----------------------------------
+ Hash Join
+   Output: c.i, c.x, e.i
+   Hash Cond: (e.i = c.i)
+   ->  Append
+         ->  Seq Scan on public.e
+               Output: e.i
+         ->  Seq Scan on public.b
+               Output: b.i
+   ->  Hash
+         Output: c.i, c.x
+         ->  Seq Scan on public.c
+               Output: c.i, c.x
+(12 rows)
+
 -- not pulled up
 :q select * from (select i, count(*) from b group by i) s, a where s.i = a.i for update of s;
 ERROR:  FOR UPDATE is not allowed with GROUP BY clause
@@ -249,5 +291,5 @@ rollback;
 ROLLBACK
 drop view va;
 DROP VIEW
-drop table a, b, c;
+drop table a, b, c, e;
 DROP TABLE

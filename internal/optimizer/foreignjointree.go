@@ -79,7 +79,9 @@ func foreignTreeOf(n Node, ctx *resolveContext, cat catalog.Catalog, onlySubquer
 	for _, scan := range b.scans {
 		scan.rtableLen = b.rtLen
 	}
-	t.setRead(b.need, t.otherNames(ctx))
+	if !b.need.namesRow(ctx.bindings) {
+		t.setRead(b.need, t.otherNames(ctx))
+	}
 	return b, t, b.offer(t)
 }
 
@@ -195,10 +197,17 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	}
 	next, all, scans := b.next, len(b.all), len(b.scans)
 	var place *foreignRTBody
+	bodies := b.bodies
 	if len(b.bodies) > 0 {
 		place, b.bodies = &b.bodies[0], b.bodies[1:]
 	}
 	if t := b.subquery(n); t != nil && len(t.coords) == len(n.Output()) {
+		if !slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need != b.need }) {
+			// A join of this query that the join search planned: it has its numbers.
+			b.bodies = bodies
+			t.node, t.inner, b.subqueries = n, true, true
+			return t
+		}
 		// The scans are copies: node keeps its own.
 		top := 0
 		for _, scan := range b.scans[scans:] {
@@ -251,6 +260,17 @@ func (t *foreignTree) setRead(need *foreignNeed, others map[string]bool) {
 		t.left.setRead(need, others)
 		t.right.setRead(need, others)
 	}
+}
+
+// namesRow reports a reference to the row of one of the relations by its name.
+func (need *foreignNeed) namesRow(bindings []rangeBinding) bool {
+	reads := func(refs *foreignRefs) bool {
+		return slices.ContainsFunc(bindings, func(b rangeBinding) bool {
+			return b.table != nil && refs.cols[markedName(b.alias, b.table)][""]
+		})
+	}
+	return need != nil && (reads(&need.refs) ||
+		slices.ContainsFunc(need.conjuncts, func(c foreignConjunct) bool { return reads(&c.refs) }))
 }
 
 // readOf finds the columns of the subquery n that the query reads. others are the

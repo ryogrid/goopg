@@ -75,3 +75,25 @@ explain (verbose, costs off) delete from fa using fb where fa.a = fb.a and fb.b 
 delete from fa using fb where fa.a = fb.a and fb.b < 5;
 update fa set c = fb.c from fb where fa.a = fb.a and fb.b < 15;
 delete from fa using loc where fa.a = loc.a;
+-- joins of the other tables, conditions that stay here, trees with a foreign root
+drop trigger tr on fa;
+create function eqq(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end';
+create operator === (leftarg = int, rightarg = int, procedure = eqq);
+explain (verbose, costs off) update fa set c = 'baz' from fb join fc on fb.a = fc.a where fa.a > 5 and fa.b === fb.a returning fa.*, fb.*, fc.*;
+explain (verbose, costs off) delete from fa using fb join fc on fb.a === fc.a where fa.a > 5 and fa.b = fb.a returning fa.a;
+create table foo2child (f3 int) inherits (foo2);
+insert into foo2child values (7, 7, 7), (1, 1, 1);
+analyze loct1, loct2, foo2child, foo, bar;
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+select * from bar where f1 in (select f1 from foo2) order by f1, f2 for share;
+explain (verbose, costs off) update only bar set f2 = f2 + 100 from (select f1 from foo2 union all select f1 + 3 from foo) ss where bar.f1 = ss.f1;
+explain (verbose, costs off) select * from loc, (select a, b from fb where a < 5) s where loc.a = s.a for update of loc;
+explain (verbose, costs off) select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a for update of s;
+select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a order by 1 for update of s;
+explain (verbose, costs off) select * from loc, (select b, a + 1 from fb where a < 5) s where loc.a = s.b;
+-- the row of a subquery reads all its columns
+truncate la;
+insert into la select i, i % 5, 'a' || i from generate_series(1, 20) i;
+select t from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1 limit 2;
+select x, (select t) from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1, 2 limit 2;
+select count(distinct t) from (select fa.b, fc.b y from fa join fc using (a)) t, fb where fb.a = t.b;

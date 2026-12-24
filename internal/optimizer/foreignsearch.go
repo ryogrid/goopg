@@ -560,9 +560,9 @@ func (n *foreignNeed) addConjunct(c foreignConjunct) {
 }
 
 // resolvePulled adds what the columns of pulled-up subqueries stand for.
-func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
+func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel, bindings []rangeBinding) {
 	resolve := func(refs *foreignRefs) {
-		written := refs.n
+		written, before := refs.n, len(refs.seq)
 		// A subquery can read another pulled-up one.
 		for range pulled {
 			for _, r := range pulled {
@@ -580,7 +580,11 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					}
 					known := WalkExprHostScope(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
-							refs.add("", cr.Name)
+							qual := ""
+							if cr.SourceTableIdx != 0 {
+								qual = relationKey(cr.SourceTableIdx)
+							}
+							refs.add(qual, cr.Name)
 						}
 					})
 					if !known || exprHasSublinkPlan(r.cols[i]) {
@@ -590,6 +594,44 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 			}
 		}
 		refs.n = written
+		if len(pulled) > 0 && refs.whole[""] {
+			// `*` does not mean the relations in the subqueries.
+			delete(refs.whole, "")
+			for _, b := range bindings {
+				if !b.pulledHidden && b.table != nil {
+					refs.whole[markedName(b.alias, b.table)] = true
+				}
+			}
+			var seq []foreignRef
+			for _, r := range refs.seq[:before] {
+				if r.qual != "" || r.col != "*" && r.col != foreignRowRef {
+					seq = append(seq, r)
+					continue
+				}
+				for i, b := range bindings {
+					switch {
+					case b.table == nil:
+					case !b.pulledHidden:
+						seq = append(seq, foreignRef{markedName(b.alias, b.table), r.col})
+					case i == 0 || !bindings[i-1].pulledHidden:
+						// The subqueries that begin here.
+						keys := map[string]bool{}
+						for _, h := range bindings[i:] {
+							if !h.pulledHidden {
+								break
+							}
+							keys[relationKey(h.sourceIdx)] = true
+						}
+						for _, c := range refs.seq[before:] {
+							if keys[c.qual] {
+								seq = append(seq, c)
+							}
+						}
+					}
+				}
+			}
+			refs.seq = append(seq, refs.seq[before:]...)
+		}
 	}
 	resolve(&n.refs)
 	for i := range n.conjuncts {
@@ -762,7 +804,7 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		body.Targets = nil
 		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
 	}
-	need.resolvePulled(ctx.pulledDerived)
+	need.resolvePulled(ctx.pulledDerived, ctx.bindings)
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
 	}

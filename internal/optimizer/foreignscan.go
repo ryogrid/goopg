@@ -42,10 +42,12 @@ type ForeignScan struct {
 	CtidColumn bool
 	NeedCtid   bool
 	// MarkCtid asks the server for the ctid too, which nothing reads: the row mark
-	// of an inheritance parent on this server has it for all its members.
+	// of an inheritance parent has it for all members if one is a local table.
 	MarkCtid bool
 	// foreignRoot says that the root of its inheritance tree is a foreign table.
 	foreignRoot bool
+	// localMembers says that the tree also has tables of this server.
+	localMembers bool
 	// TableoidColumn says that the output has a column tableoid, the last one.
 	TableoidColumn bool
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.

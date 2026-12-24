@@ -49,6 +49,7 @@ type targetWalker struct {
 	level *targetLevel
 	// members has the inheritance parents of the scans under LockRows.
 	members map[int32]int32
+	roots   map[int32]bool // foreignRoots
 	// late are the columns that expand_inherited_rtentry adds after all others, and
 	// tree is the target of the UPDATE or DELETE.
 	late map[RelOutput]bool
@@ -273,7 +274,7 @@ func unlockedMarks(n Node) []OutputEntry {
 			}
 			for _, rel := range x.BaseRels() {
 				if !rel.target {
-					out = append(out, OutputEntry{Column: leafOutput(rel, "*")})
+					out = append(out, markEntry(leafOutput(rel, "*")))
 				}
 			}
 			return out
@@ -921,14 +922,14 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *GatherMerge:
 		out = w.gather(n, x.Child, w.sortKeys(need, x.Keys, x.Child), extra, target)
 	case *LockRows:
-		w.members = x.members
+		w.members, w.roots = x.members, foreignRoots(x.Child, x.members)
 		if keys, below, ok := levelSort(PrintedNode(x.Child)); ok {
 			need = w.sortKeys(need, keys, *below) // ORDER BY is in the list before the marks
 		}
 		marks, identity := x.RowMarkOutputs()
 		w.addedLate(identity)
 		for _, m := range slices.Concat(marks, identity) {
-			need = addEntries(need, OutputEntry{Column: m})
+			need = addEntries(need, markEntry(m))
 		}
 		out = w.walk(x.Child, need, extra, listExact, target)
 	case *Distinct:
@@ -995,6 +996,33 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	return out
 }
 
+// markEntry is the junk column c. The row of a UNION ALL that is pulled up is an
+// expression, which each member computes.
+func markEntry(c RelOutput) OutputEntry {
+	if c.Column == "*" && c.Rel != nil {
+		if u := PrintedNode(c.Rel); simpleUnionAll(u) {
+			row := &RowExpr{pos: u.Pos(), Constructor: true}
+			for i, col := range u.Output() {
+				if !col.Resjunk {
+					row.Elems = append(row.Elems, &ColumnRef{pos: u.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+					row.Types = append(row.Types, col.Type)
+				}
+			}
+			return OutputEntry{Expr: row, Over: u, Home: u}
+		}
+	}
+	return OutputEntry{Column: c}
+}
+
+// attr is the key of e in targetLevel.attrs: a row that a UNION ALL returns is a
+// column too.
+func (e OutputEntry) attr() RelOutput {
+	if u, ok := e.Home.(*SetOp); ok && e.Expr != nil {
+		return RelOutput{Rel: u, Column: "*"}
+	}
+	return e.Column
+}
+
 // sortKeys adds the keys to the list of a node that sorts the rows of child.
 func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) []OutputEntry {
 	for i := range keys {
@@ -1041,7 +1069,7 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		}
 	}
 	at := func(e OutputEntry) int {
-		if i, ok := w.level.attrs[e.Column]; ok {
+		if i, ok := w.level.attrs[e.attr()]; ok {
 			return i
 		}
 		return len(w.level.attrs)
@@ -1075,14 +1103,7 @@ func (w *targetWalker) leaf(n Node, need []OutputEntry, flags int, target bool) 
 	}
 	if w.members[leafRTID(n)] != 0 {
 		// expand_inherited_rtentry adds these after all others.
-		late := []string{"tableoid"}
-		fs, ok := n.(*ForeignScan)
-		if ok {
-			late = []string{"*", "tableoid"}
-		}
-		if ok && fs.tree != nil || w.tree != nil && RowMarkColumn(n.Output()) == w.tree.Ctid {
-			late = []string{"tableoid", "ctid", "*"}
-		}
+		late := lateMarks(n, w.roots[w.members[leafRTID(n)]], w.tree)
 		slices.SortStableFunc(out, func(a, b OutputEntry) int {
 			return slices.Index(late, a.Column.Column) - slices.Index(late, b.Column.Column)
 		})
@@ -1109,7 +1130,15 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 			}
 		}
 		if x.localJoin != nil {
-			w.walk(x.localJoin, w.inputsOf(out, x), nil, listExact, true)
+			// It returns all that is fetched: also what the conditions above the
+			// join read (build_tlist_to_deparse).
+			fetched := slices.Clone(out)
+			for i, c := range x.Output() {
+				if i < len(x.Needed) && x.Needed[i] && !c.Resjunk && !systemColumn(c.Name) {
+					fetched = addEntries(fetched, w.source(x, i))
+				}
+			}
+			w.walk(x.localJoin, w.inputsOf(fetched, x), nil, listExact, true)
 		}
 		return out
 	}
@@ -1554,7 +1583,7 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	var list []OutputEntry
 	var plain func(OutputEntry)
 	plain = func(e OutputEntry) {
-		if e.Home == nil {
+		if e.Home == nil || e.attr() != e.Column {
 			list = addEntries(list, e)
 			return
 		}
@@ -1610,8 +1639,8 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
-		if _, ok := out[e.Column]; !ok && !w.late[e.Column] {
-			out[e.Column] = len(out)
+		if _, ok := out[e.attr()]; !ok && !w.late[e.Column] {
+			out[e.attr()] = len(out)
 		}
 	}
 	return out

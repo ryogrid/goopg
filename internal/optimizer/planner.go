@@ -4743,10 +4743,10 @@ func (s *rtableScope) markedRel(rtid int32) int32 {
 	return rtid
 }
 
-// memberOfLocal reports whether scan is of a member of an inheritance tree whose
-// root is a table of this server.
+// memberOfLocal reports whether scan is of a member of an inheritance tree with
+// tables of this server.
 func (s *rtableScope) memberOfLocal(scan *ForeignScan) bool {
-	return s != nil && s.appendParent[scan.RTID] != 0 && !scan.foreignRoot
+	return s != nil && s.appendParent[scan.RTID] != 0 && (!scan.foreignRoot || scan.localMembers)
 }
 
 func (s *rtableScope) setRowType(id int32, parent *catalog.Table) {
@@ -6024,6 +6024,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				memberAlias = tbl.Name
 			}
 			single := len(members) == 1
+			localMembers := slices.ContainsFunc(members, func(m *catalog.Table) bool { return m.ForeignServerName == "" })
 			var root Node
 			memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 			for _, m := range members {
@@ -6072,7 +6073,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					return nil, rangeBinding{}, err
 				}
 				if fs, ok := n.(*ForeignScan); ok {
-					fs.foreignRoot = tbl.ForeignServerName != ""
+					fs.foreignRoot, fs.localMembers = tbl.ForeignServerName != "", localMembers
 				}
 				if m != tbl {
 					// If the child has a different column order than the parent,

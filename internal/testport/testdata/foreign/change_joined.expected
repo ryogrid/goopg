@@ -771,3 +771,232 @@ update fa set c = fb.c from fb where fa.a = fb.a and fb.b < 15;
 UPDATE 3
 delete from fa using loc where fa.a = loc.a;
 DELETE 3
+-- joins of the other tables, conditions that stay here, trees with a foreign root
+drop trigger tr on fa;
+DROP TRIGGER
+create function eqq(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end';
+CREATE FUNCTION
+create operator === (leftarg = int, rightarg = int, procedure = eqq);
+CREATE OPERATOR
+explain (verbose, costs off) update fa set c = 'baz' from fb join fc on fb.a = fc.a where fa.a > 5 and fa.b === fb.a returning fa.*, fb.*, fc.*;
+                                                                                                                      QUERY PLAN                                                                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Update on r.fa
+   Output: fa.a, fa.b, fa.c, fb.a, fb.b, fb.c, fc.a, fc.b
+   Remote SQL: UPDATE r.la SET c = $2 WHERE ctid = $1 RETURNING a, b, c
+   ->  Nested Loop
+         Output: 'baz'::text, fa.ctid, fa.*, fb.*, fc.*, fb.a, fb.b, fb.c, fc.a, fc.b
+         Join Filter: (fa.b === fb.a)
+         ->  Foreign Scan
+               Output: fb.*, fb.a, fb.b, fb.c, fc.*, fc.a, fc.b
+               Relations: (r.fb) INNER JOIN (r.fc)
+               Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.a, r2.b, r2.c) END, r2.a, r2.b, r2.c, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.a, r3.b) END, r3.a, r3.b FROM (r.lb_ r2 INNER JOIN r.lc r3 ON (((r2.a = r3.a))))
+               ->  Hash Join
+                     Output: fb.*, fb.a, fb.b, fb.c, fc.*, fc.a, fc.b
+                     Hash Cond: (fb.a = fc.a)
+                     ->  Foreign Scan on r.fb
+                           Output: fb.*, fb.a, fb.b, fb.c
+                           Remote SQL: SELECT a, b, c FROM r.lb_
+                     ->  Hash
+                           Output: fc.*, fc.a, fc.b
+                           ->  Foreign Scan on r.fc
+                                 Output: fc.*, fc.a, fc.b
+                                 Remote SQL: SELECT a, b FROM r.lc
+         ->  Materialize
+               Output: fa.ctid, fa.*, fa.b
+               ->  Foreign Scan on r.fa
+                     Output: fa.ctid, fa.*, fa.b
+                     Remote SQL: SELECT a, b, c, ctid FROM r.la WHERE ((a > 5)) FOR UPDATE
+(26 rows)
+
+explain (verbose, costs off) delete from fa using fb join fc on fb.a === fc.a where fa.a > 5 and fa.b = fb.a returning fa.a;
+                                                                                                    QUERY PLAN                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on r.fa
+   Output: fa.a
+   Remote SQL: DELETE FROM r.la WHERE ctid = $1 RETURNING a
+   ->  Nested Loop
+         Output: fa.ctid, fb.*, fc.*
+         Join Filter: (fb.a === fc.a)
+         ->  Foreign Scan on r.fc
+               Output: fc.*, fc.a
+               Remote SQL: SELECT a, b FROM r.lc
+         ->  Materialize
+               Output: fa.ctid, fb.*, fb.a
+               ->  Foreign Scan
+                     Output: fa.ctid, fb.*, fb.a
+                     Relations: (r.fa) INNER JOIN (r.fb)
+                     Remote SQL: SELECT r1.ctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.a, r2.b, r2.c) END, r2.a FROM (r.la r1 INNER JOIN r.lb_ r2 ON (((r1.b = r2.a)) AND ((r1.a > 5)))) FOR UPDATE OF r1
+                     ->  Hash Join
+                           Output: fa.ctid, fb.*, fb.a
+                           Hash Cond: (fa.b = fb.a)
+                           ->  Foreign Scan on r.fa
+                                 Output: fa.ctid, fa.b
+                                 Remote SQL: SELECT b, ctid FROM r.la WHERE ((a > 5)) FOR UPDATE
+                           ->  Hash
+                                 Output: fb.*, fb.a
+                                 ->  Foreign Scan on r.fb
+                                       Output: fb.*, fb.a
+                                       Remote SQL: SELECT a, b, c FROM r.lb_
+(26 rows)
+
+create table foo2child (f3 int) inherits (foo2);
+CREATE TABLE
+insert into foo2child values (7, 7, 7), (1, 1, 1);
+INSERT 0 2
+analyze loct1, loct2, foo2child, foo, bar;
+ANALYZE
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+   ->  Nested Loop Semi Join
+         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+         Join Filter: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Seq Scan on r.bar bar_1
+                     Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on r.bar2 bar_2
+                     Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM r.loct2 FOR SHARE
+         ->  Materialize
+               Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
+               ->  Append
+                     ->  Foreign Scan on r.foo2 foo2_1
+                           Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
+                           Remote SQL: SELECT f1, f2, f3, ctid FROM r.loct1
+                     ->  Seq Scan on r.foo2child foo2_2
+                           Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
+(19 rows)
+
+select * from bar where f1 in (select f1 from foo2) order by f1, f2 for share;
+ f1 | f2 
+----+----
+  1 |  1
+  2 |  2
+  4 |  4
+  4 | 44
+(4 rows)
+
+explain (verbose, costs off) update only bar set f2 = f2 + 100 from (select f1 from foo2 union all select f1 + 3 from foo) ss where bar.f1 = ss.f1;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Update on r.bar
+   ->  Nested Loop
+         Output: (bar.f2 + 100), bar.ctid, (ROW(foo2.f1))
+         Join Filter: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Foreign Scan on r.foo2
+                     Output: ROW(foo2.f1), foo2.f1
+                     Remote SQL: SELECT f1 FROM r.loct1
+               ->  Seq Scan on r.foo2child foo2_1
+                     Output: ROW(foo2_1.f1), foo2_1.f1
+               ->  Seq Scan on r.foo
+                     Output: ROW((foo.f1 + 3)), (foo.f1 + 3)
+               ->  Foreign Scan on r.foo2 foo_1
+                     Output: ROW((foo_1.f1 + 3)), (foo_1.f1 + 3)
+                     Remote SQL: SELECT f1 FROM r.loct1
+               ->  Seq Scan on r.foo2child foo_2
+                     Output: ROW((foo_2.f1 + 3)), (foo_2.f1 + 3)
+         ->  Materialize
+               Output: bar.f2, bar.ctid, bar.f1
+               ->  Seq Scan on r.bar
+                     Output: bar.f2, bar.ctid, bar.f1
+(21 rows)
+
+explain (verbose, costs off) select * from loc, (select a, b from fb where a < 5) s where loc.a = s.a for update of loc;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ LockRows
+   Output: loc.a, loc.x, fb.a, fb.b, loc.ctid, fb.*
+   ->  Nested Loop
+         Output: loc.a, loc.x, fb.a, fb.b, loc.ctid, fb.*
+         Join Filter: (loc.a = fb.a)
+         ->  Seq Scan on r.loc
+               Output: loc.a, loc.x, loc.ctid
+         ->  Materialize
+               Output: fb.a, fb.b, fb.*
+               ->  Foreign Scan on r.fb
+                     Output: fb.a, fb.b, fb.*
+                     Remote SQL: SELECT a, b, c FROM r.lb_ WHERE ((a < 5))
+(12 rows)
+
+explain (verbose, costs off) select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a for update of s;
+                                                                                                                                 QUERY PLAN                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ LockRows
+   Output: loc.a, loc.x, fb.a, fc.b, fb.*, fc.*, loc.ctid
+   ->  Hash Join
+         Output: loc.a, loc.x, fb.a, fc.b, fb.*, fc.*, loc.ctid
+         Hash Cond: (fb.a = loc.a)
+         ->  Foreign Scan
+               Output: fb.a, fb.*, fc.b, fc.*, fc.a
+               Relations: (r.fb) INNER JOIN (r.fc)
+               Remote SQL: SELECT r3.a, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.a, r3.b, r3.c) END, r4.b, CASE WHEN (r4.*)::text IS NOT NULL THEN ROW(r4.a, r4.b) END, r4.a FROM (r.lb_ r3 INNER JOIN r.lc r4 ON (((r3.a = r4.a)))) FOR UPDATE OF r3 FOR UPDATE OF r4
+               ->  Hash Join
+                     Output: fb.a, fb.*, fc.b, fc.*, fc.a
+                     Hash Cond: (fb.a = fc.a)
+                     ->  Foreign Scan on r.fb
+                           Output: fb.a, fb.*
+                           Remote SQL: SELECT a, b, c FROM r.lb_ FOR UPDATE
+                     ->  Hash
+                           Output: fc.b, fc.*, fc.a
+                           ->  Foreign Scan on r.fc
+                                 Output: fc.b, fc.*, fc.a
+                                 Remote SQL: SELECT a, b FROM r.lc FOR UPDATE
+         ->  Hash
+               Output: loc.a, loc.x, loc.ctid
+               ->  Seq Scan on r.loc
+                     Output: loc.a, loc.x, loc.ctid
+(24 rows)
+
+select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a order by 1 for update of s;
+ a | x  | a | b  
+---+----+---+----
+ 3 | l3 | 3 |  9
+ 4 | l4 | 4 | 12
+ 5 | l5 | 5 | 15
+ 6 | l6 | 6 | 18
+(4 rows)
+
+explain (verbose, costs off) select * from loc, (select b, a + 1 from fb where a < 5) s where loc.a = s.b;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop
+   Output: loc.a, loc.x, fb.b, (fb.a + 1)
+   Join Filter: (loc.a = fb.b)
+   ->  Seq Scan on r.loc
+         Output: loc.a, loc.x
+   ->  Materialize
+         Output: fb.b, fb.a
+         ->  Foreign Scan on r.fb
+               Output: fb.b, fb.a
+               Remote SQL: SELECT a, b FROM r.lb_ WHERE ((a < 5))
+(10 rows)
+
+-- the row of a subquery reads all its columns
+truncate la;
+TRUNCATE TABLE
+insert into la select i, i % 5, 'a' || i from generate_series(1, 20) i;
+INSERT 0 20
+select t from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1 limit 2;
+   t    
+--------
+ (0,15)
+ (0,15)
+(2 rows)
+
+select x, (select t) from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1, 2 limit 2;
+ x  |   t    
+----+--------
+ l1 | (0,15)
+ l1 | (1,18)
+(2 rows)
+
+select count(distinct t) from (select fa.b, fc.b y from fa join fc using (a)) t, fb where fb.a = t.b;
+ count 
+-------
+     5
+(1 row)
+
