@@ -925,7 +925,7 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
-	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusUpdate}
+	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusUpdate, deletes: true}
 	recheck := func(latest Row) (bool, error) {
 		if o.merge != nil {
 			o.merge.latest, o.merge.ptr = latest, t.ptr

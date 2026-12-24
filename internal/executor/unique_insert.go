@@ -212,6 +212,14 @@ func noteKeyHolder(ctx *Context, h storage.HeapTupleHeader) {
 	}
 }
 
+// noteExclusionHolder is noteKeyHolder for the check of an exclusion constraint, at the
+// tuple ptr of rel.
+func noteExclusionHolder(ctx *Context, h storage.HeapTupleHeader, ptr storage.ItemPointer, rel storage.RelFileNode) {
+	if noteKeyHolder(ctx, h); ctx.uniqueHolder != storage.InvalidTransactionID {
+		ctx.exclusionWait = &lockWait{waitRecheckExclusion, ptr, rel}
+	}
+}
+
 // openForeignXID reports that xid is another transaction that is still open.
 func openForeignXID(ctx *Context, xid storage.TransactionID) bool {
 	return ctx.TxnMgr != nil && xid != storage.InvalidTransactionID && !xidIsSelf(ctx, xid) && ctx.TxnMgr.IsXIDActive(xid)
@@ -237,16 +245,15 @@ func openForeignDeleter(ctx *Context, h storage.HeapTupleHeader) storage.Transac
 // transaction: it waits for that one to end and checks again
 // (_bt_check_unique's xwait, check_exclusion_or_unique_constraint). Two
 // transactions that wait for each other are a deadlock.
-func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
+func waitForKeyHolders(ctx *Context, check func() error) error {
 	for {
-		ctx.uniqueHolder = storage.InvalidTransactionID
+		ctx.uniqueHolder, ctx.exclusionWait = storage.InvalidTransactionID, nil
 		err := check()
 		holder := ctx.uniqueHolder
 		if err == nil || holder == storage.InvalidTransactionID {
 			return err
 		}
-		if werr := waitForXact(ctx, holder); werr != nil {
-			werr.Pos = pos
+		if werr := waitForXact(ctx, holder, ctx.exclusionWait); werr != nil {
 			return werr
 		}
 	}

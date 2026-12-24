@@ -375,7 +375,12 @@ func lockReferencedRow(ctx *Context, owner, stored *catalog.Table, fk catalog.Fo
 		return nil
 	}
 	defer ctx.beginRIQuery(parent.PartitionMethod != "")()
-	found, err := lockRowWithKey(ctx, parent, refCols, vals)
+	found := false
+	query := &riQuery{command: "SELECT 1", tbl: parent, cols: refCols, other: owner, given: fk.Columns, referenced: true}
+	err := ctx.inErrContext(query, func() (err error) {
+		found, err = lockRowWithKey(ctx, parent, refCols, vals)
+		return err
+	})
 	if err != nil || found {
 		return err
 	}
@@ -1253,7 +1258,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 			return false, nil
 		}
 		// Wait for the in-flight updater.
-		if err := waitForXact(ctx, pending.xid); err != nil {
+		if err := waitForXact(ctx, pending.xid, nil); err != nil {
 			return false, err
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's

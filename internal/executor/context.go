@@ -476,6 +476,8 @@ type Context struct {
 	// uniqueHolder is an open transaction that decides a conflict the last
 	// check found (noteKeyHolder).
 	uniqueHolder storage.TransactionID
+	// exclusionWait is what to report if the wait for it fails.
+	exclusionWait *lockWait
 
 	// heapFillfactorCache memoises the `fillfactor` reloption per relation
 	// OID for this session — goopg's stand-in for the rd_options PG reads off
