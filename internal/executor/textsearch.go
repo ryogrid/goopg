@@ -143,6 +143,9 @@ func evalTextSearchFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *
 	if null {
 		return NullDatum, nil
 	}
+	if isTextSearchQueryFunc(name) {
+		return callTextSearchQueryFunc(ctx, name, x, args)
+	}
 	if name == "to_tsvector" {
 		if t := optimizer.ExprType(x.Args[len(args)-1]); t.Name == "json" || t.Name == "jsonb" {
 			return NullDatum, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "to_tsvector of " + t.Name + " is not supported"}
@@ -220,24 +223,27 @@ func firstByte(s string) byte {
 	return s[0]
 }
 
-func evalToTSVector(args []Datum, x *optimizer.FuncCall, ctx *Context) (Datum, error) {
-	var oid uint32
-	if len(args) == 1 {
-		var err error
-		if oid, err = defaultTextSearchConfig(ctx); err != nil {
-			return NullDatum, err
+// textSearchConfigArg is the configuration that the first argument names, or the default.
+func (ctx *Context) textSearchConfigArg(given bool, x *optimizer.FuncCall, args []Datum) (*tsearch.Config, error) {
+	if !given {
+		oid, err := defaultTextSearchConfig(ctx)
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		if args[0].Kind != KindInt { // a literal, whose type the call decides
-			d, err := textSearchIn(ctx, "regconfig", args[0].StringValue(), x.Args[0].Pos())
-			if err != nil {
-				return NullDatum, err
-			}
-			args[0] = d
-		}
-		oid = uint32(args[0].Int)
+		return ctx.textSearchConfig(oid)
 	}
-	config, err := ctx.textSearchConfig(oid)
+	if args[0].Kind != KindInt { // a literal, whose type the call decides
+		d, err := textSearchIn(ctx, "regconfig", args[0].StringValue(), x.Args[0].Pos())
+		if err != nil {
+			return nil, err
+		}
+		args[0] = d
+	}
+	return ctx.textSearchConfig(uint32(args[0].Int))
+}
+
+func evalToTSVector(args []Datum, x *optimizer.FuncCall, ctx *Context) (Datum, error) {
+	config, err := ctx.textSearchConfigArg(len(args) == 2, x, args)
 	if err != nil {
 		return NullDatum, err
 	}

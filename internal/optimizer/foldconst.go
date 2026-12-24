@@ -163,6 +163,9 @@ func (f *folder) fold(e Expr) Expr {
 		// int4/int8 dispatch) that a clone must preserve. M0134-0070.
 		folded := x.withArgs(foldedArgs)
 		if folded.Op != nil {
+			if v := f.simplify(folded); v != nil {
+				return v
+			}
 			return f.inlineOrKeep(folded)
 		}
 		if out := simplifyConditionalCall(folded); out != nil {

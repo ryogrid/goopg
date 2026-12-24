@@ -173,10 +173,20 @@ func (a jsonAggregate) args(name string, args []Expr, distinct bool, pos int) er
 	return nil
 }
 
+// textSearchConversion reports the functions that read a text with a configuration. Their
+// procost is 100.
+func textSearchConversion(name string) bool {
+	switch strings.TrimPrefix(strings.ToLower(name), "pg_catalog.") {
+	case "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery":
+		return true
+	}
+	return false
+}
+
 // regconfigArg makes the literal that names the configuration a regconfig, as parse
 // analysis does: it is looked up once, and a foreign scan can tell whether to ship it.
 func regconfigArg(fc *FuncCall) {
-	if len(fc.Args) != 2 || strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.") != "to_tsvector" {
+	if len(fc.Args) != 2 || !textSearchConversion(fc.Name) {
 		return
 	}
 	if c, ok := fc.Args[0].(*StringConst); ok && c.IsUntyped() {

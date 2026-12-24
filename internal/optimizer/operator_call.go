@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/tsearch"
 )
 
 // OperatorCall is an operator expression resolved through pg_operator, as an
@@ -241,6 +242,15 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if cat == nil {
 		return nil, false, nil
 	}
+	if slices.ContainsFunc(args, IsTextSearchValue) {
+		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
+			if err != nil {
+				return nil, false, err
+			}
+			e, err := operatorFuncCall(cat, pos, r, args)
+			return e, err == nil, err
+		}
+	}
 	if e, err := castBuiltinOperator(cat, pos, code, args); e != nil || err != nil {
 		return e, err == nil, err
 	}
@@ -417,6 +427,9 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 		return fc, nil
 	}
 	// A built-in function runs as the operator it belongs to.
+	if call.OID < catalog.FirstUserOID {
+		return fc, nil // parsefunc.TextSearchOperator
+	}
 	if len(in) == 1 {
 		switch r.BuiltinOperator {
 		case "-":
@@ -494,10 +507,46 @@ func operatorSelectivity(x *FuncCall, child Node) (float64, bool) {
 	if x.Op == nil || x.Op.Quantifier != "" || x.ReturnType != "bool" {
 		return 0, false
 	}
+	if s, ok := textMatchSelectivity(x); ok && x.Op.ProcSchema == "" {
+		return s, true
+	}
 	if x.Op.Restrict == parser.OpUnknown || len(x.Args) != 2 {
 		return 0.5, true
 	}
 	return clauseSelectivity(&BinaryOp{pos: x.pos, Op: x.Op.Restrict, Left: x.Args[0], Right: x.Args[1]}, child), true
+}
+
+// IsTextSearchValue reports a tsvector or tsquery.
+func IsTextSearchValue(e Expr) bool {
+	t := exprType(e)
+	return !t.IsArray && (t.Name == "tsquery" || t.Name == "tsvector")
+}
+
+// textMatchSelectivity is tsmatchsel for a column without most common elements, and
+// contsel for the forms of @@ that take a text.
+func textMatchSelectivity(x *FuncCall) (float64, bool) {
+	switch x.Op.ProcName {
+	case "ts_match_tq", "ts_match_tt", "tsq_mcontains", "tsq_mcontained":
+		return 0.001, true
+	case "ts_match_vq", "ts_match_qv":
+	default:
+		return 0, false
+	}
+	for i, a := range x.Args {
+		c, ok := a.(*CastExpr)
+		if !ok || c.TargetType != "tsquery" {
+			continue
+		}
+		if _, isConst := x.Args[1-i].(*CastExpr); isConst {
+			continue
+		}
+		if s, ok := c.Operand.(*StringConst); ok {
+			if q, err := tsearch.ParseQuery(s.Value, nil); err == nil {
+				return q.Selectivity(), true
+			}
+		}
+	}
+	return tsearch.DefaultMatchSelectivity, true
 }
 
 // userOperatorVolatile reports whether an operator expression that is not

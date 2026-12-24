@@ -87,7 +87,7 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	if o == nil {
 		Fail("its operand types or function")
 	}
-	if oid < FirstGenbkiObjectID {
+	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) {
 		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
@@ -130,6 +130,19 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		}
 	}
 	return res, nil
+}
+
+// TextSearchOperator reports a built-in operator that runs as a call of its function, as
+// the one of a user does: goopg has no other form of it.
+func TextSearchOperator(o *OperInfo) bool {
+	const tsvector, tsquery, matchText = 3614, 3615, 3760
+	switch {
+	case o.Code == matchText:
+		return true
+	case o.Left == tsquery || o.Right == tsquery:
+		return o.Name != "=" && o.Name != "<>"
+	}
+	return o.Left == tsvector && o.Name != "=" && o.Name != "<>" && o.Name != "||"
 }
 
 // OperatorOf is ResolveOperator for a caller that wants only the operator and

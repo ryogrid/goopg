@@ -442,12 +442,13 @@ goopg has no `error_context_stack`; `ExecError.Context` is written at single pla
 
 ## 12. Text search
 
-**State.** Done: stages A and C, and of B the parser, the types' input, tsvector with its functions (`to_tsvector` of text, `strip`, `setweight`,
-`ts_delete`, `ts_filter`, `||`, `length`, conversions with arrays) and send and receive. Open: tsquery and `@@`, the dictionary templates synonym, ispell and thesaurus
-(using one is an error, 0A000), `to_tsvector` of json, ordering of tsvector (`<` compares the text), btree indexes on it.
+**State.** Done: stages A, B and C: the parser, both types with input, output, send and receive, tsvector with its functions (`to_tsvector` of text, `strip`, `setweight`,
+`ts_delete`, `ts_filter`, `||`, `length`, conversions with arrays), tsquery with its functions and operators (`to_tsquery` and the like, `@@`, `&&`, `!!`, `<->`, `@>`, `numnode`, `querytree`).
+These operators run as calls of their functions (`parsefunc.TextSearchOperator`), like the one of a user. Open: the dictionary templates synonym, ispell and thesaurus
+(using one is an error, 0A000), `to_tsvector` of json, ORDER BY and min/max on both types (they compare the text), btree indexes on it.
 
 - `internal/tsearch` holds the built-in rows (`catalog_*_generated.go`, from the .dat files and snowball_create.pl), which both initdb and the live views read.
-- A tsvector is stored as its canonical text, like jsonb, not in PostgreSQL's disk layout. Two equal vectors have the same text.
+- A tsvector or a tsquery is stored as its canonical text, like jsonb, not in PostgreSQL's disk layout. Two equal vectors have the same text.
 - `ctx.textSearchConfig` builds a configuration once per statement.
 - initdb writes `default_text_search_config` from lc_ctype (`find_matching_ts_config`); C and POSIX give english.
 - The configurations of the 29 languages cannot be dropped (0A000): their rows belong to no database. PostgreSQL drops them.
@@ -566,7 +567,7 @@ Total about 13–16k lines by hand, of these 6k text search, plus 43k generated.
 | P15-12 | Whole-row values: record_in, CONTEXT, `record_eq`/`record_cmp` | P15-8c; plan side: document 14 | M | `executor/expr.go`, `contrib/postgresfdw` | regress rowtypes; §13 cases | 1290; with 14: join 3, modify 1 |
 | P15-13 | pg_stat_get_activity | — | S | `catalog/builtin_srf_columns.go`, `optimizer/planner_builtin_srf.go`, `initdb/pg_stat_activity_view.go` | view and function agree; upstream script | 4276 |
 | P15-14 | Text search stage A: catalog, regconfig, default configuration | P15-8d | M | `initdb`, `catalog/sys_pg_ts_*.go`, `executor` | `\dF`, `\dFd` as in PostgreSQL | done |
-| P15-15 | Stage B: types, parser, simple dictionary, functions, `@@` | P15-14, P15-1b | L | new `internal/tsearch` | regress tstypes, tsearch (parts) | 465, 468, 474, 477; done but for tsquery and `@@` |
+| P15-15 | Stage B: types, parser, simple dictionary, functions, `@@` | P15-14, P15-1b | L | new `internal/tsearch` | regress tstypes, tsearch (parts) | 465, 468, 474, 477; done |
 | P15-16 | Stage C: generated stemmers, stop words | P15-15 | M | `scripts/gen-snowball.py`, `internal/tsearch/snowball` | word fixture for 29 languages | the same, for `english`; done |
 | P15-17 | Remaining built-ins, by family; text search D and E | P15-9, P15-15 | L each | — | regress per family | none |
 | P15-18 | Values of generated columns, columns of a domain over an array, enum values in DML | P15-3 | M | `executor/{operators_generated,enumcols,expr,domain_check}.go`, `catalog`, `optimizer/foreignvirtual.go` | generated columns × statement, 237 expressions and enum conditions against PostgreSQL | — (wrong data) |

@@ -427,6 +427,12 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 			return "", tsError(err, 0)
 		}
 		s = v.String()
+	} else if tname == "tsquery" {
+		q, err := tsearch.ParseQuery(s, nil)
+		if err != nil {
+			return "", tsError(err, 0)
+		}
+		s = q.String()
 	} else if tname == "polygon" {
 		// polygon: validate + canonicalize on assignment, mirroring poly_in
 		// (postgres/src/backend/utils/adt/geo_ops.c), same chokepoint

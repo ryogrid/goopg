@@ -95,6 +95,8 @@ func evalOperatorArray(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 			switch {
 			case x.Op.Code != parser.OpUnknown:
 				res, err = evalBinary(x.Op.Code, left, it, x.Pos(), ctx)
+			case isTextSearchQueryFunc(x.Op.ProcName):
+				res, err = callTextSearchQueryFunc(ctx, x.Op.ProcName, x, []Datum{left, it})
 			case x.Op.ProcSchema == "":
 				return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "operator " + x.Op.Name + " is not supported with " + x.Op.Quantifier}
 			default:

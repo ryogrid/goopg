@@ -3410,7 +3410,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, err
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
-		if mixesFloat(x.Op, left, right) {
+		if mixesFloat(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil

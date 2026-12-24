@@ -231,6 +231,12 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 				message, sqlCode = ee.Message, ee.Code
 			}
 		}
+	case "tsquery":
+		if _, err := tsqueryIn(nil, v, 0); err != nil {
+			if ee, ok := err.(*ExecError); ok {
+				message, sqlCode = ee.Message, ee.Code
+			}
+		}
 	case "polygon":
 		// polygon: agrees with the column-coercion path, same
 		// parsePolygonLiteral. M0134-0151.

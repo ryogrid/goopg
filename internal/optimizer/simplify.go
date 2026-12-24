@@ -258,8 +258,14 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		}
 		return &foldProc{volatile: 'i'}, parsefunc.BoolOID
 	case *FuncCall:
-		if x.Star || x.Variadic || x.Distinct || x.Op != nil || x.Name == FieldSelectFuncName {
+		if x.Star || x.Variadic || x.Distinct || x.Name == FieldSelectFuncName {
 			return nil, 0
+		}
+		if x.Op != nil {
+			if x.Op.OID >= catalog.FirstUserOID || x.Op.Quantifier != "" {
+				return nil, 0
+			}
+			return procForFold(t.c.Proc(x.Op.Proc)), t.c.Proc(x.Op.Proc).RetType
 		}
 		if x.RoutineOID != 0 {
 			return procForFold(t.c.Proc(x.RoutineOID)), x.ResultOID

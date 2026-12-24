@@ -4873,6 +4873,8 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		return NewStringDatum(pointCanonicalText(px, py)), nil
 	case "tsvector":
 		return tsvectorIn(x.Value, x.Pos())
+	case "tsquery":
+		return tsqueryIn(ctx, x.Value, x.Pos())
 	case "polygon":
 		// M0134-0151: `polygon '...'` shares the same validate+canonicalize
 		// chokepoint as a polygon column's assignment coercion
@@ -6477,6 +6479,11 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	case "tsvector":
 		if s, ok := datumAsString(d); ok {
 			return tsvectorIn(s, pos)
+		}
+		return d, nil
+	case "tsquery":
+		if s, ok := datumAsString(d); ok {
+			return tsqueryIn(ctx, s, pos)
 		}
 		return d, nil
 	case "polygon":
@@ -12861,6 +12868,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			case "tsvector":
 				_, err := tsvectorIn(v, 0)
 				return NewBoolDatum(err == nil), nil
+			case "tsquery":
+				_, err := tsqueryIn(ctx, v, 0)
+				return NewBoolDatum(err == nil), nil
 			case "polygon":
 				// M0134-0151: agrees with the column-coercion path, same
 				// parsePolygonLiteral.
@@ -14030,7 +14040,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Returns the relation for a given filenode. Stub: returns NULL.
 		return NullDatum, nil
 
-	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter":
+	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
+		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
+		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
+		"tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
+		"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt", "tsquery_cmp",
+		"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt", "tsvector_cmp":
 		return evalTextSearchFunc(name, x, slot, ctx)
 
 	case "macaddr8_set7bit":
