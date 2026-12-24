@@ -30,3 +30,9 @@ select count(k) from (select t2.id as k from (select a.id from fjc_p1 a, fjc_p b
 select t1.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
 select t1.id, t2.id from fjc_p1 t1 left join fjc_p t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id) and t2.id = 5 order by 1;
 explain (verbose, costs off) select 1 from fjc_p1 t1 left join fjc_l t2 on exists (select 1 from fjc_p1 t4 join fjc_p1 t5 on t4.id = t5.id where t4.id = t1.id);
+-- The relations of a subquery are not the target of a change.
+begin; delete from fjc_p1 t1 using (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k returning t1.id, t2.k, t2.m; rollback;
+begin; update fjc_p1 t1 set s = u from (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k returning t1.id, t2.k, t2.m, t1.s; rollback;
+begin; delete from fjc_p t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;
+begin; update fjc_p t1 set w = 9 from fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.*, t2.id; rollback;
+begin; delete from fjc_p1 t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;

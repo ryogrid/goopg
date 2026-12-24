@@ -160,7 +160,7 @@ func noteClassColumns(conjuncts []Expr, spans []leafSpan, scans []Node, need *fo
 				}
 				name := scans[i].Output()[cr.Index-spans[i].lo].Name
 				for _, l := range foreignLeavesOf(scans[i]) {
-					if l.need == need {
+					if l.need == need || l.target || l.ownNeed != nil {
 						l.classColumns = append(l.classColumns, name)
 					}
 				}
