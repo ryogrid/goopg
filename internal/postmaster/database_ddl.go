@@ -209,27 +209,6 @@ func parseAlterDatabaseConfig(sql string) (alterDatabaseConfigOp, bool) {
 	return alterDatabaseConfigOp{}, false
 }
 
-// configArrayItem runs AlterSetting's GUCArrayAdd / GUCArrayDelete
-// validation and name normalisation (misc.ConfigArrayItem) for one ALTER
-// DATABASE / ROLE ... SET or RESET entry. It returns the name to store, or a
-// non-empty SQLSTATE and message (plus the check hook's DETAIL, if any) when
-// PostgreSQL would reject the entry.
-func configArrayItem(name, value string, reset bool) (string, errcodes.Code, string, string) {
-	var v *string
-	if !reset {
-		v = &value
-	}
-	canon, err := misc.ConfigArrayItem(name, v)
-	if err == nil {
-		return canon, "", "", ""
-	}
-	var aerr *misc.AlterSystemError
-	if errors.As(err, &aerr) {
-		return "", errcodes.Code(aerr.Code), aerr.Msg, aerr.Detail
-	}
-	return "", errcodes.InvalidParameterValue, err.Error(), ""
-}
-
 // splitLeadingConfigName reads the configuration parameter name of a SET /
 // RESET clause: an identifier, downcased unless it was double-quoted, as the
 // grammar's var_name (ColId) delivers it.
@@ -1813,7 +1792,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if err := s.checkDatabaseOwner(s.settingDatabaseName(op.dbName), actingRole); err != nil {
 			return true, "", err
 		}
-		return s.applyAlterDatabaseConfig(op, liveDBName, resolveCurrent)
+		return s.applyAlterDatabaseConfig(st, op, resolveCurrent)
 	}
 	if oldName, newName, ok := databaseRenameFromAlter(normalizeCompatSQL(sql)); ok {
 		return true, "", s.renameDatabase(oldName, newName, liveDBName, actingRole)
@@ -2497,10 +2476,7 @@ type databaseTemplateRegistry interface {
 
 // applyAlterDatabaseConfig applies a parsed ALTER DATABASE ... SET/RESET
 // operation, mirroring tryHandleDatabaseDDL's (handled, notice, err) shape.
-// Naming any database other than the connection's own liveDBName is a
-// silent no-op (handled=true, err=nil) — see tryHandleDatabaseDDL's doc
-// comment for why.
-func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName string, resolveCurrent currentGUCResolver) (bool, string, error) {
+func (s *Server) applyAlterDatabaseConfig(st *ddlCallState, op alterDatabaseConfigOp, resolveCurrent currentGUCResolver) (bool, string, error) {
 	if s.cfg.Catalog == nil {
 		return false, "", nil
 	}
@@ -2544,20 +2520,12 @@ func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName s
 	if op.valueErr != nil {
 		return true, "", &databaseDDLError{code: errcodes.InvalidParameterValue, msg: op.valueErr.Error()}
 	}
-	if !op.resetAll {
-		name, code, msg, detail := configArrayItem(op.configName, op.configValue, op.reset)
-		if code != "" {
-			return true, "", &databaseDDLError{code: code, msg: msg, detail: detail}
-		}
-		op.configName = name
-	}
-	switch {
-	case op.resetAll:
-		cat.ResetAllDatabaseConfig(dbOid)
-	case op.reset:
-		cat.ResetDatabaseConfig(dbOid, op.configName)
-	default:
-		cat.SetDatabaseConfig(dbOid, op.configName, op.configValue)
+	if err := alterSetting(cat.DatabaseConfigEntries(dbOid), op.configName, op.configValue, op.reset, op.resetAll, st.settingChecks(), settingStore{
+		set:      func(name, value string) { cat.SetDatabaseConfig(dbOid, name, value) },
+		reset:    func(name string) { cat.ResetDatabaseConfig(dbOid, name) },
+		resetAll: func() { cat.ResetAllDatabaseConfig(dbOid) },
+	}); err != nil {
+		return true, "", &databaseDDLError{code: err.Code, msg: err.Message, detail: err.Detail, hint: err.Hint}
 	}
 	// B4.2: re-sync the (dbOid, setrole=0) pg_db_role_setting heap row from the
 	// current registry state — replaces RecordKindAlterDatabaseSetConfig(73)/
@@ -2633,6 +2601,14 @@ type ddlCallState struct {
 	lockBackend lmgr.BackendID
 	session     string // session user
 	inBlock     bool   // inside a transaction block
+	checks      settingChecks
+}
+
+func (st *ddlCallState) settingChecks() settingChecks {
+	if st == nil {
+		return settingChecks{}
+	}
+	return st.checks
 }
 
 func (st *ddlCallState) sessionUser() string {

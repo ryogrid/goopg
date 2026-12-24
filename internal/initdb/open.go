@@ -512,7 +512,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Before the first checkpoint, which records its counters, and before
 	// anything prunes. In storage a multi's updater is known by this hook only,
 	// for the import cycle.
-	mxStore, err := multixact.Open(abs, multixact.MultiXactId(recov.nextMulti), recov.nextMultiOffset)
+	mxStore, err := multixact.Open(abs, recov.multis)
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: %w", err)
@@ -622,6 +622,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if _, err := xlog.ReplayFromDirWithMgrAtInterruptible(mgr, filepath.Join(abs, "pg_wal"), 0, recov.redoLSN, opts.Interrupted); err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: wal replay: %w", err)
+	}
+	// A directory of PostgreSQL has no features; there redo knows all multis.
+	features := readGoopgFeatures(abs)
+	if err := mxStore.CatchUp(len(features) > 0 && !features[multiXactWALFeature]); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", err)
 	}
 	// M0149-0076: crash recovery ends where the WAL stops decoding, and
 	// PostgreSQL logs xlogreader.c's reason at LOG ("invalid record length at
@@ -875,7 +881,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Logical heap-delete (xmax stamp) change record.
 	// oldTuple carries the pre-delete heap-tuple bytes for logical
 	// replication; nil when the caller doesn't need logical decoding.
-	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
+	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A3: emit a PostgreSQL xl_heap_delete record (block ref + xmax/offnum
 		// main-data, old tuple for logical) instead of the goopg-native body.
 		payload, err := xlog.EncodeHeapDeletePGVis(rel, blk, lineSlot, xmax, oldTuple, visibleCleared(rel, blk), images...)
@@ -1003,10 +1009,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Row-lock (lock-only xmax + lock-strength) change record.
 	// M0021 tuple-level locking step 2 producer hook.
-	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, infomask, infomask2 uint16, images ...storage.Page) (storage.LSN, error) {
+	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, images ...storage.Page) (storage.LSN, error) {
 		// The lock clears the page's all-frozen bit right after logging, as
 		// the changes above do with their bits.
-		payload, err := xlog.EncodeHeapLockPG(rel, blk, lineSlot, xmax, infomask, infomask2, vm.AllFrozen(rel, blk), images...)
+		payload, err := xlog.EncodeHeapLockPG(rel, blk, lineSlot, xmax, vm.AllFrozen(rel, blk), images...)
 		if err != nil {
 			return 0, err
 		}
@@ -1016,6 +1022,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		return storage.LSN(end), nil
 	}
+
+	mxStore.SetWAL(func(info uint8, data []byte) error {
+		payload, err := xlog.EncodeMultiXactPG(info, data)
+		if err == nil {
+			_, _, err = walWriter.Append(payload)
+		}
+		return err
+	})
 
 	// Opportunistic page-pruning change record (M0046-0002). Carries
 	// the freed slot list so replay can deterministically reclaim the
@@ -1053,7 +1067,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Atomic HOT-update change record (M0046-0001). Encodes the
 	// old-slot xmax stamp + new tuple bytes on the same page in one
 	// record so replay can reconstruct the HOT chain atomically.
-	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
+	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TupleXmax, tupleBytes, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A4: emit a PostgreSQL xl_heap_update (HOT opcode) record instead of the
 		// goopg-native body. Recovery routes it to replayDecodedXLogHeapUpdate.
 		// oldTuple (REPLICA IDENTITY FULL at wal_level = logical) rides in main
@@ -1430,6 +1444,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: enable pg_xact slru mirror: %w", err)
 	}
+	clog.StartAt(recov.oldestXid)
 	// M0117-0007 Part B: wire the CLOG SLRU buffer pool's async-commit write
 	// barrier (M0117-0007 Part A, previously never connected to a live WAL
 	// writer) to walWriter.FlushUpTo. From here on, any dirty CLOG page
@@ -1478,6 +1493,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: restore pg_subtrans: %w", err)
 	}
 	txnMgr.SetSubxactMap(subxactMap)
+	txnMgr.SetMultiXacts(mxStore)
+	cat.SetDatabaseHorizons(func(dbOid uint32) (storage.TransactionID, multixact.MultiXactId) {
+		ids := executor.DatabaseFrozenIDs(pool, txnMgr, dbOid)
+		return ids.XID, ids.Multi
+	})
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
 	// COMMITTED — an aborted DELETE's xmax stamp survives physically and
@@ -2599,6 +2619,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// multisRepaired: repairLostMultiXacts and convertPreparedCTIDs ran. The
 	// features that say so are set after a checkpoint, for until then a crash can bring the old pages back.
 	var multisRepaired atomic.Bool
+	// frozenKnown: the horizons in pg_database can be trusted. frozenRecounted:
+	// since this start.
+	var frozenKnown, frozenRecounted atomic.Bool
+	frozenKnown.Store(readGoopgFeatures(abs)[frozenIDsFeature])
+	truncateMultis := multiXactTruncator(pool, txnMgr, mxStore)
 	cp := xlog.NewCheckpointer(pool, walWriter, xlog.CheckpointerConfig{
 		DataDir:             abs,
 		SegmentSize:         walCfg.SegmentSize,
@@ -2685,7 +2710,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// mirroring upstream's Insert->fullPageWrites sample.
 		TimelineIDFn:     walWriter.TimelineID,
 		FullPageWritesFn: pool.FullPageWrites,
-		NextMultiXactFn:  mxStore.Counters,
+		MultiXactFn:      mxStore.Counters,
+		OldestXidFn: func() (storage.TransactionID, uint32) {
+			if all, ok, err := executor.OldestFrozenIDs(pool, txnMgr, mxStore); ok && err == nil {
+				return all.XID, all.XIDDatabase
+			}
+			return recov.oldestXid, recov.oldestXidDB
+		},
 		// M0106-0011 follow-up (b): regenerate pg_internal.init after
 		// each checkpoint so PG standbys can always attach. Uses
 		// WithRelCacheInitLock to prevent TOCTOU races with concurrent
@@ -2701,8 +2732,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				return nil
 			}
 			if multisRepaired.CompareAndSwap(true, false) {
-				if err := addGoopgFeature(abs, multiXactFilesFeature, ctidHalvesFeature); err != nil {
+				if err := addGoopgFeature(abs, multiXactWALFeature, ctidHalvesFeature); err != nil {
 					multisRepaired.Store(true)
+					return err
+				}
+			}
+			if frozenRecounted.CompareAndSwap(true, false) {
+				if err := addGoopgFeature(abs, frozenIDsFeature); err != nil {
+					frozenRecounted.Store(true)
 					return err
 				}
 			}
@@ -2710,57 +2747,36 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				return bootstrapRelcacheInitFiles(abs)
 			})
 		},
-		// G1: durable-ordered CLOG truncation. After each checkpoint is on
-		// disk, truncate pg_xact up to a conservative horizon and emit a
-		// CLOG_TRUNCATE WAL record (via the truncate logger installed on the
-		// clog above). The horizon is min(datfrozenxid, OldestXmin):
-		//   - datfrozenxid = min(relfrozenxid) across user tables — every XID
-		//     below it is frozen in every user heap, so its status is dead;
-		//   - OldestXmin guards against truncating status still consultable by
-		//     any in-progress or future snapshot.
-		// TruncateCLOG itself never drops the page containing the horizon, is
-		// idempotent, and is nil-safe on the logger. Conservative by design:
-		// when no user table has a relfrozenxid yet, datfrozenxid is 0 and we
-		// skip truncation entirely (truncate less when in doubt).
+		// vac_truncate_clog: a transaction before the oldest datfrozenxid is in no
+		// table any more, except as committed. Nothing is removed that a snapshot
+		// could still ask for.
 		TruncateCLOGFn: func() error {
-			datFrozen := cat.DatFrozenXID()
-			if datFrozen < transam.FirstNormalTransactionID {
-				return nil // nothing frozen yet — never truncate
-			}
-			horizon := datFrozen
-			// horizon = min(datfrozenxid, OldestXmin) using wraparound-safe
-			// modular comparison (PG TransactionIdPrecedes), not plain `<`,
-			// which would mis-order XIDs across the 2^32 boundary and let
-			// truncation overrun the snapshot horizon. The `< FirstNormal`
-			// guards stay plain — they are TransactionIdIsNormal sentinel
-			// checks against the bootstrap constant, not horizon comparisons.
-			if ox := txnMgr.OldestXmin(); ox != 0 && storage.XIDPrecedes(ox, horizon) {
-				horizon = ox
-			}
-			if horizon < transam.FirstNormalTransactionID {
+			if !frozenKnown.Load() {
 				return nil
+			}
+			horizon, err := oldestNeededXID(pool, txnMgr, mxStore)
+			if err != nil || horizon == storage.InvalidTransactionID {
+				return err
 			}
 			return clog.TruncateCLOG(horizon)
 		},
-		// M0122-0009: durable-ordered pg_subtrans truncation, same horizon
-		// computation as TruncateCLOGFn (safe: subtrans truncation only needs
-		// to stay at or below the CLOG horizon, never above it — see
-		// SubxactMap.Truncate's doc comment). Bounds the in-memory subxact map
-		// and on-disk pg_subtrans SLRU segment set, both otherwise unbounded
-		// for the lifetime of a long-lived cluster.
+		// The end of a transaction gives its subtransactions their own status in
+		// pg_xact. A standby does not know all that still run on the primary.
 		TruncateSubtransFn: func() error {
-			datFrozen := cat.DatFrozenXID()
-			if datFrozen < transam.FirstNormalTransactionID {
-				return nil
+			if !txnMgr.InRecovery() {
+				return subxactMap.Truncate(txnMgr.OldestXmin())
 			}
-			horizon := datFrozen
-			if ox := txnMgr.OldestXmin(); ox != 0 && storage.XIDPrecedes(ox, horizon) {
-				horizon = ox
-			}
-			if horizon < transam.FirstNormalTransactionID {
-				return nil
+			horizon, err := oldestNeededXID(pool, txnMgr, mxStore)
+			if err != nil || horizon == storage.InvalidTransactionID {
+				return err
 			}
 			return subxactMap.Truncate(horizon)
+		},
+		TruncateMultiXactFn: func() error {
+			if !frozenKnown.Load() {
+				return nil
+			}
+			return truncateMultis()
 		},
 		// M0117-0007 Part B continuation: bound how long an async commit's
 		// deferred CLOG write-back can stay dirty in memory (see
@@ -3546,12 +3562,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
 	}
 
-	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactFilesFeature] || !have[ctidHalvesFeature]) {
+	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactWALFeature] || !have[ctidHalvesFeature]) {
 		var err error
 		if !have[ctidHalvesFeature] && len(txnMgr.PreparedXacts()) > 0 {
 			err = convertPreparedCTIDs(abs, pool, txnMgr.IsPreparedXID)
 		}
-		if err == nil && !have[multiXactFilesFeature] {
+		if err == nil && !have[multiXactWALFeature] {
 			err = repairLostMultiXacts(abs, pool, vm, cat, mxStore, txnMgr.IsPreparedXID)
 		}
 		if err != nil {
@@ -3561,6 +3577,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: rows of an older version: %w", err)
 		}
 		multisRepaired.Store(true)
+	}
+	if !standby && !recovery && !frozenKnown.Load() {
+		if err := executor.RecountFrozenIDs(pool, txnMgr, mxStore); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: look for the oldest transaction ids: %w", err)
+		}
+		frozenKnown.Store(true)
+		frozenRecounted.Store(true)
 	}
 
 	// Background WAL writer loop (M0042-0003): timer-driven periodic flush
@@ -4490,6 +4516,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// had a non-default tablespace and a legacy-format row predating this
 		// field.
 		tbl.Tablespace = tr.RelTablespace
+		tbl.RelFrozenXID, tbl.RelMinMXID = storage.TransactionID(tr.RelFrozenXID), multixact.MultiXactId(tr.RelMinMXID)
 		// Restore an explicit table access method (pg_class.relam): a
 		// partitioned table's relam is only ever set explicitly, and a
 		// storage relation's is explicit when it is not heap. M0110-0001d.
@@ -4698,6 +4725,45 @@ func (r *Runtime) SaveFSM() error {
 	return r.FSM.FSMSaveForks(r.DataDir, nil)
 }
 
+// frozenIDsFeature says that the horizons in pg_class and pg_database are right.
+const frozenIDsFeature = "frozen-ids"
+
+// oldestNeededXID is the oldest transaction whose status can be asked for, or
+// InvalidTransactionID if that is not known.
+func oldestNeededXID(pool *storage.Pool, mgr *transam.Manager, mxs *multixact.Store) (storage.TransactionID, error) {
+	all, ok, err := executor.OldestFrozenIDs(pool, mgr, mxs)
+	if err != nil || !ok {
+		return storage.InvalidTransactionID, err
+	}
+	horizon := all.XID
+	if x := mgr.OldestXmin(); storage.XIDPrecedes(x, horizon) {
+		horizon = x
+	}
+	return horizon, nil
+}
+
+// multiXactTruncator returns what truncates pg_multixact at a checkpoint. A
+// transaction may have read a MultiXactId from a row just before VACUUM removed
+// it there, so it lets those that run when it sees a horizon end first.
+func multiXactTruncator(pool *storage.Pool, mgr *transam.Manager, mxs *multixact.Store) func() error {
+	var before transam.Running
+	var agreed executor.ClusterFrozenIDs
+	return func() error {
+		all, ok, err := executor.OldestFrozenIDs(pool, mgr, mxs)
+		if err != nil || !ok {
+			return err
+		}
+		if before == nil && multixact.Precedes(mxs.Counters().Oldest, all.Multi) {
+			agreed, before = all, mgr.RunningNow()
+		}
+		if before == nil || !before.Ended() {
+			return nil
+		}
+		before = nil
+		return mxs.Truncate(agreed.Multi, agreed.MultiDatabase)
+	}
+}
+
 // xidHooksOwner is the commit log behind storage.XidCommitted and
 // storage.XidAborted: that of the cluster opened last in this process.
 var xidHooksOwner atomic.Pointer[transam.CLog]
@@ -4705,7 +4771,7 @@ var xidHooksOwner atomic.Pointer[transam.CLog]
 // Close releases the runtime's storage handles. Safe to call
 // multiple times — subsequent calls are no-ops.
 func (r *Runtime) Close() error {
-	if r == nil {
+	if r == nil || r.Pool == nil && r.StorageMgr == nil {
 		return nil
 	}
 	// M0089-0002: synchronous final checkpoint while all

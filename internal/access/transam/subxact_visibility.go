@@ -2,6 +2,9 @@ package transam
 
 import (
 	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -28,6 +31,9 @@ type SubxactMap struct {
 	mu      sync.RWMutex
 	parents map[storage.TransactionID]storage.TransactionID // subxid → parent xid
 	aborted map[storage.TransactionID]bool                  // aborted subxids
+	// children is parents turned round: the end of a transaction asks for its own
+	// subtransactions, however many others there are.
+	children map[storage.TransactionID][]storage.TransactionID
 
 	// nParents mirrors len(parents) so IsSubxact can answer the overwhelmingly
 	// common "no subtransactions at all" case without taking mu.
@@ -52,7 +58,54 @@ func NewSubxactMap() *SubxactMap {
 	return &SubxactMap{
 		parents: make(map[storage.TransactionID]storage.TransactionID),
 		aborted: make(map[storage.TransactionID]bool),
+
+		children: make(map[storage.TransactionID][]storage.TransactionID),
 	}
+}
+
+// isLink says whether parent can be subxid's parent: it is older
+// (SubTransSetParent), so a chain of parents has an end.
+func isLink(subxid, parent storage.TransactionID) bool {
+	ok := storage.XIDPrecedes(parent, subxid)
+	if !ok {
+		slog.Error("ignoring the parent of a subtransaction, which is not older", "xid", subxid, "parent", parent)
+	}
+	return ok
+}
+
+// link adds a parent link (isLink). The caller holds mu.
+func (m *SubxactMap) link(subxid, parent storage.TransactionID) {
+	old, ok := m.parents[subxid]
+	if ok && old == parent {
+		return
+	}
+	if ok {
+		m.children[old] = slices.DeleteFunc(m.children[old], func(x storage.TransactionID) bool { return x == subxid })
+	}
+	m.parents[subxid] = parent
+	m.children[parent] = append(m.children[parent], subxid)
+	m.nParents.Store(int64(len(m.parents)))
+}
+
+// descendants lists the subtransactions of top, at any level. committedOnly
+// leaves out the aborted ones with all below them.
+func (m *SubxactMap) descendants(top storage.TransactionID, committedOnly bool) (out []storage.TransactionID) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	next := top
+	for i := 0; ; i++ {
+		for _, sub := range m.children[next] {
+			if !(committedOnly && m.aborted[sub]) {
+				out = append(out, sub)
+			}
+		}
+		if i == len(out) {
+			break
+		}
+		next = out[i]
+	}
+	slices.Sort(out)
+	return out
 }
 
 // EnablePersistence turns on the on-disk pg_subtrans SLRU mirror for this
@@ -117,8 +170,9 @@ func (m *SubxactMap) RestoreFromSLRU() (int, error) {
 	}
 	m.mu.Lock()
 	for subxid, parent := range links {
-		m.parents[subxid] = parent
-		m.nParents.Store(int64(len(m.parents)))
+		if isLink(subxid, parent) {
+			m.link(subxid, parent)
+		}
 	}
 	m.mu.Unlock()
 	return len(links), nil
@@ -130,27 +184,31 @@ func (m *SubxactMap) RestoreFromSLRU() (int, error) {
 // the in-memory maps and the on-disk SLRU segment set grow without bound for
 // the lifetime of a cluster.
 //
-// oldestXact should be the same conservative horizon TruncateCLOG is called
-// with (e.g. min(datfrozenxid, OldestXmin)) — safe because any subxid below
-// that horizon belongs to a top-level transaction that has long since
-// committed or aborted, so its terminal status is already resolvable
-// directly from CLOG without ever consulting the parent chain again. Mirrors
-// PG subtrans.c:TruncateSUBTRANS, called with
-// GetOldestTransactionIdConsideredRunning() at every checkpoint; using the
-// CLOG horizon here instead is at least as conservative (never truncates
-// more than upstream would).
+// oldestXact is the oldest transaction that may still run: what is older has
+// ended together with its subtransactions, and pg_xact has the status of each
+// of them. Mirrors PG subtrans.c:TruncateSUBTRANS, called with
+// GetOldestTransactionIdConsideredRunning() at every checkpoint.
 //
 // Wraparound-safe: entry ages are compared via storage.XIDPrecedes, not a
 // plain `<`. Idempotent and safe to call repeatedly with the same or an
 // older XID.
 func (m *SubxactMap) Truncate(oldestXact storage.TransactionID) error {
 	m.mu.Lock()
-	for subxid := range m.parents {
-		if storage.XIDPrecedes(subxid, oldestXact) {
-			delete(m.parents, subxid)
-			m.nParents.Store(int64(len(m.parents)))
+	for parent, subs := range m.children {
+		subs = slices.DeleteFunc(subs, func(subxid storage.TransactionID) bool {
+			old := storage.XIDPrecedes(subxid, oldestXact)
+			if old {
+				delete(m.parents, subxid)
+			}
+			return old
+		})
+		if len(subs) == 0 {
+			delete(m.children, parent)
+		} else {
+			m.children[parent] = subs
 		}
 	}
+	m.nParents.Store(int64(len(m.parents)))
 	for subxid := range m.aborted {
 		if storage.XIDPrecedes(subxid, oldestXact) {
 			delete(m.aborted, subxid)
@@ -169,9 +227,11 @@ func (m *SubxactMap) Truncate(oldestXact storage.TransactionID) error {
 // is enabled (EnablePersistence), the parent link is also written through to
 // the on-disk pg_subtrans SLRU mirror so it survives a restart (gap G5).
 func (m *SubxactMap) Register(subxid, parentXid storage.TransactionID) {
+	if !isLink(subxid, parentXid) {
+		return
+	}
 	m.mu.Lock()
-	m.parents[subxid] = parentXid
-	m.nParents.Store(int64(len(m.parents)))
+	m.link(subxid, parentXid)
 	slru := m.slru
 	m.mu.Unlock()
 	// Best-effort durable mirror: a failed SLRU write must not break the
@@ -223,18 +283,16 @@ func (m *SubxactMap) Parent(subxid storage.TransactionID) storage.TransactionID 
 
 // TopLevelXid resolves xid to its top-level ancestor by walking the
 // parent chain. Returns xid itself when xid is not in the subxact map.
-// Detects cycles defensively (max 64 hops).
 func (m *SubxactMap) TopLevelXid(xid storage.TransactionID) storage.TransactionID {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for i := 0; i < 64; i++ {
+	for {
 		parent, ok := m.parents[xid]
 		if !ok {
 			return xid
 		}
 		xid = parent
 	}
-	return xid // cycle guard
 }
 
 // IsSubxact reports whether xid is a registered subxact XID.
@@ -486,6 +544,9 @@ func isCurrentTxXID(xid, currentXID storage.TransactionID, r SubxactResolver) bo
 // via the AddSubxactMap / SubxactMapFor helpers below. A production
 // implementation would store it in the per-txn state.
 func (m *Manager) addSubxactEntry(subxid, parentXid storage.TransactionID) {
+	if !isLink(subxid, parentXid) {
+		return
+	}
 	m.subxactMu.Lock()
 	if m.subxactParents == nil {
 		m.subxactParents = make(map[storage.TransactionID]storage.TransactionID)
@@ -566,14 +627,13 @@ func (m *Manager) TopLevelXid(xid storage.TransactionID) storage.TransactionID {
 	if m.subxactParents == nil {
 		return xid
 	}
-	for i := 0; i < 64; i++ {
+	for {
 		parent, ok := m.subxactParents[xid]
 		if !ok {
 			return xid
 		}
 		xid = parent
 	}
-	return xid
 }
 
 // IsAborted reports whether xid was individually rolled back.
@@ -650,34 +710,17 @@ func (m *Manager) SetSubxactMap(sm *SubxactMap) {
 // listed in its commit record. Replay stamps the listed XIDs with the record's
 // outcome (xact_redo_commit's TransactionIdCommitTree). M0149-0006.
 func (m *Manager) SubxidsOf(top storage.TransactionID, committedOnly bool) []storage.TransactionID {
-	var parents map[storage.TransactionID]storage.TransactionID
-	var aborted func(storage.TransactionID) bool
 	if sm := m.attachedSubxactMap(); sm != nil {
-		sm.mu.RLock()
-		parents = make(map[storage.TransactionID]storage.TransactionID, len(sm.parents))
-		for k, v := range sm.parents {
-			parents[k] = v
-		}
-		ab := make(map[storage.TransactionID]bool, len(sm.aborted))
-		for k, v := range sm.aborted {
-			ab[k] = v
-		}
-		sm.mu.RUnlock()
-		aborted = func(x storage.TransactionID) bool { return ab[x] }
-	} else {
-		m.subxactMu.RLock()
-		parents = make(map[storage.TransactionID]storage.TransactionID, len(m.subxactParents))
-		for k, v := range m.subxactParents {
-			parents[k] = v
-		}
-		m.subxactMu.RUnlock()
-		aborted = m.IsAborted
+		return sm.descendants(top, committedOnly)
 	}
+	m.subxactMu.RLock()
+	parents := maps.Clone(m.subxactParents)
+	m.subxactMu.RUnlock()
 	var out []storage.TransactionID
 	for sub := range parents {
 		x, ok, rolledBack := sub, false, false
-		for i := 0; i < 64; i++ {
-			if aborted(x) {
+		for {
+			if m.IsAborted(x) {
 				rolledBack = true
 			}
 			p, has := parents[x]

@@ -10424,6 +10424,8 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		case x.IsNonCorrelated:
 			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
 		default:
+			// All sublinks of the statement share the store: the row alone
+			// is the key of another sublink too.
 			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 		}
 		// Correlated results may be cached only when the inner plan is

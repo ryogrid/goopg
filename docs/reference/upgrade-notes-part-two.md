@@ -177,6 +177,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column
@@ -640,7 +655,7 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
-Two more gave wrong rows whenever a statement had a certain form:
+Five more gave wrong rows whenever a statement had a certain form:
 
 - `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
   the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
@@ -648,8 +663,63 @@ Two more gave wrong rows whenever a statement had a certain form:
 - A list of column aliases that uses the name of another column of the table, as in
   `FROM s AS x(b, a)` for the columns `a, b`: rows were missing if an index was used, and
   an `UPDATE` through a view of this form could change the wrong column.
+- `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
+  ignored, and the values went into the first columns of the table in their order. With
+  `ON CONFLICT` the wrong row could be updated, or a new one inserted.
+- Two conditions `x IN (SELECT ...)`, `NOT IN`, `= ANY` or `op ALL` in one statement whose
+  subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
+  `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
+  could change or delete the wrong rows.
+- A subquery that reads the `ctid` of the outer row read the `ctid` of its own row. The
+  usual statement for removing duplicates, `DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM
+  t z WHERE z.k = t.k AND z.ctid > t.ctid)`, deleted all rows, and the form with `EXISTS`
+  and `<` none. `SET`, `RETURNING`, `MERGE` and the target list of `SELECT` were wrong too.
 
 Look for such statements in applications and views, and check what they have written.
+
+## Exclusion constraints
+
+Older versions checked an `EXCLUDE` constraint for `INSERT` only. `UPDATE`, `COPY`, `MERGE`
+and `INSERT ... ON CONFLICT` could store rows that conflict, and so could two sessions that
+inserted at the same time. For a constraint `EXCLUDE USING gist (a WITH &&)` this finds
+them:
+
+```sql
+SELECT x.ctid, y.ctid FROM t x JOIN t y ON x.a && y.a AND x.ctid < y.ctid;
+```
+
+If the constraint has a `WHERE` condition, add it for both rows.
+
+## Roles that were renamed
+
+After `ALTER ROLE ... RENAME`, older versions gave the tables of the role to the bootstrap
+superuser at their next change or at a restart, and `GRANT` or `REVOKE` could drop the
+entries of the role. What the files no longer have cannot be found again. If a role was
+ever renamed, look for tables that `postgres` should not own, and give them back with
+`ALTER TABLE ... OWNER TO`:
+
+```sql
+SELECT oid::regclass, relkind FROM pg_class WHERE relowner = 10 AND oid >= 16384;
+```
+
+Entries of privileges without a grantor, or with a number for a name, need `REVOKE ALL` and
+a new `GRANT`:
+
+```sql
+SELECT oid::regclass, relacl FROM pg_class
+  WHERE relacl::text ~ '/[,}]' OR relacl::text ~ '[{,/"][0-9]+[=,}"/]';
+```
+
+## Parameters stored for roles
+
+In older versions an ordinary role could store parameters for itself that only a superuser
+may set, for example `ALTER ROLE joe SET session_replication_role = 'replica'`, which skips
+triggers and foreign keys. They stay stored. Look at all of them, and remove what does not
+belong there with `ALTER ROLE ... RESET`:
+
+```sql
+SELECT setdatabase, setrole::regrole, setconfig FROM pg_db_role_setting;
+```
 
 ## DDL waits for open transactions
 

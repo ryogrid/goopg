@@ -203,7 +203,7 @@ func (o *nestedLoopIndexJoinOp) Open(ctx *Context) error {
 	// entries are never addressed.
 	want := o.outerWidth + o.innerWidth
 	if o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti {
-		want = o.outerWidth
+		want = o.outerWidth + len(o.plan.InnerMarks())
 	}
 	if got := len(o.Schema()); got != want {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(),
@@ -302,6 +302,9 @@ func (o *nestedLoopIndexJoinOp) Next() (TupleSlot, error) {
 			if o.plan.Type == optimizer.JoinTypeSemi {
 				o.innerExhausted = true
 				o.outerOnly.row = o.currentOuter
+				if marks := o.plan.InnerMarks(); len(marks) > 0 {
+					o.outerOnly.row = rowWithMarks(o.currentOuter, innerRow, marks)
+				}
 				return o.outerOnly, nil
 			}
 			// M0063-0004: Anti's qualifying inner match means

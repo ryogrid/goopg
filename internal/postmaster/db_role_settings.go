@@ -1,9 +1,11 @@
 package postmaster
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -76,6 +78,91 @@ func (s *Server) settingDatabaseOid(dbName string) (uint32, bool) {
 		return src.DatabaseDisplayOIDByName(strings.ToLower(name))
 	}
 	return 0, false
+}
+
+// settingChecks are the checks of a session on a setting that is stored
+// (validate_option_array_item): may it name the parameter, and may it set it.
+// nil ones are not made.
+type settingChecks struct {
+	name, privilege func(name string) error
+}
+
+func sessionSettingChecks(sess *misc.SessionRegistry) settingChecks {
+	if sess == nil {
+		return settingChecks{}
+	}
+	return settingChecks{name: sess.CheckAssignableName, privilege: sess.CheckSetPrivilege}
+}
+
+// check returns the name under which the setting is stored. value is nil for
+// RESET, which may name a parameter under a reserved prefix.
+func (c settingChecks) check(name string, value *string) (string, error) {
+	if value != nil && c.name != nil {
+		if err := c.name(name); err != nil {
+			return "", err
+		}
+	}
+	stored, err := misc.ConfigArrayItem(name, nil)
+	if err == nil && c.privilege != nil {
+		err = c.privilege(stored)
+	}
+	if err == nil && value != nil {
+		_, err = misc.ConfigArrayItem(name, value)
+	}
+	return stored, err
+}
+
+// settingStore changes one row of pg_db_role_setting.
+type settingStore struct {
+	set      func(name, value string)
+	reset    func(name string)
+	resetAll func()
+}
+
+// alterSetting is AlterSetting (pg_db_role_setting.c) on the row that has
+// entries now.
+func alterSetting(entries []string, name, value string, reset, resetAll bool, checks settingChecks, row settingStore) *extendedQueryError {
+	if resetAll {
+		// GUCArrayReset: what the role may not set stays.
+		kept := false
+		for _, e := range entries {
+			n, _, _ := strings.Cut(e, "=")
+			if checks.privilege != nil && checks.privilege(n) != nil {
+				kept = true
+				continue
+			}
+			row.reset(n)
+		}
+		if !kept {
+			row.resetAll()
+		}
+		return nil
+	}
+	if reset && len(entries) == 0 {
+		return nil // the parameter is not looked at then
+	}
+	v := &value
+	if reset {
+		v = nil
+	}
+	stored, err := checks.check(name, v)
+	if err != nil {
+		return storedSettingError(err)
+	}
+	if reset {
+		row.reset(stored)
+	} else {
+		row.set(stored, value)
+	}
+	return nil
+}
+
+func storedSettingError(err error) *extendedQueryError {
+	var e *misc.AlterSystemError
+	if errors.As(err, &e) {
+		return &extendedQueryError{Code: errcodes.Code(e.Code), Message: e.Msg, Detail: e.Detail, Hint: e.Hint}
+	}
+	return gucSetError(err)
 }
 
 // dbSettingDropper is the catalog surface dropDatabaseSettings needs.

@@ -529,20 +529,13 @@ func (run *roleRun) applyAlterRoleConfig(op alterRoleConfigOp) error {
 	if op.valueErr != nil {
 		return &roleError{code: errcodes.InvalidParameterValue, msg: op.valueErr.Error()}
 	}
-	if !op.resetAll {
-		name, code, msg, detail := configArrayItem(op.configName, op.configValue, op.reset)
-		if code != "" {
-			return &roleError{code: code, msg: msg, detail: detail}
-		}
-		op.configName = name
-	}
-	switch {
-	case op.resetAll:
-		r.im.ResetAllRoleConfig(roleOid, dbOid)
-	case op.reset:
-		r.im.ResetRoleConfig(roleOid, dbOid, op.configName)
-	default:
-		r.im.SetRoleConfig(roleOid, dbOid, op.configName, op.configValue)
+	checks := settingChecks{name: run.ectx.CheckSettingName, privilege: run.ectx.CheckSetPrivilege}
+	if err := alterSetting(r.im.RoleConfigEntries(roleOid, dbOid), op.configName, op.configValue, op.reset, op.resetAll, checks, settingStore{
+		set:      func(name, value string) { r.im.SetRoleConfig(roleOid, dbOid, name, value) },
+		reset:    func(name string) { r.im.ResetRoleConfig(roleOid, dbOid, name) },
+		resetAll: func() { r.im.ResetAllRoleConfig(roleOid, dbOid) },
+	}); err != nil {
+		return &roleError{code: err.Code, msg: err.Message, detail: err.Detail, hint: err.Hint}
 	}
 	if !executor.CatalogHeapSyncAvailable(run.ectx) {
 		return nil

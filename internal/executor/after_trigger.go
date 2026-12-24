@@ -69,8 +69,10 @@ type afterTriggerQuery struct {
 	failed bool
 	// firing is set while the events fire. riSnap is the snapshot that the
 	// foreign key queries share as long as nothing else runs between them.
+	// waited is set if the present one had to wait for another transaction.
 	firing bool
 	riSnap *transam.Snapshot
+	waited bool
 	// parentFKs has the answers of parentForeignKeys.
 	parentFKs map[*catalog.Table][]catalog.ForeignKey
 }
