@@ -160,7 +160,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
-- [ ] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
+- [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
 
