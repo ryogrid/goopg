@@ -287,7 +287,7 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 			s := c.schemaName(a.NamespaceOID)
 			if f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
 				p := c.userAggregate(a)
-				if p == nil {
+				if p == nil || len(a.ArgTypes) == 0 && f.NArgs > 0 { // f(*) and f("any") are the same there
 					Fail("a user aggregate of this name cannot be identified")
 				}
 				add(p)

@@ -1513,8 +1513,12 @@ func wrapSetOpBranchWithCasts(pos int, leftSchema Schema, right Node) Node {
 		lc := leftSchema[i]
 		rc := rightSchema[i]
 		if setOpNeedsCast(lc.Type.Name, rc.Type.Name) {
+			at := pos
+			if p, ok := right.(*Project); ok && isUnknownTypedArg(p.Targets[i]) {
+				at = p.Targets[i].Pos()
+			}
 			expr = &CastExpr{
-				pos:        pos,
+				pos:        at,
 				Operand:    expr,
 				TargetType: lc.Type.Name,
 				SourceType: rc.Type.Name,
@@ -19067,6 +19071,9 @@ func exprType(e Expr) catalog.Type {
 				if strings.EqualFold(arrT.Name, "int2vector") {
 					return catalog.Type{Name: "int2"}
 				}
+				if strings.EqualFold(arrT.Name, "box") || strings.EqualFold(arrT.Name, "lseg") {
+					return catalog.Type{Name: "point"}
+				}
 				// point[i] (0-based) yields the i-th coordinate as float8.
 				if strings.EqualFold(arrT.Name, "point") {
 					return catalog.Type{Name: "float8"}
@@ -20461,7 +20468,7 @@ func castTargetTakesStringLiteral(typeName string) bool {
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	if HasUserCasts(ctx.cat) {
-		defer enterCatalogScope(ctx)()
+		noteCatalogs(ctx)
 	}
 	n, err := resolveExprNode(e, ctx)
 	if err == nil {

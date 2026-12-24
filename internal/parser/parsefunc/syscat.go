@@ -271,6 +271,12 @@ func (c *Catalog) cast(src, dst uint32) (castInfo, bool) {
 		return ci, true
 	}
 	ci, ok := c.userCasts[[2]uint32{src, dst}]
+	if !ok && dst >= FirstGenbkiObjectID {
+		// CREATE TYPE AS RANGE makes a cast to the multirange type.
+		if r, multi := c.rangeByMultirange(dst); multi && r.oid == src {
+			return castInfo{context: 'e', method: 'b'}, true
+		}
+	}
 	return ci, ok
 }
 

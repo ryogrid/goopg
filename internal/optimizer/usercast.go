@@ -32,22 +32,15 @@ func userCasts(cat catalog.Catalog) *parsefunc.Catalog {
 	return nil
 }
 
-// enterCatalogScope notes that the relations in scope are those of ctx, until the function
-// it returns is called.
-func enterCatalogScope(ctx *resolveContext) func() {
+// noteCatalogs notes that a system catalog is in scope. That holds for the rest of the
+// statement: the columns can come out of a subquery.
+func noteCatalogs(ctx *resolveContext) {
 	st := planStateOf(ctx.cat)
-	if st == nil {
-		return func() {}
-	}
-	over := false
-	for c := ctx; c != nil && !over; c = c.parent {
-		over = slices.ContainsFunc(c.bindings, func(b rangeBinding) bool {
+	for c := ctx; st != nil && c != nil && !st.overCatalog; c = c.parent {
+		st.overCatalog = slices.ContainsFunc(c.bindings, func(b rangeBinding) bool {
 			return b.table != nil && (b.table.OID != 0 && b.table.OID < parsefunc.FirstGenbkiObjectID || b.table.Schema == "pg_catalog")
 		})
 	}
-	was := st.overCatalog
-	st.overCatalog = over
-	return func() { st.overCatalog = was }
 }
 
 // doesNotExist reports whether err says that no function or operator takes the types.
@@ -451,6 +444,12 @@ func castBuiltinCall(cat catalog.Catalog, x *FuncCall) (Expr, error) {
 	if unlistedFuncNames[name] || strings.HasPrefix(name, "__goopg") || schema != "" && schema != "pg_catalog" {
 		return x, nil
 	}
+	switch {
+	case name == "unnest" && len(x.Args) > 1: // is several calls, transformRangeFunction
+		return x, nil
+	case name == "satisfies_hash_partition": // the array of VARIADIC may have been empty
+		return x, nil
+	}
 	c := userCasts(cat)
 	if c == nil || !slices.ContainsFunc(x.Args, func(a Expr) bool { return c.HasUserCastFrom(typeOrZero(c, a)) }) {
 		return x, nil
@@ -738,8 +737,15 @@ func setOpUserCasts(cat catalog.Catalog, what string, left, right Node) (Node, N
 			}
 		}
 	}
+	untyped := func(n Node, i int) bool { // a literal takes the type of the other side
+		p, ok := n.(*Project)
+		return ok && i < len(p.Targets) && isUnknownTypedArg(p.Targets[i])
+	}
 	changed := false
 	for i := range min(len(ls), len(rs)) {
+		if untyped(left, i) || untyped(right, i) {
+			continue
+		}
 		in, err := castToCommon(cat, what, []Expr{lt[i], rt[i]})
 		if err != nil {
 			return nil, nil, err
@@ -884,6 +890,9 @@ func UsesOf(s *parser.SelectStmt, cat catalog.Catalog) (Uses, error) {
 // castCallArgs casts the arguments of a call of a built-in function where that takes a
 // user's cast, before the call is planned.
 func castCallArgs(cat catalog.Catalog, pos int, name parser.ObjectName, args []parser.Expr, resolve func(parser.Expr) (Expr, error)) ([]parser.Expr, error) {
+	if strings.EqualFold(name.Name, "unnest") && len(args) > 1 { // is several calls
+		return args, nil
+	}
 	c := userCasts(cat)
 	if c == nil || len(args) == 0 || !parsefunc.IsBuiltinFunction(name.Name) {
 		return args, nil

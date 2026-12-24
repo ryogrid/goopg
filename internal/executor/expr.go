@@ -6564,6 +6564,29 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return NewStringDatum(rewritten), nil
 		}
 		return d, nil
+	case "int2vector", "oidvector":
+		if d.Kind == KindString {
+			out, err := vectorIn(targetType, d.StringValue(), pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		return d, nil
+	case "inet", "cidr", "line":
+		if s, ok := datumAsString(d); ok {
+			out, err := coerceTextLikeDatum(catalog.Type{Name: targetType}, NewStringDatum(s))
+			if err != nil {
+				if ee, ok := err.(*ExecError); ok {
+					located := *ee
+					located.Pos = pos
+					err = &located
+				}
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		return d, nil
 	case "xml":
 		// `::xml` (and the implicit coercion on an `xml`-typed column
 		// INSERT/UPDATE) must be well-formed per the session xmloption GUC —
@@ -12462,6 +12485,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NewStringDatum(pe.Text), nil
 			}
+			if strings.EqualFold(x.ReturnType, "point") && len(sv) > 0 && sv[0] != '{' { // of a box or an lseg
+				first, second, ok := strings.Cut(strings.Trim(sv, "[]"), "),(")
+				switch {
+				case ok && n == 0:
+					return NewStringDatum(first + ")"), nil
+				case ok && n == 1:
+					return NewStringDatum("(" + second), nil
+				}
+				return NullDatum, nil
+			}
 			if len(sv) >= 2 && sv[0] == '(' {
 				// Geometric point "(x,y)": PostgreSQL subscripts a point
 				// 0-based, returning the i-th coordinate as float8
@@ -13901,6 +13934,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "point":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// point(x, y) → text "(x,y)" — minimal geometric point. M0097-0023.
 		if len(x.Args) == 2 {
 			av, aerr := evalExprSlot(x.Args[0], slot, ctx)
@@ -13919,7 +13955,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
+	case "path", "polygon", "circle":
+		return evalGeoFunc(x, slot, ctx, name)
+
 	case "box":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// box(point, point) → text "(max_x,max_y),(min_x,min_y)". M0097-0023.
 		if len(x.Args) == 2 {
 			av, aerr := evalExprSlot(x.Args[0], slot, ctx)
@@ -13990,6 +14032,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "lseg":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// lseg(point, point) → lseg "[(x1,y1),(x2,y2)]" — lseg_construct /
 		// statlseg_construct in geo_ops.c: unlike line_construct_pp, this
 		// stores the two points directly with no distinct-points check.
@@ -20026,6 +20071,39 @@ func castSourceType(x *optimizer.CastExpr, v Datum) catalog.Type {
 	return catalog.Type{Name: x.SourceType}
 }
 
+// castSourceVector is int2[] or oid[] if x casts an int2vector or an oidvector, else "".
+func castSourceVector(x *optimizer.CastExpr, v Datum) string {
+	if s := v.StringValue(); s != "" && s[0] == '{' {
+		return ""
+	}
+	from := strings.ToLower(x.SourceType)
+	if !strings.HasSuffix(from, "vector") && x.Operand != nil {
+		from = strings.ToLower(optimizer.ExprType(x.Operand).Name)
+	}
+	switch from {
+	case "int2vector":
+		return "int2[]"
+	case "oidvector":
+		return "oid[]"
+	case "int2", "int2[]", "oid", "oid[]":
+		// Such vectors as pg_index.indkey are declared as arrays.
+		if s := v.StringValue(); s != "" && strings.Trim(s, "0123456789 ") == "" {
+			return strings.TrimSuffix(from, "[]") + "[]"
+		}
+	}
+	return ""
+}
+
+// vectorArrayText is the array with the elements of an int2vector or oidvector; they
+// count from 0.
+func vectorArrayText(s string) string {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return "{}"
+	}
+	return fmt.Sprintf("[0:%d]={%s}", len(f)-1, strings.Join(f, ","))
+}
+
 // looksNested reports whether s can be an array, a record or a range.
 func looksNested(s string) bool {
 	return s != "" && strings.IndexByte("{[(", s[0]) >= 0
@@ -20070,6 +20148,22 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if c != nil {
 		return c.coerce(ctx, v, x)
 	}
+	if v.Kind == KindString && isMultirangeTypeName(ctx, x.TargetType) {
+		if _, isRange := lookupRangeTypeForIO(castSourceType(x, v).Name, ctx); isRange { // multirange_constructor1
+			if v.StringValue() == "empty" {
+				return NewStringDatum("{}"), nil
+			}
+			return NewStringDatum("{" + v.StringValue() + "}"), nil
+		}
+	}
+	if v.Kind == KindString && isGeoTypeName(x.TargetType) {
+		if out, ok, err := geoConvert(v.StringValue(), castSourceType(x, v).Name, x.TargetType); ok {
+			return out, err
+		}
+	}
+	if v.Kind == KindString && strings.EqualFold(x.TargetType, "cidr") && strings.EqualFold(castSourceType(x, v).Name, "inet") {
+		return inetToCidr(v.StringValue())
+	}
 	if v.Kind == KindBool {
 		// bool_int4 is an explicit cast only, so evalCast, which assignments
 		// use too, does not know it.
@@ -20087,6 +20181,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// unimplemented_feat #5(d-iv).
 	if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
 		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
+	}
+	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
+		if from := strings.ToLower(castSourceVector(x, v)); from != "" {
+			v = NewStringDatum(vectorArrayText(v.StringValue()))
+			c := *x
+			c.SourceType, c.Operand = from, nil
+			x = &c
+		}
 	}
 	if to, isArray := strings.CutSuffix(x.TargetType, "[]"); isArray && v.Kind == KindString && !isRegIdentifierTypeName(to) && !isStringTargetType(to) {
 		// The text of the elements of a reg* array is that of oid but for 0.

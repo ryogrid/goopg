@@ -1,0 +1,53 @@
+-- Casts between geometric types are functions, and box and lseg are arrays of points.
+select box('((2,0),(2,4),(0,0))'::polygon), '((2,0),(2,4),(0,0))'::polygon::box, '<(2,0),3>'::circle::box, '<(2,0),3>'::circle::point;
+     box     |     box     |                                        box                                        | point 
+-------------+-------------+-----------------------------------------------------------------------------------+-------
+ (2,4),(0,0) | (2,4),(0,0) | (4.121320343559642,2.1213203435596424),(-0.12132034355964239,-2.1213203435596424) | (2,0)
+(1 row)
+
+select b, b::polygon, b::circle, b::point, b::lseg from (select '(1,2),(3,4)'::box b) x;
+      b      |             b             |             b              |   b   |       b       
+-------------+---------------------------+----------------------------+-------+---------------
+ (3,4),(1,2) | ((1,2),(1,4),(3,4),(3,2)) | <(2,3),1.4142135623730951> | (2,3) | [(3,4),(1,2)]
+(1 row)
+
+select point '(1,2)'::box, polygon '((2,0),(2,4),(0,0))'::circle, polygon '((2,0),(2,4),(0,0))'::path, path '((2,0),(2,4),(0,0))'::polygon, lseg '((1,2),(3,4))'::point;
+     box     |                            circle                            |        path         |       polygon       | point 
+-------------+--------------------------------------------------------------+---------------------+---------------------+-------
+ (1,2),(1,2) | <(1.3333333333333333,1.3333333333333333),2.0416890506363647> | ((2,0),(2,4),(0,0)) | ((2,0),(2,4),(0,0)) | (2,3)
+(1 row)
+
+select circle(point(1,2), 3.5);
+   circle    
+-------------
+ <(1,2),3.5>
+(1 row)
+
+select polygon(4, circle '<(1,2),0>');
+ERROR:  cannot convert circle with radius zero to polygon
+select polygon(1, circle '<(1,2),1>');
+ERROR:  must request at least 2 points
+select '[(1,2),(3,4)]'::path::polygon;
+ERROR:  open path cannot be converted to polygon
+create table g (p polygon, b box);
+CREATE TABLE
+insert into g values (box '(1,2),(3,4)', point '(1,2)'), (path '((1,2),(3,4),(5,6))', null);
+INSERT 0 2
+insert into g(b) values (circle '<(1,2),3>');
+ERROR:  column "b" is of type box but expression is of type circle
+LINE 1: insert into g(b) values (circle '<(1,2),3>');
+                                        ^
+HINT:  You will need to rewrite or cast the expression.
+select p, b, p::circle, p::point, p::path, b::circle, box(p), circle(b), b[0], b[1], b[2], (b[1])[0], b[0][0] from g;
+             p             |      b      |             p              |   p   |             p             |     b     |     box     |  circle   |   b   |   b   | b | b | b 
+---------------------------+-------------+----------------------------+-------+---------------------------+-----------+-------------+-----------+-------+-------+---+---+---
+ ((1,2),(1,4),(3,4),(3,2)) | (1,2),(1,2) | <(2,3),1.4142135623730951> | (2,3) | ((1,2),(1,4),(3,4),(3,2)) | <(1,2),0> | (3,4),(1,2) | <(1,2),0> | (1,2) | (1,2) |   | 1 | 
+ ((1,2),(3,4),(5,6))       |             | <(3,4),1.885618083164127>  | (3,4) | ((1,2),(3,4),(5,6))       |           | (5,6),(1,2) |           |       |       |   |   | 
+(2 rows)
+
+select b[0], b[1], (b[1])[1] from (select '[(1,2),(3,4)]'::lseg b) x;
+   b   |   b   | b 
+-------+-------+---
+ (1,2) | (3,4) | 4
+(1 row)
+

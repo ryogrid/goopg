@@ -94,7 +94,7 @@ func checkSubscripts(cat catalog.Catalog, base Expr, at parser.Expr, n int) erro
 	}
 	switch {
 	case t.Subscript != 'r':
-	case t.Name == "name", t.Name == "point", t.Name == "int2vector", t.Name == "oidvector":
+	case t.Name == "name", t.Name == "point", t.Name == "box", t.Name == "lseg", t.Name == "int2vector", t.Name == "oidvector":
 	default:
 		return &PlanError{Pos: at.Pos(), Code: "0A000", Message: fmt.Sprintf("subscripts of type %s are not supported", c.FormatTypeBE(t.OID))}
 	}

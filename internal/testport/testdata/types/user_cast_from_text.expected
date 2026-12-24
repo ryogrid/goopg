@@ -84,3 +84,42 @@ select case vol('bar') when 'foo' then 1 when 'zoo' then 2 when 'bar' then 3 end
     3 |       1
 (1 row)
 
+create cast (int4 as ct) with inout as implicit;
+CREATE CAST
+create publication p1 for table dd (b, a);
+WARNING:  "wal_level" is insufficient to publish logical changes
+HINT:  Set "wal_level" to "logical" before creating subscriptions.
+CREATE PUBLICATION
+\dRp+ p1
+                                         Publication p1
+  Owner   | All tables | Inserts | Updates | Deletes | Truncates | Generated columns | Via root 
+----------+------------+---------+---------+---------+-----------+-------------------+----------
+ postgres | f          | t       | t       | t       | t         | none              | f
+Tables:
+    "public.dd" (a, b)
+
+select * from unnest(array[10,20], array['foo','bar'], array[1.0]);
+ unnest | unnest | unnest 
+--------+--------+--------
+     10 | foo    |    1.0
+     20 | bar    |       
+(2 rows)
+
+select '3.4'::numeric union select 'foo';
+ERROR:  invalid input syntax for type numeric: "foo"
+LINE 1: select '3.4'::numeric union select 'foo';
+                                           ^
+create table hp (a int, b int) partition by hash (a, b);
+CREATE TABLE
+select satisfies_hash_partition('hp'::regclass, 4, 0, variadic array[]::int[]);
+ERROR:  number of partitioning columns (2) does not match number of partition keys provided (0)
+create aggregate newcnt (*) (sfunc = int8inc, stype = int8, initcond = '0');
+CREATE AGGREGATE
+create aggregate newcnt ("any") (sfunc = int8inc_any, stype = int8, initcond = '0');
+CREATE AGGREGATE
+select newcnt(a) from generate_series(1,3) a;
+ newcnt 
+--------
+      3
+(1 row)
+

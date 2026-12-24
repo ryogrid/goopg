@@ -68,7 +68,7 @@ type planState struct {
 	// and in a security_invoker view.
 	// noCasts says that userCasts has found the catalog without casts of users.
 	noCasts bool
-	// overCatalog says that a system catalog is in scope (enterCatalogScope).
+	// overCatalog says that a system catalog was in scope (noteCatalogs).
 	overCatalog bool
 	// uses records what the statement itself, not the views in it, calls (UsesOf).
 	uses         *Uses

@@ -21,3 +21,13 @@ select lower(b), abs(b) from dd;
 create sequence s;
 create function vol(text) returns text language plpgsql as $$ begin perform nextval('s'); return $1; end $$;
 select case vol('bar') when 'foo' then 1 when 'zoo' then 2 when 'bar' then 3 end, currval('s');
+create cast (int4 as ct) with inout as implicit;
+create publication p1 for table dd (b, a);
+\dRp+ p1
+select * from unnest(array[10,20], array['foo','bar'], array[1.0]);
+select '3.4'::numeric union select 'foo';
+create table hp (a int, b int) partition by hash (a, b);
+select satisfies_hash_partition('hp'::regclass, 4, 0, variadic array[]::int[]);
+create aggregate newcnt (*) (sfunc = int8inc, stype = int8, initcond = '0');
+create aggregate newcnt ("any") (sfunc = int8inc_any, stype = int8, initcond = '0');
+select newcnt(a) from generate_series(1,3) a;

@@ -10844,7 +10844,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "free_chunks", Type: Type{Name: "int8"}, Ordinal: 7},
 			{Name: "used_bytes", Type: Type{Name: "int8"}, Ordinal: 8},
 			{Name: "type", Type: Type{Name: "text"}, Ordinal: 9},
-			{Name: "path", Type: Type{Name: "text"}, Ordinal: 10},
+			{Name: "path", Type: Type{Name: "int4", IsArray: true}, Ordinal: 10},
 		},
 		OID: 12142,
 	}

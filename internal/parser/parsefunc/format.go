@@ -151,7 +151,7 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 	if t == nil {
 		Fail("type of an operand")
 	}
-	if t.Subscript == 'a' {
+	if t.Subscript == 'a' && oid != Int2VectorOID && oid != OIDVectorOID {
 		if e := c.Type(t.Elem); e != nil {
 			return e.Name + "[]"
 		}

@@ -16310,6 +16310,15 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 	return formatInetAddr(family, addr, bits, isCidr), nil
 }
 
+// inetToCidr is inet_to_cidr: the bits right of the mask become zero.
+func inetToCidr(s string) (Datum, error) {
+	family, addr, bits, err := parseInetKeyText(s, false)
+	if err != nil {
+		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: %q", s)}
+	}
+	return NewStringDatum(formatInetAddr(family, maskInetAddr(addr, bits), bits, true)), nil
+}
+
 // formatInetAddr renders an (family, address, bits) triple in PG's canonical
 // inet/cidr text form — pg_inet_net_ntop (postgres/src/port/inet_net_ntop.c)
 // plus network_out's "for CIDR, add /n if not present" step (network.c:

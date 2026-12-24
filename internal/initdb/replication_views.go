@@ -548,9 +548,9 @@ func registerPublicationViews(cat *catalog.InMemory, ps *catalog.PubSub) error {
 		Schema: "pg_catalog",
 		Name:   "pg_publication",
 		Columns: []catalog.Column{
-			{Name: "oid", Type: catalog.Type{Name: "text"}},
-			{Name: "pubname", Type: catalog.Type{Name: "text"}},
-			{Name: "pubowner", Type: catalog.Type{Name: "text"}},
+			{Name: "oid", Type: catalog.Type{Name: "oid"}},
+			{Name: "pubname", Type: catalog.Type{Name: "name"}},
+			{Name: "pubowner", Type: catalog.Type{Name: "oid"}},
 			// Boolean flags: declared bool so the analyzer types bare
 			// column refs as boolean. psql's `\d` publication probe issues
 			// `WHERE p.puballtables AND pg_relation_is_publishable(...)`,
@@ -618,7 +618,7 @@ func registerPublicationViews(cat *catalog.InMemory, ps *catalog.PubSub) error {
 		Schema: "pg_catalog",
 		Name:   "pg_publication_tables",
 		Columns: []catalog.Column{
-			{Name: "pubname", Type: catalog.Type{Name: "text"}},
+			{Name: "pubname", Type: catalog.Type{Name: "name"}},
 			{Name: "schemaname", Type: catalog.Type{Name: "text"}},
 			{Name: "tablename", Type: catalog.Type{Name: "text"}},
 			{Name: "attnames", Type: catalog.Type{Name: "name", IsArray: true}},
@@ -640,13 +640,13 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		Schema: "pg_catalog",
 		Name:   "pg_subscription",
 		Columns: []catalog.Column{
-			{Name: "oid", Type: catalog.Type{Name: "text"}},
-			{Name: "subdbid", Type: catalog.Type{Name: "text"}},
+			{Name: "oid", Type: catalog.Type{Name: "oid"}},
+			{Name: "subdbid", Type: catalog.Type{Name: "oid"}},
 			// subskiplsn (ALTER SUBSCRIPTION ... SKIP), in PG's column
 			// position; rendered %X/%X. M0149-0071b.
 			{Name: "subskiplsn", Type: catalog.Type{Name: "text"}},
-			{Name: "subname", Type: catalog.Type{Name: "text"}},
-			{Name: "subowner", Type: catalog.Type{Name: "text"}},
+			{Name: "subname", Type: catalog.Type{Name: "name"}},
+			{Name: "subowner", Type: catalog.Type{Name: "oid"}},
 			// The flag columns are bool, as in PG, so a poll such as
 			// 029's `subenabled = false` type-checks (text = bool was
 			// rejected). M0149-0071a.
@@ -748,8 +748,8 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		Schema: "pg_catalog",
 		Name:   "pg_subscription_rel",
 		Columns: []catalog.Column{
-			{Name: "srsubid", Type: catalog.Type{Name: "text"}},
-			{Name: "srrelid", Type: catalog.Type{Name: "text"}},
+			{Name: "srsubid", Type: catalog.Type{Name: "oid"}},
+			{Name: "srrelid", Type: catalog.Type{Name: "oid"}},
 			{Name: "srsubstate", Type: catalog.Type{Name: "text"}},
 			{Name: "srsublsn", Type: catalog.Type{Name: "text"}},
 		},

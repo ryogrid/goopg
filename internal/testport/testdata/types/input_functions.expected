@@ -1,0 +1,93 @@
+-- A cast runs the input function of these types too, and an assigned literal at once.
+select 'x'::inet;
+ERROR:  invalid input syntax for type inet: "x"
+LINE 1: select 'x'::inet;
+               ^
+select 'x'::cidr;
+ERROR:  invalid input syntax for type cidr: "x"
+LINE 1: select 'x'::cidr;
+               ^
+select '{0,0,1}'::line;
+ERROR:  invalid line specification: A and B cannot both be zero
+LINE 1: select '{0,0,1}'::line;
+               ^
+select '[(1,2),(3,4)]'::line, '10.1/16'::cidr, '10.1.2.3'::cidr, '10.1.2.3/8'::inet::cidr, '10.0.0.0/8'::cidr::inet;
+   line   |    cidr     |    cidr     |    cidr    |    inet    
+----------+-------------+-------------+------------+------------
+ {1,-1,1} | 10.1.0.0/16 | 10.1.2.3/32 | 10.0.0.0/8 | 10.0.0.0/8
+(1 row)
+
+select '10.1.2.3/8'::cidr;
+ERROR:  invalid cidr value: "10.1.2.3/8"
+LINE 1: select '10.1.2.3/8'::cidr;
+               ^
+DETAIL:  Value has bits set to right of mask.
+create table t (a inet, b cidr, l line);
+CREATE TABLE
+insert into t(a) values ('192.168.1.2/300');
+ERROR:  invalid input syntax for type inet: "192.168.1.2/300"
+LINE 1: insert into t(a) values ('192.168.1.2/300');
+                                 ^
+insert into t(a) values (null), ('1234::1234::1234');
+ERROR:  invalid input syntax for type inet: "1234::1234::1234"
+LINE 1: insert into t(a) values (null), ('1234::1234::1234');
+                                         ^
+update t set l = 'x';
+ERROR:  invalid input syntax for type line: "x"
+LINE 1: update t set l = 'x';
+                         ^
+insert into t values ('10.1.2.3/8', '10.1.2.3/8'::inet), ('::1', '10/8');
+INSERT 0 2
+update t set b = a;
+UPDATE 2
+select * from t;
+     a      |     b      | l 
+------------+------------+---
+ 10.1.2.3/8 | 10.0.0.0/8 | 
+ ::1        | ::1/128    | 
+(2 rows)
+
+select '1 3'::int2vector::int2[], '1 3'::oidvector::oid[], ''::int2vector::int2[], '1 3'::int2vector::text, ' 1  3'::int2vector;
+    int2     |     oid     | int2 | text | int2vector 
+-------------+-------------+------+------+------------
+ [0:1]={1,3} | [0:1]={1,3} | {}   | 1 3  | 1 3
+(1 row)
+
+select '1 x'::int2vector;
+ERROR:  invalid input syntax for type smallint: "x"
+LINE 1: select '1 x'::int2vector;
+               ^
+select indkey::int2[], indkey[0] from pg_index where indexrelid = 'pg_class_oid_index'::regclass;
+  indkey   | indkey 
+-----------+--------
+ [0:0]={1} |      1
+(1 row)
+
+select 'empty'::int4range::int4multirange, '[1,3)'::int4range::int4multirange;
+ int4multirange | int4multirange 
+----------------+----------------
+ {}             | {[1,3)}
+(1 row)
+
+create type textrange as range (subtype = text, collation = "C");
+CREATE TYPE
+select 'empty'::textrange::textmultirange, '[a,b)'::textrange::textmultirange;
+ textmultirange | textmultirange 
+----------------+----------------
+ {}             | {[a,b)}
+(1 row)
+
+select '[a,b)'::textrange::int4multirange;
+ERROR:  cannot cast type textrange to int4multirange
+LINE 1: select '[a,b)'::textrange::int4multirange;
+                                 ^
+select '3.4'::numeric union select 'foo';
+ERROR:  invalid input syntax for type numeric: "foo"
+LINE 1: select '3.4'::numeric union select 'foo';
+                                           ^
+select pg_typeof(path), path[1] is not null from pg_backend_memory_contexts limit 1;
+ pg_typeof | ?column? 
+-----------+----------
+ integer[] | t
+(1 row)
+
