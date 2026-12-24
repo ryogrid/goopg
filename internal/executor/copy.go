@@ -1075,8 +1075,7 @@ func (c *CopyFromExecutor) flushBatch() error {
 	// pgstat_count_heap_insert(rel, ntuples) (heapam.c:2702), so a COPY FROM
 	// batch counts as one multi-insert of len(batch) rows. goopg's COPY never
 	// called recordRelInsert, so COPY-loaded tables carried ins=0/mod=0 and
-	// the autovacuum insert-growth triggers (needsVacuum ins arm,
-	// needsAnalyze mod arm) never fired for pgbench -i style loads
+	// the autovacuum insert-growth triggers (AutovacuumNeeds) never fired for pgbench -i style loads
 	// (M-NIGHTLY, 2026-10-31). recordRelInsert keeps INSERT's staged
 	// semantics: folded into pending immediately in autocommit, staged until
 	// COMMIT in an explicit block.

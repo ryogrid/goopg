@@ -23,6 +23,11 @@ type Stats struct {
 	Pages  int // blocks visited
 	Live   int // tuples that survived this pass
 	Dead   int // tuples reclaimed (LP_NORMAL -> LP_UNUSED)
+	// Of the survivors: the rows that a new transaction sees, and the deleted ones
+	// that an old one may see.
+	LiveTuples, RecentlyDead int
+	// The relation's pages before and after the truncation.
+	TotalPages, RelPages int
 	Frozen int // tuples of which an id was frozen
 	// SkippedAllVisible / SkippedAllFrozen count blocks jumped by the VM
 	// skip. Callers must not advance relfrozenxid when SkippedAllVisible > 0
@@ -54,13 +59,8 @@ type VacuumOptions struct {
 	// VM, when non-nil, gets ALL_VISIBLE bits set per page after the prune
 	// so index-only scans can skip heap fetches (M0046-0004).
 	VM *storage.VisibilityMap
-	// Cost-based throttling (upstream vacuum_cost_* family). Zero delay
-	// disables pacing entirely (PG default for manual VACUUM).
-	CostDelayMS   int64
-	CostLimit     int64
-	CostPageHit   int64
-	CostPageMiss  int64
-	CostPageDirty int64
+	// Delay paces the pass, or cancels it.
+	Delay *Delay
 	// Truncate drops trailing all-empty blocks after the scan
 	// (vacuum_truncate GUC / reloption / statement param).
 	Truncate bool
@@ -96,6 +96,9 @@ type VacuumOptions struct {
 	// the scan continues with an empty store. M0149-0033d.
 	MaxDeadItemBytes int64
 	FlushDeadItems   func(tids []storage.ItemPointer) error
+	// LastDeadItems does the same with those that are left after the scan,
+	// before the truncation.
+	LastDeadItems func(stats Stats) error
 	// Progress, when non-nil, receives pg_stat_progress_vacuum updates.
 	Progress *Progress
 }
@@ -152,7 +155,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	if err != nil {
 		return Stats{}, err
 	}
-	stats := Stats{OldestXmin: horizon}
+	stats := Stats{OldestXmin: horizon, TotalPages: int(nBlocks), RelPages: int(nBlocks)}
 	var freeze *freezer
 	left := oldest{}
 	if opts.Cutoffs != nil {
@@ -160,8 +163,13 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		left = oldest{freeze.cut.OldestXmin, freeze.cut.OldestMxact}
 	}
 	logPrune := pool.LogHeapPruneOpt()
-	var costSeen map[storage.BlockNumber]bool
-	var costBalance int64
+	counter := tupleCounter{mxs: opts.MultiXact, running: mgr.IsXIDActive, committed: storage.XidCommitted}
+	count := func(page storage.Page) error {
+		live, dead, err := counter.page(page)
+		stats.LiveTuples += live
+		stats.RecentlyDead += dead
+		return err
+	}
 
 	// Failsafe escalation (upstream vacuum_failsafe_age): when the horizon's
 	// age is critical, behave aggressively and drop cost pacing so the pass
@@ -170,10 +178,12 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		if nextXID := mgr.NextXID(); nextXID > horizon &&
 			int64(nextXID-horizon) >= opts.FailsafeAge {
 			opts.Aggressive = true
-			opts.CostDelayMS = 0
+			if opts.Delay != nil {
+				opts.Delay.failsafe = true
+			}
 		}
 	}
-	lastNonEmpty := storage.BlockNumber(0)
+	nonempty := storage.BlockNumber(0) // nonempty_pages
 	skipping := !opts.Aggressive && !opts.IgnoreVisibilityMap
 	if p := opts.Progress; p != nil {
 		p.HeapBlksTotal.Store(int64(nBlocks))
@@ -181,11 +191,14 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		p.setPhase(PhaseScanHeap)
 	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		if err := opts.Delay.Point(); err != nil {
+			return stats, err
+		}
 		// lazy_scan_heap: when the dead-item store has outgrown its budget,
 		// vacuum the indexes and the heap for what it holds (lazy_vacuum)
 		// before reading the next block.
 		if opts.FlushDeadItems != nil && opts.MaxDeadItemBytes > 0 && len(stats.DeadTIDs) > 0 &&
-			deadItemsBytes(stats.DeadTIDs) > opts.MaxDeadItemBytes {
+			DeadItemsBytes(stats.DeadTIDs) > opts.MaxDeadItemBytes {
 			if err := opts.FlushDeadItems(stats.DeadTIDs); err != nil {
 				return stats, err
 			}
@@ -218,7 +231,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			// on this very path (heap_vac_scan_next_block, vacuumlazy.c) —
 			// without it, a trailing run of skipped all-visible blocks looks
 			// empty to the truncation step below and live data is dropped.
-			lastNonEmpty = blk
+			nonempty = blk + 1
 			continue
 		}
 		slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -252,6 +265,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 					ids, _, lerr = freeze.unfrozen(page)
 					left.merge(ids)
 				}
+				if lerr == nil {
+					lerr = count(page)
+				}
 				slot.RUnlock()
 				pool.Unpin(slot)
 				if lerr != nil {
@@ -260,7 +276,8 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 				stats.Pages++
 				stats.Live += live
 				stats.SkippedPinned++
-				lastNonEmpty = blk
+				nonempty = blk + 1
+				opts.Delay.Page(false)
 				continue
 			}
 			lockForCleanupReportingWait(pool, slot)
@@ -283,11 +300,10 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			pool.Unpin(slot)
 			return stats, err
 		}
-		// A page is non-empty for tail truncation only while it holds a used
-		// line pointer (ItemIdIsUsed — count_nondeletable_pages): slots already
-		// reclaimed to LP_UNUSED no longer keep it.
-		if cnt, cerr := storage.PageUsedLinePointerCount(page); cerr == nil && (cnt > 0 || liveOnPage > 0) {
-			lastNonEmpty = blk
+		// Dead items do not make the page non-empty for the truncation: they
+		// are gone by then, or countNondeletablePages finds them.
+		if liveOnPage > 0 {
+			nonempty = blk + 1
 		}
 		reclaimed := pr.Reclaimed()
 		stats.Live += liveOnPage
@@ -326,9 +342,14 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		}
 		if p := opts.Progress; p != nil && len(deadItems) > 0 {
 			p.NumDeadItemIDs.Store(int64(len(stats.DeadTIDs)))
-			p.DeadTupleBytes.Store(deadItemsBytes(stats.DeadTIDs))
+			p.DeadTupleBytes.Store(DeadItemsBytes(stats.DeadTIDs))
 		}
 
+		if err := count(page); err != nil {
+			slot.Unlock()
+			pool.Unpin(slot)
+			return stats, err
+		}
 		if freeze != nil {
 			slots, ids, err := freeze.freezePage(page)
 			if err == nil && len(slots) > 0 {
@@ -377,35 +398,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			}
 			pageDirty = pageDirty || dirtied
 		}
-		// Cost-based throttling (vacuum.c:2472–2490): accumulate per-page
-		// cost; when over the limit, sleep a proportional slice capped at
-		// 4×delay. First touch in this pass counts as a miss (page had to
-		// come from disk), later touches as hits.
-		if opts.CostDelayMS > 0 {
-			if costSeen == nil {
-				costSeen = make(map[storage.BlockNumber]bool)
-			}
-			c := opts.CostPageHit
-			if !costSeen[blk] {
-				c = opts.CostPageMiss
-				costSeen[blk] = true
-			}
-			if pageDirty {
-				c += opts.CostPageDirty
-			}
-			costBalance += c
-			if costBalance >= opts.CostLimit {
-				d := opts.CostDelayMS * costBalance / opts.CostLimit
-				if d > 4*opts.CostDelayMS {
-					d = 4 * opts.CostDelayMS
-				}
-				time.Sleep(time.Duration(d) * time.Millisecond)
-				costBalance = 0
-			}
-		}
-
 		slot.Unlock()
 		pool.Unpin(slot)
+		opts.Delay.Page(pageDirty)
 		stats.Pages++
 		// stats.Live / stats.Dead are accumulated in the reclamation pass above.
 	}
@@ -426,10 +421,20 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	// Tail truncation (vacuum_truncate): drop trailing never-populated /
 	// fully-empty blocks. WAL-first emission + invalidation + smgr shrink are
 	// encapsulated in the pool helper.
-	if keep := lastNonEmpty + 1; opts.Truncate && opts.LockForTruncate != nil && keep < nBlocks && shouldAttemptTruncation(nBlocks, keep) {
+	if opts.LastDeadItems != nil {
+		if err := opts.LastDeadItems(stats); err != nil {
+			return stats, err
+		}
+	}
+	if keep := nonempty; opts.Truncate && opts.LockForTruncate != nil && keep < nBlocks && shouldAttemptTruncation(nBlocks, keep) {
 		if err := truncateHeap(pool, rel, nBlocks, keep, opts); err != nil {
 			return stats, err
 		}
+		n, err := pool.NBlocks(rel)
+		if err != nil {
+			return stats, err
+		}
+		stats.RelPages = int(n)
 	}
 	return stats, nil
 }

@@ -617,7 +617,7 @@ func TestVacuumTailTruncationDropsUnusedTail(t *testing.T) {
 		t.Fatalf("pass 1 truncated to %d blocks while LP_DEAD items remained — index entries would dangle", n)
 	}
 	// The index pass completes: dead items become LP_UNUSED.
-	if _, err := VacuumDeadItems(pool, rel, st1.DeadTIDs, Visibility{}); err != nil {
+	if _, err := VacuumDeadItems(pool, rel, st1.DeadTIDs, Visibility{}, nil); err != nil {
 		t.Fatalf("VacuumDeadItems: %v", err)
 	}
 

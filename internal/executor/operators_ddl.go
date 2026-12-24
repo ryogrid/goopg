@@ -8545,7 +8545,7 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// the catalog entry is actually removed (immediately for autocommit DROP, and
 	// at commit for the deferred-drop path that funnels through here).
 	// M0118-0009 (`stats`, rung 6; design 0118-0128).
-	relStats.dropTable(relOID)
+	relStats.dropTable(relKey(o.ctx, relOID))
 	// The commit record names the stats entries of the table and its indexes
 	// (heap_drop_with_catalog / index_drop → pgstat_drop_relation), so a
 	// standby drops them when it replays the commit. M0149-0032b.
@@ -19420,6 +19420,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				if err := storage.PageSetHeapTupleXmax(page, lineNo, xmax); err != nil {
 					continue
 				}
+				countCatalogChange(ctx, rel, recordRelDelete)
 				// No HEAP_XMAX_COMMITTED yet: PostgreSQL trusts hint bits, and
 				// would not see the row of a DROP that was rolled back.
 				// M0146-0063b: a deleted row leaves the page not all-visible.
@@ -20823,6 +20824,7 @@ func writeHeapRowCanonical(ctx *Context, rel storage.RelFileNode, cols []catalog
 		return tid, err
 	}
 	logLogicalCatalogChange(ctx, rel)
+	countCatalogChange(ctx, rel, recordRelInsert)
 	return tid, nil
 }
 
@@ -22194,10 +22196,10 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					// pgstat_drop_relation for the table and its indexes, as
 					// dropTableByRefImmediate does. M0149-0032b.
 					for _, idx := range idxs {
-						relStats.dropTable(idx.OID)
+						relStats.dropTable(relKey(o.ctx, idx.OID))
 						noteRelationStatsDrop(o.ctx, idx.OID)
 					}
-					relStats.dropTable(t.OID)
+					relStats.dropTable(relKey(o.ctx, t.OID))
 					noteRelationStatsDrop(o.ctx, t.OID)
 				}
 				// Emit NOTICE with total cascade count. reportDependentObjects

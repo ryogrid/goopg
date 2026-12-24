@@ -283,6 +283,9 @@ func OldestFrozenIDs(pool *storage.Pool, mgr *transam.Manager, mxs *multixact.St
 // DatabaseFrozenIDs reads datfrozenxid and datminmxid of a database.
 func DatabaseFrozenIDs(pool *storage.Pool, mgr *transam.Manager, dbOid uint32) FrozenIDs {
 	ids := FrozenIDs{storage.FirstNormalTransactionID, multixact.FirstMultiXactId}
+	if !pool.Exists(pgDatabaseRel()) { // reading would create it
+		return ids
+	}
 	s := frozenStore{pool: pool, mgr: mgr}
 	err := s.forEach(pgDatabaseRel(), false, func(_ *storage.Slot, _ uint16, cols []byte) (bool, error) {
 		if len(cols) < databaseFrozenOffset+8 || binary.LittleEndian.Uint32(cols) != dbOid {

@@ -9,11 +9,7 @@ import "github.com/goopg/goopg/internal/catalog"
 // scope to the connection's own database via ctx.CurrentDatabaseOid — so a table in
 // one database is invisible from another. Falls back to the static DefaultDBOid
 // VirtualRows shape (returns nil here) when no InMemory catalog is reachable.
-//
-// goopg has no incremental pgstat mutation counters (no PgStat_StatTabEntry), so
-// every per-tuple/scan counter is a faithful 0 and every last_* timestamp is NULL;
-// relid / schemaname / relname are real and n_live_tup is backed by the ANALYZE
-// reltuples estimate. See catalog.PGStatTablesRowsForDBOid and
+// See catalog.PGStatTablesRowsForDBOid and
 // docs/design/0122-0003-pg-stat-user-tables.md.
 func fetchStatTablesRows(ctx *Context, scope catalog.StatTableScope) [][]string {
 	if ctx == nil || ctx.Catalog == nil {

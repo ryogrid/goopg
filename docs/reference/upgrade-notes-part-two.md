@@ -692,3 +692,27 @@ ORDER BY l.relation, l.granted DESC;
 partition also lock the partitioned table, so other sessions see them after the commit
 only. An index that an older version built while rows were being written can lack some:
 `REINDEX` it if in doubt.
+
+## Autovacuum works in every database
+
+In older versions autovacuum cleaned the tables of the database `postgres` only, and left the
+index entries of the removed rows. Its `ANALYZE` was lost, so statistics were from the last
+`ANALYZE` that somebody ran. The counters in `pg_stat_user_tables` did not show it either.
+
+Now it works in all databases. It counts changes from the first start on and does not know
+the older ones, so clean up once, in every database:
+
+```sql
+VACUUM (ANALYZE);
+```
+
+That removes the dead rows and index entries, but does not make the files smaller, except at
+the end of a table. `REINDEX` makes an index small again; it locks the table. A table that has
+grown far too large gets small by dump and restore; `VACUUM FULL` does not do it yet.
+
+Expect that plans can change, since the statistics now follow the data. To keep the statistics
+of a table as they are, for instance after an import with `pg_restore_relation_stats`, turn it off:
+
+```sql
+ALTER TABLE orders SET (autovacuum_enabled = off);
+```
