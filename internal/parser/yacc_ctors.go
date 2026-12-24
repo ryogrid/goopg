@@ -600,8 +600,8 @@ func NewDropFunctionStmt(pos int, ifExists bool, name ObjectName, args []Functio
 	return &DropFunctionStmt{pos: pos, IfExists: ifExists, Name: name, Args: args, Behavior: behavior, Extras: extras}
 }
 
-func NewDropProcedureStmt(pos int, ifExists bool, name ObjectName, names []ObjectName, args []FunctionArg, behavior DropBehavior, objKind string) *DropProcedureStmt {
-	return &DropProcedureStmt{pos: pos, IfExists: ifExists, Name: name, Names: names, Args: args, Behavior: behavior, ObjKind: objKind}
+func NewDropProcedureStmt(pos int, ifExists bool, name ObjectName, extras []DropFunctionItem, args []FunctionArg, behavior DropBehavior, objKind string) *DropProcedureStmt {
+	return &DropProcedureStmt{pos: pos, IfExists: ifExists, Name: name, Extras: extras, Args: args, Behavior: behavior, ObjKind: objKind}
 }
 
 func NewFunctionConfigOp(reset, resetAll bool, name, value string) FunctionConfigOp {
