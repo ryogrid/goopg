@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
@@ -340,6 +341,11 @@ type Context struct {
 	// registry; tests leave it zero unless they care about
 	// sample-size behaviour.
 	StatsTarget int
+
+	// VacuumDelay paces the running VACUUM or ANALYZE. Autovacuum says that
+	// it is that of an autovacuum worker.
+	VacuumDelay *vacuum.Delay
+	Autovacuum  bool
 
 	// ── parallel-query settings (docs/design/parallel-query, P1) ──────────
 	//

@@ -2162,32 +2162,54 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ReturnQueryStmt:
 		// RETURN QUERY SELECT — run query and append all result rows to SETOF accumulator.
 		sql := s.QuerySrc
-		// The query text is planned as plain SQL, so every PL/pgSQL variable it
-		// references must be substituted first — exactly as the SelectIntoStmt
-		// and execPLpgSQLEmbeddedSQL siblings do. Without this NO frame variable
-		// worked here (not even a function parameter): `return query select v+n`
-		// planned `v`/`n` as missing columns and raised 42703. M0134-0172.
-		frame.bindCatalog(ctx)
-		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
+		if s.Dynamic != nil {
+			var err error
+			if sql, err = dynamicSQL(ctx, s.Dynamic, frame); err != nil {
+				return Datum{}, flowNone, err
+			}
+			chain := ctx.PLpgSQLCommitChain
+			ctx.PLpgSQLCommitChain = nil
+			defer func() { ctx.PLpgSQLCommitChain = chain }()
+		} else {
+			// The query text is planned as plain SQL, so every PL/pgSQL variable it
+			// references must be substituted first — exactly as the SelectIntoStmt
+			// and execPLpgSQLEmbeddedSQL siblings do. Without this NO frame variable
+			// worked here (not even a function parameter): `return query select v+n`
+			// planned `v`/`n` as missing columns and raised 42703. M0134-0172.
+			frame.bindCatalog(ctx)
+			if frame.trig != nil {
+				sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
+			}
+			// The routine's own OUT / RETURNS TABLE column names are excluded: they
+			// are always-NULL frame variables that shadow the result column names,
+			// so substituting them would rewrite `select a from t` to
+			// `select NULL from t`. See plpgsqlFrame.outParamNames.
+			sql = substitutePlpgsqlFrameVarsInSQL(sql, frame, frame.outParamNames...)
 		}
-		// The routine's own OUT / RETURNS TABLE column names are excluded: they
-		// are always-NULL frame variables that shadow the result column names,
-		// so substituting them would rewrite `select a from t` to
-		// `select NULL from t`. See plpgsqlFrame.outParamNames.
-		sql = substitutePlpgsqlFrameVarsInSQL(sql, frame, frame.outParamNames...)
 		stmts, perr := parser.Parse(sql)
-		if perr != nil || len(stmts) == 0 {
+		if perr != nil {
+			if s.Dynamic != nil {
+				return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
+			}
 			return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
+		}
+		if len(stmts) == 0 {
+			return Datum{}, flowNone, &ExecError{Code: "42601", Message: "empty query does not return tuples"}
 		}
 		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
+		if tag := noTuplesTag(stmts[0], plan); tag != "" {
+			return Datum{}, flowNone, &ExecError{Code: "42601", Message: tag + " query does not return tuples"}
+		}
 		if frame.record != nil {
 			if perr := frame.record.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); perr != nil {
 				return Datum{}, flowNone, perr
 			}
+		} else if want, have := resultColumnCount(ctx, r), len(columnsOfSchema(plan.Output())); want > 0 && have != want {
+			return Datum{}, flowNone, &ExecError{Code: "42804", Message: "structure of query does not match function result type",
+				Detail: fmt.Sprintf("Number of returned columns (%d) does not match expected column count (%d).", have, want)}
 		}
 		op, perr := buildStatementScoped(plan)
 		if perr != nil {
@@ -2197,6 +2219,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			op.Close()
 			return Datum{}, flowNone, perr
 		}
+		rows := int64(0)
 		for {
 			slot, rerr := op.Next()
 			if rerr == EOF {
@@ -2209,6 +2232,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if slot == nil {
 				continue
 			}
+			rows++
 			row := slot.Row()
 			if frame.record != nil {
 				if rerr := frame.record.addRow(row); rerr != nil {
@@ -2240,6 +2264,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 		}
 		op.Close()
+		frame.found, frame.rowCount = rows > 0, rows
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.RaiseStmt:
@@ -2253,32 +2278,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 	case *plpgsql.ExecuteStmt:
 		// EXECUTE expr [INTO var] [USING ...] — dynamic SQL. M0100-0005.
-		// 1. Evaluate the SQL expression.
-		sqlDatum, err := evalPLpgSQLExpr(s.Query, frame, ctx)
+		dynSQL, err := dynamicSQL(ctx, s, frame)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
-		dynSQL := sqlDatum.StringValue()
 
-		// 2. Evaluate USING parameters and substitute $N placeholders.
-		using := make([]string, len(s.Using))
-		for i, argExpr := range s.Using {
-			argDatum, perr := evalPLpgSQLExpr(argExpr, frame, ctx)
-			if perr != nil {
-				return Datum{}, flowNone, perr
-			}
-			using[i] = plpgsqlFormatDynArg(argDatum)
-			if pe, lerr := lowerPLpgSQLExpr(argExpr, frame); lerr == nil {
-				if t := optimizer.ExprType(pe); t.Name != "" && t.Name != optimizer.UnknownTypeName {
-					using[i] = typedSQLLiteral(argDatum, t, frame.cat)
-				}
-			}
-		}
-		for i := len(using); i > 0; i-- { // $10 before $1
-			dynSQL = strings.ReplaceAll(dynSQL, fmt.Sprintf("$%d", i), using[i-1])
-		}
-
-		// 3. Execute the dynamic SQL and optionally capture INTO var. A CALL in
+		// Execute the dynamic SQL and optionally capture INTO var. A CALL in
 		// it is atomic (exec_stmt_dynexecute does not set allow_nonatomic).
 		chain := ctx.PLpgSQLCommitChain
 		ctx.PLpgSQLCommitChain = nil
@@ -3996,6 +4001,84 @@ func rebuildNewRowFromFrame(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) Row {
 // execPLpgSQLEmbeddedSQL executes an embedded SQL statement from a PL/pgSQL
 // body. Trigger OLD.* / NEW.* references are substituted with literal values
 // before parsing. M0096-0012.
+// dynamicSQL is the text that EXECUTE runs, with the values of USING in place of
+// its parameters.
+func dynamicSQL(ctx *Context, s *plpgsql.ExecuteStmt, frame *plpgsqlFrame) (string, error) {
+	query, err := evalPLpgSQLExpr(s.Query, frame, ctx)
+	if err != nil {
+		return "", err
+	}
+	if query.IsNull() {
+		return "", &ExecError{Code: "22004", Message: "query string argument of EXECUTE is null"}
+	}
+	sql := query.StringValue()
+	using := make([]string, len(s.Using))
+	for i, arg := range s.Using {
+		v, err := evalPLpgSQLExpr(arg, frame, ctx)
+		if err != nil {
+			return "", err
+		}
+		using[i] = plpgsqlFormatDynArg(v)
+		if pe, lerr := lowerPLpgSQLExpr(arg, frame); lerr == nil {
+			if t := optimizer.ExprType(pe); t.Name != "" && t.Name != optimizer.UnknownTypeName {
+				using[i] = typedSQLLiteral(v, t, frame.cat)
+			}
+		}
+	}
+	for i := len(using); i > 0; i-- { // $10 before $1
+		sql = strings.ReplaceAll(sql, fmt.Sprintf("$%d", i), using[i-1])
+	}
+	return sql, nil
+}
+
+// resultColumnCount is the number of columns of a row of r's result, 0 if it is not
+// known here.
+func resultColumnCount(ctx *Context, r *catalog.Routine) int {
+	n := 0
+	for _, m := range r.ArgModes {
+		if m == "o" || m == "b" || m == "t" {
+			n++
+		}
+	}
+	if n > 0 {
+		return n
+	}
+	t := columnTypeOf(ctx, catalog.Column{Type: r.ReturnType})
+	// Not a composite type, which record and the rows of catalogs are too. What
+	// has no type of its own counts as text there.
+	composite := t.oid == 0 || t.oid >= catalog.FirstNormalObjectId || t.oid == 2249 ||
+		t.oid == 25 && !strings.EqualFold(r.ReturnType.Name, "text")
+	if _, isTable := ctx.Catalog.LookupTable(parser.ObjectName{Name: r.ReturnType.Name}); composite || isTable {
+		return 0
+	}
+	return 1
+}
+
+// noTuplesTag is the command tag of a statement that returns no tuples, and "" for
+// the others.
+func noTuplesTag(stmt parser.Stmt, plan optimizer.Node) string {
+	if len(plan.Output()) > 0 {
+		return ""
+	}
+	switch stmt.(type) {
+	case *parser.SelectStmt, *parser.ShowStmt, *parser.ExplainStmt, *parser.CallStmt, *parser.ExecuteStmt, *parser.FetchStmt:
+		return ""
+	case *parser.InsertStmt:
+		return "INSERT"
+	case *parser.UpdateStmt:
+		return "UPDATE"
+	case *parser.DeleteStmt:
+		return "DELETE"
+	case *parser.MergeStmt:
+		return "MERGE"
+	}
+	tag := DDLCommandTag(stmt)
+	if tag == "OK" {
+		tag = UtilityCommandTag(stmt)
+	}
+	return tag
+}
+
 // plpgsqlFormatDynArg formats a Datum as a SQL literal for substitution
 // into EXECUTE ... USING $N parameters. M0100-0005.
 func plpgsqlFormatDynArg(d Datum) string {

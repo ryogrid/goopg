@@ -30,6 +30,12 @@ type emptyLeafInfo struct {
 //
 // Returns the number of index entries removed.
 func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
+	return bt.VacuumIndexPagesWith(deadTIDs, nil)
+}
+
+// VacuumIndexPagesWith is VacuumIndexPages that calls page after each leaf, with
+// nothing locked, and stops at its error.
+func (bt *BTree) VacuumIndexPagesWith(deadTIDs []storage.ItemPointer, page func(dirtied bool) error) (int, error) {
 	if len(deadTIDs) == 0 {
 		// Safe to skip even with C3 ItemIDDead marks outstanding: the
 		// resurrection hazard (review MUST-FIX 1) requires the HEAP side
@@ -53,6 +59,7 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 
 	unlinkedAny := false
 	totalRemoved := 0
+	var stopped error
 
 	for cur := leftmostBlk; cur != storage.InvalidBlockNumber; {
 		slot, err := bt.pinW(cur)
@@ -215,6 +222,11 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 			unlinkedAny = true
 		}
 
+		if page != nil {
+			if stopped = page(len(deletedOffs)+len(updates) > 0); stopped != nil {
+				break
+			}
+		}
 		cur = next
 	}
 
@@ -232,7 +244,7 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 		}
 	}
 
-	return totalRemoved, nil
+	return totalRemoved, stopped
 }
 
 // findLeftmostLeaf returns the block number of the leftmost leaf page by

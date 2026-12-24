@@ -144,7 +144,7 @@ func TestVacuumDeadItemsGatedByLifecycleCapability(t *testing.T) {
 			cleanup()
 			t.Fatalf("first pass: %+v, %v", stats, err)
 		}
-		n, err := VacuumDeadItems(pool, rel, stats.DeadTIDs, Visibility{})
+		n, err := VacuumDeadItems(pool, rel, stats.DeadTIDs, Visibility{}, nil)
 		storage.SetHeapLinePointerLifecycle(false)
 		s, perr := pool.Pin(storage.BufferTag{Rel: rel, Block: 0})
 		if perr != nil {

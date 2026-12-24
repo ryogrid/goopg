@@ -67,8 +67,7 @@ func TestCopyFromFeedsPgstatRowCounters(t *testing.T) {
 		// shared (id-0) session's pending bucket first, so the deltas below
 		// count only THIS COPY.
 		relStats.flush(sessionStatsID(ctx))
-		dead0, ins0, mod0 := TriggerSnapshot(tbl.OID)
-		shared0, _ := relStats.get(tbl.OID)
+		shared0, _ := relStats.get(relKey(ctx, tbl.OID))
 
 		cf, err := NewCopyFromExecutor(ctx, &optimizer.Copy{
 			Direction:   optimizer.CopyFrom,
@@ -91,23 +90,11 @@ func TestCopyFromFeedsPgstatRowCounters(t *testing.T) {
 			t.Fatalf("%s Finish: %v", tc.table, err)
 		}
 
-		// Autovacuum-trigger counters (recordInsert's direct bumpTriggers):
-		// ins = inserted since vacuum, mod = inserted+updated+deleted since
-		// analyze, dead untouched. This is the arm the filed consequence
-		// names: needsVacuum's ins arm and needsAnalyze's mod arm.
-		dead1, ins1, mod1 := TriggerSnapshot(tbl.OID)
-		if ins1-ins0 != tc.wantCount || mod1-mod0 != tc.wantCount {
-			t.Errorf("%s: trigger counters dIns=%d dMod=%d, want %d/%d", tc.table, ins1-ins0, mod1-mod0, tc.wantCount, tc.wantCount)
-		}
-		if dead1 != dead0 {
-			t.Errorf("%s: trigger dead moved %d -> %d, COPY must not bump n_dead_tup", tc.table, dead0, dead1)
-		}
-
 		// Cumulative tier: staging folded into pending by recordRelInsert
 		// (autocommit ctx), flushed into the shared store the pg_stat_get_*
 		// getters read.
 		relStats.flush(sessionStatsID(ctx))
-		c1, ok := relStats.get(tbl.OID)
+		c1, ok := relStats.get(relKey(ctx, tbl.OID))
 		if !ok {
 			t.Fatalf("%s: no flushed shared counters after COPY", tc.table)
 		}
@@ -119,6 +106,9 @@ func TestCopyFromFeedsPgstatRowCounters(t *testing.T) {
 		}
 		if c1.changedTuples-shared0.changedTuples != tc.wantCount {
 			t.Errorf("%s: dChangedTuples=%d, want %d (feeds n_mod_since_analyze)", tc.table, c1.changedTuples-shared0.changedTuples, tc.wantCount)
+		}
+		if c1.deltaDead != shared0.deltaDead {
+			t.Errorf("%s: dead moved %d -> %d, COPY must not bump n_dead_tup", tc.table, shared0.deltaDead, c1.deltaDead)
 		}
 		if c1.insSinceVacuum-shared0.insSinceVacuum != tc.wantCount {
 			t.Errorf("%s: dInsSinceVacuum=%d, want %d (feeds n_ins_since_vacuum)", tc.table, c1.insSinceVacuum-shared0.insSinceVacuum, tc.wantCount)
@@ -166,11 +156,11 @@ func TestCopyStagedCountsCommitAbortTwin(t *testing.T) {
 	if !ok {
 		t.Fatal("cps_rb not found")
 	}
-	before, _ := relStats.get(tbl.OID)
-	relStats.recordInsert(id, tbl.OID, 42)
+	before, _ := relStats.get(relKey(ctx, tbl.OID))
+	relStats.recordInsert(id, relKey(ctx, tbl.OID), 42)
 	relStats.abortXact(id)
 	relStats.flush(id)
-	after, _ := relStats.get(tbl.OID)
+	after, _ := relStats.get(relKey(ctx, tbl.OID))
 	if after.tuplesInserted-before.tuplesInserted != 42 {
 		t.Errorf("cps_rb: dTuplesInserted=%d, want 42 (aborted inserts count as attempted, PG parity)", after.tuplesInserted-before.tuplesInserted)
 	}
@@ -190,11 +180,11 @@ func TestCopyStagedCountsCommitAbortTwin(t *testing.T) {
 	if !ok {
 		t.Fatal("cps_rb_commit not found")
 	}
-	before2, _ := relStats.get(tbl2.OID)
-	relStats.recordInsert(id, tbl2.OID, 42)
+	before2, _ := relStats.get(relKey(ctx, tbl2.OID))
+	relStats.recordInsert(id, relKey(ctx, tbl2.OID), 42)
 	relStats.commitXact(id)
 	relStats.flush(id)
-	after2, _ := relStats.get(tbl2.OID)
+	after2, _ := relStats.get(relKey(ctx, tbl2.OID))
 	if after2.tuplesInserted-before2.tuplesInserted != 42 {
 		t.Errorf("cps_rb_commit: dTuplesInserted=%d, want 42", after2.tuplesInserted-before2.tuplesInserted)
 	}

@@ -68,6 +68,7 @@ var pgstatFixedKinds = []struct {
 // 8 bytes, in declaration order).
 const (
 	tabOffNumScans        = 0 * 8
+	tabOffLastScan        = 1 * 8
 	tabOffTuplesReturned  = 2 * 8
 	tabOffTuplesInserted  = 4 * 8
 	tabOffTuplesUpdated   = 5 * 8
@@ -76,10 +77,19 @@ const (
 	tabOffDeadTuples      = 10 * 8
 	tabOffModSinceAnalyze = 11 * 8
 	tabOffInsSinceVacuum  = 12 * 8
-	tabOffVacuumCount     = 16 * 8
+	tabOffLastVacuum      = 15 * 8 // then vacuum_count, last_autovacuum_time, …, total_autoanalyze_time
 	dbOffStatReset        = 32 * 8 // PgStat_StatDBEntry.stat_reset_timestamp
 	dbOffConflicts        = 10 * 8 // PgStat_StatDBEntry.conflict_tablespace … conflict_startup_deadlock (M0149-0031a)
 )
+
+// maintenance are the fields of PgStat_StatTabEntry from last_vacuum_time on.
+func (c *relStatCounters) maintenance() [12]*int64 {
+	return [12]*int64{
+		&c.lastVacuum, &c.vacuumCount, &c.lastAutovacuum, &c.autovacuumCount,
+		&c.lastAnalyze, &c.analyzeCount, &c.lastAutoanalyze, &c.autoanalyzeCount,
+		&c.totalVacuum, &c.totalAutovacuum, &c.totalAnalyze, &c.totalAutoanalyze,
+	}
+}
 
 // PgStatCheckpointer is PgStat_CheckpointerStats, the checkpointer's
 // fixed-numbered chunk of the statistics file.
@@ -179,25 +189,23 @@ func decodeCheckpointerChunk(b []byte) PgStatCheckpointer {
 }
 
 // dbStatsManager holds the database-wide entries (PGSTAT_KIND_DATABASE) and
-// the database each flushed relation and function entry belongs to: the
-// relation and function stores key on the object OID alone.
+// the database each flushed function entry belongs to: the function store keys
+// on the object OID alone.
 type dbStatsManager struct {
 	mu        sync.Mutex
 	databases map[uint32]time.Time // dboid → stat_reset_timestamp (zero: never reset)
-	relDB     map[uint32]uint32
 	funcDB    map[uint32]uint32
 }
 
 var dbStats = &dbStatsManager{
 	databases: make(map[uint32]time.Time),
-	relDB:     make(map[uint32]uint32),
 	funcDB:    make(map[uint32]uint32),
 }
 
 // noteFlush records that a session in dboid flushed its pending stats: the
 // database gets an entry (pgstat_flush_pending_entries reports the database
-// too), and each flushed relation and function is attributed to it.
-func (m *dbStatsManager) noteFlush(dboid uint32, rels, funcs []uint32) {
+// too), and each flushed function is attributed to it.
+func (m *dbStatsManager) noteFlush(dboid uint32, funcs []uint32) {
 	// A connection to the default database carries database OID 0
 	// (catalog.NamespaceDBOid's convention). Leaving its objects
 	// unattributed wrote them to pg_stat/pgstat.stat under dboid 0, and
@@ -208,9 +216,6 @@ func (m *dbStatsManager) noteFlush(dboid uint32, rels, funcs []uint32) {
 	defer m.mu.Unlock()
 	if _, ok := m.databases[dboid]; !ok {
 		m.databases[dboid] = time.Time{}
-	}
-	for _, oid := range rels {
-		m.relDB[oid] = dboid
 	}
 	for _, oid := range funcs {
 		m.funcDB[oid] = dboid
@@ -227,13 +232,8 @@ func haveStats(kind string, dboid uint32, objid uint64) (bool, error) {
 		dbStats.mu.Unlock()
 		return ok && objid == 0, nil
 	case "relation":
-		if _, ok := relStats.get(uint32(objid)); !ok {
-			return false, nil
-		}
-		dbStats.mu.Lock()
-		db, ok := dbStats.relDB[uint32(objid)]
-		dbStats.mu.Unlock()
-		return !ok || db == dboid, nil
+		_, ok := relStats.get(relStatKey{dboid, uint32(objid)})
+		return ok, nil
 	case "function":
 		if _, ok := funcStats.get(uint32(objid)); !ok {
 			return false, nil
@@ -321,10 +321,6 @@ func WritePgStatFile(dataDir string) {
 	for k, v := range dbStats.databases {
 		dbs[k] = v
 	}
-	relDB := make(map[uint32]uint32, len(dbStats.relDB))
-	for k, v := range dbStats.relDB {
-		relDB[k] = v
-	}
 	funcDB := make(map[uint32]uint32, len(dbStats.funcDB))
 	for k, v := range dbStats.funcDB {
 		funcDB[k] = v
@@ -349,10 +345,11 @@ func WritePgStatFile(dataDir string) {
 		w.Write(b)
 	}
 	relStats.mu.Lock()
-	for oid, c := range relStats.shared {
-		writeKey(pgstatKindRelation, relDB[oid], uint64(oid))
+	for key, c := range relStats.shared {
+		writeKey(pgstatKindRelation, key.db, uint64(key.oid))
 		b := make([]byte, pgstatTabEntryLen)
 		put(b, tabOffNumScans, c.numScans)
+		put(b, tabOffLastScan, c.lastScan)
 		put(b, tabOffTuplesReturned, c.tuplesReturned)
 		put(b, tabOffTuplesInserted, c.tuplesInserted)
 		put(b, tabOffTuplesUpdated, c.tuplesUpdated)
@@ -361,7 +358,9 @@ func WritePgStatFile(dataDir string) {
 		put(b, tabOffDeadTuples, c.deltaDead)
 		put(b, tabOffModSinceAnalyze, c.changedTuples)
 		put(b, tabOffInsSinceVacuum, c.insSinceVacuum)
-		put(b, tabOffVacuumCount, c.vacuumCount)
+		for i, f := range c.maintenance() {
+			put(b, tabOffLastVacuum+8*i, *f)
+		}
 		w.Write(b)
 	}
 	relStats.mu.Unlock()
@@ -453,7 +452,7 @@ func DiscardPgStatFile(dataDir string) {
 // resetAllCumulativeStats empties the variable-numbered stores.
 func resetAllCumulativeStats() {
 	relStats.mu.Lock()
-	relStats.shared = make(map[uint32]*relStatCounters)
+	relStats.shared = make(map[relStatKey]*relStatCounters)
 	relStats.mu.Unlock()
 	funcStats.mu.Lock()
 	funcStats.shared = make(map[uint32]*funcStatCounters)
@@ -466,7 +465,6 @@ func resetAllCumulativeStats() {
 	replSlotStats.mu.Unlock()
 	dbStats.mu.Lock()
 	dbStats.databases = make(map[uint32]time.Time)
-	dbStats.relDB = make(map[uint32]uint32)
 	dbStats.funcDB = make(map[uint32]uint32)
 	dbStats.mu.Unlock()
 	catalog.RestoreRecoveryConflictStats(nil)
@@ -529,13 +527,12 @@ func loadPgStatFile(data []byte) error {
 	if err != nil || le.Uint32(b) != pgstatFileFormatID {
 		return errCorruptStatsFile
 	}
-	rels := make(map[uint32]*relStatCounters)
+	rels := make(map[relStatKey]*relStatCounters)
 	funcs := make(map[uint32]*funcStatCounters)
 	subs := make(map[uint32]*SubscriptionStats)
 	slots := make(map[string]*ReplSlotStats)
 	dbs := make(map[uint32]time.Time)
 	confl := make(map[uint32]catalog.RecoveryConflictCounters)
-	relDB := make(map[uint32]uint32)
 	funcDB := make(map[uint32]uint32)
 	var ckpt *PgStatCheckpointer
 	var walc *PgStatWal
@@ -611,8 +608,9 @@ func loadPgStatFile(data []byte) error {
 				}
 				confl[dboid] = cc
 			case pgstatKindRelation:
-				rels[uint32(objid)] = &relStatCounters{
+				c := &relStatCounters{
 					numScans:       get(body, tabOffNumScans),
+					lastScan:       get(body, tabOffLastScan),
 					tuplesReturned: get(body, tabOffTuplesReturned),
 					tuplesInserted: get(body, tabOffTuplesInserted),
 					tuplesUpdated:  get(body, tabOffTuplesUpdated),
@@ -621,9 +619,11 @@ func loadPgStatFile(data []byte) error {
 					deltaDead:      get(body, tabOffDeadTuples),
 					changedTuples:  get(body, tabOffModSinceAnalyze),
 					insSinceVacuum: get(body, tabOffInsSinceVacuum),
-					vacuumCount:    get(body, tabOffVacuumCount),
 				}
-				relDB[uint32(objid)] = dboid
+				for i, f := range c.maintenance() {
+					*f = get(body, tabOffLastVacuum+8*i)
+				}
+				rels[relStatKey{dboid, uint32(objid)}] = c
 			case pgstatKindFunction:
 				funcs[uint32(objid)] = &funcStatCounters{
 					calls:     get(body, 0),
@@ -667,7 +667,6 @@ func loadPgStatFile(data []byte) error {
 			replSlotStats.mu.Unlock()
 			dbStats.mu.Lock()
 			dbStats.databases = dbs
-			dbStats.relDB = relDB
 			dbStats.funcDB = funcDB
 			dbStats.mu.Unlock()
 			catalog.RestoreRecoveryConflictStats(confl)
