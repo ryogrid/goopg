@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -746,6 +747,23 @@ func (agg *aggregateSurface) groupedColumns(e Expr, level int) (out Expr, missin
 		panic("groupedColumns: a column reference is not cloneable") // columns, rows, COALESCE and casts
 	}
 	return out, missing
+}
+
+// groupedWholeRow is the row of the relation name after the aggregation. GROUP
+// BY can have the row itself or, for a functional dependency, the primary key
+// (check_ungrouped_columns).
+func (agg *aggregateSurface) groupedWholeRow(pos int, row Expr, name string) (Expr, error) {
+	for _, e := range []parser.Expr{parser.NewColumnRef(pos, []string{name}), parser.NewStarExpr(pos, "", name)} {
+		if slot, ok := agg.groupByExpr[parserExprKey(e)]; ok && !agg.groupByAmbiguous[parserExprKey(e)] {
+			return agg.slotRef(slot, pos), nil
+		}
+	}
+	out, missing := agg.groupedColumns(row, 0)
+	if missing != nil {
+		return nil, &PlanError{Pos: pos, Code: "42803",
+			Message: fmt.Sprintf("column \"%s.*\" must appear in the GROUP BY clause or be used in an aggregate function", name)}
+	}
+	return out, nil
 }
 
 func (agg *aggregateSurface) slotRef(slot, pos int) *ColumnRef {

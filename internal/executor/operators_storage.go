@@ -2317,6 +2317,11 @@ func withOldNew(ctx *Context, row Row, at int, oldRow, newRow Row, tid Datum) Ro
 	copy(out[:at], row)
 	copy(out[at:], oldRow)
 	copy(out[at+n+1:], newRow)
+	for i := at; i < len(out); i++ {
+		if out[i].IsNullExtended() {
+			out[i] = NullDatum // a stored NULL, wherever it was read
+		}
+	}
 	if newRow == nil {
 		out[at+n] = tid
 	} else {

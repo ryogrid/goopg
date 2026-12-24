@@ -70,6 +70,8 @@ type planState struct {
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.
 	viewBarrier bool
+	// rowFunctions are the references that analyzeStmt makes calls of.
+	rowFunctions map[columnRefKey]bool
 	// foreignLeaves says that the statement has a ForeignScan, and fdwErr is
 	// the first error of a wrapper: the join search cannot return it, its
 	// caller falls back to another plan on any error.

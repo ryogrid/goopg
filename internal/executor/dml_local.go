@@ -425,7 +425,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 	if err := o.reach(m.tbl, &o.retRows); err != nil {
 		return false, err
 	}
-	newRow, err := o.newVersion(m, row, from)
+	newRow, err := o.newVersion(m, row, from, ptr)
 	if err != nil {
 		return false, err
 	}
@@ -445,7 +445,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			return false, err
 		}
 		row = latest
-		newRow, err = o.newVersion(m, row, from)
+		newRow, err = o.newVersion(m, row, from, t.ptr)
 		return err == nil, err
 	}
 	// otherColumns says that columns besides those of SET may change.
@@ -566,9 +566,9 @@ func (o *updateOp) condition() optimizer.Expr {
 	return o.pred
 }
 
-// newVersion evaluates SET for a version of a row of m, joined with from. A
+// newVersion evaluates SET for the version of a row of m at at, joined with from. A
 // column that is not assigned keeps its out-of-line value.
-func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
+func (o *updateOp) newVersion(m *dmlMember, version, from Row, at storage.ItemPointer) (Row, error) {
 	ctx, cols := o.ctx, o.plan.Table.Columns
 	var read Row
 	var err error
@@ -587,13 +587,13 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
 	old := inParentOrder(version, m.colMap) // the member computes its own columns
 	row := make(Row, len(cols))
 	copy(row, old)
-	set := o.set.of(o.plan.Set, o.plan.Table, m.tbl)
+	set, slot := o.set.of(o.plan.Set, o.plan.Table, m.tbl), returningSlot(read, at, true)
 	isSet := func(i int) bool { return i < len(set) && set[i] != nil }
 	for i := range cols {
 		if isSet(i) {
 			if d, ok := o.given[i]; ok {
 				row[i] = d
-			} else if row[i], err = evalExpr(set[i], read, ctx); err != nil {
+			} else if row[i], err = evalExprSlot(set[i], slot, ctx); err != nil {
 				return nil, err
 			}
 		}

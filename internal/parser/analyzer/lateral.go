@@ -88,10 +88,10 @@ func (s *scope) withoutSiblings(inSubquery bool) *scope {
 }
 
 // fromItemRels are the relations of an item in FROM of the query level ctx.
-// left are the relations left of it, which it reads if it is LATERAL and bar
-// allows it.
-func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBar) ([]scopeRel, error) {
-	beside := &scope{parent: ctx, cat: ctx.cat, rels: barred(left, bar)}
+// left are the relations left of it, which it reads if it is LATERAL, except that
+// bar keeps it from those from first on: they are of the same join.
+func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, bar lateralBar) ([]scopeRel, error) {
+	beside := &scope{parent: ctx, cat: ctx.cat, rels: append(left[:first:first], barred(left[first:], bar)...)}
 	_, grouped := rv.GroupedJoin()
 	var tbl *catalog.Table
 	var err error
@@ -130,7 +130,26 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBa
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget}}, nil
+	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
+		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}, nil
+}
+
+// IsScalarFunction reports a function in FROM, with the columns of tbl, that
+// returns no row: its name means its one column (makeWholeRowVar with
+// allowScalar). Several functions, or one with an ordinality, make a record.
+func IsScalarFunction(cat catalog.Catalog, rv parser.RangeVar, tbl *catalog.Table) bool {
+	tf := rv.TableFunc
+	if tf == nil || tf.WithOrdinality || len(tf.RowsFuncs) > 1 || len(tf.ColDefs) > 0 || tbl == nil || len(tbl.Columns) != 1 {
+		return false
+	}
+	if len(tf.RowsFuncs) == 1 {
+		f := tf.RowsFuncs[0]
+		if len(f.ColDefs) > 0 {
+			return false
+		}
+		tf = &parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic}
+	}
+	return functionResultClass(cat, rv.Schema, tf) == resultScalar
 }
 
 // checkFunctionItem checks the arguments of a function in FROM, which is always
@@ -182,7 +201,7 @@ func (s *scope) addFromList(items []parser.RangeVar) error {
 	from := &scope{parent: &scope{parent: s.parent, cat: s.cat, ctes: s.ctes}, cat: s.cat, checkOn: true}
 	target := barred(s.rels, lateralTarget)
 	for _, rv := range items {
-		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), lateralOK)
+		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), 0, lateralOK)
 		if err != nil {
 			return err
 		}

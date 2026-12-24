@@ -865,6 +865,15 @@ type RowExpr struct {
 	Aliases []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Whole says that the row is one value, a relation's row, and not a row
+	// constructor, whose comparison is one of the elements (make_row_comparison_op).
+	Whole bool
+}
+
+// RowConstructor returns e if it is a row constructor `(a, b)`.
+func RowConstructor(e Expr) (*RowExpr, bool) {
+	r, ok := e.(*RowExpr)
+	return r, ok && !r.Whole
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
