@@ -122,11 +122,11 @@ func AggregateIsOrderSensitive(call AggregateCall) bool {
 		return false
 	}
 	switch normalizeAggName(call.Name) {
-	case "array_agg", "string_agg", "json_agg", "jsonb_agg", "xmlagg",
-		"json_object_agg", "jsonb_object_agg":
+	case "array_agg", "string_agg", "xmlagg":
 		return true
 	}
-	return false
+	_, ok := JSONAggregate(normalizeAggName(call.Name))
+	return ok
 }
 
 // aggregateSplitIsSafe reports whether a whole Aggregate node may be split.
