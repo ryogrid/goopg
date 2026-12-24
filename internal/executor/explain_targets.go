@@ -453,20 +453,20 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 	return text
 }
 
-// computedSide is the text of the key e of a join, a column of side, whose columns
-// start at first. It is txt unless that has only the name of a computed column.
-func (reg *subPlanReg) computedSide(e optimizer.Expr, side optimizer.Node, first int, txt string) string {
-	c, ok := e.(*optimizer.ColumnRef)
-	if !ok || side == nil || txt != pgQuoteIdent(c.Name) || c.Index < first || c.Index-first >= len(side.Output()) {
-		return txt
+// computedInJoin is the text of a column of the rows that a join compares, if a
+// subquery below computes it.
+func (reg *subPlanReg) computedInJoin(join optimizer.Node, i int) (string, bool) {
+	j, ok := join.(*optimizer.Join)
+	if !ok || j.Left == nil || j.Right == nil || i < 0 {
+		return "", false
 	}
-	at := *c
-	at.Index -= first
-	if entry, ok := optimizer.EntryOf(side, at.Index); !ok || entry.Expr == nil {
-		return txt
+	side := j.Left
+	if n := len(j.Left.Output()); i >= n {
+		side, i = j.Right, i-n
 	}
-	if s, ok := reg.keyEntryText(&at, side, true); ok {
-		return s
+	e, ok := optimizer.EntryOf(side, i)
+	if !ok || e.Expr == nil {
+		return "", false
 	}
-	return txt
+	return reg.entryText(e, theHash, true), true
 }
