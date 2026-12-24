@@ -53,6 +53,41 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 	return reg.listText(reg.targets[n], theHash, qualify), true
 }
 
+// keyEntryText is a sort key, a column of the input: get_variable for OUTER_VAR.
+func (reg *subPlanReg) keyEntryText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
+	switch key.(type) {
+	case *optimizer.ColumnRef, *optimizer.TableOidExpr, *optimizer.RowExpr:
+	default:
+		return "", false
+	}
+	if reg.names() == nil {
+		return "", false
+	}
+	e, ok := optimizer.EntryOfExpr(key, input)
+	if !ok {
+		return "", false
+	}
+	return reg.entryText(e, theHash, qualify), true
+}
+
+// computedKeyText is a key that goopg's Sort computes and PostgreSQL's input.
+func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
+	if reg.names() == nil || isConstExpr(key) {
+		return "", false
+	}
+	known := true
+	optimizer.WalkExprTree(key, func(x optimizer.Expr) {
+		if c, ok := x.(*optimizer.ColumnRef); ok {
+			_, found := optimizer.EntryOf(input, c.Index)
+			known = known && found
+		}
+	})
+	if !known {
+		return "", false
+	}
+	return forceParen(reg.exprText(key, input, theHash, qualify)), true
+}
+
 func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {
 	if !opts.Verbose {
 		return

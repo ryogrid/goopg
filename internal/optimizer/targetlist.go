@@ -49,6 +49,8 @@ type targetWalker struct {
 	level *targetLevel
 	// members has the inheritance parents of the scans under LockRows.
 	members map[int32]int32
+	// joinedMembers: below the Append of a partitionwise join.
+	joinedMembers bool
 	// used is what the level above reads of a subquery.
 	used map[*SubqueryScan][]OutputEntry
 	// unused are the columns that the next subquery returns as NULL.
@@ -422,6 +424,9 @@ func projector(n Node) Node {
 	}
 }
 
+// EntryOfExpr is EntryOf for an expression over the rows of n.
+func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, PrintedNode(n)) }
+
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 	if c, ok := e.(*ColumnRef); ok && over != nil {
@@ -639,6 +644,17 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		}
 		if n.Output()[i].Resjunk {
 			return none, false
+		}
+		if c := n.Output()[i]; len(x.PartitionwiseParents) > 1 && c.SourceTableIdx != 0 {
+			// The layout of a partitionwise join need not have the order of
+			// the parents.
+			for _, parent := range x.PartitionwiseParents {
+				if parent.RTID != 0 && slices.ContainsFunc(parent.Output(), func(p SchemaColumn) bool {
+					return p.SourceTableIdx == c.SourceTableIdx && p.Name == c.Name
+				}) {
+					return OutputEntry{Column: RelOutput{RTID: parent.RTID, Column: c.Name}}, true
+				}
+			}
 		}
 		for _, parent := range appendParents(x) {
 			w := visibleWidth(parent.Output())
@@ -1108,7 +1124,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 // physical is the row of the table that is scanned, if use_physical_tlist takes
 // that for the list.
 func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]OutputEntry, bool) {
-	if flags&(listExact|listSmall) != 0 {
+	if flags&(listExact|listSmall) != 0 || w.joinedMembers {
 		return nil, false
 	}
 	dropped := false
@@ -1610,6 +1626,8 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	}
 	out = w.sortKeys(out, x.MergeKeys, x)
 	columns := w.all(x)
+	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
+	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	for _, m := range AppendMembers(x) {
 		var list []OutputEntry
 		for _, e := range out {

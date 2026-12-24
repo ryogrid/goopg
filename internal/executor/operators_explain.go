@@ -2595,6 +2595,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				}
 			}
 		}
+		resolved := false
 		if col, ok := k.Expr.(*optimizer.ColumnRef); ok {
 			if agg := childAggregateThroughFilters(child); agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
@@ -2609,14 +2610,14 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				cout := proj.Output()
 				if j := col.Index; j >= 0 && j < len(cout) && cout[j].Name == col.Name {
 					if chased, ok := resolveKeySource(col, proj, reg); ok {
-						keyExpr = chased
+						keyExpr, resolved = chased, true
 					}
 				}
 			} else if chased, ok := resolveKeySource(col, child, reg); ok {
 				// Entry (iii) — M0146-0005bz: any other child (a join, a
 				// scan): the same OUTER_VAR chase, which now crosses joins
 				// down to the relation or aggregate that computes the key.
-				keyExpr = chased
+				keyExpr, resolved = chased, true
 			}
 		}
 		if w, wkey, isWin := windowUnderNarrowing(child, k.Expr); isWin {
@@ -2626,6 +2627,11 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				full = append(full, txt+sortOrderSuffix(k))
 				continue
 			}
+		}
+		if txt, ok := reg.keyEntryText(k.Expr, child, qualify); ok && !resolved && keyExpr == k.Expr {
+			bare = append(bare, txt)
+			full = append(full, txt+sortOrderSuffix(k))
+			continue
 		}
 		if _, isCol := keyExpr.(*optimizer.ColumnRef); !isCol {
 			if chased, ok := chaseJoinKeyExprColumns(keyExpr, child, reg, qualify); ok {
@@ -2643,6 +2649,13 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				// column deparse lands on the Result's initplan Param target,
 				// printing `(((InitPlan 1).col1 + 1))`.
 				keyExpr = ch
+			}
+			if _, collated := keyExpr.(*optimizer.CollateExpr); !collated && keyExpr == k.Expr {
+				if txt, ok := reg.computedKeyText(keyExpr, child, qualify); ok {
+					bare = append(bare, txt)
+					full = append(full, txt+sortOrderSuffix(k))
+					continue
+				}
 			}
 		}
 		collation := ""
