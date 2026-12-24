@@ -105,14 +105,21 @@ func (a *assigner) assignTo(col *catalog.Column, e Expr, from uint32, sure bool)
 			Hint:    "You will need to rewrite or cast the expression."}
 	}
 	x := &CastExpr{Operand: e, TargetType: c.GoopgTypeName(target), SourceType: exprType(e).Name, Assigned: col}
+	if isRow {
+		typ := col.Type
+		if domain {
+			base, _ := c.IsDomain(target)
+			typ = catalog.Type{Name: c.GoopgTypeName(base)}
+		}
+		row, err := castRecordTo(a.cat, x, typ)
+		if err != nil {
+			return nil, err
+		}
+		x = row.(*CastExpr)
+	}
 	if c.HasUserCasts() {
 		if _, _, user := c.UserCastPathway(target, from, parsefunc.CoerceAssignment); user {
 			return ApplyCast(a.cat, c, x, parsefunc.CoerceAssignment)
-		}
-		if isRow {
-			if x, err = castFields(a.cat, c, x, target, parsefunc.CoerceAssignment); err != nil {
-				return nil, err
-			}
 		}
 	}
 	if from == parsefunc.UnknownOID {

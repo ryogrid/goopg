@@ -486,7 +486,7 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// surfaces later as DecodeRow errors.
 		m, s, err := parseNumeric(text)
 		if err != nil {
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", text)}
+			return evalCast(NewStringDatum(text), "numeric", 0, nil) // NaN, Infinity, 0x10, 1_000
 		}
 		return newNumeric(m, int(s)), nil
 	case "interval":
@@ -636,7 +636,7 @@ func wrapTimeTZError(err error, orig string) error {
 		return ee
 	}
 	return &ExecError{Code: "22007",
-		Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", orig)}
+		Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", orig)}
 }
 
 // tsZoneMode says what a timestamp text-input path must do with a time zone
@@ -786,7 +786,7 @@ func dateTimeInputError(err error, typeName, input string, pos int) *ExecError {
 			Message: fmt.Sprintf("date/time field value out of range: %q", input)}
 	}
 	return &ExecError{Code: "22007", Pos: pos,
-		Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, input)}
+		Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, input)}
 }
 
 // timestampInputTypeName is the type name PG's input errors use.

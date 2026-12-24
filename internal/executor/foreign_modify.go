@@ -110,10 +110,8 @@ type foreignModify struct {
 	updCols map[string]bool
 
 	processed int64
-	done      bool
 	failed    bool
-	retRows   []Row
-	retIdx    int
+	returned
 }
 
 func newForeignInsertOp(p *optimizer.Insert, child Operator) *foreignInsertOp {
@@ -213,18 +211,11 @@ func (o *foreignModify) Close() error {
 
 // run does all the work at the first call, between the statement's triggers.
 func (o *foreignModify) run(rows func() error) (TupleSlot, error) {
-	if !o.done {
-		o.done = true
-		if err := o.runStatement(rows); err != nil {
-			o.failed = true
-			return nil, err
-		}
-	}
-	if o.retIdx >= len(o.retRows) {
-		return nil, EOF
-	}
-	o.retIdx++
-	return SlotFromRow(o.schema, o.retRows[o.retIdx-1]), nil
+	return o.nextReturned(o.schema, func() error {
+		err := o.runStatement(rows)
+		o.failed = err != nil
+		return err
+	})
 }
 
 func (o *foreignModify) runStatement(rows func() error) error {
@@ -351,8 +342,7 @@ func (o *foreignModify) project(oldRow, stored, extras Row) error {
 		}
 	}
 	// The values can point into memory of the scan that made extras.
-	o.retRows = append(o.retRows, cloneRowOwned(out))
-	return nil
+	return o.add(cloneRowOwned(out))
 }
 
 // foreignInsertOp is INSERT on a foreign table.
@@ -360,6 +350,7 @@ type foreignInsertOp struct {
 	foreignModify
 	plan    *optimizer.Insert
 	pending []Row
+	queued  bool // execPendingInserts knows it
 }
 
 func (o *foreignInsertOp) Open(ctx *Context) error { return o.open(ctx, "INSERT") }
@@ -412,11 +403,19 @@ func (o *foreignInsertOp) insertRows() error {
 			return err
 		}
 		// The row waits in the queue, or for the triggers, longer than the slot.
-		o.pending = append(o.pending, cloneRowOwned(row))
-		if len(o.pending) >= batch {
+		row = cloneRowOwned(row)
+		if batch > 1 && len(o.pending) == batch {
 			if err := o.flush(); err != nil {
 				return err
 			}
+		}
+		o.pending = append(o.pending, row)
+		if batch <= 1 {
+			if err := o.flush(); err != nil {
+				return err
+			}
+		} else if !o.queued {
+			o.queued = queueInserts(o.ctx, func() error { o.queued = false; return o.flush() })
 		}
 	}
 	return o.flush()
@@ -481,9 +480,16 @@ func (o *foreignChangeOp) changeRows() error {
 		src := cloneRowOwned(slotRow(slot))
 		var oldRow Row
 		if t.OldRow >= 0 {
-			oldRow = src[t.OldRow : t.OldRow+len(t.Table.Columns)]
+			if !t.OldRowCopied {
+				oldRow = src[t.OldRow : t.OldRow+len(t.Table.Columns)]
+			} else if d := src[t.OldRow]; !d.IsNull() {
+				if oldRow, err = foreignRowOf(o.ctx, t.Table.Columns, d.StringValue()); err != nil {
+					return err
+				}
+			}
 		}
-		if err := o.changeRow(src[:len(t.SetColumns)], src[t.CtidColumn()], oldRow, src[len(src)-len(t.Extras):]); err != nil {
+		from, to := t.ExtraColumns()
+		if err := o.changeRow(src[:len(t.SetColumns)], src[t.CtidColumn()], oldRow, src[from:to]); err != nil {
 			return err
 		}
 	}

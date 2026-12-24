@@ -373,35 +373,35 @@ type paramTypes struct {
 	oids  []uint32
 }
 
-// paramTypeCache keeps deduceParamTypes' results, as an unnamed statement is
+// statementCache keeps what was found out about a statement, as an unnamed one is
 // parsed for every execution. DDL empties it together with the plan cache.
-type paramTypeCache struct {
+type statementCache[V any] struct {
 	m atomic.Pointer[sync.Map]
 	n atomic.Int64
 }
 
-const paramTypeCacheMax = 4096
+const statementCacheMax = 4096
 
-func (c *paramTypeCache) get(key string) (paramTypes, bool) {
+func (c *statementCache[V]) get(key string) (v V, ok bool) {
 	if m := c.m.Load(); m != nil {
-		if v, ok := m.Load(key); ok {
-			return v.(paramTypes), true
+		if e, found := m.Load(key); found {
+			return e.(V), true
 		}
 	}
-	return paramTypes{}, false
+	return v, false
 }
 
-func (c *paramTypeCache) put(key string, types paramTypes) {
+func (c *statementCache[V]) put(key string, v V) {
 	m := c.m.Load()
-	if m == nil || c.n.Add(1) > paramTypeCacheMax {
+	if m == nil || c.n.Add(1) > statementCacheMax {
 		m = &sync.Map{}
 		c.m.Store(m)
 		c.n.Store(1)
 	}
-	m.Store(key, types)
+	m.Store(key, v)
 }
 
-func (c *paramTypeCache) clear() { c.m.Store(nil) }
+func (c *statementCache[V]) clear() { c.m.Store(nil) }
 
 // openParams reports whether one of n parameters has no declared type.
 func openParams(declared []catalog.Type, n int) bool {

@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -210,38 +211,27 @@ func (a argTyper) call(x *FuncCall) uint32 {
 			return t.OID
 		}
 	}
-	cd, p := a.c.FuncCandidate(schema, name, types)
+	cd, p := a.c.FuncCandidate(schema, name, types, false)
 	if cd == nil {
 		return 0
 	}
 	return a.c.EnforceGenericTypeConsistency(types, cd.Args[:len(types)], p.RetType)
 }
 
-// userAggregateType is the result type of a call of a user's aggregate.
-func userAggregateType(cat catalog.Catalog, name parser.ObjectName, args ...Expr) (t catalog.Type, ok bool) {
-	defer func() {
-		if p := recover(); p != nil {
-			if _, unresolved := p.(parsefunc.Unresolved); !unresolved {
-				panic(p)
-			}
-			t, ok = catalog.Type{}, false
-		}
-	}()
-	for len(args) > 0 && args[len(args)-1] == nil {
-		args = args[:len(args)-1]
+// collectVariadic makes one array of the last arguments of a call of ua, as
+// ParseFuncOrColumn does, unless they are given as an array or the parameter is
+// VARIADIC "any".
+func collectVariadic(ua *catalog.UserAggregate, args []Expr, given bool, pos int) ([]Expr, bool, error) {
+	n := len(ua.ArgTypes)
+	if !ua.Variadic || n == 0 || strings.Trim(ua.ArgTypes[n-1], `"`) == "any" || len(args) < n {
+		return args, false, nil
 	}
-	a := argTyper{parsefunc.NewCatalog(cat)}
-	given := a.args(args)
-	fn, err := a.c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, given)
-	if err != nil || fn.ProcInfo == nil || fn.Kind != 'a' {
-		return catalog.Type{}, false
+	if given {
+		return args, true, nil
 	}
-	types := make([]uint32, len(given))
-	for i, g := range given {
-		types[i] = g.Type
+	array := &FuncCall{pos: pos, Name: "array_construct", Args: slices.Clone(args[n-1:])}
+	if err := coerceCommonTypeArgs(array); err != nil {
+		return nil, false, err
 	}
-	if a.c.Enforce(fn, types) != nil {
-		return catalog.Type{}, false
-	}
-	return catalog.Type{Name: a.c.GoopgTypeName(fn.Result)}, true
+	return append(slices.Clone(args[:n-1]), array), true, nil
 }

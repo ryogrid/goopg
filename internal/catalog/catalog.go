@@ -2957,20 +2957,16 @@ type Catalog interface {
 	Routines() *Routines
 	// RegisterUserAggregate registers a user-defined aggregate in the catalog.
 	RegisterUserAggregate(agg *UserAggregate)
-	// LookupUserAggregateByName looks up a user-defined aggregate by lower-case name.
-	// Returns nil, false if not found.
-	LookupUserAggregateByName(name string) (*UserAggregate, bool)
+	// UserAggregatesNamed returns the user-defined aggregates of a name.
+	UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) []*UserAggregate
 	// LookupUserAggregateByOID looks up a user-defined aggregate by its
 	// pg_proc OID (the same OID writeAggregateCatalogRows stamps into the
 	// aggregate's pg_proc/pg_aggregate heap rows). Returns nil, false if not
 	// found. M0134-0108.
 	LookupUserAggregateByOID(oid uint32) (*UserAggregate, bool)
-	// RenameUserAggregate renames an existing user-defined aggregate.
-	// Returns false if the old name is not found.
-	RenameUserAggregate(oldName, newName string) bool
 	// ListUserAggregates returns every registered user-defined aggregate, for
 	// pg_proc/pg_aggregate introspection (pg_dump CREATE AGGREGATE round-trip).
-	ListUserAggregates() []*UserAggregate
+	ListUserAggregates(dbOid ...uint32) []*UserAggregate
 	// LookupCompositeTypeFields returns the ordered field list for a composite
 	// type registered via RegisterCompositeTypeWithFields. Returns nil if the
 	// type has no field metadata. M0097-composite.
@@ -3082,6 +3078,9 @@ type Catalog interface {
 // through.
 type tableNamespace struct {
 	tables  map[string]*Table
+	// keyOfOID has the keys in tables that tableOfOID found. An entry can be
+	// out of date, or of another view of the namespace, and is checked at each use.
+	keyOfOID *sync.Map
 	indexes map[string]*Index
 	byTable map[uint32]map[string]*Index
 	// schemas holds this database's user schemas (CREATE SCHEMA), lowercase
@@ -3105,6 +3104,7 @@ type tableNamespace struct {
 func newTableNamespace() *tableNamespace {
 	return &tableNamespace{
 		tables:          make(map[string]*Table),
+		keyOfOID:        &sync.Map{},
 		indexes:         make(map[string]*Index),
 		byTable:         make(map[uint32]map[string]*Index),
 		schemas:         make(map[string]uint32),
@@ -3432,7 +3432,7 @@ type inMemoryState struct {
 
 	// userAggregates maps lower-case aggregate name → UserAggregate for
 	// user-defined aggregates registered via CREATE AGGREGATE.
-	userAggregates map[string]*UserAggregate
+	userAggregates map[uint32]*UserAggregate // by OID
 
 	// userCollations holds collations created via CREATE COLLATION, in
 	// creation order (deterministic pg_dump output). Surfaced as extra rows in
@@ -4199,16 +4199,19 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 }
 
 // UserAggregate holds metadata for a CREATE AGGREGATE user-defined aggregate.
-// It is stored in InMemory.userAggregates and looked up by lower-case name.
+// Aggregates of one name differ in the database, the schema or the argument types.
 type UserAggregate struct {
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
-	Name            string   // lower-case aggregate name
+	Name            string
 	ArgTypes        []string // base argument type names (may be empty for zero-arg like count(*))
+	ArgNames        []string // parallel to ArgTypes, or nil
+	Kind            string   // pg_aggregate.aggkind, "" for a normal one
+	NumDirectArgs   int      // of an ordered-set aggregate
 	SType           string   // state type name
 	SFunc           string   // state transition function name
 	FinalFunc       string   // final function name (may be empty)
 	CombineFunc     string   // combine function name for parallel agg (may be empty)
-	InitCond        string   // initial condition string (may be empty)
+	InitCond        *string  // INITCOND, nil without one
 	FinalFuncModify string   // FINALFUNC_MODIFY: "", "read_only", "shareable", "read_write" (DU-002 slice 405)
 	SFuncStrict     bool     // true if sfunc is STRICT (skips NULL inputs)
 	// Parallel is the PARALLEL option ("safe"/"restricted"/"unsafe"; "" =
@@ -4221,9 +4224,46 @@ type UserAggregate struct {
 	// phase then follows the strict-transition rules (skip NULL partials;
 	// adopt the first partial into a NULL initial state).
 	CombineFuncStrict bool
+	// The functions by OID; the names above are what the statement said.
+	SFuncOID, FinalFuncOID, CombineFuncOID uint32
+	SerialFuncOID, DeserialFuncOID         uint32
+	ResultType     string // stored type name, may be polymorphic
+	FinalFuncExtra bool   // the final function gets a NULL for every argument
+	SortOp         uint32 // operator OID
+	SSpace         int64
+	// The moving-aggregate implementation, which is only kept.
+	MSType                                   string
+	MSFuncOID, MInvFuncOID, MFinalFuncOID    uint32
+	MFinalFuncModify                         string
+	MFinalFuncExtra                          bool
+	MSSpace                                  int64
+	MInitCond                                *string
 	Variadic        bool     // true when declared with VARIADIC input arg
 	Owner           uint32   // pg_proc.proowner (role OID); 0 means "unset, defaults to bootstrap superuser" — see OwnerOrDefault. M0119-0004.
 	NamespaceOID    uint32   // pg_proc.pronamespace (schema OID); 0 means "unset, defaults to public" — see NamespaceOIDOrDefault. DU-002 slice 405 resume point (a).
+	DBOid           uint32   // the database, as NamespaceDBOid gives it
+}
+
+// FunctionOIDs are the functions the aggregate depends on.
+func (agg *UserAggregate) FunctionOIDs() []uint32 {
+	return []uint32{agg.SFuncOID, agg.FinalFuncOID, agg.CombineFuncOID, agg.SerialFuncOID, agg.DeserialFuncOID,
+		agg.MSFuncOID, agg.MInvFuncOID, agg.MFinalFuncOID}
+}
+
+// BuiltinFinalFunc is the name of the final function if it is one of pg_catalog.
+func (agg *UserAggregate) BuiltinFinalFunc() string {
+	if agg.FinalFuncOID == 0 || agg.FinalFuncOID >= FirstUserOID {
+		return ""
+	}
+	return agg.FinalFunc
+}
+
+// KindChar is pg_aggregate.aggkind.
+func (agg *UserAggregate) KindChar() string {
+	if agg.Kind == "" {
+		return "n"
+	}
+	return agg.Kind
 }
 
 // OwnerOrDefault returns agg.Owner, falling back to the bootstrap superuser
@@ -4875,7 +4915,7 @@ func NewInMemory() *InMemory {
 		rangeTypes:             make(map[string]*RangeType),
 		opClassHashFuncs:       make(map[string]string),
 		opClassSchemas:         make(map[string]string),
-		userAggregates:         make(map[string]*UserAggregate),
+		userAggregates:         make(map[uint32]*UserAggregate),
 		schemas: map[string]uint32{
 			// Real PG18 namespace OIDs (pg_namespace.dat / a stock initdb). These
 			// were previously wrong: pg_toast was 2200 (colliding with public) and
@@ -5548,24 +5588,50 @@ func (c *InMemory) CommentsForDB(dbOid uint32) []CommentRow {
 	return out
 }
 
-// RegisterUserAggregate registers a user-defined aggregate in the catalog.
+// RegisterUserAggregate registers a user-defined aggregate in the catalog. It
+// replaces the one that has its OID.
 func (c *InMemory) RegisterUserAggregate(agg *UserAggregate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if agg.OID == 0 {
 		agg.OID = c.allocOIDLocked()
 	}
-	key, _ := c.newTypeKey(strings.ToLower(agg.Name), agg.NamespaceOID)
-	c.userAggregates[key] = agg
+	agg.DBOid = schemaDBOid([]uint32{agg.DBOid})
+	c.userAggregates[agg.OID] = agg
 }
 
-// LookupUserAggregateByName looks up a user-defined aggregate by name (case-insensitive).
-// Returns nil, false if not found.
-func (c *InMemory) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+// UserAggregatesNamed returns the aggregates of a name in OID order: those of the
+// schema that the name has, else those of every schema but the temporary ones of
+// other sessions.
+func (c *InMemory) UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) (out []*UserAggregate) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	a, ok := c.userAggregates[c.aggregateKey(name)]
-	return a, ok
+	db := schemaDBOid(dbOid)
+	for _, a := range c.userAggregates {
+		if a.DBOid != db {
+			continue
+		}
+		if IsStoredName(name.Schema) {
+			if name.Schema == StoredName(a.OID) {
+				out = append(out, a)
+			}
+			continue
+		}
+		if a.Name != name.Name {
+			continue
+		}
+		if owner := c.tempOwnerOfLocked(a.NamespaceOID); owner != "" {
+			if c.foreignTemp(owner) && name.Schema == "" ||
+				name.Schema != "" && TempNamespaceName(owner) != name.Schema && (name.Schema != "pg_temp" || owner != c.tempOwner) {
+				continue
+			}
+		} else if name.Schema != "" && c.schemaNameForOIDLocked(a.NamespaceOIDOrDefault()) != name.Schema {
+			continue
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b *UserAggregate) int { return cmp.Compare(a.OID, b.OID) })
+	return out
 }
 
 // LookupUserAggregateByOID looks up a user-defined aggregate by its pg_proc
@@ -5583,41 +5649,15 @@ func (c *InMemory) LookupUserAggregateByOID(oid uint32) (*UserAggregate, bool) {
 	return nil, false
 }
 
-// RenameUserAggregate renames an existing user-defined aggregate. M0097-0035.
-func (c *InMemory) RenameUserAggregate(oldName, newName string) bool {
+// DropUserAggregate removes a user-defined aggregate. Returns true if it was there.
+func (c *InMemory) DropUserAggregate(oid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	oldKey := c.aggregateKey(oldName)
-	agg, ok := c.userAggregates[oldKey]
-	if !ok {
+	if _, ok := c.userAggregates[oid]; !ok {
 		return false
 	}
-	delete(c.userAggregates, oldKey)
-	agg.Name = newName
-	key, _ := c.newTypeKey(strings.ToLower(newName), agg.NamespaceOID)
-	c.userAggregates[key] = agg
+	delete(c.userAggregates, oid)
 	return true
-}
-
-// DropUserAggregate removes a user-defined aggregate by name
-// (case-insensitive). Returns true if an aggregate was found and removed.
-// Mirrors DropCollation.
-func (c *InMemory) DropUserAggregate(name string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := c.aggregateKey(name)
-	if _, ok := c.userAggregates[key]; !ok {
-		return false
-	}
-	delete(c.userAggregates, key)
-	return true
-}
-
-// DropUserAggregateDuringRecovery is the discard-result recovery
-// counterpart to DropUserAggregate, mirroring
-// DropCollationDuringRecovery/RenameUserAggregateDuringRecovery.
-func (c *InMemory) DropUserAggregateDuringRecovery(name string) {
-	c.DropUserAggregate(name)
 }
 
 // RegisterUserAggregateDuringRecovery is the idempotent version of
@@ -5637,60 +5677,31 @@ func (c *InMemory) RegisterUserAggregateDuringRecovery(agg *UserAggregate, schem
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.userAggregates == nil {
-		c.userAggregates = make(map[string]*UserAggregate)
+		c.userAggregates = make(map[uint32]*UserAggregate)
 	}
 	nsOID := c.schemaOIDAnyLocked(schema)
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
 	agg.NamespaceOID = nsOID
-	c.userAggregates[strings.ToLower(agg.Name)] = agg
+	agg.DBOid = schemaDBOid([]uint32{agg.DBOid})
+	c.userAggregates[agg.OID] = agg
 	if agg.OID >= c.nextOID {
 		c.nextOID = agg.OID + 1
 	}
 }
 
-// RenameUserAggregateDuringRecovery is the discard-result recovery
-// counterpart to RenameUserAggregate, mirroring
-// RenameCollationDuringRecovery. A rename record can only be replayed after
-// its aggregate's CREATE AGGREGATE record (WAL is scanned in order), so a
-// not-found error here is not expected in practice, but replay must not
-// abort on it. DU-002 restart-persistence follow-up (M0119-0004, slice 405
-// ledger resume point (c)).
-func (c *InMemory) RenameUserAggregateDuringRecovery(oldName, newName string) {
-	_ = c.RenameUserAggregate(oldName, newName)
-}
-
-// SetUserAggregateOwner changes an existing user-defined aggregate's owner
-// (ALTER AGGREGATE ... OWNER TO). Returns false if name is not found.
-// Mirrors SetCollationOwner. M0119-0004.
-func (c *InMemory) SetUserAggregateOwner(name string, ownerOID uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	agg, ok := c.userAggregates[c.aggregateKey(name)]
-	if !ok {
-		return false
-	}
-	agg.Owner = ownerOID
-	return true
-}
-
-// SetUserAggregateOwnerDuringRecovery is the discard-result recovery
-// counterpart to SetUserAggregateOwner, mirroring
-// RenameUserAggregateDuringRecovery. DU-002 restart-persistence follow-up
-// (M0119-0004).
-func (c *InMemory) SetUserAggregateOwnerDuringRecovery(name string, ownerOID uint32) {
-	c.SetUserAggregateOwner(name, ownerOID)
-}
-
-// ListUserAggregates returns every registered user-defined aggregate in
+// ListUserAggregates returns every registered user-defined aggregate, or those of
+// one database, in
 // OID order (deterministic for pg_proc/pg_aggregate VirtualRows output).
-func (c *InMemory) ListUserAggregates() []*UserAggregate {
+func (c *InMemory) ListUserAggregates(dbOid ...uint32) []*UserAggregate {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]*UserAggregate, 0, len(c.userAggregates))
 	for _, agg := range c.userAggregates {
-		out = append(out, agg)
+		if len(dbOid) == 0 || agg.DBOid == schemaDBOid(dbOid) {
+			out = append(out, agg)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
 	return out
@@ -6540,6 +6551,7 @@ func (c *InMemory) DropDatabase(name string) error {
 				delete(c.operatorHeapTIDs, op.OID)
 			}
 		}
+		maps.DeleteFunc(c.userAggregates, func(_ uint32, a *UserAggregate) bool { return a.DBOid == db })
 		c.amOpMembers = slices.DeleteFunc(c.amOpMembers, func(m *AmOpMember) bool { return m.DBOid == db })
 		c.amProcMembers = slices.DeleteFunc(c.amProcMembers, func(m *AmProcMember) bool { return m.DBOid == db })
 		c.dropDatabaseForeignLocked(db)
@@ -7900,15 +7912,29 @@ func (c *InMemory) UnregisterIndexDuringRecovery(schema, name string) {
 	}
 }
 
+// tableOfOID is called with c.mu held for reading at least.
+func (n *tableNamespace) tableOfOID(oid uint32) (*Table, bool) {
+	if key, ok := n.keyOfOID.Load(oid); ok {
+		if t := n.tables[key.(string)]; t != nil && t.OID == oid {
+			return t, true
+		}
+	}
+	for key, t := range n.tables {
+		if t.OID == oid {
+			n.keyOfOID.Store(oid, key)
+			return t, true
+		}
+	}
+	return nil, false
+}
+
 // tableByOID returns the *Table whose OID matches; caller must
 // hold c.mu (read or write). Used by the recovery hooks to map
 // a WAL-encoded table OID back to the in-memory entry without
 // re-walking c.ns(DefaultDBOid).tables on every call site.
 func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
-	for _, t := range c.ns(dbOid).tables {
-		if t.OID == oid {
-			return t, true
-		}
+	if t, ok := c.ns(dbOid).tableOfOID(oid); ok {
+		return t, true
 	}
 	// System catalogs (pg_class, pg_attribute, ...) are registered exactly
 	// once, under DefaultDBOid, by registerSystemTables — CREATE DATABASE
@@ -7924,14 +7950,8 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 	// real *user* tables (which stay correctly isolated via the loop above).
 	// M0119-0006bp.
 	if dbOid != DefaultDBOid {
-		for _, t := range c.ns(DefaultDBOid).tables {
-			if t.OID != oid {
-				continue
-			}
-			if t.Schema == "pg_catalog" || t.Schema == "information_schema" {
-				return t, true
-			}
-			break
+		if t, ok := c.ns(DefaultDBOid).tableOfOID(oid); ok && (t.Schema == "pg_catalog" || t.Schema == "information_schema") {
+			return t, true
 		}
 	}
 	return nil, false
@@ -25719,16 +25739,22 @@ func (c *SearchPathCatalog) FindsAnywhere() bool {
 	return c.storedText || c.Resolved || c.GetSchemas == nil && c.OperatorSchemas == nil
 }
 
-// LookupUserAggregateByName hides the aggregates of schemas that the user may
-// not use.
-func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
-	a, ok := c.Catalog.LookupUserAggregateByName(name)
-	if ok && c.Usage != nil {
-		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
-			return nil, false
-		}
+// UserAggregatesNamed looks for a name without a schema in the search path of
+// functions, and hides the schemas that the user may not use.
+func (c *SearchPathCatalog) UserAggregatesNamed(name parser.ObjectName, dbOid ...uint32) []*UserAggregate {
+	out := c.Catalog.UserAggregatesNamed(name, c.effectiveDBOid(dbOid)...)
+	im, isMem := c.Catalog.(*InMemory)
+	if !isMem || len(out) == 0 || IsStoredName(name.Schema) {
+		return out
 	}
-	return a, ok
+	var path []string
+	if name.Schema == "" {
+		path = c.OperatorPath()
+	}
+	return slices.DeleteFunc(out, func(a *UserAggregate) bool {
+		schema := im.SchemaNameForOID(a.NamespaceOIDOrDefault())
+		return c.Hides(schema, name.Name) || path != nil && (!slices.Contains(path, schema) || IsTempSchemaName(schema))
+	})
 }
 
 // ParamValue is a value of the parameter's declared type in the text that its input

@@ -843,6 +843,10 @@ type CastExpr struct {
 	// Elem converts one element of an array, which is a CaseTestExpr in it, where a
 	// user's cast does that (ArrayCoerceExpr).
 	Elem Expr
+	// Compared marks a cast of an operand to the type in which it is compared.
+	// A date or timestamp beyond the range of that type is no error then, but
+	// infinitely late or early (timestamp2timestamptz_opt_overflow).
+	Compared bool
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts.
@@ -872,16 +876,17 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // to return the bare operand for `*parser.CastExpr`, silently DROPPING every
 // cast written inside a PL/pgSQL expression (`i::text`, `n::numeric`), so the
 // expression evaluated at the operand's own type.
-func NewCastExprFromParser(x *parser.CastExpr, operand Expr) *CastExpr {
+// The types of cat give the fields of a row constructor theirs.
+func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := strings.ToLower(x.Type.Name)
-	return &CastExpr{
+	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   true,
-	}
+	})
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -919,6 +924,9 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Pulled marks the row of a subquery or view that was pulled up, or of a join
+	// with an alias: it is not that of the relation that its columns come from.
+	Pulled bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.
@@ -1948,8 +1956,11 @@ type AggregateCall struct {
 	// ExtraArgs holds the 3rd and subsequent arguments for user-defined
 	// multi-arg aggregates (e.g. aggfns(a, b, c) where Arg=a, Arg2=b, ExtraArgs=[c]).
 	ExtraArgs []Expr
-	Star      bool
-	Distinct  bool
+	// ExplicitArray says that the last argument of a variadic aggregate is the
+	// array itself.
+	ExplicitArray bool
+	Star          bool
+	Distinct      bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).
@@ -1992,6 +2003,11 @@ type AggregateCall struct {
 }
 
 func (a AggregateCall) Pos() int { return a.pos }
+
+// GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
+// its input column Input. Target is the entry of the select list that it stands
+// for, or -1.
+type GroupItem struct{ Key, Input, Target int }
 
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
@@ -2130,6 +2146,10 @@ type Aggregate struct {
 	// carry it (PG forces the rollup order there).
 	GroupClause []GroupClauseKey
 
+	// Written is GROUP BY as written (parse->groupClause), which has the keys
+	// that are left out of GroupExprs and those that are there twice. It is nil
+	// for grouping sets.
+	Written []GroupItem
 	// PrunedGroupInputs are the input-column indices of the GROUP BY items
 	// that remove_useless_groupby_columns and the redundant-pathkey filter
 	// (groupkeyconst.go) dropped from GroupExprs, ascending. The aggregate
@@ -2638,31 +2658,38 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
-// CTEDMLPrefix executes data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE)
-// before the outer query. DMls are executed in order; each plan's RETURNING
-// rows are collected into ctx.MaterializedCTEs[Names[i]] for CTEScan
-// (IsDML=true) consumers.
+// CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs
+// (INSERT/UPDATE/DELETE/MERGE) of its WITH clause: as far as a
+// MaterializedCTEScan asks for their rows, and the rest of them at the end.
 type CTEDMLPrefix struct {
 	planPermissions
-	pos   int
-	Names []string // CTE name for each DML plan
-	DMls  []Node   // DML plans to execute first
-	Body  Node     // outer query plan
+	pos      int
+	Names    []string // CTE name for each DML plan
+	DMls     []Node
+	declSeqs []int // like plannedCTE.declSeq
+	Body     Node
+}
+
+// DeclSeq is CTEScan.DeclSeq for the CTE of plan i.
+func (n *CTEDMLPrefix) DeclSeq(i int) int {
+	if i < len(n.declSeqs) {
+		return n.declSeqs[i]
+	}
+	return 0
 }
 
 func (n *CTEDMLPrefix) Pos() int       { return n.pos }
 func (n *CTEDMLPrefix) nodeTag()       {}
 func (n *CTEDMLPrefix) Output() Schema { return n.Body.Output() }
 
-// MaterializedCTEScan reads rows from a pre-executed DML CTE stored in
-// ctx.MaterializedCTEs[Name]. Used when a DML CTE body's RETURNING rows
-// are consumed by the outer SELECT.
+// MaterializedCTEScan is the CteScan of a data-modifying CTE. Its rows are what the
+// RETURNING list of the CTE gives; the CTEDMLPrefix above makes them on demand.
 type MaterializedCTEScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
 	pos    int
-	Name   string // CTE name (key into ctx.MaterializedCTEs)
+	Name   string // CTE name
 	Alias  string
 	schema Schema
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1):
@@ -2678,6 +2705,7 @@ type MaterializedCTEScan struct {
 	// reference's columns by its alias, as PG does (`t_s_firstyear.customer_id`,
 	// M0146-0021). 0 = unknown.
 	SourceIdx int16
+	rows      int64 // of the body, as the planner estimates them
 }
 
 func (n *MaterializedCTEScan) Pos() int       { return n.pos }
@@ -2864,7 +2892,19 @@ type Values struct {
 	// defaultsFrom is the first column that the VALUES of an INSERT do not
 	// have: from there on the rows have defaults. 0 if this is not such a list.
 	defaultsFrom int
+	// Alias and RTID are of the range table entry of a VirtualSource.
+	Alias string
+	RTID  int32
 }
+
+// IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a
+// system view: the OIDs of the views come from initdb.
+func (n *Values) IsCatalogScan() bool {
+	return n.VirtualSource != nil && n.RTID != 0 && n.VirtualSource.Schema == "pg_catalog" &&
+		n.VirtualSource.OID > 0 && n.VirtualSource.OID < firstGenbkiObjectID
+}
+
+const firstGenbkiObjectID = 10000
 
 // RowCount is the number of rows the node produces as planned: the literal
 // rows, or a virtual catalog's row count at plan time.

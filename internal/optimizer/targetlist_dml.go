@@ -98,9 +98,6 @@ func changedRowOf(n Node) (r changedRow, ok bool) {
 	r.node, r.name = n, RelOutput{Rel: n}
 	if r.tree != nil {
 		// The columns of the target are shown as those of the first member.
-		if r.tree.foreign {
-			return r, false
-		}
 		if len(r.tree.List) > 0 {
 			r.name = leafOutput(r.tree.List[0].Scan, "")
 		}
@@ -183,10 +180,14 @@ func (r *changedRow) returned(i int) (OutputEntry, bool) {
 		if r.foreign != nil && row == "" {
 			at = slices.Index(r.foreign.Extras, i)
 		}
+		if r.foreign != nil && r.foreign.Direct {
+			// The scan has the row, its ctid and Extras.
+			return EntryOf(r.rows, n+1+at)
+		}
 		if at < 0 {
 			return OutputEntry{}, false
 		}
-		return EntryOf(r.rows, len(r.rows.Output())-len(r.foreign.Extras)+at)
+		return EntryOf(r.rows, r.foreign.extrasAt()+at)
 	}
 	e := r.column(name)
 	e.Column.Row = row
@@ -246,14 +247,14 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 		marks, identity := lock.RowMarkOutputs()
 		add := func(columns []RelOutput) {
 			for _, c := range columns {
-				list = addEntries(list, OutputEntry{Column: c})
+				list = addEntries(list, markEntry(c))
 			}
 		}
 		add(marks)
 		list = addEntries(list, w.othersIn(out, r)...)
 		add(identity)
 		w.addedLate(identity)
-		w.members, w.tree = lock.members, r.tree
+		w.members, w.roots, w.tree = lock.members, foreignRoots(r.rows, lock.members), r.tree
 		if proj, _ := r.tree.Result(r.rows); proj != nil {
 			w.level.lists[proj] = list
 			list = w.inputsOf(list, home)
@@ -270,6 +271,10 @@ func (w *targetWalker) change(r changedRow, set, returning []Expr) {
 		rels := []Node{leaf}
 		mark := "*"
 		switch x := leaf.(type) {
+		case *Result:
+			if r.foreign != nil && r.name.Rel == r.node && r.foreign.Width <= len(r.table.Columns)+1 {
+				continue // it stands for the target
+			}
 		case *ForeignScan:
 			rels = nil
 			for _, rel := range x.BaseRels() {

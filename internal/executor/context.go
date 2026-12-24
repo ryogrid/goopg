@@ -29,6 +29,9 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	// creating is the table that CREATE TABLE makes. The constraints and the partition
+	// key may already use its row type.
+	creating parser.ObjectName
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
 	// caseTest is the value of a CaseTestExpr.
@@ -98,7 +101,7 @@ type Context struct {
 	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
 	// search path of a function body (Routine.BodyPath).
 	callerPlanCatalog catalog.Catalog
-	aggRoutines       map[aggRoutineKey]*catalog.Routine
+	aggRoutines       map[aggRoutineKey]aggFunc
 
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
@@ -176,6 +179,10 @@ type Context struct {
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
+
+	// inImageTypes holds the results of inOperandImageType.
+	inImageTypes map[*optimizer.InExpr]inImage
+
 	// inListPlanMeta holds each subquery IN's per-item comparison metadata
 	// (inListItemsEval): uniform across the items, so it is built once and
 	// resliced per row instead of allocated at the subquery's result size
@@ -442,6 +449,10 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+
+	// keyEncoders are the key images of the types that the statement compares
+	// (key_image.go).
+	keyEncoders *keyEncoderCache
 
 	// replacedClassFlags has, between deleteCatalogRowsForOID and
 	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
@@ -916,11 +927,6 @@ type Context struct {
 	// pg_get_wal_replay_pause_state ("state"), returning the pause state text
 	// or a non-empty refusal (promotion triggered). M0149-0013.
 	RecoveryPause func(action string) (state string, promoteTriggered bool)
-
-	// MaterializedCTEs holds rows from data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE
-	// with RETURNING). Populated by cteDMLPrefixOp before the outer query runs.
-	// Key is the lowercase CTE name; value is the materialized RETURNING rows.
-	MaterializedCTEs map[string][][]Datum
 
 	// CTERowCache holds rows materialized from regular (SELECT) CTEs when the same
 	// CTE is referenced more than once in a query. The first CTEScan for a given

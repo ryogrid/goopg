@@ -91,23 +91,82 @@ func (o *ddlOp) checkInheritFrom(im *catalog.InMemory, parent, child *catalog.Ta
 	}
 	probe := *child
 	probe.NotNullConstraints = slices.Clone(child.NotNullConstraints)
+	probe.NamedChecks = slices.Clone(child.NamedChecks)
+	if err := mergeChecksOnAttach(parent, &probe, false); err != nil {
+		return err
+	}
 	return mergeNotNullOnAttach(parent, &probe, false)
+}
+
+// undoColumnsAndConstraints makes ROLLBACK bring back the columns and the CHECK
+// and NOT NULL constraints of tbl, which the caller changes in place.
+func undoColumnsAndConstraints(ctx *Context, tbl *catalog.Table) {
+	cols, checks, notNulls := tbl.Columns, tbl.NamedChecks, tbl.NotNullConstraints
+	recordCatalogUndo(ctx, func() { tbl.Columns, tbl.NamedChecks, tbl.NotNullConstraints = cols, checks, notNulls })
+	tbl.Columns, tbl.NamedChecks, tbl.NotNullConstraints = slices.Clone(cols), slices.Clone(checks), slices.Clone(notNulls)
+}
+
+// mergeChecksOnAttach is MergeConstraintsIntoExisting for CHECK constraints:
+// child must have those of parent, which become inherited.
+func mergeChecksOnAttach(parent, child *catalog.Table, isPartition bool) error {
+	for _, p := range parent.NamedChecks {
+		if p.NoInherit {
+			continue
+		}
+		c := namedCheck(child, p.Name)
+		if c == nil {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("child table is missing constraint \"%s\"", p.Name)}
+		}
+		if !sameCheckExpr(p.Expr, c.Expr) {
+			return &ExecError{Code: "42804",
+				Message: fmt.Sprintf("child table \"%s\" has different definition for check constraint \"%s\"", child.Name, p.Name)}
+		}
+		conflict := ""
+		switch {
+		case c.NoInherit:
+			conflict = "non-inherited"
+		case !p.NotValid && !p.NotEnforced && !c.NotEnforced && c.NotValid:
+			conflict = "NOT VALID"
+		case !p.NotEnforced && c.NotEnforced:
+			conflict = "NOT ENFORCED"
+		}
+		if conflict != "" {
+			return &ExecError{Code: "42P17",
+				Message: fmt.Sprintf("constraint \"%s\" conflicts with %s constraint on child table \"%s\"", c.Name, conflict, child.Name)}
+		}
+		c.InhCount++
+		c.IsLocal = c.IsLocal && !isPartition
+	}
+	return nil
+}
+
+// unmergeChecksOnDetach is the part of RemoveInheritance for them.
+func unmergeChecksOnDetach(parent, child *catalog.Table) {
+	for _, p := range parent.NamedChecks {
+		if c := namedCheck(child, p.Name); c != nil && !p.NoInherit && c.InhCount > 0 {
+			c.InhCount--
+			c.IsLocal = c.IsLocal || c.InhCount == 0
+		}
+	}
 }
 
 // setInheritance makes or removes the link and writes the child's catalog
 // rows, which a restart reads it from.
 func setInheritance(ctx *Context, im *catalog.InMemory, parent, child *catalog.Table, add bool) error {
-	parents, cols, notNulls := child.InheritsParentOIDs, child.Columns, child.NotNullConstraints
+	parents, cols := child.InheritsParentOIDs, child.Columns
+	undoColumnsAndConstraints(ctx, child)
 	recordCatalogUndo(ctx, func() {
-		child.InheritsParentOIDs, child.Columns, child.NotNullConstraints = parents, cols, notNulls
+		child.InheritsParentOIDs = parents
 		if add {
 			im.UnregisterInheritanceChild(parent.OID, child.OID)
 		} else {
 			im.RegisterInheritanceChild(parent.OID, child.OID)
 		}
 	})
-	child.NotNullConstraints = slices.Clone(notNulls)
 	if add {
+		if err := mergeChecksOnAttach(parent, child, false); err != nil {
+			return err
+		}
 		if err := mergeNotNullOnAttach(parent, child, false); err != nil {
 			return err
 		}
@@ -121,6 +180,7 @@ func setInheritance(ctx *Context, im *catalog.InMemory, parent, child *catalog.T
 		}
 	} else {
 		unmergeNotNullOnDetach(parent, child)
+		unmergeChecksOnDetach(parent, child)
 		child.InheritsParentOIDs = slices.DeleteFunc(slices.Clone(parents), func(oid uint32) bool { return oid == parent.OID })
 		im.UnregisterInheritanceChild(parent.OID, child.OID)
 		child.Columns = slices.Clone(cols)

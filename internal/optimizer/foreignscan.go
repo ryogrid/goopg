@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -31,6 +32,8 @@ type ForeignScan struct {
 	// the end, for EXPLAIN.
 	RTIndex int
 	RTID    int32
+	// relIndex is that of its relation: a partition has a number of its own.
+	relIndex int
 	// rtableLen is the length of the query's range table.
 	rtableLen int
 	// EstRelRows is the number of rows the node returns.
@@ -42,10 +45,12 @@ type ForeignScan struct {
 	CtidColumn bool
 	NeedCtid   bool
 	// MarkCtid asks the server for the ctid too, which nothing reads: the row mark
-	// of an inheritance parent on this server has it for all its members.
+	// of an inheritance parent has it for all members if one is a local table.
 	MarkCtid bool
 	// foreignRoot says that the root of its inheritance tree is a foreign table.
 	foreignRoot bool
+	// localMembers says that the tree also has tables of this server.
+	localMembers bool
 	// TableoidColumn says that the output has a column tableoid, the last one.
 	TableoidColumn bool
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
@@ -108,6 +113,8 @@ type ForeignScan struct {
 	// needKey is the relationKey its columns have in need. The relation can get
 	// another number later, when its query is pulled up.
 	needKey string
+	// outputs is set in a simple subquery until the query around it is known.
+	outputs *subqueryOutputs
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
@@ -120,6 +127,9 @@ type ForeignScan struct {
 	member, renamed bool
 	// parentName is the name of that parent in the query.
 	parentName string
+	// ownColumns are the columns that the parent does not have: its star does not
+	// name them.
+	ownColumns []bool
 	// barrier keeps the conditions of a query apart from those of the view the
 	// scan is in (security_barrier).
 	barrier bool
@@ -199,11 +209,14 @@ func HasForeignScan(root Node) bool {
 
 // memberLeaf is tableLeaf for a member of an appendrel. Its output has to match
 // the other members', so ctid is not a column but stays with the row.
-func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *rtableScope) (Node, error) {
+func memberLeaf(cat catalog.Catalog, scan *SeqScan, parent *catalog.Table, rv parser.RangeVar, scope *rtableScope) (Node, error) {
 	n, err := tableLeaf(cat, scan)
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
+		for _, c := range scan.Table.Columns {
+			fs.ownColumns = append(fs.ownColumns, !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return p.Name == c.Name && !p.Dropped }))
+		}
 		if fs.parentName = rv.Alias; fs.parentName == "" {
 			fs.parentName = rv.Name
 		}

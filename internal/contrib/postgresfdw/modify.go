@@ -150,14 +150,26 @@ func (Routine) ExplainForeignModify(t *optimizer.ForeignTarget, es *executor.For
 type resultRows struct {
 	table *catalog.Table
 	input *executor.ForeignInput
-	attrs []int // of each result column, the index into Table.Columns, or -1 for ctid
+	attrs []int // of each result column, the index into Table.Columns, attrCtid or attrCopy
+	rows  []returnedRow
+	scan  *optimizer.ForeignScan // of a direct modification
 }
 
-func newResultRows(ctx *executor.Context, tbl *catalog.Table, retrieved []int) (*resultRows, error) {
-	r := &resultRows{table: tbl, input: executor.NewForeignInput(ctx, tbl.Columns)}
+// returnedRow is the row of a relation that is joined to the target of a direct
+// modification, and the columns that take its fields.
+type returnedRow struct {
+	rtindex int
+	fields  []int
+}
+
+// newResultRows takes the rows for the wholeRowAttNo in retrieved.
+func newResultRows(ctx *executor.Context, tbl *catalog.Table, retrieved []int, rows ...returnedRow) (*resultRows, error) {
+	r := &resultRows{table: tbl, input: executor.NewForeignInput(ctx, tbl.Columns), rows: rows}
 	for _, attno := range retrieved {
-		i := -1
-		if attno != ctidAttNo {
+		i := attrCtid
+		if attno == wholeRowAttNo {
+			i = attrCopy
+		} else if attno != ctidAttNo {
 			i = slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Ordinal == attno-1 && !c.Dropped })
 			if i < 0 {
 				return nil, internalError("remote query result does not match the foreign table")
@@ -178,7 +190,15 @@ func (r *resultRows) row(res *client.Result, n int) (executor.Row, storage.ItemP
 	if len(cells) != len(r.attrs) {
 		return nil, tid, internalError("remote query result does not match the foreign table")
 	}
+	rows := r.rows
 	for j, i := range r.attrs {
+		if i == attrCopy {
+			if err := setFields(r.input, row, rows[0].fields, cells[j]); err != nil {
+				return nil, tid, executor.WithErrorContext(err, rowContext(r.scan, rows[0].rtindex))
+			}
+			rows = rows[1:]
+			continue
+		}
 		var err error
 		name := "ctid"
 		if i >= 0 {
@@ -417,6 +437,7 @@ func (s *modifyState) End() error {
 type directPrivate struct {
 	sql            string
 	retrievedAttrs []int
+	rows           []returnedRow // for the wholeRowAttNo in retrievedAttrs
 	paramTypes     []catalog.Type
 }
 
@@ -448,6 +469,10 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	if p.rel.Kind == JoinRel {
 		conds = p.rel.RemoteConds
 		for _, c := range d.Joined {
+			if c.RowOf != nil {
+				returning = append(returning, rexpr.TargetEntry{Expr: wholeRow(c.RowOf.RTIndex)})
+				continue
+			}
 			n, reason := p.scope.Resolve(c.Ref)
 			if _, isVar := n.(*rexpr.Var); reason != "" || !isVar {
 				return nil, nil
@@ -470,6 +495,10 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	if p.rel.Kind == JoinRel {
 		for i, c := range d.Joined {
 			priv.retrievedAttrs[i] = c.Place + 1
+			if c.RowOf != nil {
+				priv.retrievedAttrs[i] = wholeRowAttNo
+				priv.rows = append(priv.rows, returnedRow{c.RowOf.RTIndex, c.Fields})
+			}
 		}
 	}
 	plan := &optimizer.ForeignPlan{FdwPrivate: priv}
@@ -514,9 +543,10 @@ func (Routine) BeginDirectModify(ctx *executor.Context, scan *optimizer.ForeignS
 	s := &directState{ctx: ctx, scan: scan, t: t, priv: priv}
 	var err error
 	if len(priv.retrievedAttrs) > 0 {
-		if s.returned, err = newResultRows(ctx, scan.Table, priv.retrievedAttrs); err != nil {
+		if s.returned, err = newResultRows(ctx, scan.Table, priv.retrievedAttrs, priv.rows...); err != nil {
 			return nil, err
 		}
+		s.returned.scan = scan
 	}
 	user := ctx.FdwUserOID(scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet)
 	if s.conn, err = GetConnectionFor(ctx, scan.Server.OID, user, false); err != nil {

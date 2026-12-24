@@ -79,7 +79,9 @@ func foreignTreeOf(n Node, ctx *resolveContext, cat catalog.Catalog, onlySubquer
 	for _, scan := range b.scans {
 		scan.rtableLen = b.rtLen
 	}
-	t.setRead(b.need, t.otherNames(ctx))
+	if !b.need.namesRow(ctx.bindings) {
+		t.setRead(b.need, t.otherNames(ctx))
+	}
 	return b, t, b.offer(t)
 }
 
@@ -187,7 +189,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	}
 	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
 		b.scans = append(b.scans, scan)
-		if len(b.bodies) > 0 && scan.RTIndex >= b.bodies[0].first && scan.RTIndex <= b.bodies[0].last {
+		if len(b.bodies) > 0 && scan.relIndex >= b.bodies[0].first && scan.relIndex <= b.bodies[0].last {
 			b.bodies = b.bodies[1:]
 		}
 		first := b.next
@@ -195,10 +197,17 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	}
 	next, all, scans := b.next, len(b.all), len(b.scans)
 	var place *foreignRTBody
+	bodies := b.bodies
 	if len(b.bodies) > 0 {
 		place, b.bodies = &b.bodies[0], b.bodies[1:]
 	}
 	if t := b.subquery(n); t != nil && len(t.coords) == len(n.Output()) {
+		if slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need.sameQuery(b.need) }) {
+			// A join of this query that the join search planned: it has its numbers.
+			b.bodies = bodies
+			t.node, t.inner, b.subqueries = n, true, true
+			return t
+		}
 		// The scans are copies: node keeps its own.
 		top := 0
 		for _, scan := range b.scans[scans:] {
@@ -232,7 +241,7 @@ func (t *foreignTree) otherNames(ctx *resolveContext) map[string]bool {
 		return names // its names can mean another relation there
 	}
 	for _, l := range t.leaves() {
-		if !l.inner && l.scan != nil && l.scan.need == t.need {
+		if !l.inner && l.scan != nil && l.scan.need.sameQuery(t.need) {
 			names[l.scan.nameInQuery()] = true
 			if l.scan.needKey != "" {
 				names[l.scan.needKey] = true
@@ -251,6 +260,17 @@ func (t *foreignTree) setRead(need *foreignNeed, others map[string]bool) {
 		t.left.setRead(need, others)
 		t.right.setRead(need, others)
 	}
+}
+
+// namesRow reports a reference to the row of one of the relations by its name.
+func (need *foreignNeed) namesRow(bindings []rangeBinding) bool {
+	reads := func(refs *foreignRefs) bool {
+		return slices.ContainsFunc(bindings, func(b rangeBinding) bool {
+			return b.table != nil && refs.cols[markedName(b.alias, b.table)][""]
+		})
+	}
+	return need != nil && (reads(&need.refs) ||
+		slices.ContainsFunc(need.conjuncts, func(c foreignConjunct) bool { return reads(&c.refs) }))
 }
 
 // readOf finds the columns of the subquery n that the query reads. others are the
@@ -465,7 +485,7 @@ func (b *foreignTreeBuilder) planned(c *FdwRelContext, at map[int]int) *foreignT
 	t.on, t.where = move(c.Join.On), move(c.Join.Filters)
 	// The inner side of a semi join is of another query (EXISTS), which reads
 	// nothing of it above the join.
-	if !ok || t.right.need != t.need && t.join.Type != JoinTypeSemi {
+	if !ok || !t.right.need.sameQuery(t.need) && t.join.Type != JoinTypeSemi {
 		return nil
 	}
 	b.all = append(b.all, t)
@@ -531,7 +551,7 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 		j.Type = parser.JoinFull
 	case JoinTypeSemi:
 		// Without a condition of its own it is not worth a query.
-		if t.need == b.need {
+		if t.need.sameQuery(b.need) {
 			return nil
 		}
 		j.Type = parser.JoinSemi

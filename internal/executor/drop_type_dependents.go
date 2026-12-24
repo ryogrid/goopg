@@ -225,28 +225,13 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		}
 		return matches(base, r.ReturnType, r.ReturnTypeOID, wantArray)
 	}
-	aggResultType := func(a *catalog.UserAggregate) string {
-		if a.FinalFunc != "" {
-			for _, r := range routines {
-				if strings.EqualFold(r.Name, a.FinalFunc) {
-					rt := r.ReturnType.Name
-					if r.ReturnType.IsArray {
-						rt += "[]"
-					}
-					return rt
-				}
-			}
-			return ""
-		}
-		return a.SType
-	}
 	aggUses := func(base *typeDepNode, a *catalog.UserAggregate, wantArray bool) bool {
 		for _, t := range a.ArgTypes {
 			if matchesName(base, t, wantArray) {
 				return true
 			}
 		}
-		return matchesName(base, aggResultType(a), wantArray)
+		return matchesName(base, a.ResultType, wantArray)
 	}
 
 	nodes := map[string]*typeDepNode{}
@@ -398,18 +383,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 				}))
 			}
 		case "function":
-			name := n.routine.Name
 			for _, c := range casts {
 				if c.FuncOID == n.routine.OID {
 					out = append(out, castNode(c))
 				}
 			}
 			for _, a := range aggs {
-				for _, f := range []string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc} {
-					if f != "" && strings.EqualFold(depTypeBaseName(f), name) {
-						out = append(out, aggNode(a))
-						break
-					}
+				if slices.Contains(a.FunctionOIDs(), n.routine.OID) {
+					out = append(out, aggNode(a))
 				}
 			}
 		}

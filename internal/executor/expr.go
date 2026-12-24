@@ -779,6 +779,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// values look like (M0146-0053; the compiled twin reads the same
 		// decision from payload[16] bit 2). Ahead of the pg_lsn shape test,
 		// which would otherwise claim an "X/Y"-shaped text value.
+		if isComparisonOpCode(x.Op) && left.Kind == KindString && right.Kind == KindString && comparesByImage(ctx, x.Left, x.Right) {
+			left, right = pairImages(ctx, x.Left, x.Right, left, right)
+		}
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
 			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
@@ -933,6 +936,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if eq, ok, err := recordComparison(ctx, &optimizer.BinaryOp{Op: parser.OpEq, Left: x.Left, Right: x.Right}, lv, rv); ok {
 			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
 		}
+		lv, rv = pairImages(ctx, x.Left, x.Right, lv, rv)
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -2280,12 +2284,12 @@ func parseLineLiteral(s string) (a, b, c float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() (float64, float64, float64, *ExecError) {
 		return 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 	}
 	fillMsg := func(e *ExecError) *ExecError {
 		if e != nil && e.Message == "" {
 			return &ExecError{Code: e.Code,
-				Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+				Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 		}
 		return e
 	}
@@ -2422,7 +2426,7 @@ func parseLsegLiteral(s string) (x1, y1, x2, y2 float64, errOut *ExecError) {
 	if derr != nil {
 		msg := derr.Message
 		if msg == "" {
-			msg = fmt.Sprintf("invalid input syntax for type lseg: %q", orig)
+			msg = fmt.Sprintf("invalid input syntax for type lseg: \"%s\"", orig)
 		}
 		return 0, 0, 0, 0, &ExecError{Code: derr.Code, Message: msg}
 	}
@@ -2455,7 +2459,7 @@ func parsePathLiteral(s string) (points [][2]float64, closed bool, errOut *ExecE
 	orig := s
 	syntaxErr := func() ([][2]float64, bool, *ExecError) {
 		return nil, false, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type path: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type path: \"%s\"", orig)}
 	}
 
 	// pair_count returns -1 (npts<=0, i.e. invalid) unless the total comma
@@ -2575,13 +2579,13 @@ func parsePointLiteral(s string) (x, y float64, errOut *ExecError) {
 	if derr != nil {
 		if derr.Message == "" {
 			return 0, 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 		}
 		return 0, 0, derr
 	}
 	if rest != "" {
 		return 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 	}
 	return x, y, nil
 }
@@ -2616,7 +2620,7 @@ func parsePolygonLiteral(s string) (points [][2]float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() ([][2]float64, *ExecError) {
 		return nil, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type polygon: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type polygon: \"%s\"", orig)}
 	}
 
 	// pair_count: even (including zero) comma count is rejected up front.
@@ -2798,7 +2802,7 @@ func parseMacaddrLiteral(str string) (a, b, c, d, e, f int, errOut *ExecError) {
 		return vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], nil
 	}
 	return 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-		Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", str)}
+		Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", str)}
 }
 
 // macaddrCanonicalText formats a MAC address exactly as macaddr_out does —
@@ -2828,7 +2832,7 @@ func macaddrTruncOctets(a, b, c, _, _, _ int) (int, int, int, int, int, int) {
 func parseMacaddr8Literal(str string) (a, b, c, d, e, f, g, h int, errOut *ExecError) {
 	fail := func() (int, int, int, int, int, int, int, int, *ExecError) {
 		return 0, 0, 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", str)}
+			Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", str)}
 	}
 	n := len(str)
 	p := 0
@@ -4030,6 +4034,9 @@ func hasISODatePrefix(s string) bool {
 // behaviour, which is already correct for ISO date/timestamp comparisons because
 // their spelling sorts the same way their values do.
 func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, bool) {
+	if base, err := domainInputType(ctx, elemType); err == nil {
+		elemType = base
+	}
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
@@ -4585,7 +4592,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 			return NewBoolDatum(b), nil
 		}
 		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type boolean: %q", x.Value)}
+			Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", x.Value)}
 
 	case "int2", "smallint":
 		n, err := parseIntegerInput(x.Value, "smallint", 16)
@@ -4669,7 +4676,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4683,7 +4690,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid8(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid8: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid8: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4719,7 +4726,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: \"%s\"", x.Value)}
 		}
 		return NewTimeOfDayDatum(ts), nil
 	case "timetz":
@@ -4729,7 +4736,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", x.Value)}
 		}
 		return NewTimeTZDatum(ts, offsetSecs), nil
 	case "timestamp", "timestamptz":
@@ -4798,7 +4805,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		norm, ok := parsePgSnapshot(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(norm), nil
 	case "box":
@@ -4808,7 +4815,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		hx, hy, lx, ly, ok := parseBoxLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type box: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type box: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(boxCanonicalText(hx, hy, lx, ly)), nil
 	case "circle":
@@ -4818,7 +4825,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		cx, cy, r, ok := parseCircleLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type circle: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type circle: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 	case "line":
@@ -5356,6 +5363,11 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	if sourceType == "" {
 		return evalCast(d, targetType, pos, ctx)
 	}
+	if digits := floatDecimalDigits(sourceType); digits != 0 && (d.Kind == KindNumeric || d.Kind == KindString) {
+		if out, ok, err := castFloatToNumber(d, targetType, digits, pos); ok {
+			return out, err
+		}
+	}
 	// M0134-0070: intN → bytea casts (pg_cast.dat:323-335, castfuncs
 	// int2_bytea/int4_bytea/int8_bytea = varlena.c:4214-4233, each just the
 	// corresponding intNsend) emit the big-endian two's-complement binary at
@@ -5738,7 +5750,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewBoolDatum(b), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type boolean: %q", d.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", d.StringValue())}
 		case KindInt:
 			return NewBoolDatum(d.Int != 0), nil
 		default:
@@ -6091,7 +6103,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			}
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, d.StringValue())}
 			}
 			return Datum{Kind: KindInt, Int: int64(n)}, nil
 		default:
@@ -6367,7 +6379,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			block, offset, ok := parseTidInput(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type tid: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 		}
@@ -6382,7 +6394,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			norm, ok := parsePgSnapshot(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(norm), nil
 		}
@@ -6405,7 +6417,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			mantissa, scale, err := parseNumeric(s)
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", d.StringValue())}
 			}
 			// numeric_in's value, so '4.2e9' prints as 4200000000.
 			return newNumeric(mantissa, int(scale)), nil
@@ -6423,7 +6435,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", strings.ToLower(targetType), s)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", strings.ToLower(targetType), s)}
 		}
 		return d, nil
 	case "point":
@@ -6537,7 +6549,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddrCanonicalText(ra, rb, rc, rd, re, rf)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", s)}
 		}
 		return d, nil
 	case "macaddr8":
@@ -6558,7 +6570,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddr8CanonicalText(a, b, c, dd, e, f, g, h)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", s)}
 		}
 		return d, nil
 	case "jsonpath":
@@ -8764,7 +8776,7 @@ func evalMakeTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		name := args[6].StringValue()
 		if name != "" && name[0] >= '0' && name[0] <= '9' {
 			return Datum{}, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name),
+				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: \"%s\"", name),
 				Hint:    `Numeric time zones must have "-" or "+" as first character.`}
 		}
 		west, derr := datetime.DecodeTimezone(name)
@@ -9781,6 +9793,18 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NullDatum, nil
 	}
+	var imageType catalog.Type
+	imaged := false
+	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+		imageType, imaged = inOperandImageType(ctx, x)
+	}
+	if imaged {
+		operand = keyImage(ctx, imageType, operand)
+		imaged = operand.Kind == KindBytes
+	}
+	if imaged && (x.Plan == nil || x.AnyOp != 0) {
+		values, litList = keyImages(ctx, imageType, values), nil
+	}
 	// A comparison that gives NULL makes the result NULL unless another one
 	// decides it (ExecScanSubPlan in nodeSubplan.c, ExecEvalScalarArrayOp in
 	// execExprInterp.c).
@@ -9871,8 +9895,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// Falls through to the linear loop whenever the probe declines
 	// (correlated, unhashable kinds, cross-family coercion, kill switch,
 	// budget pressure) — the linear path is the correctness reference.
-	if res, served := evalInHashProbe(x, operand, values, ctx); served {
+	if res, served := evalInHashProbe(x, operand, values, imageType, ctx); served {
 		return res, nil
+	}
+	if imaged && x.Plan != nil {
+		values = keyImages(ctx, imageType, values)
 	}
 	// A literal list's string items coerced once to the operand's kind
 	// (M0122-0012 slice 43): for these kinds compareEq(operand, item) is
@@ -10090,6 +10117,9 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 			sawNull = true
 			continue
 		}
+		if t, ok := keyImageType(rowArgs[i], nil); ok {
+			left, right = keyImage(ctx, t, left), keyImage(ctx, t, right)
+		}
 		eq, err := compareEq(left, right)
 		if err != nil {
 			return Datum{}, err
@@ -10276,6 +10306,13 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemBP[i] = declaredBpcharTypmod(e)
 			itemLit[i] = isUnknownOperand(e)
 		}
+		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
+			clear(itemLit)
+		} else if len(x.SplicedCasts) > 0 {
+			for i := range itemBP {
+				itemBP[i] = 1
+			}
+		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
 		lit := isUnknownOperand(x.List[0])
@@ -10285,6 +10322,16 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 	}
 	return values, itemBP, itemLit, nil
+}
+
+// splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
+// literals alone is a text[], whatever it is compared with.
+func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
+	if len(x.SplicedCasts) > 0 {
+		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
+		return bpcharCatalogType(catalog.Type{Name: name})
+	}
+	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
 // collectInValues returns the inner set for `IN (...)`. When
@@ -10784,9 +10831,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 			if outerVal.IsNull() {
 				return NullDatum, nil
 			}
-			if info.outerBP {
-				outerVal = trimStringDatum(outerVal)
-			}
+			outerVal = info.outerForm.of(ctx, outerVal)
 			result, found := hm[datumKey(outerVal)]
 			if !found {
 				return NullDatum, nil
@@ -10860,8 +10905,8 @@ type corrSubqHashInfo struct {
 	// normalisation hash-join buildKeyTrim/probeKeyTrim applies —
 	// without it a char(20) outer value and a char(5) inner column never
 	// meet. M0146 bpchar hash parity.
-	innerBP bool
-	outerBP bool
+	innerForm keyForm
+	outerForm keyForm
 }
 
 // extractCorrSubqHashInfo detects the pattern
@@ -10926,18 +10971,17 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 	if innerCol == nil || outerRef == nil {
 		return corrSubqHashInfo{}, false
 	}
-	innerBP := bpcharCatalogType(innerCol.Type)
 	return corrSubqHashInfo{
 		scan:       scan,
 		scanColIdx: innerCol.Index,
 		outerRef:   outerRef,
 		valueIdx:   target.Index,
-		innerBP:    innerBP,
+		innerForm:  typeKeyForm(innerCol.Type),
 		// PG's rule for the probe side mirrors comparisonOperandsAsBpchar:
 		// a bpchar outer value trims under bpchareq; a text outer value
 		// does not (bpchar=text routes through the rtrim1 cast on the
-		// INNER side only — which innerBP already applies at build).
-		outerBP: declaredBpcharTypmod(outerRef) > 0,
+		// INNER side only — which innerForm already applies at build).
+		outerForm: exprKeyForm(outerRef, nil),
 	}, true
 }
 
@@ -10967,10 +11011,7 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]corrS
 			return nil, &ExecError{Code: "XX000", Message: "correlated subquery reads a column its scan does not have"}
 		}
 		keyDatum := row[info.scanColIdx]
-		if info.innerBP {
-			keyDatum = trimStringDatum(keyDatum)
-		}
-		key := datumKey(keyDatum)
+		key := datumKey(info.innerForm.of(ctx, keyDatum))
 		if _, dup := result[key]; dup {
 			result[key] = corrSubqValue{val: NullDatum, dup: true}
 			continue
@@ -11266,6 +11307,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 		if hasOperand {
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, whenVal,
 				opBP, declaredBpcharTypmod(w.When), opLit, isUnknownOperand(w.When))
+			o, vv = pairImages(ctx, x.Operand, w.When, o, vv)
 			eq, err := compareEq(o, vv)
 			if err != nil {
 				return Datum{}, err
@@ -11348,7 +11390,8 @@ func compareEq(a, b Datum) (Datum, error) {
 	// Delegating to compareDatum reuses exactly that promotion. As in
 	// the NUMERIC arm above, an incompatible pair is not-equal rather
 	// than an error, which is what IN-list semantics want.
-	if aIsString != bIsString {
+	// Two intervals or two byteas have no arm above.
+	if aIsString != bIsString || a.Kind == b.Kind {
 		cmp, err := compareDatum(a, b, 0)
 		if err != nil {
 			return NewBoolDatum(false), nil
@@ -11506,23 +11549,6 @@ func bpcharCatalogType(t catalog.Type) bool {
 		return true
 	}
 	return false
-}
-
-// bpcharSchemaTrims returns per-column trim flags for a schema — the
-// whole-row twin of declaredBpcharTypmod for dedup paths that see only
-// datums (DISTINCT, SetOp, recursive-CTE dedup). nil when no column is
-// bpchar-typed so every caller keeps its zero-cost fast path.
-func bpcharSchemaTrims(s optimizer.Schema) []bool {
-	var trims []bool
-	for i, c := range s {
-		if bpcharCatalogType(c.Type) {
-			if trims == nil {
-				trims = make([]bool, len(s))
-			}
-			trims[i] = true
-		}
-	}
-	return trims
 }
 
 // trimStringDatum returns d with trailing ASCII spaces stripped when it
@@ -14489,14 +14515,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						// `SETOF record`. pg_dump uses this verbatim, so emitting
 						// the TABLE form keeps the dump identical to upstream.
 						if r.ReturnsTable {
-							return NewStringDatum(buildTableResult(r)), nil
+							return NewStringDatum(buildTableResult(ctx, r)), nil
 						}
 						// Set-returning functions carry a SETOF prefix on their
 						// result type, matching PG's pg_get_function_result
 						// (ruleutils.c). pg_dump uses this verbatim for the
 						// RETURNS clause, so dropping SETOF would silently
 						// downgrade an SRF to a scalar function on dump.
-						ret := canonicalTypeName(r.ReturnType.Name, r.ReturnTypeOID)
+						ret := routineTypeText(ctx, r.ReturnType.Name, r.ReturnTypeOID)
 						if r.ReturnsSet {
 							ret = "SETOF " + ret
 						}
@@ -14685,17 +14711,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					Hint:    "No function matches the given name and argument types. You might need to add explicit type casts.",
 					Pos:     x.Pos()}
 			}
-			// bpchar: PG's bpcharoctetlen returns the raw datum size, and PG
-			// stores bpchar blank-padded — octet_length('ab'::char(10)) is 10,
-			// not 2. Since M0143-0007b the datum is padded already, so this is
-			// a no-op on newly written rows — but a row written before that
-			// change is trimmed on disk and still needs the pad. Contrast
-			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
-			// deliberately different. M0119-0006 (65th slice).
-			if tm := declaredBpcharTypmod(x.Args[0]); tm > 0 {
-				t := catalog.Type{Name: "char", Args: []int64{tm}}
-				return Datum{Kind: KindInt, Int: int64(len(catalog.PadBpchar(t, s.StringValue())))}, nil
-			}
+			// A char(n) value has its blanks already (bpcharoctetlen), and bpchar
+			// has no length to pad to.
 			return Datum{Kind: KindInt, Int: int64(len(s.StringValue()))}, nil
 		}
 	case "bit_length":
@@ -15707,7 +15724,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			d, ok := evalRounding(name, x.Args[0], v, scale)
 			if !ok {
-				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.Format())}
+				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", v.Format())}
 			}
 			return d, nil
 		}
@@ -17188,13 +17205,32 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e2 != nil {
 				return Datum{}, e2
 			}
-			if !a.IsNull() && !b.IsNull() && a.Format() == b.Format() {
+			if a.IsNull() || b.IsNull() {
+				return a, nil
+			}
+			ca := a
+			if to, at, bt := optimizer.MixedOperandType(x.Args[0], x.Args[1]); to != "" {
+				if ca, e1 = evalCastTyped(a, to, at, x.Pos(), ctx); e1 != nil {
+					return Datum{}, e1
+				}
+				if b, e2 = evalCastTyped(b, to, bt, x.Pos(), ctx); e2 != nil {
+					return Datum{}, e2
+				}
+			}
+			l, r := comparisonOperandsAsBpchar(parser.OpEq, ca, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
+				isUnknownOperand(x.Args[0]), isUnknownOperand(x.Args[1]))
+			l, r = pairImages(ctx, x.Args[0], x.Args[1], l, r)
+			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if !eq.IsNull() && eq.BoolValue() {
 				return NullDatum, nil
 			}
 			return a, nil
 		}
 	case "greatest":
-		best := NullDatum
+		best, typed := NullDatum, firstTypedExpr(x.Args)
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17207,14 +17243,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareDatumTyped(v, best, x.Pos(), arg)
+			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
 		}
 		return best, nil
 	case "least":
-		best := NullDatum
+		best, typed := NullDatum, firstTypedExpr(x.Args)
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17227,7 +17263,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareDatumTyped(v, best, x.Pos(), arg)
+			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -17343,6 +17379,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !modArg.IsNull() {
 					typmod = modArg.Int
+					if name, ok := typeNamesWithTypmodMinusOne[typeOID]; ok && typmod < 0 {
+						return NewStringDatum(name), nil
+					}
 				}
 			}
 			return NewStringDatum(formatTypeWithTypmod(ctx, uint32(typeOID), typmod)), nil
@@ -17450,7 +17489,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, _, ok := parsePgSnapshotParts(argD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", argD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", argD.StringValue())}
 		}
 		if name == "txid_snapshot_xmin" || name == "pg_snapshot_xmin" {
 			return Datum{Kind: KindInt, Int: int64(xmin)}, nil
@@ -17474,7 +17513,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, xips, ok := parsePgSnapshotParts(snapD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", snapD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", snapD.StringValue())}
 		}
 		value := uint64(valD.Int)
 		var visible bool
@@ -17656,7 +17695,7 @@ case "pg_char_to_encoding":
 		if v.Kind == KindString {
 			p, perr := strconv.ParseInt(strings.TrimSpace(v.StringValue()), 10, 64)
 			if perr != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: %q", v.StringValue())}
+				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", v.StringValue())}
 			}
 			n = p
 		}
@@ -18264,7 +18303,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	block, offset, ok := parseTidInput(tidStr)
 	if !ok {
 		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type tid: %q", tidStr)}
+			Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", tidStr)}
 	}
 
 	// Sequence: in-memory only; treat TID as always valid. M0097-0038.
@@ -19008,7 +19047,7 @@ func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (
 	}
 	seconds, ok := datumToFloat64(src)
 	if !ok {
-		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: %q", src.Format())}
+		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", src.Format())}
 	}
 	if math.IsNaN(seconds) {
 		return Datum{}, &ExecError{Code: "22008", Message: "timestamp cannot be NaN"}
@@ -19077,7 +19116,7 @@ func subqueryCacheKey(row Row) string {
 	for i, d := range row {
 		parts[i] = datumKey(d)
 	}
-	return strings.Join(parts, "|")
+	return strings.Join(parts, "\x00")
 }
 
 // nonCorrelatedCacheKey returns a constant cache key for a given
@@ -19934,7 +19973,7 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		// two elements, not a mis-split third. Without this skip, the
 		// unquoted branch below would swallow the leading space AND the
 		// following element's opening quote as one bogus element.
-		for i < len(inner) && inner[i] == ' ' {
+		for i < len(inner) && isArraySpace(inner[i]) {
 			i++
 		}
 		if i < len(inner) && inner[i] == '"' {
@@ -19959,19 +19998,59 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 				}
 			}
 			elems = append(elems, textArrayElem{Text: sb.String(), Quoted: true})
-		} else {
-			// Unquoted element: read until the delimiter or end.
-			start := i
-			for i < len(inner) && inner[i] != delim {
+			for i < len(inner) && isArraySpace(inner[i]) {
 				i++
 			}
-			elems = append(elems, textArrayElem{Text: inner[start:i]})
+		} else {
+			// Unquoted element: read until the delimiter or end. The blanks at
+			// its end do not belong to it, unless one is escaped.
+			start, escaped := i, false
+			for i < len(inner) && inner[i] != delim {
+				if inner[i] == '\\' && i+1 < len(inner) {
+					escaped = true
+					i++
+				}
+				i++
+			}
+			elem := textArrayElem{Text: inner[start:i]}
+			if escaped {
+				elem = textArrayElem{Text: unescapeArrayElem(elem.Text), Quoted: true}
+			} else {
+				for n := len(elem.Text); n > 0 && isArraySpace(elem.Text[n-1]); n-- {
+					elem.Text = elem.Text[:n-1]
+				}
+			}
+			elems = append(elems, elem)
 		}
 		if i < len(inner) && (inner[i] == delim || inner[i] == ',') {
 			i++
 		}
 	}
 	return elems
+}
+
+// isArraySpace is array_isspace.
+func isArraySpace(c byte) bool {
+	return c == ' ' || c >= '\t' && c <= '\r'
+}
+
+// unescapeArrayElem is the value of an unquoted array element with backslashes.
+func unescapeArrayElem(s string) string {
+	b := make([]byte, 0, len(s))
+	end := 0 // after the last character that is escaped or no blank
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			b = append(b, s[i])
+			end = len(b)
+			continue
+		}
+		b = append(b, s[i])
+		if !isArraySpace(s[i]) {
+			end = len(b)
+		}
+	}
+	return string(b[:end])
 }
 
 // charTypeParseOctalEscape handles PostgreSQL's "char" internal single-byte type
@@ -20453,7 +20532,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			v = result
 		}
 	}
+	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
+		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
+		return NewStringDatum(text), err
+	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
+	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
+		return beyondTimestamps(v, TimeSubTimestampTZ), nil
+	}
 	if err != nil {
 		// What fails while the statement runs has no position; a cast that does
 		// not exist fails before. An implicit cast has the position of a literal
@@ -20817,6 +20903,12 @@ func formatIntervalTypmod(typmod int64) string {
 		return fmt.Sprintf("%s(%d)", fieldstr, precision)
 	}
 	return fieldstr
+}
+
+// typeNamesWithTypmodMinusOne are the types that format_type(oid, -1) names
+// otherwise than format_type(oid, NULL), as "character" means character(1).
+var typeNamesWithTypmodMinusOne = map[int64]string{
+	1042: "bpchar", 1014: "bpchar[]", 1560: `"bit"`, 1561: `"bit"[]`,
 }
 
 // formatTypeWithTypmod is format_type_with_typemod: the name of any type, with
@@ -21468,7 +21560,7 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 			}
 			return NullDatum, nil
 		}
-		cmp, err := compareRowPair(left[i], right[i], lDat, rDat)
+		cmp, err := compareRowPair(ctx, left[i], right[i], lDat, rDat)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -21576,8 +21668,9 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 // compareRowPair compares two values that are not NULL. Elementwise bpchar
 // normalisation: each pair of a row comparison resolves under its own type rule,
 // as scalar `=`.
-func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
+func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error) {
 	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
+	lv, rv = pairImages(ctx, l, r, lv, rv)
 	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 
@@ -21662,15 +21755,8 @@ func routineOrAggregateArgs(cat catalog.Catalog, oid uint32) *catalog.Routine {
 			return r
 		}
 	}
-	for _, agg := range cat.ListUserAggregates() {
-		if agg.OID != oid {
-			continue
-		}
-		argTypes := make([]catalog.Type, len(agg.ArgTypes))
-		for i, t := range agg.ArgTypes {
-			argTypes[i] = catalog.Type{Name: t}
-		}
-		return &catalog.Routine{ArgTypes: argTypes}
+	if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
+		return RoutineForAggregate(cat, agg, "")
 	}
 	return nil
 }
@@ -21721,7 +21807,11 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		part.WriteString(canonicalTypeName(argType.Name, oid))
+		part.WriteString(routineTypeText(ctx, argType.Name, oid))
+		if a := r.Aggregate; a != nil && a.Kind != "" && a.NumDirectArgs == len(r.ArgTypes) && i == len(r.ArgTypes)-1 {
+			// The one VARIADIC argument is direct and aggregated.
+			part.WriteString(" ORDER BY " + part.String())
+		}
 		// DEFAULT clause. PG's print_function_arguments appends ` DEFAULT <expr>`
 		// only when print_defaults is set AND the argument is an input arg
 		// (IN/INOUT/VARIADIC) — output args never carry a default. goopg stores the
@@ -21732,6 +21822,10 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		}
 		parts = append(parts, part.String())
 	}
+	if a := r.Aggregate; a != nil && a.Kind != "" && a.NumDirectArgs < len(parts) {
+		direct, rest := strings.Join(parts[:a.NumDirectArgs], ", "), strings.Join(parts[a.NumDirectArgs:], ", ")
+		return strings.TrimPrefix(direct+" ORDER BY "+rest, " ")
+	}
 	return strings.Join(parts, ", ")
 }
 
@@ -21740,7 +21834,7 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 // PROARGMODE_TABLE branch). The table columns are stored as the routine's
 // trailing OUT args (mode "o"); pg_dump consumes this string verbatim for the
 // RETURNS clause.
-func buildTableResult(r *catalog.Routine) string {
+func buildTableResult(ctx *Context, r *catalog.Routine) string {
 	var cols []string
 	for i := range r.ArgTypes {
 		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" {
@@ -21758,7 +21852,7 @@ func buildTableResult(r *catalog.Routine) string {
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		part += canonicalTypeName(r.ArgTypes[i].Name, oid)
+		part += routineTypeText(ctx, r.ArgTypes[i].Name, oid)
 		cols = append(cols, part)
 	}
 	if len(cols) == 0 {
@@ -21839,7 +21933,7 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		sb.WriteString(canonicalTypeName(argType.Name, oid))
+		sb.WriteString(routineTypeText(ctx, argType.Name, oid))
 		// DEFAULT clause: pg_get_functiondef calls print_function_arguments with
 		// print_defaults=true, so input args carry their ` DEFAULT <expr>` (sibling
 		// of buildFunctionArguments; output args never have a default).
@@ -21855,12 +21949,12 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		sb.WriteString(" RETURNS ")
 		if r.ReturnsTable {
 			// RETURNS TABLE(col type, ...) — rendered from the trailing OUT args.
-			sb.WriteString(buildTableResult(r))
+			sb.WriteString(buildTableResult(ctx, r))
 		} else {
 			if r.ReturnsSet {
 				sb.WriteString("SETOF ")
 			}
-			sb.WriteString(canonicalTypeName(r.ReturnType.Name, r.ReturnTypeOID))
+			sb.WriteString(routineTypeText(ctx, r.ReturnType.Name, r.ReturnTypeOID))
 		}
 		sb.WriteByte('\n')
 	}
@@ -22012,6 +22106,19 @@ func pgTypeofNameFromPlanType(name string) string {
 	default:
 		return name
 	}
+}
+
+// routineTypeText is format_type_be of a type of a routine.
+func routineTypeText(ctx *Context, name string, oid uint32) string {
+	if oid == 0 && ctx != nil {
+		oid = RoutineTypeOID(ctx.Catalog, name)
+	}
+	if oid != 0 && ctx != nil {
+		if t := formatTypeWithTypmod(ctx, oid, -1); t != "???" {
+			return t
+		}
+	}
+	return canonicalTypeName(name, oid)
 }
 
 func canonicalTypeName(name string, oid uint32) string {

@@ -48,9 +48,8 @@ type SharedDependency struct {
 }
 
 // SharedDependencies returns the rows of all databases by database, class and
-// object. Aggregates, which goopg does not tell apart by database, count as
-// objects of dbOid.
-func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
+// object.
+func (c *InMemory) SharedDependencies() []SharedDependency {
 	routines := c.Routines().List()
 	aggregates := c.ListUserAggregates()
 	c.mu.RLock()
@@ -135,7 +134,7 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 		inDB(shdepClassPgProc, r.DBOid, r.OID, r.Owner)
 	}
 	for _, a := range aggregates {
-		inDB(shdepClassPgProc, dbOid, a.OID, a.Owner)
+		inDB(shdepClassPgProc, a.DBOid, a.OID, a.Owner)
 	}
 	for k := range c.objectACLs { // of the functions that every database has
 		if _, isSchema := initdbACLs()[k.OID]; k.OID < FirstUserOID && k.DB != 0 && !relations[k.OID] && (!isSchema || BuiltinProcHasInitACL(k.OID)) {
@@ -198,7 +197,7 @@ func (c *InMemory) defaultACLDescLocked(d DefaultACL) string {
 // refobjid, deptype.
 func (c *InMemory) PGShdependRows() [][]string {
 	var out [][]string
-	for _, d := range c.SharedDependencies(DefaultDBOid) {
+	for _, d := range c.SharedDependencies() {
 		out = append(out, []string{foreignOIDText(d.DB), foreignOIDText(d.Class), foreignOIDText(d.Obj), strconv.Itoa(int(d.Sub)),
 			strconv.Itoa(shdepClassPgAuthID), foreignOIDText(d.Role), string(d.Type)})
 	}

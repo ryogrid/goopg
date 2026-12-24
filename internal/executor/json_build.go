@@ -63,7 +63,7 @@ func jsonTypeOf(ctx *Context, typ catalog.Type) (jsonType, error) {
 			return jsonTypeOf(ctx, c.base)
 		}
 		var ok bool
-		if t.fields, ok = compositeCastTarget(ctx, typ.Name); !ok && catalog.TypeNameToOID(typ.Name) == catalog.OIDText {
+		if t.fields, ok = compositeCastTarget(ctx, columnTypeName(ctx, typ)); !ok && catalog.TypeNameToOID(typ.Name) == catalog.OIDText {
 			t.fields, ok = catalog.CompositeColumns(ctx.Catalog, typ)
 		}
 		if ok {
@@ -179,7 +179,7 @@ func (t *jsonType) append(ctx *Context, b *strings.Builder, d Datum, lines bool)
 	case jsonArray:
 		arr, ok := parseMDArrayText(fieldText(ctx, t.typ, d), array.ElemDelim(t.elem.typ.Name))
 		if !ok {
-			return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", d.StringValue())}
+			return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: \"%s\"", d.StringValue())}
 		}
 		if len(arr.elems) == 0 {
 			b.WriteString("[]")
@@ -190,7 +190,7 @@ func (t *jsonType) append(ctx *Context, b *strings.Builder, d Datum, lines bool)
 	case jsonComposite:
 		vals, nulls, err := parseRecordText(d.StringValue())
 		if err != nil || len(vals) != len(t.fields) {
-			return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: %q", d.StringValue())}
+			return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", d.StringValue())}
 		}
 		b.WriteByte('{')
 		for i, f := range t.fields {
@@ -408,7 +408,7 @@ func evalJSONBuild(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 		}
 		arr, ok := parseMDArrayText(fieldText(ctx, t.typ, d), array.ElemDelim(t.elem.typ.Name))
 		if !ok {
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", d.StringValue())}
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: \"%s\"", d.StringValue())}
 		}
 		for _, e := range arr.elems {
 			v := NullDatum

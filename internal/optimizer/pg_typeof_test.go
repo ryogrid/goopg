@@ -1,10 +1,6 @@
 package optimizer
 
-import (
-	"testing"
-
-	"github.com/goopg/goopg/internal/catalog"
-)
+import "testing"
 
 // TestPgTypeofFoldsToCompileTimeType verifies that pg_typeof(expr) is folded
 // at plan time to a StringConst reflecting the planner's static type, so
@@ -143,31 +139,5 @@ func TestExprTypePgTypeofIsRegtype(t *testing.T) {
 	got := exprType(fc)
 	if got.Name != "regtype" {
 		t.Errorf("exprType(pg_typeof(...)) = %+v, want Name=\"regtype\"", got)
-	}
-}
-
-// TestResolvePolyAggOutputType verifies that user-defined aggregates with
-// anycompatible/anyelement SType resolve to the actual input-derived type
-// rather than retaining the polymorphic type name. M0097-0035.
-func TestResolvePolyAggOutputType(t *testing.T) {
-	tests := []struct {
-		stype   string
-		argType string
-		want    string
-	}{
-		{"anycompatible", "numeric", "numeric"},
-		{"anycompatible", "int4", "int4"},    // internal name, not display name
-		{"anyelement", "text", "text"},
-		{"text", "int4", "text"},             // non-polymorphic passes through
-		{"anyarray", "text", "text[]"},
-	}
-	for _, tc := range tests {
-		argExpr := &ColumnRef{Type: catalog.Type{Name: tc.argType}}
-		got := resolvePolyAggOutputType(tc.stype, argExpr)
-		want := tc.want
-		if got.Name != want {
-			t.Errorf("resolvePolyAggOutputType(%q, %q) = %q, want %q",
-				tc.stype, tc.argType, got.Name, want)
-		}
 	}
 }

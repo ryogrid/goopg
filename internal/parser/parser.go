@@ -1320,7 +1320,7 @@ func (p *parser) parseStatement() (Stmt, error) {
 		return p.parseParenthesisedSelectStmt()
 	}
 	if t.Kind != TokenKeyword && t.Kind != TokenIdent {
-		return nil, p.errAtCur("expected statement")
+		return nil, p.errSyntaxAtCur()
 	}
 	if t.Kind != TokenKeyword {
 		goto identLedStatement

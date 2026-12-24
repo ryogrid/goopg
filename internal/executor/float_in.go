@@ -65,6 +65,9 @@ func strtodToken(s string) string {
 	if len(rest) >= 3 && strings.EqualFold(rest[:3], "nan") {
 		return s[:i+3]
 	}
+	if n := hexFloatLen(rest); n > 0 {
+		return s[:i+n]
+	}
 	digits := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i++
@@ -107,6 +110,45 @@ func floatInTypeName(bits int) string {
 	return "double precision"
 }
 
+func isHexFloat(s string) bool {
+	s = strings.TrimLeft(s, "+-")
+	return len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')
+}
+
+// hexFloatLen is the length of the hexadecimal number with which s starts, 0 if
+// there is none: 0x1f, 0x1.8p3.
+func hexFloatLen(s string) int {
+	if !isHexFloat(s) {
+		return 0
+	}
+	i, digits := 2, 0
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+	for point := false; i < len(s) && (isDigit(s[i]) || s[i] == '.' && !point); i++ {
+		if s[i] == '.' {
+			point = true
+		} else {
+			digits++
+		}
+	}
+	if digits == 0 {
+		return 0
+	}
+	if i < len(s) && (s[i] == 'p' || s[i] == 'P') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		k := j
+		for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+			k++
+		}
+		if k > j {
+			i = k
+		}
+	}
+	return i
+}
+
 // floatIn is float8in_internal (bits == 64) / float4in_internal (bits == 32)
 // with endptr_p == NULL, i.e. trailing junk is an error. orig is the string as
 // the user wrote it; it is what a syntax error reports.
@@ -114,7 +156,7 @@ func floatIn(orig string, bits int) (float64, *ExecError) {
 	typeName := floatInTypeName(bits)
 	syntaxErr := func() *ExecError {
 		return &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// float8in_internal:402 — skip leading whitespace, then reject an
@@ -127,7 +169,11 @@ func floatIn(orig string, bits int) (float64, *ExecError) {
 	if token == "" {
 		return 0, syntaxErr()
 	}
-	v, err := strconv.ParseFloat(token, bits)
+	number := token
+	if isHexFloat(token) && !strings.ContainsAny(token, "pP") {
+		number += "p0" // ParseFloat wants the exponent, strtod does not
+	}
+	v, err := strconv.ParseFloat(number, bits)
 	if err == nil && v == 0 && !floatTokenIsZero(token) {
 		// strconv.ParseFloat reports ErrRange only on OVERFLOW; a value that
 		// underflows all the way to zero comes back as a clean 0. glibc's

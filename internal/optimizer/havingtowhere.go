@@ -25,7 +25,7 @@ import (
 //     reads no grouping column, and copy a variable-free clause into WHERE
 //     when an empty grouping set exists.
 //   - A clause moves only when every column it reads is written verbatim
-//     as a plain GROUP BY item. PG checks grouping validity before
+//     as a plain GROUP BY item or at the position it names. PG checks grouping validity before
 //     planning, so a clause reading an ungrouped column must still raise
 //     that error here. A grouped expression (`a + b`), a functionally
 //     dependent column, an outer reference or a differently qualified
@@ -37,6 +37,10 @@ func moveHavingToWhere(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSett
 	}
 	grouped := map[string]bool{}
 	for _, g := range s.GroupBy {
+		if at, ok := g.(*parser.IntegerConst); ok && at.Value > 0 && at.Value <= int64(len(s.Targets)) &&
+			!slices.ContainsFunc(s.Targets[:at.Value], func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
+			g = s.Targets[at.Value-1].Expr
+		}
 		if c, ok := g.(*parser.ColumnRef); ok {
 			grouped[havingColumnKey(c)] = true
 		}

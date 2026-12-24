@@ -279,24 +279,61 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArrayOperator refuses a literal compared with a record, and looks up the comparison
-// of an array, and any operator of
-// ARRAY(SELECT ...): the analyzer leaves them to the planner.
-func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
-	if err := checkRecordOperand(cat, x.Op, l, r); err != nil {
+// checkArrayOperator refuses a literal compared with a record, and looks up the
+// operator if an operand is an array: the analyzer leaves both to the planner.
+func checkArrayOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) error {
+	if err := checkRecordOperand(cat, op, l, r); err != nil {
 		return err
 	}
-	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
-	check := isSublink(l) || isSublink(r)
-	switch x.Op {
-	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-		check = check || isArray(l) || isArray(r)
-	}
-	if cat == nil || !check {
+	if !hasArrayType(l) && !hasArrayType(r) {
 		return nil
 	}
-	res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r})
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op.String()}, l, r)
+}
+
+func hasArrayType(e Expr) bool {
+	_, sublink := e.(*ArraySubqueryExpr)
+	t := exprType(e)
+	return sublink || t.IsArray || strings.HasSuffix(t.Name, "[]")
+}
+
+// checkArrayList is checkArrayOperator for an array compared with the members of a
+// list or by ANY and ALL.
+func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
+	if !hasArrayType(l) {
+		return nil
+	}
+	op := parser.OperatorName{Name: "="}
+	switch {
+	case x.AnyOp != 0:
+		op.Name = x.AnyOp.String()
+	case x.Negated || x.NotEqualAny:
+		op.Name = "<>"
+	}
+	if x.Quantified {
+		op.Quantifier = "ANY"
+		if x.AllOp {
+			op.Quantifier = "ALL"
+		}
+		if x.SplicedArray {
+			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
+		}
+	}
+	for _, e := range list {
+		if err := arrayOperatorError(cat, x.Pos(), op, l, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// arrayOperatorError reports an operator that does not exist, unless a type is not
+// known for certain or an operator of a user may be meant.
+func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l, r Expr) error {
+	if cat == nil {
+		return nil
+	}
+	res, err := ResolveOperator(cat, pos, op, []Expr{l, r})
 	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res != nil && res.Builtin {
 		return err
 	}
@@ -446,6 +483,39 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 		fc.Name = f.Name
 	}
 	return fc, nil
+}
+
+// BuiltinFunctionCall calls a built-in function with the columns of a row, for a
+// statement that knows only the function. Like in operatorFuncCall, one that
+// belongs to an operator runs as the operator.
+func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []catalog.Type) Expr {
+	in := make([]Expr, len(args))
+	for i, t := range args {
+		in[i] = &ColumnRef{Index: i, Type: t}
+	}
+	fc := &FuncCall{Name: p.Name, Args: in, ReturnType: c.GoopgTypeName(p.RetType)}
+	if len(in) != 2 {
+		return fc
+	}
+	switch {
+	case strings.HasSuffix(p.Name, "larger"):
+		fc.Name = "greatest"
+	case strings.HasSuffix(p.Name, "smaller"):
+		fc.Name = "least"
+	default:
+		code := parser.ParseBinaryOp(c.OperatorOfFunction(p.OID))
+		if code == parser.OpUnknown {
+			break
+		}
+		impl := builtinOperatorImpl(0, code, in[0], in[1])
+		if _, ok := impl.(*BinaryOp); ok {
+			fc.Op = &OperatorCall{Code: code}
+			return fc.BinaryForm(in[0], in[1])
+		} else if impl != nil {
+			return impl
+		}
+	}
+	return fc
 }
 
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that

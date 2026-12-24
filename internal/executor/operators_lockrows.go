@@ -1627,7 +1627,7 @@ func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointe
 	case optimizer.LockWaitNoWait:
 		return lockSkip, none, noXID, &ExecError{
 			Code:    "55P03",
-			Pos:     o.plan.Pos(),
+			Pos:     -1,
 			Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
 		}
 	}

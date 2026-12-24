@@ -256,6 +256,9 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		}
 		out.StartupCost = childStartup
 		out.TotalCost = childTotal + perRow
+	case *MaterializedCTEScan:
+		out.TotalCost = 2 * perRow
+		return out
 	case *IncrementalSort:
 		// M0146-0005bx: cost_incremental_sort over the child's costs, with
 		// the presorted prefix's group count — the node the window path

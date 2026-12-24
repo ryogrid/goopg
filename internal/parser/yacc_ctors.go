@@ -527,11 +527,11 @@ func NewRowExpr(pos int, elems []Expr) *RowExpr { return &RowExpr{pos: pos, Elem
 
 // SetPartitionOfHashBound applies a HASH partition bound
 // (`FOR VALUES WITH (modulus m, remainder r)`) to an already-built clause.
-func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool) {
+func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool, pos int) {
 	if !isHash {
 		return
 	}
-	c.Modulus, c.Remainder, c.IsHash = modulus, remainder, true
+	c.Modulus, c.Remainder, c.IsHash, c.pos = modulus, remainder, true, pos
 }
 
 // NewSetConstraintsStmt builds `SET CONSTRAINTS { ALL | name [, ...] }
@@ -690,8 +690,8 @@ func NewDeclareCursorStmt(pos int, name string, options CursorOptions, query Stm
 	return &DeclareCursorStmt{pos: pos, Name: name, Options: options, Query: query}
 }
 
-func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string) *AnalyzeStmt {
-	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols}
+func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string, only []bool) *AnalyzeStmt {
+	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols, TargetOnly: only}
 }
 
 // NewVacuumStmt starts from the defaults parseVacuum uses (ParallelWorkers -1
@@ -921,8 +921,8 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ, collation string, ifExists bool) AlterTypeAttrCmd {
-	return AlterTypeAttrCmd{Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation string, ifExists bool) AlterTypeAttrCmd {
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar

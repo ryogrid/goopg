@@ -530,6 +530,16 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	// INSERT … SELECT: analyze the SELECT sub-statement and skip VALUES checks.
 	// Pass cteCtx as parent so the SELECT sees modifying CTE names.
 	if s.Select != nil {
+		// checkInsertTargets comes first.
+		if _, err := resolveInsertTargetColumns(tbl, cat, s); err != nil {
+			return err
+		}
+		for i, name := range s.Columns {
+			whole := i >= len(s.ColumnPaths) || len(s.ColumnPaths[i]) == 0
+			if at := slices.Index(s.Columns, name); whole && at < i && i < len(s.ColumnPos) && (at >= len(s.ColumnPaths) || len(s.ColumnPaths[at]) == 0) {
+				return analyzeError(s.ColumnPos[i], "42701", fmt.Sprintf("column %q specified more than once", name))
+			}
+		}
 		return analyzeSelectWithParent(s.Select, cat, cteCtx)
 	}
 	if len(s.Rows) == 0 {
@@ -759,6 +769,9 @@ func checkAssigned(a *parser.UpdateAssign, tbl *catalog.Table, alias string) err
 		hint := ""
 		if len(t.Path) > 0 && t.Column == alias {
 			hint = "SET target columns cannot be qualified with the relation name."
+		}
+		if _, is := catalog.SystemColumnType(t.Column); is && catalog.HasSystemColumns(tbl) {
+			return analyzeError(t.Pos, "0A000", fmt.Sprintf("cannot assign to system column %q", t.Column))
 		}
 		return analyzeErrorWithHint(t.Pos, "42703", fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, tbl.Name), hint)
 	}
@@ -1616,6 +1629,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if t, ok := moneyArithResultType(x.Op, leftTyp, rightTyp); ok {
 				return t, nil
 			}
+			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
+				leftTyp, rightTyp = l, r
+			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
 				// An interval operand no arm above accepted (interval + int,
 				// interval - timestamp): PG finds no operator for the pair
@@ -1739,6 +1755,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		}
 		if x.Operator != nil {
 			return catalog.Type{Name: "unknown"}, nil // the planner looks it up
+		}
+		if cat := scopeCatalog(ctx); cat != nil && len(cat.UserAggregatesNamed(x.Name)) > 0 {
+			return catalog.Type{Name: "unknown"}, nil // likewise, by the argument types
 		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
@@ -2416,15 +2435,6 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		return catalog.Type{}, false, nil
 	}
 	return *found, true, nil
-}
-
-// unknownTargetColumn is the error for a column that UPDATE cannot assign to
-// (transformAssignedExpr).
-func unknownTargetColumn(pos int, name string, tbl *catalog.Table) *AnalyzeError {
-	if _, is := catalog.SystemColumnType(name); is && catalog.HasSystemColumns(tbl) {
-		return analyzeError(pos, "0A000", fmt.Sprintf("cannot assign to system column %q", name))
-	}
-	return analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 }
 
 // wholeRowTypeAt resolves an unqualified name as a whole-row reference to a
@@ -4312,6 +4322,14 @@ func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) 
 		}
 	}
 	return pgTypeDisplayName(t.Name)
+}
+
+// domainBase is getBaseType. The fields of a composite type keep their domain.
+func domainBase(cat catalog.Catalog, t catalog.Type) catalog.Type {
+	if t.IsArray || t.Name == "" || t.Name == "record" || isUnknownType(t) || catalog.TypeNameToOID(t.Name) != catalog.OIDText || strings.EqualFold(t.Name, "text") {
+		return t
+	}
+	return catalog.DomainBase(cat, t)
 }
 
 // isUserType reports whether CREATE TYPE or CREATE DOMAIN made t.

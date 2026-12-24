@@ -257,7 +257,7 @@ func fixedZoneOffset(loc *time.Location) (int, bool) {
 func stripValidatedZoneSuffix(s string, hasDate bool, typeName, orig string) (string, int, bool, error) {
 	badFormat := func() error {
 		return &ExecError{Code: "22007",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	offsetSecs, haveOffset := 0, false

@@ -131,6 +131,18 @@ func (c *Catalog) typeSchemaVisible(schema string) bool {
 // FormatTypeBE is format_type_be: the schema is shown for types outside
 // search_path.
 func (c *Catalog) FormatTypeBE(oid uint32) string {
+	s := c.FormatTypeWithTypemod(oid)
+	switch s { // unlike with a type modifier of -1
+	case "bpchar", "bpchar[]":
+		return strings.Replace(s, "bpchar", "character", 1)
+	case `"bit"`, `"bit"[]`:
+		return strings.Replace(s, `"bit"`, "bit", 1)
+	}
+	return s
+}
+
+// FormatTypeWithTypemod is format_type_with_typemod for a type modifier of -1.
+func (c *Catalog) FormatTypeWithTypemod(oid uint32) string {
 	s := c.FormatType(oid, -1)
 	if t := c.Type(oid); t != nil && t.Elem != 0 {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
@@ -171,8 +183,17 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 	}
 	if t.Subscript == 'a' && oid != Int2VectorOID && oid != OIDVectorOID {
 		if e := c.Type(t.Elem); e != nil {
-			return e.Name + "[]"
+			return c.rowTypeReference(t.Elem, e) + "[]"
 		}
+	}
+	return c.rowTypeReference(oid, t)
+}
+
+// rowTypeReference has the schema of a composite type if the name alone is that of
+// another one: tables in several schemas can have it.
+func (c *Catalog) rowTypeReference(oid uint32, t *TypeInfo) string {
+	if oid >= FirstGenbkiObjectID && t.TypType == 'c' && t.Schema != "" && c.userType(t.Name, false) != oid {
+		return t.Schema + "." + t.Name
 	}
 	return t.Name
 }

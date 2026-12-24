@@ -66,6 +66,13 @@ type FdwRelContext struct {
 	// reads. As upstream, the wrapper adds what the quals it leaves to goopg
 	// read (AddColumns); other columns may be returned as NULL.
 	Needed []bool
+	// read is Needed without the columns that are fetched only as a part of the
+	// row's copy, or nil if that is the same.
+	read []bool
+	// costing is set while the paths of a join are made: only later the target of
+	// the whole query's join becomes the select list
+	// (apply_scanjoin_target_to_paths).
+	costing bool
 	// QueryPathkeys is root->query_pathkeys.
 	QueryPathkeys []PathKey
 	// Pages and Tuples are relpages and reltuples; Tuples is -1 for a table
@@ -265,10 +272,40 @@ func sublinkReadsParams(e Expr) (found bool) {
 	return found
 }
 
-// NeededWidth is the width of the needed columns (set_rel_width).
-func (c *FdwRelContext) NeededWidth() int {
+// rowHeaderWidth is MAXALIGN(SizeofHeapTupleHeader).
+const rowHeaderWidth = 24
+
+// identityWidth is the width of the rows that are read as one value and of the
+// columns that only identify rows, besides a ctid that is a needed column.
+func (c *FdwRelContext) identityWidth() int {
+	switch {
+	case c.Upper != nil:
+		return 0
+	case c.Join != nil:
+		return c.Join.Outer.identityWidth() + c.Join.Inner.identityWidth()
+	}
 	width := 0
-	for i, n := range c.Needed {
+	copied, member := c.Scan.copiesRow(), c.Scan.member || c.Scan.tree != nil
+	if copied && member && c.Scan.tree == nil {
+		width = varlenaDefaultWidth // converted to the parent's row type
+	} else if _, named := c.Scan.need.rowValue(c.Scan); copied || named {
+		width = rowHeaderWidth + tableDataWidth(c.Scan.Table)
+	}
+	if member && (copied || c.Scan.tree != nil) {
+		width += 4 + 6 // tableoid and ctid
+	}
+	return width
+}
+
+// NeededWidth is the width of the needed columns and of the copies of rows
+// (set_rel_width).
+func (c *FdwRelContext) NeededWidth() int {
+	width := c.identityWidth()
+	needed := c.Needed
+	if c.read != nil {
+		needed = c.read
+	}
+	for i, n := range needed {
 		if !n {
 			continue
 		}

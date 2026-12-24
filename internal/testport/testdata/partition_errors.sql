@@ -1,0 +1,21 @@
+-- Bounds that overlap, tables that are no partitions.
+create table u (a int) partition by hash (a); create table u1 partition of u for values with (modulus 4, remainder 1);
+create table ux partition of u for values with (modulus 8, remainder 5);
+create foreign data wrapper w; create server s foreign data wrapper w;
+create foreign table ux partition of u for values with (modulus 8, remainder 5) server s;
+create table l (a int) partition by list (a); create table l1 partition of l for values in (1);
+create foreign table lx partition of l for values in (2, 1) server s;
+create table lx partition of l for values in (2, 1);
+create foreign table lx partition of l for values in ('a') server s;
+create table r (a int) partition by range (a); create table r1 partition of r for values from (1) to (5);
+create foreign table rx partition of r for values from (4) to (6) server s;
+create foreign table rx partition of r for values from (6) to (6) server s;
+create foreign table rx partition of nosuch for values from (6) to (6) server s;
+alter table r attach partition nosuch for values from (6) to (7);
+alter table nosuch attach partition r1 for values from (6) to (7);
+create table free (a int); alter table r attach partition free for values from (4) to (7);
+alter table r detach partition nosuch;
+alter table r detach partition free;
+1;
+foo bar;
+select 1 1;

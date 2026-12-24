@@ -1,0 +1,141 @@
+-- ONLY leaves the partitions and children of a table out.
+create table pa (k int, v int) partition by range (k);
+CREATE TABLE
+create table pa1 partition of pa for values from (0) to (100);
+CREATE TABLE
+create table pa2 partition of pa for values from (100) to (200);
+CREATE TABLE
+insert into pa select g, g from generate_series(0,199) g;
+INSERT 0 200
+create table ih (a int); create table ih1 () inherits (ih);
+CREATE TABLE
+CREATE TABLE
+insert into ih select g from generate_series(1,50) g; insert into ih1 select g from generate_series(1,70) g;
+INSERT 0 50
+INSERT 0 70
+analyze only pa;
+ANALYZE
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+ relname | reltuples 
+---------+-----------
+ ih      |        -1
+ ih1     |        -1
+ pa      |       200
+ pa1     |        -1
+ pa2     |        -1
+(5 rows)
+
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+ tablename | attname | inherited 
+-----------+---------+-----------
+ pa        | k       | t
+ pa        | v       | t
+(2 rows)
+
+analyze only ih;
+ANALYZE
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+ relname | reltuples 
+---------+-----------
+ ih      |        50
+ ih1     |        -1
+ pa      |       200
+ pa1     |        -1
+ pa2     |        -1
+(5 rows)
+
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+ tablename | attname | inherited 
+-----------+---------+-----------
+ ih        | a       | f
+ ih        | a       | t
+ pa        | k       | t
+ pa        | v       | t
+(4 rows)
+
+vacuum only pa;
+WARNING:  VACUUM ONLY of partitioned table "pa" has no effect
+VACUUM
+vacuum only ih;
+VACUUM
+vacuum (analyze) only pa;
+WARNING:  VACUUM ONLY of partitioned table "pa" has no effect
+VACUUM
+vacuum (analyze) only ih, only pa1;
+VACUUM
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+ relname | reltuples 
+---------+-----------
+ ih      |        50
+ ih1     |        -1
+ pa      |       200
+ pa1     |       100
+ pa2     |        -1
+(5 rows)
+
+analyze only pa (k), ih;
+ANALYZE
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+ tablename | attname | inherited 
+-----------+---------+-----------
+ ih        | a       | f
+ ih        | a       | t
+ ih1       | a       | f
+ pa        | k       | t
+ pa        | v       | t
+ pa1       | k       | f
+ pa1       | v       | f
+(7 rows)
+
+analyze pa;
+ANALYZE
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+ relname | reltuples 
+---------+-----------
+ ih      |        50
+ ih1     |        70
+ pa      |       200
+ pa1     |       100
+ pa2     |       100
+(5 rows)
+
+truncate pa; insert into pa select 5, 5 from generate_series(1,10) g;
+TRUNCATE TABLE
+INSERT 0 10
+analyze only (pa) (v), ih1 *;
+ANALYZE
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2') order by 1;
+ relname | reltuples 
+---------+-----------
+ pa      |        10
+ pa1     |        -1
+ pa2     |        -1
+(3 rows)
+
+vacuum (verbose false, analyze) only (pa);
+WARNING:  VACUUM ONLY of partitioned table "pa" has no effect
+VACUUM
+analyze only nosuch;
+ERROR:  relation "nosuch" does not exist
+-- An option can be switched off.
+create table op (a int); insert into op select g from generate_series(1, 100) g;
+CREATE TABLE
+INSERT 0 100
+vacuum (analyze 0, verbose off, full false) op;
+VACUUM
+select count(*) from pg_stats where tablename = 'op';
+ count 
+-------
+     0
+(1 row)
+
+vacuum (analyze on, verbose false) op;
+VACUUM
+select count(*) from pg_stats where tablename = 'op';
+ count 
+-------
+     1
+(1 row)
+
+analyze (verbose off) op;
+ANALYZE

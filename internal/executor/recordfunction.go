@@ -103,7 +103,7 @@ func recordCountError(got, want int) error {
 func (rec *recordResult) addText(text string) error {
 	fields, nulls, err := parseRecordText(text)
 	if err != nil {
-		return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: %q", text), Detail: capitalizeDetail(err.Error())}
+		return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", text), Detail: capitalizeDetail(err.Error())}
 	}
 	if len(fields) != len(rec.cols) {
 		return recordCountError(len(fields), len(rec.cols))
@@ -571,7 +571,7 @@ func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 		if typ.IsArray {
 			return populateArray(ctx, typ, key, v)
 		}
-		if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
+		if fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ)); ok {
 			row, err := populateRecord(ctx, fields, v)
 			if err != nil {
 				return nil, err

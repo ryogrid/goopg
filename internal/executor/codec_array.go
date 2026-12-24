@@ -251,7 +251,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 			body, nerr := nodes.NumericBodyFromText(strings.TrimSpace(e))
 			if nerr != nil {
 				return nil, &ExecError{Code: "22P02",
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", e)}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", e)}
 			}
 			return array4ByteVarlenaBytes(body), nil
 		}
@@ -314,7 +314,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		raw, ok := uuidBytesFromCanonical(s)
 		if !ok || !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", e)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", e)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "interval":
@@ -333,7 +333,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int2", "smallint":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: \"%s\"", e)}
 		}
 		var b [2]byte
 		binary.LittleEndian.PutUint16(b[:], uint16(int16(v)))
@@ -341,7 +341,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int4", "integer", "int", "serial", "serial4":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(int32(v)))
@@ -349,7 +349,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int8", "bigint", "bigserial", "serial8":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(v))
@@ -357,7 +357,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "oid":
 		v, err := strconv.ParseUint(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(v))
@@ -365,7 +365,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float4", "real":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 32)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], math.Float32bits(float32(f)))
@@ -373,7 +373,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float8", "double precision", "double", "float":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], math.Float64bits(f))

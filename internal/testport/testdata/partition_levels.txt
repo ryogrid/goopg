@@ -1,0 +1,97 @@
+m_e1|e|1|a
+m_e2|e|11|b
+m_u1|u|1|c
+m_u1|u|2|d
+m_u2|u|3|e
+m_def|zz|1|f
+m_e1|e|2|g
+ERROR:  no partition of relation "m_e" found for row
+DETAIL:  Partition key of the failing row contains (d) = (21).
+ERROR:  new row for relation "m_e" violates partition constraint
+DETAIL:  Failing row contains (u, 1, x).
+ERROR:  new row for relation "m_e" violates partition constraint
+DETAIL:  Failing row contains (u, 16, ch).
+CONTEXT:  COPY m_e, line 3: "ch	16	u"
+m_e1|e|1|a
+m_e1|e|2|g
+m_e1|e|3|dv
+m_e1|e|4|ca
+m_e2|e|11|b
+m_e2|e|14|cb
+m_def|q|1|cd
+m_u1|u|1|c
+m_u1|u|2|d
+m_u2|u|3|e
+m_u2|u|8|ce
+m_u2|w|5|cc
+m_u2|w|7|
+m_def|zz|1|f
+b|e|11
+cb|e|14
+zz|1|f
+q|1|cd
+m_e1|e|12|a
+m_e1|e|2|g+
+m_e1|e|3|dv+
+m_e1|e|4|ca+
+m_e1|e|12|a+
+m_e2|e|11|b+
+m_e2|e|14|cb+
+m_u2|w|7|
+m_u2|w|5|cc+
+ERROR:  new row for relation "m_u2" violates partition constraint
+DETAIL:  Failing row contains (cc+, 6, e).
+m_e1|e|3|dv+
+m_e1|e|4|ca+
+m_e2|e|11|b+
+m_e1|e|12|a+
+m_e1|e|12|g+
+m_def|e|13|f
+m_e2|e|14|cb+
+m_def|q|1|cd
+m_u1|u|1|c
+m_u1|u|2|d
+m_u2|u|3|e
+m_u2|u|8|ce
+m_u2|w|5|cc+
+m_u2|w|7|
+Foreign Scan on public.m_e2 m
+  Output: m.k, m.d, m.v
+  Remote SQL: SELECT v, k, d FROM public.r_e2 WHERE ((k = 'e')) AND ((d = 14))
+Aggregate
+  Output: count(*)
+  ->  Append
+        ->  Foreign Scan on public.m_e1 m_1
+              Remote SQL: SELECT NULL FROM public.r_e1 WHERE ((k = 'e'))
+        ->  Foreign Scan on public.m_e2 m_2
+              Remote SQL: SELECT NULL FROM public.r_e2 WHERE ((k = 'e'))
+Seq Scan on public.m_u2 m
+  Output: m.k, m.d, m.v
+  Filter: ((m.k = 'u'::text) AND (m.d = 8))
+Append
+  ->  Foreign Scan on m_e1 m_1
+  ->  Foreign Scan on m_u1 m_2
+  ->  Foreign Scan on m_def m_3
+Foreign Scan on m_def m
+Delete on public.m
+  Foreign Delete on public.m_e2 m_1
+  ->  Foreign Delete on public.m_e2 m_1
+        Remote SQL: DELETE FROM public.r_e2 WHERE ((d > 11)) AND ((k = 'e'))
+m_e2|e|14|cb+
+ERROR:  cannot create unique index on partitioned table "m"
+DETAIL:  Table "m" contains partitions that are foreign tables.
+ERROR:  cannot create unique index on partitioned table "m_e"
+DETAIL:  Table "m_e" contains partitions that are foreign tables.
+8
+ERROR:  "m_e" is already a partition
+m_e1|4
+m_e2|1
+m_u1|2
+m_u2|4
+m_def|2
+0
+0
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: INSERT INTO public.nosuch(k, v) VALUES ($1, $2)
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  remote SQL command: SELECT k, v FROM public.nosuch

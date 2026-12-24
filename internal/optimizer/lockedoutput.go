@@ -29,6 +29,7 @@ type relOutputs struct {
 	lists   map[Node][]RelOutput
 	members map[int32]int32
 	tree    *ModifyTree
+	roots   map[int32]bool // foreignRoots
 }
 
 // leafOutput is a column of a scan.
@@ -154,12 +155,14 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 		ctid, copied bool
 		locked       bool
 		target       bool
+		foreign      bool // the relation is a foreign table: its own mark is a copy
 	}
+	roots := foreignRoots(n.Child, n.members)
 	var rels []*markedRel
 	appended := appendedRels(n.Child)
 	add := func(row RelOutput, m markedRel) {
 		if parent := n.members[row.RTID]; parent != 0 {
-			m.member = true
+			m.member, m.foreign = true, roots[parent]
 			if appended[parent] {
 				row.RTID = parent
 			}
@@ -186,9 +189,25 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 		}
 		if rows := distinctRows(leaf); rows != nil {
 			// PostgreSQL has the marks of the relations below.
-			for _, below := range targetLeaves(rows) {
+			mark := func(below Node) {
 				tbl, _, _ := heapScanOf(below)
 				add(leafOutput(below, "*"), markedRel{ctid: tbl != nil, copied: tbl == nil})
+			}
+			for _, below := range targetLeaves(rows) {
+				tree, ok := below.(*SetOp)
+				if !ok || len(appendParents(tree)) != 1 || appendParents(tree)[0].RTID == 0 {
+					mark(below)
+					continue
+				}
+				parent := appendParents(tree)[0].RTID
+				appended[parent] = true
+				if n.members == nil {
+					n.members = map[int32]int32{}
+				}
+				for _, m := range AppendMembers(tree) {
+					n.members[leafRTID(PrintedNode(m))] = parent
+					mark(PrintedNode(m))
+				}
 			}
 			continue
 		}
@@ -219,7 +238,11 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 				identity = append(identity, r.row)
 			}
 		default:
-			if r.copied {
+			if r.foreign {
+				if r.ctid {
+					identity = append(identity, with(r, "ctid"))
+				}
+			} else if r.copied {
 				identity = append(identity, r.row)
 			}
 			identity = append(identity, with(r, "tableoid"))
@@ -244,7 +267,7 @@ func (n *LockRows) RowMarkOutputs() (marks, identity []RelOutput) {
 	for _, r := range rels {
 		switch {
 		case r.target:
-		case r.ctid:
+		case r.ctid && !r.foreign:
 			marks = append(marks, with(r, "ctid"))
 		default:
 			marks = append(marks, r.row)
@@ -451,7 +474,7 @@ func (n *LockRows) NeedsResult(first Node, targets []TargetExpr) bool {
 // NodeOutputs are the target lists of the nodes below root, a node of n's plan
 // that computes top.
 func (n *LockRows) NodeOutputs(root Node, top []TargetExpr) map[Node][]RelOutput {
-	r := relOutputs{map[Node][]RelOutput{}, n.members, n.tree}
+	r := relOutputs{map[Node][]RelOutput{}, n.members, n.tree, foreignRoots(n.Child, n.members)}
 	leaves := RecheckLeaves(root)
 	var need []RelOutput
 	for _, e := range top {
@@ -601,15 +624,43 @@ func (r relOutputs) member(leaf Node, need []RelOutput) []RelOutput {
 	if r.members[leafRTID(leaf)] == 0 {
 		return out
 	}
-	late := []string{"tableoid"}
-	if fs, ok := leaf.(*ForeignScan); ok && fs.tree == nil {
-		late = []string{"*", "tableoid"}
-	} else if ok || r.tree != nil && RowMarkColumn(leaf.Output()) == r.tree.Ctid {
-		late = []string{"tableoid", "ctid", "*"}
-	}
+	late := lateMarks(leaf, r.roots[r.members[leafRTID(leaf)]], r.tree)
 	slices.SortStableFunc(out, func(a, b RelOutput) int {
 		return slices.Index(late, a.Column) - slices.Index(late, b.Column)
 	})
+	return out
+}
+
+// lateMarks are the columns that expand_inherited_rtentry adds to those of leaf,
+// a member of an inheritance tree, after all others. foreign says that the root of
+// the tree is a foreign table.
+func lateMarks(leaf Node, foreign bool, tree *ModifyTree) []string {
+	fs, ok := leaf.(*ForeignScan)
+	switch {
+	case ok && fs.tree != nil || tree != nil && RowMarkColumn(leaf.Output()) == tree.Ctid:
+		return []string{"tableoid", "ctid", "*"}
+	case foreign:
+		return []string{"ctid", "tableoid"}
+	case ok:
+		return []string{"*", "tableoid"}
+	}
+	return []string{"tableoid"}
+}
+
+// foreignRoots are the parents, among those of members, that are foreign tables.
+func foreignRoots(n Node, members map[int32]int32) map[int32]bool {
+	out := map[int32]bool{}
+	for _, leaf := range RecheckLeaves(n) {
+		fs, ok := leaf.(*ForeignScan)
+		if !ok {
+			continue
+		}
+		for _, r := range fs.BaseRels() {
+			if r.foreignRoot {
+				out[members[r.RTID]] = true
+			}
+		}
+	}
 	return out
 }
 

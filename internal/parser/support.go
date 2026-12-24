@@ -758,7 +758,7 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
-	if elem, _ := trimArrayTail(name); (elem == "char" || elem == "character") && len(given) == 0 {
+	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
 	return given
@@ -1110,6 +1110,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
+	hashPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1669,6 +1670,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
+	hashPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -2187,7 +2189,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash = src.modulus, src.remainder, src.isHash
+		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {
@@ -2724,8 +2726,7 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 	}
 	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
 	elem, isArray := trimArrayTail(name)
-	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 &&
-		(strings.EqualFold(elem, "char") || strings.EqualFold(elem, "character")) {
+	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 && hasLengthOne(elem) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
 		// stamps it AFTER the array tail is split off, so `character[]` gets
 		// it too — the copy in typmodsFor only ever saw the scalar cast form
@@ -2829,8 +2830,7 @@ func implicitCharLen(l yyLexer, pos int, ct castType) []int64 {
 			}
 		}
 	}
-	if len(ct.args) == 0 && ct.schema == "" &&
-		(strings.EqualFold(ct.name, "char") || strings.EqualFold(ct.name, "character")) {
+	if len(ct.args) == 0 && ct.schema == "" && hasLengthOne(ct.name) {
 		return []int64{1}
 	}
 	return ct.args
@@ -2941,11 +2941,13 @@ func fetchStmt(pos int, v any, isMove bool) Stmt {
 type vacTarget struct {
 	name ObjectName
 	cols []string
+	only bool
 }
 
 type vacTargets struct {
 	names []ObjectName
 	cols  [][]string
+	only  []bool
 }
 
 func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
@@ -2954,13 +2956,15 @@ func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
 	}
 	t.names = append(t.names, one.name)
 	t.cols = append(t.cols, one.cols)
+	t.only = append(t.only, one.only)
 	return t
 }
 
 // isFalseWord reports whether an option's value word is a FALSE spelling
-// (legacy's defGetBoolean/parse_bool "false"/"off"). Legacy treats anything
-// else — including an absent word — as true.
-func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") }
+// (defGetBoolean: "false", "off", 0). Anything else, an absent word too, is true.
+func isFalseWord(s string) bool {
+	return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") || s == "0"
+}
 
 // vacuumNamedOpt handles the VACUUM options whose names are ordinary
 // identifiers rather than keywords (parser.go parseVacuumOptionList). An
@@ -2969,31 +2973,32 @@ func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || string
 // statement simply carries no such flag — the same outcome the executor sees
 // for an option goopg does not implement.
 func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
+	on := !isFalseWord(val)
 	switch strings.ToLower(name) {
 	// The four keyword options are spelled as their own vacuum_opt_name
 	// alternatives (they are type_func_name keywords, not ColIds) but land here
-	// with the rest. Their value word is consumed and IGNORED by legacy.
+	// with the rest.
 	case "verbose":
-		return func(v *VacuumStmt) { v.Verbose = true }
+		return func(v *VacuumStmt) { v.Verbose = on }
 	case "analyze", "analyse":
-		return func(v *VacuumStmt) { v.Analyze = true }
+		return func(v *VacuumStmt) { v.Analyze = on }
 	case "full":
-		return func(v *VacuumStmt) { v.Full = true }
+		return func(v *VacuumStmt) { v.Full = on }
 	case "freeze":
-		return func(v *VacuumStmt) { v.Freeze = true }
+		return func(v *VacuumStmt) { v.Freeze = on }
 	case "truncate":
 		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val); v.ForceTruncate = !v.NoTruncate }
 	case "parallel":
 		n := reloptInt(val)
 		return func(v *VacuumStmt) { v.ParallelWorkers = n }
 	case "disable_page_skipping":
-		return func(v *VacuumStmt) { v.DisablePageSkipping = true }
+		return func(v *VacuumStmt) { v.DisablePageSkipping = on }
 	case "skip_database_stats":
-		return func(v *VacuumStmt) { v.SkipDatabaseStats = true }
+		return func(v *VacuumStmt) { v.SkipDatabaseStats = on }
 	case "only_database_stats":
-		return func(v *VacuumStmt) { v.OnlyDatabaseStats = true }
+		return func(v *VacuumStmt) { v.OnlyDatabaseStats = on }
 	case "skip_locked":
-		return func(v *VacuumStmt) { v.SkipLocked = true }
+		return func(v *VacuumStmt) { v.SkipLocked = on }
 	case "index_cleanup":
 		// Three-valued: true forces cleanup, false suppresses it, and the
 		// default "auto" sets neither field.
@@ -3364,9 +3369,9 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 // seqOp is one CREATE SEQUENCE option, applied in written order.
 type seqOp func(*CreateSequenceStmt)
 
-func seqDataType(name string) seqOp {
+func seqDataType(name string, pos int) seqOp {
 	n := lowerIdent(name)
-	return func(s *CreateSequenceStmt) { s.DataType = n }
+	return func(s *CreateSequenceStmt) { s.DataType, s.typePos = n, pos }
 }
 
 func seqInt(which string, n int64) seqOp {
@@ -3662,13 +3667,12 @@ func dropWithArgs(pos int, kind string, ifExists bool, q qname, args []string, b
 	return st
 }
 
-// firstArg keeps only the head of a signature list, which is what a
-// DropCompatStmt records for an aggregate.
-func firstArg(args []string) []string {
-	if len(args) == 0 {
-		return nil
+func orderedSetArgs(l yyLexer, direct, ordered []FunctionArg) []FunctionArg {
+	args, err := joinOrderedSetArgs(direct, ordered)
+	if err != nil {
+		raiseErr(l, err)
 	}
-	return args[:1]
+	return args
 }
 
 // buildView assembles CREATE [OR REPLACE] [TEMP] VIEW. The two grammar

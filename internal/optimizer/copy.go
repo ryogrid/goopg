@@ -3,6 +3,7 @@ package optimizer
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -150,12 +151,8 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 			return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from foreign table \"%s\"", tbl.Name),
 				Hint: "Try the COPY (SELECT ...) TO variant."}
 		}
-		for _, o := range s.Options {
-			if strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value)) {
-				return nil, &PlanError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
-			}
-		}
-		if err := RequireForeignRoutine(cat, tbl); err != nil {
+		// With FREEZE the executor refuses it first.
+		if err := RequireForeignRoutine(cat, tbl); err != nil && !CopyFreeze(s.Options) {
 			return nil, err
 		}
 	}
@@ -653,6 +650,13 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"}
 	}
 	return nil
+}
+
+// CopyFreeze is true if the options turn FREEZE on.
+func CopyFreeze(options []parser.CopyOption) bool {
+	return slices.ContainsFunc(options, func(o parser.CopyOption) bool {
+		return strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value))
+	})
 }
 
 // copyOptionBoolValue interprets a COPY flag option's textual value as a

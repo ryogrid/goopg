@@ -278,6 +278,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 				}
 			}
 		}
+		if isComparisonOpCode(t.Op) && comparesByImage(ctx, t.Left, t.Right) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		// Reserve this node's slot BEFORE recursing into children so the
 		// index is stable even if subsequent appends reallocate the slab.
 		idx := int32(len(*s))
@@ -369,9 +374,10 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// M0122-0012 slice 47: CASE compiles, so a CASE inside an aggregate
 		// argument, a projection or a qual no longer flattens the slot into a
 		// Row and re-boxes it for every branch it evaluates (evalCaseExpr's
-		// path through evalExprSlot). A malformed arm keeps the adapter.
+		// path through evalExprSlot). A malformed arm keeps the adapter, and so does
+		// one that compares key images.
 		for _, w := range t.Whens {
-			if w.When == nil || w.Then == nil {
+			if w.When == nil || w.Then == nil || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
 				idx := int32(len(*s))
 				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 				return idx

@@ -89,7 +89,7 @@ func FormatValidUntilText(t time.Time) string { return formatValidUntilText(t) }
 func NormalizeValidUntilText(lit string) (string, error) {
 	t, err := parseCopyTimestamp(lit)
 	if err != nil {
-		return "", &ExecError{Code: "22007", Message: fmt.Sprintf("invalid input syntax for type timestamp with time zone: %q", lit)}
+		return "", &ExecError{Code: "22007", Message: fmt.Sprintf("invalid input syntax for type timestamp with time zone: \"%s\"", lit)}
 	}
 	return formatValidUntilText(t), nil
 }

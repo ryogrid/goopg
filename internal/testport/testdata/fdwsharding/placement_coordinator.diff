@@ -1,0 +1,149 @@
+#### 58 multirange
+# SELECT * FROM hashed('h_multirange', 'int4multirange', 'int4multirange(int4range(g, g+1), int4range(g+3, null))');
+-h_multirange1|8 12
+-h_multirange2|2 3 5 6 7 9
+-h_multirange3|1 4 10 11
+-s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare p1: INSERT INTO public.h(k, n) VALUES ($1, $2), ($3, $4)
+-s1 < bind p1: "{[8,9),[11,)}", "8", "{[12,13),[15,)}", "12"
+-s1 < DEALLOCATE p1
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT n FROM public.h
+-s1 < bind: 
+-s1 < FETCH 100 FROM c1
+-s1 < CLOSE c1
+-s1 < prepare: DELETE FROM public.h
+-s1 < bind: 
+-s1 < COMMIT TRANSACTION
+-s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare p2: INSERT INTO public.h(k, n) VALUES ($1, $2), ($3, $4), ($5, $6)
+-s2 < bind p2: "{[2,3),[5,)}", "2", "{[3,4),[6,)}", "3", "{[5,6),[8,)}", "5"
+-s2 < bind p2: "{[6,7),[9,)}", "6", "{[7,8),[10,)}", "7", "{[9,10),[12,)}", "9"
+-s2 < DEALLOCATE p2
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT n FROM public.h
+-s2 < bind: 
+-s2 < FETCH 100 FROM c2
+-s2 < CLOSE c2
+-s2 < prepare: DELETE FROM public.h
+-s2 < bind: 
+-s2 < COMMIT TRANSACTION
+-s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare p3: INSERT INTO public.h(k, n) VALUES ($1, $2), ($3, $4), ($5, $6)
+-s3 < bind p3: "{[1,2),[4,)}", "1", "{[4,5),[7,)}", "4", "{[10,11),[13,)}", "10"
+-s3 < DEALLOCATE p3
+-s3 < prepare p4: INSERT INTO public.h(k, n) VALUES ($1, $2)
+-s3 < bind p4: "{[11,12),[14,)}", "11"
+-s3 < DEALLOCATE p4
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT n FROM public.h
+-s3 < bind: 
+-s3 < FETCH 100 FROM c3
+-s3 < CLOSE c3
+-s3 < prepare: DELETE FROM public.h
+-s3 < bind: 
+-s3 < COMMIT TRANSACTION
++ERROR:  function int4multirange does not exist
++LINE 1: SELECT * FROM hashed('h_multirange', 'int4multirange', 'int4...
++                                        ^
++CONTEXT:  SQL statement "INSERT INTO h_multirange SELECT int4multirange(int4range(g, g+1), int4range(g+3, null)), g FROM generate_series(1, 12) g"
+#### 61 context
+# SELECT * FROM hashed('h_money', 'money', 'g::int::money');
+ ERROR:  data type money has no default operator class for access method "hash"
+ HINT:  You must specify a hash operator class or define a default hash operator class for the data type.
+ CONTEXT:  SQL statement "CREATE TABLE h_money (k money, n int) PARTITION BY HASH (k)"
+-PL/pgSQL function hashed(text,text,text) line 3 at EXECUTE
+#### 154 output
+# EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO c (k, v) VALUES (1, 'a'), (11, 'b'), (2, 'c');
+ Insert on public.c
+   ->  Values Scan on "*VALUES*"
+-        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq')
++        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq'::regclass)
+#### 197 route
+# UPDATE t SET k = 1 WHERE v = 'd';
+ NOTICE:  s BEFORE UPDATE on t
+ NOTICE:  b BEFORE UPDATE on t_l: (0,d) -> (1,d)
+-NOTICE:  b BEFORE DELETE on t_l: (0,d) -> <NULL>
+ ERROR:  cannot route tuples into foreign table to be updated "t_1"
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < ABORT TRANSACTION
+ s1 < DEALLOCATE ALL
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < ABORT TRANSACTION
+ s2 < DEALLOCATE ALL
+#### 198 route
+# UPDATE t SET k = 2 WHERE v = 'e' RETURNING tableoid::regclass, *;
+ NOTICE:  s BEFORE UPDATE on t
+ NOTICE:  b BEFORE UPDATE on t_l: (0,e) -> (2,e)
+-NOTICE:  b BEFORE DELETE on t_l: (0,e) -> <NULL>
+ ERROR:  cannot route tuples into foreign table to be updated "t_2"
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < ABORT TRANSACTION
+ s1 < DEALLOCATE ALL
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < ABORT TRANSACTION
+ s2 < DEALLOCATE ALL
+#### 221 transition
+# INSERT INTO t VALUES (0, 'l1'), (5, 'l2');
+ NOTICE:  s BEFORE INSERT on t
+ NOTICE:  s2 AFTER INSERT on t
+-NOTICE:  INSERT on t: 2 rows
++ERROR:  transition tables of a trigger are not supported
++DETAIL:  Trigger "tt" on table "t" has a REFERENCING clause.
+#### 225 transition
+# SELECT tableoid::regclass, * FROM t ORDER BY v;
+ t_1|1|a+
+ t_1|2|c+
+ t_l|0|d
+ t_l|0|e
+ t_1|1|f
+ t_1|1|g+
+ t_1|1|i
+ t_2|2|kept!
+-t_l|0|l1
+-t_l|5|l2
+ t_1|2|moved
+ t_1|1|plain
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t ORDER BY v ASC NULLS LAST
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t ORDER BY v ASC NULLS LAST
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+ s2 < CLOSE c2
+ s2 < COMMIT TRANSACTION
+#### 234 sort,transition
+# SELECT tableoid::regclass, * FROM t WHERE v LIKE '_1%' ORDER BY v;
+ t_1|1|b1
+-t_l|0|l1
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%'))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%'))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+ s2 < CLOSE c2
+ s2 < COMMIT TRANSACTION
+#### 236 transition
+# WITH gone AS (DELETE FROM t WHERE k = 0 RETURNING *) INSERT INTO t SELECT 1, v FROM gone RETURNING tableoid::regclass, *;
+ NOTICE:  s BEFORE INSERT on t
+ NOTICE:  s BEFORE DELETE on t
+ NOTICE:  s2 AFTER DELETE on t
+ NOTICE:  s2 AFTER INSERT on t
+ t_1|1|d
+ t_1|1|e
+-t_1|1|l1
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < prepare p1: INSERT INTO public.t(k, v) VALUES ($1, $2) RETURNING k, v
+ s1 < bind p1: "1", "d"
+ s1 < bind p1: "1", "e"
+-s1 < bind p1: "1", "l1"
+ s1 < DEALLOCATE p1
+ s1 < COMMIT TRANSACTION
