@@ -2496,8 +2496,8 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 				}
 				continue
 			}
-			if _, ok := compositeCastTarget(ctx, col.Type.Name); ok {
-				target := col.Type.Name
+			if _, ok := compositeCastTarget(ctx, columnTypeName(ctx, col.Type)); ok {
+				target := columnTypeName(ctx, col.Type)
 				if col.Type.IsArray {
 					target += "[]"
 				}

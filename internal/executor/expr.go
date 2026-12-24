@@ -4034,6 +4034,9 @@ func hasISODatePrefix(s string) bool {
 // behaviour, which is already correct for ISO date/timestamp comparisons because
 // their spelling sorts the same way their values do.
 func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, bool) {
+	if base, err := domainInputType(ctx, elemType); err == nil {
+		elemType = base
+	}
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
