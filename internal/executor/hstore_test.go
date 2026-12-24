@@ -41,3 +41,32 @@ func TestHstoreIn(t *testing.T) {
 		}
 	}
 }
+
+// TestHstoreBinary: hstore_send's bytes of PostgreSQL 18.3 and hstore_recv's errors.
+func TestHstoreBinary(t *testing.T) {
+	const wire = "\x00\x00\x00\x02\x00\x00\x00\x01a\xff\xff\xff\xff\x00\x00\x00\x01b\x00\x00\x00\x012"
+	b, err := hstoreSend(`"a"=>NULL, "b"=>"2"`)
+	if err != nil || string(b) != wire {
+		t.Errorf("send: %q %v", b, err)
+	}
+	for _, c := range []struct{ in, want, code string }{
+		{wire, `"a"=>NULL, "b"=>"2"`, ""},
+		{"\x00\x00\x00\x00", "", ""},
+		{"\x00\x00\x00\x02\x00\x00\x00\x01a\x00\x00\x00\x011\x00\x00\x00\x01a\x00\x00\x00\x012", `"a"=>"1"`, ""},
+		{"\x00\x00\x00\x01\xff\xff\xff\xff\xff\xff\xff\xff", "", "22004"},
+		{"\xff\xff\xff\xff", "", "54000"},
+		{"\x7f\xff\xff\xff", "", "54000"},
+		{wire[:20], "", "08P01"},
+		{wire + "x", "", "22P03"},
+		{"\x00\x00\x00\x01\x00\x00\x00\x01\xc3\xff\xff\xff\xff", "", "22021"},
+	} {
+		got, err := hstoreRecv([]byte(c.in))
+		code := ""
+		if ee, ok := err.(*ExecError); ok {
+			code = ee.Code
+		}
+		if got != c.want || code != c.code {
+			t.Errorf("recv %q: %q %v", c.in, got, err)
+		}
+	}
+}

@@ -536,6 +536,16 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	// INSERT … SELECT: analyze the SELECT sub-statement and skip VALUES checks.
 	// Pass cteCtx as parent so the SELECT sees modifying CTE names.
 	if s.Select != nil {
+		// checkInsertTargets comes first.
+		if _, err := resolveInsertTargetColumns(tbl, cat, s); err != nil {
+			return err
+		}
+		for i, name := range s.Columns {
+			whole := i >= len(s.ColumnPaths) || len(s.ColumnPaths[i]) == 0
+			if at := slices.Index(s.Columns, name); whole && at < i && i < len(s.ColumnPos) && (at >= len(s.ColumnPaths) || len(s.ColumnPaths[at]) == 0) {
+				return analyzeError(s.ColumnPos[i], "42701", fmt.Sprintf("column %q specified more than once", name))
+			}
+		}
 		return analyzeSelectWithParent(s.Select, cat, cteCtx)
 	}
 	if len(s.Rows) == 0 {
@@ -1617,6 +1627,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			if strings.EqualFold(leftTyp.Name, "interval") && strings.EqualFold(rightTyp.Name, "date") && x.Op == parser.OpAdd {
 				return catalog.Type{Name: "timestamp"}, nil
+			}
+			if t, ok := rangeSetResultType(scopeCatalog(ctx), x.Op, leftTyp, rightTyp); ok {
+				return t, nil
 			}
 			// money arithmetic (pg_operator.dat: cash_pl / cash_mi /
 			// cash_mul_* / *_mul_cash / cash_div_* / cash_div_cash). The
@@ -4654,4 +4667,33 @@ func hasOwnArithmetic(t catalog.Type) bool {
 		return !t.IsArray
 	}
 	return false
+}
+
+// rangeSetResultType is the result of +, - and * of two ranges of one type, of which one
+// can be a literal.
+func rangeSetResultType(cat catalog.Catalog, op parser.OpCode, l, r catalog.Type) (catalog.Type, bool) {
+	if op != parser.OpAdd && op != parser.OpSub && op != parser.OpMul {
+		return catalog.Type{}, false
+	}
+	if isUnknownType(l) {
+		l = r
+	} else if isUnknownType(r) {
+		r = l
+	}
+	if l.IsArray || r.IsArray || !strings.EqualFold(l.Name, r.Name) {
+		return catalog.Type{}, false
+	}
+	return l, isRangeType(cat, l)
+}
+
+func isRangeType(cat catalog.Catalog, t catalog.Type) bool {
+	switch strings.ToLower(t.Name) {
+	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+		return !t.IsArray
+	}
+	if t.IsArray || cat == nil || !isUserType(cat, t) {
+		return false
+	}
+	_, ok := cat.LookupRangeType(t.Name)
+	return ok
 }

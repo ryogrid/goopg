@@ -27,7 +27,7 @@ import (
 // slice 4 (M0146-0028d) outer joins inside it:
 //
 //   - the parent FROM is a comma list, none of its items LATERAL or a table
-//     function, and the statement takes no row locks;
+//     function;
 //   - the derived item is a non-LATERAL `(SELECT …) alias` with no column
 //     alias list and no JOIN attached to it;
 //   - its body is a bare SELECT (no WITH, set operation, grouping, HAVING,
@@ -144,7 +144,7 @@ const (
 
 // parentFromAdmitsDerivedPullup is slice 1's parent-side gate.
 func parentFromAdmitsDerivedPullup(s *parser.SelectStmt) bool {
-	if s == nil || len(s.FromExprs) == 0 || len(s.Locking) > 0 {
+	if s == nil || len(s.FromExprs) == 0 {
 		return false
 	}
 	// PG pulls up under grouping sets too, but wraps every substituted
@@ -445,6 +445,23 @@ func pulledCandidateOwning(cands []*derivedPullupCandidate, i int) *derivedPullu
 		}
 	}
 	return owner
+}
+
+// lockIn is what l, the lock scope of the statement, becomes for the relations of
+// the pulled body: the clauses can name only the item of the statement, and the
+// relations that they do not lock have row marks. The rows of a WITH query are
+// not locked.
+func (c *derivedPullupCandidate) lockIn(l lockScope) lockScope {
+	cte := c.cte != nil
+	for ; c.parent != nil; c = c.parent {
+		cte = cte || c.parent.cte != nil
+	}
+	in := inheritedLock{}
+	if !cte {
+		in = l.passTo(c.alias)
+	}
+	in.filtered = l.filtered || l.inherited.filtered
+	return lockScope{inherited: in, marks: l.marks || len(l.clauses) > 0 || l.inherited.strength != 0}
 }
 
 // pulledCandidateOwningBinding is pulledCandidateOwning over binding indices.
@@ -965,7 +982,7 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	}
 	// No outer join is above a pulled-up table, so its row is never NULL, though
 	// an outer join inside it can make every field NULL.
-	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, FieldNames: r.names}
+	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, FieldNames: r.names, Pulled: true}
 	if r.view != nil {
 		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
 	}

@@ -167,7 +167,7 @@ func evalMulDInterval(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 	factor, ok := datumToFloat64(n)
 	if !ok {
 		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type double precision: %q", n.Format())}
+			Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", n.Format())}
 	}
 	return intervalMul(iv, factor, x.Pos())
 }

@@ -1055,7 +1055,10 @@ type typeWithArgs struct {
 	// a user type and must not take the float4/float8 normalisation, exactly
 	// as ddl.go's `first.Kind != TokenQuotedIdent` guard has it.
 	quoted bool
+	column []string // of column%TYPE
 }
+
+func typeOfColumn(names []string) string { return strings.Join(names, ".") + "%TYPE" }
 
 // createPrefix carries CREATE [TEMP|TEMPORARY|UNLOGGED] modifiers.
 type createPrefix struct {
@@ -2762,7 +2765,7 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		args = []int64{1}
 	}
 	ct := NewColumnType(tw.ct.schema, elem, args, isArray)
-	ct.pos = pos
+	ct.pos, ct.OfColumn = pos, tw.column
 	return ct
 }
 
@@ -3123,12 +3126,10 @@ func mergeNotMatchedBy(word string) *MergeWhenClause {
 }
 
 // kvPair carries one `NAME = value` option from CREATE TYPE ... AS RANGE.
-// val is the raw token join legacy stores for SUBTYPE; last is the final
-// dotted component, which is what it stores for the three name-valued options.
+// val is typeSpelling's text, as def_arg of gram.y is a type.
 type kvPair struct {
 	key  string
 	val  string
-	last string
 }
 
 func appendRangeOpt(list any, one *kvPair) []any {
@@ -3147,11 +3148,11 @@ func applyRangeOpts(st *CreateTypeStmt, v any) {
 		case "subtype":
 			st.RangeSubtype = o.val
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.last
+			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "subtype_opclass":
-			st.RangeOpclassName = o.last
+			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.last
+			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		}
 	}
 }
@@ -3165,6 +3166,31 @@ func qnLastPart(q qname) string {
 	return q.parts[len(q.parts)-1]
 }
 
+
+// typeSpelling is a type as the text that CREATE TYPE keeps for a field: the words of the
+// name, "( 10 , 2 )" and "[ ]", separated by spaces.
+func typeSpelling(l yyLexer, typ any, pos int) string {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		return ""
+	}
+	t := colTypeOf(l, tw, pos)
+	out := t.Name
+	if t.Schema != "" {
+		out = t.Schema + "." + out
+	}
+	if len(t.Args) > 0 {
+		args := make([]string, len(t.Args))
+		for i, a := range t.Args {
+			args[i] = strconv.FormatInt(a, 10)
+		}
+		out += " ( " + strings.Join(args, " , ") + " )"
+	}
+	if t.IsArray {
+		out += " [ ]"
+	}
+	return out
+}
 
 // rawTypeSpan reproduces legacy's inner token scan: from the token at byte
 // position `from`, join raw token values with single spaces until a top-level

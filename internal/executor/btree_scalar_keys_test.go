@@ -474,7 +474,7 @@ func TestScalarRegIndexDDLMaintains(t *testing.T) {
 		"INSERT INTO reg_idx VALUES ('pg_class')",
 		"INSERT INTO reg_idx VALUES ('reg_idx')",
 	)
-	rows := drainPlanRows(t, ctx, planWithSettings(t, ctx, "SELECT r FROM reg_idx WHERE r = 'reg_idx'", indexOnlySettings()))
+	rows := drainPlanRows(t, ctx, planWithSettings(t, ctx, "SELECT r FROM reg_idx WHERE r = 'reg_idx'::regclass", indexOnlySettings()))
 	if len(rows) != 1 {
 		t.Fatalf("rows=%d want 1 (%v) — the INSERT maintain path likely "+
 			"swallowed the key-encode error and left the index empty", len(rows), rows)
@@ -483,7 +483,7 @@ func TestScalarRegIndexDDLMaintains(t *testing.T) {
 	// is legal (the element renders as the OID, which the key round-trips), so
 	// either index node counts; the point is that the maintain path WROTE the
 	// entries the planner is willing to probe.
-	plan := planOneIndexScan(t, "SELECT r FROM reg_idx WHERE r = 'reg_idx'", ctx.Catalog)
+	plan := planOneIndexScan(t, "SELECT r FROM reg_idx WHERE r = 'reg_idx'::regclass", ctx.Catalog)
 	if findIndexScan(plan) == nil && findIndexOnlyScan(plan) == nil {
 		t.Fatal("planner did not use the index for the regclass equality — the " +
 			"maintain path likely swallowed the key-encode error and left the index empty")

@@ -366,7 +366,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		hx, hy, lx, ly, ok := parseBoxLiteral(s)
 		if !ok {
 			return "", &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type box: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type box: \"%s\"", s)}
 		}
 		s = boxCanonicalText(hx, hy, lx, ly)
 	} else if tname == "circle" {
@@ -376,7 +376,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		cx, cy, r, ok := parseCircleLiteral(s)
 		if !ok {
 			return "", &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type circle: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type circle: \"%s\"", s)}
 		}
 		s = circleCanonicalText(cx, cy, r)
 	} else if tname == "line" {
@@ -553,7 +553,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 			b, ok = pgBoolIn(d.StringValue())
 			if !ok {
 				return nil, &ExecError{Code: "22P02",
-					Message: fmt.Sprintf("invalid input syntax for type boolean: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", d.StringValue())}
 			}
 		default:
 			return nil, fmt.Errorf("expected bool, got kind %d", d.Kind)
@@ -971,7 +971,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		body, nerr := nodes.NumericBodyFromText(s)
 		if nerr != nil {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type numeric: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", s)}
 		}
 		return varlenaBytes(body), nil
 	case "aclitem[]", "_aclitem":
@@ -1096,12 +1096,12 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		s := d.StringValue()
 		if !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		raw, ok := uuidBytesFromCanonical(normalizeUUIDStr(s))
 		if !ok {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "pg_node_tree":
@@ -2407,7 +2407,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Detect base prefix. PG's scanner accepts a sign in front of it
@@ -2432,7 +2432,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 		// `rest` is already sign-stripped here.
 		if len(rest) > 0 && rest[0] == '_' {
 			return 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 		}
 	} else {
 		// Non-decimal: leading underscore after prefix is OK per PG 16.
@@ -2440,17 +2440,17 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 	}
 	if len(s) > 0 && s[len(s)-1] == '_' {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 	if strings.Contains(s, "__") {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Empty after prefix (e.g., "0b") is a syntax error.
 	if isNonDecimal && (rest == "" || rest == "_") {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Strip underscores for parsing.
@@ -2472,7 +2472,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 				Message: fmt.Sprintf("value %q is out of range for type %s", orig, typeName)}
 		}
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 	return v, nil
 }
@@ -2491,19 +2491,19 @@ func parsePgLSN(s string) (uint64, error) {
 	slash := strings.IndexByte(s, '/')
 	if slash < 1 || slash > 8 {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 	}
 	hexHigh := s[:slash]
 	hexLow := s[slash+1:]
 	if len(hexLow) < 1 || len(hexLow) > 8 || len(hexLow)+slash+1 != len(s) {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 	}
 	// Validate hex characters only
 	for _, c := range hexHigh + hexLow {
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
 			return 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 		}
 	}
 	high, _ := strconv.ParseUint(hexHigh, 16, 32)
@@ -2716,14 +2716,14 @@ func pgUnsignedIDFromDatum(d Datum, typeName string, bits int) (uint64, error) {
 				n, err := parseXid(s)
 				if err != nil {
 					return 0, &ExecError{Code: "22P02",
-						Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+						Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, s)}
 				}
 				v = int64(n)
 			} else {
 				n, err := parseXid8(s)
 				if err != nil {
 					return 0, &ExecError{Code: "22P02",
-						Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+						Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, s)}
 				}
 				v = int64(n)
 			}

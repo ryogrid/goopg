@@ -790,7 +790,7 @@ func TestDerivedLeafColumnWidthFollowsSubqueryVars(t *testing.T) {
 		t.Fatalf("a materialized CTE took a statistics width; PG uses the type default")
 	}
 	inl := &CTEScan{Name: "c", Child: body, schema: body.schema,
-		cte: &plannedCTE{name: "c", body: body, schema: body.schema, inlineEligible: true, selectOwned: true, refs: 1}}
+		cte: &plannedCTE{name: "c", body: body, schema: body.schema, inlineEligible: true, refs: 1}}
 	if w, ok := derivedLeafColumnWidth(inl, 0); !ok || w != 17 {
 		t.Fatalf("inlined CTE output width = %d, %v; want 17 (an RTE_SUBQUERY)", w, ok)
 	}

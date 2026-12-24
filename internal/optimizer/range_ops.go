@@ -7,30 +7,35 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// builtinRangeTypeNames are the six range types of pg_range.dat.
-var builtinRangeTypeNames = map[string]bool{
-	"int4range": true, "int8range": true, "numrange": true,
-	"daterange": true, "tsrange": true, "tstzrange": true,
-}
-
 // RangeOperandType is the range type of an operand of a range operator, or "".
-func RangeOperandType(e Expr) string {
+func RangeOperandType(cat catalog.Catalog, e Expr) string {
 	t := exprType(e)
 	if t.IsArray {
 		return ""
 	}
-	if n := commonTypeCanonical(t.Name); builtinRangeTypeNames[n] {
-		return n
+	name, _ := rangeAndSubtype(cat, t.Name)
+	return name
+}
+
+// rangeAndSubtype is a range type and its subtype, "" for another type.
+func rangeAndSubtype(cat catalog.Catalog, name string) (rng, subtype string) {
+	if n := commonTypeCanonical(name); builtinRangeSubtypes[n] != "" {
+		return n, builtinRangeSubtypes[n]
 	}
-	return ""
+	if cat != nil && catalog.TypeNameToOID(name) == catalog.OIDText && !strings.EqualFold(name, "text") {
+		if rt, ok := cat.LookupRangeType(name); ok {
+			return name, rt.SubtypeName
+		}
+	}
+	return "", ""
 }
 
 // rangeOpCall resolves an operator with a range operand to its pg_operator
 // function (rangetypes.c), by static type as oper() does. An untyped literal
 // beside a range takes the range's type, which is how PG resolves
 // `r && '[1,5)'`.
-func rangeOpCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
-	lt, rt := RangeOperandType(l), RangeOperandType(r)
+func rangeOpCall(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
+	lt, rt := RangeOperandType(cat, l), RangeOperandType(cat, r)
 	if lt == "" && rt == "" {
 		return nil, false
 	}
@@ -101,6 +106,7 @@ func rangeOpCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
 	return &FuncCall{pos: pos, Name: fn + RangeOpTypeSep + typ, Args: []Expr{l, r}, ReturnType: ret, Operator: op.String()}, true
 }
 
+// builtinRangeSubtypes are the range types of pg_range.dat.
 var builtinRangeSubtypes = map[string]string{
 	"int4range": "int4", "int8range": "int8", "numrange": "numeric",
 	"daterange": "date", "tsrange": "timestamp", "tstzrange": "timestamptz",
@@ -117,14 +123,7 @@ func rangeBoundCall(fc *FuncCall, cat catalog.Catalog) {
 	if t.IsArray {
 		return
 	}
-	rng := commonTypeCanonical(t.Name)
-	subtype := builtinRangeSubtypes[rng]
-	if subtype == "" && cat != nil && catalog.TypeNameToOID(t.Name) == catalog.OIDText && !strings.EqualFold(t.Name, "text") {
-		if rt, ok := cat.LookupRangeType(t.Name); ok {
-			rng, subtype = t.Name, rt.SubtypeName
-		}
-	}
-	if subtype != "" {
+	if rng, subtype := rangeAndSubtype(cat, t.Name); subtype != "" {
 		fc.Name, fc.SQLName, fc.ReturnType = "range_"+name+RangeOpTypeSep+rng, name, subtype
 	}
 }

@@ -170,6 +170,13 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 	if t.IsArray {
 		return arraySendBinary(t, d)
 	}
+	if isHstoreTypeName(t.Name) {
+		s, ok := datumAsString(d)
+		if !ok {
+			return nil, fmt.Errorf("expected string for hstore, got kind %d", d.Kind)
+		}
+		return hstoreSend(s)
+	}
 	switch strings.ToLower(t.Name) {
 	case "point", "lseg", "box", "line", "circle", "tid":
 		// point_send / lseg_send / box_send / line_send / circle_send /
@@ -320,12 +327,12 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		s := d.StringValue()
 		if !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		raw, ok := uuidBytesFromCanonical(normalizeUUIDStr(s))
 		if !ok {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "bool", "boolean":
@@ -518,6 +525,10 @@ func binaryLengthError(got, want int) error {
 func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 	if t.IsArray {
 		return arrayRecvBinary(t, payload)
+	}
+	if isHstoreTypeName(t.Name) {
+		s, err := hstoreRecv(payload)
+		return NewStringDatum(s), err
 	}
 	switch strings.ToLower(t.Name) {
 	case "point", "lseg", "box", "line", "circle", "tid":

@@ -1462,6 +1462,8 @@ type ColumnType struct {
 	Name    string
 	Args    []int64
 	IsArray bool // true if type has [] array suffix (e.g. int[], text[]); M0097-0071
+	// OfColumn is the name of a column whose type this is (`t.a%TYPE`).
+	OfColumn []string `dump:"omitempty"`
 }
 
 func (c ColumnType) Pos() int { return c.pos }

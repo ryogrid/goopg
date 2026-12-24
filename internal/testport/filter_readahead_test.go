@@ -7,10 +7,9 @@ import (
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
-// TestPort_FilterReadAheadBelowHashJoin: a filter reads up to 64 rows ahead,
-// except below an operator that needs the position of the scan. Such an operator
-// has to say so before a hash join below it opens, since that join reads its
-// first probe row there; the rows read ahead were lost.
+// TestPort_FilterReadAheadBelowHashJoin: a hash join reads its first probe row
+// when it opens. No row of a filter below it may be lost, also below an operator
+// that needs the position of the scan.
 func TestPort_FilterReadAheadBelowHashJoin(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
@@ -24,7 +23,7 @@ create table rb(a int primary key, b int); insert into rb select i, i from gener
 create table rc(a int primary key, b int); insert into rc values (1,1),(2,2),(3,3);
 analyze ra; analyze rb; analyze rc;`)
 	const set = "set max_parallel_workers_per_gather=0; set enable_mergejoin=off; set enable_nestloop=off;"
-	// The filter stays above the subquery, whose rows it reads ahead.
+	// The filter stays above the subquery.
 	const hash = "rb join (select a, b from (select a, coalesce(b,7) as b from ra offset 0) v where b <> 1) r on rb.a = r.a"
 	for _, q := range []struct{ name, sql, rows, plan string }{
 		{"nested loop", "select count(*) from rc right join (" + hash + ") on rc.a < rb.b", "594", "Nested Loop"},

@@ -75,3 +75,45 @@ explain (verbose, costs off) delete from fa using fb where fa.a = fb.a and fb.b 
 delete from fa using fb where fa.a = fb.a and fb.b < 5;
 update fa set c = fb.c from fb where fa.a = fb.a and fb.b < 15;
 delete from fa using loc where fa.a = loc.a;
+-- joins of the other tables, conditions that stay here, trees with a foreign root
+drop trigger tr on fa;
+create function eqq(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end';
+create operator === (leftarg = int, rightarg = int, procedure = eqq);
+explain (verbose, costs off) update fa set c = 'baz' from fb join fc on fb.a = fc.a where fa.a > 5 and fa.b === fb.a returning fa.*, fb.*, fc.*;
+explain (verbose, costs off) delete from fa using fb join fc on fb.a === fc.a where fa.a > 5 and fa.b = fb.a returning fa.a;
+create table foo2child (f3 int) inherits (foo2);
+insert into foo2child values (7, 7, 7), (1, 1, 1);
+analyze loct1, loct2, foo2child, foo, bar;
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+select * from bar where f1 in (select f1 from foo2) order by f1, f2 for share;
+explain (verbose, costs off) update only bar set f2 = f2 + 100 from (select f1 from foo2 union all select f1 + 3 from foo) ss where bar.f1 = ss.f1;
+explain (verbose, costs off) select * from loc, (select a, b from fb where a < 5) s where loc.a = s.a for update of loc;
+explain (verbose, costs off) select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a for update of s;
+select * from loc, (select fb.a, fc.b from fb, fc where fb.a = fc.a) s where loc.a = s.a order by 1 for update of s;
+explain (verbose, costs off) select * from loc, (select b, a + 1 from fb where a < 5) s where loc.a = s.b;
+-- the row of a subquery reads all its columns
+truncate la;
+insert into la select i, i % 5, 'a' || i from generate_series(1, 20) i;
+select t from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1 limit 2;
+select x, (select t) from (select fa.b, fc.b y from fa join fc using (a)) t, loc order by 1, 2 limit 2;
+select count(distinct t) from (select fa.b, fc.b y from fa join fc using (a)) t, fb where fb.a = t.b;
+-- the star of an inheritance parent does not name the columns of its members
+explain (verbose, costs off) select x.* from bar x;
+explain (verbose, costs off) select x.*, y.f2 from bar x, foo y where x.f1 = y.f1;
+-- the row of a subquery that contains a join
+explain (verbose, costs off) select t from (select fa.b, fc.a y from fa join fc using (a)) t, loc;
+-- queries of a WITH list
+explain (verbose, costs off) with c as (update fa set b = 7 where vol(a) > 2 returning *), d as (delete from fb where vol(a) > 1 returning a) select c.a, d.a from c, d where c.a = d.a;
+explain (verbose, costs off) with c as (insert into loc select a, 'q' from fb returning *) select fa.b, c.a from fa, c where c.a = fa.a;
+explain (verbose, costs off) with c as (update loc set x = 'q' returning a) insert into fb select a, 5 from c;
+explain (verbose, costs off) with c as (delete from loc where a = 1) select count(*) from fa;
+-- a WITH query that is read once is joined on the server with the table to change
+explain (verbose, costs off) with c as (select a from fc where b > 1) update fa set b = 7 from c where fa.a = c.a;
+explain (verbose, costs off) with c as (select a, b from fc where b > 1) delete from fa using c, fb where fa.a = c.a and fb.a = c.a returning fa.*, c.b;
+begin;
+select count(*), count(*) filter (where b = -7) from fa;
+with c as (select a from fc where a < 9) update fa set b = -7 from c where fa.a = c.a;
+select count(*), count(*) filter (where b = -7) from fa;
+with c as (select a from fc where a < 6) delete from fa using c where fa.a = c.a;
+select count(*), count(*) filter (where b = -7) from fa;
+rollback;

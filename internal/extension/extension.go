@@ -4,6 +4,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -48,8 +49,8 @@ var extensions = []*Extension{
 		Comment: "PL/pgSQL procedural language", Schema: "pg_catalog",
 		Superuser: true, Trusted: true, Scripts: builtinScripts("1.0"),
 	},
-	// goopg implements the next three without catalog rows for their members, but for the
-	// type hstore.
+	// goopg implements the next three without catalog rows for their members; hstore has
+	// only its type and the I/O functions.
 	{
 		Name: "amcheck", DefaultVersion: "1.4", ModulePathname: "$libdir/amcheck",
 		Comment:     "functions for verifying relation integrity",
@@ -60,7 +61,8 @@ var extensions = []*Extension{
 		Name: "hstore", DefaultVersion: "1.8", ModulePathname: "$libdir/hstore",
 		Comment:     "data type for storing sets of (key, value) pairs",
 		Relocatable: true, Superuser: true, Trusted: true,
-		Scripts: hstoreScripts(),
+		Scripts: mergeScripts(embeddedScripts("hstore"),
+			builtinScripts("1.1--1.2", "1.2--1.3", "1.3--1.4", "1.4--1.5", "1.5--1.6", "1.6--1.7", "1.7--1.8")),
 	},
 	{
 		Name: "injection_points", DefaultVersion: "1.0", ModulePathname: "$libdir/injection_points",
@@ -85,22 +87,16 @@ func embeddedScripts(name string) map[string]string {
 	return out
 }
 
+func mergeScripts(a, b map[string]string) map[string]string {
+	maps.Copy(a, b)
+	return a
+}
+
 func builtinScripts(keys ...string) map[string]string {
 	out := map[string]string{}
 	for _, k := range keys {
 		out[k] = ""
 	}
-	return out
-}
-
-// hstoreScripts have only the type and its text form of the real ones.
-func hstoreScripts() map[string]string {
-	out := builtinScripts("1.1--1.2", "1.2--1.3", "1.3--1.4", "1.4--1.5", "1.5--1.6", "1.6--1.7", "1.7--1.8")
-	out["1.4"] = `
-CREATE TYPE hstore;
-CREATE FUNCTION hstore_in(cstring) RETURNS hstore AS 'MODULE_PATHNAME' LANGUAGE C STRICT IMMUTABLE PARALLEL SAFE;
-CREATE FUNCTION hstore_out(hstore) RETURNS cstring AS 'MODULE_PATHNAME' LANGUAGE C STRICT IMMUTABLE PARALLEL SAFE;
-CREATE TYPE hstore (INTERNALLENGTH = -1, INPUT = hstore_in, OUTPUT = hstore_out, STORAGE = extended);`
 	return out
 }
 

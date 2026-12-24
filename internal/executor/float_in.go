@@ -156,7 +156,7 @@ func floatIn(orig string, bits int) (float64, *ExecError) {
 	typeName := floatInTypeName(bits)
 	syntaxErr := func() *ExecError {
 		return &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// float8in_internal:402 — skip leading whitespace, then reject an

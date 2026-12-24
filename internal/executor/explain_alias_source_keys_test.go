@@ -170,7 +170,7 @@ func TestExplainTransitiveGroupKeyRendersInnerCall(t *testing.T) {
 	assertNoOpaqueExpr(t, strings.Join(rows, "\n"))
 }
 
-func TestExplainSortKeySubqueryGroupByUnchanged(t *testing.T) {
+func TestExplainSortKeySubqueryGroupBy(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 	for _, ddl := range []string{
@@ -182,10 +182,9 @@ func TestExplainSortKeySubqueryGroupByUnchanged(t *testing.T) {
 		}
 	}
 
-	// End-to-end sublink guard: GROUP BY a scalar subquery. The Sort key
-	// names the SELECT alias over the sublink and must NOT expand through
-	// it (subplan numbering belongs to the main plan walk) — while the
-	// Group Key keeps R65's InitPlan value form with numbering intact.
+	// End-to-end sublink guard: GROUP BY a scalar subquery. The Sort key is
+	// a reference to the sublink that the aggregate's input computes, and
+	// does not give it another number.
 	rows := runExplainRows(t, ctx,
 		"EXPLAIN (COSTS OFF) SELECT (SELECT max(x) FROM r66q2) AS s, sum(x) FROM r66q1 GROUP BY (SELECT max(x) FROM r66q2) ORDER BY s")
 	var sortLine string
@@ -195,8 +194,8 @@ func TestExplainSortKeySubqueryGroupByUnchanged(t *testing.T) {
 			break // the top Sort; deeper subplan Sorts are not this pin
 		}
 	}
-	if sortLine != "Sort Key: max" {
-		t.Errorf("expected byte-identical `Sort Key: max`; got:\n%s", strings.Join(rows, "\n"))
+	if sortLine != "Sort Key: ((InitPlan 1).col1)" {
+		t.Errorf("expected `Sort Key: ((InitPlan 1).col1)`; got:\n%s", strings.Join(rows, "\n"))
 	}
 	joined := strings.Join(rows, "\n")
 	// r66q2.x has no index, so the MIN/MAX rewrite does not fire

@@ -87,11 +87,11 @@ func (n *Join) ExecHashKeyPlan() JoinExecKeys {
 	keys := make([]JoinKeyPair, 0, len(pairs))
 	safe := make([]JoinKeyPair, 0, len(pairs))
 	for i, p := range pairs {
-		hashSafe := n.pairIsHashSafe(p)
+		hashSafe := p.Enum || n.pairIsHashSafe(p)
 		if i == 0 || hashSafe {
 			keys = append(keys, p)
 		}
-		if hashSafe {
+		if hashSafe || i == 0 && n.sameKeyIsEqual(p) {
 			safe = append(safe, p)
 		}
 	}
@@ -158,7 +158,7 @@ func (n *Join) ExecMergeKeyPlan() JoinExecKeys {
 	keys := make([]JoinKeyPair, 0, len(pairs))
 	safe := make([]JoinKeyPair, 0, len(pairs))
 	for i, p := range pairs {
-		mergeSafe := n.pairIsHashSafe(p)
+		mergeSafe := p.Enum || n.pairIsHashSafe(p)
 		if i == 0 || mergeSafe {
 			// Keys[0] leads unconditionally: it is the pair goopg has
 			// sorted on since M0003, and an exotic-typed lead key keeps
@@ -174,13 +174,31 @@ func (n *Join) ExecMergeKeyPlan() JoinExecKeys {
 				out.Desc = append(out.Desc, false)
 			}
 		}
-		if mergeSafe {
+		if mergeSafe || i == 0 && n.sameKeyIsEqual(p) {
 			safe = append(safe, p)
 		}
 	}
 	out.Keys = keys
 	out.Residual = n.residualExcluding(safe)
 	return out
+}
+
+// sameKeyIsEqual says that values with the same key are equal by the operator, so
+// that there is nothing left to check. Equal values can have different keys
+// (-0.0 and 0.0): that is no reason to check again a pair that is the key anyway.
+func (n *Join) sameKeyIsEqual(p JoinKeyPair) bool {
+	lt, lok := n.keyExprType(p.Left)
+	rt, rok := n.keyExprType(p.Right)
+	if !lok || !rok || lt.IsArray || rt.IsArray || !strings.EqualFold(lt.Name, rt.Name) {
+		return false
+	}
+	switch strings.ToLower(lt.Name) {
+	case "xid", "cid", "tid", "float4", "real", "float8", "double precision", "money",
+		"interval", "time", "time without time zone", "timetz", "time with time zone",
+		"inet", "cidr", "macaddr", "macaddr8":
+		return true
+	}
+	return false
 }
 
 // pairIsHashSafe reports whether folding this equi-pair into the hash key is
@@ -221,8 +239,6 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 //   - json, arrays, composites, ranges: no equality operator at all, or one
 //     that is structural rather than byte-wise.
 //   - domains: need base-type resolution first.
-//   - oid: unsigned in PG and its datum representation is not pinned yet
-//     (the same exclusion `isMachineIntTypeName` already makes).
 //
 // R50 Slice A admitted the bpchar family (`char`, `bpchar`,
 // `character` — one family under three display names, design
@@ -242,7 +258,7 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 func isHashSafeTypeName(name string) bool {
 	switch name {
 	case "numeric", "decimal",
-		"text", "varchar", "character varying", "name",
+		"text", "varchar", "character varying", "name", "oid",
 		"char", "bpchar", "character",
 		"bool", "boolean",
 		"date",

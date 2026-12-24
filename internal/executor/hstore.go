@@ -11,19 +11,16 @@ package executor
 // its tst_hstore table on a goopg node.
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
-)
 
-func init() {
-	RegisterCFunction("hstore", "hstore_in", CFunction{Scalar: func(_ *Context, args []Datum) (Datum, error) {
-		out, err := hstoreIn(args[0].StringValue(), 0)
-		return NewStringDatum(out), err
-	}})
-	RegisterCFunction("hstore", "hstore_out", CFunction{Scalar: func(_ *Context, args []Datum) (Datum, error) { return args[0], nil }})
-}
+	"github.com/goopg/goopg/internal/utils/mb"
+)
 
 type hstorePair struct {
 	key, val string
@@ -221,6 +218,11 @@ func hstoreIn(s string, pos int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return hstoreText(hstoreUniquePairs(pairs)), nil
+}
+
+// hstoreUniquePairs sorts the pairs and keeps one of each key.
+func hstoreUniquePairs(pairs []hstorePair) []hstorePair {
 	// comparePairs: key length, then key bytes. All parsed pairs carry
 	// needfree, so the tie is the input order — a stable sort keeps the
 	// first occurrence of a duplicate key (hstoreUniquePairs), as PG 18.3
@@ -231,16 +233,16 @@ func hstoreIn(s string, pos int) (string, error) {
 		}
 		return pairs[i].key < pairs[j].key
 	})
+	return slices.CompactFunc(pairs, func(a, b hstorePair) bool { return a.key == b.key })
+}
+
+// hstoreText is hstore_out.
+func hstoreText(pairs []hstorePair) string {
 	var b strings.Builder
-	n := 0
 	for i, pr := range pairs {
-		if i > 0 && pr.key == pairs[i-1].key {
-			continue
-		}
-		if n > 0 {
+		if i > 0 {
 			b.WriteString(", ")
 		}
-		n++
 		b.WriteByte('"')
 		hstoreCpw(&b, pr.key)
 		b.WriteString(`"=>`)
@@ -252,7 +254,100 @@ func hstoreIn(s string, pos int) (string, error) {
 		hstoreCpw(&b, pr.val)
 		b.WriteByte('"')
 	}
-	return b.String(), nil
+	return b.String()
+}
+
+// hstoreSend is hstore_send for a value in goopg's form, its text.
+func hstoreSend(s string) ([]byte, error) {
+	pairs, err := parseHstore(s, 0)
+	if err != nil {
+		return nil, err
+	}
+	pairs = hstoreUniquePairs(pairs)
+	out := appendInt32(nil, int32(len(pairs)))
+	for _, p := range pairs {
+		out = append(appendInt32(out, int32(len(p.key))), p.key...)
+		if p.isNull {
+			out = appendInt32(out, -1)
+		} else {
+			out = append(appendInt32(out, int32(len(p.val))), p.val...)
+		}
+	}
+	return out, nil
+}
+
+// hstoreRecv is hstore_recv.
+func hstoreRecv(b []byte) (string, error) {
+	short := &ExecError{Code: "08P01", Message: "insufficient data left in message"}
+	next := func() (n int32, err error) {
+		if len(b) < 4 {
+			return 0, short
+		}
+		n, b = int32(binary.BigEndian.Uint32(b)), b[4:]
+		return n, nil
+	}
+	word := func(n int32) (string, error) {
+		if int(n) > len(b) {
+			return "", short
+		}
+		s := string(b[:n])
+		b = b[n:]
+		for i, r := range s { // pq_getmsgtext
+			if c, size := utf8.DecodeRuneInString(s[i:]); r == 0 || c == utf8.RuneError && size == 1 {
+				bad := &mb.ErrInvalidEncoding{Encoding: "UTF8", Bytes: []byte(s[i:min(len(s), i+max(1, bits.LeadingZeros8(^s[i])))])}
+				return "", &ExecError{Code: "22021", Message: bad.Error()}
+			}
+		}
+		return s, nil
+	}
+	count, err := next()
+	if err != nil {
+		return "", err
+	}
+	const most = 0x3fffffff / 40 // MaxAllocSize / sizeof(Pairs)
+	if count < 0 || count > most {
+		return "", &ExecError{Code: "54000", Message: fmt.Sprintf("number of pairs (%d) exceeds the maximum allowed (%d)", count, most)}
+	}
+	var pairs []hstorePair
+	for range count {
+		var p hstorePair
+		n, err := next()
+		if err != nil {
+			return "", err
+		}
+		if n < 0 {
+			return "", &ExecError{Code: "22004", Message: "null value not allowed for hstore key"}
+		}
+		if p.key, err = word(n); err != nil {
+			return "", err
+		}
+		if n, err = next(); err != nil {
+			return "", err
+		}
+		if p.isNull = n < 0; !p.isNull {
+			if p.val, err = word(n); err != nil {
+				return "", err
+			}
+		}
+		pairs = append(pairs, p)
+	}
+	if len(b) > 0 {
+		return "", &ExecError{Code: "22P03", Message: "incorrect binary data format"}
+	}
+	return hstoreText(hstoreUniquePairs(pairs)), nil
+}
+
+func init() {
+	text := func(_ *Context, args []Datum) (Datum, error) {
+		s, err := hstoreIn(args[0].Format(), 0)
+		return NewStringDatum(s), err
+	}
+	RegisterCFunction("hstore", "hstore_in", CFunction{Scalar: text})
+	RegisterCFunction("hstore", "hstore_out", CFunction{Scalar: text})
+	RegisterCFunction("hstore", "hstore_send", CFunction{Scalar: func(_ *Context, args []Datum) (Datum, error) {
+		b, err := hstoreSend(args[0].Format())
+		return NewBytesDatum(b), err
+	}})
 }
 
 // hstoreCpw is cpw: backslash-escape '"' and '\'.

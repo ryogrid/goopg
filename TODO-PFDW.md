@@ -350,7 +350,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets; `DO` fails for a variable declared `r text := ''`
 - [x] P15-43 `int[] = array[1,2]` failed with "operator does not exist: integer = int8[]"
 - [ ] P16-77 A condition `a = '{1,2}'` on an `int[]` column with an index does not use the index; PREPARE of a comparison without an operator fails at EXECUTE only
-- [ ] P15-51 A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
+- [x] P15-51 (done) A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -363,14 +363,21 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-48 Accepted, but errors in PostgreSQL: `INSERT ... SELECT row(...)` into a column of a composite type, `row(1,2) = row(1,'x'::text)`, DISTINCT and GROUP BY of a composite type with a json column
 - [ ] P15-49 `CREATE TABLE`, `CREATE DOMAIN`, `CREATE TYPE` and `CREATE FUNCTION` accept types that do not exist and make text of them; with a schema the name loses its case in the message
 - [ ] P15-50 Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
+- [ ] P15-52 An error in the body of a function, DO or rule has no position in the statement, and shows the whole body as QUERY where PostgreSQL shows the statement or expression with a caret
+- [ ] P15-53 Ranges: no `isempty`, `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`; a range type of a user has no constructor function and no btree index; `subtype_diff` and `canonical` of CREATE TYPE are ignored
+- [ ] P15-54 A numeric with a negative scale (`numeric(3,-1)`) is a syntax error, and so is SETOF before the type of an argument
+- [ ] P15-55 hstore has only its type: the operators, the other functions, the casts and the operator classes are missing; COPY in binary format refuses arrays of types of users
+- [ ] P15-56 A cast accepts a type of a user that search_path does not find: `'a'::ee` with only `x.ee`
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
+- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
+- [ ] P14-93 (later) Every stop writes the visibility map and free space map of every relation again and syncs each file, changed or not (`SaveVM`, `SaveFSM` in initdb/open.go): 47 s for a server that had done nothing since its start (1217 `_fsm` and 35 `_vm` files, on a busy disk); `goopg stop` gives up after 30 s with an error although the server ends later
 - [x] P14-89 `DROP SCHEMA` without `CASCADE` dropped a schema that still had members
 - [x] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
 - [x] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11

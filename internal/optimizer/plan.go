@@ -924,6 +924,9 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Pulled marks the row of a subquery or view that was pulled up, or of a join
+	// with an alias: it is not that of the relation that its columns come from.
+	Pulled bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.
@@ -2004,6 +2007,11 @@ type AggregateCall struct {
 
 func (a AggregateCall) Pos() int { return a.pos }
 
+// GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
+// its input column Input. Target is the entry of the select list that it stands
+// for, or -1.
+type GroupItem struct{ Key, Input, Target int }
+
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
 // Passthrough holds expressions for columns that are functionally determined
@@ -2141,6 +2149,10 @@ type Aggregate struct {
 	// carry it (PG forces the rollup order there).
 	GroupClause []GroupClauseKey
 
+	// Written is GROUP BY as written (parse->groupClause), which has the keys
+	// that are left out of GroupExprs and those that are there twice. It is nil
+	// for grouping sets.
+	Written []GroupItem
 	// PrunedGroupInputs are the input-column indices of the GROUP BY items
 	// that remove_useless_groupby_columns and the redundant-pathkey filter
 	// (groupkeyconst.go) dropped from GroupExprs, ascending. The aggregate
@@ -2304,6 +2316,7 @@ func (w WindowFunc) Pos() int { return w.pos }
 // Stage A uses one shared PARTITION BY / ORDER BY spec for all
 // funcs in the node.
 type WindowAgg struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2517,6 +2530,8 @@ type Project struct {
 	place *evalPlace
 	// late says that this is the select list and computes something.
 	late bool
+	// ownTarget is what the projection itself computes, for the costs.
+	ownTarget targetCost
 	// orderBy are the keys of the level's ORDER BY as they were over Child when
 	// the select list was made. For EXPLAIN only: later changes of the plan do
 	// not renumber them.
@@ -2549,6 +2564,7 @@ func (n *Project) Output() Schema { return n.schema }
 //
 // See docs/design/0016-0004-cte-observability-and-compat-tests.md.
 type CTEScan struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2611,6 +2627,10 @@ type SubqueryScan struct {
 	// (stripTrivialSubqueryScans) reads it to compute which output
 	// positions the consumer actually references. M0146-0005w.
 	src int16
+	// trivial is set if the query reads the columns of Child as they are, which
+	// costs nothing; ownTarget is what it computes on the way.
+	trivial   bool
+	ownTarget targetCost
 	// resjunk records that PG's subquery target list carries a resjunk
 	// entry (a GROUP BY / ORDER BY / DISTINCT ON / window key the select
 	// list does not name): its subplan tlist is longer than any
@@ -2863,6 +2883,7 @@ func (n *Limit) Output() Schema { return n.Child.Output() }
 // made re-planning a catalog query cost O(catalog size) after every DDL
 // (M-NIGHTLY regress/suite-wedge, `inherit`'s \d after DDL).
 type Values struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2874,7 +2895,19 @@ type Values struct {
 	// defaultsFrom is the first column that the VALUES of an INSERT do not
 	// have: from there on the rows have defaults. 0 if this is not such a list.
 	defaultsFrom int
+	// Alias and RTID are of the range table entry of a VirtualSource.
+	Alias string
+	RTID  int32
 }
+
+// IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a
+// system view: the OIDs of the views come from initdb.
+func (n *Values) IsCatalogScan() bool {
+	return n.VirtualSource != nil && n.RTID != 0 && n.VirtualSource.Schema == "pg_catalog" &&
+		n.VirtualSource.OID > 0 && n.VirtualSource.OID < firstGenbkiObjectID
+}
+
+const firstGenbkiObjectID = 10000
 
 // RowCount is the number of rows the node produces as planned: the literal
 // rows, or a virtual catalog's row count at plan time.
@@ -2892,6 +2925,7 @@ func (n *Values) Output() Schema { return n.schema }
 // generate_series(start, stop[, step]) in the FROM clause.
 // M0096-0006.
 type GenerateSeries struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2917,6 +2951,7 @@ type GenerateSeries struct {
 // column definition list. Such a function need not return a set; json_to_record
 // and the like have a routine without a body.
 type UserSrfScan struct {
+	PlanCost
 	RecordColumns []catalog.Column
 	RTID          int32 // as in GenerateSeries
 
@@ -2961,6 +2996,7 @@ func (n *GenerateSubscripts) Output() Schema { return n.schema }
 // For multi-arg unnest: `FROM unnest(arr1, arr2, ...)`, ArrExprs holds each
 // array and the schema has one column per array (NULL-padded ZIP semantics).
 type FromUnnest struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -3260,6 +3296,7 @@ func (n *PgGetCatalogForeignKeys) Output() Schema { return n.schema }
 // the FROM clause (e.g. `FROM parse_ident(...) AS a`). The function result
 // is returned as a single column named ColName with type ColType. M0097-0003.
 type ScalarFuncScan struct {
+	PlanCost
 	pos    int
 	Func   Expr
 	schema Schema
@@ -3497,6 +3534,7 @@ type LockedRel struct {
 // Output schema is the child's schema with resjunk ctid columns
 // stripped — callers see only the user-visible columns.
 type LockRows struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -4494,6 +4532,7 @@ func (n *BitmapOr) Output() Schema { return n.schema }
 // name, which also labels EXPLAIN's "Function Scan on <func>". Used for
 // genfile.c's pg_ls_dir and pg_stat_file (M0149-0016c).
 type BuiltinSRFScan struct {
+	PlanCost
 	pos    int
 	Func   string
 	Args   []Expr

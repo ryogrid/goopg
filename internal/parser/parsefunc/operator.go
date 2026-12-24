@@ -91,6 +91,13 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		Fail("its operand types or function")
 	}
 	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && !implemented[o.Code] {
+		if op.Quantifier != "" && input[1] == UnknownOID { // else the array is there
+			declared := []uint32{o.Left, o.Right}
+			c.EnforceGenericTypeConsistency(input, declared, o.Result)
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{Builtin: true}, err
+			}
+		}
 		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
@@ -113,11 +120,10 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		if IsPolymorphic(declared[1]) {
 			res.Elem, declared[1] = input[1], types[1]
 		} else {
-			t := c.Type(declared[1])
-			if t == nil || t.Array == 0 {
-				return &Operator{}, &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(declared[1])}
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{}, err
 			}
-			declared[1] = t.Array
+			declared[1] = c.Type(declared[1]).Array
 		}
 	}
 	for i, d := range declared {
@@ -348,4 +354,12 @@ var BinaryOpNames = map[parser.OpCode]string{
 	parser.OpContainedBy: "<@", parser.OpContains: "@>", parser.OpOverlap: "&&",
 	parser.OpJSONGet: "->", parser.OpJSONGetText: "->>", parser.OpJSONPathGet: "#>", parser.OpJSONPathGetText: "#>>",
 	parser.OpOverLeft: "&<", parser.OpOverRight: "&>", parser.OpAdjacent: "-|-",
+}
+
+// arrayTypeError is the error of make_scalar_array_op for a type without an array type.
+func (c *Catalog) arrayTypeError(elem uint32) error {
+	if t := c.Type(elem); t != nil && t.Array != 0 || IsPolymorphic(elem) {
+		return nil
+	}
+	return &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(elem)}
 }

@@ -15,7 +15,7 @@ import (
 // evalCallees are the functions whose error is an error of the user's statement:
 // PostgreSQL reports it, so dropping it changes a result.
 var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\w*|evalSortKeyValue\w*|evalGroup\w+|evalAggOrderByKeys|` +
-	`evalFilterBatch|evalReturning|evalPredicateSlot|evalPartitionKeyExpr|` +
+	`evalReturning|evalPredicateSlot|evalPartitionKeyExpr|` +
 	`computeStoredGenerated|fillMissingDefaults|partialIndexAdmits|tiesRowMatches|mergeClauseCondMatches|epqRecheckFilter|` +
 	`coerceDatumToType|evalScalarSubquery|evalPLpgSQL\w+)$`)
 

@@ -484,6 +484,31 @@ func (o *ddlOp) recordRoutineMembership(r, replaced *catalog.Routine) error {
 	return checkReplacedMember(o.ctx, d.im, m.addr, m.desc)
 }
 
+// createMemberType makes the type a member of the extension whose script created it;
+// err is what creating it returned.
+func (o *ddlOp) createMemberType(name string, err error) error {
+	if err != nil || o.ctx.CurrentExtension == 0 {
+		return err
+	}
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	m := d.namedType(name)
+	if m == nil {
+		return nil
+	}
+	for _, a := range append([]catalog.ObjectAddress{m.addr}, m.types...) {
+		if d.im.ExtensionOf(d.dbOid, a) == o.ctx.CurrentExtension {
+			continue // was a shell
+		}
+		if err := addExtensionMember(o.ctx, d.im, a, o.ctx.CurrentExtension); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func addExtensionMember(ctx *Context, im *catalog.InMemory, obj catalog.ObjectAddress, ext uint32) error {
 	im.SetExtensionMember(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), obj, ext)
 	return writeDependRow(ctx, obj, catalog.ObjectAddress{Class: pgExtensionRelOID, OID: ext}, "e")
@@ -536,6 +561,9 @@ func (o *ddlOp) execAlterExtensionSchema(s *parser.AlterExtensionSchemaStmt) err
 		m := d.memberByAddress(obj)
 		if m == nil || m.schema == "" {
 			continue // gone, or not in a schema
+		}
+		if m.schema == s.Schema && obj.Class == pgTypeRelOID {
+			continue // moved with its array type
 		}
 		if m.schema != oldSchema {
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("extension \"%s\" does not support SET SCHEMA", e.Name),

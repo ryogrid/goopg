@@ -42,10 +42,7 @@ func (o *ddlOp) makeShellType(name parser.ObjectName) error {
 	ct := im.RegisterBaseTypeIn(name.Name, ns, o.ctx.CurrentDatabaseOid)
 	ct.Owner, ct.Base = o.currentDDLOwnerOID(), &catalog.BaseType{}
 	ct.RelOID, ct.ArrayOID = 0, 0
-	if err := writeBaseTypeRows(o.ctx, ct, "", ""); err != nil {
-		return err
-	}
-	return recordCurrentExtension(o.ctx, pgTypeRelOID, ct.OID)
+	return writeBaseTypeRows(o.ctx, ct, "", "")
 }
 
 func (o *ddlOp) typeCreationNamespace(name parser.ObjectName) (uint32, error) {
@@ -416,7 +413,7 @@ func (o *ddlOp) shellResultType(t parser.ColumnType, lang string) error {
 		return nil
 	}
 	o.ctx.AddNoticeFields("42704", fmt.Sprintf("type \"%s\" is not yet defined", t.Name), "Creating a shell type definition.", "")
-	return o.makeShellType(name)
+	return o.createMemberType(name.Name, o.makeShellType(name))
 }
 
 func (o *ddlOp) noticeShellArguments(args []parser.FunctionArg) {

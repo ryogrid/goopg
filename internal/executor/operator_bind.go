@@ -290,6 +290,9 @@ func bindCheck(ctx *Context, sql, name string, cols []catalog.Column) (string, e
 			return "", withoutPosition(err)
 		}
 	}
+	if err := checkLiterals(ctx, sql, name, cols); err != nil {
+		return "", err
+	}
 	text, err := bindTextOperators(ctx, sql, tableScope("CHECK", name, cols), "this constraint")
 	if err != nil || text == "" {
 		return text, err

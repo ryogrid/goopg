@@ -596,7 +596,12 @@ func requiredByExtension(desc, extension string) error {
 // moveMember is AlterObjectNamespace_oid.
 func (o *ddlOp) moveMember(m *memberObject, schema string) error {
 	switch {
-	case m.addr.Class == pgTypeRelOID, m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
+	case m.addr.Class == pgTypeRelOID:
+		im, _ := underlyingInMemory(o.ctx.Catalog)
+		return o.renameType(im, typeRenamer{refs: o.typesNamed(im, m.name)}, func() error {
+			return o.setTypeSchema(im, parser.ObjectName{Schema: m.schema, Name: m.name}, schema)
+		})
+	case m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
 		m.addr.Class == pgOpfamilyRelOID, m.addr.Class == pgProcRelOID && m.routine == nil:
 		// goopg accepts ALTER ... SET SCHEMA for these without effect.
 		return unsupported("SET SCHEMA is not supported for %s", m.desc)
@@ -621,12 +626,6 @@ func (o *ddlOp) moveMember(m *memberObject, schema string) error {
 // memberDropObject is a member as DROP EXTENSION drops it.
 func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser.DropBehavior) *dropObject {
 	var obj *dropObject
-	var types []userType
-	userTypeAt := -1
-	if m.addr.Class == pgTypeRelOID {
-		types = d.userTypes()
-		userTypeAt = slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })
-	}
 	switch {
 	case m.routine != nil:
 		obj = d.dropFunctionObject(o, m.routine)
@@ -634,10 +633,15 @@ func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser
 		obj = d.dropWrapperObject(o, m.fdw)
 	case m.server != nil:
 		obj = d.dropServerObject(o, m.server)
+	case m.addr.Class == pgTypeRelOID:
+		types := d.userTypes()
+		i := slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })
+		if i < 0 {
+			return nil
+		}
+		obj = d.dropTypeObject(o, types[i])
 	case m.table != nil && !m.table.IsSequence:
 		obj = d.dropTableObject(o, m.table)
-	case userTypeAt >= 0:
-		obj = d.dropTypeObject(o, types[userTypeAt])
 	default:
 		sql := "DROP " + m.sql
 		if behavior == parser.DropCascade {
@@ -656,7 +660,9 @@ func (d *foreignDDL) dropExtensionObject(o *ddlOp, e catalog.Extension, behavior
 		deps: func() (out []*dropObject) {
 			for _, a := range d.im.ExtensionMembers(d.dbOid, e.OID) {
 				if m := d.memberByAddress(a); m != nil {
-					out = append(out, d.memberDropObject(o, m, behavior))
+					if obj := d.memberDropObject(o, m, behavior); obj != nil {
+						out = append(out, obj)
+					}
 				}
 			}
 			for _, dep := range d.dependentExtensions(e) {

@@ -41,13 +41,13 @@ func PGRangeColumnsPG18() []catalog.Column {
 // initdb's pgRangeRow value semantics.
 func buildPGRangeRow(rt *catalog.RangeType) Row {
 	return Row{
-		NewIntDatum(int64(rt.OID)),                                // 1 rngtypid
-		NewIntDatum(int64(catalog.TypeNameToOID(rt.SubtypeName))), // 2 rngsubtype
-		NewIntDatum(int64(rt.MultirangeOID)),                      // 3 rngmultitypid
-		NewIntDatum(int64(rt.CollationOID)),                       // 4 rngcollation
-		NewIntDatum(int64(rt.OpclassOID)),                         // 5 rngsubopc
-		NewIntDatum(0),                                            // 6 rngcanonical
-		NewIntDatum(0),                                            // 7 rngsubdiff
+		NewIntDatum(int64(rt.OID)),           // 1 rngtypid
+		NewIntDatum(int64(rt.SubtypeOID)),    // 2 rngsubtype
+		NewIntDatum(int64(rt.MultirangeOID)), // 3 rngmultitypid
+		NewIntDatum(int64(rt.CollationOID)),  // 4 rngcollation
+		NewIntDatum(int64(rt.OpclassOID)),    // 5 rngsubopc
+		NewIntDatum(0),                       // 6 rngcanonical
+		NewIntDatum(0),                       // 7 rngsubdiff
 	}
 }
 
@@ -91,4 +91,15 @@ func mirrorRangeCatalogFiles(ctx *Context) {
 	_ = mirrorCatalogRelToPostgresDB(ctx, pgRangeRelOID)
 	_ = mirrorCatalogRelToPostgresDB(ctx, pgRangeRngtypidIndexOID)
 	_ = mirrorCatalogRelToPostgresDB(ctx, pgRangeRngmultitypidIndexOID)
+}
+
+// rangeAlign is the alignment of a range type (DefineRange).
+func rangeAlign(rt *catalog.RangeType) byte {
+	if rt.Align != 0 {
+		return rt.Align
+	}
+	if userTypeAttrsForOID(rt.SubtypeOID).TypAlign == 'd' {
+		return 'd'
+	}
+	return 'i'
 }
