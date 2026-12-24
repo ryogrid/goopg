@@ -5350,12 +5350,21 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 // the whole call is one sequential scan reading every visible tuple, recorded
 // (numscans + tuples_returned) at clean completion. M0118-0009 (`stats`, rung 6).
 func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	return scanMatchingAt(ctx, rel, statOID, cols, pred, nil, fn)
+}
+
+// scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
+func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
 	}
+	first := storage.BlockNumber(0)
+	if at != nil {
+		first, nBlocks = at.Block, min(nBlocks, at.Block+1)
+	}
 	var examined int64 // visible tuples read across all blocks (tuples_returned)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	for blk := first; blk < nBlocks; blk++ {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
 			return err
@@ -5385,6 +5394,9 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		scanRow := make(Row, len(cols))
 		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
+			if at != nil && slot != at.Offset {
+				continue
+			}
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
 				if errors.Is(err, storage.ErrUnsupportedItem) || errors.Is(err, storage.ErrInvalidSlot) {

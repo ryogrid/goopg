@@ -43,6 +43,8 @@ type dmlMember struct {
 	// of them that read the target only, joint those that read more.
 	quals, own, joint []optimizer.Expr
 
+	at *storage.ItemPointer // the only row that is changed, for WHERE CURRENT OF
+
 	refs *bool // the answer of referenced
 
 	attrs *indexAttrs
@@ -402,7 +404,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 		}
 	}
 	pair := MaterializedSlot{hasCTID: true} // the target's row and a joined one
-	return scanMatching(ctx, m.rel, m.tbl.OID, m.cols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
+	return scanMatchingAt(ctx, m.rel, m.tbl.OID, m.cols, scanPred, m.at, func(blk storage.BlockNumber, slot uint16, row Row) error {
 		ptr := storage.ItemPointer{Block: blk, Offset: slot}
 		if recheck {
 			if ok, err := rowQualifies(ctx, m, m.own, row, nil, ptr); err != nil || !ok {
@@ -871,7 +873,11 @@ func (o *updateOp) updateLocal() error {
 		if m.colMap == nil {
 			m.setRefs, m.setRefsAll = updateSetRefCols(o.plan.Set, len(m.cols))
 		}
-		if len(sets) == 0 && len(members) == 1 && o.idxScan != nil && o.idxScan.Key != nil {
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+				return o.updateRow(m, ptr, row, from)
+			})
+		} else if len(sets) == 0 && len(members) == 1 && o.idxScan != nil && o.idxScan.Key != nil {
 			// One equality key; the scan below does any other index condition.
 			err = o.updateViaIndex(m)
 		} else {
@@ -1012,9 +1018,14 @@ func (o *deleteOp) deleteLocal() error {
 		return err
 	}
 	for _, m := range members {
-		err := scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+		change := func(ptr storage.ItemPointer, row, from Row) (bool, error) {
 			return o.deleteRow(m, ptr, row, from)
-		})
+		}
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, change)
+		} else {
+			err = scanMembers(ctx, m, sets, change)
+		}
 		if err != nil {
 			return err
 		}

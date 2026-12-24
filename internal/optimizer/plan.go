@@ -989,6 +989,8 @@ type SeqScan struct {
 	// parallel-scan claiming) keeps working unchanged. EXPLAIN renders
 	// "Sample Scan on t" instead of "Seq Scan on t" when it is set.
 	TableSample *TableSampleSpec
+	// CurrentOf is Update.CurrentOf, for EXPLAIN: the scan reads one row.
+	CurrentOf string
 	// EstRelRows is the relation-size fallback's row estimate for Table,
 	// stamped once at plan-build time and 0 when it did not apply (the
 	// relation is ANALYZEd, or no live block count was available).
@@ -3551,6 +3553,7 @@ type Update struct {
 	Table           *catalog.Table
 	Child           Node
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
@@ -3590,7 +3593,8 @@ type Delete struct {
 	pos             int
 	Table           *catalog.Table
 	Child           Node
-	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
+	Only            bool   // DELETE FROM ONLY <table> — skip inheritance/partition children
+	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Returning       []Expr
 	ReturningSchema Schema
 	// OldNewAt is where RETURNING finds the old and then the new row of the

@@ -183,9 +183,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	cursor := isCursorStmt(stmt) && connTx != nil
-	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
-		return nil, newExtendedQueryError(err)
-	}
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
@@ -194,7 +191,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
+		} else if s.pc != nil && planCacheIsCacheable(node) {
 			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
 		}
 	}
