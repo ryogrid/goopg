@@ -3837,7 +3837,10 @@ type Copy struct {
 	Endpoint    CopyEndpoint
 	Filename    string
 	Options     []parser.CopyOption
-	schema      Schema
+	// Where is the WHERE of COPY FROM, over the columns of Table.
+	Where         Expr
+	WhereVolatile bool
+	schema        Schema
 }
 
 func (n *Copy) Pos() int       { return n.pos }

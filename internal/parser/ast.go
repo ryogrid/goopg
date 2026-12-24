@@ -4206,6 +4206,7 @@ type CopyStmt struct {
 	Endpoint   CopyEndpoint
 	Filename   string // filename or program command, when applicable
 	Options    []CopyOption
+	Where      Expr // of COPY FROM
 }
 
 func (s *CopyStmt) Pos() int  { return s.pos }
