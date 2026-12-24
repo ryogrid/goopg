@@ -29,6 +29,9 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	// creating is the table that CREATE TABLE makes. The constraints and the partition
+	// key may already use its row type.
+	creating parser.ObjectName
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
 	// caseTest is the value of a CaseTestExpr.

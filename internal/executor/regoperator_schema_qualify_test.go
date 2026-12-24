@@ -150,12 +150,11 @@ func TestRegprocedureCastArgTypesQualify(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	// goopg does not validate arg types at CREATE FUNCTION (pre-existing gap:
-	// PG raises 42704 here), so the off-path composite need not exist — the DDL's
-	// explicit qualifier is what the capture records. The schema must exist so
-	// parseColumnType's qualified-name path is exercised for real.
 	if err := runDDL(t, ctx, `CREATE SCHEMA offpath`); err != nil {
 		t.Fatalf("create schema offpath: %v", err)
+	}
+	if err := runDDL(t, ctx, `CREATE TYPE offpath.mytype AS (a int4)`); err != nil {
+		t.Fatalf("create type offpath.mytype: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE FUNCTION f_cast(offpath.mytype, pg_catalog.int4, int) RETURNS int4 LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create function: %v", err)
@@ -208,6 +207,9 @@ func TestCreateFunctionCapturesArgTypeSchemas(t *testing.T) {
 
 	if err := runDDL(t, ctx, `CREATE SCHEMA offpath`); err != nil {
 		t.Fatalf("create schema offpath: %v", err)
+	}
+	if err := runDDL(t, ctx, `CREATE TYPE offpath.mytype AS (a int4)`); err != nil {
+		t.Fatalf("create type offpath.mytype: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE FUNCTION f_capschemas(offpath.mytype, pg_catalog.int4, int) RETURNS int4 LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create function: %v", err)
@@ -266,12 +268,13 @@ func TestCreateFunctionCapturesBareArgTypeSchema(t *testing.T) {
 	// A bare domain name resolves along search_path (TypenameGetTypid), so
 	// the function is created (in public) with offpath on the path; the
 	// renders below then run with offpath off it. M0110-0001e2d.
-	ctx.GetSetting = func(name string) (string, bool) {
+	withOffpath := func(name string) (string, bool) {
 		if name == "search_path" {
 			return "public, offpath", true
 		}
 		return "", false
 	}
+	ctx.GetSetting = withOffpath
 	if err := runDDL(t, ctx, `CREATE FUNCTION g_bare(myenum, mycomp, myrange, mydom, integer) RETURNS int4 LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create function: %v", err)
 	}
@@ -315,10 +318,11 @@ func TestCreateFunctionCapturesBareArgTypeSchema(t *testing.T) {
 
 	// Array form: the schema is the ELEMENT type's, so a bare `myenum[]` arg
 	// must also resolve to offpath (the [] is stripped before probing).
-	ctx.GetSetting = nil
+	ctx.GetSetting = withOffpath
 	if err := runDDL(t, ctx, `CREATE FUNCTION g_bare_arr(myenum[]) RETURNS int4 LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create function (array arg): %v", err)
 	}
+	ctx.GetSetting = nil
 	acands := ctx.Catalog.Routines().LookupByName(parser.ObjectName{Name: "g_bare_arr"})
 	if len(acands) != 1 {
 		t.Fatalf("expected 1 g_bare_arr routine, got %d", len(acands))
@@ -333,9 +337,11 @@ func TestCreateFunctionCapturesBareArgTypeSchema(t *testing.T) {
 
 	// Sibling capture path: execCreateProcedure must record the bare arg's
 	// owner schema identically (Hard-won Rule #2 — change both, test both).
+	ctx.GetSetting = withOffpath
 	if err := runDDL(t, ctx, `CREATE PROCEDURE p_bare(myenum) LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create procedure: %v", err)
 	}
+	ctx.GetSetting = nil
 	pcands := ctx.Catalog.Routines().LookupByName(parser.ObjectName{Name: "p_bare"})
 	if len(pcands) != 1 {
 		t.Fatalf("expected 1 p_bare routine, got %d", len(pcands))
