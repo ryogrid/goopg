@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -160,6 +161,19 @@ func rewriteStoredRules(ctx *Context, rules []storedRule) error {
 				old := view.ViewDef
 				recordCatalogUndo(ctx, func() { view.ViewDef = old })
 				view.ViewDef = r.action
+			}
+		}
+		if im != nil && r.row[1].StringValue() != viewRuleName {
+			if t, ok := im.LookupTableByOID(class, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok {
+				rules := slices.Clone(t.Rules)
+				for i := range rules {
+					if rules[i].OID == oid {
+						rules[i].Action = r.action
+					}
+				}
+				old := t.Rules
+				recordCatalogUndo(ctx, func() { t.Rules = old })
+				t.Rules = rules
 			}
 		}
 		if err := ctx.MaterializeWriterXID(); err != nil {

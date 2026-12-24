@@ -580,14 +580,7 @@ func New(cfg Config) *Server {
 		// state change is journaled to the subscription database's heap.
 		cfg.PubSub.SetSubscriptionRelHook(s.journalSubscriptionRel)
 		if cfg.WAL != nil {
-			cfg.PubSub.SetPublicationHistorySource(func() (end, oldest uint64, keep bool) {
-				// A standby has received more WAL than it has replayed, so the
-				// end of its WAL is not the place of the change.
-				if !s.logicalSlotsExist() || cfg.IsStandby != nil && cfg.IsStandby() {
-					return 0, 0, false
-				}
-				return cfg.WAL.WrittenLSN(), cfg.Slots.MinRestartLSN(), true
-			})
+			cfg.WAL.DecodingHistory().Start(cfg.IsStandby)
 		}
 		s.applyLauncher = replication.NewApplyLauncher(replication.ApplyLauncherConfig{
 			PubSub:  cfg.PubSub,

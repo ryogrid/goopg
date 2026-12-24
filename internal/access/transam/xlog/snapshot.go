@@ -123,6 +123,8 @@ type CatalogSnapshot struct {
 	// live (tests, no catalog) keeps the snapshot frozen.
 	live  *catalog.InMemory
 	dbOid []uint32
+	// history has the definitions that DDL replaced (relhistory.go).
+	history *DecodingHistory
 	// RegOut renders a reg* column value's 4-byte OID as its NAME (PG's text-mode
 	// pgoutput serializes a reg* value through its typoutput — regclassout etc. —
 	// via OidOutputFunctionCall, proto.c:848; the numeric OID is BINARY mode's

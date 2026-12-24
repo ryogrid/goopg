@@ -1,28 +1,35 @@
 package catalog
 
-import "math"
+import (
+	"cmp"
+	"math"
+	"slices"
+)
 
 // The history of the publications for logical decoding.
 //
 // pgoutput reads the publications with the historic snapshot of the change it
 // decodes. goopg's registry has only the present state, and a walsender may
 // decode long after the change: rows inserted before an ALTER PUBLICATION ...
-// DROP TABLE would be lost, others sent though they were not published. So while
-// a logical slot exists, each change of a publication keeps the state it
-// replaces, with the WAL position up to which that was valid (relhistory.go does
-// the same for the definitions of the relations, and has the same limits: it is
-// lost with a restart, and a change that another transaction makes between a DDL
-// and its commit sees the DDL).
+// DROP TABLE would be lost, others sent though they were not published. So each
+// change of a publication keeps the state it replaces, with the WAL position up
+// to which that was valid. xlog.DecodingHistory does the same for the
+// definitions of the relations; it stores both in the WAL and reads them after a
+// restart. A change that another transaction makes between a DDL and its commit
+// sees the DDL.
 
-type pubVersion struct {
-	until uint64 // valid for the changes that end at or before it
-	pubs  map[string]*Publication
+// PublicationVersion is a former state of all publications.
+type PublicationVersion struct {
+	Until        uint64 // valid for the changes that end at or before it
+	Publications map[string]*Publication
 }
 
-// SetPublicationHistorySource gives the registry the end of the WAL and the
-// oldest position that a slot may still decode. keep is false when nothing will
-// be decoded.
-func (p *PubSub) SetPublicationHistorySource(fn func() (end, oldest uint64, keep bool)) {
+// SetPublicationHistorySource makes the registry call fn before each change of
+// the publications. fn may store the state that the change replaces, and returns
+// it with its position; keep is false if nothing will be decoded, so that the
+// history is not needed. ok is false for a change that is no DDL of this server
+// (a standby follows its primary). Entries below oldest are not needed any more.
+func (p *PubSub) SetPublicationHistorySource(fn func(pubs map[string]*Publication) (v PublicationVersion, oldest uint64, keep, ok bool)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.histSource = fn
@@ -46,20 +53,29 @@ func (p *PubSub) keepPublicationVersion() {
 	if p.histSource == nil {
 		return
 	}
-	end, oldest, keep := p.histSource()
-	if !keep {
+	v, oldest, keep, ok := p.histSource(copyPublications(p.publications))
+	switch {
+	case !ok:
+	case keep:
+		p.addVersions(oldest, v)
+	default:
 		p.pubHistory = nil
-		return
 	}
-	n := 0
-	for n < len(p.pubHistory) && p.pubHistory[n].until < oldest {
-		n++
-	}
-	p.pubHistory = append([]pubVersion(nil), p.pubHistory[n:]...)
-	if l := len(p.pubHistory); l > 0 && p.pubHistory[l-1].until >= end {
-		return // no change can be between the two
-	}
-	p.pubHistory = append(p.pubHistory, pubVersion{until: end, pubs: copyPublications(p.publications)})
+}
+
+// AddPublicationVersions adds former states that were read from the WAL.
+func (p *PubSub) AddPublicationVersions(oldest uint64, vs ...PublicationVersion) {
+	p.mu.Lock()
+	p.addVersions(oldest, vs...)
+	p.mu.Unlock()
+	p.pubGen.Add(1)
+}
+
+func (p *PubSub) addVersions(oldest uint64, vs ...PublicationVersion) {
+	h := slices.DeleteFunc(slices.Concat(p.pubHistory, vs), func(v PublicationVersion) bool { return v.Until < oldest })
+	slices.SortStableFunc(h, func(a, b PublicationVersion) int { return cmp.Compare(a.Until, b.Until) })
+	// Of two states until the same position only the first can hold for a change.
+	p.pubHistory = slices.CompactFunc(h, func(a, b PublicationVersion) bool { return a.Until == b.Until })
 }
 
 func copyPublications(in map[string]*Publication) map[string]*Publication {
@@ -79,11 +95,11 @@ func (p *PubSub) PublicationsAt(lsn uint64) (view *PubSub, after, until uint64) 
 	defer p.mu.RUnlock()
 	pubs, until := p.publications, uint64(math.MaxUint64)
 	for _, v := range p.pubHistory {
-		if lsn != 0 && lsn <= v.until {
-			pubs, until = v.pubs, v.until
+		if lsn != 0 && lsn <= v.Until {
+			pubs, until = v.Publications, v.Until
 			break
 		}
-		after = v.until
+		after = v.Until
 	}
 	view = NewPubSub()
 	view.publications = copyPublications(pubs)

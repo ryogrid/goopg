@@ -243,8 +243,11 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 }
 
 func (c *Catalog) loadUserCasts() {
-	for _, uc := range c.mem.ListCasts() {
-		src, dst := c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+	for _, uc := range c.mem.ListCasts(c.db) {
+		src, dst := uc.SourceOID, uc.TargetOID
+		if src == 0 || dst == 0 {
+			src, dst = c.TypeOID(catalog.Type{Name: uc.SourceType}), c.TypeOID(catalog.Type{Name: uc.TargetType})
+		}
 		if src == 0 || dst == 0 || uc.Method == "" {
 			c.castsUnknown = true
 			continue

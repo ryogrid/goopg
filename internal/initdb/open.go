@@ -127,11 +127,21 @@ func (r *Runtime) ShutdownCheckpoint() {
 	if r == nil || r.Checkpointer == nil || r.immediateShutdown || r.shutdownCheckpointDone {
 		return
 	}
+	r.WriteSequenceCounters()
 	if err := r.Checkpointer.CheckpointShutdown(); err != nil {
 		slog.Default().Warn("final shutdown checkpoint failed", "err", err,
 			"note", "data files may not be fully durable on disk")
 	}
 	r.shutdownCheckpointDone = true
+}
+
+// WriteSequenceCounters stores the exact counters of the sequences for a clean
+// stop. A standby writes nothing: its pages are the primary's.
+func (r *Runtime) WriteSequenceCounters() {
+	if r == nil || r.Standby || r.immediateShutdown || r.WAL == nil || r.Pool == nil || r.Catalog == nil {
+		return
+	}
+	executor.WriteSequenceCounters(&executor.Context{Pool: r.Pool, Catalog: r.Catalog, WAL: r.WAL})
 }
 
 // SetImmediateShutdown marks the runtime so the next Close() skips its
@@ -3101,6 +3111,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
 	// (kinds 70/71, retired). Keyed by name, so order relative to schema
 	// replay does not matter.
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserLanguagesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_language reload: %w", err)
+	}
 	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -3157,6 +3173,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_extension reload: %w", err)
+	}
+	comments := func(heapDBOid uint32) error { return reloadCommentsFromHeap(mgr, cat, clog, heapDBOid, false) }
+	if err := errors.Join(comments(0), forEachCatalogDB(cat, comments)); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_description reload: %w", err)
 	}
 	// B2.2 slice 4: conversions reload from their heap, after the routines (the
 	// conproc name fallback) and after the schemas.
@@ -3412,6 +3435,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		VM:             vm,
 	}
 	rt.RecoveredPrepared = recoveredPrepared
+	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
 	// M0149-0010b: FSM fork files carry pd_checksum on a checksummed cluster.
 	rt.FSM.SetChecksums(checksumsEnabled)
 
@@ -4831,6 +4855,7 @@ func (r *Runtime) Close() error {
 		// whether the cluster needs recovery (M0110-0004 / RW-002). The
 		// earlier OnStop checkpoint deliberately stays DB_IN_PRODUCTION so
 		// a crash in the OnStop→Close window is still flagged as unclean.
+		r.WriteSequenceCounters()
 		if err := r.Checkpointer.CheckpointShutdown(); err != nil {
 			slog.Default().Warn(
 				"final shutdown checkpoint failed",

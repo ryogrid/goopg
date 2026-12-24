@@ -8731,45 +8731,32 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 	return b.String()
 }
 
-// buildRuleDefString reconstructs the CREATE RULE statement for a DO-NOTHING
-// rewrite rule, byte-identical to PostgreSQL's single-argument pg_get_ruledef
-// (PRETTYFLAG_INDENT) which pg_dump's dumpRule emits verbatim. Both the
-// unconditional form (DU-002 slice 324) and the conditional `WHERE (qual)` form
-// (DU-002 slice 359) are modelled; an action command is never deparsed (see
-// catalog.RuleInfo). PG's pretty-printer lays a conditional rule out as:
-//
-//	CREATE RULE r AS
-//	    ON UPDATE TO public.t
-//	   WHERE (old.a <> new.a) DO INSTEAD NOTHING;
-//
-// i.e. the WHERE clause goes on its own line with a 3-space indent and the DO
-// action trails it on the SAME line; the unconditional form keeps DO on the
-// `ON … TO …` line. The qual text is already the canonical parenthesized form
-// stored by execCreateRule.
-func buildRuleDefString(tbl *catalog.Table, r catalog.RuleInfo) string {
-	schema := tbl.Schema
-	if schema == "" {
-		schema = "public"
+// buildRuleDefString is make_ruledef (ruleutils.c). The actions are the text
+// that the user wrote, not PostgreSQL's layout of them.
+func buildRuleDefString(ctx *Context, tbl *catalog.Table, r catalog.RuleInfo, pretty bool) (string, error) {
+	if r.Tree {
+		return "", &ExecError{Code: "0A000", Message: fmt.Sprintf("the definition of rule %q cannot be shown", r.Name),
+			Detail: "PostgreSQL made the rule, and goopg does not read its stored form."}
+	}
+	name := pgQuoteIdent(tbl.Name)
+	if !pretty || !relationIsVisible(tbl.OID, ctx).BoolValue() {
+		name = pgQuoteIdent(cmp.Or(tbl.Schema, "public")) + "." + name
 	}
 	var b strings.Builder
-	b.WriteString("CREATE RULE ")
-	b.WriteString(r.Name)
-	b.WriteString(" AS\n    ON ")
-	b.WriteString(strings.ToUpper(r.Event))
-	b.WriteString(" TO ")
-	b.WriteString(schema)
-	b.WriteByte('.')
-	b.WriteString(tbl.Name)
+	fmt.Fprintf(&b, "CREATE RULE %s AS\n    ON %s TO %s", pgQuoteIdent(r.Name), r.Event, name)
 	if r.Qual != "" {
-		b.WriteString("\n   WHERE ")
-		b.WriteString(r.Qual)
+		b.WriteString("\n   WHERE " + r.Qual)
 	}
 	b.WriteString(" DO ")
 	if r.Instead {
 		b.WriteString("INSTEAD ")
 	}
-	b.WriteString("NOTHING;")
-	return b.String()
+	b.WriteString(cmp.Or(r.Action, "NOTHING"))
+	if strings.Contains(r.Action, "--") {
+		b.WriteByte('\n') // may end in a comment
+	}
+	b.WriteByte(';')
+	return b.String(), nil
 }
 
 // evalMakeDate implements make_date(year, month, day) → date. M0097-0004.
@@ -13699,12 +13686,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "pg_get_ruledef", "pg_get_ruledef_ext":
-		// pg_get_ruledef(oid [, pretty bool]) → text — reconstructs the CREATE
-		// RULE statement. pg_dump's dumpRule selects pg_get_ruledef(r.oid) and
-		// emits the result verbatim with a trailing newline. Only unconditional
-		// DO-NOTHING rules are modelled (catalog.RuleInfo); they live in their
-		// owning table's Rules slice (no central rule registry), so scan all
-		// tables for the OID. DU-002 slice 324.
 		if len(x.Args) < 1 {
 			return NullDatum, nil
 		}
@@ -13719,20 +13700,27 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			v, _ := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32)
 			targetOID = uint32(v)
 		}
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-				if tbl.Virtual || tbl.OID == 0 {
-					continue
-				}
-				for _, r := range tbl.Rules {
-					if r.OID == 0 || r.OID != targetOID {
-						continue
-					}
-					return NewStringDatum(buildRuleDefString(tbl, r)), nil
-				}
-			}
+		im, ok := ctx.Catalog.(*catalog.InMemory)
+		if !ok {
+			return NullDatum, nil
 		}
-		return NullDatum, nil
+		tbl, rule, ok := im.RuleByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+		if !ok {
+			return NullDatum, nil
+		}
+		pretty := false
+		if len(x.Args) > 1 {
+			arg, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || arg.IsNull() {
+				return NullDatum, err
+			}
+			pretty = arg.BoolValue()
+		}
+		def, err := buildRuleDefString(ctx, tbl, rule, pretty)
+		if err != nil {
+			return NullDatum, err
+		}
+		return NewStringDatum(def), nil
 
 	case "pg_get_triggerdef":
 		// pg_get_triggerdef(oid [, pretty bool]) → text — reconstructs the
@@ -14058,9 +14046,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// obj_description(oid, name): system_functions.sql keys classoid on
 			// (SELECT oid FROM pg_class WHERE relname = $2 AND relnamespace =
 			// PGNSP); an unknown catalog name matches nothing → NULL. psql's
-			// \dn+ / \dT+ / \dL+ and pg_dump pass e.g. 'pg_namespace'. The
-			// one-argument form keeps the pg_class lookup.
-			classoid := uint32(1259)
+			// \dn+ / \dT+ / \dL+ and pg_dump pass e.g. 'pg_namespace'.
+			classoid := uint32(0)
+			if len(x.Args) == 1 {
+				if desc, found := im.CommentOfOID(objOID, commentDBOid(ctx)); found {
+					return NewStringDatum(desc), nil
+				}
+				return NullDatum, nil
+			}
 			if len(x.Args) >= 2 {
 				catArg, err := evalExprSlot(x.Args[1], slot, ctx)
 				if err != nil {
