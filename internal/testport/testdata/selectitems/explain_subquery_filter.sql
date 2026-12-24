@@ -1,0 +1,23 @@
+-- A condition on a pulled-up subquery names the columns of its tables.
+create table esf_a (id int, v int, w text);
+create table esf_b (id int, v int, w text);
+insert into esf_a select i, i % 7, 'a' || i from generate_series(1, 50) i;
+insert into esf_b select i, i % 5, 'b' || i from generate_series(1, 2000) i;
+analyze esf_a;
+analyze esf_b;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id and y.w <> 'b4';
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2 where t2.v = 1) y on x.id = y.id where y.w is null;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id and x.w > y.w;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id order by y.w, x.w;
+explain (verbose, costs off) select y.w, count(*) from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id group by y.w;
+explain (verbose, costs off) select y.w, max(x.w) from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id group by y.w having max(y.id) > 1;
+set enable_hashjoin = off;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id;
+explain (verbose, costs off) select x.id, y.w from esf_a x left join (select t2.id, t2.w from esf_b t2) y on x.id = y.id and x.w > y.w and y.w <> 'z';
+explain (analyze, costs off, timing off, summary off, buffers off) select * from (select t2.id, t2.w from esf_b t2 where t2.v > 3 offset 0) y where y.w <> 'b9';
+set enable_material = off;
+set enable_mergejoin = off;
+create table esf_c as select 6 id;
+analyze esf_c;
+explain (analyze, costs off, timing off, summary off, buffers off) select x.id, y.w from esf_c x left join (select t2.id, t2.w from esf_b t2 where t2.v > 3) y on x.id = y.id and y.w <> 'b9';

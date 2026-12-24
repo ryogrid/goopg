@@ -557,7 +557,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanFiltered(p.Child, indent, rows, opts, attachedFilter, attachedFilterNode, reg)
+		walkPlanFiltered(p.Child, indent, rows, opts, reg.filterBelow(attachedFilter, p), attachedFilterNode, reg)
 		return
 	}
 	// Skip Filter wrappers and push their predicate down to be
@@ -585,6 +585,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// already scales through every inner wrapper below it.
 		if attachedFilter != nil {
 			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		walkPlanFiltered(f.Child, indent, rows, opts, next, nextNode, reg)
@@ -4887,6 +4890,10 @@ type subPlanReg struct {
 	// subquery scans).
 	filterSrc optimizer.Node
 	filterRow optimizer.Node
+	// movedFilter is a filter that filterBelow moved, and movedRow the node whose
+	// row its columns index.
+	movedFilter optimizer.Expr
+	movedRow    optimizer.Node
 	// inChase is set while an expression a chase returned is rendered: its
 	// columns belong to the node the chase landed on and are never chased
 	// again from the line's own row.
@@ -5278,6 +5285,38 @@ func namesRowColumn(row optimizer.Node, x *optimizer.ColumnRef) bool {
 	return x.Index < len(out) && out[x.Index].Name == x.Name
 }
 
+// filterBelow is the condition filter on the rows of p in the columns of its child,
+// as it is after the pull-up of the subquery that p was. It prints below p. One
+// with a sublink stays as it is: those are known by their address.
+func (r *subPlanReg) filterBelow(filter optimizer.Expr, p *optimizer.Project) optimizer.Expr {
+	if filter == nil || r == nil {
+		return filter
+	}
+	plain := optimizer.WalkExprHostScope(filter, func(optimizer.Expr) {}) && !exprHasSubplan(filter)
+	if !plain {
+		return filter
+	}
+	inside := true
+	out, ok := optimizer.CloneExprReplacingColumnRefs(filter, func(c *optimizer.ColumnRef) optimizer.Expr {
+		if c.Index < 0 || c.Index >= len(p.Targets) || exprHasSubplan(p.Targets[c.Index]) {
+			inside = false
+			return c
+		}
+		return p.Targets[c.Index]
+	})
+	if !ok || !inside {
+		return filter
+	}
+	r.movedFilter, r.movedRow = out, p.Child
+	return out
+}
+
+func exprHasSubplan(e optimizer.Expr) bool {
+	found := false
+	optimizer.WalkExprHostScope(e, func(x optimizer.Expr) { found = found || len(optimizer.ExprSubplans(x)) > 0 })
+	return found
+}
+
 // formatAttachedJoinFilter renders a join's attached Filter with filterRow set
 // to the collapsed Filter's child, the row its columns index.
 func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
@@ -5286,6 +5325,9 @@ func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) s
 		if f, ok := reg.filterSrc.(*optimizer.Filter); ok {
 			row = f.Child
 		}
+	}
+	if reg != nil && reg.movedFilter == e {
+		row = reg.movedRow
 	}
 	if row == nil {
 		return formatExprQual(e, reg, qualify)
@@ -5787,6 +5829,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// computed target is parenthesised.
 		if reg.joinRow == nil && reg.filterRow != nil && !reg.inChase && namesRowColumn(reg.filterRow, x) {
 			row := reg.filterRow
+			below := row
+			for f, ok := below.(*optimizer.Filter); ok; f, ok = below.(*optimizer.Filter) {
+				below = f.Child
+			}
+			if join, ok := below.(*optimizer.Join); ok {
+				if s := reg.names().joinResidualColumn(join, x.Index); s != "" {
+					return s
+				}
+			}
 			if chased, hit := resolveKeySourceDepth(x, row, reg, false, 8); hit {
 				var out string
 				reg.withFilterRow(nil, func() { out = reg.formatChased(chased, qualify) })
@@ -7840,7 +7891,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, attachedFilter, attachedFilterNode, filterRowsRemoved, reg)
+		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, reg.filterBelow(attachedFilter, p), attachedFilterNode, filterRowsRemoved, reg)
 		return
 	}
 	if f, ok := n.(*optimizer.Filter); ok {
@@ -7862,7 +7913,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		next := f.Predicate
 		nextNode := optimizer.Node(f)
 		if attachedFilter != nil {
-			next = attachedFilter
+			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		// A Filter node wraps a scan/join to apply qual(s). Its own
