@@ -103,7 +103,7 @@ func recordCountError(got, want int) error {
 func (rec *recordResult) addText(text string) error {
 	fields, nulls, err := parseRecordText(text)
 	if err != nil {
-		return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: %q", text), Detail: capitalizeDetail(err.Error())}
+		return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", text), Detail: capitalizeDetail(err.Error())}
 	}
 	if len(fields) != len(rec.cols) {
 		return recordCountError(len(fields), len(rec.cols))

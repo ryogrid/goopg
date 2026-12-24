@@ -131,7 +131,7 @@ type rangeBound struct {
 
 func rangeMalformed(input, detail string, pos int) error {
 	return &ExecError{Code: "22P02", Pos: pos,
-		Message: fmt.Sprintf("malformed range literal: %q", input),
+		Message: fmt.Sprintf("malformed range literal: \"%s\"", input),
 		Detail:  detail}
 }
 

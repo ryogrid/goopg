@@ -103,11 +103,11 @@ func encodeRecordBTreeKey(ctx *Context, v Datum, col *catalog.Column, fields []c
 	vals, nulls, err := parseRecordText(v.StringValue())
 	if err != nil {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", v.StringValue()), Detail: err.Error()}
+			Message: fmt.Sprintf("malformed record literal: \"%s\"", v.StringValue()), Detail: err.Error()}
 	}
 	if len(vals) != len(fields) {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", v.StringValue()),
+			Message: fmt.Sprintf("malformed record literal: \"%s\"", v.StringValue()),
 			Detail:  fmt.Sprintf("record has %d fields, type %s has %d", len(vals), col.Type.Name, len(fields))}
 	}
 	out := make([]byte, 0, 16)

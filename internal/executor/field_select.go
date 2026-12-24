@@ -27,7 +27,7 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	text := v.StringValue()
 	fields, nulls, perr := parseRecordText(text)
 	if perr != nil {
-		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: %q", text), Detail: perr.Error()}
+		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: \"%s\"", text), Detail: perr.Error()}
 	}
 	idx := int(idxConst.Value)
 	if idx < 0 || idx >= len(fields) || nulls[idx] {
