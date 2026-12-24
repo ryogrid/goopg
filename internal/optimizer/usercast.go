@@ -218,7 +218,20 @@ func sameDatum(c *parsefunc.Catalog, a, b uint32) bool {
 		return 0
 	}
 	k := kind(a)
-	return k != 0 && k == kind(b)
+	return k != 0 && k == kind(b) || readsLike(c, a, b) || readsLike(c, b, a)
+}
+
+// readsLike reports whether the input function of the user's base type t is that of
+// the built-in type b, as int8in. goopg stores a value of t as its text, which the
+// executor converts to b and back.
+func readsLike(c *parsefunc.Catalog, t, b uint32) bool {
+	user, builtin := c.Type(t), c.Type(b)
+	if user == nil || builtin == nil || t < parsefunc.FirstGenbkiObjectID || user.TypType != 'b' || user.Elem != 0 || b >= parsefunc.FirstGenbkiObjectID {
+		return false
+	}
+	return slices.ContainsFunc(c.InternalInputFunctions(t), func(body string) bool {
+		return body == builtin.Name+"in" || body == builtin.Name+"_in"
+	})
 }
 
 // CastOfValue returns the expression that converts a value of type from, a CaseTestExpr

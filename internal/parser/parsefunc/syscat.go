@@ -900,6 +900,21 @@ func (c *Catalog) Routine(oid uint32) *catalog.Routine {
 	return nil
 }
 
+// InternalInputFunctions returns the C names (prosrc) of the LANGUAGE internal
+// functions that make a value of type t from a cstring.
+func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
+	rs := c.cat.Routines()
+	if rs == nil {
+		return nil
+	}
+	for _, r := range rs.ListInDB(c.db) {
+		if r.Language == "internal" && len(r.ArgTypes) > 0 && r.ArgTypes[0].Name == "cstring" && c.TypeOID(r.ReturnType) == t {
+			out = append(out, r.Body)
+		}
+	}
+	return out
+}
+
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {

@@ -17627,6 +17627,11 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// For column-ref casts (e.g. f1::int2), propagate the column's name.
 	// Matches PostgreSQL's FigureColname() logic. M0097-0003.
 	if cast, ok := e.(*CastExpr); ok {
+		// Planning can add and drop casts and expands rows, so what was
+		// written as a cast is named by the parse tree.
+		if _, ok := t.Expr.(*parser.CastExpr); ok {
+			return parser.OutputName(t), exprType(e)
+		}
 		// FigureColnameInternal's T_TypeCast keeps a strong (column or
 		// function) name from its argument through any number of casts and
 		// only falls back to the type name when the argument has none, so
