@@ -291,7 +291,7 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	back := map[Expr]Expr{}
 	for _, pk := range s.queryPathkeys {
 		e, ok := m.toMember(pk.Expr, parent.baseOffset)
-		if !ok {
+		if !ok || s.queryPathkeysCut {
 			c.QueryPathkeys = nil
 			break
 		}

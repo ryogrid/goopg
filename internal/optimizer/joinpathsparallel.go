@@ -305,7 +305,7 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 // the outer's full ordering at site 2.
 func addPartialMergeJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 	jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey,
-	mergeClauses, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64,
+	mergeClauses []*restrictInfo, mergeDesc []bool, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64,
 	scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet, innerOverride *Path) {
 
 	// `joinrel->consider_parallel` (joinpath.c:2418, via the hash block's
@@ -374,7 +374,7 @@ func addPartialMergeJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 		return
 	}
 	tryPartialMergeJoinPath(s, joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, "merge", resultKeys, outerSortKeys, innerSortKeys,
-		mergeClauses, nil, residual, mergeTuplesFor, scanSelFor, paramSrc)
+		mergeClauses, mergeDesc, residual, mergeTuplesFor, scanSelFor, paramSrc)
 }
 
 // tryPartialMergeJoinPath is `try_partial_mergejoin_path` proper over two

@@ -226,6 +226,9 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// queryPathkeysCut says that the statement wants more than this. What a wrapper
+	// sorts has to be all of it.
+	queryPathkeysCut bool
 	// groupPathkeys / distinctPathkeys are `root->group_pathkeys` and
 	// `distinct_pathkeys` (M0146-0223), read by truncate_useless_pathkeys'
 	// grouping and distinct arms (pathkeys_useful.go).
