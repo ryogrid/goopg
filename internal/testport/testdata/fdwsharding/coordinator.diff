@@ -834,7 +834,8 @@
 +  Output: o.oid, i.oid, i.line, i.qty
    Sort Key: i.line
    ->  Foreign Scan
-         Output: o.oid, i.line, i.qty
+-        Output: o.oid, i.line, i.qty
++        Output: o.oid, o.cust, o.region, o.d, o.amount, i.oid, i.line, i.sku, i.qty, i.price
          Relations: (public.orders_1 o) INNER JOIN (public.items_1 i)
 -        Remote SQL: SELECT r4.oid, r5.line, r5.qty FROM (public.orders r4 INNER JOIN public.items r5 ON (((r5.oid = 42)) AND ((r4.oid = 42))))
 +        Remote SQL: SELECT r1.oid, r2.line, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = 42)) AND ((r1.oid = 42))))
@@ -1052,23 +1053,20 @@
    Sort Key: o.oid
    ->  Append
          ->  Foreign Scan
--              Output: o_1.oid, n_1.note
-+              Output: o_1.oid, n_1.oid, n_1.note
+               Output: o_1.oid, n_1.note
                Relations: (public.orders_1 o_1) LEFT JOIN (public.notes_1 n_1)
 -              Remote SQL: SELECT r4.oid, r7.note FROM (public.orders r4 LEFT JOIN public.notes r7 ON (((r4.oid = r7.oid)))) WHERE ((r4.cust = 10))
-+              Remote SQL: SELECT r1.oid, r2.note, r2.oid FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10))
++              Remote SQL: SELECT r1.oid, r2.note FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10))
          ->  Foreign Scan
--              Output: o_2.oid, n_2.note
-+              Output: o_2.oid, n_2.oid, n_2.note
+               Output: o_2.oid, n_2.note
                Relations: (public.orders_2 o_2) LEFT JOIN (public.notes_2 n_2)
 -              Remote SQL: SELECT r5.oid, r8.note FROM (public.orders r5 LEFT JOIN public.notes r8 ON (((r5.oid = r8.oid)))) WHERE ((r5.cust = 10))
-+              Remote SQL: SELECT r4.oid, r6.note, r6.oid FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10))
++              Remote SQL: SELECT r4.oid, r6.note FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10))
          ->  Foreign Scan
--              Output: o_3.oid, n_3.note
-+              Output: o_3.oid, n_3.oid, n_3.note
+               Output: o_3.oid, n_3.note
                Relations: (public.orders_3 o_3) LEFT JOIN (public.notes_3 n_3)
 -              Remote SQL: SELECT r6.oid, r9.note FROM (public.orders r6 LEFT JOIN public.notes r9 ON (((r6.oid = r9.oid)))) WHERE ((r6.cust = 10))
-+              Remote SQL: SELECT r5.oid, r7.note, r7.oid FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10))
++              Remote SQL: SELECT r5.oid, r7.note FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10))
 #### 163 partitionwise
 # SELECT o.oid, n.note FROM orders o LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1;
  10|note 1
@@ -1083,102 +1081,80 @@
  1810|
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.note FROM (public.orders r4 LEFT JOIN public.notes r7 ON (((r4.oid = r7.oid)))) WHERE ((r4.cust = 10))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.note, r2.oid FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.note FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.note FROM (public.orders r5 LEFT JOIN public.notes r8 ON (((r5.oid = r8.oid)))) WHERE ((r5.cust = 10))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.note, r6.oid FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.note FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.note FROM (public.orders r6 LEFT JOIN public.notes r9 ON (((r6.oid = r9.oid)))) WHERE ((r6.cust = 10))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.note, r7.oid FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.note FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
 #### 164 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
--Sort
+ Sort
 -  Output: o.oid, i.line, n.note
--  Sort Key: o.oid, i.line
--  ->  Append
--        ->  Hash Join
++  Output: o.oid, i.oid, i.line, n.oid, n.note
+   Sort Key: o.oid, i.line
+   ->  Append
+         ->  Hash Join
 -              Output: o_1.oid, i_1.line, n_1.note
--              Hash Cond: (n_1.oid = o_1.oid)
-+Merge Append
-+  Sort Key: o_1.oid, i_1.line
-+  ->  Merge Join
-+        Output: o_1.oid, o_1.cust, i_1.oid, i_1.line, n_1.oid, n_1.note
-+        Merge Cond: (o_1.oid = n_1.oid)
-+        ->  Foreign Scan
-+              Output: o_1.oid, i_1.oid, i_1.line
-+              Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
-+              Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
-+        ->  Sort
-+              Output: n_1.oid, n_1.note
-+              Sort Key: n_1.oid
++              Output: n_1.oid, n_1.note, n.tableoid, o_1.oid, o_1.cust, i_1.oid, i_1.line
+               Hash Cond: (n_1.oid = o_1.oid)
                ->  Foreign Scan on public.notes_1 n_1
 -                    Output: n_1.note, n_1.oid
 +                    Output: n_1.oid, n_1.note
                      Remote SQL: SELECT oid, note FROM public.notes
--              ->  Hash
+               ->  Hash
 -                    Output: o_1.oid, i_1.line, i_1.oid
--                    ->  Foreign Scan
+                     ->  Foreign Scan
 -                          Output: o_1.oid, i_1.line, i_1.oid
--                          Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
++                          Output: o_1.oid, i_1.oid, i_1.line
+                           Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -                          Remote SQL: SELECT r6.oid, r9.line, r9.oid FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10))))
--        ->  Hash Join
++                          Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
+         ->  Hash Join
 -              Output: o_2.oid, i_2.line, n_2.note
--              Hash Cond: (n_2.oid = o_2.oid)
-+  ->  Merge Join
-+        Output: o_2.oid, o_2.cust, i_2.oid, i_2.line, n_2.oid, n_2.note
-+        Merge Cond: (o_2.oid = n_2.oid)
-+        ->  Foreign Scan
-+              Output: o_2.oid, i_2.oid, i_2.line
-+              Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
-+              Remote SQL: SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+        ->  Sort
-+              Output: n_2.oid, n_2.note
-+              Sort Key: n_2.oid
++              Output: n_2.oid, n_2.note, n.tableoid, o_2.oid, o_2.cust, i_2.oid, i_2.line
+               Hash Cond: (n_2.oid = o_2.oid)
                ->  Foreign Scan on public.notes_2 n_2
 -                    Output: n_2.note, n_2.oid
 +                    Output: n_2.oid, n_2.note
                      Remote SQL: SELECT oid, note FROM public.notes
--              ->  Hash
+               ->  Hash
 -                    Output: o_2.oid, i_2.line, i_2.oid
--                    ->  Foreign Scan
+                     ->  Foreign Scan
 -                          Output: o_2.oid, i_2.line, i_2.oid
--                          Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
++                          Output: o_2.oid, i_2.oid, i_2.line
+                           Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -                          Remote SQL: SELECT r7.oid, r10.line, r10.oid FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10))))
--        ->  Hash Join
++                          Remote SQL: SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
+         ->  Hash Join
 -              Output: o_3.oid, i_3.line, n_3.note
--              Hash Cond: (n_3.oid = o_3.oid)
-+  ->  Merge Join
-+        Output: o_3.oid, o_3.cust, i_3.oid, i_3.line, n_3.oid, n_3.note
-+        Merge Cond: (o_3.oid = n_3.oid)
-+        ->  Foreign Scan
-+              Output: o_3.oid, i_3.oid, i_3.line
-+              Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
-+              Remote SQL: SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+        ->  Sort
-+              Output: n_3.oid, n_3.note
-+              Sort Key: n_3.oid
++              Output: n_3.oid, n_3.note, n.tableoid, o_3.oid, o_3.cust, i_3.oid, i_3.line
+               Hash Cond: (n_3.oid = o_3.oid)
                ->  Foreign Scan on public.notes_3 n_3
 -                    Output: n_3.note, n_3.oid
 +                    Output: n_3.oid, n_3.note
                      Remote SQL: SELECT oid, note FROM public.notes
--              ->  Hash
+               ->  Hash
 -                    Output: o_3.oid, i_3.line, i_3.oid
--                    ->  Foreign Scan
+                     ->  Foreign Scan
 -                          Output: o_3.oid, i_3.line, i_3.oid
--                          Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
++                          Output: o_3.oid, i_3.oid, i_3.line
+                           Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -                          Remote SQL: SELECT r8.oid, r11.line, r11.oid FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10))))
++                          Remote SQL: SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
 #### 165 partitionwise
 # SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  10|1|note 1
@@ -1197,46 +1173,40 @@
  810|2|note 81
  810|3|note 81
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, note FROM public.notes
--s1 < bind: 
--s1 < FETCH 100 FROM c1
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, note FROM public.notes
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
 -s1 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r9.line, r9.oid FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10))))
-+s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid, note FROM public.notes
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
  s1 < bind: 
  s1 < FETCH 100 FROM c2
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
-+s1 < bind: 
-+s1 < FETCH 100 FROM c1
- s1 < CLOSE c1
+-s1 < CLOSE c1
  s1 < CLOSE c2
++s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, note FROM public.notes
--s2 < bind: 
--s2 < FETCH 100 FROM c3
+ s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, note FROM public.notes
+ s2 < bind: 
+ s2 < FETCH 100 FROM c3
 -s2 < prepare: DECLARE c4 CURSOR FOR SELECT r7.oid, r10.line, r10.oid FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10))))
-+s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid, note FROM public.notes
++s2 < prepare: DECLARE c4 CURSOR FOR SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
  s2 < bind: 
  s2 < FETCH 100 FROM c4
-+s2 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+s2 < bind: 
-+s2 < FETCH 100 FROM c3
- s2 < CLOSE c3
+-s2 < CLOSE c3
  s2 < CLOSE c4
++s2 < CLOSE c3
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid, note FROM public.notes
--s3 < bind: 
--s3 < FETCH 100 FROM c5
+ s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid, note FROM public.notes
+ s3 < bind: 
+ s3 < FETCH 100 FROM c5
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT r8.oid, r11.line, r11.oid FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10))))
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid, note FROM public.notes
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
  s3 < bind: 
  s3 < FETCH 100 FROM c6
-+s3 < prepare: DECLARE c5 CURSOR FOR SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+s3 < bind: 
-+s3 < FETCH 100 FROM c5
- s3 < CLOSE c5
+-s3 < CLOSE c5
  s3 < CLOSE c6
++s3 < CLOSE c5
  s3 < COMMIT TRANSACTION
 #### 166 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
@@ -1292,9 +1262,9 @@
 +                    Remote SQL: SELECT oid, note FROM public.notes
 +              ->  Hash
 +                    ->  Foreign Scan
-+                          Output: o_1.oid, i_1.oid, i_1.line
++                          Output: o_1.oid, i_1.line
 +                          Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
-+                          Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
++                          Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
 +        ->  Hash Right Join
 +              Output: n_2.oid, n_2.note, n.tableoid, o_2.oid, o_2.cust, i_2.oid, i_2.line
 +              Hash Cond: (n_2.oid = o_2.oid)
@@ -1303,9 +1273,9 @@
 +                    Remote SQL: SELECT oid, note FROM public.notes
 +              ->  Hash
 +                    ->  Foreign Scan
-+                          Output: o_2.oid, i_2.oid, i_2.line
++                          Output: o_2.oid, i_2.line
 +                          Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
-+                          Remote SQL: SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
++                          Remote SQL: SELECT r6.oid, r8.line FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
 +        ->  Hash Right Join
 +              Output: n_3.oid, n_3.note, n.tableoid, o_3.oid, o_3.cust, i_3.oid, i_3.line
 +              Hash Cond: (n_3.oid = o_3.oid)
@@ -1314,9 +1284,9 @@
 +                    Remote SQL: SELECT oid, note FROM public.notes
 +              ->  Hash
 +                    ->  Foreign Scan
-+                          Output: o_3.oid, i_3.oid, i_3.line
++                          Output: o_3.oid, i_3.line
 +                          Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
-+                          Remote SQL: SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
++                          Remote SQL: SELECT r7.oid, r9.line FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
 #### 167 partitionwise
 # SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  10|1|note 1
@@ -1351,7 +1321,7 @@
  1810|3|
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
 -s1 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r12.note FROM (public.orders r6 LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) WHERE ((r6.cust = 10))
@@ -1382,7 +1352,7 @@
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-+s2 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r8.line FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
  s2 < bind: 
  s2 < FETCH 100 FROM c3
 -s2 < prepare: DECLARE c4 CURSOR FOR SELECT r7.oid, r13.note FROM (public.orders r7 LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) WHERE ((r7.cust = 10))
@@ -1401,7 +1371,7 @@
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-+s3 < prepare: DECLARE c5 CURSOR FOR SELECT r7.oid, r9.line, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
++s3 < prepare: DECLARE c5 CURSOR FOR SELECT r7.oid, r9.line FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10))))
  s3 < bind: 
  s3 < FETCH 100 FROM c5
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT r8.oid, r14.note FROM (public.orders r8 LEFT JOIN public.notes r14 ON (((r8.oid = r14.oid)))) WHERE ((r8.cust = 10))
@@ -1645,51 +1615,29 @@
  s3 < COMMIT TRANSACTION
 #### 174 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.a, p.b, v, w FROM pair p JOIN pair2 q ON p.a = q.a AND p.b = q.b WHERE p.a = 3 ORDER BY 2;
--Sort
+ Sort
 -  Output: p.a, p.b, p.v, q.w
--  Sort Key: p.b
--  ->  Append
--        ->  Foreign Scan
--              Output: p_1.a, p_1.b, p_1.v, q_1.w
--              Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
--              Remote SQL: SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3))))
--        ->  Foreign Scan
--              Output: p_2.a, p_2.b, p_2.v, q_2.w
--              Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
--              Remote SQL: SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3))))
--        ->  Foreign Scan
--              Output: p_3.a, p_3.b, p_3.v, q_3.w
--              Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
--              Remote SQL: SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3))))
-+Merge Join
 +  Output: p.a, p.b, p.v, q.a, q.b, q.w
-+  Merge Cond: (p.b = q.b)
-+  ->  Sort
-+        Output: p.a, p.b, p.v
-+        Sort Key: p.b
-+        ->  Append
-+              ->  Foreign Scan on public.pair_1 p_1
-+                    Output: p_1.a, p_1.b, p_1.v
-+                    Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair_2 p_2
-+                    Output: p_2.a, p_2.b, p_2.v
-+                    Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair_3 p_3
-+                    Output: p_3.a, p_3.b, p_3.v
-+                    Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3))
-+  ->  Sort
-+        Output: q.a, q.b, q.w
-+        Sort Key: q.b
-+        ->  Append
-+              ->  Foreign Scan on public.pair2_1 q_1
-+                    Output: q_1.a, q_1.b, q_1.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair2_2 q_2
-+                    Output: q_2.a, q_2.b, q_2.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair2_3 q_3
-+                    Output: q_3.a, q_3.b, q_3.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
+   Sort Key: p.b
+   ->  Append
+         ->  Foreign Scan
+-              Output: p_1.a, p_1.b, p_1.v, q_1.w
++              Output: p_1.a, p_1.b, p_1.v, q_1.a, q_1.b, q_1.w
+               Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
+-              Remote SQL: SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3))))
++              Remote SQL: SELECT r1.a, r1.b, r1.v, r2.w FROM (public.pair r1 INNER JOIN public.pair2 r2 ON (((r1.b = r2.b)) AND ((r2.a = 3)) AND ((r1.a = 3))))
+         ->  Foreign Scan
+-              Output: p_2.a, p_2.b, p_2.v, q_2.w
++              Output: p_2.a, p_2.b, p_2.v, q_2.a, q_2.b, q_2.w
+               Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
+-              Remote SQL: SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3))))
++              Remote SQL: SELECT r4.a, r4.b, r4.v, r6.w FROM (public.pair r4 INNER JOIN public.pair2 r6 ON (((r4.b = r6.b)) AND ((r6.a = 3)) AND ((r4.a = 3))))
+         ->  Foreign Scan
+-              Output: p_3.a, p_3.b, p_3.v, q_3.w
++              Output: p_3.a, p_3.b, p_3.v, q_3.a, q_3.b, q_3.w
+               Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
+-              Remote SQL: SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3))))
++              Remote SQL: SELECT r5.a, r5.b, r5.v, r7.w FROM (public.pair r5 INNER JOIN public.pair2 r7 ON (((r5.b = r7.b)) AND ((r7.a = 3)) AND ((r5.a = 3))))
 #### 175 partitionwise
 # SELECT p.a, p.b, v, w FROM pair p JOIN pair2 q ON p.a = q.a AND p.b = q.b WHERE p.a = 3 ORDER BY 2;
  3|3|v3|w3
@@ -1704,36 +1652,24 @@
  3|93|v93|w93
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.a, r1.b, r1.v, r2.w FROM (public.pair r1 INNER JOIN public.pair2 r2 ON (((r1.b = r2.b)) AND ((r2.a = 3)) AND ((r1.a = 3))))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+s1 < bind: 
-+s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.a, r4.b, r4.v, r6.w FROM (public.pair r4 INNER JOIN public.pair2 r6 ON (((r4.b = r6.b)) AND ((r6.a = 3)) AND ((r4.a = 3))))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+s2 < bind: 
-+s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.a, r5.b, r5.v, r7.w FROM (public.pair r5 INNER JOIN public.pair2 r7 ON (((r5.b = r7.b)) AND ((r7.a = 3)) AND ((r5.a = 3))))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+s3 < bind: 
-+s3 < FETCH 100 FROM c6
-+s3 < CLOSE c6
  s3 < COMMIT TRANSACTION
 #### 176 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.a, v, w FROM pair p JOIN pair2 q ON p.a = q.a;
@@ -2614,23 +2550,20 @@
          Join Filter: (r.region = o.region)
          ->  Append
                ->  Foreign Scan
--                    Output: o_1.oid, o_1.region, i_1.qty
-+                    Output: o_1.oid, o_1.region, i_1.oid, i_1.qty
+                     Output: o_1.oid, o_1.region, i_1.qty
                      Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -                    Remote SQL: SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
-+                    Remote SQL: SELECT r1.oid, r1.region, r2.qty, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
++                    Remote SQL: SELECT r1.oid, r1.region, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
                ->  Foreign Scan
--                    Output: o_2.oid, o_2.region, i_2.qty
-+                    Output: o_2.oid, o_2.region, i_2.oid, i_2.qty
+                     Output: o_2.oid, o_2.region, i_2.qty
                      Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -                    Remote SQL: SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
-+                    Remote SQL: SELECT r6.oid, r6.region, r8.qty, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
++                    Remote SQL: SELECT r6.oid, r6.region, r8.qty FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
                ->  Foreign Scan
--                    Output: o_3.oid, o_3.region, i_3.qty
-+                    Output: o_3.oid, o_3.region, i_3.oid, i_3.qty
+                     Output: o_3.oid, o_3.region, i_3.qty
                      Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -                    Remote SQL: SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
-+                    Remote SQL: SELECT r7.oid, r7.region, r9.qty, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
++                    Remote SQL: SELECT r7.oid, r7.region, r9.qty FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
          ->  Materialize
 -              Output: r.name, r.region
 +              Output: r.region, r.name
@@ -2651,21 +2584,21 @@
  1805|1|region 0
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r1.region, r2.qty, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r1.region, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r6.region, r8.qty, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r6.region, r8.qty FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r7.region, r9.qty, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r7.region, r9.qty FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -3316,23 +3249,20 @@
 -        Sort Key: o.oid, i.line
 +        Sort Key: o_1.oid, i_1.line
          ->  Foreign Scan
--              Output: o_1.oid, i_1.line
-+              Output: o_1.oid, i_1.oid, i_1.line
+               Output: o_1.oid, i_1.line
                Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -              Remote SQL: SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r4.oid = r7.oid)))) ORDER BY r4.oid ASC NULLS LAST, r7.line ASC NULLS LAST
-+              Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
          ->  Foreign Scan
--              Output: o_2.oid, i_2.line
-+              Output: o_2.oid, i_2.oid, i_2.line
+               Output: o_2.oid, i_2.line
                Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -              Remote SQL: SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r5.oid = r8.oid)))) ORDER BY r5.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+              Remote SQL: SELECT r4.oid, r6.line, r6.oid FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
++              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
          ->  Foreign Scan
--              Output: o_3.oid, i_3.line
-+              Output: o_3.oid, i_3.oid, i_3.line
+               Output: o_3.oid, i_3.line
                Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -              Remote SQL: SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+              Remote SQL: SELECT r5.oid, r7.line, r7.oid FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
++              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
 #### 235 partitionwise
 # SELECT o.oid, i.line FROM orders o JOIN items i USING (oid) ORDER BY o.oid, i.line LIMIT 5;
  0|1
@@ -3342,21 +3272,21 @@
  1|2
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r4.oid = r7.oid)))) ORDER BY r4.oid ASC NULLS LAST, r7.line ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r5.oid = r8.oid)))) ORDER BY r5.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line, r6.oid FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line, r7.oid FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -3598,23 +3528,20 @@
 -  Sort Key: o.oid
 +  Sort Key: o_1.oid
    ->  Foreign Scan
--        Output: o_1.oid, n_1.note
-+        Output: o_1.oid, n_1.oid, n_1.note
+         Output: o_1.oid, n_1.note
          Relations: (public.orders_1 o_1) LEFT JOIN (public.notes_1 n_1)
 -        Remote SQL: SELECT r4.oid, r7.note FROM (public.orders r4 LEFT JOIN public.notes r7 ON (((r4.oid = r7.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
-+        Remote SQL: SELECT r1.oid, r2.note, r2.oid FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10)) ORDER BY r1.oid ASC NULLS LAST
++        Remote SQL: SELECT r1.oid, r2.note FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10)) ORDER BY r1.oid ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_2.oid, n_2.note
-+        Output: o_2.oid, n_2.oid, n_2.note
+         Output: o_2.oid, n_2.note
          Relations: (public.orders_2 o_2) LEFT JOIN (public.notes_2 n_2)
 -        Remote SQL: SELECT r5.oid, r8.note FROM (public.orders r5 LEFT JOIN public.notes r8 ON (((r5.oid = r8.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
-+        Remote SQL: SELECT r4.oid, r6.note, r6.oid FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
++        Remote SQL: SELECT r4.oid, r6.note FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_3.oid, n_3.note
-+        Output: o_3.oid, n_3.oid, n_3.note
+         Output: o_3.oid, n_3.note
          Relations: (public.orders_3 o_3) LEFT JOIN (public.notes_3 n_3)
 -        Remote SQL: SELECT r6.oid, r9.note FROM (public.orders r6 LEFT JOIN public.notes r9 ON (((r6.oid = r9.oid)))) WHERE ((r6.cust = 10)) ORDER BY r6.oid ASC NULLS LAST
-+        Remote SQL: SELECT r5.oid, r7.note, r7.oid FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
++        Remote SQL: SELECT r5.oid, r7.note FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
 #### 271 partitionwise
 # SELECT o.oid, n.note FROM orders o LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1;
  10|note 1
@@ -3629,21 +3556,21 @@
  1810|
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.note FROM (public.orders r4 LEFT JOIN public.notes r7 ON (((r4.oid = r7.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.note, r2.oid FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10)) ORDER BY r1.oid ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.note FROM (public.orders r1 LEFT JOIN public.notes r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.cust = 10)) ORDER BY r1.oid ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.note FROM (public.orders r5 LEFT JOIN public.notes r8 ON (((r5.oid = r8.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.note, r6.oid FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.note FROM (public.orders r4 LEFT JOIN public.notes r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.cust = 10)) ORDER BY r4.oid ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.note FROM (public.orders r6 LEFT JOIN public.notes r9 ON (((r6.oid = r9.oid)))) WHERE ((r6.cust = 10)) ORDER BY r6.oid ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.note, r7.oid FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.note FROM (public.orders r5 LEFT JOIN public.notes r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.cust = 10)) ORDER BY r5.oid ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -3657,17 +3584,17 @@
          Output: o_1.oid, i_1.line, n_1.note
          Relations: ((public.orders_1 o_1) INNER JOIN (public.items_1 i_1)) INNER JOIN (public.notes_1 n_1)
 -        Remote SQL: SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r12 ON (((r6.oid = r12.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+        Remote SQL: SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++        Remote SQL: SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
    ->  Foreign Scan
          Output: o_2.oid, i_2.line, n_2.note
          Relations: ((public.orders_2 o_2) INNER JOIN (public.items_2 i_2)) INNER JOIN (public.notes_2 n_2)
 -        Remote SQL: SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r13 ON (((r7.oid = r13.oid)))) ORDER BY r7.oid ASC NULLS LAST, r10.line ASC NULLS LAST
-+        Remote SQL: SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
++        Remote SQL: SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
    ->  Foreign Scan
          Output: o_3.oid, i_3.line, n_3.note
          Relations: ((public.orders_3 o_3) INNER JOIN (public.items_3 i_3)) INNER JOIN (public.notes_3 n_3)
 -        Remote SQL: SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) INNER JOIN public.notes r14 ON (((r8.oid = r14.oid)))) ORDER BY r8.oid ASC NULLS LAST, r11.line ASC NULLS LAST
-+        Remote SQL: SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
++        Remote SQL: SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
 #### 273 partitionwise
 # SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  10|1|note 1
@@ -3687,21 +3614,21 @@
  810|3|note 81
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r12 ON (((r6.oid = r12.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r13 ON (((r7.oid = r13.oid)))) ORDER BY r7.oid ASC NULLS LAST, r10.line ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) INNER JOIN public.notes r14 ON (((r8.oid = r14.oid)))) ORDER BY r8.oid ASC NULLS LAST, r11.line ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -3712,23 +3639,20 @@
 -  Sort Key: o.oid, i.line
 +  Sort Key: o_1.oid, i_1.line
    ->  Foreign Scan
--        Output: o_1.oid, i_1.line, n_1.note
-+        Output: o_1.oid, i_1.oid, i_1.line, n_1.oid, n_1.note
+         Output: o_1.oid, i_1.line, n_1.note
          Relations: ((public.orders_1 o_1) INNER JOIN (public.items_1 i_1)) LEFT JOIN (public.notes_1 n_1)
 -        Remote SQL: SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+        Remote SQL: SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++        Remote SQL: SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_2.oid, i_2.line, n_2.note
-+        Output: o_2.oid, i_2.oid, i_2.line, n_2.oid, n_2.note
+         Output: o_2.oid, i_2.line, n_2.note
          Relations: ((public.orders_2 o_2) INNER JOIN (public.items_2 i_2)) LEFT JOIN (public.notes_2 n_2)
 -        Remote SQL: SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) ORDER BY r7.oid ASC NULLS LAST, r10.line ASC NULLS LAST
-+        Remote SQL: SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
++        Remote SQL: SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_3.oid, i_3.line, n_3.note
-+        Output: o_3.oid, i_3.oid, i_3.line, n_3.oid, n_3.note
+         Output: o_3.oid, i_3.line, n_3.note
          Relations: ((public.orders_3 o_3) INNER JOIN (public.items_3 i_3)) LEFT JOIN (public.notes_3 n_3)
 -        Remote SQL: SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) LEFT JOIN public.notes r14 ON (((r8.oid = r14.oid)))) ORDER BY r8.oid ASC NULLS LAST, r11.line ASC NULLS LAST
-+        Remote SQL: SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
++        Remote SQL: SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
 #### 275 partitionwise
 # SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  10|1|note 1
@@ -3763,21 +3687,21 @@
  1810|3|
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) ORDER BY r7.oid ASC NULLS LAST, r10.line ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) LEFT JOIN public.notes r14 ON (((r8.oid = r14.oid)))) ORDER BY r8.oid ASC NULLS LAST, r11.line ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -4001,46 +3925,24 @@
  s3 < COMMIT TRANSACTION
 #### 282 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.a, p.b, v, w FROM pair p JOIN pair2 q ON p.a = q.a AND p.b = q.b WHERE p.a = 3 ORDER BY 2;
--Merge Append
+ Merge Append
 -  Sort Key: p.b
--  ->  Foreign Scan
--        Output: p_1.a, p_1.b, p_1.v, q_1.w
--        Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
++  Sort Key: p_1.b
+   ->  Foreign Scan
+         Output: p_1.a, p_1.b, p_1.v, q_1.w
+         Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
 -        Remote SQL: SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3)))) ORDER BY r4.b ASC NULLS LAST
--  ->  Foreign Scan
--        Output: p_2.a, p_2.b, p_2.v, q_2.w
--        Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
++        Remote SQL: SELECT r1.a, r1.b, r1.v, r2.w FROM (public.pair r1 INNER JOIN public.pair2 r2 ON (((r1.b = r2.b)) AND ((r2.a = 3)) AND ((r1.a = 3)))) ORDER BY r1.b ASC NULLS LAST
+   ->  Foreign Scan
+         Output: p_2.a, p_2.b, p_2.v, q_2.w
+         Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
 -        Remote SQL: SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3)))) ORDER BY r5.b ASC NULLS LAST
--  ->  Foreign Scan
--        Output: p_3.a, p_3.b, p_3.v, q_3.w
--        Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
++        Remote SQL: SELECT r4.a, r4.b, r4.v, r6.w FROM (public.pair r4 INNER JOIN public.pair2 r6 ON (((r4.b = r6.b)) AND ((r6.a = 3)) AND ((r4.a = 3)))) ORDER BY r4.b ASC NULLS LAST
+   ->  Foreign Scan
+         Output: p_3.a, p_3.b, p_3.v, q_3.w
+         Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
 -        Remote SQL: SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3)))) ORDER BY r6.b ASC NULLS LAST
-+Nested Loop
-+  Output: p.a, p.b, p.v, p.tableoid, q.a, q.b, q.w, q.tableoid
-+  Join Filter: (p.b = q.b)
-+  ->  Merge Append
-+        Sort Key: p.b
-+        ->  Foreign Scan on public.pair_1 p_1
-+              Output: p_1.a, p_1.b, p_1.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+        ->  Foreign Scan on public.pair_2 p_2
-+              Output: p_2.a, p_2.b, p_2.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+        ->  Foreign Scan on public.pair_3 p_3
-+              Output: p_3.a, p_3.b, p_3.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+  ->  Materialize
-+        Output: q.a, q.b, q.w, q.tableoid
-+        ->  Append
-+              ->  Foreign Scan on public.pair2_1 q_1
-+                    Output: q_1.a, q_1.b, q_1.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+              ->  Foreign Scan on public.pair2_2 q_2
-+                    Output: q_2.a, q_2.b, q_2.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+              ->  Foreign Scan on public.pair2_3 q_3
-+                    Output: q_3.a, q_3.b, q_3.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
++        Remote SQL: SELECT r5.a, r5.b, r5.v, r7.w FROM (public.pair r5 INNER JOIN public.pair2 r7 ON (((r5.b = r7.b)) AND ((r7.a = 3)) AND ((r5.a = 3)))) ORDER BY r5.b ASC NULLS LAST
 #### 283 partitionwise
 # SELECT p.a, p.b, v, w FROM pair p JOIN pair2 q ON p.a = q.a AND p.b = q.b WHERE p.a = 3 ORDER BY 2;
  3|3|v3|w3
@@ -4055,35 +3957,23 @@
  3|93|v93|w93
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3)))) ORDER BY r4.b ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.a, r1.b, r1.v, r2.w FROM (public.pair r1 INNER JOIN public.pair2 r2 ON (((r1.b = r2.b)) AND ((r2.a = 3)) AND ((r1.a = 3)))) ORDER BY r1.b ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+s1 < bind: 
-+s1 < FETCH 100 FROM c4
-+s1 < CLOSE c4
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3)))) ORDER BY r5.b ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.a, r4.b, r4.v, r6.w FROM (public.pair r4 INNER JOIN public.pair2 r6 ON (((r4.b = r6.b)) AND ((r6.a = 3)) AND ((r4.a = 3)))) ORDER BY r4.b ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
-+s2 < prepare: DECLARE c5 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+s2 < bind: 
-+s2 < FETCH 100 FROM c5
-+s2 < CLOSE c5
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3)))) ORDER BY r6.b ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.a, r5.b, r5.v, r7.w FROM (public.pair r5 INNER JOIN public.pair2 r7 ON (((r5.b = r7.b)) AND ((r7.a = 3)) AND ((r5.a = 3)))) ORDER BY r5.b ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT a, b, w FROM public.pair2 WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+s3 < bind: 
-+s3 < FETCH 100 FROM c6
-+s3 < CLOSE c6
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
 #### 284 output
@@ -4212,61 +4102,55 @@
          ->  Partial Aggregate
                Output: PARTIAL sum(ev.v), PARTIAL sum(ev2.w)
                ->  Foreign Scan
--                    Output: ev.v, ev2.w
-+                    Output: ev.tenant, ev.day, ev.v, ev2.tenant, ev2.day, ev2.w
+                     Output: ev.v, ev2.w
                      Relations: (public.ev_a1 ev) INNER JOIN (public.ev2_a1 ev2)
 -                    Remote SQL: SELECT r5.v, r14.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r14 ON (((r5.tenant = r14.tenant)) AND ((r5.day = r14.day))))
-+                    Remote SQL: SELECT r1.v, r2.w, r1.tenant, r2.tenant, r1.day, r2.day FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
++                    Remote SQL: SELECT r1.v, r2.w FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_1.v), PARTIAL sum(ev2_1.w)
                ->  Foreign Scan
--                    Output: ev_1.v, ev2_1.w
-+                    Output: ev_1.tenant, ev_1.day, ev_1.v, ev2_1.tenant, ev2_1.day, ev2_1.w
+                     Output: ev_1.v, ev2_1.w
                      Relations: (public.ev_a2 ev_1) INNER JOIN (public.ev2_a2 ev2_1)
 -                    Remote SQL: SELECT r6.v, r15.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r15 ON (((r6.tenant = r15.tenant)) AND ((r6.day = r15.day))))
-+                    Remote SQL: SELECT r4.v, r9.w, r4.tenant, r9.tenant, r4.day, r9.day FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
++                    Remote SQL: SELECT r4.v, r9.w FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_2.v), PARTIAL sum(ev2_2.w)
                ->  Foreign Scan
--                    Output: ev_2.v, ev2_2.w
-+                    Output: ev_2.tenant, ev_2.day, ev_2.v, ev2_2.tenant, ev2_2.day, ev2_2.w
+                     Output: ev_2.v, ev2_2.w
                      Relations: (public.ev_b1 ev_2) INNER JOIN (public.ev2_b1 ev2_2)
 -                    Remote SQL: SELECT r8.v, r17.w FROM (public.ev_1 r8 INNER JOIN public.ev2_1 r17 ON (((r8.tenant = r17.tenant)) AND ((r8.day = r17.day))))
-+                    Remote SQL: SELECT r5.v, r10.w, r5.tenant, r10.tenant, r5.day, r10.day FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
++                    Remote SQL: SELECT r5.v, r10.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_3.v), PARTIAL sum(ev2_3.w)
                ->  Foreign Scan
--                    Output: ev_3.v, ev2_3.w
-+                    Output: ev_3.tenant, ev_3.day, ev_3.v, ev2_3.tenant, ev2_3.day, ev2_3.w
+                     Output: ev_3.v, ev2_3.w
                      Relations: (public.ev_b2 ev_3) INNER JOIN (public.ev2_b2 ev2_3)
 -                    Remote SQL: SELECT r9.v, r18.w FROM (public.ev_2 r9 INNER JOIN public.ev2_2 r18 ON (((r9.tenant = r18.tenant)) AND ((r9.day = r18.day))))
-+                    Remote SQL: SELECT r6.v, r11.w, r6.tenant, r11.tenant, r6.day, r11.day FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
++                    Remote SQL: SELECT r6.v, r11.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_4.v), PARTIAL sum(ev2_4.w)
                ->  Foreign Scan
--                    Output: ev_4.v, ev2_4.w
-+                    Output: ev_4.tenant, ev_4.day, ev_4.v, ev2_4.tenant, ev2_4.day, ev2_4.w
+                     Output: ev_4.v, ev2_4.w
                      Relations: (public.ev_c1 ev_4) INNER JOIN (public.ev2_c1 ev2_4)
 -                    Remote SQL: SELECT r11.v, r20.w FROM (public.ev_1 r11 INNER JOIN public.ev2_1 r20 ON (((r11.tenant = r20.tenant)) AND ((r11.day = r20.day))))
-+                    Remote SQL: SELECT r7.v, r12.w, r7.tenant, r12.tenant, r7.day, r12.day FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
++                    Remote SQL: SELECT r7.v, r12.w FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_5.v), PARTIAL sum(ev2_5.w)
                ->  Foreign Scan
--                    Output: ev_5.v, ev2_5.w
-+                    Output: ev_5.tenant, ev_5.day, ev_5.v, ev2_5.tenant, ev2_5.day, ev2_5.w
+                     Output: ev_5.v, ev2_5.w
                      Relations: (public.ev_c2 ev_5) INNER JOIN (public.ev2_c2 ev2_5)
 -                    Remote SQL: SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r12.day = r21.day))))
-+                    Remote SQL: SELECT r8.v, r13.w, r8.tenant, r13.tenant, r8.day, r13.day FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
++                    Remote SQL: SELECT r8.v, r13.w FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
 #### 288 partitionwise
 # SELECT sum(v), sum(w) FROM ev JOIN ev2 USING (tenant, day);
  66430|66430
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r5.v, r14.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r14 ON (((r5.tenant = r14.tenant)) AND ((r5.day = r14.day))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.v, r2.w, r1.tenant, r2.tenant, r1.day, r2.day FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.v, r2.w FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
 -s1 < prepare: DECLARE c2 CURSOR FOR SELECT r6.v, r15.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r15 ON (((r6.tenant = r15.tenant)) AND ((r6.day = r15.day))))
-+s1 < prepare: DECLARE c2 CURSOR FOR SELECT r4.v, r9.w, r4.tenant, r9.tenant, r4.day, r9.day FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT r4.v, r9.w FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
  s1 < bind: 
  s1 < FETCH 100 FROM c2
  s1 < CLOSE c1
@@ -4274,11 +4158,11 @@
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c3 CURSOR FOR SELECT r8.v, r17.w FROM (public.ev_1 r8 INNER JOIN public.ev2_1 r17 ON (((r8.tenant = r17.tenant)) AND ((r8.day = r17.day))))
-+s2 < prepare: DECLARE c3 CURSOR FOR SELECT r5.v, r10.w, r5.tenant, r10.tenant, r5.day, r10.day FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT r5.v, r10.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
  s2 < bind: 
  s2 < FETCH 100 FROM c3
 -s2 < prepare: DECLARE c4 CURSOR FOR SELECT r9.v, r18.w FROM (public.ev_2 r9 INNER JOIN public.ev2_2 r18 ON (((r9.tenant = r18.tenant)) AND ((r9.day = r18.day))))
-+s2 < prepare: DECLARE c4 CURSOR FOR SELECT r6.v, r11.w, r6.tenant, r11.tenant, r6.day, r11.day FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
++s2 < prepare: DECLARE c4 CURSOR FOR SELECT r6.v, r11.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
  s2 < bind: 
  s2 < FETCH 100 FROM c4
  s2 < CLOSE c3
@@ -4286,11 +4170,11 @@
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c5 CURSOR FOR SELECT r11.v, r20.w FROM (public.ev_1 r11 INNER JOIN public.ev2_1 r20 ON (((r11.tenant = r20.tenant)) AND ((r11.day = r20.day))))
-+s3 < prepare: DECLARE c5 CURSOR FOR SELECT r7.v, r12.w, r7.tenant, r12.tenant, r7.day, r12.day FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
++s3 < prepare: DECLARE c5 CURSOR FOR SELECT r7.v, r12.w FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
  s3 < bind: 
  s3 < FETCH 100 FROM c5
 -s3 < prepare: DECLARE c6 CURSOR FOR SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r12.day = r21.day))))
-+s3 < prepare: DECLARE c6 CURSOR FOR SELECT r8.v, r13.w, r8.tenant, r13.tenant, r8.day, r13.day FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT r8.v, r13.w FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
  s3 < bind: 
  s3 < FETCH 100 FROM c6
  s3 < CLOSE c5
@@ -4862,23 +4746,20 @@
          Hash Cond: (o.region = r.region)
          ->  Append
                ->  Foreign Scan
--                    Output: o_1.oid, o_1.region, i_1.qty
-+                    Output: o_1.oid, o_1.region, i_1.oid, i_1.qty
+                     Output: o_1.oid, o_1.region, i_1.qty
                      Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -                    Remote SQL: SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
-+                    Remote SQL: SELECT r1.oid, r1.region, r2.qty, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
++                    Remote SQL: SELECT r1.oid, r1.region, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
                ->  Foreign Scan
--                    Output: o_2.oid, o_2.region, i_2.qty
-+                    Output: o_2.oid, o_2.region, i_2.oid, i_2.qty
+                     Output: o_2.oid, o_2.region, i_2.qty
                      Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -                    Remote SQL: SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
-+                    Remote SQL: SELECT r6.oid, r6.region, r8.qty, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
++                    Remote SQL: SELECT r6.oid, r6.region, r8.qty FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
                ->  Foreign Scan
--                    Output: o_3.oid, o_3.region, i_3.qty
-+                    Output: o_3.oid, o_3.region, i_3.oid, i_3.qty
+                     Output: o_3.oid, o_3.region, i_3.qty
                      Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -                    Remote SQL: SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
-+                    Remote SQL: SELECT r7.oid, r7.region, r9.qty, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
++                    Remote SQL: SELECT r7.oid, r7.region, r9.qty FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
          ->  Hash
 -              Output: r.name, r.region
                ->  Seq Scan on public.regions r
@@ -4898,21 +4779,21 @@
  1805|1|region 0
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r1.region, r2.qty, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r1.region, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r2.line = 1)) AND ((r1.cust = 5))))
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r6.region, r8.qty, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r6.oid, r6.region, r8.qty FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r8.line = 1)) AND ((r6.cust = 5))))
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r7.region, r9.qty, r9.oid FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r7.oid, r7.region, r9.qty FROM (public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r9.line = 1)) AND ((r7.cust = 5))))
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -5454,23 +5335,20 @@
 -        Sort Key: o.oid, i.line
 +        Sort Key: o_1.oid, i_1.line
          ->  Foreign Scan
--              Output: o_1.oid, i_1.line
-+              Output: o_1.oid, i_1.oid, i_1.line
+               Output: o_1.oid, i_1.line
                Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -              Remote SQL: SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r4.oid = r7.oid)))) ORDER BY r4.oid ASC NULLS LAST, r7.line ASC NULLS LAST
-+              Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
          ->  Foreign Scan
--              Output: o_2.oid, i_2.line
-+              Output: o_2.oid, i_2.oid, i_2.line
+               Output: o_2.oid, i_2.line
                Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -              Remote SQL: SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r5.oid = r8.oid)))) ORDER BY r5.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+              Remote SQL: SELECT r4.oid, r6.line, r6.oid FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
++              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
          ->  Foreign Scan
--              Output: o_3.oid, i_3.line
-+              Output: o_3.oid, i_3.oid, i_3.line
+               Output: o_3.oid, i_3.line
                Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -              Remote SQL: SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+              Remote SQL: SELECT r5.oid, r7.line, r7.oid FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
++              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
 #### 343 partitionwise
 # SELECT o.oid, i.line FROM orders o JOIN items i USING (oid) ORDER BY o.oid, i.line LIMIT 5;
  0|1
@@ -5480,21 +5358,21 @@
  1|2
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r4.oid = r7.oid)))) ORDER BY r4.oid ASC NULLS LAST, r7.line ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r5.oid = r8.oid)))) ORDER BY r5.oid ASC NULLS LAST, r8.line ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line, r6.oid FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)))) ORDER BY r4.oid ASC NULLS LAST, r6.line ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line, r7.oid FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)))) ORDER BY r5.oid ASC NULLS LAST, r7.line ASC NULLS LAST
  s3 < bind: 
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
@@ -5525,7 +5403,7 @@
 +  Output: o.oid, i.oid, i.line, i.qty
 +  Sort Key: i.line
 +  ->  Foreign Scan
-+        Output: o.oid, i.line, i.qty
++        Output: o.oid, o.cust, o.region, o.d, o.amount, i.oid, i.line, i.sku, i.qty, i.price
 +        Relations: (public.orders_1 o) INNER JOIN (public.items_1 i)
 +        Remote SQL: SELECT r1.oid, r2.line, r2.qty FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = 42)) AND ((r1.oid = 42))))
  s1 < SET search_path = pg_catalog
@@ -5618,19 +5496,19 @@
 +              Output: o_1.oid, i_1.oid, i_1.line, n_1.oid, n_1.note
                Relations: ((public.orders_1 o_1) INNER JOIN (public.items_1 i_1)) INNER JOIN (public.notes_1 n_1)
 -              Remote SQL: SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r12 ON (((r6.oid = r12.oid))))
-+              Remote SQL: SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid))))
++              Remote SQL: SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) INNER JOIN public.notes r4 ON (((r1.oid = r4.oid))))
          ->  Foreign Scan
 -              Output: o_2.oid, i_2.line, n_2.note
 +              Output: o_2.oid, i_2.oid, i_2.line, n_2.oid, n_2.note
                Relations: ((public.orders_2 o_2) INNER JOIN (public.items_2 i_2)) INNER JOIN (public.notes_2 n_2)
 -              Remote SQL: SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r13 ON (((r7.oid = r13.oid))))
-+              Remote SQL: SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid))))
++              Remote SQL: SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) INNER JOIN public.notes r10 ON (((r6.oid = r10.oid))))
          ->  Foreign Scan
 -              Output: o_3.oid, i_3.line, n_3.note
 +              Output: o_3.oid, i_3.oid, i_3.line, n_3.oid, n_3.note
                Relations: ((public.orders_3 o_3) INNER JOIN (public.items_3 i_3)) INNER JOIN (public.notes_3 n_3)
 -              Remote SQL: SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) INNER JOIN public.notes r14 ON (((r8.oid = r14.oid))))
-+              Remote SQL: SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid))))
++              Remote SQL: SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) INNER JOIN public.notes r11 ON (((r7.oid = r11.oid))))
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -5643,23 +5521,20 @@
 -  Sort Key: o.oid, i.line
 +  Sort Key: o_1.oid, i_1.line
    ->  Foreign Scan
--        Output: o_1.oid, i_1.line, n_1.note
-+        Output: o_1.oid, i_1.oid, i_1.line, n_1.oid, n_1.note
+         Output: o_1.oid, i_1.line, n_1.note
          Relations: ((public.orders_1 o_1) INNER JOIN (public.items_1 i_1)) LEFT JOIN (public.notes_1 n_1)
 -        Remote SQL: SELECT r6.oid, r9.line, r12.note FROM ((public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) ORDER BY r6.oid ASC NULLS LAST, r9.line ASC NULLS LAST
-+        Remote SQL: SELECT r1.oid, r2.line, r4.note, r2.oid, r4.oid FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
++        Remote SQL: SELECT r1.oid, r2.line, r4.note FROM ((public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10)))) LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) ORDER BY r1.oid ASC NULLS LAST, r2.line ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_2.oid, i_2.line, n_2.note
-+        Output: o_2.oid, i_2.oid, i_2.line, n_2.oid, n_2.note
+         Output: o_2.oid, i_2.line, n_2.note
          Relations: ((public.orders_2 o_2) INNER JOIN (public.items_2 i_2)) LEFT JOIN (public.notes_2 n_2)
 -        Remote SQL: SELECT r7.oid, r10.line, r13.note FROM ((public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) ORDER BY r7.oid ASC NULLS LAST, r10.line ASC NULLS LAST
-+        Remote SQL: SELECT r6.oid, r8.line, r10.note, r8.oid, r10.oid FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
++        Remote SQL: SELECT r6.oid, r8.line, r10.note FROM ((public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10)))) LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) ORDER BY r6.oid ASC NULLS LAST, r8.line ASC NULLS LAST
    ->  Foreign Scan
--        Output: o_3.oid, i_3.line, n_3.note
-+        Output: o_3.oid, i_3.oid, i_3.line, n_3.oid, n_3.note
+         Output: o_3.oid, i_3.line, n_3.note
          Relations: ((public.orders_3 o_3) INNER JOIN (public.items_3 i_3)) LEFT JOIN (public.notes_3 n_3)
 -        Remote SQL: SELECT r8.oid, r11.line, r14.note FROM ((public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r8.cust = 10)))) LEFT JOIN public.notes r14 ON (((r8.oid = r14.oid)))) ORDER BY r8.oid ASC NULLS LAST, r11.line ASC NULLS LAST
-+        Remote SQL: SELECT r7.oid, r9.line, r11.note, r9.oid, r11.oid FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
++        Remote SQL: SELECT r7.oid, r9.line, r11.note FROM ((public.orders r7 INNER JOIN public.items r9 ON (((r7.oid = r9.oid)) AND ((r7.cust = 10)))) LEFT JOIN public.notes r11 ON (((r7.oid = r11.oid)))) ORDER BY r7.oid ASC NULLS LAST, r9.line ASC NULLS LAST
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -5740,48 +5615,29 @@
  s3 < COMMIT TRANSACTION
 #### 364 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.a, p.b, v, w FROM pair p JOIN pair2 q ON p.a = q.a AND p.b = q.b WHERE p.a = 3 ORDER BY 2;
--Sort
+ Sort
 -  Output: p.a, p.b, p.v, q.w
--  Sort Key: p.b
--  ->  Append
--        ->  Foreign Scan
++  Output: p.a, p.b, p.v, q.a, q.b, q.w
+   Sort Key: p.b
+   ->  Append
+         ->  Foreign Scan
 -              Output: p_1.a, p_1.b, p_1.v, q_1.w
--              Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
++              Output: p_1.a, p_1.b, p_1.v, q_1.a, q_1.b, q_1.w
+               Relations: (public.pair_1 p_1) INNER JOIN (public.pair2_1 q_1)
 -              Remote SQL: SELECT r4.a, r4.b, r4.v, r7.w FROM (public.pair r4 INNER JOIN public.pair2 r7 ON (((r4.b = r7.b)) AND ((r7.a = 3)) AND ((r4.a = 3))))
--        ->  Foreign Scan
++              Remote SQL: SELECT r1.a, r1.b, r1.v, r2.w FROM (public.pair r1 INNER JOIN public.pair2 r2 ON (((r1.b = r2.b)) AND ((r2.a = 3)) AND ((r1.a = 3))))
+         ->  Foreign Scan
 -              Output: p_2.a, p_2.b, p_2.v, q_2.w
--              Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
++              Output: p_2.a, p_2.b, p_2.v, q_2.a, q_2.b, q_2.w
+               Relations: (public.pair_2 p_2) INNER JOIN (public.pair2_2 q_2)
 -              Remote SQL: SELECT r5.a, r5.b, r5.v, r8.w FROM (public.pair r5 INNER JOIN public.pair2 r8 ON (((r5.b = r8.b)) AND ((r8.a = 3)) AND ((r5.a = 3))))
--        ->  Foreign Scan
++              Remote SQL: SELECT r4.a, r4.b, r4.v, r6.w FROM (public.pair r4 INNER JOIN public.pair2 r6 ON (((r4.b = r6.b)) AND ((r6.a = 3)) AND ((r4.a = 3))))
+         ->  Foreign Scan
 -              Output: p_3.a, p_3.b, p_3.v, q_3.w
--              Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
++              Output: p_3.a, p_3.b, p_3.v, q_3.a, q_3.b, q_3.w
+               Relations: (public.pair_3 p_3) INNER JOIN (public.pair2_3 q_3)
 -              Remote SQL: SELECT r6.a, r6.b, r6.v, r9.w FROM (public.pair r6 INNER JOIN public.pair2 r9 ON (((r6.b = r9.b)) AND ((r9.a = 3)) AND ((r6.a = 3))))
-+Nested Loop
-+  Output: p.a, p.b, p.v, p.tableoid, q.a, q.b, q.w, q.tableoid
-+  Join Filter: (p.b = q.b)
-+  ->  Merge Append
-+        Sort Key: p.b
-+        ->  Foreign Scan on public.pair_1 p_1
-+              Output: p_1.a, p_1.b, p_1.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+        ->  Foreign Scan on public.pair_2 p_2
-+              Output: p_2.a, p_2.b, p_2.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+        ->  Foreign Scan on public.pair_3 p_3
-+              Output: p_3.a, p_3.b, p_3.v
-+              Remote SQL: SELECT a, b, v FROM public.pair WHERE ((a = 3)) ORDER BY b ASC NULLS LAST
-+  ->  Materialize
-+        Output: q.a, q.b, q.w, q.tableoid
-+        ->  Append
-+              ->  Foreign Scan on public.pair2_1 q_1
-+                    Output: q_1.a, q_1.b, q_1.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair2_2 q_2
-+                    Output: q_2.a, q_2.b, q_2.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
-+              ->  Foreign Scan on public.pair2_3 q_3
-+                    Output: q_3.a, q_3.b, q_3.w
-+                    Remote SQL: SELECT a, b, w FROM public.pair2 WHERE ((a = 3))
++              Remote SQL: SELECT r5.a, r5.b, r5.v, r7.w FROM (public.pair r5 INNER JOIN public.pair2 r7 ON (((r5.b = r7.b)) AND ((r7.a = 3)) AND ((r5.a = 3))))
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -5833,27 +5689,27 @@
 +        ->  Foreign Scan
 +              Output: ev_1.v, ev2_1.w
 +              Relations: (public.ev_a1 ev_1) INNER JOIN (public.ev2_a1 ev2_1)
-+              Remote SQL: SELECT r1.v, r2.w, r1.tenant, r2.tenant, r1.day, r2.day FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
++              Remote SQL: SELECT r1.v, r2.w FROM (public.ev_1 r1 INNER JOIN public.ev2_1 r2 ON (((r1.tenant = r2.tenant)) AND ((r1.day = r2.day))))
 +        ->  Foreign Scan
 +              Output: ev_2.v, ev2_2.w
 +              Relations: (public.ev_a2 ev_2) INNER JOIN (public.ev2_a2 ev2_2)
-+              Remote SQL: SELECT r4.v, r9.w, r4.tenant, r9.tenant, r4.day, r9.day FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
++              Remote SQL: SELECT r4.v, r9.w FROM (public.ev_2 r4 INNER JOIN public.ev2_2 r9 ON (((r4.tenant = r9.tenant)) AND ((r4.day = r9.day))))
 +        ->  Foreign Scan
 +              Output: ev_3.v, ev2_3.w
 +              Relations: (public.ev_b1 ev_3) INNER JOIN (public.ev2_b1 ev2_3)
-+              Remote SQL: SELECT r5.v, r10.w, r5.tenant, r10.tenant, r5.day, r10.day FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
++              Remote SQL: SELECT r5.v, r10.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r10 ON (((r5.tenant = r10.tenant)) AND ((r5.day = r10.day))))
 +        ->  Foreign Scan
 +              Output: ev_4.v, ev2_4.w
 +              Relations: (public.ev_b2 ev_4) INNER JOIN (public.ev2_b2 ev2_4)
-+              Remote SQL: SELECT r6.v, r11.w, r6.tenant, r11.tenant, r6.day, r11.day FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
++              Remote SQL: SELECT r6.v, r11.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r11 ON (((r6.tenant = r11.tenant)) AND ((r6.day = r11.day))))
 +        ->  Foreign Scan
 +              Output: ev_5.v, ev2_5.w
 +              Relations: (public.ev_c1 ev_5) INNER JOIN (public.ev2_c1 ev2_5)
-+              Remote SQL: SELECT r7.v, r12.w, r7.tenant, r12.tenant, r7.day, r12.day FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
++              Remote SQL: SELECT r7.v, r12.w FROM (public.ev_1 r7 INNER JOIN public.ev2_1 r12 ON (((r7.tenant = r12.tenant)) AND ((r7.day = r12.day))))
 +        ->  Foreign Scan
 +              Output: ev_6.v, ev2_6.w
 +              Relations: (public.ev_c2 ev_6) INNER JOIN (public.ev2_c2 ev2_6)
-+              Remote SQL: SELECT r8.v, r13.w, r8.tenant, r13.tenant, r8.day, r13.day FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
++              Remote SQL: SELECT r8.v, r13.w FROM (public.ev_2 r8 INNER JOIN public.ev2_2 r13 ON (((r8.tenant = r13.tenant)) AND ((r8.day = r13.day))))
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
@@ -7526,17 +7382,17 @@
                ->  Foreign Scan on public.items_1 i_1
 -                    Output: i_1.qty, i_1.ctid, i_1.oid, i_1.*, i_1.tableoid
 -                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_1.qty, i_1.oid, i_1.*
++                    Output: i_1.qty, i_1.*, i_1.oid
 +                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
                ->  Foreign Scan on public.items_2 i_2
 -                    Output: i_2.qty, i_2.ctid, i_2.oid, i_2.*, i_2.tableoid
 -                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_2.qty, i_2.oid, i_2.*
++                    Output: i_2.qty, i_2.*, i_2.oid
 +                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
                ->  Foreign Scan on public.items_3 i_3
 -                    Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
 -                    Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-+                    Output: i_3.qty, i_3.oid, i_3.*
++                    Output: i_3.qty, i_3.*, i_3.oid
 +                    Remote SQL: SELECT oid, line, sku, qty, price FROM public.items
          ->  Hash
 -              Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
@@ -7641,17 +7497,15 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line FROM orders o LEFT JOIN items i USING (oid) WHERE o.oid IN (1, 2);
  Append
    ->  Foreign Scan
--        Output: o_1.oid, i_1.line
-+        Output: o_1.oid, i_1.oid, i_1.line
+         Output: o_1.oid, i_1.line
          Relations: (public.orders_1 o_1) LEFT JOIN (public.items_1 i_1)
 -        Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 LEFT JOIN public.items r6 ON (((r4.oid = r6.oid)))) WHERE ((r4.oid = ANY ('{1,2}'::integer[])))
-+        Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 LEFT JOIN public.items r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.oid = ANY ('{1,2}'::integer[])))
++        Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 LEFT JOIN public.items r2 ON (((r1.oid = r2.oid)))) WHERE ((r1.oid = ANY ('{1,2}'::integer[])))
    ->  Foreign Scan
--        Output: o_2.oid, i_2.line
-+        Output: o_2.oid, i_2.oid, i_2.line
+         Output: o_2.oid, i_2.line
          Relations: (public.orders_3 o_2) LEFT JOIN (public.items_3 i_2)
 -        Remote SQL: SELECT r5.oid, r8.line FROM (public.orders r5 LEFT JOIN public.items r8 ON (((r5.oid = r8.oid)))) WHERE ((r5.oid = ANY ('{1,2}'::integer[])))
-+        Remote SQL: SELECT r5.oid, r7.line, r7.oid FROM (public.orders r5 LEFT JOIN public.items r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.oid = ANY ('{1,2}'::integer[])))
++        Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 LEFT JOIN public.items r7 ON (((r5.oid = r7.oid)))) WHERE ((r5.oid = ANY ('{1,2}'::integer[])))
 #### 516 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(c) FROM (SELECT oid, count(*) c FROM items GROUP BY oid) s;
  Aggregate
