@@ -14,7 +14,7 @@ import (
 const userOperatorsFile = "testdata/user_operators.txt"
 
 var userOperatorsDiffer = differs(map[string][]string{
-	"the built-in operator: another error, for text operands": {`select !!- 4, !!-4, 1 +++ 2 +++ 3, 'a' *+ 'b', 'a' *<> 'b'`, `update t set c = c *+ 'z' where a === 1 returning c`, `select 'a'::text + 1, 'a' + 1`, `select 'a'::mood + 'b'::mood`},
+	"the built-in operator: another error, for text operands": {`select !!- 4, !!-4, 1 +++ 2 +++ 3, 'a' *+ 'b', 'a' *<> 'b'`, `update t set c = c *+ 'z' where a === 1 returning c`, `select 'a'::mood + 'b'::mood`},
 	"regtype does not show the case of a name": {
 		`select oprname, oprnamespace::regnamespace, oprleft::regtype, oprright::regtype, oprcode, oprrest, oprjoin, oprcanhash, oprcanmerge, oprkind, oprcom::regoperator from pg_operator where oid > 16000 and oprcode <> 0 order by 1,3`,
 	},
