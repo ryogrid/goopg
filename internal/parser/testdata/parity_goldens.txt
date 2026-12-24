@@ -849,10 +849,10 @@ DROP OPERATOR FAMILY opf USING hash	DropCompatStmt{ObjType="operator family",IfE
 DROP OPERATOR pg_catalog.+ (int, int)	DropCompatStmt{ObjType="operator",IfExists=false,Names=[ObjectName{Schema="pg_catalog",Name="+"}],Behavior=0,ArgTypes=["int","int"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
 DROP POLICY IF EXISTS p ON t CASCADE	DropPolicyStmt{Name="p",Table=ObjectName{Schema="",Name="t"},IfExists=true}
 DROP POLICY p ON t	DropPolicyStmt{Name="p",Table=ObjectName{Schema="",Name="t"},IfExists=false}
-DROP PROCEDURE IF EXISTS p, q CASCADE	DropProcedureStmt{IfExists=true,Name=ObjectName{Schema="",Name="p"},Names=[ObjectName{Schema="",Name="q"}],Args=∅,Behavior=1,ObjKind=""}
-DROP PROCEDURE p(int)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="p"},Names=∅,Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅}],Behavior=0,ObjKind=""}
+DROP PROCEDURE IF EXISTS p, q CASCADE	DropProcedureStmt{IfExists=true,Name=ObjectName{Schema="",Name="p"},Extras=[DropFunctionItem{Name=ObjectName{Schema="",Name="q"},Args=∅}],Args=∅,Behavior=1,ObjKind=""}
+DROP PROCEDURE p(int)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="p"},Extras=∅,Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅}],Behavior=0,ObjKind=""}
 DROP PUBLICATION p	DropPublicationStmt{IfExists=false,Name="p",Names=["p"]}
-DROP ROUTINE r(int)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="r"},Names=∅,Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅}],Behavior=0,ObjKind="routine"}
+DROP ROUTINE r(int)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="r"},Extras=∅,Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅}],Behavior=0,ObjKind="routine"}
 DROP RULE IF EXISTS r ON s.t CASCADE	DropRuleStmt{Name="r",Table=ObjectName{Schema="s",Name="t"},IfExists=true}
 DROP RULE r ON t	DropRuleStmt{Name="r",Table=ObjectName{Schema="",Name="t"},IfExists=false}
 DROP SCHEMA IF EXISTS a, b CASCADE	DropCompatStmt{ObjType="schema",IfExists=true,Names=[ObjectName{Schema="",Name="a"},ObjectName{Schema="",Name="b"}],Behavior=1,ArgTypes=∅,UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}

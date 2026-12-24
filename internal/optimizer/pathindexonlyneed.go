@@ -259,6 +259,9 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	for _, set := range sets {
 		addTableColumnNames(set, ctx.bindings)
 	}
+	if ctx.neededColsKnown {
+		addVirtualSources(ctx, cat)
+	}
 }
 
 // addTableColumnNames adds to the needed names, which are those of the

@@ -2477,6 +2477,21 @@ type CreateOpClassStmt struct {
 func (s *CreateOpClassStmt) Pos() int  { return s.pos }
 func (s *CreateOpClassStmt) stmtNode() {}
 
+// AlterOpClassStmt is ALTER OPERATOR CLASS or FAMILY ... RENAME TO, OWNER TO or
+// SET SCHEMA: one of the last three fields is set.
+type AlterOpClassStmt struct {
+	pos       int
+	Kind      string // "operator class" or "operator family"
+	Name      ObjectName
+	Method    string
+	NewName   string
+	NewOwner  string // "current_user" for the current role
+	NewSchema string
+}
+
+func (s *AlterOpClassStmt) Pos() int  { return s.pos }
+func (s *AlterOpClassStmt) stmtNode() {}
+
 // AlterOpFamilyAddStmt models the ADD form of ALTER OPERATOR FAMILY name
 // USING method ADD entry [, entry ...] — the "loose member" statement that
 // attaches OPERATOR/FUNCTION entries directly to an existing operator
@@ -4395,7 +4410,7 @@ type DropProcedureStmt struct {
 	pos      int
 	IfExists bool
 	Name     ObjectName
-	Names    []ObjectName  // additional names for multi-name DROP (DROP PROCEDURE a, b)
+	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
 	ObjKind  string // "procedure" or "routine" (default "procedure")

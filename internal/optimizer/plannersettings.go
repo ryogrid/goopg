@@ -170,7 +170,7 @@ type PlannerSettings struct {
 
 	// EnablePartitionwiseJoin is `enable_partitionwise_join`: whether the
 	// search builds partition-by-partition joins (try_partitionwise_join,
-	// M0148-0001c3a9). Off without a session, as in PG.
+	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
 
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions

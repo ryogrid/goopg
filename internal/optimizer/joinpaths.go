@@ -510,6 +510,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// :1881-1890, consider_parallel_nestloop :2171-2178). Reading the raw
 	// side instead joins every duplicate of the semi join's RHS.
 	mu := mergeUnique{side: uniq, innerUnique: s.extraInnerUnique(outer, inner, jt, joinQuals, uniq, sjinfo)}
+	cp.innerUnique = mu.innerUnique
 	switch uniq {
 	case uniqueSideOuter:
 		mu.path = createUniquePath(outer, outer.CheapestTotal, sjinfo, cp)
@@ -592,8 +593,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 				// inner rel is proven unique for the restriction list. A
 				// merge whose every join clause is a merge clause then never
 				// rewinds its inner (skip_mark_restore).
-				innerUnique := jt != parser.JoinSemi && jt != parser.JoinAnti &&
-					(uniqInnerUnique || (uniq != uniqueSideInner && s.innerRelProvenUnique(outer, inner, clauses, true)))
+				innerUnique := mu.innerUnique
 				// mergejointuples: what the merge operator emits, before the
 				// residual filters it to joinrel.Rows. Computed ONCE here, where
 				// the searchCtx (and so the selectivity model) is in scope, and
@@ -739,9 +739,8 @@ func rightSemiAntiForDirection(sjinfo *SpecialJoinInfo, outer, inner *RelOptInfo
 //   - RIGHT_SEMI is serial only (PG refuses a partial RIGHT_SEMI hash);
 //     RIGHT_ANTI also files a Parallel Hash partial path, whose participants
 //     merge their match bits before one of them sweeps (slice 3);
-//   - final_cost_hashjoin's generic branch: the right jointypes are neither
-//     JOIN_SEMI nor JOIN_ANTI there, and goopg proves no inner_unique for them
-//     (PG would try innerrel_is_unique — ledgered).
+//   - final_cost_hashjoin's generic branch, unless the inner side is unique:
+//     the right jointypes are neither JOIN_SEMI nor JOIN_ANTI there.
 func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, clauses []*restrictInfo, cp costParams, sjinfo *SpecialJoinInfo, rjt parser.JoinType) {
 	o, i := outer.CheapestTotal, inner.CheapestTotal
 	if o == nil || i == nil || pathParamByRel(o, inner) || pathParamByRel(i, outer) {
@@ -752,6 +751,18 @@ func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, c
 		return
 	}
 	final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, rjt, keys, clauses)
+	joinQuals := joinQualsOnly(clauses)
+	cp.innerUnique = s.innerRelProvenUnique(outer, inner, joinQuals, true)
+	if cp.innerUnique {
+		// compute_semi_anti_join_factors with the special join's selectivity,
+		// whose left side is the inner relation here.
+		f := s.semiAntiJoinFactorsFor(inner, outer, sjinfo.Jointype, joinQuals)
+		final.innerUnique, final.outerMatchFrac, final.matchCount = true, f.outerMatchFrac, 1
+		if f.outerMatchFrac > 0 {
+			sel, _ := s.innerUniqueMatchFactors(inner, joinQuals)
+			final.matchCount = max(1, sel*inner.Rows/f.outerMatchFrac)
+		}
+	}
 	bucket := s.estimateHashBucketSize(keys, inner.Relids)
 	addHashJoinPath(joinrel, outer, inner, cp, rjt, keys, residual, bucket, final, uniqueSideNone, sjinfo)
 	// hash_inner_and_outer's parallel block admits JOIN_RIGHT_ANTI as a

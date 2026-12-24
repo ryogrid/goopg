@@ -469,14 +469,6 @@ func recordCurrentExtension(ctx *Context, class, oid uint32) error {
 
 // routineToReplace finds the routine that creating r in an extension script
 // will replace.
-func routineToReplace(ctx *Context, rs *catalog.Routines, r *catalog.Routine) *catalog.Routine {
-	if ctx.CurrentExtension == 0 {
-		return nil
-	}
-	old, _ := rs.LookupWithArgModes(parser.ObjectName{Schema: r.Schema, Name: r.Name}, r.ArgTypes, r.ArgModes, r.DBOid)
-	return old
-}
-
 func (o *ddlOp) recordRoutineMembership(r, replaced *catalog.Routine) error {
 	if o.ctx.CurrentExtension == 0 {
 		return nil

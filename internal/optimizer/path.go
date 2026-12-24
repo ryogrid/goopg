@@ -212,6 +212,8 @@ type Path struct {
 	// not a MaterialPath: PG plans that inner under the join's own flags, so
 	// it gets no CP_SMALL_TLIST (Materialize.mergeJoinInner).
 	mergeJoinMaterial bool
+	// InnerUnique is JoinPath.inner_unique (costParams.innerUnique).
+	InnerUnique bool
 	// ParamFilter is a parameterised hash join's ppi clauses that no input
 	// enforces — get_joinrel_parampathinfo's equivalence-class clause between
 	// the required-outer rel and the probe side (M0146-0135). Applied as a

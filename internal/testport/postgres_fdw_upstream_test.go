@@ -529,7 +529,6 @@ var fdwUpstreamReasons = map[string]string{
 
 	// Lines of plans that say the same in another way.
 	"output":  "goopg's nodes pass on the rows of their inputs, so Output lists those columns and not PostgreSQL's target list, with its order, expressions, whole rows and row marks",
-	"unique":  "goopg does not print Inner Unique",
 	"names":   "goopg names a column of a subquery or an inherited table, a parameter or an implicit cast differently in a condition or key",
 	"rtindex": "the numbers in r1 and s1 follow goopg's range table",
 	"catalog": "goopg shows a scan of a system catalog that it makes up in memory as Result",

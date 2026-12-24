@@ -424,6 +424,9 @@ is read is not joined by partitions, which includes every query with a row mark 
 Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
 conditions are not sent; different bounds (5); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
+`enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
+while `pg_settings` said off. Planning without a session has them off too.
+
 ## 9. Partitionwise aggregation
 
 `enable_partitionwise_aggregate` is read nowhere. PostgreSQL: `create_ordinary_grouping_paths` (planner.c:4031) chooses FULL if GROUP BY contains all

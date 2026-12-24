@@ -1,9 +1,9 @@
 package executor
 
 import (
-	"errors"
-	"strconv"
 	"encoding/binary"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -482,191 +482,138 @@ func TestDetoastValueRejectsImplausibleTotalLength(t *testing.T) {
 	}
 }
 
-// TestToastOIDCounterCollisionAcrossRestart reproduces the WordPress
-// wp_options neighbor-row corruption (deferral ledger 2026-07-02): the
-// executor's toastOIDCounter is process-local and always starts at 0, but
-// a table's TOAST relation survives a restart on disk. Without reseeding
-// the counter from existing TOAST content at startup, the next TOASTed
-// value written after a restart reissues chunk_id 1 (colliding with an
-// earlier value's still-resident chunk_id 1 in the same TOAST relation)
-// and DetoastValue's oid-only scan (toast.go) splices the two unrelated
-// values' chunks together, corrupting both. This test simulates the
-// restart boundary (counter reset) and verifies that reseeding via
-// SeedToastOIDCounter — exactly as internal/initdb/open.go now does once
-// at startup — prevents the collision.
-func TestToastOIDCounterCollisionAcrossRestart(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
+// restartToastIDs forgets what the process knows about chunk_ids, as a restart
+// does.
+func restartToastIDs() {
+	toastOIDCounter.Store(0)
+	toastIDs.Clear()
+}
 
-	if err := runDDL(t, ctx, "CREATE TABLE opts (id int, v text)"); err != nil {
+// toastedTable creates a table and returns functions that insert a value for
+// an id, all of one letter, and check the values of all ids so far.
+func toastedTable(t *testing.T, ctx *Context, name string) (rel storage.RelFileNode, insert func(id int64, n int), check func()) {
+	t.Helper()
+	if err := runDDL(t, ctx, "CREATE TABLE "+name+" (id int, v text)"); err != nil {
 		t.Fatal(err)
 	}
-	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "opts"})
-	rel := ctx.Catalog.RelFileNode(tbl)
-
-	// valueA mirrors the reported wp_user_roles size; valueB mirrors the
-	// reported oversized theme-patterns transient.
-	valueA := strings.Repeat("A", 3992)
-	if err := writeHeapRow(ctx, rel, tbl.Columns, Row{
-		{Kind: KindInt, Int: 1}, NewStringDatum(valueA),
-	}); err != nil {
-		t.Fatalf("insert A (pre-restart): %v", err)
-	}
-
-	// Simulate a goopg process restart: the in-memory counter resets to 0,
-	// exactly as it would on a fresh process start, but valueA's TOAST
-	// chunks and its inline pointer (in row id=1) survive on disk.
-	toastOIDCounter.Store(0)
-
-	// The startup reseed a real restart now performs (internal/initdb/
-	// open.go, after loadUserTablesFromHeap): scan every table's TOAST
-	// relation and advance the counter past the highest chunk_id found.
-	if err := SeedToastOIDCounter(ctx.Pool, []storage.RelFileNode{rel}); err != nil {
-		t.Fatalf("SeedToastOIDCounter: %v", err)
-	}
-
-	valueB := strings.Repeat("B", 30000)
-	if err := writeHeapRow(ctx, rel, tbl.Columns, Row{
-		{Kind: KindInt, Int: 2}, NewStringDatum(valueB),
-	}); err != nil {
-		t.Fatalf("insert B (post-restart): %v", err)
-	}
-
-	rows := runQuery(t, ctx, "SELECT id, v FROM opts ORDER BY id")
-	if len(rows) != 2 {
-		t.Fatalf("expected 2 rows, got %d", len(rows))
-	}
-	if got := rows[0][1].StringValue(); got != valueA {
-		t.Errorf("row id=1 (pre-restart value) corrupted by post-restart TOAST OID collision: got %d bytes, want %d bytes of 'A'",
-			len(got), len(valueA))
-	}
-	if got := rows[1][1].StringValue(); got != valueB {
-		t.Errorf("row id=2 (post-restart value) corrupted: got %d bytes, want %d bytes of 'B'", len(got), len(valueB))
-	}
-}
-
-// TestMaxToastChunkIDInRelNoFile verifies the Pool.Exists short-circuit:
-// a table that never TOASTed a value has no on-disk TOAST relation file,
-// and MaxToastChunkIDInRel must not create one via a stray NBlocks/Pin
-// call (see goopg_smgr_ocreate_recreates_removed_files).
-func TestMaxToastChunkIDInRelNoFile(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-
-	toastRel := storage.RelFileNode{DBOid: 1, RelOid: 999_000_000, Fork: storage.MainFork}
-	max, found, err := MaxToastChunkIDInRel(ctx.Pool, toastRel)
-	if err != nil {
-		t.Fatalf("MaxToastChunkIDInRel: %v", err)
-	}
-	if found {
-		t.Errorf("expected found=false for a never-created TOAST relation, got max=%d", max)
-	}
-	if ctx.Pool.Exists(toastRel) {
-		t.Errorf("MaxToastChunkIDInRel must not create the TOAST relation file as a side effect")
-	}
-}
-
-// TestSeedToastOIDCounterAdvancesPastExisting is a focused unit test for
-// the seeding helper itself (independent of the restart-simulation
-// end-to-end test above): after writing a TOASTed value with a known oid,
-// resetting the counter, and reseeding, the very next assigned oid must
-// exceed every oid physically present in the TOAST relation.
-func TestSeedToastOIDCounterAdvancesPastExisting(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-
-	if err := runDDL(t, ctx, "CREATE TABLE seed_test (id int, v text)"); err != nil {
-		t.Fatal(err)
-	}
-	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "seed_test"})
-	rel := ctx.Catalog.RelFileNode(tbl)
-
-	if err := writeHeapRow(ctx, rel, tbl.Columns, Row{
-		{Kind: KindInt, Int: 1}, NewStringDatum(strings.Repeat("Z", ToastThreshold+1)),
-	}); err != nil {
-		t.Fatalf("insert: %v", err)
-	}
-
-	toastRel := ToastRelFor(rel)
-	wantMax, found, err := MaxToastChunkIDInRel(ctx.Pool, toastRel)
-	if err != nil {
-		t.Fatalf("MaxToastChunkIDInRel: %v", err)
-	}
-	if !found || wantMax == 0 {
-		t.Fatalf("expected a non-zero max chunk_id, got found=%v max=%d", found, wantMax)
-	}
-
-	toastOIDCounter.Store(0)
-	if err := SeedToastOIDCounter(ctx.Pool, []storage.RelFileNode{rel}); err != nil {
-		t.Fatalf("SeedToastOIDCounter: %v", err)
-	}
-	if next := toastNextOID(); next <= wantMax {
-		t.Errorf("next assigned oid %d does not exceed existing max %d", next, wantMax)
-	}
-}
-
-// TestSeedToastOIDCounterDamagedChunks: a chunk whose data cannot be decoded
-// still counts, and one whose chunk_id cannot be read is an error that does not
-// keep the scan from the chunks and tables after it.
-func TestSeedToastOIDCounterDamagedChunks(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-	var rels []storage.RelFileNode
-	for _, name := range []string{"dmg_a", "dmg_b"} {
-		if err := runDDL(t, ctx, "CREATE TABLE "+name+" (id int, v text)"); err != nil {
+	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: name})
+	rel = ctx.Catalog.RelFileNode(tbl)
+	want := map[int64]string{}
+	insert = func(id int64, n int) {
+		t.Helper()
+		want[id] = strings.Repeat(string(rune('A'+id)), n)
+		if err := writeHeapRow(ctx, rel, tbl.Columns, Row{{Kind: KindInt, Int: id}, NewStringDatum(want[id])}); err != nil {
 			t.Fatal(err)
 		}
-		tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: name})
-		rel := ctx.Catalog.RelFileNode(tbl)
-		rels = append(rels, rel)
-		for i := int64(1); i <= 2; i++ {
-			if err := writeHeapRow(ctx, rel, tbl.Columns, Row{{Kind: KindInt, Int: i}, NewStringDatum(strings.Repeat("Z", ToastThreshold+1))}); err != nil {
-				t.Fatal(err)
+	}
+	check = func() {
+		t.Helper()
+		rows := runQuery(t, ctx, "SELECT id, v FROM "+name)
+		if len(rows) != len(want) {
+			t.Errorf("%d rows, want %d", len(rows), len(want))
+		}
+		for _, row := range rows {
+			if got := row[1].StringValue(); got != want[row[0].Int] {
+				t.Errorf("%s: id %d has another value: %d bytes from %.1q, want %d", name, row[0].Int, len(got), got, len(want[row[0].Int]))
 			}
 		}
 	}
+	return rel, insert, check
+}
+
+// A value stored after a restart does not get the chunk_id of an older one
+// (the WordPress wp_options corruption, deferral ledger 2026-07-02).
+func TestToastOIDCounterCollisionAcrossRestart(t *testing.T) {
+	ctx, cleanup := newToastFixture(t)
+	defer cleanup()
+	_, insertA, checkA := toastedTable(t, ctx, "opts")
+	_, insertB, checkB := toastedTable(t, ctx, "other")
+	insertA(1, 3992)
+	insertB(1, 3992)
+	insertB(2, 3992)
+	restartToastIDs()
+	insertA(2, 30000)
+	insertB(3, 3992)
+	insertA(3, 3992)
+	checkA()
+	checkB()
+}
+
+// After 2^32 values the counter starts again, among chunk_ids in use.
+func TestToastOIDCounterWraparound(t *testing.T) {
+	ctx, cleanup := newToastFixture(t)
+	defer cleanup()
+	restartToastIDs()
+	defer restartToastIDs()
+	_, insert, check := toastedTable(t, ctx, "wrap")
+	for id := int64(1); id <= 3; id++ {
+		insert(id, 3992)
+	}
+	toastOIDCounter.Store(math.MaxUint32 - 1)
+	for id := int64(4); id <= 8; id++ {
+		insert(id, 3992)
+	}
+	check()
+	if got := uint32(toastOIDCounter.Load()); got != 7 {
+		t.Errorf("the counter is at %d, want 7: 1 to 3 are in use", got)
+	}
+}
+
+// A lookup of chunk_ids does not create the file of a relation without values.
+func TestToastIDsWithoutFile(t *testing.T) {
+	ctx, cleanup := newToastFixture(t)
+	defer cleanup()
+	toastRel := storage.RelFileNode{DBOid: 1, RelOid: 999_000_000, Fork: storage.MainFork}
+	if _, err := toastNewID(ctx, toastRel); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Pool.Exists(toastRel) {
+		t.Error("the TOAST file exists")
+	}
+}
+
+// A chunk whose data cannot be decoded still counts, and one whose chunk_id
+// cannot be read does not keep the scan from those after it.
+func TestToastIDsDamagedChunks(t *testing.T) {
+	ctx, cleanup := newToastFixture(t)
+	defer cleanup()
+	rel, insert, _ := toastedTable(t, ctx, "dmg")
+	for id := int64(1); id <= 3; id++ {
+		insert(id, ToastThreshold+1)
+	}
 	used := uint32(toastOIDCounter.Load())
-	// damage changes the last tuple of a TOAST table's first page.
-	damage := func(rel storage.RelFileNode, fn func(tuple []byte)) {
+	damage := func(tupleNo uint16, fn func(tuple []byte)) {
 		t.Helper()
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: ToastRelFor(rel)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ctx.Pool.Unpin(slot)
-		n, err := storage.PageLinePointerCount(slot.Page())
-		if err != nil {
-			t.Fatal(err)
-		}
-		item, err := storage.PageGetItemID(slot.Page(), uint16(n))
+		item, err := storage.PageGetItemID(slot.Page(), tupleNo)
 		if err != nil {
 			t.Fatal(err)
 		}
 		fn(slot.Page()[item.Offset : int(item.Offset)+int(item.Length)])
 	}
-	seed := func() (uint32, error) {
-		toastOIDCounter.Store(0)
-		err := SeedToastOIDCounter(ctx.Pool, rels)
-		return toastNextOID(), err
+	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: ToastRelFor(rel)})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// The length of chunk_data goes beyond the tuple.
-	damage(rels[1], func(tuple []byte) { copy(tuple[int(tuple[22])+8:], []byte{0xfc, 0xff, 0xff, 0x3f}) })
-	if next, err := seed(); err != nil || next <= used {
-		t.Errorf("damaged data: next chunk_id %d, %v; want one above %d", next, err, used)
+	last, err := storage.PageLinePointerCount(slot.Page())
+	ctx.Pool.Unpin(slot)
+	if err != nil {
+		t.Fatal(err)
 	}
-	damage(rels[0], func(tuple []byte) { tuple[22] = 0 })
-	_, err := runSQLCtxErr(t, ctx, "SELECT v FROM dmg_a")
-	if err == nil || !strings.Contains(err.Error(), "missing chunk number") {
-		t.Errorf("value without its chunk: %v, want an error", err)
+	// The length of chunk_data goes beyond the tuple; it is the newest value.
+	damage(uint16(last), func(tuple []byte) { copy(tuple[int(tuple[22])+8:], []byte{0xfc, 0xff, 0xff, 0x3f}) })
+	damage(1, func(tuple []byte) { tuple[22] = 0 })
+	if _, err := runSQLCtxErr(t, ctx, "SELECT v FROM dmg WHERE id = 1"); err == nil {
+		t.Errorf("value without its chunk is read, want an error")
 	}
-	next, err := seed()
-	var e *ExecError
-	if !errors.As(err, &e) || e.Code != "XX001" {
-		t.Errorf("unreadable chunk: %v, want an error XX001", err)
-	}
-	if next <= used {
-		t.Errorf("unreadable chunk: next chunk_id %d, want one above %d", next, used)
+	restartToastIDs()
+	next, err := toastNewID(ctx, ToastRelFor(rel))
+	if err != nil || next <= used {
+		t.Errorf("next chunk_id %d, %v; want one above %d", next, err, used)
 	}
 }
 

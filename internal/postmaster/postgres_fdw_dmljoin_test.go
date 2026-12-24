@@ -122,7 +122,6 @@ func TestPostgresFdwDMLJoin(t *testing.T) {
 
 var (
 	fdwLockedJoinRE   = regexp.MustCompile(`SELECT .*? FROM (.* FOR UPDATE OF r\d+)`)
-	fdwInnerUniqueRE  = regexp.MustCompile(`(?m)^= *Inner Unique: true\n`)
 	fdwCursorRE       = regexp.MustCompile(`(DECLARE|FETCH \d+ FROM|CLOSE) c\d+\b`)
 	fdwPreparedRE     = regexp.MustCompile(`pgsql_fdw_prep_\d+`)
 	fdwJoinRelationRE = regexp.MustCompile(`^= *Relations: `)
@@ -133,7 +132,7 @@ var (
 // which PostgreSQL keeps for EvalPlanQual and whose scans take cursor numbers.
 // Prepared statements are numbered through the session.
 func tidyFdwDMLJoin(reply string) string {
-	reply = fdwLockedJoinRE.ReplaceAllString(fdwInnerUniqueRE.ReplaceAllString(reply, ""), "SELECT ... FROM $1")
+	reply = fdwLockedJoinRE.ReplaceAllString(reply, "SELECT ... FROM $1")
 	reply = fdwCursorRE.ReplaceAllString(reply, "$1 cN")
 	reply = fdwPreparedRE.ReplaceAllString(reply, "prep")
 	var out []string

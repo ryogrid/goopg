@@ -216,6 +216,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 			cost := hashJoinCost(cp, hin)
 			addPath(joinrel, &Path{
 				Kind:          PathHashJoin,
+				InnerUnique:   cp.innerUnique,
 				Jointype:      jt,
 				SJInfo:        sjinfo,
 				DisabledNodes: disabledNodesFor(!cp.enableHashJoin, o, i),
@@ -357,15 +358,16 @@ func createNestLoopParamJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		bindParamProbe("param-join", paramProbeScan(pr.node), paramProbeIndexPath(pr.path), outerLay, outerIndex)
 	}
 	j := &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     moveBelowParamLoop("param-join", in.inner),
-		Predicate: in.joinPredicate("PathNestLoop(param-join)", nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
-		SJInfo:    p.SJInfo,
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       moveBelowParamLoop("param-join", in.inner),
+		Predicate:   in.joinPredicate("PathNestLoop(param-join)", nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
 	}
 	return j, in.publishedLayout(jt)
 }

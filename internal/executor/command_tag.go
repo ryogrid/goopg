@@ -59,6 +59,11 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "LOAD"
 	case *parser.CreateCollationStmt:
 		return "CREATE COLLATION"
+	case *parser.AlterOpClassStmt:
+		if stmt.(*parser.AlterOpClassStmt).Kind == "operator class" {
+			return "ALTER OPERATOR CLASS"
+		}
+		return "ALTER OPERATOR FAMILY"
 	case *parser.AlterCollationStmt:
 		return "ALTER COLLATION"
 	case *parser.AlterConversionStmt:
@@ -171,6 +176,9 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 	case *parser.DropFunctionStmt:
 		return "DROP FUNCTION", true
 	case *parser.DropProcedureStmt:
+		if v.ObjKind == "routine" {
+			return "DROP ROUTINE", true
+		}
 		return "DROP PROCEDURE", true
 	case *parser.CreateTriggerStmt:
 		return "CREATE TRIGGER", true

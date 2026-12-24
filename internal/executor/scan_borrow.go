@@ -157,7 +157,13 @@ func markScanBorrowChain(op Operator) {
 				// The loop's own output passes up the same chain, so it is
 				// borrowed too: the joined pair is emitted from the reused
 				// buffer, not cloned per row (M0122-0012 slice 37).
-				o.nlOuterBorrowed = true
+				//
+				// A LATERAL inner side that computes something from the outer
+				// row is different: substr() of a borrowed value points into
+				// the scan's page without an ArenaID, and whoever keeps the
+				// joined row cannot see that. The loop then has its own copy
+				// of the outer row.
+				o.nlOuterBorrowed = !o.plan.Lateral || onlyScansTables(o.plan.Right)
 				o.nlEmitBorrowed = true
 				op = o.left
 				continue
@@ -237,6 +243,33 @@ func readsJoinCells(n optimizer.Node) bool {
 		return p.Child != nil && readsJoinCells(p.Child)
 	case *optimizer.SetOp:
 		return readsJoinCells(p.Left) || readsJoinCells(p.Right)
+	}
+	return false
+}
+
+// onlyScansTables reports that the rows of n hold columns of tables and nothing that
+// was computed, so that none of them shares memory with a row n was opened for.
+func onlyScansTables(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		return true
+	case *optimizer.Filter:
+		return onlyScansTables(p.Child)
+	case *optimizer.Materialize:
+		return onlyScansTables(p.Child)
+	case *optimizer.Project:
+		for _, t := range p.Targets {
+			if _, isColumn := t.(*optimizer.ColumnRef); !isColumn {
+				return false
+			}
+		}
+		return onlyScansTables(p.Child)
+	case *optimizer.Join:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
+	case *optimizer.NestedLoopIndexJoin:
+		return onlyScansTables(p.Outer) && onlyScansTables(p.Inner)
+	case *optimizer.SetOp:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
 	}
 	return false
 }

@@ -1102,9 +1102,11 @@ func (p *parser) parseDropProcedureTail(pos int) (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		stmt.Names = append(stmt.Names, extraName)
-		// Optionally skip arg list for extra names.
-		_, _ = p.parseFunctionArgList()
+		extraArgs, err := p.parseFunctionArgList()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Extras = append(stmt.Extras, DropFunctionItem{Name: extraName, Args: extraArgs})
 	}
 	switch {
 	case p.acceptKeyword(KwCascade):

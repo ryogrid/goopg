@@ -1486,7 +1486,6 @@ func BuildDefaultRegistry() *Registry {
 		"enable_material", "enable_partition_pruning",
 		// Additional planner method toggles present in catalog pg_settings
 		// but missing from the registry — needed so SET succeeds. M0097-0069.
-		"enable_partitionwise_join", "enable_partitionwise_aggregate",
 		"enable_parallel_hash", "enable_parallel_append",
 		"enable_gathermerge", "enable_incremental_sort",
 		// enable_memoize reaches the planner per statement through
@@ -1503,6 +1502,14 @@ func BuildDefaultRegistry() *Registry {
 			// All upstream enable_* planner-method GUCs are GUC_EXPLAIN
 			// (guc_tables.c).
 			Flags: FlagExplain,
+		}))
+	}
+	for _, name := range []string{"enable_partitionwise_join", "enable_partitionwise_aggregate"} {
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeBool, BootVal: "off",
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+			Flags:   FlagExplain,
 		}))
 	}
 
