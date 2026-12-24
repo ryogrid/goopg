@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -109,14 +110,18 @@ func stampPermissions(n Node, perms []RelPermission, schemas []parser.ObjectName
 
 // statementPermissions lists the relations of stmt with what it needs on them.
 // It resolves names only, and reports no error: the planner does. A name that it
-// cannot resolve counts for every relation that could have it.
-func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) []RelPermission {
+// cannot resolve counts for every relation that could have it. The one error is
+// a view that reads itself, which cannot be planned.
+func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) ([]RelPermission, error) {
 	switch stmt.(type) {
 	case *parser.CreateTableStmt, *parser.CreateMatViewStmt, *parser.DeclareCursorStmt:
-		return nil // their query is planned, and checked, on its own
+		return nil, nil // their query is planned, and checked, on its own
 	}
 	c := &permCollector{cat: cat}
 	c.statement(stmt, nil)
+	if c.circle != nil {
+		return nil, &PlanError{Code: "42P17", Message: fmt.Sprintf("infinite recursion detected in rules for relation \"%s\"", c.circle.Name)}
+	}
 	out := make([]RelPermission, 0, len(c.perms))
 	for _, p := range c.perms {
 		if slices.ContainsFunc(p.ctes, func(o *permOutput) bool { return !o.used }) {
@@ -128,7 +133,14 @@ func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) []RelPermission
 	}
 	// The rewriter adds the relations of a view after those of the query.
 	slices.SortStableFunc(out, func(a, b RelPermission) int { return a.depth - b.depth })
-	return out
+	return out, nil
+}
+
+// circularView reports a view that reads itself.
+func circularView(v *catalog.Table, cat catalog.Catalog) bool {
+	c := &permCollector{cat: cat}
+	c.viewBody(v)
+	return c.circle != nil
 }
 
 // checkSchemaUsage is the check of LookupExplicitNamespace for the names of a
@@ -174,7 +186,8 @@ type permCollector struct {
 	perms   []*RelPermission
 	role    string
 	roleSet bool
-	views   int // depth of view expansion
+	views   []uint32       // the views being expanded (activeRIRs)
+	circle  *catalog.Table // the first view found in its own expansion
 	depth   int
 	ctes    []*permOutput // the CTEs being read
 }
@@ -561,18 +574,23 @@ func renamed(cols, aliases []string) []string {
 // (RelationBuildRuleLock), also when another view names it.
 func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
 	role, set, depth, cat := c.role, c.roleSet, c.depth, c.cat
-	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat; c.views-- }()
+	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat }()
 	defer ignoreSchemaUsage(cat)()
 	c.cat = ViewCatalog(cat, v)
-	c.views++
 	c.depth += 100 // after the query's own
 	c.role, c.roleSet = v.Owner, true
 	if v.SecurityInvokerSet && v.SecurityInvoker {
 		c.role, c.roleSet = "", false
 	}
-	if c.views <= int(maxViewPlanDepth) { // the planner reports the circle
-		read()
+	if slices.Contains(c.views, v.OID) {
+		if c.circle == nil {
+			c.circle = v
+		}
+		return
 	}
+	c.views = append(c.views, v.OID)
+	read()
+	c.views = c.views[:len(c.views)-1]
 }
 
 func (c *permCollector) viewBody(v *catalog.Table) *permOutput {

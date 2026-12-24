@@ -259,7 +259,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	// The conditions of a security barrier come first, whatever their cost.
 	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
-		len(rv.Columns) > len(view.Columns) {
+		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
 	known := func(b parser.RangeVar) bool {
