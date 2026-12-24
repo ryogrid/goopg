@@ -2033,7 +2033,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
 	if role := ctx.NonSuperuserRole; role != "" {
-		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(ctx.Catalog, role, ctx.CurrentDatabaseOid, schema) }
+		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(base, role, ctx.CurrentDatabaseOid, schema) }
 	}
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.

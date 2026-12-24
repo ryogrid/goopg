@@ -55,7 +55,7 @@ func isAggregateCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	if cat == nil {
 		return false
 	}
-	_, ok := cat.LookupUserAggregateByName(fc.Name.Name)
+	_, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name))
 	return ok
 }
 

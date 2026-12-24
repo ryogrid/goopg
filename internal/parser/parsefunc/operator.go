@@ -159,7 +159,7 @@ func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid ui
 	}
 	if op.Schema != "" {
 		only := *c
-		only.path = []string{op.Schema}
+		only.path = []string{c.realSchema(op.Schema)}
 		if op.Schema != "pg_catalog" {
 			// Not found in the implicit pg_catalog either.
 			only.path = append(only.path, "pg_catalog")
@@ -170,7 +170,7 @@ func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid ui
 	if op.Schema != "" {
 		keep := cands[:0]
 		for _, cd := range cands {
-			if cd.pathpos == in.schemaPosition(op.Schema) {
+			if cd.pathpos == in.schemaPosition(c.realSchema(op.Schema)) {
 				keep = append(keep, cd)
 			}
 		}

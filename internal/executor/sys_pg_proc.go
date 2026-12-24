@@ -455,7 +455,7 @@ func mirrorProcCatalogFiles(ctx *Context) error {
 // row when OR REPLACE preserved the OID and a live row exists.
 func syncRoutineToCatalogHeap(ctx *Context, r *catalog.Routine) error {
 	rs := routineRegistry(ctx)
-	if rs == nil || ctx.Pool == nil {
+	if rs == nil || ctx.Pool == nil || isTempSchemaName(r.Schema) {
 		return nil
 	}
 	row := buildPGProcRow(ctx.Catalog, r, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))

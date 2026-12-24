@@ -20260,6 +20260,9 @@ func RegObjectSchemaVisible(ctx *Context, schema string) bool {
 	if schema == "" || schema == "pg_catalog" {
 		return true
 	}
+	if isTempSchemaName(schema) {
+		return false // only types and relations, see userTypeNameForOID
+	}
 	for _, s := range searchPathSchemas(ctx) {
 		if s == schema {
 			return true
@@ -20689,6 +20692,13 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 // regtype/format_type unification follow-up; qualify func added as the
 // M0119-0006 slice B (deferral row 1355) schema-qualification fix.
 func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema string) bool) (string, bool) {
+	if im, ok := underlyingInMemory(cat); ok && qualify != nil {
+		if own := im.OwnTempSchema(); own != "" {
+			// TypenameGetTypid looks there first, whatever search_path is.
+			visible := qualify
+			qualify = func(schema string) bool { return visible(schema) && schema != own }
+		}
+	}
 	if et, ok := cat.LookupEnumByOID(oid); ok {
 		schema := cat.SchemaNameForOID(et.NamespaceOID)
 		return regOutQualified(schema, et.Name, regOutQualifySchema(schema, qualify)), true

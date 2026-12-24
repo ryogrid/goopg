@@ -14,9 +14,9 @@ import (
 
 // columnFromDef makes the catalog column of a column definition, for CREATE
 // TABLE and ADD COLUMN (BuildDescForRelation).
-func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column, error) {
+func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (catalog.Column, error) {
 	// USAGE on every column type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
+	if err := o.checkTypeFor(temp, c.Type.Name); err != nil {
 		return catalog.Column{}, err
 	}
 	typ, declared, err := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args, IsArray: c.Type.IsArray}, c.Type.Schema, c.Type.Pos())
@@ -133,7 +133,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 			Message: fmt.Sprintf("column %q of relation %q already exists", def.Name, tbl.Name)}
 	}
 
-	col, err := o.columnFromDef(tbl.Name, def)
+	col, err := o.columnFromDef(tbl.Name, tbl.Temp, def)
 	if err != nil {
 		return nil, err
 	}
