@@ -430,6 +430,12 @@ func TestSearchTupleFractionReadsTheParseTree(t *testing.T) {
 		{"SELECT * FROM a LIMIT 10", 10},
 		{"SELECT * FROM a LIMIT 10 OFFSET 5", 15},
 		{"SELECT * FROM a OFFSET 5", 0},
+		{"SELECT * FROM a LIMIT 10::bigint OFFSET 5::int8", 15},
+		{"SELECT * FROM a LIMIT (5 + 5)::bigint OFFSET 2 + 3", 15},
+		{"SELECT * FROM a LIMIT NULL::bigint", 0},
+		{"SELECT * FROM a LIMIT '7'", 7},
+		{"SELECT * FROM a LIMIT 7.6", 8},
+		{"SELECT * FROM a LIMIT (SELECT 5)", unestimatableLimitFraction},
 		{"SELECT * FROM a LIMIT $1", unestimatableLimitFraction},
 	}
 	for _, tc := range cases {

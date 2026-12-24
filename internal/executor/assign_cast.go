@@ -13,12 +13,13 @@ func init() { optimizer.EvalAssignedConst = evalAssignedConst }
 // evalAssignedConst is optimizer.EvalAssignedConst. What needs more than the
 // catalog and the settings fails later, when the statement runs.
 func evalAssignedConst(cat catalog.Catalog, x *optimizer.CastExpr) (err error) {
+	inLength := false // the function of the length coercion has no position
 	defer func() {
 		if recover() != nil {
 			err = nil
 		}
 		if ee, ok := err.(*ExecError); ok {
-			if lit, isLit := x.Operand.(*optimizer.StringConst); isLit && ee.Pos == 0 {
+			if lit, isLit := x.Operand.(*optimizer.StringConst); isLit && ee.Pos == 0 && !inLength {
 				ee.Pos = lit.Pos()
 			}
 			err = &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Context: ee.Context, Pos: ee.Pos}
@@ -43,6 +44,14 @@ func evalAssignedConst(cat catalog.Catalog, x *optimizer.CastExpr) (err error) {
 		}
 	}
 	_, err = evalAssignment(ctx, &base, v)
+	if err != nil && len(base.Assigned.Type.Args) > 0 {
+		plain := *base.Assigned
+		plain.Type.Args = nil
+		without := base
+		without.Assigned = &plain
+		_, perr := evalAssignment(ctx, &without, v)
+		inLength = perr == nil
+	}
 	if lit, ok := x.Operand.(*optimizer.StringConst); ok {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 && (ee.Code == "23514" || ee.Code == "23502") {
 			ee.Pos = lit.Pos() // a constraint of an element, found by the input function

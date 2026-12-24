@@ -117,13 +117,17 @@ func (c *Catalog) assignTargetEntry(t TargetEntry, ctx *collState) {
 	ctx.merge(loc)
 }
 
-// assignAggregateCollations covers normal and ordered-set aggregates; building
-// a hypothetical-set aggregate already failed.
+// assignAggregateCollations is assign_aggregate_collations,
+// assign_ordered_set_collations and assign_hypothetical_collations.
 func (c *Catalog) assignAggregateCollations(a *Aggref, ctx *collState) {
 	mergeSort := true
 	if a.Kind != 'n' {
 		p := c.Proc(a.Func)
 		mergeSort = len(a.Args) == 1 && p != nil && p.Variadic == 0
+		if a.Kind == 'h' {
+			c.assignHypotheticalCollations(a, ctx, mergeSort)
+			return
+		}
 		var direct collState
 		for _, d := range a.DirectArgs {
 			c.assignCollationsWalker(d, &direct)
@@ -136,6 +140,28 @@ func (c *Catalog) assignAggregateCollations(a *Aggref, ctx *collState) {
 			c.assignTargetEntry(t, &own)
 		} else {
 			c.assignTargetEntry(t, ctx)
+		}
+	}
+}
+
+func (c *Catalog) assignHypotheticalCollations(a *Aggref, ctx *collState, mergeSort bool) {
+	extra := len(a.DirectArgs) - len(a.Args)
+	for _, d := range a.DirectArgs[:extra] {
+		c.assignCollationsWalker(d, ctx)
+	}
+	for i := range a.Args {
+		var pair collState
+		t := &a.Args[i]
+		c.assignCollationsWalker(a.DirectArgs[extra+i], &pair)
+		c.assignCollationsWalker(t.Expr, &pair)
+		if pair.strength == collateConflict {
+			parsefunc.Fail("collation mismatch between implicit collations")
+		}
+		if pair.coll != 0 && pair.coll != t.Expr.Coll() {
+			t.Expr = &RelabelType{Base: Base{TypeOID: t.Expr.Type(), TypeMod: t.Expr.Typmod(), Collation: pair.coll}, Arg: t.Expr, Format: ImplicitCast}
+		}
+		if mergeSort {
+			ctx.merge(pair)
 		}
 	}
 }

@@ -84,8 +84,8 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true`,
 	},
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
-	"a cursor's plan is closed at its end, and FETCH ABSOLUTE does not go back from there, which is so for local tables too": {
-		`FETCH ALL FROM a`, `CLOSE a`, `FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
+	"a cursor's plan is closed at its end": {
+		`FETCH ALL FROM a`, `CLOSE a`, `COMMIT`,
 	},
 	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
 })

@@ -227,6 +227,8 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		context = "GREATEST"
 	case "least":
 		context = "LEAST"
+	case "array_construct":
+		context = "ARRAY"
 	default:
 		return nil
 	}
@@ -248,6 +250,9 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		if onlyNulls && len(fc.Args) > 0 {
 			fc.Args[0] = &CastExpr{pos: fc.Args[0].Pos(), Operand: fc.Args[0], TargetType: "text", SourceType: "unknown"}
 			return nil
+		}
+		if context == "ARRAY" {
+			return nil // text, which is also what untyped literals are
 		}
 	}
 	for i, a := range fc.Args {

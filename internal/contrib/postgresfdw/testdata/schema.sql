@@ -26,6 +26,9 @@ CREATE FUNCTION f_regrole_ext(regrole, int) RETURNS boolean LANGUAGE plpgsql IMM
 CREATE FUNCTION f_regcollation_ext(regcollation, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN true; END';
 CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = same_ext);
 CREATE OPERATOR ==== (LEFTARG = int, RIGHTARG = int, FUNCTION = same_ext);
+CREATE FUNCTION least_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)';
+CREATE AGGREGATE least_ext(VARIADIC items anyarray) (stype = anyelement, sfunc = least_accum);
+CREATE AGGREGATE least_local(VARIADIC items anyarray) (stype = anyelement, sfunc = least_accum);
 CREATE TABLE ft (
 	c1 int, c2 int, i2 smallint, i8 bigint, f4 real, f8 double precision,
 	n numeric, n2 numeric(10,2),

@@ -345,6 +345,11 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 			}
 			return btree(ctx, d)
 		}
+	case "tid":
+		return func(ctx *Context, d Datum) ([]byte, error) {
+			tid, err := ParseTID(d.StringValue())
+			return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32(nil, uint32(tid.Block)), uint16(tid.Offset)), err
+		}
 	case "pg_lsn":
 		return func(ctx *Context, d Datum) ([]byte, error) {
 			v, err := parsePgLSN(d.StringValue())

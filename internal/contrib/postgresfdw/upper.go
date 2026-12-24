@@ -190,7 +190,7 @@ func tableColumn(c *optimizer.FdwRelContext, v *rexpr.Var) (*optimizer.ForeignSc
 // GetForeignFinalPath is add_foreign_ordered_paths and add_foreign_final_paths.
 func (Routine) GetForeignFinalPath(c *optimizer.FdwRelContext, f *optimizer.FdwFinal) (*optimizer.Path, error) {
 	p := c.Private.(*relPrivate)
-	x := pathExtra{finalSort: f.Sort}
+	x := pathExtra{finalSort: f.Sort && (f.HasLimit || p.rel.Kind == UpperRel)}
 	if f.Sort {
 		var ok bool
 		if p.rel.Kind == UpperRel {

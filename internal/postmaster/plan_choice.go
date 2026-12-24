@@ -122,15 +122,15 @@ func (c *planChoice) counts() (generic, custom int64) {
 }
 
 // parsed parses the statement once; planning leaves the tree as it is.
-func (c *planChoice) parsed(query string) ([]parser.Stmt, bool, error) {
+func (c *planChoice) parsed(query string) ([]parser.Stmt, error) {
 	if c != nil && c.stmt != nil {
-		return []parser.Stmt{c.stmt}, false, nil
+		return []parser.Stmt{c.stmt}, nil
 	}
-	stmts, move, err := parseWithMove(query)
+	stmts, err := parser.Parse(query)
 	if c != nil && err == nil && len(stmts) == 1 && analyzableStmt(stmts[0]) == stmts[0] {
 		c.stmt = stmts[0]
 	}
-	return stmts, move, err
+	return stmts, err
 }
 
 // prepared returns the function that makes the plan of an execution. shared, if not

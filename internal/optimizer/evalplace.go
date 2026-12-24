@@ -232,6 +232,7 @@ func plainTarget(e Expr) bool {
 // finishTargets puts lim and the projection top over n. With late, top
 // computes something, and the Limit goes above it.
 func (w *targetPlacer) finishTargets(top *Project, lim *Limit, n Node, ties []Expr, late bool) Node {
+	top.late = late
 	if lim == nil {
 		top.Child = n
 		return top

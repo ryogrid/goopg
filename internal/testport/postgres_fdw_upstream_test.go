@@ -60,10 +60,21 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 	t.Setenv("PGUSER", "postgres")
 
 	t.Run("loopback", func(t *testing.T) {
-		s := openFdwPsql(t, bin, startUpstreamGoopg(t, repo))
+		port, log := startUpstreamGoopgLog(t, repo)
+		s := openFdwPsql(t, bin, port)
 		got := make([]string, len(steps))
 		for i, st := range steps {
 			got[i] = s.run(st.sql)
+			if strings.Contains(st.sql, "closed IS NOT false") && !strings.Contains(got[i], "| t      |") {
+				// Seen now and then under load, never explained.
+				text, _ := os.ReadFile(log)
+				for _, line := range strings.Split(string(text), "\n") {
+					if strings.Contains(line, "fdw_conn_check") {
+						t.Log(line)
+					}
+				}
+				t.Log("the terminated connection is not closed at", time.Now())
+			}
 		}
 		compareFdwUpstream(t, "testdata/fdwupstream/loopback.diff", steps, want, got)
 	})
@@ -91,6 +102,11 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 }
 
 func startUpstreamGoopg(t *testing.T, repo string) string {
+	port, _ := startUpstreamGoopgLog(t, repo)
+	return port
+}
+
+func startUpstreamGoopgLog(t *testing.T, repo string) (port, log string) {
 	t.Helper()
 	c, err := cluster.New("fdwupstream", cluster.Options{RepoRoot: repo, DataDir: filepath.Join(t.TempDir(), "goopg"),
 		InitArgs: []string{"-c", "max_prepared_transactions=2", "-c", "autovacuum=off"}})
@@ -104,11 +120,11 @@ func startUpstreamGoopg(t *testing.T, repo string) string {
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	_, port, err := net.SplitHostPort(c.ListenAddr())
+	_, port, err = net.SplitHostPort(c.ListenAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return port
+	return port, c.LogPath()
 }
 
 func startUpstreamPG(t *testing.T, bin, name string) string {

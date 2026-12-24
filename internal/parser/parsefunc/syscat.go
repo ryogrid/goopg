@@ -1024,18 +1024,39 @@ func (c *Catalog) HasUserRoutine(schema, name string) bool {
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
 // certain.
 func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
-	if a.OID == 0 || a.Variadic {
+	if a.OID == 0 || a.Variadic && len(a.ArgTypes) == 0 {
 		return nil
+	}
+	typ := func(name string) uint32 {
+		if t := c.TypeOID(catalog.Type{Name: name}); t != 0 {
+			return t
+		}
+		return pseudoTypes[strings.ToLower(name)]
 	}
 	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
 	for _, n := range a.ArgTypes {
-		t := c.TypeOID(catalog.Type{Name: n})
+		t := typ(n)
 		if t == 0 {
 			return nil
 		}
 		p.ArgTypes = append(p.ArgTypes, t)
 	}
-	state := c.TypeOID(catalog.Type{Name: a.SType})
+	if a.Variadic {
+		last := p.ArgTypes[len(p.ArgTypes)-1]
+		switch at := c.Type(last); {
+		case last == AnyArrayOID:
+			p.Variadic = AnyElementOID
+		case last == AnyCompatibleArrayOID:
+			p.Variadic = AnyCompatibleOID
+		case last == AnyOID:
+			p.Variadic = AnyOID
+		case at != nil && at.Elem != 0:
+			p.Variadic = at.Elem
+		default:
+			return nil // the entry does not always say that it is an array
+		}
+	}
+	state := typ(a.SType)
 	if state == 0 {
 		return nil
 	}

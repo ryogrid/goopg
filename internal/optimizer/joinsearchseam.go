@@ -2789,17 +2789,17 @@ func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
 	if ic, isInt := p.(*parser.IntegerConst); isInt {
 		return &IntegerConst{Value: ic.Value}
 	}
-	if cat != nil && isPlainArithmetic(p) {
+	if isPlainArithmetic(p) {
 		// estimate_expression_value; an error is raised when the clause is resolved.
-		e, err := resolveExpr(p, &resolveContext{cat: cat})
-		if err == nil {
+		e, err := resolveLimit(p, &resolveContext{cat: cat}, "LIMIT")
+		if err == nil && cat != nil {
 			e, err = foldValue(&CastExpr{pos: e.Pos(), Operand: e, TargetType: "int8", SourceType: exprType(e).Name}, cat)
 		}
 		if err == nil {
 			if isNull, _ := isConstForm(e); isNull {
 				return &NullConst{}
 			}
-			if _, ok := constInt(e); ok {
+			if _, _, ok := limitConstant(e); ok {
 				return e
 			}
 		}

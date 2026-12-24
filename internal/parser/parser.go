@@ -1370,10 +1370,6 @@ identLedStatement:
 				mode = "TEMP"
 			}
 			return &DiscardStmt{pos: t.Pos, Mode: mode}, nil
-		case "fetch":
-			return p.parseFetchCursor()
-		case "move":
-			return p.parseMoveCursor()
 		case "close":
 			return p.parseCloseCursor()
 		case "refresh":
@@ -2159,96 +2155,6 @@ func (p *parser) parseSetValueAtoms() ([]string, error) {
 
 // ── Cursor DDL (M0097-0003) ─────────────────────────────────────────────────
 
-// parseFetchCursor parses FETCH direction cursor_name.
-// Supports all PG directions: NEXT, PRIOR, FIRST, LAST, ABSOLUTE n,
-// RELATIVE n, FORWARD [n|ALL], BACKWARD [n|ALL], ALL, n. M0097-0069.
-func (p *parser) parseFetchCursor() (Stmt, error) {
-	pos := p.cur().Pos
-	p.advance() // consume "fetch"
-
-	count := int64(1) // default: NEXT = 1
-	forward := true
-
-	switch {
-	case p.acceptIdentKeyword("next"):
-		count = 1
-	case p.acceptIdentKeyword("prior"):
-		forward = false
-		count = 1
-	case p.acceptIdentKeyword("first"):
-		count = 1
-	case p.acceptIdentKeyword("last"):
-		forward = false
-		count = 1
-	case p.acceptIdentKeyword("absolute"):
-		// Optional leading '-' (unary minus token) before the literal, e.g.
-		// `FETCH ABSOLUTE -1`. M0134-0056.
-		if p.cur().Kind == TokenIntLit || (p.cur().Kind == TokenOperator && p.cur().Value == "-") {
-			var err error
-			count, err = p.parseSignedIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("relative"):
-		// Optional leading '-' (unary minus token) before the literal, e.g.
-		// `FETCH RELATIVE -1`. M0134-0056.
-		if p.cur().Kind == TokenIntLit || (p.cur().Kind == TokenOperator && p.cur().Value == "-") {
-			var err error
-			count, err = p.parseSignedIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("forward"):
-		if p.acceptKeyword(KwAll) {
-			count = -1
-		} else if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("backward"):
-		forward = false
-		if p.acceptKeyword(KwAll) {
-			count = -1
-		} else if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptKeyword(KwAll):
-		count = -1
-	default:
-		if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// FROM or IN (optional)
-	if !p.acceptKeyword(KwFrom) {
-		p.acceptKeyword(KwIn)
-	}
-
-	// cursor name
-	nameToken := p.cur()
-	if nameToken.Kind != TokenIdent && nameToken.Kind != TokenKeyword {
-		return nil, p.errAtCur("expected cursor name")
-	}
-	cursorName := nameToken.Value
-	p.advance()
-
-	return &FetchStmt{pos: pos, CursorName: cursorName, Count: count, Forward: forward}, nil
-}
-
 // parseCommentOnTail dispatches on the object type after "COMMENT ON".
 // Returns (stmt, true, nil) for supported types (TABLE, INDEX, COLUMN, CONSTRAINT).
 // Returns (nil, false, nil) for unsupported types (caller skips to semicolon).
@@ -2680,32 +2586,6 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		p.advance()
 	}
 	return cs, true, nil
-}
-
-// parseMoveCursor parses MOVE [direction] [count] [FROM|IN] cursor_name.
-// MOVE repositions a cursor without returning rows; executed as a no-op.
-func (p *parser) parseMoveCursor() (Stmt, error) {
-	pos := p.cur().Pos
-	p.advance() // consume "move"
-	// Consume optional direction and count tokens.
-	p.acceptIdentKeyword("forward")
-	p.acceptIdentKeyword("backward")
-	p.acceptIdentKeyword("prior")
-	p.acceptKeyword(KwAll)
-	if p.cur().Kind == TokenIntLit {
-		if _, err := p.parseIntLit(); err != nil {
-			return nil, err
-		}
-	}
-	// Consume optional FROM or IN.
-	if !p.acceptKeyword(KwFrom) {
-		p.acceptKeyword(KwIn)
-	}
-	// Consume cursor name.
-	if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-		p.advance()
-	}
-	return &CompatNoopStmt{pos: pos, Tag: "MOVE"}, nil
 }
 
 // parseCloseCursor parses CLOSE {cursor_name|ALL}.

@@ -818,6 +818,11 @@ type Table struct {
 	// the others keep their numbers; goopg has no such columns and would read
 	// and write every row wrongly, so it does not touch the table.
 	ForeignDroppedColumn bool
+	// DroppedBefore has the columns that ALTER TABLE dropped since the server
+	// started: for each the index in Columns of the next one. The plans of
+	// PostgreSQL have them (build_physical_tlist, expand_insert_targetlist),
+	// which EXPLAIN shows.
+	DroppedBefore []int
 	// UnreadableRule is why goopg cannot read the rule of this view, which a
 	// PostgreSQL server made: a query of the view fails with it.
 	UnreadableRule string
@@ -23517,6 +23522,17 @@ func (c *InMemory) AllCompositeTypes() []*CompositeType {
 	out := make([]*CompositeType, 0, len(c.compositeTypes))
 	for _, ct := range c.compositeTypes {
 		out = append(out, ct)
+	}
+	return out
+}
+
+// AllEnums is AllCompositeTypes for enums.
+func (c *InMemory) AllEnums() []*EnumType {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*EnumType, 0, len(c.enumTypes))
+	for _, et := range c.enumTypes {
+		out = append(out, et)
 	}
 	return out
 }

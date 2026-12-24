@@ -104,6 +104,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
 		} else if rows, ok := activityViewRowsFor(ctx, tbl); ok {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
+		} else if tbl.Name == "pg_cursors" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.CursorRows != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.CursorRows())
 		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
 			// pg_settings shows the session's values (SET, startup options),
 			// as show_all_settings does. M0095-0004b3.

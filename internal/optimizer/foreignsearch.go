@@ -91,6 +91,10 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	n := *c.Scan
 	n.Planned, n.ctx, n.path = true, c, best
 	n.Needed, n.Above = append([]bool(nil), c.Needed...), append([]bool(nil), c.Needed...)
+	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
+		// The copy is a whole row there, not its columns.
+		n.Above = c.Scan.need.columnsBut(c.Scan, c.Restrict, nil)
+	}
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
@@ -686,7 +690,8 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			own = append(own, l)
 		}
 	}
-	ctx.foreignNeed, ctx.foreignRTLen = need, numberForeignLeaves(own, s, ctx.pulledDerived)
+	ctx.foreignNeed = need
+	ctx.foreignRTLen, ctx.foreignBodies = numberForeignLeaves(own, s, ctx.pulledDerived)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.

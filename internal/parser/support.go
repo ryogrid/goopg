@@ -2920,25 +2920,19 @@ func tzIntervalValue(body string, q ivQual) string {
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 
-// fetchSpec carries FETCH/MOVE's direction+count before they collapse into the
-// two fields FetchStmt actually stores.
+// fetchSpec is fetch_args of gram.y.
 type fetchSpec struct {
-	count   int64
-	forward bool
-	name    string
+	direction FetchDirection
+	count     int64
+	name      string
 }
 
-// fetchStmt builds FETCH, or the parsed-and-discarded CompatNoopStmt legacy
-// records for MOVE (which reaches the executor as a no-op with an empty body).
 func fetchStmt(pos int, v any, isMove bool) Stmt {
-	if isMove {
-		return NewCompatNoopStmt(pos, "MOVE")
-	}
 	f, _ := v.(*fetchSpec)
 	if f == nil {
-		f = &fetchSpec{count: 1, forward: true}
+		f = &fetchSpec{count: 1}
 	}
-	return NewFetchStmt(pos, f.name, f.count, f.forward)
+	return &FetchStmt{pos: pos, CursorName: f.name, Direction: f.direction, Count: f.count, Move: isMove}
 }
 
 // vacTarget / vacTargets carry VACUUM's and ANALYZE's `rel [(cols)]` list.

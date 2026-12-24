@@ -806,6 +806,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 			// copy takes the scan's own deform prefix — the cells past it are
 			// the borrowed row's stale tail, which no consumer reads and the
 			// clone left NULL; behind a Project it takes every output column.
+			// The junk columns behind the table's are not a part of the tail.
 			scanRoot, bareScan := coopBorrowScan(tree)
 			if scanRoot != nil {
 				markScanBorrowChain(tree)
@@ -817,7 +818,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 			defer tree.Close()
 
 			var b coopBatch
-			w, cb := -1, 0
+			w, cb, junk := -1, 0, 0
 			for {
 				slot, err := tree.Next()
 				if err == EOF {
@@ -828,9 +829,10 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 				}
 				if w < 0 {
 					w = slot.Width()
-					cb = w
+					cb, junk = w, w
 					if bareScan {
 						cb = seqScanSurvivorWidth(scanRoot.deformBound, w)
+						junk = max(cb, len(scanRoot.cols))
 					}
 				}
 				if b.rows == nil {
@@ -843,6 +845,9 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 					k := len(b.rows) * w
 					dst := b.cells[k : k+w : k+w]
 					for i := 0; i < cb; i++ {
+						dst[i] = slot.Get(i).MaterializeArena()
+					}
+					for i := junk; i < w; i++ {
 						dst[i] = slot.Get(i).MaterializeArena()
 					}
 					b.rows = append(b.rows, dst)

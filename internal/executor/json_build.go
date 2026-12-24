@@ -121,6 +121,16 @@ func (t *jsonType) scalar(ctx *Context, d Datum) (text string, bare bool, err er
 	return OutputText(ctx, t.typ, d), false, nil
 }
 
+// objectKey is scalar for the key of an object.
+func (t *jsonType) objectKey(ctx *Context, d Datum) (string, error) {
+	switch t.cat {
+	case jsonArray, jsonComposite, jsonJSON, jsonCast:
+		return "", &ExecError{Code: "22023", Message: "key value must be scalar, not array, composite, or json"}
+	}
+	key, _, err := t.scalar(ctx, d)
+	return key, err
+}
+
 // xsdDatetime turns the ISO text of a date or timestamp into that of
 // USE_XSD_DATES (JsonEncodeDateTime).
 func xsdDatetime(s string) string {
@@ -218,18 +228,21 @@ func (t *jsonType) append(ctx *Context, b *strings.Builder, d Datum, lines bool)
 
 // appendText is append for the text of an element or field.
 func (t *jsonType) appendText(ctx *Context, b *strings.Builder, text string) error {
-	d := NewStringDatum(text)
+	d, err := t.valueOfText(ctx, text)
+	if err != nil {
+		return err
+	}
+	return t.append(ctx, b, d, false)
+}
+
+func (t *jsonType) valueOfText(ctx *Context, text string) (Datum, error) {
 	switch t.cat {
 	case jsonOther, jsonDatetime:
 		if hasInputValue(t.typ.Name) {
-			v, err := typedFieldInput(ctx, t.typ, text, 0)
-			if err != nil {
-				return err
-			}
-			d = v
+			return typedFieldInput(ctx, t.typ, text, 0)
 		}
 	}
-	return t.append(ctx, b, d, false)
+	return NewStringDatum(text), nil
 }
 
 // appendDim is array_dim_to_json.
@@ -377,6 +390,99 @@ func evalToJSON(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context)
 	return NewStringDatum(b.String()), nil
 }
 
+// evalJSONBuild is json_build_array, json_build_object and those of jsonb.
+func evalJSONBuild(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	var types []jsonType
+	var vals []Datum
+	if x.Variadic {
+		t, err := jsonTypeOf(ctx, jsonExprType(x.Args[0]))
+		if err != nil {
+			return Datum{}, err
+		}
+		if t.cat != jsonArray {
+			return Datum{}, &ExecError{Code: "42804", Pos: x.Args[0].Pos(), Message: "VARIADIC argument must be an array"}
+		}
+		d, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || d.IsNull() {
+			return NullDatum, err
+		}
+		arr, ok := parseMDArrayText(fieldText(ctx, t.typ, d), array.ElemDelim(t.elem.typ.Name))
+		if !ok {
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", d.StringValue())}
+		}
+		for _, e := range arr.elems {
+			v := NullDatum
+			if e.Quoted || !strings.EqualFold(e.Text, "null") {
+				if v, err = t.elem.valueOfText(ctx, e.Text); err != nil {
+					return Datum{}, err
+				}
+			}
+			types, vals = append(types, *t.elem), append(vals, v)
+		}
+	} else {
+		for _, a := range x.Args {
+			v, err := evalExprSlot(a, slot, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			var t jsonType
+			if row := jsonRowCall(a); row != nil {
+				t.cat = jsonJSON
+				t.typ = catalog.Type{Name: "json"}
+			} else if t, err = jsonTypeOf(ctx, jsonExprType(a)); err != nil && !v.IsNull() {
+				return Datum{}, err
+			}
+			types, vals = append(types, t), append(vals, v)
+		}
+	}
+	jsonb, object := strings.HasPrefix(name, "jsonb"), strings.HasSuffix(name, "object")
+	if object && len(vals)%2 != 0 {
+		return Datum{}, &ExecError{Code: "22023", Message: "argument list must have even number of elements",
+			Hint: fmt.Sprintf("The arguments of %s() must consist of alternating keys and values.", name)}
+	}
+	open, end := byte('['), byte(']')
+	if object {
+		open, end = '{', '}'
+	}
+	var b strings.Builder
+	b.WriteByte(open)
+	for i := range vals {
+		if object && i%2 == 0 {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if vals[i].IsNull() {
+				if jsonb {
+					return Datum{}, &ExecError{Code: "22023", Message: fmt.Sprintf("argument %d: key must not be null", i+1)}
+				}
+				return Datum{}, &ExecError{Code: "22004", Message: "null value not allowed for object key"}
+			}
+			key, err := types[i].objectKey(ctx, vals[i])
+			if err != nil {
+				return Datum{}, err
+			}
+			appendJSONBEscaped(&b, key)
+			b.WriteString(" : ")
+			continue
+		}
+		if !object && i > 0 {
+			b.WriteString(", ")
+		}
+		if err := types[i].append(ctx, &b, vals[i], false); err != nil {
+			return Datum{}, err
+		}
+	}
+	b.WriteByte(end)
+	if !jsonb {
+		return NewStringDatum(b.String()), nil
+	}
+	s, err := canonicalizeJSONB(b.String())
+	if err != nil {
+		return Datum{}, err
+	}
+	return NewStringDatum(s), nil
+}
+
 // jsonAggState is JsonAggState and JsonbAggState: the text so far or, if the
 // input has to be sorted or is an object of type jsonb, its parts.
 type jsonAggState struct {
@@ -432,11 +538,7 @@ func (s *jsonAggState) add(ctx *Context, call *optimizer.AggregateCall, first, s
 		if skip && !agg.Unique {
 			return false, nil
 		}
-		switch s.key.cat {
-		case jsonArray, jsonComposite, jsonJSON, jsonCast:
-			return false, &ExecError{Code: "22023", Message: "key value must be scalar, not array, composite, or json"}
-		}
-		key, _, err := s.key.scalar(ctx, first)
+		key, err := s.key.objectKey(ctx, first)
 		if err != nil {
 			return false, err
 		}

@@ -360,7 +360,7 @@ func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
 // NewTypedConst makes the node that goopg has for a constant of a built-in type.
 func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 	if isNull {
-		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos}, TargetType: typ}
+		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos}, TargetType: typ, Explicit: true}
 	}
 	switch typ {
 	case "int2":
@@ -380,7 +380,7 @@ func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 	case "float4", "float8", "text", "varchar", "bpchar", "name", "oid", "date", "time", "timetz", "timestamp", "timestamptz", "json", "jsonb":
 		return &TypedStringLit{pos: pos, Type: typ, Value: text}
 	}
-	return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: text, Type: unknownType()}, TargetType: typ, SourceType: UnknownTypeName}
+	return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: text, Type: unknownType()}, TargetType: typ, SourceType: UnknownTypeName, Explicit: true}
 }
 
 // HasConstForm tells whether a value of type t can be a constant of a plan: reg* types

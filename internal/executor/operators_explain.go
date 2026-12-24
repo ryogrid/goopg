@@ -130,7 +130,7 @@ func (o *explainOp) Open(ctx *Context) error {
 			// horizons.spec reads ...->0->'Plan'->'Heap Fetches', so the
 			// wrapper is load-bearing (design 0118-0102).
 			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
-			root := map[string]any{"Plan": planToJSONWithStats(shown, opts, stats, trackIOTiming, o.plan.RtableSize)}
+			root := map[string]any{"Plan": planToJSONWithStats(shown, opts, stats, trackIOTiming, o.plan.RtableSize, explainStatementEnv(shown, ctx))}
 			if opts.Buffers {
 				root["Planning"] = planningBufferUsageJSON(trackIOTiming)
 			}
@@ -172,7 +172,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		// serialized plan tree, nested under a top-level "Plan" key
 		// inside the single-element array, matching upstream's
 		// `[ { "Plan": {root} } ]` shape (design 0118-0102).
-		root := map[string]any{"Plan": planToJSON(shown, opts, o.plan.RtableSize)}
+		root := map[string]any{"Plan": planToJSON(shown, opts, o.plan.RtableSize, explainStatementEnv(shown, ctx))}
 		if opts.Buffers {
 			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
 			root["Planning"] = planningBufferUsageJSON(trackIOTiming)
@@ -531,6 +531,7 @@ func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts
 		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
+	reg.root = n
 	depth = emitRootSRFResult(n, depth, rows, opts, reg)
 	walkPlanFiltered(n, depth, rows, opts, nil, nil, reg)
 }
@@ -740,6 +741,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		ci := childIndent
 		if lbl, ok := hashBuildChild(n, c); ok {
 			ci = emitHashNodeLine(rows, lbl, childIndent, c, showCosts, nil)
+			emitHashOutput(rows, c, ci, opts, reg)
 		}
 		if srfNeedsResultAbove(c) {
 			ci = emitHashNodeLine(rows, "Result", ci, c, showCosts, nil)
@@ -4785,6 +4787,8 @@ type explainEnv struct {
 	isEnum          func(typ string) bool
 	// regOID reads a literal of a reg* type.
 	regOID func(typ, text string) (uint32, bool)
+	// constant prints a constant that is coerced to a type.
+	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4804,7 +4808,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 		}
 		oid, err := regIdentifierOIDFromDatum(v, typ)
 		return oid, err == nil
-	}}
+	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -4827,6 +4831,12 @@ type subPlanReg struct {
 
 	num     map[optimizer.Expr]int
 	pending []subPlanEntry
+	// root is the plan that is printed, and targets its target lists
+	// (targetList).
+	root    optimizer.Node
+	targets map[optimizer.Node][]optimizer.OutputEntry
+	// rowNames are the texts of references to whole rows.
+	rowNames map[*optimizer.RowExpr]string
 	// passed are sublinks in the Output line of a node that only passes them on
 	// from the node below that computes them (lockRowsOutput).
 	passed []subPlanEntry
@@ -4918,6 +4928,9 @@ type subPlanReg struct {
 	// (one with quals), named `alias.col`: always qualified, since a plan
 	// holding a subquery RTE has more than one range-table entry.
 	boundaryKeyName map[*optimizer.ColumnRef]string
+	// targetText are the texts of what RETURNING reads of the target beside its
+	// columns.
+	targetText map[optimizer.Expr]string
 	// target is the first member of the target while a RETURNING list is printed.
 	target string
 	planID       map[optimizer.Node]int
@@ -5749,6 +5762,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			// not the join row, so it renders with joinRow cleared.
 			join := reg.joinRow
 			if chased, hit := resolveKeySource(x, join, reg); hit {
+				if isConstExpr(chased) && optimizer.NestLoopConstant(join, x.Index) {
+					return formatExprQual(chased, reg, qualify)
+				}
 				if _, isCol := chased.(*optimizer.ColumnRef); !isCol {
 					var out string
 					reg.withJoinRow(nil, func() {
@@ -6016,7 +6032,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		if len(x.Args) == 0 {
 			switch x.Name { // SQLValueFunction
-			case "current_user", "session_user", "current_role", "current_catalog":
+			case "current_user", "session_user", "current_role", "current_catalog",
+				"current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
 				return strings.ToUpper(x.Name)
 			}
 		}
@@ -6035,6 +6052,17 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				base += "[" + bound(x.Args[i]) + ":" + bound(x.Args[i+1]) + "]"
 			}
 			return base
+		}
+		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
+			switch x.Name {
+			case "nextval", "currval", "setval":
+				if seq, ok := reg.constant(x.Args[0], catalog.Type{Name: "regclass"}); ok {
+					for _, a := range x.Args[1:] {
+						seq += ", " + formatExprQual(a, reg, qualify)
+					}
+					return x.Name + "(" + seq + ")"
+				}
+			}
 		}
 		if x.Name == "array_subscript" && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
@@ -6265,17 +6293,26 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + o + " COLLATE " + pgQuoteIdent(x.CollationName) + ")"
 	case *optimizer.RowExpr:
+		if reg != nil && reg.rowNames[x] != "" {
+			return reg.rowNames[x]
+		}
 		elems := make([]string, len(x.Elems))
 		for i, el := range x.Elems {
 			elems[i] = formatExprQual(el, reg, qualify)
 		}
 		return "ROW(" + strings.Join(elems, ", ") + ")"
 	case *optimizer.TableOidExpr:
+		if reg != nil && reg.targetText[x] != "" {
+			return reg.targetText[x]
+		}
 		if reg != nil && reg.target != "" && x.SourceTableIdx == 1 {
 			return reg.target + ".tableoid"
 		}
 		return reg.names().columnIn(reg.currentNode(), x.SourceTableIdx, "tableoid", qualify)
 	case *optimizer.CTIDExpr:
+		if reg != nil && reg.targetText[x] != "" {
+			return reg.targetText[x]
+		}
 		if reg != nil && reg.target != "" {
 			return reg.target + ".ctid"
 		}
@@ -6285,6 +6322,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.ReturningExpr:
 		return formatExprQual(x.Arg, reg, qualify)
 	case *optimizer.MergeWholeRowRef:
+		if reg != nil && reg.targetText[x] != "" {
+			return reg.targetText[x]
+		}
 		if x.IsOld {
 			return "old"
 		}
@@ -6292,12 +6332,12 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.MultiAssignSubqRow:
 		// Multi-assignment sublink (`SET (a,b) = (SELECT …)`); the row
 		// itself is the subplan reference.
-		return "(" + subPlanName(reg, x, x.Plan) + ")"
+		if name := subPlanName(reg, x, x.Plan); !x.IsNonCorrelated {
+			return "(rescan " + name + ")"
+		}
+		return "NULL::record"
 	case *optimizer.MultiAssignSubqElem:
-		// One column of the multi-assignment row. PG renders these as
-		// PARAM_EXEC slots; goopg has no slot number here, so name the
-		// owning subplan and the 1-based column.
-		return formatExprQual(x.Row, reg, qualify) + fmt.Sprintf(".%d", x.ColIdx+1)
+		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
 }
@@ -7431,6 +7471,9 @@ func castTypeName(name string, typmod int64) (string, bool) {
 		return "timestamp without time zone", true
 	case "timestamptz":
 		return "timestamp with time zone", true
+	case "regclass", "regproc", "regprocedure", "regoper", "regoperator", "regtype", "regnamespace",
+		"regrole", "regconfig", "regdictionary", "regcollation":
+		return strings.ToLower(name), true
 	}
 	return "", false
 }
@@ -7674,6 +7717,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return names
 	}
 	qualify := reg.names().qualifyTlist()
+	if txt, ok := reg.targetList(n, qualify); ok {
+		return txt
+	}
 	if txt, ok := treeReturningOutput(n, reg, qualify); ok {
 		return txt
 	}
@@ -7913,6 +7959,7 @@ func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Ro
 		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
+	reg.root = n
 	reg.sortStats, reg.sortWorkers = sortStats, sortWorkers
 	reg.memoWorkers = memoWorkers
 	depth = emitRootSRFResult(n, depth, rows, opts, reg)
@@ -8441,6 +8488,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		ci := childIndent
 		if lbl, ok := hashBuildChild(n, c); ok {
 			ci = emitHashNodeLine(rows, lbl, childIndent, c, showCostsA, hashInputStats(c, stats))
+			emitHashOutput(rows, c, ci, opts, reg)
 			// PG prints the hash table's `Buckets:` line under the Hash
 			// node (show_hash_info), not under the join.
 			if j, isJoin := n.(*optimizer.Join); isJoin {
@@ -8473,10 +8521,14 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 // trackIOTiming is the caller's track_io_timing GUC snapshot (see the
 // "Shared I/O Read/Write Time" gating below) and is threaded unchanged
 // through the recursive Plans re-render.
-func planToJSONWithStats(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, rtableSize int) map[string]any {
+func planToJSONWithStats(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, rtableSize int, env ...explainEnv) map[string]any {
 	// P0-04e: one name table for the whole plan, as in planToJSON.
 	nm := newExplainNamesSized(n, rtableSize, opts.Verbose)
-	return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, &subPlanReg{rel: nm})
+	reg := &subPlanReg{rel: nm}
+	if len(env) > 0 {
+		reg.explainEnv = env[0]
+	}
+	return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, reg)
 }
 
 // planToJSONWithStatsNamed is planToJSONWithStats with the shared render
@@ -8575,7 +8627,7 @@ func planToJSONWithStatsNamed(n optimizer.Node, opts parser.ExplainOptions, stat
 		for _, c := range children {
 			child := planToJSONWithStatsNamed(c, opts, stats, trackIOTiming, reg)
 			if lbl, ok := hashBuildChild(surviving, c); ok {
-				child = hashNodeJSON(lbl, c, child)
+				child = hashNodeJSON(lbl, c, child, opts, reg)
 			}
 			plans = append(plans, child)
 		}
@@ -8617,12 +8669,16 @@ func jsonCollapse(n optimizer.Node) (surviving optimizer.Node, filter optimizer.
 // only when opts.Verbose is set (matches upstream's behaviour
 // where columns are part of VERBOSE output, not the default
 // JSON shape).
-func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int) map[string]any {
+func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int, env ...explainEnv) map[string]any {
 	// P0-04e: one name table for the whole plan, shared down the
 	// recursion — a per-node table would count only that subtree's
 	// relations and qualify differently from the text walker.
 	nm := newExplainNamesSized(n, rtableSize, opts.Verbose)
-	return planToJSONNamed(n, opts, &subPlanReg{rel: nm})
+	reg := &subPlanReg{rel: nm}
+	if len(env) > 0 {
+		reg.explainEnv = env[0]
+	}
+	return planToJSONNamed(n, opts, reg)
 }
 
 // planToJSONNamed is planToJSON with the shared render state threaded
@@ -8630,6 +8686,9 @@ func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int) ma
 // level — including planToJSONWithStats' re-rendered children below —
 // sees the same tree the text walker does.
 func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
+	if reg.root == nil {
+		reg.root = n
+	}
 	orig := n
 	n, filter, filterNode := jsonCollapse(n)
 	if n == nil {
@@ -8716,7 +8775,7 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 			// per-child table would qualify differently from text.
 			child := planToJSONNamed(c, opts, reg)
 			if lbl, ok := hashBuildChild(n, c); ok {
-				child = hashNodeJSON(lbl, c, child)
+				child = hashNodeJSON(lbl, c, child, opts, reg)
 			}
 			plans = append(plans, child)
 		}
@@ -8741,7 +8800,7 @@ func explainInnerUnique(n optimizer.Node) (unique, isJoin bool) {
 // plans over it (the JSON twin of emitHashNodeLine). Under ANALYZE it copies
 // the input's actual rows and loops and states the input's total time as
 // both ends.
-func hashNodeJSON(label string, c optimizer.Node, child map[string]any) map[string]any {
+func hashNodeJSON(label string, c optimizer.Node, child map[string]any, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
 	est, cost, width := hashNodeCost(c)
 	h := map[string]any{
 		"Node Type":    label,
@@ -8750,6 +8809,11 @@ func hashNodeJSON(label string, c optimizer.Node, child map[string]any) map[stri
 		"Plan Rows":    est,
 		"Plan Width":   width,
 		"Plans":        []map[string]any{child},
+	}
+	if opts.Verbose {
+		if cols, ok := reg.hashOutput(c, reg.names().qualifyTlist()); ok && len(cols) > 0 {
+			h["Output"] = cols
+		}
 	}
 	if t, ok := child["Actual Total Time"]; ok {
 		h["Actual Startup Time"] = t
@@ -9044,11 +9108,11 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.Insert:
-		return foreignModifyLabel(p.Foreign, "Insert on "+schemaQualify(explainRelName(p.Table, true)))
+		return modifyTargetLabel("Insert on "+schemaQualify(explainRelName(p.Table, true)), p.Table, p.Alias)
 	case *optimizer.Update:
-		return foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree))
+		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
 	case *optimizer.Delete:
-		return foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree))
+		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
@@ -9335,11 +9399,11 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose))
 	case *optimizer.Insert:
-		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Insert on %s", explainRelName(p.Table, verbose)))
+		return modifyTargetLabel("Insert on "+explainRelName(p.Table, verbose), p.Table, p.Alias)
 	case *optimizer.Update:
-		return foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree))
+		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree)), p.Table, p.Alias)
 	case *optimizer.Delete:
-		return foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree))
+		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(explainRelName(p.Table, verbose), p.Tree)), p.Table, p.Alias)
 	case *optimizer.DDL:
 		return fmt.Sprintf("DDL %T", p.Stmt)
 	case *optimizer.Transaction:

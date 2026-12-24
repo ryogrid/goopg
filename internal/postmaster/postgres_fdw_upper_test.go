@@ -16,8 +16,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 	"EXPLAIN writes the keys, the join or the place of a subplan differently for local tables too": {
 		`\plan SELECT b COLLATE "C", count(*) FROM t1 WHERE id < 4 GROUP BY 1 ORDER BY 1`,
 		`\plan SELECT a, sum(count(*)) OVER (ORDER BY a) FROM t1 GROUP BY a ORDER BY a`,
-		`\plan SELECT l.a, (SELECT count(*) + l.a FROM t1 WHERE t1.a = l.a) FROM loc l ORDER BY l.a`,
-		`\plan SELECT l.a, (SELECT max(x.id) FROM t1 x WHERE x.a < l.a HAVING count(*) > l.a) FROM loc l ORDER BY l.a`,
 	},
 	"the columns are in another order": {
 		`\plan SELECT DISTINCT count(*) FROM t1 GROUP BY a ORDER BY 1`,

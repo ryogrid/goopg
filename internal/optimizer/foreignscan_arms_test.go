@@ -18,10 +18,12 @@ var seqScanOnly = map[string]struct {
 	n   int
 	why string
 }{
+	"backwardscan.go:SupportsBackwardScan":            {1, "a foreign scan cannot step back"},
 	"cardinality.go:IsSmallDimensionSide":              {1, "reads a size hint that only heap scans get"},
 	"scan_input_rewrite.go:findSeqScanOfColumn":        {1, "looks for a scan to make an index scan of"},
 	"considerparallel.go:addBaseRelPartialPaths":       {1, "no parallel foreign scans"},
 	"considerparallel.go:subPlanParallelSafe":          {1, "unknown nodes are unsafe, as a foreign scan is"},
+	"targetlist_dml.go:nameTarget":                     {1, "a foreign target gets its alias where its change is planned"},
 	"groupingpaths.go:indexOrderedAggInput":            {1, "looks for an index"},
 	"joinsearch.go:appendRelSeqScanCost":               {1, "declines appendrels with other members"},
 	"joinsearch.go:baseSeqScanCostInputs":              {1, "a wrapper costs its paths itself"},
