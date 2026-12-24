@@ -3625,7 +3625,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope
 		// pre-injection width.
 		oldW[n] = len(n.Output())
 		switch s := n.(type) {
-		case *SeqScan, *IndexScan, *BitmapHeapScan, *ForeignScan:
+		case *SeqScan, *IndexScan, *BitmapHeapScan, *ForeignScan, *TidScan:
 			tagScan(n)
 		case *Project:
 			walk(s.Child)
@@ -4251,6 +4251,10 @@ func findCtidLeafSchema(n Node, ctidName string) Schema {
 			return s.schema
 		}
 	case *BitmapHeapScan:
+		if schemaHasCtidCol(s.schema, ctidName) {
+			return s.schema
+		}
+	case *TidScan:
 		if schemaHasCtidCol(s.schema, ctidName) {
 			return s.schema
 		}

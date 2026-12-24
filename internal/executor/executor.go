@@ -568,6 +568,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return newCallOp(p), nil
 	case *optimizer.BitmapIndexScan:
 		return maybeInstrument(p, newBitmapIndexScanOp(p), scope), nil
+	case *optimizer.TidScan:
+		return maybeInstrument(p, &tidScanOp{plan: p}, scope), nil
 	case *optimizer.BitmapHeapScan:
 		// EX1-02b: stamp the threaded bound — BitmapQual recheck refs and
 		// Cond refs folded first, then unioned with the parent walk; either

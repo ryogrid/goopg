@@ -1623,6 +1623,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_seqscan", &ps.EnableSeqScan)
 	readBool("enable_indexscan", &ps.EnableIndexScan)
 	readBool("enable_bitmapscan", &ps.EnableBitmapScan)
+	readBool("enable_tidscan", &ps.EnableTidScan)
 	readBool("enable_sort", &ps.EnableSort)
 	readBool("enable_material", &ps.EnableMaterial)
 	readBool("enable_incremental_sort", &ps.EnableIncrementalSort)
@@ -1763,6 +1764,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableSeqScan),
 		bit(ps.EnableIndexScan),
 		bit(ps.EnableBitmapScan),
+		bit(ps.EnableTidScan),
 		bit(ps.EnableHashAgg),
 		bit(ps.EnablePresortedAggregate),
 		bit(ps.EnableGroupByReordering),

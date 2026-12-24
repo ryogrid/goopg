@@ -98,7 +98,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				return true
 			}
 			length := len(n.List)
-			if length == 0 || length == 1 && n.Quantified && !n.SplicedArray && arrayOfUnknownLength(n.List[0]) {
+			if length == 0 || runtimeArrayOperand(n) {
 				length = defaultArrayLength
 			}
 			if length >= minArraySizeForHashedSAOP && allConstExprs(n.List) {
