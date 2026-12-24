@@ -427,8 +427,11 @@ and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`);
 Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
 is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
 
-Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
-conditions are not sent; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order). So joins with a whole row or a row mark
+and grouping by other columns are sent, too; PostgreSQL keeps an Append with one child and does these here. The rows are the same.
+
+Open: a subquery below an outer join is not pulled up, so its partitions are not seen; UPDATE ... FROM and DELETE ... USING with a partitioned target
+read the other tables whole, from all shards (`planJoinedItems`); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
 `enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
 while `pg_settings` said off. Planning without a session has them off too.

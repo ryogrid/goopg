@@ -191,6 +191,50 @@ SELECT x.* FROM (VALUES (5), (205)) v (n), LATERAL (SELECT * FROM o WHERE o.id =
   s1: SELECT id, cust, note FROM r.o1 WHERE ((id = $1::integer)) [$1 = '5']
   = 5|5|o5
   = 205|2|o205
+# the only partition that is left has its columns in another order
+SELECT * FROM o WHERE id = 101
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 101))
+  = 101|3|o101
+SELECT o, o.tableoid::regclass, i.line FROM o LEFT JOIN i USING (id) WHERE id = 102
+  s2: SELECT id, line FROM r.i2 WHERE ((id = 102))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 102))
+  = (102,4,o102)|o2|1
+  = (102,4,o102)|o2|2
+SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDATE OF o
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 102)) AND ((line = 2))
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = 102)) FOR UPDATE
+  = 102|4|o102|4
+SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'
+  s2: SELECT note, id FROM r.o2 WHERE ((id = 105))
+  s2: SELECT r#1.note, r#1.id, r#2.cust FROM (r.o2 r#1 INNER JOIN r.o2 r#2 ON (((r#2.id = 105)) AND ((r#1.id = 105)) AND ((r#1.note = 'o105'))))
+  = o105|0|o105
+SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1
+  s2: SELECT note, cust FROM r.o2 WHERE ((id > 100)) AND ((id < 120))
+  = 0|3|o119
+  = 1|2|o113
+  = 2|2|o114
+  = 3|3|o115
+  = 4|3|o116
+  = 5|3|o117
+  = 6|3|o118
+UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
+  = 103|5|xo103
+  s2: UPDATE r.o2 SET note = ('x' || note) WHERE ((id = 103)) RETURNING note, id, cust
+DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
+  s2: SELECT id FROM r.o2 WHERE ((id = 104)) FOR UPDATE
+  s2: SELECT id, line, qty FROM r.i2 WHERE ((id = 104))
+  = (104,6,o104)
+  s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
+  s2: DELETE FROM r.o2 WHERE ctid = $1 RETURNING note, id, cust [$1 = '(0,5)']
+  s2: DEALLOCATE pgsql_fdw_prep_1
+SELECT * FROM o WHERE id IN (103, 104)
+  s2: SELECT note, id, cust FROM r.o2 WHERE ((id = ANY ('{103,104}'::integer[])))
+  = 103|5|xo103
+# a condition goes into a subquery that is joined
+SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
+  s1: SELECT id FROM r.i1 WHERE ((id = 7))
+  s1: SELECT id, note FROM r.o1 WHERE ((id = 7))
+  = o7|2
 # a constant reaches the relation of EXISTS
 SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
   s1: SELECT r#1.id FROM r.o1 r#1 WHERE ((r#1.id = 7)) AND EXISTS (SELECT NULL FROM r.i1 r#2 WHERE ((r#2.id = 7)))

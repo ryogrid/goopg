@@ -5579,6 +5579,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					leaves[i] = t
 				}
 			}
+			if len(leaves) == 1 && leaves[0].ForeignServerName != "" {
+				if t := inOrderOf(leaves[0], tbl); t != nil {
+					leaves = []*catalog.Table{t}
+				}
+			}
 			if len(leaves) == 1 && sameColumns(leaves[0].Columns, tbl.Columns) {
 				leaf := leaves[0]
 				alias := rv.Alias
@@ -6249,6 +6254,26 @@ func sameColumns(a, b []catalog.Column) bool {
 		}
 	}
 	return true
+}
+
+// inOrderOf is the foreign table t with its columns in the order of parent. Its
+// rows come from the server column by column, so the scan can return them like
+// that, and the join search sees a foreign table and no projection. nil means
+// that this is not possible or not needed.
+func inOrderOf(t, parent *catalog.Table) *catalog.Table {
+	if sameColumns(t.Columns, parent.Columns) {
+		return nil
+	}
+	out := *t
+	out.Columns = make([]catalog.Column, len(parent.Columns))
+	for i, p := range parent.Columns {
+		at := slices.IndexFunc(t.Columns, func(c catalog.Column) bool { return !c.Dropped && c.Name == p.Name })
+		if at < 0 || p.Dropped || isVirtual(&t.Columns[at]) || isVirtual(&p) {
+			return nil
+		}
+		out.Columns[i] = t.Columns[at]
+	}
+	return &out
 }
 
 // buildInheritanceRemapProject wraps childScan in a Project that emits

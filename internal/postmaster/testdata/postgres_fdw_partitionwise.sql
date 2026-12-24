@@ -40,6 +40,17 @@ SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND
 SELECT id, note FROM o WHERE id = (SELECT max(line) + 149 FROM i3)
 SELECT id, note FROM o WHERE id IN ((SELECT max(line) + 149 FROM i3), 205) ORDER BY id
 SELECT x.* FROM (VALUES (5), (205)) v (n), LATERAL (SELECT * FROM o WHERE o.id = v.n OFFSET 0) x
+# the only partition that is left has its columns in another order
+SELECT * FROM o WHERE id = 101
+SELECT o, o.tableoid::regclass, i.line FROM o LEFT JOIN i USING (id) WHERE id = 102
+SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDATE OF o
+SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'
+SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1
+UPDATE o SET note = 'x' || note WHERE id = 103 RETURNING *
+DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o
+SELECT * FROM o WHERE id IN (103, 104)
+# a condition goes into a subquery that is joined
+SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
 # a constant reaches the relation of EXISTS
 SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
 SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 8

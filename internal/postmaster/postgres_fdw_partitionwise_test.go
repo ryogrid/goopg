@@ -16,8 +16,15 @@ var fdwPartitionwiseDiffers = differs(map[string][]string{
 	"tableoid is not asked of the server, so the join that can make it null stays here": {
 		`CREATE TEMP TABLE w AS SELECT o.tableoid::regclass AS o, i.tableoid::regclass AS i FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.cust = 4`,
 	},
-	"the only partition that is left has its columns in another order, and its condition is not sent": {
-		`\plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.id = 101 AND i.line = 1`,
+	"a tree of which one foreign partition is left is that foreign table here, so the server does more": {
+		`SELECT o, o.tableoid::regclass, i.line FROM o LEFT JOIN i USING (id) WHERE id = 102`,
+		`SELECT o.*, i.qty FROM o JOIN i USING (id) WHERE id = 102 AND line = 2 FOR UPDATE OF o`,
+		`SELECT a.note, b.cust, c.note FROM o a JOIN o b USING (id) LEFT JOIN o c USING (id) WHERE id = 105 AND a.note = 'o105'`,
+		`SELECT cust, count(*), max(note) FROM o WHERE id > 100 AND id < 120 GROUP BY cust ORDER BY 1`,
+		`SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7`,
+	},
+	"the tables of USING are read whole": {
+		`DELETE FROM o USING i WHERE o.id = 104 AND i.id = o.id RETURNING o`,
 	},
 	"both partitions of i are read before o": {
 		`SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o`,
