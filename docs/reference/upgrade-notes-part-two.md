@@ -640,7 +640,7 @@ afterwards; compare with another source if the numbers matter:
   up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
   Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
 
-Three more gave wrong rows whenever a statement had a certain form:
+Four more gave wrong rows whenever a statement had a certain form:
 
 - `WITH t AS (...)` in a statement that also uses a view over a table `t`: the view read
   the `WITH` query, not the table. An `UPDATE` or `DELETE` of the view changed the wrong
@@ -651,6 +651,10 @@ Three more gave wrong rows whenever a statement had a certain form:
 - `INSERT INTO t AS x (b, a) ...`, with an alias and a list of columns: the list was
   ignored, and the values went into the first columns of the table in their order. With
   `ON CONFLICT` the wrong row could be updated, or a new one inserted.
+- Two conditions `x IN (SELECT ...)`, `NOT IN`, `= ANY` or `op ALL` in one statement whose
+  subqueries read the row of the outer query, in `SET`, `RETURNING`, `MERGE` or
+  `ON CONFLICT DO UPDATE ... WHERE`: the second could get the answer of the first. `MERGE`
+  could change or delete the wrong rows.
 
 Look for such statements in applications and views, and check what they have written.
 
