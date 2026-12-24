@@ -114,11 +114,20 @@ func EncodeKeyExprs(exprs []parser.Expr, rel *RelationInfo, colnames []string) (
 		return "", false
 	}
 	for i, e := range exprs {
-		if catalog.FormatExprForAttrdef(back[i]) != catalog.FormatExprForAttrdef(e) {
+		if !sameExpr(back[i], e) {
 			return "", false
 		}
 	}
 	return out, true
+}
+
+// sameExpr ignores the schema of built-in functions, which expressions of older
+// versions of goopg do not name.
+func sameExpr(a, b parser.Expr) bool {
+	text := func(e parser.Expr) string {
+		return strings.ReplaceAll(catalog.FormatExprForAttrdef(e), "pg_catalog.", "")
+	}
+	return text(a) == text(b)
 }
 
 // DecodeKeyExprs reads a list of expressions such as pg_partitioned_table.partexprs.

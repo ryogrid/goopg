@@ -25,7 +25,7 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return true, nil
 	}
-	pred, err := optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(ctx), idx, tbl)
+	pred, err := optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
 	if err != nil || pred == nil {
 		return true, nil
 	}
