@@ -20648,6 +20648,52 @@ func (c *InMemory) ListUserOperatorClasses() []*UserOperatorClass {
 	return out
 }
 
+// AlterUserOperatorFamily changes the name, schema and owner of a family; the
+// empty ones stay. It returns nil if the new name is taken.
+func (c *InMemory) AlterUserOperatorFamily(f *UserOperatorFamily, name, schema string, owner uint32) *UserOperatorFamily {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return alterOpObject(c.userOperatorFamilies, f, func(n *UserOperatorFamily) string {
+		n.Name, n.NamespaceOID, n.Owner = cmp.Or(name, n.Name), c.movedNamespaceLocked(n.NamespaceOIDOrDefault(), schema, n.DBOid), cmp.Or(owner, n.Owner)
+		return userOpFamilyKey(n.DBOid, c.schemaNameForOIDLocked(n.NamespaceOID), n.Name, n.Method)
+	})
+}
+
+// AlterUserOperatorClass is AlterUserOperatorFamily for a class.
+func (c *InMemory) AlterUserOperatorClass(oc *UserOperatorClass, name, schema string, owner uint32) *UserOperatorClass {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := alterOpObject(c.userOperatorClasses, oc, func(n *UserOperatorClass) string {
+		n.Name, n.NamespaceOID, n.Owner = cmp.Or(name, n.Name), c.movedNamespaceLocked(n.NamespaceOIDOrDefault(), schema, n.DBOid), cmp.Or(owner, n.Owner)
+		return userOpClassKey(n.DBOid, c.schemaNameForOIDLocked(n.NamespaceOID), n.Name, n.Method)
+	})
+	if n != nil {
+		delete(c.opClassSchemas, oc.Name)
+		c.opClassSchemas[n.Name] = c.schemaNameForOIDLocked(n.NamespaceOID)
+	}
+	return n
+}
+
+// alterOpObject puts a changed copy of obj into m, under the key that change
+// returns.
+func alterOpObject[T any](m map[string]*T, obj *T, change func(*T) string) *T {
+	n := *obj
+	key := change(&n)
+	if other := m[key]; other != nil && other != obj {
+		return nil
+	}
+	maps.DeleteFunc(m, func(_ string, o *T) bool { return o == obj })
+	m[key] = &n
+	return &n
+}
+
+func (c *InMemory) movedNamespaceLocked(old uint32, schema string, dbOid uint32) uint32 {
+	if schema == "" {
+		return old
+	}
+	return cmp.Or(c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{dbOid})}), old)
+}
+
 // AmOpMember models one pg_amop row (an OPERATOR entry attributed to an
 // operator class via CREATE OPERATOR CLASS's own AS list). Matches PG's
 // pg_amop (pg_amop.h). AmopPurpose is derived from SortFamilyOID (AMOP_ORDER
