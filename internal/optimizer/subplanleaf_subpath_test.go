@@ -69,7 +69,7 @@ func TestInlinedCTELeafPricesCostSubqueryscanOnce(t *testing.T) {
 	agg.setPlanCost(PlanCost{StartupCost: 100, TotalCost: 200, PlanRows: 22})
 	having := &BinaryOp{Op: parser.OpGt, Left: &ColumnRef{Index: 0}, Right: &ColumnRef{Index: 1}}
 	body := &Project{Child: &Filter{Child: agg, Predicate: having}}
-	ce := &plannedCTE{inlineEligible: true, selectOwned: true, refs: 1}
+	ce := &plannedCTE{inlineEligible: true, refs: 1}
 	leaf := &CTEScan{Child: body, cte: ce}
 	if !leaf.Inlined() {
 		t.Fatal("fixture: the CTE reference should be inlinable")
@@ -80,7 +80,7 @@ func TestInlinedCTELeafPricesCostSubqueryscanOnce(t *testing.T) {
 		t.Fatalf("inlined CTE leaf: got %.6f..%.6f, want 100..%.6f", got.Startup, got.Total, want)
 	}
 	// A kept (shared) CTE is cost_ctescan's, not cost_subqueryscan's: no peel.
-	kept := &CTEScan{Child: body, cte: &plannedCTE{inlineEligible: true, selectOwned: true, refs: 2}}
+	kept := &CTEScan{Child: body, cte: &plannedCTE{inlineEligible: true, refs: 2}}
 	if kept.Inlined() {
 		t.Fatal("fixture: a twice-referenced CTE should not be inlined")
 	}

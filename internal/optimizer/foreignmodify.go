@@ -413,7 +413,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	}
 	b.view = t.View != nil
 	b.blockOriginalName = ch.explicit
-	t.RTIndex = int(b.rtid)
+	t.RTIndex = 1 // of its statement; the rtid counts the queries in WITH too
 	t.Width = len(ctx.schema)
 	reads := ch.readsTarget()
 	t.ReadsView = reads

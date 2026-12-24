@@ -107,3 +107,13 @@ explain (verbose, costs off) with c as (update fa set b = 7 where vol(a) > 2 ret
 explain (verbose, costs off) with c as (insert into loc select a, 'q' from fb returning *) select fa.b, c.a from fa, c where c.a = fa.a;
 explain (verbose, costs off) with c as (update loc set x = 'q' returning a) insert into fb select a, 5 from c;
 explain (verbose, costs off) with c as (delete from loc where a = 1) select count(*) from fa;
+-- a WITH query that is read once is joined on the server with the table to change
+explain (verbose, costs off) with c as (select a from fc where b > 1) update fa set b = 7 from c where fa.a = c.a;
+explain (verbose, costs off) with c as (select a, b from fc where b > 1) delete from fa using c, fb where fa.a = c.a and fb.a = c.a returning fa.*, c.b;
+begin;
+select count(*), count(*) filter (where b = -7) from fa;
+with c as (select a from fc where a < 9) update fa set b = -7 from c where fa.a = c.a;
+select count(*), count(*) filter (where b = -7) from fa;
+with c as (select a from fc where a < 6) delete from fa using c where fa.a = c.a;
+select count(*), count(*) filter (where b = -7) from fa;
+rollback;
