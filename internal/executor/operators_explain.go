@@ -3125,6 +3125,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				}
 				full, ok := appendRelMergeKeyParts(p, reg, qualify)
 				if !ok {
+					// An expression over the rows of a table's members is one over the
+					// table.
+					if reg != nil {
+						reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
+						defer func() { reg.rowMerge = false }()
+					}
 					full, _ = sortKeyParts(keyNode, keys, reg, qualify)
 				}
 				*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
@@ -4895,6 +4901,8 @@ type subPlanReg struct {
 	// row its columns index.
 	movedFilter optimizer.Expr
 	movedRow    optimizer.Node
+	// rowMerge: the keys are those of a Merge Append of a table's members.
+	rowMerge bool
 	// inChase is set while an expression a chase returned is rendered: its
 	// columns belong to the node the chase landed on and are never chased
 	// again from the line's own row.

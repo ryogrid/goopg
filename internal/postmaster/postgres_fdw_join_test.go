@@ -34,7 +34,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT s.w, x.id FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id AND s.a > 0 WHERE s.c IS NULL OR s.c < 'c1'`,
 	},
 	"only one side of an equality above the join is fetched": {
-		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5`,
 		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5`,
 	},
 	"another plan": {

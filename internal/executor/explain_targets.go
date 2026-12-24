@@ -73,7 +73,7 @@ func (reg *subPlanReg) keyEntryText(key optimizer.Expr, input optimizer.Node, qu
 
 // computedKeyText is a key that goopg's Sort computes and PostgreSQL's input.
 func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
-	if reg.names() == nil || isConstExpr(key) {
+	if reg.names() == nil || reg.rowMerge || isConstExpr(key) {
 		return "", false
 	}
 	known := true

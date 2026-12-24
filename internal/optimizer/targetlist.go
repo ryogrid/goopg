@@ -660,6 +660,15 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		if !isMemberAppend(x) {
 			return EntryOf(x.Left, i)
 		}
+		if GroupsMembers(x) {
+			// The Append of the partial results of a partition's partitions prints
+			// the names of the first one, that of the query's table its own.
+			e, ok := EntryOf(x.Left, i)
+			if p := appendParents(x); ok && !x.SubpartitionMerge && len(p) == 1 && p[0].RTID != 0 && e.Column.Column != "" {
+				e.Column = RelOutput{RTID: p[0].RTID, Column: e.Column.Column}
+			}
+			return e, ok
+		}
 		if n.Output()[i].Resjunk {
 			return none, false
 		}
@@ -1638,16 +1647,33 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	return out
 }
 
+// GroupsMembers reports an Append of the groups of the members, not of their rows.
+func GroupsMembers(x *SetOp) bool {
+	left := x
+	for {
+		l, ok := left.Left.(*SetOp)
+		if !ok || !isMemberAppend(x) {
+			break
+		}
+		left = l
+	}
+	_, ok := projector(left.Left).(*Aggregate)
+	return ok && isMemberAppend(x)
+}
+
 func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []OutputEntry {
 	if !x.All || x.Op != parser.SetOpUnion {
 		w.root(x.Left, false)
 		w.root(x.Right, false)
 		return w.all(x)
 	}
-	member := isMemberAppend(x)
+	member, columns := isMemberAppend(x), w.all(x)
 	mine := func(e OutputEntry) bool {
 		if e.Home == Node(x) {
 			return e.Expr != nil
+		}
+		if GroupsMembers(x) {
+			return hasEntry(columns, e)
 		}
 		if !member {
 			return returns(x, e)
@@ -1665,7 +1691,6 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		out = w.ordered(need, nil, mine)
 	}
 	out = w.sortKeys(out, x.MergeKeys, x)
-	columns := w.all(x)
 	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
 	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	for _, m := range AppendMembers(x) {
