@@ -237,6 +237,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-82 (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
 - [ ] P14-83 `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
 - [ ] P14-84 (later) EXCLUDE constraints with operators other than btree `=` and box `&&` are accepted and never checked, nor are those of a directory made by PostgreSQL; half a fix, with P14-22c, P14-22d and P14-5, on branch p22c
+- [ ] P14-85 A bitmap heap scan compares enums by their text, does not fetch out-of-line values and leaves out rows that it cannot decode; ON UPDATE CASCADE compares TOAST pointers and changes rows of other keys
 - [ ] P14-66 TOAST values of deleted and updated rows are never removed
 - [ ] P14-67 Autovacuum works in the database postgres only and does not clean index entries
 - [ ] P14-68 UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
