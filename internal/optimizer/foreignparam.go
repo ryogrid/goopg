@@ -259,11 +259,17 @@ func (s *searchCtx) pathkeysFor(relids RelSet) []PathKey {
 	if s.clauses == nil {
 		return s.fdwPathkeys
 	}
+	// An outer join does not make the two sides of its condition equal.
+	equal := func(ri *restrictInfo) bool {
+		return ri != nil && ri.isEquijoin && ri.ecID != noEquivClass && !slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool {
+			return sj.Jointype != parser.JoinSemi && relsOverlap(ri.relids, sj.SynRighthand) && !relsSubset(ri.relids, sj.SynRighthand)
+		})
+	}
 	out := slices.Clone(s.fdwPathkeys)
 	for i := range out {
 		class := noEquivClass
 		for _, ri := range s.clauses.all {
-			if ri != nil && ri.isEquijoin && ri.ecID != noEquivClass {
+			if equal(ri) {
 				if l := exprEqual(ri.leftKey, out[i].Expr); l || exprEqual(ri.rightKey, out[i].Expr) {
 					if relsSubset(ri.leftRelids, relids) && l || relsSubset(ri.rightRelids, relids) && !l {
 						class = noEquivClass // the key itself
@@ -277,7 +283,7 @@ func (s *searchCtx) pathkeysFor(relids RelSet) []PathKey {
 			continue
 		}
 		for _, ri := range s.clauses.all {
-			if ri == nil || !ri.isEquijoin || ri.ecID != class {
+			if !equal(ri) || ri.ecID != class {
 				continue
 			}
 			if relsSubset(ri.leftRelids, relids) {
