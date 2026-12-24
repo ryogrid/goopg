@@ -1,0 +1,116 @@
+-- RENAME CONSTRAINT renames the inherited constraints too.
+\set VERBOSITY verbose
+create view cons as select conrelid::regclass as rel, conname, contype, conislocal as local, coninhcount as inh, connoinherit as no from pg_constraint where conrelid::regclass::text ~ '^(p|k|g|q|o)$' order by 1, 2;
+CREATE VIEW
+create table p (a int, b int not null, constraint ck check (b > 0), constraint cn check (a > 0) no inherit);
+CREATE TABLE
+create table k () inherits (p);
+CREATE TABLE
+create table g () inherits (k);
+CREATE TABLE
+alter table p rename constraint ck to ck2;
+ALTER TABLE
+alter table p rename constraint p_b_not_null to bnn;
+ALTER TABLE
+alter table p rename constraint cn to cn2;
+ALTER TABLE
+table cons;
+ rel | conname | contype | local | inh | no 
+-----+---------+---------+-------+-----+----
+ p   | bnn     | n       | t     |   0 | f
+ p   | ck2     | c       | t     |   0 | f
+ p   | cn2     | c       | t     |   0 | t
+ k   | bnn     | n       | f     |   1 | f
+ k   | ck2     | c       | f     |   1 | f
+ g   | bnn     | n       | f     |   1 | f
+ g   | ck2     | c       | f     |   1 | f
+(7 rows)
+
+alter table only p rename constraint ck2 to ck3;
+ERROR:  42P16: inherited constraint "ck2" must be renamed in child tables too
+alter table only p rename constraint cn2 to cn3;
+ALTER TABLE
+alter table k rename constraint ck2 to ck3;
+ERROR:  42P16: cannot rename inherited constraint "ck2"
+alter table k rename constraint bnn to ck3;
+ERROR:  42P16: cannot rename inherited constraint "bnn"
+alter table g rename constraint ck2 to ck3;
+ERROR:  42P16: cannot rename inherited constraint "ck2"
+alter table p rename constraint ck2 to bnn;
+ERROR:  42710: constraint "bnn" for relation "k" already exists
+alter table g add constraint taken check (a < 100);
+ALTER TABLE
+alter table p rename constraint ck2 to taken;
+ERROR:  42710: constraint "taken" for relation "g" already exists
+alter table p rename constraint nosuch to x;
+ERROR:  42704: constraint "nosuch" for table "p" does not exist
+begin;
+BEGIN
+alter table p rename constraint ck2 to gone;
+ALTER TABLE
+rollback;
+ROLLBACK
+table cons;
+ rel | conname | contype | local | inh | no 
+-----+---------+---------+-------+-----+----
+ p   | bnn     | n       | t     |   0 | f
+ p   | ck2     | c       | t     |   0 | f
+ p   | cn3     | c       | t     |   0 | t
+ k   | bnn     | n       | f     |   1 | f
+ k   | ck2     | c       | f     |   1 | f
+ g   | bnn     | n       | f     |   1 | f
+ g   | ck2     | c       | f     |   1 | f
+ g   | taken   | c       | t     |   0 | f
+(8 rows)
+
+insert into g values (1, -1);
+ERROR:  23514: new row for relation "g" violates check constraint "ck2"
+DETAIL:  Failing row contains (1, -1).
+SCHEMA NAME:  public
+TABLE NAME:  g
+CONSTRAINT NAME:  ck2
+alter table k no inherit p;
+ALTER TABLE
+alter table k inherit p;
+ALTER TABLE
+table cons;
+ rel | conname | contype | local | inh | no 
+-----+---------+---------+-------+-----+----
+ p   | bnn     | n       | t     |   0 | f
+ p   | ck2     | c       | t     |   0 | f
+ p   | cn3     | c       | t     |   0 | t
+ k   | bnn     | n       | t     |   1 | f
+ k   | ck2     | c       | t     |   1 | f
+ g   | bnn     | n       | f     |   1 | f
+ g   | ck2     | c       | f     |   1 | f
+ g   | taken   | c       | t     |   0 | f
+(8 rows)
+
+create table o (b int not null, constraint ck2 check (b > 0));
+CREATE TABLE
+alter table g inherit o;
+ALTER TABLE
+alter table p rename constraint ck2 to ck4;
+ERROR:  42P16: cannot rename inherited constraint "ck2"
+alter table o rename constraint ck2 to ck4;
+ERROR:  42P16: cannot rename inherited constraint "ck2"
+create table q (a int, constraint qc check (a > 0)) partition by range (a);
+CREATE TABLE
+create table q1 partition of q for values from (0) to (10) partition by range (a);
+CREATE TABLE
+create table q2 partition of q1 for values from (0) to (5);
+CREATE TABLE
+alter table q rename constraint qc to qd;
+ALTER TABLE
+select conrelid::regclass, conname from pg_constraint where conname in ('qc', 'qd') order by 1;
+ conrelid | conname 
+----------+---------
+ q        | qd
+ q1       | qd
+ q2       | qd
+(3 rows)
+
+alter table q detach partition q1;
+ALTER TABLE
+alter table q attach partition q1 for values from (0) to (10);
+ALTER TABLE
