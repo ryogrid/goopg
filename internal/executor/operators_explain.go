@@ -9466,11 +9466,13 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 	if len(p.PartitionwiseParents) == 1 {
 		rtid = p.PartitionwiseParents[0].RTID
 	}
-	if rtid == 0 || p.SubpartitionMerge {
+	joined := len(p.PartitionwiseParents) > 1
+	if rtid == 0 && !joined || p.SubpartitionMerge {
 		return nil, false
 	}
 	name := ""
-	if nm := reg.names(); nm != nil {
+	nm := reg.names()
+	if nm != nil {
 		name = nm.bySource[rtid]
 	}
 	full := make([]string, 0, len(p.MergeKeys))
@@ -9478,6 +9480,14 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 		col, ok := k.Expr.(*optimizer.ColumnRef)
 		if !ok {
 			return nil, false
+		}
+		if joined { // each column is one of a parent
+			s := nm.resolvedColumn(p, col.Index, false)
+			if s == "" {
+				return nil, false
+			}
+			full = append(full, s+sortOrderSuffix(k))
+			continue
 		}
 		s := col.Name
 		if qualify && name != "" {

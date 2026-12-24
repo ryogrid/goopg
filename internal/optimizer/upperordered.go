@@ -254,7 +254,9 @@ func addOrderedPaths(ordered *RelOptInfo, input *Path, statsNode Node, sortPathk
 			cs.Rows = cand.Rows
 			cs.Cost = cand.Cost
 			cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
-			cs.Pathkeys = ordered.SearchCandidateKeys[i]
+			// The keys PG compares are those of the query: one of the path
+			// may name another member of the same equivalence class.
+			cs.Pathkeys = append(append([]PathKey(nil), sortPathkeys...), ordered.SearchCandidateKeys[i][len(sortPathkeys):]...)
 			addPath(ordered, cs, upperOrderedCandidateProducer)
 		}
 	}
