@@ -388,7 +388,11 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 // aggregateText is get_agg_expr.
 func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func(optimizer.Expr, optimizer.Node) string) string {
 	var args []string
-	for _, a := range append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...) {
+	given := []optimizer.Expr{call.Arg, call.Arg2}
+	if call.WithinGroup && call.UserAgg == nil {
+		given = given[:1] // Arg2 is the first of ExtraArgs
+	}
+	for _, a := range append(given, call.ExtraArgs...) {
 		if a != nil {
 			args = append(args, expr(a, over))
 		}

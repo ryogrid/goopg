@@ -747,6 +747,14 @@ func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) 
 
 func explainRelBaseName(n optimizer.Node) (string, bool) {
 	switch p := n.(type) {
+	case *optimizer.Values:
+		if !p.IsCatalogScan() {
+			return "", false
+		}
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.VirtualSource.Name, true
 	case *optimizer.Insert:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Update:
@@ -873,6 +881,10 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
 		rtid = p.RTID
+	case *optimizer.Values:
+		if p.IsCatalogScan() {
+			rtid = p.RTID
+		}
 	case *optimizer.Insert:
 		rtid = p.RTID
 	case *optimizer.ForeignScan:

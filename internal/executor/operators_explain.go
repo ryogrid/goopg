@@ -3706,7 +3706,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// (`select 1 where false` → `One-Time Filter: false`). A multi-row
 		// Values Scan prints its scan qual as `Filter:`.
 		if attachedFilter != nil {
-			if len(p.Rows) <= 1 {
+			if len(p.Rows) <= 1 && !p.IsCatalogScan() {
 				otf := formatExprQual(attachedFilter, reg, qualify)
 				if !isLiteralOneTimeFilterConst(attachedFilter) {
 					otf = wrapParen(otf)
@@ -9039,6 +9039,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// with several rows; a single row is a plain targetlist), and a
 		// multi-row VALUES as `Values Scan on "*VALUES*"`, the RTE's name
 		// as set_rtable_names numbers it (`"*VALUES*_1"` for the next).
+		if p.IsCatalogScan() {
+			return catalogScanLabel(p, verbose, nm)
+		}
 		if len(p.Rows) <= 1 {
 			return "Result"
 		}
@@ -9905,6 +9908,18 @@ func seqScanLabel(p *optimizer.SeqScan) string {
 		return "Tid Scan"
 	}
 	return "Seq Scan"
+}
+
+// catalogScanLabel is the label of a scan of a catalog that goopg makes.
+func catalogScanLabel(p *optimizer.Values, verbose bool, nm *explainNames) string {
+	rel := explainRelName(p.VirtualSource, verbose)
+	if name := nm.disambiguatedName(p); name != "" {
+		return "Seq Scan on " + scanTargetRef(rel, name)
+	}
+	if p.Alias != "" && p.Alias != p.VirtualSource.Name {
+		return "Seq Scan on " + rel + " " + explainIdent(p.Alias)
+	}
+	return "Seq Scan on " + rel
 }
 
 // formatTableSample renders the `Sampling:` line's payload —

@@ -239,9 +239,12 @@ func dropsExistsTargets(n Node) bool {
 		case *Filter:
 			n = x.Child
 		case *Limit:
+			if x.Offset != nil {
+				return false
+			}
 			n = x.Child
 		case *Values:
-			return len(x.Rows) == 1
+			return x.VirtualSource != nil || len(x.Rows) == 1
 		case *Aggregate, *WindowAgg, *SetOp, *ProjectSet, *RecursiveUnion, *LockRows:
 			return false
 		default:

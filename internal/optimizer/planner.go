@@ -5660,7 +5660,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		return node, vb, nil
 	}
 	if tbl.Virtual {
-		node := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
+		values := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
+		values.Alias, values.RTID = rv.Alias, rtid
+		var node Node = values
 		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
 		}
@@ -6576,7 +6578,7 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 	return &StringConst{pos: pos, Value: value}
 }
 
-func buildVirtualValues(pos int, tbl *catalog.Table, schema Schema) Node {
+func buildVirtualValues(pos int, tbl *catalog.Table, schema Schema) *Values {
 	n := 0
 	if tbl.VirtualRows != nil {
 		n = len(tbl.VirtualRows())
