@@ -213,6 +213,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		return func() {}
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	restoreScope := hideStatementScope(cat)
 	restoreUsage, restoreWatch := ignoreSchemaUsage(cat), pauseWatch(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
@@ -220,7 +221,25 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier; restoreUsage(); restoreWatch() }
+	return func() {
+		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
+		restoreScope()
+		restoreUsage()
+		restoreWatch()
+	}
+}
+
+// hideStatementScope hides the CTEs and columns of the statement until the
+// returned function is called. The query of a view was parsed alone, and a name
+// in it never means one of the statement that uses the view.
+func hideStatementScope(cat catalog.Catalog) func() {
+	st := planStateOf(cat)
+	if st == nil {
+		return func() {}
+	}
+	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
+	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
+	return func() { st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a

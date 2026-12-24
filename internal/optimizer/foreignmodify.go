@@ -374,6 +374,8 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
 		t.OldRow = len(ch.assigned()) + 1
 	}
+	sublinks := false
+	walkForeignExpr(ch.viewQual, func(x Expr) { sublinks = sublinks || len(ExprSubplans(x)) > 0 })
 	for _, scan := range foreignLeavesOf(from) {
 		if scan.RTIndex != t.RTIndex {
 			// A row mark carries the whole row (ROW_MARK_COPY).
@@ -389,7 +391,8 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
-		if t.OldRow >= 0 || len(ch.viewCols) > 0 {
+		// What a sublink of the view's condition reads is not in the statement.
+		if t.OldRow >= 0 || len(ch.viewCols) > 0 || sublinks {
 			scan.need = &foreignNeed{all: true, wholeRow: true}
 			continue
 		}
