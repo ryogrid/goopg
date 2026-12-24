@@ -285,10 +285,15 @@ func checkArrayOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Exp
 	if err := checkRecordOperand(cat, op, l, r); err != nil {
 		return err
 	}
-	if !hasArrayType(l) && !hasArrayType(r) {
+	// The analyzer does not know the types of the parameters.
+	if !hasArrayType(l) && !hasArrayType(r) && !isTypedParam(l) && !isTypedParam(r) {
 		return nil
 	}
-	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op.String()}, l, r)
+	name, ok := parsefunc.BinaryOpNames[op] // LIKE is ~~
+	if !ok {
+		return nil
+	}
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: name}, l, r)
 }
 
 func hasArrayType(e Expr) bool {
@@ -350,6 +355,16 @@ func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l,
 		return err
 	}
 	return nil
+}
+
+func isArrayType(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+
+// isTypedParam says that e is a parameter whose type is known. That of a polymorphic
+// argument is known only to the call of the function.
+func isTypedParam(e Expr) bool {
+	p, ok := e.(*ParamRef)
+	return ok && p.Type.Name != "" && !strings.EqualFold(p.Type.Name, UnknownTypeName) &&
+		!parsefunc.IsPolymorphic(builtinTypes().TypeOID(p.Type))
 }
 
 func noteUserOperator(cat catalog.Catalog, pos int, oid uint32) {

@@ -275,7 +275,7 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 		if _, isParam := elem.(*ParamRef); isParam {
 			return varEqNonConstSelectivity(stats, tuples)
 		}
-		return eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
+		return eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))
 	}
 	if e.NotEqualAny {
 		// OR of `<>`: one minus the equality mass per element.
@@ -441,7 +441,7 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 		return defaultEqSelectivity
 	}
 	stats := columnStatsForChild(col.Index, child)
-	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), col.Type.Name)
+	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), statTypeName(col.Type))
 }
 
 // bothOfOneRelation reports an equality with columns of one relation on both
@@ -498,6 +498,9 @@ func isBpcharTypeName(typeName string) bool {
 // byte compare missed the MCV — TPC-DS Q43's `s_gmt_offset = -5` estimated
 // 1 row of store instead of PG's 12, and the join order followed.
 func statLiteralEqual(stamped, literal, typeName string) bool {
+	if strings.HasSuffix(typeName, "[]") {
+		return stamped == literal || arrayStatCmp(stamped, literal, typeName) == 0
+	}
 	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
 		return a == b
 	}
@@ -643,7 +646,7 @@ func rangeOpSelectivityStats(op parser.OpCode, col *ColumnRef, val Expr, stats *
 	if !ok {
 		return 0, false
 	}
-	return scalarIneqSelStats(op, stats, literal, col.Type.Name, tuples, probe)
+	return scalarIneqSelStats(op, stats, literal, statTypeName(col.Type), tuples, probe)
 }
 
 // scalarIneqSelStats is rangeOpSelectivityStats' arithmetic over a bound
@@ -939,6 +942,9 @@ func rangeOpMatches(op parser.OpCode, cmp int) bool {
 // path (same function); anything else falls back to byte-wise
 // compare.
 func histCmp(a, b, typeName string) int {
+	if strings.HasSuffix(typeName, "[]") {
+		return arrayStatCmp(a, b, typeName)
+	}
 	if ia, ib, ok := smallIntegers(a, b, typeName); ok {
 		return cmp.Compare(ia, ib)
 	}
@@ -1275,12 +1281,12 @@ func convertStringBucketScales(lit, lo, hi string) (litN, loN, hiN float64) {
 // is false when the predicate isn't shaped that way.
 func normalizeColumnConst(l, r Expr) (*ColumnRef, Expr, bool) {
 	if cr, ok := l.(*ColumnRef); ok {
-		if lit := typedLiteralText(r); lit != nil {
+		if lit := literalOperand(r); lit != nil {
 			return cr, lit, true
 		}
 	}
 	if cr, ok := r.(*ColumnRef); ok {
-		if lit := typedLiteralText(l); lit != nil {
+		if lit := literalOperand(l); lit != nil {
 			return cr, lit, true
 		}
 	}
@@ -1413,17 +1419,29 @@ func moneyCastLiteral(e Expr) (*StringConst, bool) {
 	return &out, true
 }
 
+// literalOperand is e as the statistics are compared with it, if e is a literal of
+// a type: its text, or the cast itself of an array.
+func literalOperand(e Expr) Expr {
+	if _, isArray := arrayCastLiteral(e); isArray {
+		return e
+	}
+	if lit := typedLiteralText(e); lit != nil {
+		return lit
+	}
+	return nil
+}
+
 // normalizeColumnConstRange is the same shape recogniser as
 // normalizeColumnConst, but it also reports whether the column
 // was on the right (so callers can flip the operator).
 func normalizeColumnConstRange(l, r Expr) (*ColumnRef, Expr, bool, bool) {
 	if cr, ok := l.(*ColumnRef); ok {
-		if lit := typedLiteralText(r); lit != nil {
+		if lit := literalOperand(r); lit != nil {
 			return cr, lit, false, true
 		}
 	}
 	if cr, ok := r.(*ColumnRef); ok {
-		if lit := typedLiteralText(l); lit != nil {
+		if lit := literalOperand(l); lit != nil {
 			return cr, lit, true, true
 		}
 	}
@@ -1512,6 +1530,10 @@ func formatExprConstant(e Expr) (string, bool) {
 		// with what ANALYZE stamps via Datum.Format for those
 		// kinds — both render through Go's time formatting.
 		return x.Value, true
+	case *CastExpr:
+		if s, ok := arrayCastLiteral(x); ok {
+			return s.Value, true
+		}
 	}
 	return "", false
 }
@@ -1722,7 +1744,7 @@ func eqOpSelectivityWithSource(left, right Expr, child Node) selectivityEstimate
 	if stats == nil {
 		return selectivityEstimate{value: defaultEqSelectivity, reliable: false}
 	}
-	return selectivityEstimate{value: eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), col.Type.Name), reliable: true}
+	return selectivityEstimate{value: eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), statTypeName(col.Type)), reliable: true}
 }
 
 // rangeOpSelectivityWithSource is the reliability-tracking twin
