@@ -67,6 +67,22 @@ REINDEX TABLE orders;      -- one table
 REINDEX DATABASE mydb;     -- everything, while connected to mydb
 ```
 
+## Unique indexes over calls of your own functions
+
+Older versions let duplicates into a unique index over an expression that calls
+a function made with `CREATE FUNCTION`, such as `CREATE UNIQUE INDEX ON t
+(norm(name))`: only `CREATE INDEX` itself and `ON CONFLICT` with that index as
+its target looked for them. An `INSERT` or `UPDATE` did not. This version checks
+every row. It does not look for old duplicates. This finds the indexes:
+
+```sql
+SELECT i.indrelid::regclass, i.indexrelid::regclass, pg_get_indexdef(i.indexrelid)
+FROM pg_index i WHERE i.indisunique AND i.indexrelid >= 16384 AND i.indkey::text ~ '\m0\M';
+```
+
+`REINDEX INDEX` of such an index fails with `could not create unique index` and
+names the key if there is a duplicate. Remove the duplicates, then repeat it.
+
 ## CHECK constraints
 
 Older versions let rows in that break a `CHECK` constraint, and wrote some

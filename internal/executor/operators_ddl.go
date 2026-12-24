@@ -15272,6 +15272,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	// outlives the Reset boundary.
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
+	hasExpr := indexHasExprKey(idx)
+	describe := func(row Row, nullText string) string {
+		if hasExpr {
+			return expressionBuildKeyDescription(o.ctx, idx, row, nullText)
+		}
+		return btreeBuildKeyDescription(idx, cols, row, nullText != "")
+	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -15391,7 +15398,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 						// M0134-0002 C3 slice 2.
 						return nil, (&ExecError{Code: "23505", Pos: 0,
 							Message: fmt.Sprintf("could not create unique index %q", indexName),
-							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}).aboutConstraint(tbl, indexName)
+							Detail:  describe(row, "null") + " is duplicated."}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -15417,7 +15424,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// allocation. M0134-0002 C3 slice 2; M0134-0005af widened the
 				// gate from `unique` to `checkDup` so an ALTER TABLE … ADD
 				// EXCLUDE build (non-unique, checkDup=true) also captures it.
-				entry.KeyDesc = btreeBuildKeyDescription(idx, cols, row, false)
+				// An expression is evaluated again only for the row at fault.
+				if !hasExpr {
+					entry.KeyDesc = describe(row, "")
+				}
 			}
 			entries = append(entries, entry)
 		}
@@ -15448,6 +15458,15 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		// tuplesortvariants.c:1686-1693). No errposition — Pos stays 0.
 		// M0134-0002 C3 slice 2.
 		if di := sortBuildEntriesFindDuplicate(o.ctx.pgIndexKeyDesc(idx), entries); di >= 0 {
+			if hasExpr {
+				for _, i := range []int{di - 1, di} {
+					row, err := fetchHeapRow(o.ctx, tbl, entries[i].Ptr)
+					if err != nil {
+						return nil, err
+					}
+					entries[i].KeyDesc = describe(row, "")
+				}
+			}
 			if idx.IsExclusion {
 				// PG's exclusion-constraint build-time DETAIL needs BOTH
 				// sides of the conflict (execIndexing.c:908-916:
