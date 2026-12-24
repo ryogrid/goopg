@@ -72,6 +72,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -140,6 +141,8 @@ type joinlistProblem struct {
 	// `buildInitialRels` can store it on the search context. nil for
 	// inner-join-only FROM clauses. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// leafRanks is the place of each leaf in PostgreSQL's joinlist, nil for the same.
+	leafRanks []int
 
 	// tupleFraction is the query's `root->tuple_fraction`, applied to the
 	// TOP-level problem only (see makeRelFromJoinlist).
@@ -648,6 +651,12 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s, err := buildInitialRels(bindings, scans, infos, cp, tupleFraction, sjis)
 	if err != nil {
 		return joinlistRel{}, err
+	}
+	if prob.leafRanks != nil {
+		s.itemRank = make([]int, len(items))
+		for i, it := range items {
+			s.itemRank[i] = slices.Min(prob.leafRanks[it.lo:it.hi])
+		}
 	}
 	for i, it := range items {
 		// The joins above can still be offered to the wrapper of this one.

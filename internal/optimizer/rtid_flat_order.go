@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 
@@ -32,8 +33,9 @@ import (
 // Before stripTrivialSubqueryScans runs, a *SubqueryScan wrapper marks
 // exactly the subqueries PG keeps as subquery RTEs (wrapped FROM subqueries
 // and wrapInlinedCTEScans' inlined CTEs), so the levels are visible here
-// and gone after the strip. Within one level the allocation order already
-// is rtindex order. Subplans follow glob->subplans' post-order (a nested
+// and gone after the strip. Within one level the order is that of rtOrder if it
+// has all of the level (numberRelations), and else that of allocation, which is
+// the same without pulled up subqueries and sublinks. Subplans follow glob->subplans' post-order (a nested
 // subplan finishes planning, and is appended, before the one holding it);
 // siblings go in allocation order (smallest RTID) — CTE bodies are
 // allocated before their consumers and sublink bodies as planning reaches
@@ -47,7 +49,7 @@ import (
 // SubqueryScan boundary. Their relations are a nested walk placed after the
 // level's own entries and before its kept subquery levels — where
 // pull_up_simple_subquery appends a pulled-up view's range table.
-func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
+func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder map[int32]int) {
 	if root == nil {
 		return
 	}
@@ -165,7 +167,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		} else {
 			walk(top)
 		}
-		sort.SliceStable(own, func(i, j int) bool { return own[i] < own[j] })
+		if slices.ContainsFunc(own, func(id int32) bool { return rtOrder[id] == 0 }) {
+			slices.Sort(own)
+		} else {
+			slices.SortStableFunc(own, func(a, b int32) int { return rtOrder[a] - rtOrder[b] })
+		}
 		ids = own
 		for _, p := range pulled {
 			pids, psubs := collectLevel(p)

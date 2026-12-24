@@ -450,7 +450,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		wrapAppendRelMembers(node)
 		// M0146-0005df: renumber RTIDs into PG's flattened range-table order
 		// while the SubqueryScan wrappers still mark the levels PG keeps.
-		renumberRTIDsFlatRtableOrder(node, scope.pulledViews())
+		renumberRTIDsFlatRtableOrder(node, scope.pulledViews(), scope.rtableOrder())
 		// M0146-0005dr: SS_charge_for_initplans — each query level's top node
 		// carries its initPlans' cost. Before the strip, while the Subquery Scan
 		// wrappers still mark the levels PG keeps; EXPLAIN's own inner
@@ -809,6 +809,8 @@ type resolveContext struct {
 	foreignRels []fromRel
 	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
 	foreignBodies []foreignRTBody
+	// rtable is what numberRelations made of the statement.
+	rtable *foreignRTable
 
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
@@ -4740,6 +4742,9 @@ type rtableScope struct {
 	insertSelect *parser.SelectStmt
 	// rel has the place of each numbered relation, by RTID (numberRelations).
 	rel map[int32]relPlace
+	// order is the place in the range table of its query, by RTID, for the queries
+	// that were numbered.
+	order map[int32]int
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
 }
@@ -4876,6 +4881,14 @@ func (s *rtableScope) pulledViews() map[Node]bool {
 		return nil
 	}
 	return s.pulledViewRoots
+}
+
+// rtableOrder is order, nil-safe.
+func (s *rtableScope) rtableOrder() map[int32]int {
+	if s == nil {
+		return nil
+	}
+	return s.order
 }
 
 // rtableScopeFrom returns the statement scope reachable from ctx by

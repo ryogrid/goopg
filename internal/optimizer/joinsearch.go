@@ -198,6 +198,8 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
+	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
 	// that foreign relations have used (FdwRelContext.derive).
 	fdwDerived map[*restrictInfo]RelSet

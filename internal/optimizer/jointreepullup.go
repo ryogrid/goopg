@@ -187,6 +187,11 @@ type jtPulledBody struct {
 	// leaf is joined only as the inner side of a nested loop whose outer side
 	// has them (PG's LATERAL subquery RTE).
 	lateral bool
+	// scope is the FROM list of the pulled up subquery whose WHERE clause has the
+	// sublink, 0 for that of the statement.
+	scope RelSet
+	// query is that subquery.
+	query *parser.SelectStmt
 	// opaque marks the leaves that are no scan of a relation, by leaf.
 	opaque []bool
 	// subquery is the sublink's body, the key of resolveContext.pullupModes.
@@ -341,6 +346,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 			if pu == nil {
 				pu = &jtPullup{pulled: make(map[Expr]bool)}
 			}
+			body.scope, body.query = scopeOfBindings(bindCtx, ctx)
 			pu.bodies = append(pu.bodies, body)
 			pu.pulled[c] = true
 			continue
@@ -369,6 +375,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 		if pu == nil {
 			pu = &jtPullup{pulled: make(map[Expr]bool)}
 		}
+		body.scope, body.query = scopeOfBindings(bindCtx, ctx)
 		pu.bodies = append(pu.bodies, body)
 		pu.pulled[c] = true
 	}
@@ -478,6 +485,32 @@ func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) *jtP
 	return nil
 }
 
+// scopeOfBindings has the leaves of the pulled up subquery with the context body in
+// the statement's FROM list, and the subquery; nothing if body is the statement's.
+func scopeOfBindings(body, stmt *resolveContext) (RelSet, *parser.SelectStmt) {
+	if body == stmt || len(body.bindings) == 0 {
+		return 0, nil
+	}
+	var find func(rels []*pulledDerivedRel) *parser.SelectStmt
+	find = func(rels []*pulledDerivedRel) *parser.SelectStmt {
+		for _, r := range rels {
+			if r.scope == body {
+				return r.body
+			}
+			if q := find(r.inner); q != nil {
+				return q
+			}
+		}
+		return nil
+	}
+	for i, b := range stmt.bindings {
+		if b.offset == body.bindings[0].offset {
+			return leafRangeRelSet(i, i+len(body.bindings)), find(stmt.pulledDerived)
+		}
+	}
+	return 0, nil
+}
+
 // flattenPulledBodies linearises the pull-up tree depth-first, stamping each
 // body's `parent` on the way down and clearing `children` so there is exactly
 // ONE representation downstream.
@@ -493,6 +526,9 @@ func flattenPulledBodies(bodies []*jtPulledBody, parent *jtPulledBody) []*jtPull
 		// flatten with THIS `parent` link and emit before `pb`. They
 		// are left on `pb.largChildren` afterwards: classifyPulledQuals
 		// needs the list to widen the parent's sjLeft.
+		for _, lc := range pb.largChildren {
+			lc.scope, lc.query = pb.scope, pb.query
+		}
 		out = append(out, flattenPulledBodies(pb.largChildren, parent)...)
 		out = append(out, pb)
 		sub := flattenPulledBodies(kids, pb)
@@ -837,6 +873,9 @@ func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, c
 	}
 	bodyCtx.cat, bodyCtx.parent, bodyCtx.settings, bodyCtx.pullupModes = cat, parent, ps, parent.pullupModes
 	annotateForeignLeaves(node, sub, bodyCtx, cat)
+	if bodyCtx.rtable == nil {
+		numberRelations(node, nil, sub, bodyCtx, rtableScopeFrom(bodyCtx), cat)
+	}
 	return node, bodyCtx, nil
 }
 

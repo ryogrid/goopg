@@ -502,6 +502,7 @@ func (s *searchCtx) freshEvalCtx() *searchCtx {
 		clauses:         s.clauses,
 		builder:         s.builder,
 		joinInfoList:    s.joinInfoList,
+		itemRank:        s.itemRank,
 		neededCols:      s.neededCols,
 		neededColsKnown: s.neededColsKnown,
 		// Take2 P4-01 Slice 3: the above-tree set and its eligibility ride

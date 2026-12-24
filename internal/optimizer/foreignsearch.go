@@ -775,6 +775,9 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		dropUnusedVirtual(from, func() *foreignNeed { return statementNeed(s, ctx) })
 	}
 	if st == nil || !st.foreignLeaves {
+		if scope := rtableScopeFrom(ctx); scope != nil && len(ctx.pulledDerived) > 0 {
+			numberRelations(from, nil, s, ctx, scope, cat) // for the names in EXPLAIN
+		}
 		return
 	}
 	leaves := unannotatedForeign(from)
@@ -806,7 +809,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		}
 	}
 	ctx.foreignNeed = need
-	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx.pulledDerived, scope, cat)
+	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx, scope, cat)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.

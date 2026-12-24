@@ -33,6 +33,7 @@ package optimizer
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -388,37 +389,93 @@ func (s *searchCtx) traceFailed(err error) {
 	s.trace.failed = err.Error()
 }
 
-// searchOrder has the initial rels in PostgreSQL's order. levelRels(1) follows
-// the FROM list as written, but reduce_outer_joins exchanges the sides of a RIGHT
-// JOIN before the joinlist is made, and equal costs are decided by who comes first.
+// searchOrder has the initial rels in PostgreSQL's order, which decides between
+// equal costs. levelRels(1) follows the leaves of the statement.
 func (s *searchCtx) searchOrder() []*RelOptInfo {
 	out := s.levelRels(1)
-	if !slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool { return sj.Exchanged }) {
+	if s.itemRank == nil {
 		return out
 	}
-	out = slices.Clone(out)
-	for _, sj := range s.joinInfoList { // from the lowest join up
+	rank := func(rel *RelOptInfo) int { return s.itemRank[bits.TrailingZeros64(uint64(rel.Relids))] }
+	return slices.SortedStableFunc(slices.Values(out), func(a, b *RelOptInfo) int { return rank(a) - rank(b) })
+}
+
+// leafRanks gives each of the n leaves of the statement its place in PostgreSQL's
+// joinlist. The leaves are numbered as the FROM list is written, with those of
+// pulled up sublinks behind all others; in PostgreSQL reduce_outer_joins has
+// exchanged the sides of a RIGHT JOIN, and a sublink follows the FROM list of its
+// own query. nil if both are the same.
+func leafRanks(n int, infos []*SpecialJoinInfo, pu *jtPullup) []int {
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	in := func(set RelSet, leaf int) bool { return set&(RelSet(1)<<uint(leaf)) != 0 }
+	changed := false
+	for _, sj := range infos { // from the lowest join up
 		if !sj.Exchanged {
 			continue
 		}
-		var at []int
-		var left, right []*RelOptInfo
-		for k, rel := range out {
+		var at, left, right []int
+		for k, leaf := range order {
 			switch {
-			case relsOverlap(rel.Relids, sj.SynLefthand):
-				left = append(left, rel)
-			case relsOverlap(rel.Relids, sj.SynRighthand):
-				right = append(right, rel)
+			case in(sj.SynLefthand, leaf):
+				left = append(left, leaf)
+			case in(sj.SynRighthand, leaf):
+				right = append(right, leaf)
 			default:
 				continue
 			}
 			at = append(at, k)
 		}
-		for k, rel := range append(left, right...) {
-			out[at[k]] = rel
+		for k, leaf := range append(left, right...) {
+			order[at[k]] = leaf
+		}
+		changed = true
+	}
+	if pu != nil && pu.nLeaves > 0 && pu.base+pu.nLeaves == n {
+		type block struct{ scope, leaves RelSet }
+		var placed []block
+		for i, pos := 0, pu.base; i < len(pu.bodies); {
+			// A body and those nested in it have consecutive leaves.
+			b := block{pu.bodies[i].scope, leafRangeRelSet(pos, pos+pu.bodies[i].subtreeLeaves)}
+			pos += pu.bodies[i].subtreeLeaves
+			for i++; i < len(pu.bodies) && pu.bodies[i].parent != nil; i++ {
+			}
+			if b.scope == 0 {
+				continue
+			}
+			before := b.scope
+			for _, p := range placed {
+				if p.scope != 0 && relsSubset(p.scope, b.scope) {
+					before |= p.leaves
+				}
+			}
+			placed = append(placed, b)
+			var out, moved []int
+			at := 0
+			for _, leaf := range order {
+				if in(b.leaves, leaf) {
+					moved = append(moved, leaf)
+					continue
+				}
+				out = append(out, leaf)
+				if in(before, leaf) {
+					at = len(out)
+				}
+			}
+			order = slices.Insert(out, at, moved...)
+			changed = true
 		}
 	}
-	return out
+	if !changed {
+		return nil
+	}
+	ranks := make([]int, n)
+	for k, leaf := range order {
+		ranks[leaf] = k
+	}
+	return ranks
 }
 
 // joinSearchOneLevel is `join_search_one_level` (joinrels.c:73) at phases 1 and
