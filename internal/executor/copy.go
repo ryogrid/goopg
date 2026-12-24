@@ -772,7 +772,7 @@ func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 		c.coerced = make([]bool, len(c.cols))
 		for i, col := range c.cols {
 			_, isEnum := enumInputType(c.ctx, col.Type.Name)
-			_, isRecord := compositeCastTarget(c.ctx, col.Type.Name)
+			_, isRecord := compositeCastTarget(c.ctx, columnTypeName(c.ctx, col.Type))
 			c.coerced[i] = isRegIdentifierTypeName(col.Type.Name) || isTypmodNumericColumn(col) || isEnum || isRecord ||
 				rangeColumnType(c.ctx, col.Type.Name) || col.Type.IsArray && hasInputValue(col.Type.Name)
 		}

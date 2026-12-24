@@ -56,9 +56,9 @@ func typeNameText(t parser.ColumnType) string {
 	return t.Name
 }
 
-// columnTypeName is typenameType for a column. transformColumnDefinition replaces the
+// checkColumnType is typenameType for a column. transformColumnDefinition replaces the
 // serial types.
-func columnTypeName(ctx *Context, t parser.ColumnType) error {
+func checkColumnType(ctx *Context, t parser.ColumnType) error {
 	if t.Schema == "" && catalog.IsSerialTypeName(t.Name) {
 		if t.IsArray {
 			return &ExecError{Code: "0A000", Message: "array of serial is not implemented", Pos: t.Pos()}
@@ -68,14 +68,14 @@ func columnTypeName(ctx *Context, t parser.ColumnType) error {
 	return typenameType(ctx, t, t.Pos())
 }
 
-// columnTypeNames is columnTypeName for the columns of CREATE TABLE. Those of a typed
+// checkColumnTypes is checkColumnType for the columns of CREATE TABLE. Those of a typed
 // table and of a partition name no type.
-func columnTypeNames(ctx *Context, s *parser.CreateTableStmt) error {
+func checkColumnTypes(ctx *Context, s *parser.CreateTableStmt) error {
 	for _, c := range s.Columns {
 		if c.Type.Name == "" {
 			continue
 		}
-		if err := columnTypeName(ctx, c.Type); err != nil {
+		if err := checkColumnType(ctx, c.Type); err != nil {
 			return err
 		}
 	}

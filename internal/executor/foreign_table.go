@@ -453,7 +453,7 @@ func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 		return err
 	}
 	for _, c := range s.Columns {
-		if err := columnTypeName(o.ctx, c.Type); err != nil {
+		if err := checkColumnType(o.ctx, c.Type); err != nil {
 			return err
 		}
 		if len(c.FDWOptions) > 0 {

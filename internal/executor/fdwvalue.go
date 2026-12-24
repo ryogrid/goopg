@@ -371,7 +371,7 @@ func foreignOutputNested(ctx *Context, typ catalog.Type) bool {
 	if rangeColumnType(ctx, typ.Name) {
 		return true
 	}
-	_, ok := compositeCastTarget(ctx, typ.Name)
+	_, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ))
 	return ok
 }
 
