@@ -1471,11 +1471,13 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			o.saopIdx++
 			// Each element's own exclusivity (indexRangeBounds); an
 			// unbounded element's prefix window is inclusive.
-			cur, cerr := o.tree.NewScanCursor(b[0], b[1], x[0], x[1], nil)
-			if cerr != nil {
+			if o.curSpare == nil {
+				o.curSpare = new(nbtree.ScanCursor)
+			}
+			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], nil); cerr != nil {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 			}
-			o.cur = cur
+			o.cur = o.curSpare
 			continue
 		}
 		o.tids = o.tids[:0]

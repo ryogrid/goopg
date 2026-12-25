@@ -576,8 +576,9 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		loExcl, hiExcl = o.rangeLoExcl, o.rangeHiExcl
 	}
 	if saopWins != nil {
+		var cur nbtree.ScanCursor
 		for _, w := range saopWins {
-			if err := tree.RangeScanWithPosLeafFilter(w.lo, w.hi, w.loExcl, w.hiExcl, leafFilter, scanPosFn); err != nil {
+			if err := tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, leafFilter, scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}

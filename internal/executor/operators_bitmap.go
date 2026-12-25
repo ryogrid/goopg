@@ -294,8 +294,9 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 		o.lastTuples++
 		return true, nil
 	}
+	var cur nbtree.ScanCursor
 	for _, w := range windows {
-		if err := o.tree.RangeScanWithPos(w.lo, w.hi, w.loExcl, w.hiExcl, scanFn); err != nil {
+		if err := o.tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, nil, scanFn); err != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 	}

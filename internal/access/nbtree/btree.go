@@ -5125,6 +5125,7 @@ type ScanCursor struct {
 	loExclusive, hiExclusive bool
 	leafFilter               func(storage.BlockNumber) bool
 	next                     storage.BlockNumber // InvalidBlockNumber once exhausted
+	last                     storage.BlockNumber // the leaf read last, 0 = none
 	// page is the leaf Next is walking, set only while fn runs (LeafLastKey).
 	page storage.Page
 	// skip is the within-page jump fn requested (SkipTo); 0 = none.
@@ -5226,6 +5227,57 @@ func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiEx
 	return nil
 }
 
+// NextWindow aims c at another range, as ResetScanCursor does, but goes on with the
+// leaf that c read last if the range begins on it: _bt_advance_array_keys starts a new
+// primitive scan only if the next array key is not on the current page.
+func (bt *BTree) NextWindow(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) error {
+	stays := false
+	if c.bt == bt {
+		var err error
+		if stays, err = bt.beginsOn(c.last, lo, loExclusive); err != nil {
+			return err
+		}
+	}
+	if !stays {
+		return bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, leafFilter)
+	}
+	*c = ScanCursor{bt: bt, lo: lo, hi: hi, loExclusive: loExclusive, hiExclusive: hiExclusive, leafFilter: leafFilter, next: c.last, last: c.last}
+	return nil
+}
+
+// beginsOn says that the first entry from lo on, if there is one, is on the leaf blk
+// or on a page split off it since: an entry before lo is there, and lo is not behind
+// the high key.
+func (bt *BTree) beginsOn(blk storage.BlockNumber, lo []byte, loExclusive bool) (bool, error) {
+	if blk == 0 || lo == nil {
+		return false, nil
+	}
+	slot, err := bt.pinR(blk)
+	if err != nil {
+		return false, err
+	}
+	defer bt.unpinR(slot)
+	op := readOpaque(slot.Page())
+	if op.isUnlinked() || !op.IsLeaf() || lowerBoundPastPage(bt.format(), slot.Page(), lo, loExclusive) {
+		return false, nil
+	}
+	c := ScanCursor{bt: bt, page: slot.Page()}
+	first, ok := c.LeafKeyAt(1)
+	return ok && bt.CompareLowBound(first, lo) < 0, nil
+}
+
+// ScanWindow is RangeScanWithPosLeafFilter for the next of several ranges.
+func (bt *BTree) ScanWindow(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	if err := bt.NextWindow(c, lo, hi, loExclusive, hiExclusive, leafFilter); err != nil {
+		return err
+	}
+	for {
+		if ok, err := c.Next(fn); err != nil || !ok {
+			return err
+		}
+	}
+}
+
 // Next reads exactly one admitted leaf page: every in-range entry on it
 // is delivered to fn in leaf order under the same bound rules and the
 // same fn contract as RangeScanWithPos (the key argument aliases the
@@ -5268,6 +5320,7 @@ func (c *ScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanP
 			continue
 		}
 		nextBlk := op.Next
+		c.last = cur
 		c.page = slot.Page()
 		c.skip = 0
 		stop, ferr := c.bt.scanLeafItems(slot, cur, c.lo, c.hi, c.loExclusive, c.hiExclusive, &c.skip, fn)

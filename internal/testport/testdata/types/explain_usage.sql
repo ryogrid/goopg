@@ -43,3 +43,12 @@ reset work_mem;
 select usage('select k, (select count(*) from eu where b = eo.r) from eo where k < 400');
 -- Never executed.
 select usage('select * from eo where k = 5 and exists (select from eu where a = -1)');
+-- One search for the values of an array that are on one page.
+set enable_bitmapscan = off;
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+select usage('select c from eu where a in (1, 2, 3, 50, 9000, 9001, 25000) and b > 0');
+set enable_indexonlyscan = on;
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+set enable_bitmapscan = on; set enable_indexscan = off; set enable_indexonlyscan = off; set enable_seqscan = off;
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000) order by k;

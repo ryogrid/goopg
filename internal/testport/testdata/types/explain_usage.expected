@@ -190,3 +190,67 @@ select usage('select * from eo where k = 5 and exists (select from eu where a = 
          Index Searches: 0
 (11 rows)
 
+-- One search for the values of an array that are on one page.
+set enable_bitmapscan = off;
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                               usage                               
+-------------------------------------------------------------------
+ Index Scan using eo_pkey on eo (actual rows=6.00 loops=1)
+   Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Index Searches: 3
+   Buffers: few
+(4 rows)
+
+select usage('select c from eu where a in (1, 2, 3, 50, 9000, 9001, 25000) and b > 0');
+                               usage                               
+-------------------------------------------------------------------
+ Index Scan using eu_pkey on eu (actual rows=5.00 loops=1)
+   Index Cond: (a = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Filter: (b > 0)
+   Rows Removed by Filter: 1
+   Index Searches: 3
+   Buffers: few
+(6 rows)
+
+set enable_indexonlyscan = on;
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                               usage                               
+-------------------------------------------------------------------
+ Index Only Scan using eo_pkey on eo (actual rows=6.00 loops=1)
+   Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Heap Fetches: 0
+   Index Searches: 3
+   Buffers: few
+(5 rows)
+
+set enable_bitmapscan = on; set enable_indexscan = off; set enable_indexonlyscan = off; set enable_seqscan = off;
+SET
+SET
+SET
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                                  usage                                  
+-------------------------------------------------------------------------
+ Bitmap Heap Scan on eo (actual rows=6.00 loops=1)
+   Recheck Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Heap Blocks: exact=2
+   Buffers: few
+   ->  Bitmap Index Scan on eo_pkey (actual rows=6.00 loops=1)
+         Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+         Index Searches: 3
+         Buffers: few
+(8 rows)
+
+select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000) order by k;
+  k   
+------
+    1
+    2
+    3
+   50
+ 9000
+ 9001
+(6 rows)
+
