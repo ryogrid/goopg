@@ -1037,7 +1037,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		}
 		// Phase C.3: predicate compiled into exprTreeSlab; filterState holds
 		// only the predIdx — no GC-traced planner.Expr reference needed.
-		predIdx := tree.exprs.buildExpr(p.Predicate)
+		predIdx := tree.exprs.buildQual(p.Predicate, nil)
 		return tree.add(OpNode{Kind: OpFilter, childA: childIdx, childB: noChild,
 			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate)}}), nil
 

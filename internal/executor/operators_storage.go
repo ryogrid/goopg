@@ -1396,7 +1396,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pfSlab, o.pfIdx = nil, noExpr
 	if o.qualSet && o.qual != nil {
 		var slab exprTreeSlab
-		if idx := slab.buildExprCtx(o.qual, ctx); idx != noExpr {
+		if idx := slab.buildQual(o.qual, ctx); idx != noExpr {
 			o.pfSlab, o.pfIdx = slab, idx
 		}
 	}
@@ -4700,7 +4700,7 @@ func (o *updateOp) updateVirtualPgDatabase() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -4793,7 +4793,7 @@ func (o *updateOp) updateVirtualPgAmproc() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -5284,7 +5284,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 					ctidBlock: uint32(blk),
 					ctidOff:   vt.slot,
 				}
-				v, err := evalExprSlot(pred, predSlot, ctx)
+				v, err := evalQual(pred, predSlot, ctx)
 				if err != nil {
 					return err
 				}

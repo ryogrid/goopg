@@ -416,6 +416,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-69 (done) `x.c IN (SELECT …)` in the condition of an outer join, or in NOT EXISTS, tested a column of the other side that had the same name
 - [ ] P17-83 (random seed 21172) `createPlan: PathMergeJoin result pathkey ... nulls first` for a LEFT JOIN with `DISTINCT ON` over foreign tables, ordered by a descending column; `enable_mergejoin = off` avoids it
 - [x] P17-82 (done) The hashed form of an EXISTS in an ON clause looked its names up among relations that are joined later
+- [x] P17-84 (done) A condition after one that is NULL was evaluated (`WHERE a > 1 AND 1/b = 1`): it could fail, and subplans ran for rows that were already rejected.
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
