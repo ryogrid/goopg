@@ -107,7 +107,6 @@ func TestDerivedPullupDeclines(t *testing.T) {
 		"SELECT * FROM (SELECT ax FROM a LIMIT 1) y, b",                                     // LIMIT
 		"SELECT * FROM (SELECT ax FROM a JOIN c USING (ax)) y, b",                           // USING in body
 		"SELECT * FROM (SELECT ax FROM a NATURAL JOIN c) y, b",                              // NATURAL in body
-		"SELECT * FROM (SELECT ax FROM a JOIN (SELECT cx FROM c) z ON ax = cx) y, b",        // derived join leg
 		"SELECT * FROM (SELECT ax, ax FROM a) y, b",                                         // duplicate output name
 	} {
 		t.Run(q, func(t *testing.T) {
@@ -246,14 +245,38 @@ func TestDerivedPullupInnerJoinOperand(t *testing.T) {
 		t.Fatalf("want the body WHERE and the ON clause as statement quals, got %d", len(rctx.pulledQuals))
 	}
 	for _, q := range []string{
-		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a) s ON b.bx = s.k", // outer link
-		"SELECT * FROM b JOIN (SELECT ax AS k FROM a) s ON bx = s.k",        // unqualified ON ref
-		"SELECT * FROM b JOIN (SELECT ax AS bx FROM a) s USING (bx)",        // USING
-		"SELECT * FROM b JOIN c ON b.bx = c.cx",                             // no derived operand
+		"SELECT * FROM b JOIN (SELECT ax AS bx FROM a) s USING (bx)", // USING
+		"SELECT * FROM b JOIN c ON b.bx = c.cx",                      // no derived operand
 	} {
 		_, _, rctx := pullupPlanFrom(t, q)
 		if len(rctx.pulledDerived) != 0 {
 			t.Fatalf("%s: pulled up a declined chain", q)
+		}
+	}
+}
+
+// The operands of an outer join (derivedpullup_chain.go).
+func TestDerivedPullupOuterJoinOperand(t *testing.T) {
+	for q, want := range map[string]int{
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a) s ON b.bx = s.k":                                                    1,
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a WHERE ay > 0) s ON bx = k":                                           1,
+		"SELECT * FROM b JOIN (SELECT ax AS k FROM a) s ON bx = s.k":                                                           1,
+		"SELECT * FROM (SELECT ax AS k FROM a WHERE ay > 0) s LEFT JOIN b ON b.bx = s.k":                                       1,
+		"SELECT * FROM b FULL JOIN (SELECT ax AS k FROM a WHERE ay > 0) s ON b.bx = s.k":                                       1,
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k, cy FROM a, c WHERE ay = cx) s ON b.bx = s.k":                               1,
+		"SELECT * FROM b LEFT JOIN (SELECT y.k FROM (SELECT ax AS k FROM a) y LEFT JOIN c ON y.k = cx) s ON b.bx = s.k":        1,
+		"SELECT * FROM b LEFT JOIN (c LEFT JOIN (SELECT ax AS k FROM a) s ON cx = s.k) ON b.bx = s.k":                          1,
+		"SELECT * FROM (SELECT ax FROM a JOIN (SELECT cx FROM c) z ON ax = cx) y, b":                                           1,
+		"SELECT s FROM b LEFT JOIN (SELECT ax AS k FROM a) s ON b.bx = s.k":                                                    0, // the row
+		"SELECT * FROM b LEFT JOIN (SELECT 1 AS k FROM a) s ON b.bx = s.k":                                                     0, // no column
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS bx FROM a) s USING (bx)":                                                      0,
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a LIMIT 1) s ON b.bx = s.k":                                            0,
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a WHERE EXISTS (SELECT 1 FROM d WHERE dx = ay)) s ON b.bx = s.k":       0,
+		"SELECT * FROM b FULL JOIN (SELECT ax AS k FROM a LEFT JOIN c ON ay = cx WHERE cy IS NULL OR cy > ax) s ON b.bx = s.k": 0,
+	} {
+		_, _, rctx := pullupPlanFrom(t, q)
+		if got := len(rctx.pulledDerived); got != want {
+			t.Errorf("%s: %d subqueries pulled up, want %d", q, got, want)
 		}
 	}
 }
