@@ -5324,6 +5324,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		if owner.lateralItem() != nil {
+			item = owner.takeLateralJoinQuals(item)
+		}
 		if owner == nil {
 			written = append(written, item)
 		}
@@ -5333,7 +5336,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				query = owner.body
 			}
-			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+			var up []outerNames
+			if owner.lateralItem() != nil && !owner.inView() {
+				up = leftOf(bindings, cands)
+			}
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, up, owner.catalog(cat), scope.chainNames); chain != nil {
 				scope.addChain(chain)
 				cands = append(cands, chain.cands...)
 			}

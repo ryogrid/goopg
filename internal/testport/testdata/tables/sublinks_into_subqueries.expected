@@ -313,3 +313,36 @@ explain (costs off) select * from (select sk from l15 limit 10) x where sk = (se
          ->  Seq Scan on l15
 (6 rows)
 
+-- The names in the sublink stay those of its own FROM list.
+create table n16 (a int, b int); insert into n16 select g % 7, g from generate_series(1, 50) g;
+CREATE TABLE
+INSERT 0 50
+create view nv16 as select a, sum(b) as total from n16 group by a;
+CREATE VIEW
+select * from nv16 where total = (select max(total) from nv16);
+ a | total 
+---+-------
+ 1 |   204
+(1 row)
+
+select * from nv16 where total = (select total from nv16 order by a limit 1);
+ a | total 
+---+-------
+ 0 |   196
+(1 row)
+
+select n16.b, total from n16, nv16 where nv16.a = n16.b and total = (select min(total) from nv16);
+ b | total 
+---+-------
+ 2 |   161
+(1 row)
+
+select * from nv16 where (select max(a) from nv16) = a;
+ a | total 
+---+-------
+ 6 |   189
+(1 row)
+
+drop view nv16; drop table n16;
+DROP VIEW
+DROP TABLE

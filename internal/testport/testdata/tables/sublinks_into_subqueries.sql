@@ -49,3 +49,11 @@ explain (costs off) select * from v16, s15 where s15.sk = v16.sk and s15.sk = (s
 explain (costs off) select * from v16 where sk = any (array(select 3));
 explain (costs off) select * from (select distinct sk, pk from l15) x where pk = (select 3);
 explain (costs off) select * from (select sk from l15 limit 10) x where sk = (select 3);
+-- The names in the sublink stay those of its own FROM list.
+create table n16 (a int, b int); insert into n16 select g % 7, g from generate_series(1, 50) g;
+create view nv16 as select a, sum(b) as total from n16 group by a;
+select * from nv16 where total = (select max(total) from nv16);
+select * from nv16 where total = (select total from nv16 order by a limit 1);
+select n16.b, total from n16, nv16 where nv16.a = n16.b and total = (select min(total) from nv16);
+select * from nv16 where (select max(a) from nv16) = a;
+drop view nv16; drop table n16;

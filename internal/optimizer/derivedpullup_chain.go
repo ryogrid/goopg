@@ -216,6 +216,49 @@ type outerNames struct {
 	rels []chainRel
 	join *parser.JoinExpr
 	held bool // a condition in the subquery cannot go above join
+	// outside says that these are the items of the statement on the left of the LATERAL
+	// one that the chain is in: no join of the chain has their columns.
+	outside bool
+}
+
+// leftOf are the names that the item of the statement can refer to, a LATERAL one,
+// whose relations follow bindings.
+func leftOf(bindings []rangeBinding, cands []*derivedPullupCandidate) []outerNames {
+	left := outerNames{outside: true}
+	for _, b := range bindings {
+		if b.pulledHidden || b.table == nil {
+			continue
+		}
+		rel := chainRel{alias: b.alias, names: []string{}}
+		if rel.alias == "" {
+			rel.alias = b.table.Name
+		}
+		for _, c := range b.table.Columns {
+			if !c.Dropped {
+				rel.names = append(rel.names, c.Name)
+			}
+		}
+		left.rels = append(left.rels, rel)
+	}
+	for _, c := range cands {
+		if c.parent != nil || c.bindHi <= 0 || c.bindHi > len(bindings) {
+			continue
+		}
+		rel := chainRel{alias: c.alias}
+		for i, t := range c.body.Targets {
+			name, ok := targetOutputName(t)
+			if i < len(c.columns) {
+				name, ok = c.columns[i], true
+			}
+			if !ok {
+				rel.names = nil // not known
+				break
+			}
+			rel.names = append(rel.names, name)
+		}
+		left.rels = append(left.rels, rel)
+	}
+	return []outerNames{left}
 }
 
 // operandAt tells for the operand pos of a chain where its WHERE clause goes; above
@@ -250,12 +293,12 @@ func operandAt(joins []*parser.JoinExpr, pos int, above whereTo) whereTo {
 // pullUpChain replaces the operands of item, a FROM item of query, that can be
 // pulled up. where is the condition above the item, owner the pulled body that has
 // it, if any, and cat is for its names. It returns the positions of the operands too.
-func pullUpChain(item parser.FromExpr, query *parser.SelectStmt, where parser.Expr, owner *derivedPullupCandidate, cat catalog.Catalog, next int) (parser.FromExpr, *chainPullup, []int) {
+func pullUpChain(item parser.FromExpr, query *parser.SelectStmt, where parser.Expr, owner *derivedPullupCandidate, up []outerNames, cat catalog.Catalog, next int) (parser.FromExpr, *chainPullup, []int) {
 	if len(item.Joins) == 0 {
 		return item, nil, nil
 	}
 	p := &chainPullup{query: query, leaves: map[string]*chainLeaf{}, next: next}
-	out, rels, pulled, ok := p.chain(item, owner, cat, whereTo{}, false, nil)
+	out, rels, pulled, ok := p.chain(item, owner, cat, whereTo{}, false, up)
 	if !ok || len(p.cands) == 0 {
 		return item, nil, nil
 	}
@@ -619,7 +662,7 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 	cands, added, next := len(p.cands), len(p.added), p.next
 	if out, rel, ok := p.subquery(rv, owner, cat, at, inner, up); ok {
 		return out, []chainRel{rel}, true
-	} else if len(up) > 0 && rv.Subquery != nil {
+	} else if len(up) > 0 && !up[0].outside && rv.Subquery != nil {
 		return parser.FromExpr{}, nil, false // the names in it would be wrong
 	}
 	p.cands, p.added, p.next = p.cands[:cands], p.added[:added], next
@@ -715,7 +758,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		if !ok {
 			return fail()
 		}
-		col, _, ok := lateralCondition(out, rels, nil, up)
+		col, depth, ok := lateralCondition(out, rels, nil, up)
 		if !ok {
 			return fail()
 		}
@@ -728,7 +771,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		}
 		holds := !onlyStrict(t.Expr, tables, cat) || !readsNullable(t.Expr, rels, up)
 		h := outputHolder{named: at.nullable && holds && readsOutput(query, body, c.alias, name, true)}
-		if h.named && rel.markers == nil {
+		if h.named && (rel.markers == nil || depth > 0 && up[depth-1].outside) {
 			return fail()
 		}
 		h.read = h.named && readsOutput(query, body, c.alias, name, false)
@@ -742,6 +785,11 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		c.placed = true
 	} else {
 		cond, ok := chainCondition(canonicalizeQual(where), rels, cat)
+		if !ok && len(up) == 1 && up[0].outside && !at.nullable && !at.none && !at.held && !parserExprHasNode(reflect.ValueOf(where), 0, parserNodeIsSelect) {
+			// It goes to the WHERE clause of the statement, which has all relations.
+			_, _, ok := lateralCondition(canonicalizeQual(where), rels, cat, up)
+			return out, rel, ok
+		}
 		if !ok && len(up) > 0 {
 			cond, ok = p.placeLateral(splitParserConjuncts(canonicalizeQual(where), nil), rels, up, cat, at)
 		}
@@ -847,7 +895,7 @@ func (p *chainPullup) placeLateral(conds []parser.Expr, rels []chainRel, up []ou
 			own = append(own, c)
 			continue
 		}
-		if at.held || slices.ContainsFunc(up[:depth-1], func(s outerNames) bool { return s.held }) {
+		if at.held || up[depth-1].outside || slices.ContainsFunc(up[:depth-1], func(s outerNames) bool { return s.held }) {
 			return nil, false
 		}
 		p.added = append(p.added, chainQual{up[depth-1].join, c})
