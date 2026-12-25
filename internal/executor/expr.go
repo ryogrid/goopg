@@ -813,8 +813,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var mode concatMode
 		if x.Op == parser.OpConcat {
 			// The compiled twin sends the types this is about here (exprnode.go).
-			mode = concatModeOf(x.Left, x.Right)
-			left, right = concatOperands(ctx, x, mode, left, right)
+			op := ctx.concatOpOf(x)
+			mode = op.mode
+			left, right = op.operands(ctx, x, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -6211,6 +6212,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	case "date":
 		// Cast to date: truncate KindTime to midnight UTC, parse strings as dates. M0097-0004.
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			s := d.StringValue()
 			// 'infinity' / '-infinity' → DATEVAL_NOEND / NOBEGIN (#5(d-iv)).
 			if inf, ok := parseDateSpecialLiteral(s, nowFromCtx(ctx), timeZoneFromCtx(ctx)); ok {
@@ -6307,6 +6311,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// Cast to timestamp: parse strings, retag KindTime. M0097-0004.
 		tz := isTimestampTZTypeName(targetType)
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			// 'infinity' / '-infinity' have no finite time.Time (#5(d-iv)).
 			if inf, ok := parseTimestampSpecialLiteral(d.StringValue(), nowFromCtx(ctx), tz, timeZoneFromCtx(ctx)); ok {
 				return inf, nil
@@ -6436,6 +6443,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return numericFromInt(d.Int), nil
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
+			if v, scale, ok := parseNumericFastScale(s, -1); ok {
+				return NewNumericInt64Datum(v, scale), nil
+			}
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
 			if special, ok := numericSpecialDatum(s); ok {
 				return special, nil
@@ -7575,12 +7585,18 @@ func timeOfDayMicros(t time.Time) int64 {
 		int64(t.Nanosecond())/1000
 }
 
-// evalExtract implements `EXTRACT(field FROM source)` for the
-// timestamp-component fields TPC-H Q7/Q8/Q9 use (year), plus
-// the obvious neighbours (month, day, hour, minute, dow, doy,
-// epoch). Returns int8 for most fields; float8 for fractional-second
-// fields (second, millisecond, epoch). M0097-0004.
+// evalExtract implements `EXTRACT(field FROM source)`, which is numeric for
+// every field.
 func evalExtract(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
+	d, err := extractField(x, row, ctx)
+	if err == nil && d.Kind == KindInt {
+		d = int64DivFastToNumeric(d.Int, 0)
+	}
+	return d, err
+}
+
+// extractField is evalExtract with an integer for the fields that are whole numbers.
+func extractField(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
 	src, err := evalExpr(x.Source, row, ctx)
 	if err != nil {
 		return Datum{}, err

@@ -702,7 +702,7 @@ func exprSelfKey(e Expr) (string, bool) {
 		// but WHICH slot is which is not: a searched CASE with one
 		// WHEN and no ELSE presents the same slot count as a simple
 		// CASE with an operand. Key the shape explicitly.
-		return fmt.Sprintf("case:%t/%d/%t", x.Operand != nil, len(x.Whens), x.Else != nil), true
+		return fmt.Sprintf("case:%t/%d/%t/%t", x.Operand != nil, len(x.Whens), x.Else != nil, x.PlaceHolder), true
 
 	// ---- scope-opening nodes ---------------------------------------
 	// All four are undecidable (ok == false from the driver, via

@@ -18,6 +18,10 @@ func TestPort_IndexConcurrentlyWrites(t *testing.T) {
 	}
 }
 
+// deadlock reports one with a transaction that writes to two tables: PostgreSQL
+// takes ShareLock on all partitions too (ReindexPartitions).
+func deadlock(err error) bool { return err != nil && strings.Contains(err.Error(), "deadlock detected") }
+
 func indexConcurrentlyWrites(t *testing.T, n *tapnode.Node) {
 	do := func(sql string) string { return n.SafePSQL("postgres", sql) }
 	// Without autovacuum no TID is used again: this is about rows that are missing.
@@ -68,7 +72,7 @@ func indexConcurrentlyWrites(t *testing.T, n *tapnode.Node) {
 							UPDATE %[1]s SET a = a + 1 WHERE id = %[2]d + 1; UPDATE %[1]s SET c = c + 1 WHERE id = %[2]d + 2; DELETE FROM %[1]s WHERE id = %[2]d + 3;`, tab, id, id+9)
 					}
 					sql.WriteString("COMMIT")
-					if out, err := n.PSQL("postgres", sql.String()); err != nil {
+					if out, err := n.PSQL("postgres", sql.String()); err != nil && !deadlock(err) {
 						t.Errorf("%s: %v %s", c.build, err, out)
 						return
 					}
@@ -76,6 +80,9 @@ func indexConcurrentlyWrites(t *testing.T, n *tapnode.Node) {
 			}()
 		}
 		_, err := n.PSQL("postgres", c.build)
+		for try := 0; deadlock(err) && try < 20; try++ {
+			_, err = n.PSQL("postgres", c.build)
+		}
 		close(stop)
 		wg.Wait()
 		if err != nil {

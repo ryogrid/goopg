@@ -116,10 +116,13 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		return nil
 	}
 	j := &FdwJoin{Type: parser.JoinInner, Outer: outer.foreign, Inner: inner.foreign, OnSel: 1}
-	usable := true
+	// A remote query has no place for a value that is computed below its join.
+	usable := !slices.ContainsFunc(s.holders, func(at RelSet) bool {
+		return relsSubset(at, joinrel.Relids) && at != joinrel.Relids
+	})
 	if sj != nil {
 		j.Type = sj.Jointype
-		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
+		usable = usable && (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
 			relsSubset(sj.MinLefthand, outer.Relids) && relsSubset(sj.MinRighthand, inner.Relids)
 		if j.Type == parser.JoinSemi && s.classReadAbove(inner.Relids, joinrel.Relids) {
 			usable = false
@@ -298,6 +301,7 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Alias, scan.RTIndex, scan.RTID, scan.RowMark = "", 0, 0, 0
 	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.need = false, false, false, false, nil
+	scan.marker, scan.Known = false, nil
 	scan.rowCopies, scan.recheck, scan.localJoin, scan.localCols = nil, nil, nil, nil
 	scan.LockParentOID, scan.InheritParentOID, scan.SkipIfVanished = 0, 0, false
 	scan.schema, scan.relCols, scan.Rels = nil, nil, nil
@@ -334,6 +338,9 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 		c.columns = append(c.columns, col.coord)
 		scan.schema = append(scan.schema, col.in.Scan.schema[col.at])
 		scan.relCols = append(scan.relCols, foreignRelCol{base, at})
+		if base.marker && at == len(base.schema)-1 && !slices.ContainsFunc(c.nullable(), func(b *FdwRelContext) bool { return b.Scan == base }) {
+			scan.Known = append(scan.Known, KnownColumn{i, base.Table.OID})
+		}
 		scan.Table.Columns = append(scan.Table.Columns, stored)
 	}
 	c.Scan = scan
@@ -415,8 +422,12 @@ func (c *FdwRelContext) semiJoinRestrictions() (out []Expr) {
 func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
 	pulled := c.semiJoinRestrictions()
+	var restrict []Expr // an EXISTS can have some of more than one relation
 	for _, b := range c.BaseContexts() {
-		quals := append(slices.Clone(done(b.Scan.need)), b.Restrict...)
+		restrict = append(restrict, b.Restrict...)
+	}
+	for _, b := range c.BaseContexts() {
+		quals := append(slices.Clone(done(b.Scan.need)), restrict...)
 		if b.Scan.need != nil {
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {
@@ -535,10 +546,16 @@ func (c *FdwRelContext) ToOutput(list []Expr) ([]Expr, error) {
 // the order of its target list. -n stands for a copy of the row of the relation
 // with RTIndex n.
 func (c *FdwRelContext) Target() []int {
+	return slices.DeleteFunc(c.target(), func(i int) bool {
+		return slices.ContainsFunc(c.Scan.Known, func(k KnownColumn) bool { return k.Column == i })
+	})
+}
+
+func (c *FdwRelContext) target() []int {
 	var out []int
 	if c.Join != nil && (c.costing || c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
 		for _, in := range []*FdwRelContext{c.Join.Outer, c.Join.Inner} {
-			for _, i := range in.Target() {
+			for _, i := range in.target() {
 				if i < 0 {
 					if in == c.Join.Outer || c.Join.Type != parser.JoinSemi {
 						out = append(out, i)

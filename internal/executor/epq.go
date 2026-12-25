@@ -361,9 +361,6 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 	if !ok {
 		return nil, false, nil
 	}
-	if ok, err := r.nullTests(x, row); !ok || err != nil {
-		return nil, false, err
-	}
 	if ok, err := r.holds(x.Cond, row); !ok || err != nil {
 		return nil, false, err
 	}
@@ -399,35 +396,13 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 			}
 		}
 	}
-	bounded := x.Key != nil || len(x.Keys)+len(x.SAOPKeys) > 0 || x.LowKey != nil || x.HighKey != nil
+	bounded := indexScanCompares(x) || x.LeadingNullTest != optimizer.IndexNullTestNone
 	cond := indexScanPredicate(&scan)
 	if !cloned || bounded && cond == nil {
 		return nil, false, &ExecError{Code: "XX000", Message: fmt.Sprintf("the condition of index \"%s\" cannot be checked again", x.Index.Name)}
 	}
 	ok, err := r.holds(cond, concatRows(row, outer))
 	return row, ok, err
-}
-
-// nullTests checks the IS [NOT] NULL conditions of an index scan.
-func (r *rowRecheck) nullTests(x *optimizer.IndexScan, row Row) (bool, error) {
-	kinds := []optimizer.IndexNullTest{x.LeadingNullTest}
-	for _, t := range x.ExtraNullTests {
-		kinds = append(kinds, t.Kind)
-	}
-	for _, k := range kinds {
-		if k == optimizer.IndexNullTestNone {
-			continue
-		}
-		ref, ok := indexScanColumnRef(x, x.Index.Columns[len(x.RangePrefix)])
-		if !ok {
-			return false, &ExecError{Code: "XX000", Message: fmt.Sprintf("the condition of index \"%s\" cannot be checked again", x.Index.Name)}
-		}
-		d, err := r.eval(ref, row)
-		if err != nil || d.IsNull() != (k == optimizer.IndexNullTestIsNull) {
-			return false, err
-		}
-	}
-	return true, nil
 }
 
 // firstOf is the first row of an operator.

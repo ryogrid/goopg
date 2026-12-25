@@ -18,6 +18,10 @@ type foreignRTable struct {
 	slots  []foreignRTSlot
 	n      int
 	kept   []foreignRTBody
+	// views is the number of views that the target of the statement goes through.
+	// rewriteTargetView adds an entry for what is below each, after FROM; target is
+	// the last of them.
+	views, target int
 	// taken are the bodies that were numbered: a table in one can have its name.
 	taken map[*parser.SelectStmt]bool
 	// queries has where the own list and the whole of each query end; order lists
@@ -97,6 +101,10 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 	}
 	if depth == 0 && len(s.GroupBy) > 0 {
 		t.n++ // addRangeTableEntryForGroup
+	}
+	if depth == 0 && t.views > 0 {
+		t.n += t.views
+		t.target = t.n
 	}
 	if t.queries == nil {
 		t.queries = map[*parser.SelectStmt]rtQuery{}
@@ -187,6 +195,10 @@ func relationsOf(from Node, scope *rtableScope) (rels []fromRel) {
 func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, ctx *resolveContext, scope *rtableScope, cat catalog.Catalog) (n int, kept []foreignRTBody, _ []fromRel) {
 	t := &foreignRTable{pulled: ctx.pulledDerived}
 	ctx.rtable = t
+	ch := changeOf(cat, s)
+	if ch != nil {
+		t.views = ch.views
+	}
 	if scope != nil && scope.insertSelect == s && pullsUpInsertSelect(s, cat) {
 		t.n = 2 // the target and the subquery
 	}
@@ -215,6 +227,9 @@ func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, ctx *r
 		rel := scope.markedRel(l.RTID)
 		if place[rel] == 0 {
 			put(rel, cmp.Or(l.Alias, l.Table.Name))
+		}
+		if l.target && t.target > 0 {
+			place[rel], ch.target.RTIndex = t.target, t.target
 		}
 		l.relIndex = place[rel]
 	}
@@ -297,7 +312,8 @@ func (ctx *resolveContext) renumberMembers(scans []Node) {
 }
 
 // pullsUpInsertSelect reports whether pull_up_subqueries makes the SELECT of an
-// INSERT part of it, so that its relations come after the INSERT's own entries.
+// INSERT, or that of an IN, part of the query around it, so that its relations come
+// after the query's own entries.
 func pullsUpInsertSelect(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	if len(s.OrderBy) > 0 || s.Limit != nil || s.Offset != nil || s.WithTies || s.With != nil || len(s.Locking) > 0 ||
 		s.SetOp != nil || s.SetOpOperand != nil ||
@@ -388,6 +404,9 @@ func numberPulledSublinks(from Node, s *parser.SelectStmt, ctx *resolveContext) 
 	}
 	ownOf := map[Node][]fromRel{}
 	size := func(b *jtPulledBody) int {
+		if b.derived && b.subquery != nil && !pullsUpInsertSelect(b.subquery, ctx.cat) {
+			return 0 // it stays a subquery, with a range table of its own
+		}
 		n := 0
 		for _, leaf := range b.leafScans {
 			own := relationsOf(leaf, scope)

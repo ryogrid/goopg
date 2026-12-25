@@ -2,7 +2,7 @@
 
 `tpch_shards.sh` hash partitions `orders` and `lineitem` by the order key over one or more PostgreSQL servers, with `postgres_fdw`, and
 shows the plans and rows of Q18, Q12 and Q4 (`queries.sql`). The coordinator can be goopg or PostgreSQL, so the two can be compared over the
-same shards. It measures no times.
+same shards. It measures no times; some are in the last section.
 
 ```bash
 export SOURCE=127.0.0.1:65432/tpch                                  # only read
@@ -42,3 +42,36 @@ PostgreSQL 18.3 as coordinator, at scale factor 0.05:
 - This is with `use_remote_estimate`, the default here. With `REMOTE_ESTIMATE=false` no join is sent by PostgreSQL either, only the subquery of Q18.
 - The groups of Q12 and Q4 have rows on every shard, and `postgres_fdw` sends no partial aggregates, so the joined rows are fetched.
 - goopg sends the same joins.
+
+## Forms that leave more to the shards
+
+As written, Q18 and Q12 are slower over shards than on one server, with PostgreSQL as coordinator too:
+
+- **Q18** fetches the join of all orders with all their lines, to keep a few orders. `postgres_fdw` does not send a join with a grouped subquery.
+- **Q12** reads one shard after the other. PostgreSQL scans foreign tables asynchronously below an Append, but not below a Merge Append and
+  not below the Partial Aggregate of each partition, and its costs do not say that asynchronous scans overlap.
+- A shard runs the query of `postgres_fdw` in a cursor, and that never uses parallel workers; one server alone does.
+
+`queries.sql` has both queries in a second form. They use nothing but features of PostgreSQL and `postgres_fdw`:
+
+- **A view on the shards for the grouped subquery.** `order_qty_N` is `SELECT l_orderkey, sum(l_quantity) AS qty ... GROUP BY l_orderkey`, and
+  `order_qty` on the coordinator is partitioned like the other tables, over these views. The join with `orders` and `qty > 300` is then sent
+  to each shard, and only the orders found come back.
+- **`WITH ... AS MATERIALIZED` around the join.** It leaves the order and the groups out of the scans, so that they are an Append of
+  asynchronous scans (`Async Foreign Scan`).
+- **More partitions than machines.** One server definition is one connection, and its queries run one at a time. Several databases on a machine
+  are several servers: `SHARDS="db1:5432/a db1:5432/b db2:5432/a db2:5432/b"`. Each partition then has its own process.
+
+Milliseconds, the best of 3 or 4 runs in turns, scale factor 0.2, all servers on one machine that was busy with other work. The first three rows
+are one run, the last three another; compare within a run. The rows were equal everywhere.
+
+| | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
+|---|---|---|---|---|
+| one PostgreSQL, not partitioned | 1284 | | 233 | 270 |
+| 3 PostgreSQL shards, PostgreSQL / goopg coordinator | 4187 / 3245 | 442 / 417 | 601 / 601 | 233 / 274 |
+| 3 goopg shards, goopg coordinator | 3099 | 691 | 426 | 346 |
+| one PostgreSQL, not partitioned | 1135 | | 155 | 163 |
+| 3 shards of 1 partition, PostgreSQL / goopg coordinator | 3103 / 2384 | 302 / 314 | 478 / 482 | 207 / 226 |
+| 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
+
+Shards on machines of their own have not been measured. Loading into goopg shards took 450 s in this setup, into PostgreSQL shards 91 s.

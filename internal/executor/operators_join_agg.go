@@ -64,6 +64,10 @@ type joinOp struct {
 	// returns its projected result slot the same way (M0122-0012 slice 37).
 	nlEmitBorrowed bool
 
+	// replayBorrowed is set by the same descent: the probe rows of a spilled batch
+	// are read back into one row (batchReplayOp).
+	replayBorrowed bool
+
 	// M0036 lazy-output state (hash join only)
 	lazyHash     map[string][]Row // build-side hash table
 	// int64 fast-path (cost-model ch.14): when the build-side keys are
@@ -795,6 +799,9 @@ func (o *joinOp) adoptProbeSide(probeIsLeft bool) error {
 	o.probeEOF = false
 	o.fillSweepReset()
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return err
+		}
 		o.batches.nbatchOutstart = o.batches.nbatch
 	}
 	o.armProbeDefer()
@@ -848,6 +855,9 @@ func (o *joinOp) openProbeSide(ctx *Context, probeIsLeft bool) error {
 	// empty batch from one whose saved rows a later doubling has re-assigned
 	// (PG's nbatch_outstart, nodeHashjoin.c rule 3).
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return err
+		}
 		o.batches.nbatchOutstart = o.batches.nbatch
 	}
 	o.armProbeDefer()
@@ -2086,7 +2096,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 		// pushed it past the current batch. The stored hash settles it
 		// without evaluating a key expression.
 		if bs := o.batches; bs != nil && bs.replaying {
-			routed, rerr := bs.routeProbeRow(bs.replayHash, slotRow(probeSlot))
+			routed, rerr := bs.routeProbeRow(o, bs.replayHash, probeSlot)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -2154,7 +2164,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 					if err := o.finishProbe(); err != nil {
 						return nil, err
 					}
-					routed, rerr := bs.routeProbeRow(joinBatchHash(kd), slotRow(probeSlot))
+					routed, rerr := bs.routeProbeRow(o, joinBatchHash(kd), probeSlot)
 					if rerr != nil {
 						return nil, rerr
 					}
@@ -2181,7 +2191,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 				if err := o.finishProbe(); err != nil {
 					return nil, err
 				}
-				routed, rerr := bs.routeProbeRow(hashKeyString(key), slotRow(probeSlot))
+				routed, rerr := bs.routeProbeRow(o, hashKeyString(key), probeSlot)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -2420,6 +2430,9 @@ type aggregateOp struct {
 	rows []Row
 	idx  int
 
+	// hashed is set by Open for one grouping set that is hashed (hashesOneSet).
+	hashed *hashAgg
+
 	// Sorted aggregation streams (M0122-0012 slice 44): sorted is set by Open
 	// when the AGG_SORTED path applies, and Next then reads the child only up
 	// to the end of the next group (nextSorted). sCur is the group being
@@ -2523,6 +2536,7 @@ type groupRuntime struct {
 	groupValues     Row
 	passthroughVals Row // values of functionally-determined passthrough columns
 	aggs            []aggRuntime
+	plain           []plainAggState // instead of aggs in a hashAgg of plain aggregates
 	// closeSeq is the input row (1-based) whose key left this group behind
 	// in a sorted rollup's drain; 0 while it is still the current group of
 	// its set. Only a sorted single-rollup aggregate stamps it (see
@@ -2716,6 +2730,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.aggArgShare = false
 	o.idx = 0 // reset read cursor — o.rows is rebuilt below, so always start at 0
+	o.closeHashed()
 
 	// P9 Finalize: publish the accumulator BEFORE opening the child, because
 	// the child is a Gather and opening it launches the workers that write to
@@ -2804,6 +2819,11 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		return o.openSortedPartialEmit(ctx)
 	}
 
+	if o.hashesOneSet() {
+		o.hashed = newHashAgg(o, ctx)
+		return o.hashed.fill(o.child.Next)
+	}
+
 	groups := map[string]*groupRuntime{}
 	order := make([]string, 0)
 	// M0122-0012 C29: founded lists every group in founding order — the
@@ -2870,68 +2890,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		founded = append(founded, groups[key])
 	}
 
-	// A group lives until the aggregate finishes, so its runtime, its
-	// aggregate states and its key row are carved from chunks: one
-	// allocation per groupChunkGroups groups instead of three per group
-	// (M0122-0012 slice 68; TPC-DS Q39 founds 540 K groups per statement,
-	// each with two 664-byte aggregate states). Every piece is fresh and
-	// zeroed, and the states' capacity is capped so no append reaches a
-	// neighbour.
-	var grChunk []groupRuntime
-	var aggChunk []aggRuntime
-	var gvChunk rowChunk
-	nAggs := len(o.plan.Aggs)
-	newGroupRuntime := func() *groupRuntime {
-		if len(grChunk) == 0 {
-			grChunk = make([]groupRuntime, groupChunkGroups)
-		}
-		g := &grChunk[0]
-		grChunk = grChunk[1:]
-		if nAggs == 0 {
-			g.aggs = make([]aggRuntime, 0)
-			return g
-		}
-		if len(aggChunk) < nAggs {
-			aggChunk = make([]aggRuntime, nAggs*groupChunkGroups)
-		}
-		g.aggs = aggChunk[:nAggs:nAggs]
-		aggChunk = aggChunk[nAggs:]
-		return g
-	}
-
-	// newGroup founds a group from its first input row.
-	newGroup := func(si int, set []int, allVals Row, slot TupleSlot) (*groupRuntime, error) {
-		// Evaluate passthrough (functionally-determined) columns from the first row.
-		var ptVals Row
-		if len(o.plan.Passthrough) > 0 {
-			ptVals = make(Row, len(o.plan.Passthrough))
-			for i, expr := range o.plan.Passthrough {
-				v, err := evalExprSlot(expr, slot, ctx)
-				if err != nil {
-					return nil, err
-				}
-				ptVals[i] = o.retain(v)
-			}
-		}
-		var gv Row
-		if nGroupCols > 0 {
-			// A column rolled up away at this level is NULL — the SQL
-			// standard's value for it, and what makes GROUPING(...)
-			// necessary to tell it from a real one. A fresh chunk row
-			// is already NULL throughout (NullDatum is the zero Datum).
-			gv = gvChunk.take(nGroupCols)
-			for _, ci := range set {
-				// M0073-0004 retention boundary, moved here from
-				// evalGroupExprs (M0145-0008f): only a group-founding
-				// row's key values are retained, so only they are
-				// detached from the input arena.
-				gv[ci] = o.retain(allVals[ci])
-			}
-		}
-		g := newGroupRuntime()
-		g.setIdx, g.groupValues, g.passthroughVals = si, gv, ptVals
-		return g, nil
-	}
+	newGroup := (&groupFactory{o: o}).newGroup
 
 	// M0122-0012 slice 24: the int64 group lane. A single grouping set over a
 	// single key files each group under datumToInt64Key(value) in igroups
@@ -3057,28 +3016,8 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				}
 			}
 
-			o.currentRowVersion++
-			for i := range o.plan.Aggs {
-				call := &o.plan.Aggs[i]
-				// For user-defined aggregates with shared transition state, only the
-				// "leader" (first call with this SharedStateSlot) calls sfunc. Followers
-				// skip applyAgg — they will be synced from the leader's final state just
-				// before finishAgg. M0097-0035.
-				if call.SharedStateSlot >= 0 && call.UserAgg != nil && i > 0 {
-					isFollower := false
-					for j := 0; j < i; j++ {
-						if o.plan.Aggs[j].SharedStateSlot == call.SharedStateSlot {
-							isFollower = true
-							break
-						}
-					}
-					if isFollower {
-						continue
-					}
-				}
-				if err := o.applyAgg(&gr.aggs[i], call, slot, i); err != nil {
-					return err
-				}
+			if err := o.advanceGroup(gr, slot); err != nil {
+				return err
 			}
 		}
 	}
@@ -4161,28 +4100,8 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 			gr.setIdx, gr.groupValues, gr.passthroughVals = 0, gv, ptVals
 			o.sCur = gr
 		}
-		o.currentRowVersion++
-		for i := range o.plan.Aggs {
-			call := &o.plan.Aggs[i]
-			// For user-defined aggregates with shared transition state, only the
-			// "leader" (first call with this SharedStateSlot) calls sfunc. Followers
-			// skip applyAgg — they will be synced from the leader's final state just
-			// before finishAgg. M0097-0035.
-			if call.SharedStateSlot >= 0 && call.UserAgg != nil && i > 0 {
-				isFollower := false
-				for j := 0; j < i; j++ {
-					if o.plan.Aggs[j].SharedStateSlot == call.SharedStateSlot {
-						isFollower = true
-						break
-					}
-				}
-				if isFollower {
-					continue
-				}
-			}
-			if err := o.applyAgg(&o.sCur.aggs[i], call, slot, i); err != nil {
-				return nil, err
-			}
+		if err := o.advanceGroup(o.sCur, slot); err != nil {
+			return nil, err
 		}
 		if emit {
 			return o.emitSorted(out), nil
@@ -6070,6 +5989,13 @@ func (o *aggregateOp) Next() (TupleSlot, error) {
 	if o.sorted {
 		return o.nextSorted()
 	}
+	if o.hashed != nil {
+		row, err := o.hashed.nextRow()
+		if err != nil {
+			return nil, err
+		}
+		return o.emitSorted(row), nil
+	}
 	if o.idx >= len(o.rows) {
 		return nil, EOF
 	}
@@ -6083,6 +6009,7 @@ func (o *aggregateOp) Next() (TupleSlot, error) {
 
 func (o *aggregateOp) Close() error {
 	o.rows = nil
+	o.closeHashed()
 	o.sorted, o.sCur, o.sCurEnds, o.sEOF = false, nil, nil, false
 	o.ctx = nil
 	o.idx = 0

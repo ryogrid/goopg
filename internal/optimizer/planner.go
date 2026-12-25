@@ -2941,6 +2941,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// aggregate joins the Passthrough list BEFORE the election, so no
 		// candidate that narrows the aggregate's input can omit it.
 		prefetchFuncDepPassthroughs(s, agg)
+		agg.node.read = columnsAboveGrouping(s, agg)
 		grouped, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction)
 		if gerr != nil {
 			return nil, gerr
@@ -3440,6 +3441,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 
 	if agg != nil && agg.appended != nil && len(agg.appended.Output()) != len(agg.node.Output()) {
 		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column was added to a partitionwise grouping"}
+	}
+	if agg != nil && win == nil && ps == nil && selectSrfPending == nil && !agg.node.readsOnly(targets, keys) {
+		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column that the grouping does not have is read above it"}
 	}
 	entries := targets
 	if selectSrfPending != nil {
@@ -4966,6 +4970,10 @@ type rtableScope struct {
 	// chainNames is the number of those names.
 	chain      map[string]*chainLeaf
 	chainNames int
+	// holders has the relations that each PlaceHolder is computed from, and marks says
+	// that the scan planned now has to return tableoid (chainLeaf.marks).
+	holders [][]string
+	marks   bool
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
@@ -7617,7 +7625,11 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	if !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner) {
+	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	if needsScan || appendrelSubquery {
+		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+	}
+	if needsScan {
 		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
 		if partialWallAt(inner.(*SubqueryScan).Child) {
@@ -7636,7 +7648,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -7780,6 +7792,10 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		s.With != nil || len(s.Locking) > 0 {
 		return true
 	}
+	return derivedSubqueryComputes(inner)
+}
+
+func derivedSubqueryComputes(inner Node) bool {
 	return subqueryPlanContains(inner, func(n Node) bool {
 		switch n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:
@@ -8021,7 +8037,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		for i, w := range x.Whens {
 			whens[i] = CaseWhen{When: replaceExprNode(w.When, target, repl), Then: replaceExprNode(w.Then, target, repl)}
 		}
-		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl)}
+		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
 	}
 	return e
 }
@@ -10092,6 +10108,8 @@ type aggregateSurface struct {
 	groupByExprQual map[string]int
 	// groupByBound has the slot of each boundGroupKey.
 	groupByBound   map[string]int
+	// groupByPruned has those of the GROUP BY items that group nothing.
+	groupByPruned map[string]bool
 	aggregateByKey map[string]aggregateBinding
 	// aggregateAmbiguous marks aggregateCallKey values claimed by more than
 	// one distinct aggregate call. The key builds its argument part on
@@ -10714,6 +10732,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			if err != nil {
 				return WindowFunc{}, err
 			}
+			if name == "string_agg" {
+				resolved = unpadded(resolved)
+			}
 			args = append(args, resolved)
 		}
 		var argType catalog.Type
@@ -11072,7 +11093,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByInputCol := map[int]int{}
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
-	groupByBound := map[string]int{}
+	groupByBound, groupByPruned := map[string]int{}, map[string]bool{}
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -11280,6 +11301,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 						groupByBound[key] = oldToNew[old]
 					} else {
 						delete(groupByBound, key)
+						groupByPruned[key] = true
 					}
 				}
 				for inputIdx, old := range groupByInputCol {
@@ -11562,6 +11584,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		groupByAmbiguous:       groupByAmbiguous,
 		groupByExprQual:        groupByExprQual,
 		groupByBound:           groupByBound,
+		groupByPruned:          groupByPruned,
 		aggregateByKey:         aggByKey,
 		aggregateAmbiguous:     aggAmbiguous,
 		aggregateByKeyQual:     aggByKeyQual,
@@ -11885,6 +11908,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	if idx, ok := agg.groupSlot(e); ok {
 		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
+	if len(agg.groupByPruned) > 0 && agg.groupByPruned[boundGroupKey(e, agg.input)] {
+		// It is grouped (check_ungrouped_columns), but it is a constant since a
+		// subquery has been pulled up.
+		if r, err := resolveExpr(e, agg.input); err == nil && !readsOwnRow(r) {
+			return r, nil
+		}
+	}
 	switch x := e.(type) {
 	case *starItem:
 		out, missing := agg.groupedColumns(x.value, 0)
@@ -12028,6 +12058,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return out, nil
 		}
+		if name, ok := pulledOutputName(x, agg.input); ok && !isCol && !agg.groupByPruned[boundGroupKey(x, agg.input)] {
+			return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", name)}
+		}
 		if !isCol && !readsOwnRow(resolved) {
 			return resolved, nil // a merged column or a row of an outer query
 		}
@@ -12039,7 +12073,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			if idx = agg.dependentSlot(col); idx >= 0 {
 				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 			}
-			colName := agg.columnName(col)
+			colName, ok := pulledOutputName(x, agg.input)
+			if !ok {
+				colName = agg.columnName(col)
+			}
 			return nil, &PlanError{
 				Pos:     x.Pos(),
 				Code:    "42803",
@@ -12456,7 +12493,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
 		return e, checkExtract(e, win.input.cat)
 	case *parser.CaseExpr:
-		out := &CaseExpr{pos: x.Pos()}
+		out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 		if x.Operand != nil {
 			op, err := resolveExprAfterWindow(x.Operand, win)
 			if err != nil {
@@ -12551,10 +12588,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return planInExpr(x, win.input)
 		}
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
+		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
 			return nil, err
 		}
-		return coerceInList(spliceCastArray(x, out)), nil
+		return coerceInList(out), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12706,10 +12744,11 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
 		return nil, err
 	}
+	spliceCastArray(x, out)
 	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
-	return coerceInList(spliceCastArray(x, out)), nil
+	return coerceInList(out), nil
 }
 
 // resolveInSubqueryAfterAggregate is planInExpr's subquery form over the
@@ -13518,6 +13557,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					Message: fmt.Sprintf("WITHIN GROUP is required for ordered-set aggregate %s", name)}
 			}
 		}
+	}
+	if name == "string_agg" {
+		argExpr, argExpr2 = unpadded(argExpr), unpadded(argExpr2)
 	}
 	outType, plain := plainAggregateType(cat, name, argExpr)
 	switch name {
@@ -14428,6 +14470,13 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
+		// Without an index for the order the aggregation is usually cheaper, and
+		// the index of an expression has to be read with its table.
+		arg, _ := resolveExpr(fc.Args[0], ctx)
+		_, isCol := arg.(*ColumnRef)
+		if sq, isSub := init.(*SubqueryExpr); isSub && (sq.ParamInitPlan || !minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
+			byCost = true
+		}
 	}
 	// ---- gate tail: assemble the rewritten top node (createplan.c:2546-2612
 	// create_minmaxagg_plan) ----
@@ -14544,7 +14593,12 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	// over a column like min(x + 1) — keeps the ordinary Aggregate path.
 	argCR, isColumn := argExpr.(*ColumnRef)
 	if !isColumn && !isConstantExpr(argExpr) {
-		return nil, SchemaColumn{}, false, nil
+		// An expression can be read in order from an index on it, which the path
+		// search finds.
+		if !slices.ContainsFunc(plannerIndexes(cat, tbl), func(idx *catalog.Index) bool { return slices.Contains(idx.Columns, "") }) {
+			return nil, SchemaColumn{}, false, nil
+		}
+		searchOnly = true
 	}
 	// Hoisted so the column and constant branches (below) can both assign them
 	// and the shared top-level wrap can read them.
@@ -14599,22 +14653,16 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	if searchOnly {
 		// A partitioned parent (M0148-0001c3a5 (a)) or a foreign table: only the subquery the
 		// path search plans over the appendrel, presorted, or no rewrite.
-		if !isColumn {
+		if isColumn {
+			colType = argCR.Type
+			if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
+				colType = col.Type
+			}
+		} else if colType = exprType(argExpr); colType.Name == "" || isConstantExpr(argExpr) {
 			return nil, SchemaColumn{}, false, nil
 		}
-		colType = argCR.Type
-		if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
-			colType = col.Type
-		}
-		planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
-		if ok && !presorted && ctx.settings.EnableSort {
-			// build_minmax_path takes the cheapest presorted path, also where a sort
-			// is cheaper, and add_path compares it with the aggregation.
-			unsorted := *ctx
-			unsorted.settings.EnableSort = false
-			planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, fc.Args[0], isMax)
-		}
-		if !ok || !presorted {
+		planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+		if !ok {
 			return nil, SchemaColumn{}, false, nil
 		}
 		inner = planned
@@ -14877,6 +14925,15 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 				schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
 			inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
 		}
+		if inner == nil && correlated && len(members) == 0 {
+			// The aggregation, which reads the rows of one outer row, is often
+			// cheaper: rewriteMinMaxAggregates has them compared.
+			planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+			if !ok {
+				return nil, SchemaColumn{}, false, nil
+			}
+			inner = planned
+		}
 		if inner == nil && !correlated && len(members) == 0 {
 			// M0148-0001c3a5 (a): build_minmax_path plans the subquery
 			// through query_planner — every index path the search knows,
@@ -14971,6 +15028,19 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 // order and Backward reverses it, so a DESC column flips the flag: `max(x)`
 // over `(x desc)` is a FORWARD scan. (Before M0148-0001c (c2) the flag was
 // isMax alone, and `max(x)` over a DESC index returned the minimum.)
+// planPresortedMinMaxSubquery is the cheapest presorted plan of the search, which
+// build_minmax_path takes also where a sort is cheaper; add_path compares it with
+// the aggregation.
+func planPresortedMinMaxSubquery(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog, arg parser.Expr, isMax bool) (Node, bool) {
+	planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, arg, isMax)
+	if ok && !presorted && ctx.settings.EnableSort {
+		unsorted := *ctx
+		unsorted.settings.EnableSort = false
+		planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, arg, isMax)
+	}
+	return planned, ok && presorted
+}
+
 // planMinMaxSubqueryViaSearch is build_minmax_path's subquery planned by the
 // path search: `SELECT <arg> FROM <from> WHERE <arg> IS NOT NULL [AND
 // <where>] ORDER BY <arg> [DESC] LIMIT 1` (planagg.c:362-420: the NullTest
@@ -19444,6 +19514,9 @@ func exprType(e Expr) catalog.Type {
 		// take the first branch's type as the representative.
 		if len(x.Whens) > 0 {
 			t := exprType(x.Whens[0].Then)
+			if x.PlaceHolder {
+				return t
+			}
 			if t.Name != "unknown" && t.Name != "" {
 				results := make([]Expr, 0, len(x.Whens)+1)
 				for _, w := range x.Whens {
@@ -19461,7 +19534,7 @@ func exprType(e Expr) catalog.Type {
 		}
 		return catalog.Type{Name: "unknown"}
 	case *ExtractExpr:
-		return catalog.Type{Name: "int8"}
+		return catalog.Type{Name: "numeric"}
 	case *InExpr, *ExistsExpr, *IsNullExpr, *IsBoolExpr, *IsDistinctFromExpr:
 		// IN / ANY / ALL, EXISTS, IS [NOT] NULL, IS [NOT] TRUE/FALSE/UNKNOWN
 		// and IS [NOT] DISTINCT FROM are boolean predicates (ScalarArrayOpExpr,
@@ -19744,7 +19817,7 @@ func exprType(e Expr) catalog.Type {
 			// M0134-0070.
 			return catalog.Type{Name: "int8"}
 		case "date_part":
-			return catalog.Type{Name: "int8"}
+			return catalog.Type{Name: "float8"}
 		case "date_trunc":
 			// pg_proc: date_trunc(text, timestamp) → timestamp, (text, interval)
 			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
@@ -20571,11 +20644,12 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
 				return nil, err
 			}
+			spliceCastArray(x, out)
 			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
 		}
-		return coerceInList(spliceCastArray(x, out)), nil
+		return coerceInList(out), nil
 	}
 	return out, nil
 }
@@ -21300,7 +21374,7 @@ func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
 func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -21348,7 +21422,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 // GROUP BY key expressions inside the CASE are remapped to aggregate output
 // ColumnRefs, not re-evaluated against the input schema. M0097-0035.
 func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -22471,6 +22545,11 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 	if idxScan.Backward {
 		return proj
 	}
+	// check_index_only: a condition on an expression key reads the columns of the
+	// expression, which the index does not have.
+	if boundExprKey(idxScan) {
+		return proj
+	}
 	// M0134-0001 S4 (class 8): an EXCLUSIVE bound used to block promotion,
 	// because indexOnlyScanOp called the inclusive RangeScan and copied no
 	// LowOp/HighOp, so with the part-5 Filter drop the boundary value leaked
@@ -22688,9 +22767,11 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex),
 			Whens:   whens,
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		return &IsNullExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), Negated: x.Negated}
 	case *IsBoolExpr:
@@ -22958,9 +23039,11 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Operand: shiftColumnRefsBy(x.Operand, delta),
 			Whens:   whens,
 			Else:    shiftColumnRefsBy(x.Else, delta),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		// `expr IS [NOT] NULL`. The operand can hold inner-side ColumnRefs
 		// (e.g. pg_amcheck's `ep.nsp_regex IS NULL` in the exclude-pattern

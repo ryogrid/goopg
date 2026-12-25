@@ -21,8 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 )
@@ -91,7 +92,7 @@ func Start(dataDir string, opts Options, now time.Time) (*Collector, error) {
 		return nil, err
 	}
 	for _, fd := range []int{1, 2} {
-		if err := syscall.Dup2(int(f.Fd()), fd); err != nil {
+		if err := unix.Dup2(int(f.Fd()), fd); err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("could not redirect stderr: %w", err)
 		}
@@ -328,7 +329,7 @@ func (c *Collector) Rotate(now time.Time) error {
 		return err
 	}
 	for _, fd := range []int{1, 2} {
-		if err := syscall.Dup2(int(f.Fd()), fd); err != nil {
+		if err := unix.Dup2(int(f.Fd()), fd); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("could not redirect stderr: %w", err)
 		}

@@ -298,6 +298,18 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 			out = append(out, PathKey{Expr: key, SortAsc: true})
 		}
 	}
+	// `a LEFT JOIN b ON … AND a.x = 1`: a.x has a class of its own there.
+	for _, ri := range s.clauses.all {
+		if eq, ok := ri.clause.(*BinaryOp); ok && ri.ojHeld && eq.Op == parser.OpEq && relsOverlap(ri.relids, c.Rel.Relids) {
+			for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+				rels, ok := relidsOfExpr(side[0], s.itemSpans)
+				none, constant := relidsOfExpr(side[1], s.itemSpans)
+				if key := orderedAs(side[0]); ok && constant && none == 0 && rels != 0 && relsSubset(rels, c.Rel.Relids) && !known(key) {
+					out = append(out, PathKey{Expr: key, SortAsc: true})
+				}
+			}
+		}
+	}
 	return out
 }
 

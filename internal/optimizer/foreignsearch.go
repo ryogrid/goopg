@@ -445,6 +445,17 @@ type foreignRefs struct {
 	// row of a relation as a value, and "*" for a list of its columns.
 	seq []foreignRef
 	at  []foreignRefPos
+	// late is where those in PlaceHolders go, if it is set: PostgreSQL adds the
+	// columns for them after all others.
+	late *foreignRefs
+}
+
+// of is where the references in e go, what a name of the query stands for.
+func (r *foreignRefs) of(e Expr) *foreignRefs {
+	if c, ok := e.(*CaseExpr); ok && c.PlaceHolder && r.late != nil {
+		return r.late
+	}
+	return r
 }
 
 // foreignRefPos is one reference in the text of the query.
@@ -631,13 +642,14 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel, bindings []range
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
+					to := refs.of(r.cols[i])
 					known := WalkExprHostScope(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
 							qual := ""
 							if cr.SourceTableIdx != 0 {
 								qual = relationKey(cr.SourceTableIdx)
 							}
-							refs.add(qual, cr.Name)
+							to.add(qual, cr.Name)
 						}
 					})
 					if !known || exprHasSublinkPlan(r.cols[i]) {
@@ -689,6 +701,10 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel, bindings []range
 	resolve(&n.refs)
 	for i := range n.conjuncts {
 		resolve(&n.conjuncts[i].refs)
+	}
+	if late := n.refs.late; late != nil && len(late.seq) > 0 {
+		late.at, n.refs.late = nil, nil
+		n.conjuncts = append(n.conjuncts, foreignConjunct{refs: *late, opaque: true})
 	}
 }
 
@@ -875,6 +891,7 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{from: firstInFrom(s)}
+	need.refs.late = &foreignRefs{}
 	need.addStatement(s, &needCollector{ctx: ctx})
 	var bodies func([]*pulledDerivedRel)
 	bodies = func(pulled []*pulledDerivedRel) {

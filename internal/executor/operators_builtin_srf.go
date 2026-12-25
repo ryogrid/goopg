@@ -314,8 +314,7 @@ func pgStatFile(ctx *Context, args []Datum) ([]Row, error) {
 	mtime := fi.ModTime().Truncate(time.Second)
 	atime, ctime := mtime, mtime
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		atime = time.Unix(st.Atim.Sec, 0)
-		ctime = time.Unix(st.Ctim.Sec, 0)
+		atime, ctime = statTimes(st)
 	}
 	return []Row{{
 		NewIntDatum(fi.Size()),

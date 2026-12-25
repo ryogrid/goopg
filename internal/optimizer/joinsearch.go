@@ -113,6 +113,9 @@ type searchCtx struct {
 	// parameterised inner that needs one of them may sit only under an
 	// outer path that kept its columns (paramOuterKeepsRHS).
 	semiDerivedRHS RelSet
+	// holders has the relations that each PlaceHolder is computed from, ph_eval_at
+	// without outer joins.
+	holders []RelSet
 
 	// joinrels is PG's `root->join_rel_level`: `joinrels[lev]` holds every
 	// RelOptInfo whose relset has exactly `lev` base rels. Index 0 is unused
@@ -1130,4 +1133,21 @@ func prebuiltLeafDisabledNodes(cp costParams, leaf Node) int {
 		return disabledNodesFor(!cp.enableBitmapScan)
 	}
 	return 0
+}
+
+// setBaseRelsConsiderStartup is set_base_rel_consider_startup (allpaths.c): the only
+// relation on the inner side of a semi or anti join is read up to the first match
+// for each outer row, so a parameterized path of it that starts cheaply is kept.
+func (s *searchCtx) setBaseRelsConsiderStartup() {
+	rels := s.levelRels(1)
+	for _, sj := range s.joinInfoList {
+		if sj == nil || sj.Jointype != parser.JoinSemi && sj.Jointype != parser.JoinAnti {
+			continue
+		}
+		if r := sj.SynRighthand; r != 0 && r&(r-1) == 0 {
+			if i := bits.TrailingZeros32(uint32(r)); i < len(rels) && rels[i] != nil {
+				rels[i].ConsiderParamStartup = true
+			}
+		}
+	}
 }

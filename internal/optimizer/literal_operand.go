@@ -434,7 +434,7 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 	for i := range c.Whens {
 		results = append(results, &c.Whens[i].Then)
 	}
-	if cat == nil {
+	if cat == nil || c.PlaceHolder {
 		return nil
 	}
 	t := newLiteralTyper(cat)

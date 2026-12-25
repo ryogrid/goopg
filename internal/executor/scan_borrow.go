@@ -77,14 +77,40 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 	return true
 }
 
-// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself.
+// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
+// does the same for a foreign scan or a Merge Append, which can have a projection.
 func markGatherMergeBorrow(op Operator) {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
 	}
-	if gm, ok := op.(*gatherMergeOp); ok {
-		gm.borrowOut = true
+	switch o := op.(type) {
+	case *gatherMergeOp:
+		o.borrowOut = true
+	case *foreignScanOp: // its values are its own, too
+		o.borrowRows = true
+	case *projectOp:
+		if givesOwnValues(o.child) {
+			markGatherMergeBorrow(o.child)
+		}
+	case *setOp:
+		if o.mergesAll() && !scanBorrowDisabled {
+			o.mergeBorrow = max(o.mergeBorrow, mergeBorrowsRows)
+			markGatherMergeBorrow(o.left)
+			markGatherMergeBorrow(o.right)
+		}
 	}
+}
+
+// givesOwnValues tells whether op is a foreign scan or a Merge Append.
+func givesOwnValues(op Operator) bool {
+	if io, ok := op.(*instrumentedOp); ok {
+		op = io.inner
+	}
+	if s, ok := op.(*setOp); ok {
+		return s.mergesAll()
+	}
+	_, ok := op.(*foreignScanOp)
+	return ok
 }
 
 // markScanBorrowChain hands the seq scan at the bottom of op the borrow
@@ -136,6 +162,10 @@ func markScanBorrowChain(op Operator) {
 			// (M0122-0012 C21).
 			o.borrowRows = true
 			return
+		case *foreignScanOp:
+			// Only the row is reused, its values are memory of their own.
+			o.borrowRows = true
+			return
 		case *projectOp:
 			o.copyComputed = true
 			op = o.child
@@ -168,6 +198,7 @@ func markScanBorrowChain(op Operator) {
 				op = o.left
 				continue
 			}
+			o.replayBorrowed = true
 			op = joinBorrowProbeChild(o)
 		case *nestedLoopIndexJoinOp:
 			// The parameterised nested loop copies only the outer row's
@@ -190,19 +221,20 @@ func markScanBorrowChain(op Operator) {
 			// calls — it drains one branch, then the other — so both branches
 			// pass the borrow on (M0122-0012 slice 51; TPC-DS Q71's Parallel
 			// Append over three Parallel Hash Joins cloned every probe row).
-			// A Merge Append (nextMerge) holds each side's front row across
-			// calls, and the other set operations buffer, so they stop the
-			// walk.
-			if o.streaming && len(o.plan.MergeKeys) == 0 {
+			// A Merge Append (nextMerge) holds each side's front row, but asks
+			// that side again only when the row is used up. The other set
+			// operations buffer, so they stop the walk.
+			if o.mergesAll() {
+				o.mergeBorrow = mergeBorrowsCells
+			}
+			if o.streaming {
 				markScanBorrowChain(o.left)
 				markScanBorrowChain(o.right)
 			}
 			return
 		case *asyncAppendOp:
 			for _, m := range o.members {
-				if m.areq == nil {
-					markScanBorrowChain(m.op)
-				}
+				markScanBorrowChain(m.op) // a member is asked again only when its row is used up
 			}
 			return
 		default:
