@@ -274,6 +274,7 @@ type IntervalLit struct {
 	// the range truncation (see evalIntervalLit). unimplemented_feat #5(d-iv).
 	HasPrec bool
 	Prec    int
+	Typmod  int64 // of the qualifier
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that

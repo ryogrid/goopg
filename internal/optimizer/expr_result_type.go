@@ -83,7 +83,7 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		}
 		return catalog.Type{Name: x.Type}, true
 	case *IntervalLit:
-		return catalog.Type{Name: "interval"}, true
+		return x.resultType(), true
 	case *SubqueryExpr:
 		// A scalar sublink's value is its subplan's single output column
 		// (exprType of a SubLink / Param is the first target's type), e.g.
@@ -315,4 +315,12 @@ func typedElement(args []Expr) Expr {
 		}
 	}
 	return args[0]
+}
+
+func (e *IntervalLit) resultType() catalog.Type {
+	t := catalog.Type{Name: "interval"}
+	if e.Typmod != 0 {
+		t.Args = []int64{e.Typmod}
+	}
+	return t
 }

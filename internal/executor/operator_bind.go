@@ -239,9 +239,7 @@ type exprScope struct {
 	construct string
 	tables    []*catalog.Table
 	aliases   []string
-	// target is the type that the expression is assigned to, for a default.
-	target string
-	column *catalog.Column
+	column    *catalog.Column // for a default
 }
 
 func tableScope(construct, name string, cols []catalog.Column) exprScope {
@@ -306,15 +304,8 @@ func bindDefault(ctx *Context, e parser.Expr, col catalog.Column) (parser.Expr, 
 	if err != nil {
 		return nil, err
 	}
-	bound, _ = bindTreeNames(ctx, bound, "", exprScope{target: scalarTypeName(col.Type)})
-	return bound, nil
-}
-
-func scalarTypeName(t catalog.Type) string {
-	if t.IsArray {
-		return t.Name + "[]"
-	}
-	return t.Name
+	bound, _ = bindTreeNames(ctx, bound, "", exprScope{})
+	return bindDefaultLiteral(ctx, bound, col.Type), nil
 }
 
 // bindTextOperators is bindTreeOperators for an expression kept as text.

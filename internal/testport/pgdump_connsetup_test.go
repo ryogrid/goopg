@@ -8160,12 +8160,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			}
 			// **Slice 180 (asserted):** an interval-literal default. The `span`
 			// column carries `DEFAULT INTERVAL '1' day`, parsed as a *IntervalLit.
-			// validateDefaultExpr accepts it; both renderers now emit the native
-			// `INTERVAL '<n>' <unit>` form. Before the fix the node fell through to
-			// fmt.Sprintf("%v", e), so the dumped DEFAULT was a corrupt Go pointer
-			// string. Assert the interval literal survives intact.
-			if !strings.Contains(block, "DEFAULT INTERVAL '1' day") {
-				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT INTERVAL '1' day", block)
+			// Checked against PostgreSQL 18.3, which prints the constant.
+			if !strings.Contains(block, "DEFAULT '1 day'::interval,") {
+				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT '1 day'::interval,", block)
 			}
 			// **Slice 181 (asserted):** the boolean-test predicate family closes
 			// the last realistic fall-through-corruption gap in the column-DEFAULT

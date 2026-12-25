@@ -1,12 +1,10 @@
 package optimizer
 
 import (
-	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // CanonicalDateTimeLiteral reads a date, time, timetz, timestamp or
@@ -23,147 +21,30 @@ var CanonicalDateTimeLiteral func(typ, value string, settings PlannerSettings) (
 // plan cache reuses a plan across statements, where PG parses again. For a
 // prepared statement and a view LiteralClock has the time that they mean.
 func canonicalizeDateTimeLiterals(n Node, settings PlannerSettings) {
-	if CanonicalDateTimeLiteral == nil || n == nil {
-		return
+	if n != nil {
+		canonicalizeLiterals(settings, func(visit func(Expr)) { walkStatementExprs(n, visit) })
 	}
-	walkStatementExprs(n, literalFixer(settings))
 }
 
-// StoredLiterals calls note for the literals of date/time types that walk visits, with
-// their position and their value under settings. The text of an object that is stored
-// keeps the values that its literals had when it was made. convert reads a literal of an
-// array or a range type.
-func StoredLiterals(cat catalog.Catalog, settings PlannerSettings, walk func(func(Expr)), convert func(typ, value string) (string, bool), note func(pos int, value string)) {
+// CanonicalizeExprLiterals is canonicalizeDateTimeLiterals for an expression
+// outside of a plan.
+func CanonicalizeExprLiterals(e Expr, settings PlannerSettings) {
+	canonicalizeLiterals(settings, func(visit func(Expr)) { WalkExprDeep(e, visit) })
+}
+
+// WalkStatementExprs visits the expressions of a plan, also of one that changes
+// data.
+func WalkStatementExprs(n Node, visit func(Expr)) { walkStatementExprs(n, visit) }
+
+// WalkExprDeep visits e and what is below it, in subqueries too.
+func WalkExprDeep(e Expr, visit func(Expr)) {
+	walkExprTreeDeep(e, 0, func(e Expr, _ int) { visit(e) })
+}
+
+func canonicalizeLiterals(settings PlannerSettings, walk func(visit func(Expr))) {
 	if CanonicalDateTimeLiteral == nil {
 		return
 	}
-	types := argTyper{parsefunc.NewCatalog(cat)}
-	fix := literalFixer(settings)
-	literal := func(sc *StringConst, typ string) {
-		name, scalar := types.dateTimeType(typ)
-		switch {
-		case name == "":
-		case scalar:
-			c := &CastExpr{Operand: &StringConst{pos: sc.pos, Value: sc.Value}, TargetType: name}
-			fix(c)
-			note(sc.pos, c.Operand.(*StringConst).Value)
-		default:
-			if value, ok := convert(name, sc.Value); ok {
-				note(sc.pos, value)
-			}
-		}
-	}
-	walk(func(e Expr) {
-		fix(e)
-		switch x := e.(type) {
-		case *TypedStringLit:
-			if isDateTimeType(x.Type) {
-				note(x.Pos(), x.Value)
-			}
-		case *CastExpr:
-			if sc, ok := x.Operand.(*StringConst); ok && isUntypedSource(x.SourceType) {
-				literal(sc, x.TargetType)
-			}
-		}
-		for _, group := range unifiedArgs(e) {
-			typ := types.commonType(group)
-			for _, a := range group {
-				if sc, ok := a.(*StringConst); ok && typ != "" {
-					literal(sc, typ)
-				}
-			}
-		}
-	})
-}
-
-// dateTimeType is the type that a literal of the type named typ is read as, if its
-// meaning depends on the settings for date/time: the base type of a domain. scalar is
-// false for an array or a range.
-func (a argTyper) dateTimeType(typ string) (name string, scalar bool) {
-	oid := a.c.GetBaseType(a.c.TypeOID(catalog.Type{Name: typ}))
-	if oid == 0 {
-		return "", false
-	}
-	elem := cmp.Or(a.c.GetBaseElementType(oid), oid)
-	elem = a.c.GetBaseType(cmp.Or(a.c.RangeSubtype(elem), elem))
-	if elem == 0 || !isDateTimeType(a.c.GoopgTypeName(elem)) {
-		return "", false
-	}
-	return a.c.GoopgTypeName(oid), elem == oid
-}
-
-// WalkExprDeep calls fn for e and every expression in it, those of subqueries too.
-func WalkExprDeep(e Expr, fn func(Expr)) {
-	walkExprTreeDeep(e, 0, func(e Expr, _ int) { fn(e) })
-}
-
-// WalkStatementExprs calls fn for every expression of a statement of any kind.
-func WalkStatementExprs(n Node, fn func(Expr)) { walkStatementExprs(n, fn) }
-
-// unifiedArgs are the operands of e that get one type together.
-func unifiedArgs(e Expr) [][]Expr {
-	switch x := e.(type) {
-	case *BinaryOp:
-		if isDateTimeComparison(x.Op) {
-			return [][]Expr{{x.Left, x.Right}}
-		}
-	case *InExpr:
-		if x.Plan == nil && !x.Quantified {
-			return [][]Expr{append([]Expr{x.Operand}, x.List...)}
-		}
-	case *CaseExpr:
-		results, whens := []Expr{}, []Expr{}
-		if x.Else != nil {
-			results = append(results, x.Else)
-		}
-		for _, w := range x.Whens {
-			results, whens = append(results, w.Then), append(whens, w.When)
-		}
-		if x.Operand == nil {
-			return [][]Expr{results}
-		}
-		return [][]Expr{results, append(whens, x.Operand)}
-	case *FuncCall:
-		switch x.Name {
-		case "coalesce", "greatest", "least", "nullif", "array_construct":
-			return [][]Expr{x.Args}
-		}
-	}
-	return nil
-}
-
-// commonType is the name of the type that es get together, "" if it is not known.
-func (a argTyper) commonType(es []Expr) (name string) {
-	if len(es) == 0 { // array[]
-		return ""
-	}
-	defer func() {
-		if p := recover(); p != nil {
-			if _, ok := p.(parsefunc.Unresolved); !ok {
-				panic(p)
-			}
-			name = ""
-		}
-	}()
-	types := make([]uint32, len(es))
-	for i, e := range es {
-		types[i] = a.typeOf(e)
-		if sc, ok := e.(*StringConst); ok && !sc.BitString && types[i] == parsefunc.TextOID {
-			types[i] = parsefunc.UnknownOID
-		}
-	}
-	if oid := a.c.SelectCommonType(types); oid != 0 {
-		return a.c.GoopgTypeName(oid)
-	}
-	return ""
-}
-
-func isDateTimeType(name string) bool {
-	typ := commonTypeCanonical(name)
-	return typ == "interval" || castTargetTakesStringLiteral(typ)
-}
-
-func literalFixer(settings PlannerSettings) func(Expr) {
 	fix := func(typ string, value *string) {
 		if typ == "interval" {
 			*value = settings.pinInterval(*value)
@@ -177,7 +58,7 @@ func literalFixer(settings PlannerSettings) func(Expr) {
 		}
 	}
 	done := map[*TypedStringLit]bool{}
-	return func(e Expr) {
+	walk(func(e Expr) {
 		if b, ok := e.(*BinaryOp); ok && isDateTimeComparison(b.Op) {
 			// An untyped literal compared with a date/time operand takes the
 			// operand's type, as coerce_type does during parse analysis.
@@ -195,7 +76,7 @@ func literalFixer(settings PlannerSettings) func(Expr) {
 				fix(c.TargetType, &sc.Value)
 			}
 		}
-	}
+	})
 }
 
 // readLiteralSettings takes the settings that the meaning of a literal depends on from
