@@ -2920,6 +2920,21 @@ type Values struct {
 	RTID  int32
 }
 
+// plain reports rows without anything below a cast, as those of a bulk INSERT.
+func (n *Values) plain() bool {
+	for _, row := range n.Rows {
+		for _, e := range row {
+			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+				e = c.Operand
+			}
+			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a
 // system view: the OIDs of the views come from initdb.
 func (n *Values) IsCatalogScan() bool {

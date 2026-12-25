@@ -2,7 +2,6 @@ package nbtree
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -192,12 +191,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 // sortBulkItems sorts by key and, as comparetup_index_btree does, equal keys by
 // TID: that of a heap-only tuple is its root's, so the heap's order is not enough.
 func sortBulkItems(f indexFormat, items []item) {
-	sort.Slice(items, func(i, j int) bool {
-		if c := f.compare(items[i].key, items[j].key); c != 0 {
-			return c < 0
-		}
-		return compareItemPointers(items[i].ptr, items[j].ptr) < 0
-	})
+	sortByKey(f, items, func(it *item) ([]byte, storage.ItemPointer) { return it.key, it.ptr })
 }
 
 // BulkCreateWithOptions is BulkCreate with explicit Options.
@@ -272,7 +266,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	// Convert entries to internal items and sort by key.
 	items := make([]item, len(entries))
 	for i, e := range entries {
-		items[i] = item{ptr: e.Ptr, key: append([]byte(nil), e.Key...)}
+		items[i] = item{ptr: e.Ptr, key: e.Key}
 	}
 	sortBulkItems(bt.format(), items)
 
@@ -746,9 +740,6 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		}
 		return raws[i].key
 	}
-	// See buildLevel: computed one iteration ahead so the reserve and the flush
-	// that spends it are the same bytes (3b-3d).
-	var pendingSep []byte
 
 	for i, ri := range raws {
 		if curSlot == nil {
@@ -777,14 +768,14 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 				return nil, err
 			}
 		}
-		nextSep := separatorAt(i + 1)
 
 		// Capacity check: need room for a line pointer + the raw bytes, plus the
-		// body of the separator this page will have to carry.
+		// body of the separator this page will have to carry. The separator is
+		// formed only where the most that it can take does not fit.
 		h := storage.MustHeader(curSlot.Page())
 		free := int(h.Upper()) - int(h.Lower())
 		const itemIDSize = 4
-		need := itemIDSize + MaxAlign(len(ri.raw)) + bt.format().separatorReserve(nextSep)
+		need := itemIDSize + MaxAlign(len(ri.raw))
 		// Fill factor (perf-optimize-take3 candidate G, root cause). Packing a
 		// leaf to 100% means the FIRST later insert into it must split it, which
 		// is why an index built by CREATE INDEX / pgbench -i doubled in size
@@ -796,6 +787,9 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		if level == 0 {
 			need += leafFillFactorReserve(curSlot.Page())
 		}
+		if i+1 < len(raws) && free < need+MaxAlign(bt.format().bodySize(raws[i+1].key))+8 {
+			need += bt.format().separatorReserve(separatorAt(i + 1))
+		}
 		if free < need {
 			nextSlot, nextBlk, err := bt.pool.PinNew(bt.rel)
 			if err != nil {
@@ -803,7 +797,7 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 				bt.pool.Unpin(curSlot)
 				return nil, fmt.Errorf("btree bulk raw: PinNew next: %w", err)
 			}
-			highKey := pendingSep
+			highKey := separatorAt(i)
 			if highKey == nil {
 				highKey = raws[i].key // i == 0; see buildLevel
 			}
@@ -832,7 +826,6 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 			bt.pool.Unpin(curSlot)
 			return nil, fmt.Errorf("btree bulk raw: PageAddItemRaw: %w", err)
 		}
-		pendingSep = nextSep
 	}
 
 	if curSlot != nil {

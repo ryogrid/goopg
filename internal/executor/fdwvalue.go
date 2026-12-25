@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -317,6 +318,22 @@ func isoMicros(text []byte) (int64, bool) {
 	return (int64(days)*86400+int64(h*3600+m*60+s))*1e6 + micros, true
 }
 
+// isoDateTime reads a date or a timestamp without time zone in the form that all
+// settings of DateStyle and TimeZone read alike.
+func isoDateTime(typ string, text []byte) (Datum, bool) {
+	switch {
+	case typ == "timestamp":
+		if micros, ok := isoMicros(text); ok {
+			return Datum{Kind: KindTime, Int: micros}, true
+		}
+	case typ == "date" && len(text) == 10:
+		if days, ok := isoDays(text); ok {
+			return newDateDatumFromPGDays(days)
+		}
+	}
+	return Datum{}, false
+}
+
 // Datum converts a value that is to be assigned to column i, as Value does with
 // text. It needs an input made by newForeignRowInput.
 func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {
@@ -334,6 +351,38 @@ func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {
 		}
 	case foreignInputInt8:
 		if d.Kind == KindInt {
+			return d, nil
+		}
+	case foreignInputInt4:
+		if d.Kind == KindInt && d.Int == int64(int32(d.Int)) {
+			return d, nil
+		}
+	case foreignInputInt2:
+		if d.Kind == KindInt && d.Int == int64(int16(d.Int)) {
+			return d, nil
+		}
+	case foreignInputNumeric:
+		if d.Kind == KindNumeric && d.Flags == 0 && len(in.cols[i].Type.Args) == 0 {
+			return d, nil
+		}
+	case foreignInputVarchar:
+		if args := in.cols[i].Type.Args; d.Kind == KindString && (len(args) == 0 || int64(utf8.RuneCountInString(d.StringValue())) <= args[0]) {
+			return d, nil
+		}
+	case foreignInputBpchar:
+		if d.Kind == KindString && int64(utf8.RuneCountInString(d.StringValue())) <= in.cols[i].Type.Args[0] {
+			return NewStringDatum(catalog.PadBpchar(in.cols[i].Type, d.StringValue())), nil
+		}
+	case foreignInputTimestamp:
+		if d.Kind == KindTime && d.TimeSub == 0 {
+			return d, nil
+		}
+	case foreignInputTimestamptz:
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimestampTZ && d.Int != math.MaxInt64 && d.Int != math.MinInt64 {
+			return d, nil
+		}
+	case foreignInputDate:
+		if d.IsDate() {
 			return d, nil
 		}
 	}

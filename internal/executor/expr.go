@@ -6211,6 +6211,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	case "date":
 		// Cast to date: truncate KindTime to midnight UTC, parse strings as dates. M0097-0004.
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			s := d.StringValue()
 			// 'infinity' / '-infinity' → DATEVAL_NOEND / NOBEGIN (#5(d-iv)).
 			if inf, ok := parseDateSpecialLiteral(s, nowFromCtx(ctx), timeZoneFromCtx(ctx)); ok {
@@ -6307,6 +6310,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// Cast to timestamp: parse strings, retag KindTime. M0097-0004.
 		tz := isTimestampTZTypeName(targetType)
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			// 'infinity' / '-infinity' have no finite time.Time (#5(d-iv)).
 			if inf, ok := parseTimestampSpecialLiteral(d.StringValue(), nowFromCtx(ctx), tz, timeZoneFromCtx(ctx)); ok {
 				return inf, nil
@@ -6436,6 +6442,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return numericFromInt(d.Int), nil
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
+			if v, scale, ok := parseNumericFastScale(s, -1); ok {
+				return NewNumericInt64Datum(v, scale), nil
+			}
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
 			if special, ok := numericSpecialDatum(s); ok {
 				return special, nil

@@ -357,9 +357,91 @@ func analyzableStmt(stmt parser.Stmt) parser.Stmt {
 	return nil
 }
 
-type paramTypes struct {
-	types []catalog.Type
-	oids  []uint32
+// analyzedStmt is what Parse finds out about a statement.
+type analyzedStmt struct {
+	types    []catalog.Type
+	oids     []uint32 // of the types that were not declared
+	noResult bool
+	// paramRows reports the VALUES of firstRowOnly.
+	paramRows bool
+	tree     parser.Stmt // if it is still as the parser made it
+}
+
+// returnsNothing reports a statement without a result set: ChoosePortalStrategy
+// makes it a PORTAL_MULTI_QUERY, whatever its rules are.
+func returnsNothing(stmt parser.Stmt) bool {
+	switch x := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(x.Returning) == 0
+	case *parser.UpdateStmt:
+		return len(x.Returning) == 0
+	case *parser.DeleteStmt:
+		return len(x.Returning) == 0
+	case *parser.MergeStmt:
+		return len(x.Returning) == 0
+	}
+	return false
+}
+
+const maxBindParams = 65535
+
+// firstRowOnly returns stmt with the first of its rows, if this row says all
+// there is to know: the values are parameters of their own or DEFAULT, and the rows
+// differ in the numbers only. A bulk INSERT of a foreign table is of this form.
+func firstRowOnly(stmt parser.Stmt) (*parser.InsertStmt, bool) {
+	x, ok := stmt.(*parser.InsertStmt)
+	if !ok || x.With != nil || x.Select != nil || x.OnConflict != nil || len(x.Returning) > 0 || len(x.Rows) == 0 {
+		return nil, false
+	}
+	if slices.ContainsFunc(x.ColumnPaths, func(p []parser.Indirection) bool { return len(p) > 0 }) {
+		return nil, false
+	}
+	var seen []bool // by number
+	for _, row := range x.Rows {
+		if len(row) != len(x.Rows[0]) {
+			return nil, false
+		}
+		for i, e := range row {
+			switch v := e.(type) {
+			case *parser.ParamRef:
+				if _, same := x.Rows[0][i].(*parser.ParamRef); !same || v.Number < 1 || v.Number > maxBindParams {
+					return nil, false
+				}
+				if n := v.Number + 1 - len(seen); n > 0 {
+					seen = append(seen, make([]bool, n+len(seen))...)
+				}
+				if seen[v.Number] {
+					return nil, false
+				}
+				seen[v.Number] = true
+			case *parser.DefaultMarker:
+				if _, same := x.Rows[0][i].(*parser.DefaultMarker); !same {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+		}
+	}
+	first := *x
+	first.Columns, first.ColumnPos = slices.Clone(x.Columns), slices.Clone(x.ColumnPos)
+	first.Rows = [][]parser.Expr{slices.Clone(x.Rows[0])}
+	return &first, true
+}
+
+// rowParamTypes gives the parameters of the other rows of x the types of those of
+// the first.
+func rowParamTypes(x *parser.InsertStmt, types []catalog.Type, oids []uint32) {
+	for i, e := range x.Rows[0] {
+		p, ok := e.(*parser.ParamRef)
+		if !ok {
+			continue
+		}
+		for _, row := range x.Rows[1:] {
+			n := row[i].(*parser.ParamRef).Number
+			types[n-1], oids[n-1] = types[p.Number-1], oids[p.Number-1]
+		}
+	}
 }
 
 // statementCache keeps what was found out about a statement, as an unnamed one is

@@ -11978,7 +11978,9 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 	pkv := make([]int, 0, len(act.Columns))
 	for _, pkCol := range act.Columns {
 		col, ok := o.ctx.Catalog.LookupColumn(tbl, pkCol)
-		if !ok {
+		// A column that is NOT NULL already needs no check, as in
+		// set_attnotnull and ATRewriteTables.
+		if !ok || col.NotNull {
 			continue
 		}
 		pkv = append(pkv, col.Ordinal)
@@ -13743,6 +13745,8 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 	sctx := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctx.Release()
 	sameShape := leafTbl == targetTbl
+	info := resolveColTypeInfo(leafTbl.Columns)
+	var inserter committedInserter
 	var leafRow Row
 	var outRow Row
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
@@ -13766,13 +13770,13 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 				continue
 			}
 			// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
-			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
+			if !inserter.wrote(o.ctx, &tuple.Header) && !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				continue
 			}
 			if leafRow == nil || len(leafRow) != len(leafTbl.Columns) {
 				leafRow = make(Row, len(leafTbl.Columns))
 			}
-			if decErr := DecodeHeapTupleRowInto(leafRow, leafTbl.Columns, tuple, sctx); decErr != nil {
+			if decErr := decodeHeapTupleInfo(leafRow, leafTbl.Columns, info, tuple, sctx); decErr != nil {
 				o.ctx.Pool.Unpin(slot)
 				return decErr
 			}
@@ -14512,6 +14516,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
 	hasExpr := indexHasExprKey(idx)
+	info := resolveColTypeInfo(tbl.Columns)
+	if !hasExpr && predExpr == nil {
+		for i := range info {
+			info[i].skip = !slices.ContainsFunc(cols, func(c *catalog.Column) bool { return c != nil && c.Ordinal == i })
+		}
+	}
+	var inserter committedInserter
 	describe := func(row Row, nullText string) string {
 		if hasExpr {
 			return expressionBuildKeyDescription(o.ctx, idx, row, nullText)
@@ -14535,7 +14546,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			if err != nil {
 				continue
 			}
-			build := indexBuildVisibility(o.ctx, tuple.Header, horizon)
+			build := indexBuild{index: true, unique: true, live: true}
+			if !inserter.wrote(o.ctx, &tuple.Header) {
+				build = indexBuildVisibility(o.ctx, tuple.Header, horizon)
+			}
 			// Counted before any predicate or decode skip: PG's reltuples is
 			// the heap's live-tuple count, not the index's entry count.
 			if build.live {
@@ -14564,7 +14578,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// Use DecodeHeapTupleRowInto (not decodePhysicalPGRowIntoMctx) so that
 			// the null bitmap is respected — rows with null non-key columns (e.g. box)
 			// were previously skipped with a "truncated" decode error.
-			if decErr := DecodeHeapTupleRowInto(scanRow, tbl.Columns, tuple, sctxDDL); decErr != nil {
+			if decErr := decodeHeapTupleInfo(scanRow, tbl.Columns, info, tuple, sctxDDL); decErr != nil {
 				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
@@ -14665,20 +14679,9 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				deadEntries = append(deadEntries, entry)
 				continue
 			}
-			if checkDup {
-				// Capture the rendered "Key (cols)=(vals)" description now —
-				// after the post-sort duplicate walk below the source row is
-				// gone, and only the entry list survives. Builds that skip the
-				// duplicate scan never read KeyDesc, so skip the per-row string
-				// allocation. M0134-0002 C3 slice 2; M0134-0005af widened the
-				// gate from `unique` to `checkDup` so an ALTER TABLE … ADD
-				// EXCLUDE build (non-unique, checkDup=true) also captures it.
-				// An expression is evaluated again only for the row at fault.
-				if !hasExpr {
-					entry.KeyDesc = describe(row, "")
-				} else if ptr.Offset != i {
-					tupleOf[ptr] = storage.ItemPointer{Block: blk, Offset: i}
-				}
+			// The row at fault is read again to describe its key.
+			if checkDup && ptr.Offset != i {
+				tupleOf[ptr] = storage.ItemPointer{Block: blk, Offset: i}
 			}
 			entries = append(entries, entry)
 		}
@@ -14708,18 +14711,16 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		// tuplesortvariants.c:1686-1693). No errposition — Pos stays 0.
 		// M0134-0002 C3 slice 2.
 		if di := sortBuildEntriesFindDuplicate(o.ctx.pgIndexKeyDesc(idx), entries); di >= 0 {
-			if hasExpr {
-				for _, i := range []int{di - 1, di} {
-					tid, ok := tupleOf[entries[i].Ptr]
-					if !ok {
-						tid = entries[i].Ptr
-					}
-					row, err := fetchHeapRow(o.ctx, tbl, tid)
-					if err != nil {
-						return nil, err
-					}
-					entries[i].KeyDesc = describe(row, "")
+			for _, i := range []int{di - 1, di} {
+				tid, ok := tupleOf[entries[i].Ptr]
+				if !ok {
+					tid = entries[i].Ptr
 				}
+				row, err := fetchHeapRow(o.ctx, tbl, tid)
+				if err != nil {
+					return nil, err
+				}
+				entries[i].KeyDesc = describe(row, "")
 			}
 			if idx.IsExclusion {
 				// PG's exclusion-constraint build-time DETAIL needs BOTH
