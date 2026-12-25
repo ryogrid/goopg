@@ -167,9 +167,6 @@ func (a argTyper) call(x *FuncCall) uint32 {
 	if x.SQLName != "" {
 		name = x.SQLName
 	}
-	if strings.Contains(name, RangeOpTypeSep) {
-		return 0
-	}
 	switch name {
 	case "array_construct":
 		if len(x.Args) == 0 {

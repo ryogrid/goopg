@@ -57,14 +57,6 @@ func TestExpressionIndexKeyRejectsBoxAndInt4Range(t *testing.T) {
 			keyExpr: boxKeyExpr(),
 			datum:   NewStringDatum("(1,1),(2,2)"),
 		},
-		{
-			name:    "int4range",
-			table:   "CREATE TABLE exprgate_range_t (r int4range)",
-			index:   "CREATE INDEX exprgate_range_idx ON exprgate_range_t ((r))",
-			typ:     "int4range",
-			code:    "0A000",
-			message: `btree v0 only supports int4 / numeric keys, got "int4range"`,
-		},
 	}
 	for _, tc := range cases {
 		if err := runDDL(t, ctx, tc.table); err != nil {

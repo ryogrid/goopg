@@ -358,7 +358,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 			}
 			return f.comparison(t, parser.OpEq, args[0], args[len(args)-1]), t.call(x)
 		}
-		if unlistedFuncNames[name] || strings.ContainsAny(name, "."+RangeOpTypeSep) {
+		if unlistedFuncNames[name] || strings.Contains(name, ".") {
 			return nil, 0
 		}
 		types := make([]uint32, len(args))

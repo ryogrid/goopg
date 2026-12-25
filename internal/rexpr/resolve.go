@@ -921,9 +921,6 @@ func (r *resolver) call(x *optimizer.FuncCall) Node {
 	if x.SQLName != "" {
 		name = x.SQLName
 	}
-	if strings.Contains(name, optimizer.RangeOpTypeSep) {
-		parsefunc.Fail("function " + name)
-	}
 	switch name {
 	case "array_construct":
 		return r.arrayExpr(x.Args, 0, 0, -1)

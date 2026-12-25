@@ -526,7 +526,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 }
 
 // evalRangeConstructor implements range_constructor2 / range_constructor3 for
-// the six built-in range types (pg_proc.dat OIDs 3840/3841, 3844/3845,
+// a user's range type and the six built-in ones (pg_proc.dat OIDs 3840/3841, 3844/3845,
 // 3933/3934, 3937/3938, 3941/3942, 3945/3946 — all already present in goopg's
 // pg_proc seed, which is why they resolve in the catalog but used to 42883 at
 // execution: the catalog advertised a function the executor never implemented).
@@ -534,7 +534,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 // Both are proisstrict = 'f': a NULL bound means an INFINITE bound, not a NULL
 // result. A NULL flags argument, however, is its own error.
 func evalRangeConstructor(name string, args []Datum, pos int, ctx *Context) (Datum, error) {
-	info, ok := builtinRangeTypes[name]
+	info, ok := lookupRangeTypeForIO(name, ctx)
 	if !ok {
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %s does not exist", name)}

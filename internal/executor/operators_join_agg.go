@@ -2546,7 +2546,9 @@ const (
 const groupChunkGroups = 32
 
 type aggRuntime struct {
-	json *jsonAggState // of json_agg and its relatives
+	json   *jsonAggState // of json_agg and its relatives
+	ranges *rangeCalc    // of range_agg and range_intersect_agg
+	spans  spans         // of range_agg
 	hasValue bool
 	value    Datum
 	// sum tracks INT-only running sums; numericSum tracks the
@@ -4885,6 +4887,29 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.arrayElemKeys = append(st.arrayElemKeys, keys)
 		}
 		st.hasValue = true
+	case "range_agg", "range_intersect_agg":
+		if st.ranges == nil {
+			if st.ranges = newRangeCalc(o.ctx, call.InputType.Name); st.ranges == nil {
+				return &ExecError{Code: "XX000", Message: name + " called with a type that is not a range"}
+			}
+		}
+		switch {
+		case name == "range_agg":
+			s, err := st.ranges.spansOf(o.retain(arg))
+			if err != nil {
+				return err
+			}
+			st.spans = append(st.spans, s...)
+		case !st.hasValue:
+			st.value = o.retain(arg)
+		default:
+			d, err := intersectRanges(st.ranges, st.value, arg)
+			if err != nil {
+				return err
+			}
+			st.value = d
+		}
+		st.hasValue = true
 	case "any_value":
 		// any_value(x) — return the first non-null value seen.
 		if !st.hasValue && !arg.IsNull() {
@@ -5658,6 +5683,16 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		d, ferr := finishWithinGroupAgg(*st, *call, o.ctx, newSortCompare(o.ctx, &err))
 		return d, cmp.Or(err, ferr)
 	}
+	if call.UserAgg == nil && strings.EqualFold(call.Name, "range_agg") {
+		if !st.hasValue {
+			return NullDatum, nil
+		}
+		s, err := st.ranges.normalize(st.spans)
+		if err != nil {
+			return NullDatum, err
+		}
+		return st.ranges.multirange(s), nil
+	}
 	// Handle user-defined aggregates first.
 	if call.UserAgg != nil {
 		ua := call.UserAgg
@@ -5969,7 +6004,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return NewStringDatum(formatTextArrayWithNulls(sortedElems, sortedNulls))
 		}
 		return NewStringDatum(formatTextArrayWithNulls(st.arrayElems, st.arrayElemNull))
-	case "any_value":
+	case "any_value", "range_intersect_agg":
 		if !st.hasValue {
 			return NullDatum
 		}

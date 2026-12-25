@@ -8288,7 +8288,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
 						if resolved, err2 := resolve(fc2.Args[0]); err2 == nil {
-							arrType = unnestElemType(resolved).Name
+							arrType = unnestType(ctx.cat, resolved).Name
 						}
 					}
 					retType = catalog.Type{Name: arrType}
@@ -9057,7 +9057,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if len(colAliases) > 0 {
 			colName = colAliases[0]
 		}
-		elemType := unnestElemType(arrExpr)
+		elemType := unnestType(cat, arrExpr)
 		tbl := &catalog.Table{
 			Name: alias,
 			Columns: []catalog.Column{
@@ -9090,7 +9090,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if i < len(colAliases) {
 			colName = colAliases[i]
 		}
-		elemType := unnestElemType(arrExpr)
+		elemType := unnestType(cat, arrExpr)
 		tableCols = append(tableCols, catalog.Column{Name: colName, Type: elemType, Ordinal: i})
 		schema = append(schema, SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx})
 	}
@@ -10634,23 +10634,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			return WindowFunc{}, err
 		}
 		inputTyp := exprType(argResolved)
-		var outTyp catalog.Type
-		switch name {
-		case "count":
-			outTyp = catalog.Type{Name: "int8"}
-		case "sum":
-			outTyp = sumResultType(inputTyp)
-		case "avg":
-			if strings.EqualFold(inputTyp.Name, "interval") && !inputTyp.IsArray {
-				outTyp = catalog.Type{Name: "interval"} // interval_avg. M0149-0001h1a79.
-			} else if isFloatTypeName(inputTyp.Name) {
-				outTyp = catalog.Type{Name: "float8"}
-			} else {
-				outTyp = catalog.Type{Name: "numeric"}
-			}
-		case "min", "max":
-			outTyp = minMaxType(inputTyp)
-		}
+		outTyp := plainAggregateType(inputCtx.cat, name, argResolved)
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
 	case "first_value", "last_value":
 		if fc.Star || fc.Distinct || len(fc.Args) != 1 {
@@ -10736,12 +10720,13 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if len(args) > 0 {
 			argType = exprType(args[0])
 		}
-		// The concrete result type is resolved by the executor's
-		// aggregate machinery (aggHelper.applyAgg/finishAgg via
-		// windowFuncToAggregateCall), same as the ordinary (non-window)
-		// aggregate path — "unknown" here mirrors resolveExpr's default
-		// FuncCall handling for these same names.
 		outType := catalog.Type{Name: "unknown"}
+		if len(args) > 0 {
+			if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, windowArgPointers(args)...); err != nil {
+				return WindowFunc{}, err
+			}
+			outType = plainAggregateType(inputCtx.cat, name, args[0])
+		}
 		if j, ok := JSONAggregate(name); ok {
 			if err := j.args(name, args, false, fc.Pos()); err != nil {
 				return WindowFunc{}, err
@@ -12111,9 +12096,6 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
-			return e, nil
-		}
 		if x.Op == parser.OpConcat {
 			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
@@ -12247,7 +12229,6 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
-		rangeBoundCall(fc, agg.cat)
 		if err := resolveMathCall(fc, x, agg.cat); err != nil {
 			return nil, err
 		}
@@ -12432,9 +12413,6 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
-			return e, nil
-		}
 		if x.Op == parser.OpConcat {
 			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
@@ -12542,7 +12520,6 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return foldPgTypeof(x.Pos(), args[0]), nil
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
-		rangeBoundCall(fc, win.input.cat)
 		if err := resolveMathCall(fc, x, win.input.cat); err != nil {
 			return nil, err
 		}
@@ -12890,6 +12867,87 @@ func walkWindowDef(w *parser.WindowDef, fn func(*parser.FuncCall) error) error {
 	return nil
 }
 
+// plainAggregateType is the result type of a built-in aggregate that is no ordered-set
+// aggregate, or unknown.
+func plainAggregateType(cat catalog.Catalog, name string, argExpr Expr) catalog.Type {
+	outType := catalog.Type{Name: "unknown"}
+	switch name {
+	case "count":
+		outType = catalog.Type{Name: "int8"}
+	case "array_agg":
+		// array_agg(expr) returns the element type with [] suffix. M0097-0035.
+		if argExpr != nil {
+			et := exprType(argExpr)
+			if strings.HasSuffix(et.Name, "[]") {
+				// array_agg(anyarray) returns the input's own array type
+				// — one dimension deeper, same type. M0146-0033.
+				outType = et
+			} else if et.Name != "" && et.Name != "unknown" {
+				outType = catalog.Type{Name: arrayNameOf(et)}
+			} else {
+				outType = catalog.Type{Name: "text[]"}
+			}
+		} else {
+			outType = catalog.Type{Name: "text[]"}
+		}
+	case "sum":
+		outType = sumResultType(exprType(argExpr))
+	case "avg":
+		// avg(float4/float8) returns float8; avg(integer types) returns numeric. M0097-0020.
+		argType := exprType(argExpr)
+		if argType.Name == "interval" && !argType.IsArray {
+			outType = catalog.Type{Name: "interval"} // interval_avg. M0149-0001h1a79.
+		} else if isFloatTypeName(argType.Name) {
+			outType = catalog.Type{Name: "float8"}
+		} else {
+			outType = catalog.Type{Name: "numeric"}
+		}
+	case "string_agg":
+		// string_agg(expr, delimiter) returns the same type as its first arg
+		// (text for text input, bytea for bytea input). M0097-0115.
+		outType = typeWithoutTypmod(exprType(argExpr))
+		if outType.Name == "" || outType.Name == "unknown" {
+			outType = catalog.Type{Name: "text"}
+		}
+	case "min", "max":
+		outType = minMaxType(exprType(argExpr))
+	case "bool_and", "bool_or", "every":
+		outType = catalog.Type{Name: "bool"}
+	case "bit_and", "bit_or", "bit_xor", "any_value":
+		outType = typeWithoutTypmod(exprType(argExpr))
+		if outType.Name == "" || outType.Name == "unknown" {
+			outType = catalog.Type{Name: "text"}
+		}
+	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
+		outType = catalog.Type{Name: "numeric"}
+		if isFloatTypeName(exprType(argExpr).Name) {
+			outType = catalog.Type{Name: "float8"}
+		}
+	case "xmlagg":
+		outType = catalog.Type{Name: "xml"}
+	case "range_agg", "range_intersect_agg":
+		outType = typeWithoutTypmod(exprType(argExpr))
+		if name == "range_agg" {
+			outType = multirangeOf(cat, outType)
+		}
+	case "regr_count":
+		outType = catalog.Type{Name: "int8"}
+	case "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
+		"regr_r2", "regr_slope", "regr_intercept",
+		"covar_pop", "covar_samp", "corr":
+		outType = catalog.Type{Name: "float8"}
+	}
+	return outType
+}
+
+func windowArgPointers(args []Expr) []*Expr {
+	out := make([]*Expr, len(args))
+	for i := range args {
+		out[i] = &args[i]
+	}
+	return out
+}
+
 func isAggregateFunc(fc *parser.FuncCall) bool {
 	// Window functions (with OVER clause) are NOT aggregates.
 	if fc.Over != nil {
@@ -12937,7 +12995,7 @@ func isAggregateFuncName(fc *parser.FuncCall) bool {
 		"json_agg_strict", "jsonb_agg_strict",
 		"json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
 		"jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict",
-		"xmlagg", "any_value",
+		"xmlagg", "any_value", "range_agg", "range_intersect_agg",
 		// Ordered-set aggregates (only aggregate form, not window)
 		"percentile_cont", "percentile_disc", "mode":
 		return true
@@ -13460,67 +13518,8 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}
 		}
 	}
-	outType := catalog.Type{Name: "unknown"}
+	outType := plainAggregateType(cat, name, argExpr)
 	switch name {
-	case "count":
-		outType = catalog.Type{Name: "int8"}
-	case "array_agg":
-		// array_agg(expr) returns the element type with [] suffix. M0097-0035.
-		if argExpr != nil {
-			et := exprType(argExpr)
-			if strings.HasSuffix(et.Name, "[]") {
-				// array_agg(anyarray) returns the input's own array type
-				// — one dimension deeper, same type. M0146-0033.
-				outType = et
-			} else if et.Name != "" && et.Name != "unknown" {
-				outType = catalog.Type{Name: arrayNameOf(et)}
-			} else {
-				outType = catalog.Type{Name: "text[]"}
-			}
-		} else {
-			outType = catalog.Type{Name: "text[]"}
-		}
-	case "sum":
-		outType = sumResultType(exprType(argExpr))
-	case "avg":
-		// avg(float4/float8) returns float8; avg(integer types) returns numeric. M0097-0020.
-		argType := exprType(argExpr)
-		if argType.Name == "interval" && !argType.IsArray {
-			outType = catalog.Type{Name: "interval"} // interval_avg. M0149-0001h1a79.
-		} else if isFloatTypeName(argType.Name) {
-			outType = catalog.Type{Name: "float8"}
-		} else {
-			outType = catalog.Type{Name: "numeric"}
-		}
-	case "string_agg":
-		// string_agg(expr, delimiter) returns the same type as its first arg
-		// (text for text input, bytea for bytea input). M0097-0115.
-		outType = typeWithoutTypmod(exprType(argExpr))
-		if outType.Name == "" || outType.Name == "unknown" {
-			outType = catalog.Type{Name: "text"}
-		}
-	case "min", "max":
-		outType = minMaxType(exprType(argExpr))
-	case "bool_and", "bool_or", "every":
-		outType = catalog.Type{Name: "bool"}
-	case "bit_and", "bit_or", "bit_xor", "any_value":
-		outType = typeWithoutTypmod(exprType(argExpr))
-		if outType.Name == "" || outType.Name == "unknown" {
-			outType = catalog.Type{Name: "text"}
-		}
-	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
-		outType = catalog.Type{Name: "numeric"}
-		if isFloatTypeName(exprType(argExpr).Name) {
-			outType = catalog.Type{Name: "float8"}
-		}
-	case "xmlagg":
-		outType = catalog.Type{Name: "xml"}
-	case "regr_count":
-		outType = catalog.Type{Name: "int8"}
-	case "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
-		"regr_r2", "regr_slope", "regr_intercept",
-		"covar_pop", "covar_samp", "corr":
-		outType = catalog.Type{Name: "float8"}
 	// Ordered-set aggregates (M0097-0035).
 	case "percentile_cont":
 		// (float8, float8) or (float8, interval), or an array of fractions.
@@ -20063,6 +20062,9 @@ func exprType(e Expr) catalog.Type {
 		case "unnest":
 			// unnest(array) returns the element type. M0097-0106.
 			// Strip ALL [] suffixes to handle 2D arrays (e.g. int[][] → int). M0097-0125.
+			if x.ResultType != "" { // of a multirange
+				return catalog.Type{Name: x.ResultType}
+			}
 			if len(x.Args) == 1 {
 				return unnestElemType(x.Args[0])
 			}
@@ -21596,9 +21598,6 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
-			return e, nil
-		}
 		if x.Op == parser.OpConcat {
 			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
@@ -21752,7 +21751,6 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
-		rangeBoundCall(fc, ctx.cat)
 		if err := resolveMathCall(fc, x, ctx.cat); err != nil {
 			return nil, err
 		}

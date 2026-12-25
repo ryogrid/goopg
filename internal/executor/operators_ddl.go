@@ -16121,6 +16121,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// btree/inet_ops opclass (cidr binary-coerces to it).
 		isInetType(name) || isCidrType(name) ||
 		name == "jsonb" || // btree_jsonb_key.go
+		catalog.IsBuiltinRangeType(name) || // the order image of key_image.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
 		isMoneyTypeName(name)
 }
@@ -16130,7 +16131,7 @@ func isSupportedBTreeKeyType(name string) bool {
 // carries gist/spgist/brin only), so PG raises 42704 "data type box has no
 // default operator class for access method \"btree\"" with a HINT (indexcmds.c
 // ResolveOpClass -> GetDefaultOpClass -> InvalidOid, ~2270-2277). Every other
-// type goopg rejects here is one PG *can* btree-index (int4range via range_ops)
+// type goopg rejects here is one PG *can* btree-index (a user's range type via range_ops)
 // or one the v0 encoder has not implemented yet — those keep the honest 0A000.
 func btreeKeyTypeRejectionError(typName string, pos int) *ExecError {
 	if typName == "box" {
@@ -23791,6 +23792,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				return err
 			}
 			syncRangeTypeToCatalogHeap(o.ctx, rt)
+			if err := o.createRangeConstructors(rt); err != nil {
+				return err
+			}
 			// B2.1c: no bespoke WAL record — the pg_type + pg_range heap
 			// inserts (syncRangeTypeToCatalogHeap above) ARE the journal
 			// (kind 81 retired); reload = reloadUserRangeTypesFromHeap.

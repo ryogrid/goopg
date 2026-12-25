@@ -2819,7 +2819,7 @@ func isValidSQLTypeName(t string) bool {
 		`"char"`:
 		return true
 	}
-	return false
+	return strings.HasSuffix(s, "range") && parsefunc.IsBuiltinType(s)
 }
 
 func stmtSQL(sql string, stmts []parser.Stmt, idx int) string {

@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/partition"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
@@ -397,10 +398,13 @@ func memberKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 	if enc := newKeyEncoder(ctx, t); enc != nil {
 		return enc
 	}
-	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if ok {
 		if base, ok := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); ok {
 			t = base
 		}
+	}
+	if ok || parsefunc.IsBuiltinType(t.Name) {
 		if key := partitionKeyEncoder(im, partition.KeyCol{Name: t.Name, Type: t}); key != nil {
 			return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
 				d, err := inputOfText(ctx, t, d)
@@ -548,27 +552,13 @@ func multirangeElement(ctx *Context, name string) (string, bool) {
 // multirangeKeyEncoder is the order of multirange_cmp.
 func multirangeKeyEncoder(enc keyEncoder) keyEncoder {
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
-		s := strings.TrimSpace(d.StringValue())
-		if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-			return nil, &ExecError{Code: "22P02", Message: "malformed multirange literal: \"" + s + "\""}
+		texts, err := splitMultirange(d.StringValue(), 0)
+		if err != nil {
+			return nil, err
 		}
-		s = s[1 : len(s)-1]
-		start, open, quoted := 0, false, false
-		var err error
-		for i := 0; i < len(s); i++ {
-			switch c := s[i]; {
-			case c == '\\':
-				i++
-			case c == '"':
-				quoted = !quoted
-			case quoted:
-			case !open && (c == '[' || c == '('):
-				start, open = i, true
-			case open && (c == ']' || c == ')'):
-				open = false
-				if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), NewStringDatum(s[start:i+1])); err != nil {
-					return nil, err
-				}
+		for _, t := range texts {
+			if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), NewStringDatum(t)); err != nil {
+				return nil, err
 			}
 		}
 		return append(buf, arrayKeyEnd), nil
