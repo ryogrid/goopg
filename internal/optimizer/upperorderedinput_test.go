@@ -141,19 +141,19 @@ func TestInputNodePathkeysPrefersTheSearchedRootsValidatedClaim(t *testing.T) {
 func TestStampSearchPathkeysCannotFailThePlan(t *testing.T) {
 	proj := &Project{Child: upperOrderedInput(10), schema: upperOrderedSchema()}
 	markSearchedTree(proj)
-	if got := stampSearchPathkeys(proj, nil); got != Node(proj) {
+	if got := stampSearchPathkeys(proj, nil, 0); got != Node(proj) {
 		t.Fatal("a nil path must hand the root back")
 	}
-	if got := stampSearchPathkeys(proj, &Path{}); got != Node(proj) || len(searchedTreePathkeys(proj)) != 0 {
+	if got := stampSearchPathkeys(proj, &Path{}, 0); got != Node(proj) || len(searchedTreePathkeys(proj)) != 0 {
 		t.Fatal("a path with no pathkeys must stamp nothing")
 	}
-	if got := stampSearchPathkeys(nil, &Path{Pathkeys: []PathKey{{Expr: &ColumnRef{Name: "k"}}}}); got != nil {
+	if got := stampSearchPathkeys(nil, &Path{Pathkeys: []PathKey{{Expr: &ColumnRef{Name: "k"}}}}, 0); got != nil {
 		t.Fatal("a nil root must stay nil")
 	}
 	// A node that cannot carry the tag is declined, not panicked on: unlike
 	// `markSearchedTree`, a missing ordering claim is sound.
 	lim := &Limit{Child: proj}
-	if got := stampSearchPathkeys(lim, &Path{Pathkeys: []PathKey{{Expr: &ColumnRef{Name: "k"}}}}); got != Node(lim) {
+	if got := stampSearchPathkeys(lim, &Path{Pathkeys: []PathKey{{Expr: &ColumnRef{Name: "k"}}}}, 0); got != Node(lim) {
 		t.Fatal("a non-carrier root must be handed back untouched")
 	}
 }

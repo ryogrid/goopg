@@ -1,0 +1,286 @@
+-- Sublinks with aggregates of the query above them, over a remote grouping.
+create table gsl_a (id int primary key, v int, w text); insert into gsl_a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table gsl_b (id int primary key, v int, w text); insert into gsl_b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze gsl_a, gsl_b;
+CREATE TABLE
+INSERT 0 1000
+VACUUM
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server gsl_lb foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server gsl_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table gsl_fa (id int, v int, w text) server gsl_lb options (table_name 'gsl_a'); create foreign table gsl_fb (id int, v int, w text) server gsl_lb options (table_name 'gsl_b');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select distinct (select count(*) filter (where a.v = 6 and a.id < 10) from gsl_fb b where b.id = 6) from gsl_fa a where a.v % 6 = 0 order by 1;
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Unique
+   Output: ((SubPlan 1))
+   ->  Sort
+         Output: ((SubPlan 1))
+         Sort Key: ((SubPlan 1))
+         ->  Foreign Scan
+               Output: (SubPlan 1)
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT count(*) FILTER (WHERE ((v = 6) AND (id < 10))) FROM public.gsl_a WHERE (((v % 6) = 0))
+               SubPlan 1
+                 ->  Foreign Scan on public.gsl_fb b
+                       Output: (count(*) FILTER (WHERE ((a.v = 6) AND (a.id < 10))))
+                       Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(13 rows)
+
+explain (verbose, costs off) select distinct (select count(*) filter (where a.v = 6 and a.id < 10) from gsl_fb b where b.id = 6) from gsl_fa a where a.v % 6 = 0;
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Unique
+   Output: ((SubPlan 1))
+   ->  Sort
+         Output: ((SubPlan 1))
+         Sort Key: ((SubPlan 1))
+         ->  Foreign Scan
+               Output: (SubPlan 1)
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT count(*) FILTER (WHERE ((v = 6) AND (id < 10))) FROM public.gsl_a WHERE (((v % 6) = 0))
+               SubPlan 1
+                 ->  Foreign Scan on public.gsl_fb b
+                       Output: (count(*) FILTER (WHERE ((a.v = 6) AND (a.id < 10))))
+                       Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(13 rows)
+
+explain (verbose, costs off) select distinct v, (select sum(a.id) from gsl_fb b where b.id = 6) from gsl_fa a group by v;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Unique
+   Output: a.v, ((SubPlan 1))
+   ->  Sort
+         Output: a.v, ((SubPlan 1))
+         Sort Key: a.v, ((SubPlan 1))
+         ->  Foreign Scan
+               Output: a.v, (SubPlan 1)
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+               SubPlan 1
+                 ->  Foreign Scan on public.gsl_fb b
+                       Output: (sum(a.id))
+                       Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(13 rows)
+
+explain (verbose, costs off) select distinct v, sum(id) + 1 from gsl_fa a group by v;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ HashAggregate
+   Output: v, ((sum(id) + 1))
+   Group Key: a.v, ((sum(a.id) + 1))
+   ->  Foreign Scan
+         Output: v, ((sum(id) + 1))
+         Relations: Aggregate on (public.gsl_fa a)
+         Remote SQL: SELECT v, (sum(id) + 1) FROM public.gsl_a GROUP BY 1
+(7 rows)
+
+explain (verbose, costs off) select distinct v, sum(id) + random() from gsl_fa a group by v;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ HashAggregate
+   Output: v, ((((sum(id)))::double precision + random()))
+   Group Key: a.v, (((sum(a.id)))::double precision + random())
+   ->  Foreign Scan
+         Output: v, (((sum(id)))::double precision + random())
+         Relations: Aggregate on (public.gsl_fa a)
+         Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+(7 rows)
+
+explain (verbose, costs off) select distinct sum(id) + random() from gsl_fa a group by v;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ HashAggregate
+   Output: ((((sum(id)))::double precision + random())), v
+   Group Key: (((sum(a.id)))::double precision + random())
+   ->  Foreign Scan
+         Output: (((sum(id)))::double precision + random()), v
+         Relations: Aggregate on (public.gsl_fa a)
+         Remote SQL: SELECT sum(id), v FROM public.gsl_a GROUP BY 2
+(7 rows)
+
+explain (verbose, costs off) select sum(id) + random(), rank() over (order by v) from gsl_fa a group by v;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ WindowAgg
+   Output: (((sum(id)))::double precision + random()), rank() OVER w1, v
+   Window: w1 AS (ORDER BY a.v ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Output: v, (sum(id))
+         Sort Key: a.v
+         ->  Foreign Scan
+               Output: v, (sum(id))
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+(10 rows)
+
+explain (verbose, costs off) select (select sum(a.id) from gsl_fb b where b.id = 6), rank() over (order by v) from gsl_fa a group by v;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ WindowAgg
+   Output: (SubPlan 1), rank() OVER w1, a.v
+   Window: w1 AS (ORDER BY a.v ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Output: a.v, (sum(a.id))
+         Sort Key: a.v
+         ->  Foreign Scan
+               Output: a.v, (sum(a.id))
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+   SubPlan 1
+     ->  Foreign Scan on public.gsl_fb b
+           Output: (sum(a.id))
+           Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(14 rows)
+
+explain (verbose, costs off) select v, (select sum(a.id) from gsl_fb b where b.id = 6) from gsl_fa a group by v limit 3;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Foreign Scan
+   Output: a.v, (SubPlan 1)
+   Relations: Aggregate on (public.gsl_fa a)
+   Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1 LIMIT 3::bigint
+   SubPlan 1
+     ->  Foreign Scan on public.gsl_fb b
+           Output: (sum(a.id))
+           Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(8 rows)
+
+explain (verbose, costs off) select v, (select sum(a.id) from gsl_fb b where b.id = 6) x from gsl_fa a group by v order by x desc limit 3;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Limit
+   Output: a.v, ((SubPlan 1))
+   ->  Sort
+         Output: a.v, ((SubPlan 1))
+         Sort Key: ((SubPlan 1)) DESC
+         ->  Foreign Scan
+               Output: a.v, (SubPlan 1)
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+               SubPlan 1
+                 ->  Foreign Scan on public.gsl_fb b
+                       Output: (sum(a.id))
+                       Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(13 rows)
+
+select v, (select sum(a.id) from gsl_fb b where b.id = 6) x from gsl_fa a group by v order by x desc limit 3;
+ v |   x   
+---+-------
+ 0 | 50500
+ 9 | 50400
+ 8 | 50300
+(3 rows)
+
+select v from gsl_fa a group by v having (select sum(a.id) > 50300 from gsl_b b where b.id = 6) order by 1;
+ v 
+---
+ 0
+ 9
+(2 rows)
+
+select v, (select b.id + sum(a.id) + (select sum(b.v) + c.v + a.v from gsl_b c where c.id = 7) from gsl_fb b where b.id = 6 group by b.id) x from gsl_fa a group by v order by 1;
+ v |   x   
+---+-------
+ 0 | 50519
+ 1 | 49620
+ 2 | 49721
+ 3 | 49822
+ 4 | 49923
+ 5 | 50024
+ 6 | 50125
+ 7 | 50226
+ 8 | 50327
+ 9 | 50428
+(10 rows)
+
+select distinct (select sum(a.id) > 5 from gsl_fb b where b.id = 6) from gsl_fa a group by v;
+ ?column? 
+----------
+ t
+(1 row)
+
+select distinct (select sum(a.id) > 5 from gsl_fb b where b.id = 6) from gsl_fa a group by v order by 1;
+ ?column? 
+----------
+ t
+(1 row)
+
+select distinct sum(id) > 5 from gsl_fa a group by v order by 1;
+ ?column? 
+----------
+ t
+(1 row)
+
+select distinct sum(id) > 5 + random() from gsl_fa a group by v order by 1;
+ ?column? 
+----------
+ t
+(1 row)
+
+explain (verbose, costs off) select distinct (select sum(a.id) > 5 from gsl_fb b where b.id = 6) from gsl_fa a group by v order by 1;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Unique
+   Output: ((SubPlan 1)), a.v
+   ->  Sort
+         Output: ((SubPlan 1)), a.v
+         Sort Key: ((SubPlan 1))
+         ->  Foreign Scan
+               Output: (SubPlan 1), a.v
+               Relations: Aggregate on (public.gsl_fa a)
+               Remote SQL: SELECT sum(id), v FROM public.gsl_a GROUP BY 2
+               SubPlan 1
+                 ->  Foreign Scan on public.gsl_fb b
+                       Output: ((sum(a.id)) > 5)
+                       Remote SQL: SELECT NULL FROM public.gsl_b WHERE ((id = 6))
+(13 rows)
+
+select distinct (select sum(a.id) > 5 from gsl_fb b where b.id = 6) from gsl_fa a order by 1;
+ ?column? 
+----------
+ t
+(1 row)
+
+select distinct on (x) (select sum(a.id) > 5 from gsl_fb b where b.id = 6) x from gsl_fa a group by v order by 1;
+ x 
+---
+ t
+(1 row)
+
+explain (verbose, costs off) select v, count(*), (select sum(a.id) + b.v from gsl_fb b where b.id = 6) from gsl_fa a group by v order by v;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Sort
+   Output: a.v, (count(*)), ((SubPlan 1))
+   Sort Key: a.v
+   ->  Foreign Scan
+         Output: a.v, (count(*)), (SubPlan 1)
+         Relations: Aggregate on (public.gsl_fa a)
+         Remote SQL: SELECT v, count(*), sum(id) FROM public.gsl_a GROUP BY 1
+         SubPlan 1
+           ->  Foreign Scan on public.gsl_fb b
+                 Output: ((sum(a.id)) + b.v)
+                 Remote SQL: SELECT v FROM public.gsl_b WHERE ((id = 6))
+(11 rows)
+
+explain (verbose, costs off) select v from gsl_fa a group by v having (select sum(a.id) > 5 from gsl_b b where b.id = 6);
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Foreign Scan
+   Output: a.v
+   Filter: (SubPlan 1)
+   Relations: Aggregate on (public.gsl_fa a)
+   Remote SQL: SELECT v, sum(id) FROM public.gsl_a GROUP BY 1
+   SubPlan 1
+     ->  Index Only Scan using gsl_b_pkey on public.gsl_b b
+           Output: ((sum(a.id)) > 5)
+           Index Cond: (b.id = 6)
+(9 rows)
+

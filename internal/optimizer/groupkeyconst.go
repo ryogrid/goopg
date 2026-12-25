@@ -119,8 +119,7 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 				r, _ = resolve(pc).(*ColumnRef)
 			}
 			if l != nil && r != nil {
-				same := l.Type.Name == r.Type.Name && l.Type.IsArray == r.Type.IsArray
-				if f := keyFamily(l.Type); mergeCols && (same || f != "" && f == keyFamily(r.Type)) {
+				if mergeCols && comparedAsIs(l.Type, r.Type) {
 					if a, z := c.find(l.Index), c.find(r.Index); a != z {
 						c.parent[a] = z
 					}
@@ -143,10 +142,101 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 			}
 		}
 	}
+	constants = append(constants, ctx.equal.constants...)
+	for _, pair := range ctx.equal.pairs {
+		if a, z := c.find(pair[0]), c.find(pair[1]); a != z {
+			c.parent[a] = z
+		}
+	}
 	for _, i := range constants {
 		c.constant[c.find(i)] = true
 	}
 	return c
+}
+
+// writtenCollation reports a COLLATE in e: the equality can then have another
+// collation than the sort order of the column.
+func writtenCollation(e Expr) bool {
+	found := false
+	walkExprTree(e, func(x Expr) {
+		if _, ok := x.(*CollateExpr); ok {
+			found = true
+		}
+	})
+	return found
+}
+
+// columnEqualities are columns that conditions of a tree of joins make equal to a
+// constant or to each other on every row, by their places in its output.
+type columnEqualities struct {
+	constants []int
+	pairs     [][2]int
+}
+
+// equalitiesOf reads them from the FROM clause n. As for newColumnClasses, an outer
+// join leaves no pairs.
+func equalitiesOf(n Node, cat catalog.Catalog) columnEqualities {
+	var out columnEqualities
+	outer := false
+	consider := func(pred Expr, base int) {
+		if pred == nil {
+			return
+		}
+		for _, q := range splitAnd(pred) {
+			b, ok := q.(*BinaryOp)
+			if !ok || b.Op != parser.OpEq || castColumn(b.Left, b.Right) || writtenCollation(b) {
+				continue
+			}
+			l, lok := b.Left.(*ColumnRef)
+			r, rok := b.Right.(*ColumnRef)
+			switch {
+			case lok && rok:
+				if comparedAsIs(l.Type, r.Type) {
+					out.pairs = append(out.pairs, [2]int{base + l.Index, base + r.Index})
+				}
+			case lok && isConstantKey(b.Right, cat):
+				out.constants = append(out.constants, base+l.Index)
+			case rok && isConstantKey(b.Left, cat):
+				out.constants = append(out.constants, base+r.Index)
+			}
+		}
+	}
+	var walk func(n Node, base int)
+	walk = func(n Node, base int) {
+		switch x := n.(type) {
+		case *Filter:
+			consider(x.Predicate, base)
+			walk(x.Child, base)
+		case *Join:
+			switch x.Type {
+			case JoinTypeInner, JoinTypeCross:
+				consider(x.Predicate, base)
+				walk(x.Left, base)
+				walk(x.Right, base+len(x.Left.Output()))
+			case JoinTypeSemi:
+				walk(x.Left, base)
+			case JoinTypeLeft, JoinTypeAnti:
+				outer = true
+				walk(x.Left, base)
+			case JoinTypeRight:
+				outer = true
+				walk(x.Right, base+len(x.Left.Output()))
+			default:
+				outer = true
+			}
+		}
+	}
+	walk(n, 0)
+	if outer {
+		out.pairs = nil
+	}
+	return out
+}
+
+// comparedAsIs says that l and r are compared without a cast.
+func comparedAsIs(l, r catalog.Type) bool {
+	f := keyFamily(l)
+	return l.Name == r.Name && l.IsArray == r.IsArray || f != "" && f == keyFamily(r)
 }
 
 // keyFamily is a btree operator family that compares t without a cast, or "".

@@ -242,6 +242,9 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// partOfQuery says that the search is for some of the FROM clause's relations
+	// only: a joinlist inside another one.
+	partOfQuery bool
 	// queryPathkeysCut says that the statement wants more than this. What a wrapper
 	// sorts has to be all of it.
 	queryPathkeysCut bool
