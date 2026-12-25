@@ -87,7 +87,7 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 		}
 		return nil, &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Context: ee.Context, Pos: pos}
 	}
-	return constOf(ctx, cat, e.Pos(), typ, v), nil
+	return constOf(ctx, cat, optimizer.ExprStartPos(e), typ, v), nil
 }
 
 // constOf is the literal that reads back as v under any settings, or nil.

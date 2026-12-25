@@ -149,7 +149,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if err := checkDefaultStorable(col.DefaultExpr); err != nil {
 		return nil, err
 	}
-	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr); err != nil {
+	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr, col.Type); err != nil {
 		return nil, err
 	}
 	if col.GeneratedExpr, err = bindGenerated(o.ctx, col, append(slices.Clone(tbl.Columns), col)); err != nil {

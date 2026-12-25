@@ -3282,7 +3282,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.TypedStringLit:
 		return &optimizer.TypedStringLit{Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
-		return &optimizer.IntervalLit{Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
+		return &optimizer.IntervalLit{Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, Typmod: x.Typmod, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
 	case *parser.ExtractExpr:
 		src, err := lowerPLpgSQLExpr(x.Source, frame)
 		if err != nil {
@@ -3835,6 +3835,8 @@ func coerceDatumToType(ctx *Context, v Datum, typ catalog.Type, pos int, subject
 		case KindInt:
 			return numericFromInt(v.Int), nil
 		}
+	case isFloatSourceType(tn) && (v.Kind == KindNumeric || v.Kind == KindInt):
+		return evalCast(v, tn, pos, ctx)
 	case isTextTypeName(tn):
 		switch v.Kind {
 		case KindString:

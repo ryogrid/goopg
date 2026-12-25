@@ -378,7 +378,11 @@ func (c *Catalog) ColumnVar(rtindex int, tbl *catalog.Table, i int, source optim
 	if !ok || c.Type(typ) == nil {
 		parsefunc.Fail("type of column " + col.Name)
 	}
-	return &Var{Base: Base{TypeOID: typ, TypeMod: typmod, Collation: coll}, RTIndex: rtindex, AttNo: col.Ordinal + 1, Source: source}
+	attno := col.Ordinal + 1
+	if tbl.OID == 0 {
+		attno = i + 1 // of a subquery, whose columns have no Ordinal
+	}
+	return &Var{Base: Base{TypeOID: typ, TypeMod: typmod, Collation: coll}, RTIndex: rtindex, AttNo: attno, Source: source}
 }
 
 func (r *resolver) param(x *optimizer.ParamRef) Node {
@@ -431,16 +435,9 @@ func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
 }
 
 func (r *resolver) interval(x *optimizer.IntervalLit) Node {
-	if x.HasPrec {
-		parsefunc.Fail("interval literal with a precision")
-	}
 	if x.Qualified {
-		typmod, ok := parsefunc.IntervalFieldsTypmod(x.Unit)
-		if !ok {
-			parsefunc.Fail("interval literal with fields")
-		}
-		text := r.eval("interval "+literalSQL(x.Value)+" "+x.Unit, parsefunc.IntervalOID)
-		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.checked(parsefunc.IntervalOID, text)}
+		typmod := int32(x.Typmod)
+		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.input(parsefunc.IntervalOID, typmod, x.Value)}
 	}
 	text := ""
 	if x.PreComputed {
@@ -514,7 +511,7 @@ func castTypmod(typ uint32, m int64) int32 {
 	switch typ {
 	case parsefunc.NumericOID, parsefunc.VarcharOID, parsefunc.BpcharOID:
 		return int32(m) + 4
-	case parsefunc.BitOID, parsefunc.VarbitOID:
+	case parsefunc.BitOID, parsefunc.VarbitOID, parsefunc.IntervalOID:
 		return int32(m)
 	}
 	parsefunc.Fail("type modifier of a cast")
