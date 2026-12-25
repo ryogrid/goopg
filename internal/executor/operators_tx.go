@@ -523,7 +523,7 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if err != nil {
 		return nil, &ExecError{Code: "0A000", Message: err.Error()}
 	}
-	return nil, o.ctx.setIsolation(level)
+	return nil, o.ctx.SetIsolation(level)
 }
 
 // setConstraintsOp applies a SET CONSTRAINTS { ALL | name [, ...] }

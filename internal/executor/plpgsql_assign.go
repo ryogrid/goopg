@@ -79,7 +79,7 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 	}
 	var cols []catalog.Column
 	if f.types[idx].Name == "record" {
-		cols = f.recordTypes(e) // before the fields of the old value go, as e may name the variable
+		cols = f.recordTypes(ctx, e) // before the fields of the old value go, as e may name the variable
 	} else {
 		for _, c := range fieldsOfType(ctx, f.types[idx]) {
 			cols = append(cols, catalog.Column{Name: c.Name, Type: declaredFieldType(ctx, c)})
@@ -110,12 +110,21 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 
 // noField is the error for a field that the record variable name does not have.
 func (f *plpgsqlFrame) noField(variable, field string) error {
-	_, name := plpgsql.CutLabel(variable)
-	if idx, ok := f.lookup(variable); ok && f.fieldsOf(variable) == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
-		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
-			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
+	if err := f.checkAssigned(variable); err != nil {
+		return err
 	}
+	_, name := plpgsql.CutLabel(variable)
 	return &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}
+}
+
+// checkAssigned refuses a record variable without a value, whose columns are not known.
+func (f *plpgsqlFrame) checkAssigned(variable string) error {
+	if idx, ok := f.lookup(variable); !ok || f.fieldsOf(variable) != nil || !f.values[idx].IsNull() || f.types[idx].Name != "record" {
+		return nil
+	}
+	_, name := plpgsql.CutLabel(variable)
+	return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
+		Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
 }
 
 // setField stores v in a field that fieldOf found.

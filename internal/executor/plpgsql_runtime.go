@@ -642,6 +642,7 @@ func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, 
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
+	ctx.setRecordArgs(r, x.Args)
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -1761,6 +1762,8 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	rec := ctx.takeRecordResult()
+	recordArgs := ctx.recordArgs
+	ctx.recordArgs = nil
 	inTypes, inNames := routineInputParams(r)
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
@@ -1813,6 +1816,11 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		declarePLpgSQLOutParams(r, frame)
 	}
 	frame.enter(child, r, block)
+	for i, a := range recordArgs {
+		if v := frame.parameterVariable(i, inNames); v != nil && a.fields != nil {
+			v.fields, v.anonymous = a.fields, a.anonymous
+		}
+	}
 	if err := frame.declareAll(child, block); err != nil {
 		return Datum{}, err
 	}
@@ -2186,6 +2194,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			frame.errState = plpgsqlErrState{signature: frame.errState.signature, text: errTextReturn}
 			return ctx.withErrContext(err)
 		}
+		if v, done, err := frame.returnedRow(ctx, r, s.Expr, "returned record type does not match expected record type", casting); done {
+			return v, flowReturn, err
+		}
 		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, casting(err)
@@ -2196,13 +2207,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, &ExecError{Code: "42804", Message: "cannot return non-composite value from function returning composite type"}
 			}
 			return v, flowReturn, nil
-		}
-		if frame.record != nil && !r.ReturnsSet {
-			err := frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
-			if err != nil {
-				err = casting(err)
-			}
-			return NullDatum, flowReturn, err
 		}
 		v, err = assignCoerceBase(v, parameterType(r.ReturnType), s.Pos(), "RETURN", ctx)
 		if err != nil {
@@ -2221,12 +2225,24 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, nil
 		}
+		msg := "returned record type does not match expected record type"
+		if x, ok := s.Expr.(*parser.ColumnRef); ok {
+			msg = "wrong record type supplied in RETURN NEXT"
+			if name, field, ok := frame.resolveColumn(x); ok && field == "" {
+				if err := frame.checkAssigned(name); err != nil {
+					return Datum{}, flowNone, err
+				}
+			}
+		}
+		if v, done, err := frame.returnedRow(ctx, r, s.Expr, msg, func(err error) error { return err }); done {
+			if err == nil && frame.record == nil {
+				frame.returnNextRows = append(frame.returnNextRows, v)
+			}
+			return Datum{}, flowNone, err
+		}
 		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, err
-		}
-		if frame.record != nil {
-			return Datum{}, flowNone, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "wrong record type supplied in RETURN NEXT")
 		}
 		if v, err = assignCoerceBase(v, parameterType(r.ReturnType), 0, "RETURN NEXT", ctx); err != nil {
 			return Datum{}, flowNone, err
@@ -2438,11 +2454,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					rowCount++
 				}
 			}
-			op.Close()
+			cerr := op.Close()
 			if perr != nil && perr != EOF {
 				return perr
 			}
-			return nil
+			return cerr
 		}); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2541,11 +2557,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 				}
 			}
-			op.Close()
+			cerr := op.Close()
 			if nerr != nil && nerr != EOF {
 				return nerr
 			}
-			return nil
+			return cerr
 		}); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -3400,6 +3416,14 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return lowerPLpgSQLExpr(&parser.ColumnRef{Table: cr.Column, Column: x.Field}, frame)
 			}
 		}
+		if p, ok := x.Arg.(*parser.ParamRef); ok {
+			if name := fmt.Sprintf("$%d", p.Number); len(frame.fieldsOf(name)) > 0 {
+				if frame.parameter(name).anonymous { // the parser knows the type record only
+					return nil, &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("could not identify column \"%s\" in record data type", x.Field)}
+				}
+				return lowerPLpgSQLExpr(&parser.ColumnRef{Table: name, Column: x.Field}, frame)
+			}
+		}
 		if frame != nil && frame.cat != nil {
 			arg, err := lowerPLpgSQLExpr(x.Arg, frame)
 			if err != nil {
@@ -3456,15 +3480,27 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if !ok2 {
 								break
 							}
+							typ, row := declaredFieldType(nil, f), ""
+							if _, ok := catalog.CompositeColumns(frame.cat, typ); ok {
+								row = typ.Name
+							}
+							null := func() (optimizer.Expr, error) {
+								if row != "" {
+									return optimizer.NewCastExpr(x.Pos(), &optimizer.NullConst{}, row, false), nil
+								}
+								return &optimizer.NullConst{}, nil
+							}
 							val := frame.values[idx]
 							if val.IsNull() {
-								return &optimizer.NullConst{}, nil
+								return null()
 							}
 							fieldVal, ok := extractCompositeField(val.StringValue(), i)
 							if !ok {
-								return &optimizer.NullConst{}, nil
+								return null()
 							}
-							typ := declaredFieldType(nil, f)
+							if row != "" {
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, row, false), nil
+							}
 							if typ.IsArray {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
 							}

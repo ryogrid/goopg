@@ -26,7 +26,7 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 	}
 	var anonymous []catalog.Column // the columns of rows without a type
 	if a, ok := s.Array.(*parser.ArrayConstructorExpr); ok && len(a.Elements) > 0 {
-		anonymous = frame.recordTypes(a.Elements[0])
+		anonymous = frame.recordTypes(ctx, a.Elements[0])
 	}
 	if v.IsNull() {
 		return fail("22004", "FOREACH expression must not be null")

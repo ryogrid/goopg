@@ -83,6 +83,9 @@ type Context struct {
 	// recordResult is set for the call of a function that returns record. The
 	// function takes it and puts its rows there.
 	recordResult *recordResult
+	// recordArgs are the fields of the arguments that the parameters of type record
+	// of the called function take.
+	recordArgs []recordArg
 
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row

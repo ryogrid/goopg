@@ -295,6 +295,11 @@ func (f *plpgsqlFrame) planningError(ctx *Context, e parser.Expr, pe optimizer.E
 		out.Pos = 0
 		return failed(&out)
 	}
+	if strings.HasPrefix(ee.Message, "could not identify column ") { // the planner sees no row
+		out := *ee
+		out.AtStart = ee.Pos == 0
+		return failed(&out)
+	}
 	// The interpreter does not check the types of operators and functions.
 	if bound, berr := f.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}}); berr == nil {
 		_, perr := planNested(ctx, bound)

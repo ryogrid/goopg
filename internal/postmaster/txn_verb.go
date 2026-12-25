@@ -319,43 +319,20 @@ func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *o
 				}
 				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: msg}}
 			}
-			// M0104-0008: honour `BEGIN ISOLATION LEVEL <level>`. The
-			// auto-commit tx allocated at dispatch entry was created at
-			// the session default (typically READ COMMITTED); when the
-			// BEGIN carries an explicit isolation level we must replace
-			// it with a fresh tx at the requested level so SSI hooks
-			// (`ssiActive` predicates on `tx.Isolation`) fire correctly
-			// for the remainder of the explicit block.
+			// The transaction goes on with what the statements before BEGIN in
+			// the message have done.
 			if txNode.IsolationLevel != "" {
 				parsedLvl, perr := transam.ParseIsolationLevel(txNode.IsolationLevel)
 				if perr != nil {
 					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SyntaxError, Msg: perr.Error()}}
 				}
-				if parsedLvl != ctx.Tx.Isolation {
-					// Roll back the placeholder auto-commit tx so it does
-					// not consume an XID / leak SSI bookkeeping.
-					_ = s.cfg.TxnMgr.Rollback(ctx.Tx)
-					connTx.XactCallbacks.Abort()
-					connTx.XactCallbacks.Begin()
-					newTx, berr := s.cfg.TxnMgr.Begin(parsedLvl, ctx.ProcNum)
-					if berr != nil {
-						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: berr.Error()}}
+				if ierr := ctx.SetIsolation(parsedLvl); ierr != nil {
+					out := &txnVerbError{Code: errcodes.SystemError, Msg: ierr.Error()}
+					var ee *executor.ExecError
+					if errors.As(ierr, &ee) {
+						out.Code, out.Msg = errcodes.Code(ee.Code), ee.Message
 					}
-					ctx.Tx = newTx
-					// PG-parity: for RR/SSI the snapshot is captured at the FIRST
-					// real statement after BEGIN, not at BEGIN time. For RC, the
-					// snapshot is refreshed per-statement anyway, so timing does
-					// not matter. Leaving state.firstSnapshot unset here allows
-					// the per-dispatch SnapshotFor call at line 171 to capture it
-					// at first-statement time. M0100-0001.
-					if parsedLvl == transam.IsolationReadCommitted {
-						snap, serr := s.cfg.TxnMgr.SnapshotFor(newTx)
-						if serr != nil {
-							_ = s.cfg.TxnMgr.Rollback(newTx)
-							return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: serr.Error()}}
-						}
-						ctx.Snap = snap
-					}
+					return txnVerbOutcome{Handled: true, Err: out}
 				}
 			}
 			// Capture the throwaway autocommit session's (if any) pending

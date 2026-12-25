@@ -19,6 +19,7 @@ type plVariable struct {
 	constant bool
 	// fields are those of a composite value.
 	fields []catalog.CompositeField
+	anonymous bool // fields are those of a ROW constructor that a parameter took
 	// cells are the slots with the fields of a row that a query gave, by name; slots are
 	// all that were made for them.
 	cells map[string]int
@@ -134,6 +135,9 @@ func (f *plpgsqlFrame) variable(name string) *plVariable {
 func (f *plpgsqlFrame) resolve(a, b, c string) (name, field string, ok bool) {
 	if b == "" {
 		return a, "", f.names[a] != nil
+	}
+	if v := f.variable(a); strings.HasPrefix(a, "$") && v != nil && f.isRecord(v) {
+		return a, b, c == ""
 	}
 	for i := len(f.scopes) - 1; i >= 0; i-- {
 		s := &f.scopes[i]

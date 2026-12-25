@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/analyzer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
@@ -199,7 +201,9 @@ func (rec *recordResult) addQueryRow(row Row) error {
 
 // checkRow is convert_tuples_by_position for a row with the columns from.
 func (rec *recordResult) checkRow(ctx *Context, from []catalog.Column, msg string) error {
-	for i, c := range rec.cols {
+	dropped := func(c catalog.Column) bool { return c.Dropped }
+	from, to := slices.DeleteFunc(slices.Clone(from), dropped), slices.DeleteFunc(slices.Clone(rec.cols), dropped)
+	for i, c := range to {
 		if i >= len(from) {
 			break
 		}
@@ -209,37 +213,100 @@ func (rec *recordResult) checkRow(ctx *Context, from []catalog.Column, msg strin
 				"Returned type %s does not match expected type %s in column \"%s\" (position %d).", src.name(ctx, true), dst.name(ctx, true), c.Name, i+1)}
 		}
 	}
-	if len(from) != len(rec.cols) {
+	if len(from) != len(to) {
 		return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
-			"Number of returned columns (%d) does not match expected column count (%d).", len(from), len(rec.cols))}
+			"Number of returned columns (%d) does not match expected column count (%d).", len(from), len(to))}
 	}
 	return nil
 }
 
-// addValue adds the record that a PL/pgSQL expression has given. from are its
-// columns, nil if they are not known.
-func (rec *recordResult) addValue(ctx *Context, v Datum, from []catalog.Column, msg string) error {
+// addValue adds the record that a PL/pgSQL expression has given.
+func (rec *recordResult) addValue(ctx *Context, v Datum) error {
 	if v.IsNull() {
 		rec.rows = append(rec.rows, make(Row, len(rec.cols)))
 		return nil
 	}
-	if from == nil && v.Kind == KindString {
-		if fields, _, err := parseRecordText(v.StringValue()); err == nil && len(fields) != len(rec.cols) {
-			return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
-				"Number of returned columns (%d) does not match expected column count (%d).", len(fields), len(rec.cols))}
-		}
-	}
-	if from != nil {
-		if err := rec.checkRow(ctx, from, msg); err != nil {
-			return err
-		}
-	}
 	return rec.addText(v.StringValue())
+}
+
+// checkValue checks a record whose columns are from, nil if they are not known.
+func (rec *recordResult) checkValue(ctx *Context, v Datum, from []catalog.Column, msg string) error {
+	if from != nil {
+		return rec.checkRow(ctx, from, msg)
+	}
+	if fields, _, err := parseRecordText(v.StringValue()); err == nil && len(fields) != len(rec.cols) {
+		return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
+			"Number of returned columns (%d) does not match expected column count (%d).", len(fields), len(rec.cols))}
+	}
+	return nil
+}
+
+// returnedRow is the value of RETURN and RETURN NEXT in a function that returns rows. done
+// is false for other functions.
+func (f *plpgsqlFrame) returnedRow(ctx *Context, r *catalog.Routine, e parser.Expr, msg string, failed func(error) error) (_ Datum, done bool, _ error) {
+	rec := f.record
+	if f.trig != nil || r.ReturnType.IsArray && rec == nil {
+		return NullDatum, false, nil
+	}
+	if rec == nil {
+		cols, ok := compositeCastTarget(ctx, columnTypeName(ctx, r.ReturnType))
+		if !ok {
+			return NullDatum, false, nil
+		}
+		rec = &recordResult{cols: cols}
+	}
+	nullRow := func() Datum { // what tuplestore_puttuple gets for a NULL
+		n := 0
+		for _, c := range rec.cols {
+			if !c.Dropped {
+				n++
+			}
+		}
+		return NewStringDatum("(" + strings.Repeat(",", n-1) + ")")
+	}
+	v, pe, typ, err := evalPLpgSQLTyped(e, f, ctx)
+	if err != nil {
+		return NullDatum, true, err
+	}
+	if pe != nil {
+		typ = optimizer.ExprType(pe)
+	}
+	_, variable := e.(*parser.ColumnRef)
+	switch {
+	case v.IsNull() && !(variable && r.ReturnsSet && typ.Name != "record"): // the type of a NULL variable counts
+		if f.record != nil {
+			return NullDatum, true, rec.addValue(ctx, v)
+		} else if r.ReturnsSet {
+			return nullRow(), true, nil
+		}
+		return NullDatum, true, nil
+	case typ.Name != "" && (typ.IsArray || !isRowType(ctx, typ)):
+		return NullDatum, true, &ExecError{Code: "42804", Message: "cannot return non-composite value from function returning composite type"}
+	case f.record == nil && !v.IsNull() && typ.Name == r.ReturnType.Name && typ.RowTypeOID == r.ReturnType.RowTypeOID:
+		return v, true, nil
+	}
+	var from []catalog.Column
+	if typ.Name != "record" {
+		from, _ = catalog.CompositeColumns(ctxPlanCatalogBase(ctx), typ)
+	} else {
+		from = f.recordTypes(ctx, e)
+	}
+	if from != nil || !v.IsNull() {
+		if err := rec.checkValue(ctx, v, from, msg); err != nil {
+			return NullDatum, true, failed(err)
+		}
+	}
+	if f.record != nil {
+		err = rec.addValue(ctx, v)
+	} else if v.IsNull() {
+		v = nullRow()
+	}
+	return v, true, err
 }
 
 // recordTypes are the columns of the record that e gives, nil if e does not show
 // them.
-func (f *plpgsqlFrame) recordTypes(e parser.Expr) []catalog.Column {
+func (f *plpgsqlFrame) recordTypes(ctx *Context, e parser.Expr) []catalog.Column {
 	switch x := e.(type) {
 	case *parser.ColumnRef:
 		name, field, ok := f.resolveColumn(x)
@@ -252,28 +319,110 @@ func (f *plpgsqlFrame) recordTypes(e parser.Expr) []catalog.Column {
 		}
 		return cols
 	case *parser.RowExpr:
-		return f.elementTypes(x.Elems)
+		return f.elementTypes(ctx, x.Elems)
 	case *parser.FuncCall:
 		if x.Name.Schema == "" && strings.EqualFold(x.Name.Name, "row") {
-			return f.elementTypes(x.Args)
+			return f.elementTypes(ctx, x.Args)
+		}
+	}
+	if cols := f.elementTypes(ctx, []parser.Expr{e}); len(cols) == 1 { // a named type shows them
+		if out, ok := catalog.CompositeColumns(ctxPlanCatalogBase(ctx), cols[0].Type); ok {
+			return slices.DeleteFunc(slices.Clone(out), func(c catalog.Column) bool { return c.Dropped })
 		}
 	}
 	return nil
 }
 
-func (f *plpgsqlFrame) elementTypes(elems []parser.Expr) []catalog.Column {
-	cols := make([]catalog.Column, len(elems))
-	for i, el := range elems {
-		if _, star := el.(*parser.StarExpr); star {
-			return nil
+// recordArg is an argument for a parameter of type record. A row constructor is anonymous.
+type recordArg struct {
+	fields    []catalog.CompositeField
+	anonymous bool
+}
+
+// setRecordArgs notes the fields of the arguments for the parameters of type record of a
+// PL/pgSQL function, since a value does not show them.
+func (ctx *Context) setRecordArgs(r *catalog.Routine, args []optimizer.Expr) {
+	if r.Language != "plpgsql" {
+		return
+	}
+	types, _ := routineInputParams(r)
+	for i, a := range args {
+		if i >= len(types) || types[i].Name != "record" || types[i].IsArray {
+			continue
 		}
-		le, err := lowerPLpgSQLExpr(el, f)
+		if c, ok := a.(*optimizer.CastExpr); ok && c.TargetType == "record" {
+			a = c.Operand
+		}
+		var cols []catalog.Column
+		elems, anonymous := optimizer.AnonymousRow(a)
+		if anonymous {
+			for j, el := range elems {
+				cols = append(cols, catalog.Column{Name: fmt.Sprintf("f%d", j+1), Type: optimizer.ExprType(el)})
+			}
+		} else {
+			cols, _ = catalog.CompositeColumns(ctxPlanCatalogBase(ctx), optimizer.ExprType(a))
+		}
+		var fields []catalog.CompositeField
+		for _, c := range cols {
+			if !c.Dropped {
+				fields = append(fields, catalog.CompositeField{Name: c.Name, ColType: fieldTypeText(c.Type)})
+			}
+		}
+		if ctx.recordArgs == nil {
+			ctx.recordArgs = make([]recordArg, len(args))
+		}
+		ctx.recordArgs[i] = recordArg{fields: fields, anonymous: anonymous}
+	}
+}
+
+// parameterVariable is the variable of the input parameter i.
+func (f *plpgsqlFrame) parameterVariable(i int, names []string) *plVariable {
+	if i < len(names) && names[i] != "" {
+		return f.scopes[0].variable(names[i])
+	}
+	if i < len(f.params) && !routineHasOutParams(f.routine) {
+		return f.params[i]
+	}
+	return nil
+}
+
+func (f *plpgsqlFrame) elementTypes(ctx *Context, elems []parser.Expr) []catalog.Column {
+	planned := func() []catalog.Column { // what the interpreter does not know
+		stmt := &parser.SelectStmt{}
+		for _, el := range elems {
+			stmt.Targets = append(stmt.Targets, parser.ResTarget{Expr: el})
+		}
+		bound, err := f.bindSelect(ctx, stmt)
 		if err != nil {
 			return nil
 		}
-		cols[i].Name = fmt.Sprintf("f%d", i+1)
-		if cols[i].Type = optimizer.ExprType(le); cols[i].Type.Name == "" {
+		plan, err := planNested(ctx, bound)
+		if err != nil {
 			return nil
+		}
+		cols := columnsOfSchema(plan.Output())
+		for i := range cols {
+			cols[i].Name = fmt.Sprintf("f%d", i+1)
+		}
+		return cols
+	}
+	cols := make([]catalog.Column, len(elems))
+	for i, el := range elems {
+		if _, star := el.(*parser.StarExpr); star {
+			return planned()
+		}
+		le, err := lowerPLpgSQLExpr(el, f)
+		if err != nil {
+			return planned()
+		}
+		cols[i].Name = fmt.Sprintf("f%d", i+1)
+		switch el.(type) {
+		case *parser.StringConst, *parser.NullConst:
+			cols[i].Type, cols[i].DeclaredTypeName = catalog.Type{Name: "text"}, "unknown"
+			continue
+		}
+		if cols[i].Type = optimizer.ExprType(le); cols[i].Type.Name == "" {
+			return planned()
 		}
 	}
 	return cols
@@ -311,6 +460,9 @@ type columnType struct {
 }
 
 func columnTypeOf(ctx *Context, c catalog.Column) columnType {
+	if c.DeclaredTypeName == "unknown" {
+		return columnType{oid: parsefunc.UnknownOID, typmod: -1}
+	}
 	im, _ := underlyingInMemory(ctx.Catalog)
 	if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
 		c.Type.Name, c.Type.IsArray = elem, true

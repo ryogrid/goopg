@@ -103,8 +103,8 @@ func StmtRequiresSnapshot(stmt parser.Stmt) bool {
 	return true
 }
 
-// setIsolation is check_transaction_isolation and what the level is assigned to.
-func (c *Context) setIsolation(level transam.IsolationLevel) error {
+// SetIsolation is check_transaction_isolation and what the level is assigned to.
+func (c *Context) SetIsolation(level transam.IsolationLevel) error {
 	if c.Tx.Handle == 0 || c.TxnMgr == nil || level == c.Tx.Isolation {
 		return nil
 	}
@@ -162,7 +162,7 @@ func setXactSetting(ctx *Context, name, value string) (ok bool, err error) {
 			return true, &ExecError{Code: "22023", Message: fmt.Sprintf("invalid value for parameter \"%s\": \"%s\"", name, value),
 				Hint: "Available values: serializable, repeatable read, read committed, read uncommitted."}
 		}
-		return true, ctx.setIsolation(level)
+		return true, ctx.SetIsolation(level)
 	case "transaction_read_only", "transaction_deferrable":
 		on := gucBoolOn(value)
 		if !on && !isGucBoolOff(value) {
