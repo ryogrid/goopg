@@ -56,3 +56,26 @@ func TestPort_StandbyVisibilityMap(t *testing.T) {
 		})
 	}
 }
+
+// TestPort_FileCopyVisibilityMap: a change in a database made with STRATEGY
+// FILE_COPY clears the bits that were copied with the files.
+func TestPort_FileCopyVisibilityMap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping server test in short mode")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	node := tapnode.NewGoopg(t, repo, "main")
+	node.Start()
+	node.SafePSQL("postgres", "CREATE DATABASE src")
+	node.SafePSQL("src", "CREATE TABLE u (a int PRIMARY KEY); INSERT INTO u SELECT generate_series(1, 2000)")
+	node.SafePSQL("src", "VACUUM u")
+	node.SafePSQL("postgres", "CREATE DATABASE dst TEMPLATE src STRATEGY file_copy")
+	node.SafePSQL("dst", "DELETE FROM u WHERE a <= 500")
+	node.Restart()
+	for db, want := range map[string]string{"src": "2000", "dst": "1500"} {
+		if got := node.SafePSQL(db, indexOnlyCount); got != want {
+			t.Errorf("%s: %s rows, want %s", db, got, want)
+		}
+	}
+}

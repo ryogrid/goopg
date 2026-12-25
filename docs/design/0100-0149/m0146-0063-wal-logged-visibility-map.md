@@ -119,9 +119,9 @@ Gates:
   new bit does not suit. A restartpoint does not save the forks: that replaces
   the files under redo's open handles. Promotion reads them again
   (`ReloadForkMaps`).
-- **Fork rewrites.** `VMSaveForks` rewrites every tracked relation's fork at
-  every checkpoint; there is no dirty tracking. The forks are small, one
-  page per 32k heap blocks. Ledgered.
+- **Fork rewrites.** `VMSaveForks` writes the forks that changed since the last
+  save, whole; without `fsync` it does not sync them, and an immediate stop
+  writes none (P14-93). The free space map does the same.
 - **Downgrade.** A binary older than this, run on a cluster with the
   capability, logs nothing, and a crash after it would load stale forks.
   Downgrade is unsupported; the capability is never removed. Ledgered.

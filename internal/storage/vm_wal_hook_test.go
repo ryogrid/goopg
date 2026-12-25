@@ -59,7 +59,7 @@ func TestVMSaveRemovesDroppedRelationsFork(t *testing.T) {
 	vm := NewVisibilityMap()
 	rel := RelFileNode{DBOid: 5, RelOid: 16401, Fork: MainFork}
 	vm.SetAllVisible(rel, 0)
-	if err := vm.VMSaveForks(dir, nil); err != nil {
+	if err := vm.VMSaveForks(dir); err != nil {
 		t.Fatal(err)
 	}
 	path := RelForkPath(dir, RelFileNode{DBOid: 5, RelOid: 16401, Fork: VisibilityMapFork})
@@ -67,7 +67,7 @@ func TestVMSaveRemovesDroppedRelationsFork(t *testing.T) {
 		t.Fatalf("precondition: fork not written: %v", err)
 	}
 	vm.DropRelation(rel)
-	if err := vm.VMSaveForks(dir, nil); err != nil {
+	if err := vm.VMSaveForks(dir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

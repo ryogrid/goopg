@@ -830,7 +830,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// the record states with XLH_*_ALL_VISIBLE_CLEARED (heap_insert,
 	// heap_delete, heap_update test PageIsAllVisible under the same buffer
 	// lock). Redo then clears them too.
-	vm := storage.NewVisibilityMap()
+	vm, fsm := storage.NewVisibilityMap(), storage.NewFSM()
+	vm.SetFsyncDisabled(opts.FsyncDisabled)
+	fsm.SetFsyncDisabled(opts.FsyncDisabled)
 	// replayWritesForks: the server runs in recovery, and redo writes the _vm and
 	// _fsm files through the storage manager. A save replaces the file, and redo
 	// would go on writing to the old one.
@@ -2811,7 +2813,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// map changes logged after it. A failed save fails the
 			// checkpoint, which then leaves the redo pointer where it was.
 			if !replayWritesForks.Load() {
-				if err := vm.VMSaveForks(abs, nil); err != nil {
+				if err := vm.VMSaveForks(abs); err != nil {
+					return err
+				}
+				// PG's checkpoint writes the free space map's buffers as well. No
+				// record needs it: a wrong entry costs a page read.
+				if err := fsm.FSMSaveForks(abs); err != nil {
 					return err
 				}
 			}
@@ -3432,7 +3439,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		Standby:        standby,
 		Recovery:       recovery,
 		MultiXact:      mxStore,
-		FSM:            storage.NewFSM(),
+		FSM:            fsm,
 		VM:             vm,
 
 		replayWritesForks: replayWritesForks,
@@ -4720,7 +4727,7 @@ func decodePGDatabasePhysicalRow(data []byte) (uint32, string, error) {
 // relfiles by syncTableToCatalogHeap on every DDL; this call only updates
 // pg_control's nextOid so the OID counter is not re-used after a restart.
 func (r *Runtime) SaveCatalog() error {
-	if r == nil || r.Catalog == nil || r.DataDir == "" {
+	if r == nil || r.Catalog == nil || r.DataDir == "" || r.immediateShutdown {
 		return nil
 	}
 	cat, ok := r.Catalog.(*catalog.InMemory)
@@ -4762,27 +4769,22 @@ func (r *Runtime) ReloadForkMaps() error {
 	return nil
 }
 
-// SaveVM writes the runtime's VisibilityMap state to
-// `<DataDir>/global/pg_vm_state.bin` atomically (temp file +
-// rename). Callers — typically the graceful-shutdown defer in
-// `cmd/goopg/main.go` — invoke this alongside SaveCatalog so
-// VM bits survive a clean restart. Returns nil when r or VM
-// is nil, mirroring SaveCatalog's nil-safety. (M0080-0003.)
+// SaveVM writes the changed visibility-map forks, for a server that has no
+// shutdown checkpoint to do it. After an immediate stop replay brings the forks
+// of the last checkpoint up to date.
 func (r *Runtime) SaveVM() error {
-	if r == nil || r.VM == nil || r.recoveryOwnsForks() {
+	if r == nil || r.VM == nil || r.immediateShutdown || r.recoveryOwnsForks() {
 		return nil
 	}
-	return r.VM.VMSaveForks(r.DataDir, nil)
+	return r.VM.VMSaveForks(r.DataDir)
 }
 
-// SaveFSM writes the runtime's FSM state to per-relation _fsm fork
-// files under base/<dbOid>/ (PG-compatible format). Same shape
-// as SaveVM. (M0130-S1.)
+// SaveFSM is SaveVM for the free space map.
 func (r *Runtime) SaveFSM() error {
-	if r == nil || r.FSM == nil || r.recoveryOwnsForks() {
+	if r == nil || r.FSM == nil || r.immediateShutdown || r.recoveryOwnsForks() {
 		return nil
 	}
-	return r.FSM.FSMSaveForks(r.DataDir, nil)
+	return r.FSM.FSMSaveForks(r.DataDir)
 }
 
 // frozenIDsFeature says that the horizons in pg_class and pg_database are right.
