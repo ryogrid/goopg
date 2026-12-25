@@ -414,6 +414,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-87 Extended protocol: a bad value of a domain, timestamp or array parameter fails at Execute and not at Bind, without `CONTEXT: unnamed portal parameter $1`; `insert into t(int4col, int2col) values ($1, $1)` is accepted (42P08 inconsistent types deduced for parameter $1); a parameter number that the statement does not use is accepted without a type (42P18 could not determine data type of parameter $1)
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
+- [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server
 - [ ] S-19 `DISTINCT`, set operations, window functions and recursive CTEs keep all rows in memory, `work_mem` does not limit them (hash aggregation: S-18)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
