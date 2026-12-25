@@ -1,0 +1,6 @@
+-- the result of || with one text operand is text, also as an operand of the next ||
+create table z as select 'x'::text s, '{1}'::int[] a, 1.5::numeric n, 2 i; select s || n || (a||1)::text, s || 1.5 || (a||1)::text, s || i || a::text, s || (n*2) || a::text, s || (i+1) || a::text, i || s || a::text, 1.5 || s || a::text from z;
+do $$ declare s text := 'x'; a int[] := '{1}'; i int := 2; n numeric := 1.5; begin raise notice '% % % % % % %',  s || n || (a||1)::text, s || 1.5 || (a||1)::text, s || i || a::text, s || (n*2) || a::text, s || (i+1) || a::text, i || s || a::text, 1.5 || s || a::text; end $$;
+select a || 1 || 2, 0 || a || 5, a || 1 || a, a || '{4}' || s::int from (select a, '7' s from z) q; select s || a || a, s || (a || a), s || true || a::text, s || date '2020-1-1' || a::text, s || row(1,2) || a::text, 'l' || i || a::text, ('l' || i) || '{5}' from z;
+select jsonb '[1]' || '[2]' || '[3]', jsonb '{"a":1}' || s || i from z; select pg_typeof(s || i || 'a'), pg_typeof(a || i), pg_typeof(i || s), pg_typeof(a || '{1}' || 3) from z; explain (verbose, costs off) select s || i || a::text || 'c' from z where s || i || a::text = 'x2{1}'; select array_agg(s || i) || 'k'::text from z;
+drop table z;
