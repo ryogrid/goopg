@@ -54,6 +54,8 @@ type sublinkHandle struct {
 	// row, so an immediate-host argument indexes it pad columns lower
 	// than the inner plan's FROM-cumulative reference (M0146-0130).
 	pad int
+	// hashed is where an EXISTS has its other plan, nil for other sublinks.
+	hashed **InExpr
 }
 
 // handleFor returns a lowering handle for e, or nil when e is not a
@@ -88,6 +90,7 @@ func handleFor(e Expr) *sublinkHandle {
 			nonCorr:   func() bool { return x.IsNonCorrelated },
 			setNC:     func(b bool) { x.IsNonCorrelated = b },
 			pad:       x.OuterRowPad,
+			hashed:    &x.hashed,
 		}
 	case *InExpr:
 		if x.Plan == nil {
@@ -268,5 +271,33 @@ func lowerSublink(h *sublinkHandle, a *paramAlloc, arg outerArg) bool {
 	h.setPlan(plan)
 	h.setParams(ids, args)
 	h.setNC(len(ids) == 0)
+	if h.hashed != nil && *h.hashed != nil {
+		*h.hashed = hashedByParams(*h.hashed, slots, ids)
+	}
 	return true
+}
+
+// hashedByParams gives the hashed form of an EXISTS the parameters of the other one
+// for the columns of the outer row, as Args stay right where the row changes. nil: the
+// other one does not read all of them.
+func hashedByParams(in *InExpr, slots map[outerRefKey]int, ids []int) *InExpr {
+	found := true
+	operand, ok := cloneExprRefs(in.Operand, scopeVeto, exprRewriter{Rewrite: func(e Expr) Expr {
+		c, isCol := e.(*ColumnRef)
+		if !isCol {
+			return e
+		}
+		i, ok := slots[outerRefKey{0, c.Index, c.SourceTableIdx, c.Name}]
+		if !ok {
+			found = false
+			return e
+		}
+		return &ExecParamRef{pos: c.pos, ID: ids[i], Type: c.Type}
+	}})
+	if !ok || !found {
+		return nil
+	}
+	cp := *in
+	cp.Operand = operand
+	return &cp
 }

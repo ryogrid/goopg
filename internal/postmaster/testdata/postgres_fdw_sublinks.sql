@@ -40,3 +40,6 @@ SELECT ps.part, supp, qty FROM ps, p WHERE p.part = ps.part AND name LIKE 'fores
 EXPLAIN SELECT supp FROM ps WHERE part IN (SELECT part FROM p WHERE name LIKE 'forest%') AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
 SELECT part, supp, qty FROM ps WHERE part IN (SELECT part FROM p WHERE name LIKE 'forest%') AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp) ORDER BY 1, 2
 EXPLAIN (VERBOSE, COSTS OFF) SELECT supp FROM ps WHERE supp > (SELECT count(*) FROM l WHERE l.need = ps.supp)
+# one hash table for the partitions
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)

@@ -439,3 +439,23 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT supp FROM ps WHERE supp > (SELECT count(*) F
   =         SubPlan 1
   (15 lines)
   =         Remote SQL: SELECT supp FROM r.ps2
+# one hash table for the partitions
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  = Aggregate
+  =   ->  Append
+  =         ->  Foreign Scan on ps1 ps_1
+  =               Filter: ((qty = 7) OR (NOT (ANY ((part = (hashed SubPlan 2).col1) AND (supp = (hashed SubPlan 2).col2)))))
+  =               SubPlan 2
+  =                 ->  Seq Scan on l
+  =         ->  Foreign Scan on ps2 ps_2
+  =               Filter: ((qty = 7) OR (NOT (ANY ((part = (hashed SubPlan 2).col1) AND (supp = (hashed SubPlan 2).col2)))))
+SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 7328
+  (40 times)
+  (41 times)
