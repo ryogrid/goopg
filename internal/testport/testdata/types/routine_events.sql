@@ -177,3 +177,13 @@ select * from dtr;
 drop table w, t, log, u, du, dtr, dc, sn, sd, cas, cas2, c, p;
 drop function f_void, f_side, f_ret, f_set, f_setret, pl_stmt, pl_into, pl_dyn, pl_dyninto, pl_query, pl_loop, pl_cte, pl_merge, pl_nested, del, upd, cas_del, refuse, trans, ins_t, to_c, look, dup, dt;
 drop procedure sp, spo, plp, dproc;
+
+-- a check that waits for COMMIT does not make the query around it run to its end
+create table du(i int unique deferrable initially deferred); create sequence q;
+create function f(int) returns int language plpgsql as $$ begin perform nextval('q'); insert into du values ($1); return $1; end $$;
+do $$ declare x int; begin select f(g) into x from generate_series(1,5) g; raise notice '% %', x, currval('q'); x := (select f(g) from generate_series(11,15) g limit 1); raise notice '% %', x, currval('q'); end $$;
+create function s() returns int language sql as $$ select f(g) from generate_series(21,25) g $$;
+select s(), currval('q');
+do $$ declare c cursor for select f(g) from generate_series(31,35) g; r record; begin open c; fetch c into r; raise notice '% %', r, currval('q'); end $$;
+select count(*) from du;
+drop table du; drop sequence q; drop function f, s;

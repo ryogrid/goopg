@@ -227,7 +227,7 @@ func (ctx *Context) QueuedUniqueChecks() int {
 // which found the first from checks in the queue.
 func (ctx *Context) CheckQueuedUnique(from int) error {
 	s, ok := ctx.Session.(*BasicSession)
-	if !ok || len(s.deferredUniqChecks) <= from || ctx.Pool == nil {
+	if !ok || !ctx.hasStmtEndUnique(&from) || ctx.Pool == nil {
 		return nil
 	}
 	before := slices.Clip(s.deferredUniqChecks[:from])
@@ -238,6 +238,21 @@ func (ctx *Context) CheckQueuedUnique(from int) error {
 		return nil
 	}
 	return runAllDeferredUniqueChecks(ctx, checks)
+}
+
+// hasStmtEndUnique reports whether a check from *from on belongs to the end of the
+// statement, not to COMMIT. It moves *from over those that belong to COMMIT.
+func (ctx *Context) hasStmtEndUnique(from *int) bool {
+	s, ok := ctx.Session.(*BasicSession)
+	if !ok {
+		return false
+	}
+	for ; *from < len(s.deferredUniqChecks); *from++ {
+		if !s.deferredUniqChecks[*from].DeferToCommit {
+			return true
+		}
+	}
+	return false
 }
 
 // runAllDeferredUniqueChecks re-probes every queued deferred UNIQUE/PK key.

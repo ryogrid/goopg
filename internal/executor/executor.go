@@ -1264,7 +1264,7 @@ type stmtCTEScopeOp struct {
 	// held are the statement's tables.
 	held HeldTables
 	// ended is set when end has run. kept are the rows that came before that, and
-	// uniqueFrom are the unique checks that the statement found in the queue.
+	// uniqueFrom is where the unique checks of the statement begin in the queue.
 	ended      bool
 	kept       []TupleSlot
 	uniqueFrom int
@@ -1364,7 +1364,7 @@ func (o *stmtCTEScopeOp) next() (TupleSlot, error) {
 }
 
 func (o *stmtCTEScopeOp) hasEvents() bool {
-	return o.trig.level != nil && len(o.trig.level.events) > 0 || o.ctx.QueuedUniqueChecks() > o.uniqueFrom
+	return o.trig.level != nil && len(o.trig.level.events) > 0 || o.ctx.hasStmtEndUnique(&o.uniqueFrom)
 }
 
 // end is ExecutorFinish and ExecutorEnd: it closes the operators and fires the events.
