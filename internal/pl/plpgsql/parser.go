@@ -1408,6 +1408,20 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isWord(p.cur(), "collate") && !p.isQuoted(p.cur()) {
+		d.CollatePos = p.advance().Pos
+		for {
+			t := p.cur()
+			if !isLabel(t) {
+				return nil, p.unexpected()
+			}
+			p.advance()
+			d.Collate.Schema, d.Collate.Name = d.Collate.Name, t.Value
+			if !p.acceptSymbol(".") {
+				break
+			}
+		}
+	}
 	notNullPos := p.cur().Pos
 	if p.acceptKeyword(parser.KwNot) {
 		if _, err := p.expectKeyword(parser.KwNull); err != nil {

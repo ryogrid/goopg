@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/utils/adt/array"
@@ -22,6 +23,10 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 	}
 	if pe != nil {
 		from = optimizer.ExprType(pe)
+	}
+	var anonymous []catalog.Column // the columns of rows without a type
+	if a, ok := s.Array.(*parser.ArrayConstructorExpr); ok && len(a.Elements) > 0 {
+		anonymous = frame.recordTypes(a.Elements[0])
 	}
 	if v.IsNull() {
 		return fail("22004", "FOREACH expression must not be null")
@@ -68,7 +73,7 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 				return Datum{}, flowNone, err
 			}
 		}
-		if err := frame.assignItem(ctx, s.Targets, item, typ); err != nil {
+		if err := frame.assignItem(ctx, s.Targets, item, typ, anonymous); err != nil {
 			return Datum{}, flowNone, err
 		}
 		res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
@@ -86,7 +91,7 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 
 // assignItem is exec_assign_value for a value of a type: a composite one is assigned to a
 // record or to a list of variables column by column.
-func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ catalog.Type) error {
+func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ catalog.Type, anonymous []catalog.Column) error {
 	if len(targets) == 1 && !f.isRecordVar(targets[0]) {
 		idx, _ := f.lookup(targets[0])
 		v, err := assignQueryValue(ctx, v, typ, f.types[idx], targets[0])
@@ -96,6 +101,9 @@ func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ c
 		return f.setVariable(ctx, idx, targets[0], v)
 	}
 	fields := catalog.RowTypeColumns(ctxPlanCatalog(ctx), typ)
+	if typ.Name == "record" {
+		fields = anonymous
+	}
 	if fields == nil {
 		return &ExecError{Code: "42804", Message: "cannot assign non-composite value to a record variable"}
 	}

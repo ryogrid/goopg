@@ -230,11 +230,38 @@ func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, r *catalog.Routine) erro
 		var err error
 		if d.TypeOf == nil {
 			err = typenameType(ctx, d.Type, d.TypePos())
+		} else if name := d.TypeOf[0]; len(d.TypeOf) == 1 && !d.IsRow && r.ReturnType.Name == "trigger" && (name == "new" || name == "old") {
+			return compileErrorAtCreate(ctx, &plpgsql.SyntaxError{Pos: d.TypePos() + len(name), Code: "42601",
+				Message: "syntax error at or near \"%\"", Context: "invalid type name \"" + name + "%type\""}, r.Name, r.Body)
 		} else if _, err := referencedType(ctx, d, param); err != nil {
 			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
 		}
 		if err != nil {
 			return errorInBody(ctx, r.Body, err)
+		}
+		if err := checkDeclaredCollation(ctx, d, r); err != nil {
+			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
+	}
+	return nil
+}
+
+// checkDeclaredCollation checks the COLLATE of a declaration.
+func checkDeclaredCollation(ctx *Context, d *plpgsql.Declaration, r *catalog.Routine) *plpgsql.SyntaxError {
+	if d.Collate.Name == "" {
+		return nil
+	}
+	fail := func(code, format string, args ...any) *plpgsql.SyntaxError {
+		return &plpgsql.SyntaxError{Code: code, Message: fmt.Sprintf(format, args...), NoPos: true, Near: d.Pos()}
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.CollationOIDByName(d.Collate.Name) == 0 {
+		return fail("42704", "collation \"%s\" for encoding \"UTF8\" does not exist", d.Collate)
+	}
+	if d.TypeOf == nil {
+		c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+		oid := c.TypeOID(catalogTypeFromColumnType(d.Type))
+		if t := c.Type(oid); t != nil && t.Collation == 0 {
+			return &plpgsql.SyntaxError{Code: "42804", Message: "collations are not supported by type " + c.FormatTypeBE(oid), Pos: d.CollatePos}
 		}
 	}
 	return nil

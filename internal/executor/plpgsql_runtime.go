@@ -197,6 +197,8 @@ type plpgsqlFrame struct {
 	record *recordResult
 	// referenced are the types that %TYPE and %ROWTYPE mean.
 	referenced map[*plpgsql.Declaration]catalog.Type
+	// collations are the names in COLLATE of the variables by slot.
+	collations map[int]string
 	// parts are the parts of variables that statements assign to.
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// locals are the variables of nested blocks and of loops, by their declaration or loop.
@@ -3420,7 +3422,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("missing FROM-clause entry for table \"%s\"", x.Table)}
 			case field == "":
 				idx, _ := frame.lookup(name)
-				return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
+				return frame.variableRef(idx, x)
 			}
 			ref := *x
 			ref.Schema, ref.Table, ref.Column = "", name, field
@@ -3504,7 +3506,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// as a column (excpt_test1: `column "sqlstate" does not exist`).
 			return nil, &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("column %q does not exist", x.Column)}
 		}
-		return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
+		return frame.variableRef(idx, x)
 	case *parser.StarExpr:
 		// `rec.*` of a record variable (`NEW.*::text` in a trigger) is the
 		// record itself, as PG expands it to the whole row (M0146-0080).
@@ -3662,6 +3664,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, err
 			}
 			args = append(args, arg)
+		}
+		if t := optimizer.ExprType(args[0]); t.Name == "jsonb" && !t.IsArray {
+			return optimizer.NewJSONBSubscript(frame.cat, x.Pos(), args[0], args[1:])
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name

@@ -12545,6 +12545,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "array_assign_subscript", "array_assign_slice":
 		return evalArrayAssign(x, slot, ctx)
+	case "jsonb_assign_subscript":
+		return evalJSONBAssign(x, slot, ctx)
 	case "field_store":
 		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":

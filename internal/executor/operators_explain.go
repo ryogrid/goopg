@@ -6224,21 +6224,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return strings.ToUpper(x.Name) + "(" + formatExprQual(x.Args[0], reg, qualify) + ")"
 		}
+		if text, ok := formatPartAssign(x, reg, qualify); ok {
+			return text
+		}
 		if x.Name == "array_slice" && len(x.Args) >= 3 {
 			base := formatExprQual(x.Args[0], reg, qualify)
 			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
 				base = "(" + base + ")"
 			}
-			bound := func(e optimizer.Expr) string {
-				if c, ok := e.(*optimizer.NullConst); ok && c.Type.Name == "" {
-					return ""
-				}
-				return formatExprQual(e, reg, qualify)
-			}
-			for i := 1; i+1 < len(x.Args); i += 2 {
-				base += "[" + bound(x.Args[i]) + ":" + bound(x.Args[i+1]) + "]"
-			}
-			return base
+			return base + formatSubscripts(x.Args[1:], true, reg, qualify)
 		}
 		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
 			switch x.Name {
@@ -6262,10 +6256,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
 				base = "(" + base + ")"
 			}
-			for _, a := range x.Args[1:] {
-				base += "[" + formatExprQual(a, reg, qualify) + "]"
-			}
-			return base
+			return base + formatSubscripts(x.Args[1:], false, reg, qualify)
 		}
 		if name, ok := optimizer.HeaderColumn(x); ok {
 			// Qualified as the ctid or tableoid is.

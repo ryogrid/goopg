@@ -99,6 +99,9 @@ type Declaration struct {
 	Default  parser.Expr // nil when no DEFAULT / := initializer
 	Constant bool
 	NotNull  bool
+	// Collate is the name after COLLATE.
+	Collate    parser.ObjectName
+	CollatePos int
 }
 
 func (d *Declaration) Pos() int { return d.pos }

@@ -28,6 +28,7 @@ type pathStep struct {
 	subs          []*parser.ArraySubscriptExpr // or a field
 	slice         bool
 	field, fields int
+	fieldName     string // for EXPLAIN
 	args          []Expr // the subscripts, for a slice the pairs of bounds
 }
 
@@ -35,6 +36,7 @@ const (
 	assignElementFunc = "array_assign_subscript"
 	assignSliceFunc   = "array_assign_slice"
 	assignFieldFunc   = "field_store"
+	assignJSONBFunc   = "jsonb_assign_subscript"
 )
 
 // path finds the steps of an assignment to a part of column ord.
@@ -78,6 +80,7 @@ func (a *assigner) path(ord, pos int, path []parser.Indirection) (t *pathTarget,
 					name, t.leaf.Name, a.c.FormatTypeBE(cur))}
 			}
 			f := cols[st.field]
+			st.fieldName = f.name
 			cur, args = a.c.TypeOID(f.typ), f.typ.Args
 			if cur == 0 {
 				parsefunc.Fail("type of field " + name)
@@ -109,12 +112,29 @@ func (a *assigner) path(ord, pos int, path []parser.Indirection) (t *pathTarget,
 			}
 		case 0, '-':
 		default:
+			if st.typ == catalog.OIDJsonb {
+				for _, s := range st.subs {
+					if s.IsSlice {
+						last := s.Upper
+						if last == nil {
+							last = s.Index
+						}
+						at := pos
+						if last != nil {
+							at = last.Pos()
+						}
+						return nil, &PlanError{Pos: at, Code: "42804", Message: "jsonb subscript does not support slices"}
+					}
+				}
+				elem = st.typ
+				break
+			}
 			parsefunc.Fail("subscripts of type " + ti.Name)
 		}
 		if elem == 0 {
 			return nil, &PlanError{Pos: pos, Code: "42804", Message: fmt.Sprintf("cannot subscript type %s because it does not support subscripting", a.c.FormatTypeBE(st.typ))}
 		}
-		if len(st.subs) > maxDim {
+		if len(st.subs) > maxDim && st.typ != catalog.OIDJsonb {
 			return nil, &PlanError{Code: "54000", Message: fmt.Sprintf("number of array dimensions (%d) exceeds the maximum allowed (%d)", len(st.subs), maxDim)}
 		}
 		if cur = elem; st.slice {
@@ -138,6 +158,14 @@ func (a *assigner) subscripts(t *pathTarget, ctx *resolveContext) error {
 				var err error
 				if e, err = resolveExpr(b, ctx); err != nil {
 					return err
+				}
+				if st.typ == catalog.OIDJsonb {
+					typ, err := jsonbSubscriptType(a.c, typeOrZero(a.c, e), exprStartPos(e))
+					if err != nil {
+						return err
+					}
+					st.args = append(st.args, &CastExpr{pos: b.Pos(), Operand: e, TargetType: typ, SourceType: exprType(e).Name})
+					continue
 				}
 				if e, err = a.subscript(typedNull(e, "int4")); err != nil {
 					return err
@@ -214,7 +242,9 @@ func (a *assigner) storeSteps(t *pathTarget, i int, base, val Expr) Expr {
 	switch {
 	case st.subs == nil:
 		f.Name = assignFieldFunc
-		args = append(args, &IntegerConst{Value: int64(st.field)}, &IntegerConst{Value: int64(st.fields)})
+		args = append(args, &IntegerConst{Value: int64(st.field)}, &IntegerConst{Value: int64(st.fields)}, &StringConst{Value: st.fieldName})
+	case st.typ == catalog.OIDJsonb:
+		f.Name = assignJSONBFunc
 	case st.slice:
 		f.Name = assignSliceFunc
 	default:
@@ -417,8 +447,10 @@ type Part struct {
 	Type catalog.Type
 	// Subscripts are those in the path.
 	Subscripts []parser.Expr
+	// InJSONB tells the subscripts of jsonb, which are int4 or text.
+	InJSONB []bool
 	// Store makes the new value of a row of the old value, one for the part and the
-	// subscripts as int4.
+	// subscripts, else as int4.
 	Store Expr
 }
 
@@ -436,6 +468,7 @@ func NewPart(cat catalog.Catalog, name string, typ catalog.Type, path []parser.I
 			var e Expr = &NullConst{} // left out
 			if b != nil {
 				p.Subscripts = append(p.Subscripts, b)
+				p.InJSONB = append(p.InJSONB, st.typ == catalog.OIDJsonb)
 				e = &ColumnRef{Index: 1 + len(p.Subscripts), Type: catalog.Type{Name: "int4"}}
 			}
 			st.args = append(st.args, e)

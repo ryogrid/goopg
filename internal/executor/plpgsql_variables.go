@@ -253,6 +253,12 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 	v := f.local(d, typ, value)
 	v.cursor = cursor
 	v.constant = d.Constant
+	if d.Collate.Name != "" {
+		if f.collations == nil {
+			f.collations = map[int]string{}
+		}
+		f.collations[v.slot] = d.Collate.Name
+	}
 	if err := f.noteNotNull(d, v.slot); err != nil {
 		return err
 	}

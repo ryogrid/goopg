@@ -175,6 +175,22 @@ func (f *plpgsqlFrame) isTriggerField(name string) bool {
 	return f.trig != nil && (strings.HasPrefix(name, "_new_") || strings.HasPrefix(name, "_old_"))
 }
 
+// jsonbSubscript evaluates a subscript of jsonb.
+func jsonbSubscript(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	v, pe, t, err := evalPLpgSQLTyped(e, frame, ctx)
+	if err != nil {
+		return NullDatum, err
+	}
+	if pe != nil {
+		t = optimizer.ExprType(pe)
+	}
+	to, err := optimizer.JSONBSubscriptType(ctxPlanCatalog(ctx), t)
+	if err != nil {
+		return NullDatum, planErrorAsExec(err)
+	}
+	return plpgsqlAssignCoerce(v, catalog.Type{Name: to}, 0, "array subscript", ctx)
+}
+
 // withPart returns old, a value of type typ, with the part at path replaced by the value
 // that s assigns.
 func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []parser.Indirection, old Datum, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
@@ -190,8 +206,16 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		frame.parts[s] = part
 	}
 	row := Row{old, NullDatum}
-	for _, e := range part.Subscripts {
+	for i, e := range part.Subscripts {
 		int4 := catalog.Type{Name: "int4"}
+		if part.InJSONB[i] {
+			v, err := jsonbSubscript(e, frame, ctx)
+			if err != nil {
+				return NullDatum, frame.assignError(ctx, e, err)
+			}
+			row = append(row, v)
+			continue
+		}
 		v, err := evalPLpgSQLAssigned(e, int4, frame, ctx, false)
 		if err == nil {
 			v, err = plpgsqlAssignCoerce(v, int4, 0, "array subscript", ctx)

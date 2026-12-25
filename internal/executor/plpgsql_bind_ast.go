@@ -220,7 +220,19 @@ func (n *frameNames) row(pos int, name string) parser.Expr {
 }
 
 func (n *frameNames) literal(pos, i int) parser.Expr {
-	return typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
+	e := typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
+	if name := n.f.collations[i]; name != "" {
+		return parser.NewCollateExpr(pos, e, name)
+	}
+	return e
+}
+
+// variableRef reads the variable in slot i. One with a collation needs the planner.
+func (f *plpgsqlFrame) variableRef(i int, x *parser.ColumnRef) (optimizer.Expr, error) {
+	if f.collations[i] != "" {
+		return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a variable with COLLATE is read by the interpreter"})
+	}
+	return &optimizer.ColumnRef{Index: i, Name: x.Column, Type: f.types[i]}, nil
 }
 
 // rewriteParserExpr returns a copy of e in which every expression node for

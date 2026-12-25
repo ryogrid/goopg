@@ -1118,7 +1118,7 @@ func BuildDefaultRegistry() *Registry {
 
 	r.MustRegister(NewVariable(Variable{
 		Name: "transaction_deferrable", Type: TypeBool, BootVal: "off",
-		Context: ContextUserset,
+		Context: ContextUserset, Flags: FlagNotInSample | FlagDisallowInFile,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
