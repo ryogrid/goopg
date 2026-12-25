@@ -375,7 +375,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-31 (done) COALESCE, GREATEST, LEAST, ARRAY and CASE returned an untyped literal beside a value of bytea, uuid, jsonb, inet, a range, an array, an enum or a composite type as it was written and did not check it; RETURNING did so for interval and bytea
 - [ ] P17-32 COALESCE and CASE accept values of types that do not match (uuid and inet, `text[]` and `int[]`), PostgreSQL refuses them; `standard_conforming_strings = off` has no effect
 - [x] P17-33 Arrays with several dimensions or a lower bound other than 1 lost their shape when they were stored, sent in binary form, sliced, joined or read by a function
-- [ ] P17-34 A B-tree index does not take an array with several dimensions or a lower bound other than 1 (0A000); `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist; the length of `bit(n)[]` elements is not checked and `"char"[]` elements are not cut
+- [x] P17-35 The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
+- [ ] P17-34 `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
