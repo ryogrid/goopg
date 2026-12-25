@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,6 +54,22 @@ func (a *assigner) assignFrom(ord int, e Expr, from uint32, sure bool) (Expr, er
 		out, err = foldValue(out, a.cat)
 	}
 	return out, err
+}
+
+// CheckDefault is what cookDefault does with the resolved default e of col: it has to
+// have an assignment cast to the type of the column.
+func CheckDefault(cat catalog.Catalog, e Expr, col *catalog.Column) error {
+	if col.Type.Name == "" {
+		return nil
+	}
+	_, err := newAssigner(cat, &catalog.Table{}).assignTo(col, e, 0, true)
+	var pe *PlanError
+	if errors.As(err, &pe) && pe.Code == "42804" {
+		out := *pe
+		out.Pos, out.Message = 0, strings.Replace(pe.Message, " but expression is", " but default expression is", 1)
+		return &out
+	}
+	return err
 }
 
 // assignTo is assignFrom for a column that need not be in the table.

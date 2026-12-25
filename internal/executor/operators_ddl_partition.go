@@ -36,7 +36,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 	}
 	switch v := e.(type) {
 	case *parser.ColumnRef:
-		return &ExecError{Code: "42P17", Pos: v.Pos(),
+		return &ExecError{Code: "0A000", Pos: v.Pos(),
 			Message: "cannot use column reference in DEFAULT expression"}
 	case *parser.FuncCall:
 		name := strings.ToLower(v.Name.Name)
@@ -45,6 +45,10 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 			if err := validateDefaultExpr(arg, pos, ctx); err != nil {
 				return err
 			}
+		}
+		if v.Over != nil {
+			return &ExecError{Code: "42P20", Pos: v.Pos(),
+				Message: "window functions are not allowed in DEFAULT expressions"}
 		}
 		if isKnownAggregate(name) || isUserDefinedAggregate(name, ctx) {
 			return &ExecError{Code: "42803", Pos: v.Pos(),
@@ -253,7 +257,7 @@ func validatePartitionKey(s *parser.CreateTableStmt, cols []catalog.Column, ctx 
 			return generatedPartitionKeyError(col.Name, colPos)
 		}
 	}
-	return checkPartitionKeyTypes(ctx, pb, cols, s.Pos())
+	return checkPartitionKeyTypes(ctx, pb, s.Name.Name, cols, s.Pos())
 }
 
 func generatedPartitionKeyError(col string, pos int) error {
@@ -263,12 +267,12 @@ func generatedPartitionKeyError(col string, pos int) error {
 
 // checkPartitionKeyTypes is the end of ComputePartitionAttrs (tablecmds.c): the
 // collation and the operator class of each key column.
-func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, cols []catalog.Column, pos int) error {
+func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, name string, cols []catalog.Column, pos int) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
 	}
-	if err := bindPartitionKey(ctx, pb, cols); err != nil {
+	if err := bindPartitionKey(ctx, pb, name, cols); err != nil {
 		return err
 	}
 	tbl := &catalog.Table{Columns: cols, DBOid: ctx.CurrentDatabaseOid, PartitionMethod: strings.ToUpper(pb.Method),

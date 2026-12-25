@@ -2,7 +2,6 @@ package executor
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -177,32 +176,17 @@ var errCsvIncompleteRecord = errors.New("COPY CSV: record continues on the next 
 // input functions through datumsFromCopyFields, so the CSV and TEXT readers
 // cannot drift on the GUC-dependent types. M0119-0006 (48th slice).
 func DecodeCopyCsvRow(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, error) {
-	row, _, err := decodeCopyCsvRowDefaults(line, cols, f, timeZone)
-	return row, err
-}
-
-// decodeCopyCsvRowDefaults is DecodeCopyCsvRow that also reports which fields
-// matched the DEFAULT marker (nil when none did).
-func decodeCopyCsvRowDefaults(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, []bool, error) {
 	if len(cols) == 0 {
-		row, err := decodeZeroColumnCopyRow(line)
-		return row, nil, err
+		return decodeZeroColumnCopyRow(line)
 	}
 	fields, err := parseCopyCsvFields(line, f)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	// Upstream reports the two field-count mismatches with distinct
-	// messages (copyfromparse.c NextCopyFrom / CopyReadAttributesCSV);
-	// the TEXT reader's own message is left as it was.
-	if len(fields) > len(cols) {
-		return nil, nil, errCopyExtraData
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, err
 	}
-	if len(fields) < len(cols) {
-		return nil, nil, fmt.Errorf("missing data for column %q", cols[len(fields)].Name)
-	}
-	row, err := datumsFromCopyFields(fields, cols, timeZone)
-	return row, copyDefaultMask(fields), err
+	return datumsFromCopyFields(fields, cols, timeZone)
 }
 
 // parseCopyCsvFields splits one CSV record into fields, mirroring

@@ -581,7 +581,6 @@ var fdwUpstreamReasons = map[string]string{
 	"order":      "the same rows in another order, for which the query does not ask",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
-	"opclass":    "goopg does not take the sort operator of the user",
 
 	// Lines of plans that say the same in another way.
 	"output":  "goopg's nodes pass on the rows of their inputs, so Output lists those columns and not PostgreSQL's target list, with its order, expressions, whole rows and row marks",
@@ -610,6 +609,7 @@ var fdwUpstreamReasons = map[string]string{
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
 	"partitionwise": "goopg has no partitionwise aggregation",
+	"decided": "left as it is: another member of an equivalence class is named, or paths of equal cost are taken in another order; the rows and the traffic are the same",
 
 	// Partitioned tables (TestPort_PostgresFdwSharding).
 	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",

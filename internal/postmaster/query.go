@@ -748,7 +748,8 @@ func extractCString(buf []byte) (string, error) {
 
 // isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
 // transaction_read_only, or a SHOW of transaction_isolation (upper-cased
-// statement text): both read live transaction state only the executor has.
+// statement text): both read live transaction state only the executor has. A SET of
+// default_text_search_config looks into the catalog.
 // M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
 	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
@@ -772,7 +773,14 @@ func isTransactionReadOnlyGUCStmt(upper string) bool {
 		if f[1] == "SESSION" || f[1] == "LOCAL" {
 			i = 2
 		}
-		return i < len(f) && strings.Trim(f[i], `"`) == "TRANSACTION_READ_ONLY"
+		if i >= len(f) {
+			return false
+		}
+		switch strings.Trim(f[i], `"`) {
+		case "TRANSACTION_READ_ONLY", "DEFAULT_TEXT_SEARCH_CONFIG":
+			return true
+		}
+		return false
 	}
 	return false
 }

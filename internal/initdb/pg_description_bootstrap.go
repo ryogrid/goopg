@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
@@ -33,7 +32,7 @@ func bootstrapPgDescription(dataDir string) error {
 		{Name: "objsubid", Type: catalog.Type{Name: "int4"}},
 		{Name: "description", Type: catalog.Type{Name: "text"}},
 	}
-	local := append(append([]pgDescriptionRow{}, catalog.PGInitdbDescriptions...), pgDescriptionInitdbTS...) // + snowball TS objects (slice 21)
+	local := catalog.PGInitdbDescriptions
 	rows := make([]executor.Row, len(local))
 	for i, r := range local {
 		rows[i] = executor.Row{executor.NewIntDatum(int64(r.ObjOID)), executor.NewIntDatum(int64(r.ClassOID)),
@@ -124,13 +123,7 @@ func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	}
 	rows := make([]catalog.CommentRow, 0, len(raw))
 	for _, x := range raw {
-		r := x.(catalog.CommentRow)
-		// The text search objects are not in goopg's catalogs.
-		if !slices.ContainsFunc(tsDescriptions[r.ObjOID], func(ts pgDescriptionRow) bool {
-			return ts.ClassOID == r.ClassOID && ts.Description == r.Description
-		}) {
-			rows = append(rows, r)
-		}
+		rows = append(rows, x.(catalog.CommentRow))
 	}
 	if heapDBOid != 0 {
 		heapDBOid = catalog.NamespaceDBOid(heapDBOid)
@@ -138,11 +131,3 @@ func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	cat.ReplaceComments(heapDBOid, rows)
 	return nil
 }
-
-var tsDescriptions = func() map[uint32][]pgDescriptionRow {
-	m := map[uint32][]pgDescriptionRow{}
-	for _, r := range pgDescriptionInitdbTS {
-		m[r.ObjOID] = append(m[r.ObjOID], r)
-	}
-	return m
-}()

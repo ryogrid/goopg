@@ -167,6 +167,9 @@ func (f *folder) fold(e Expr) Expr {
 		// int4/int8 dispatch) that a clone must preserve. M0134-0070.
 		folded := x.withArgs(foldedArgs)
 		if folded.Op != nil {
+			if v := f.simplify(folded); v != nil {
+				return v
+			}
 			return f.inlineOrKeep(folded)
 		}
 		if out := simplifyConditionalCall(folded); out != nil {
@@ -285,6 +288,15 @@ func foldQualConstants(e Expr, cat catalog.Catalog) (Expr, error) {
 		return nil, err
 	}
 	return reduceQualConstArms(out), nil
+}
+
+// FoldConstantsIn is eval_const_expressions with the functions of cat.
+func FoldConstantsIn(cat catalog.Catalog, e Expr) (Expr, error) { return foldValue(e, cat) }
+
+// IsConst tells whether e is a constant for the planner.
+func IsConst(e Expr) bool {
+	_, ok := isConstForm(e)
+	return ok
 }
 
 // foldValue is foldQualConstants for an expression that is no condition.

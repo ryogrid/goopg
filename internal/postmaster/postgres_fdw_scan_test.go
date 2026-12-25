@@ -82,13 +82,6 @@ var fdwScanDiffers = differs(map[string][]string{
 })
 
 var fdwQualsDiffer = differs(map[string][]string{
-	"goopg does not accept the expression, on local tables either": {
-		`\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`,
-	},
-	"another error, or none, on local tables too": {
-		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
-	},
 	"the literal of a reg* type is read when the statement runs, not when it is planned": {
 		`\where f_regoper_ext('!~~*', c1)`,
 	},

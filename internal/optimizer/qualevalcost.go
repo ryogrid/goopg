@@ -67,6 +67,8 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				cost = n.Op.Cost
 			} else if n.RoutineOID != 0 {
 				cost = n.Cost
+			} else if textSearchConversion(n.Name) {
+				cost = 100
 			} else if strings.EqualFold(n.Name, "coalesce") {
 				cost = 0 // cost_qual_eval_walker has no charge for a CoalesceExpr
 			}

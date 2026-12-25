@@ -147,6 +147,16 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 			return text
 		}
 	}
+	if c, ok := e.Expr.(*optimizer.CastExpr); ok && c.Typmod == 0 && isConstExpr(c.Operand) && !e.Nullable && reg.constant != nil {
+		if t, ok := optimizer.ExprResultType(c); ok {
+			if text, ok := reg.constant(c, t); ok {
+				return text
+			}
+		}
+	}
+	if e.Remote && e.Expr != nil && !isConstExpr(e.Expr) {
+		e.Expr = optimizer.FoldConstants(e.Expr) // no plan node has done it
+	}
 	if e.Expr != nil && isConstExpr(e.Expr) && !e.Nullable {
 		return formatKeyExprQual(e.Expr, reg, qualify)
 	}
@@ -345,13 +355,20 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 				}
 			}
 		}
-		return partialAggPrefix(e.Agg, e.Index) + aggregateText(call, e.Agg.Input(), expr)
+		if e.Remote {
+			folded := *call
+			folded.Arg, folded.Arg2 = optimizer.FoldConstants(call.Arg), optimizer.FoldConstants(call.Arg2)
+			folded.ExtraArgs = make([]optimizer.Expr, len(call.ExtraArgs))
+			for i, a := range call.ExtraArgs {
+				folded.ExtraArgs[i] = optimizer.FoldConstants(a)
+			}
+			folded.Filter = optimizer.FoldConstants(call.Filter)
+			call = &folded
+		}
+		return partialAggPrefix(e.Agg, e.Index) + reg.aggregateText(call, e.Agg.Input(), expr)
 	case e.Window != nil:
 		f := &e.Window.Funcs[e.Index]
-		args := make([]string, len(f.Args))
-		for i, a := range f.Args {
-			args[i] = expr(a, e.Window.Child)
-		}
+		args := reg.argTexts(strings.ToLower(f.Name), f.Args, nil, func(a optimizer.Expr) string { return expr(a, e.Window.Child) })
 		text := strings.ToLower(f.Name) + "(" + strings.Join(args, ", ") + ")"
 		if f.Star {
 			text = strings.ToLower(f.Name) + "(*)"
@@ -414,28 +431,34 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 }
 
 // aggregateText is get_agg_expr.
-func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func(optimizer.Expr, optimizer.Node) string) string {
-	var args []string
-	given := []optimizer.Expr{call.Arg, call.Arg2}
-	if call.WithinGroup && call.UserAgg == nil {
-		given = given[:1] // Arg2 is the first of ExtraArgs
-	}
-	for _, a := range append(given, call.ExtraArgs...) {
-		if a != nil {
-			args = append(args, expr(a, over))
+func (reg *subPlanReg) aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func(optimizer.Expr, optimizer.Node) string) string {
+	var given, keys []optimizer.Expr
+	for i, a := range append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...) {
+		if a != nil && (i != 1 || !call.WithinGroup || call.UserAgg != nil) { // else it is the first of ExtraArgs
+			given = append(given, a)
 		}
 	}
+	for _, k := range call.WithinGroupOrderBy {
+		keys = append(keys, optimizer.SortOperand(k.Expr))
+	}
+	name := strings.ToLower(call.Name)
+	if call.UserAgg != nil {
+		name = ""
+	}
+	args := reg.argTexts(name, given, keys, func(x optimizer.Expr) string { return expr(x, over) })
+	args, keyTexts := args[:len(given)], args[len(given):]
 	if n := len(args); call.ExplicitArray && n > 0 {
 		args[n-1] = "VARIADIC " + args[n-1]
 	}
-	order := func(keys []optimizer.SortKey) string {
+	order := func(keys []optimizer.SortKey, texts []string) string {
 		list := make([]string, len(keys))
 		for i, k := range keys {
-			list[i] = expr(k.Expr, over) + sortOrderSuffix(k)
-			if _, using := k.Expr.(*optimizer.SortUsing); using && k.NullsFirst == k.Desc {
-				// get_rule_orderby always names the place of the nulls after USING.
-				list[i] += map[bool]string{true: " NULLS FIRST", false: " NULLS LAST"}[k.NullsFirst]
+			if texts == nil {
+				list[i] = expr(k.Expr, over)
+			} else {
+				list[i] = texts[i]
 			}
+			list[i] += sortClauseSuffix(k)
 		}
 		return "ORDER BY " + strings.Join(list, ", ")
 	}
@@ -448,16 +471,29 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 	}
 	text += strings.Join(args, ", ")
 	if len(call.OrderBy) > 0 {
-		text += " " + order(call.OrderBy)
+		text += " " + order(call.OrderBy, nil)
 	}
 	text += ")"
 	if call.WithinGroup {
-		text += " WITHIN GROUP (" + order(call.WithinGroupOrderBy) + ")"
+		text += " WITHIN GROUP (" + order(call.WithinGroupOrderBy, keyTexts) + ")"
 	}
 	if call.Filter != nil {
 		text += " FILTER (WHERE " + expr(call.Filter, over) + ")"
 	}
 	return text
+}
+
+// sortClauseSuffix is the end of get_rule_orderby, which unlike a Sort Key says where
+// the nulls go for each operator of a user.
+func sortClauseSuffix(k optimizer.SortKey) string {
+	s := sortOrderSuffix(k)
+	if _, ok := k.Expr.(*optimizer.SortUsing); ok && !strings.Contains(s, " NULLS ") {
+		if k.NullsFirst {
+			return s + " NULLS FIRST"
+		}
+		return s + " NULLS LAST"
+	}
+	return s
 }
 
 // computedInJoin is the text of a column of the rows that a join compares, if a
