@@ -50,7 +50,11 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 		return nil, false
 	}
 	reg.names().parent[nodePtr(theHash)] = reg.names().parent[nodePtr(n)]
-	return reg.listText(reg.targets[n], theHash, qualify), true
+	list := reg.targets[n]
+	if own, ok := reg.targets[optimizer.HashAbove{Node: n}]; ok {
+		list = own
+	}
+	return reg.listText(list, theHash, qualify), true
 }
 
 // keyEntryText is a sort key, a column of the input: get_variable for OUTER_VAR.
@@ -68,6 +72,16 @@ func (reg *subPlanReg) keyEntryText(key optimizer.Expr, input optimizer.Node, qu
 		return "", false
 	}
 	return reg.entryText(e, theHash, qualify), true
+}
+
+// unnamedKeyText is keyEntryText for a column that prints as its bare name although
+// the names of relations are shown: a column of a subquery that has no scan.
+func (reg *subPlanReg) unnamedKeyText(key optimizer.Expr, input optimizer.Node, text string, qualify bool) (string, bool) {
+	c, ok := key.(*optimizer.ColumnRef)
+	if !ok || !qualify || text != pgQuoteIdent(c.Name) || input == nil || c.Index >= len(input.Output()) {
+		return "", false
+	}
+	return reg.keyEntryText(key, input, qualify)
 }
 
 // computedKeyText is a key that goopg's Sort computes and PostgreSQL's input.
@@ -152,6 +166,9 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 	}
 	if e.Type != nil && reg.constant != nil {
 		if text, ok := reg.constant(e.Expr, *e.Type); ok {
+			if e.Nullable && e.Home != at {
+				return "(" + text + ")"
+			}
 			return text
 		}
 	}
@@ -666,4 +683,37 @@ func (reg *subPlanReg) noteAppendResult(so *optimizer.SetOp) {
 		reg.resultShown = map[*optimizer.SetOp]bool{}
 	}
 	reg.resultShown[so] = true
+}
+
+// nameComputed lets the columns of e, a condition over the rows of left and right,
+// print as what the inputs compute, until the returned function is called.
+func (reg *subPlanReg) nameComputed(e optimizer.Expr, left, right optimizer.Node, qualify bool) func() {
+	if reg.names() == nil || left == nil || right == nil {
+		return func() {}
+	}
+	var set []*optimizer.ColumnRef
+	optimizer.WalkExprTree(e, func(x optimizer.Expr) {
+		c, ok := x.(*optimizer.ColumnRef)
+		if !ok {
+			return
+		}
+		from, at := left, c.Index
+		if w := len(left.Output()); at >= w {
+			from, at = right, at-w
+		}
+		entry, ok := optimizer.EntryOf(from, at)
+		if !ok || entry.Column.Column != "" || reg.boundaryKeyName[c] != "" {
+			return
+		}
+		if reg.boundaryKeyName == nil {
+			reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
+		}
+		reg.boundaryKeyName[c] = reg.entryText(entry, theHash, qualify)
+		set = append(set, c)
+	})
+	return func() {
+		for _, c := range set {
+			delete(reg.boundaryKeyName, c)
+		}
+	}
 }

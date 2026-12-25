@@ -7785,9 +7785,12 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		return true
 	}
 	return subqueryPlanContains(inner, func(n Node) bool {
-		switch n.(type) {
+		switch x := n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:
 			return true
+		case *ForeignScan:
+			up, _ := x.Grouping()
+			return up != nil
 		}
 		return false
 	})

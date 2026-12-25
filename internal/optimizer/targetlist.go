@@ -63,6 +63,8 @@ type targetWalker struct {
 	used map[*SubqueryScan][]OutputEntry
 	// unused are the columns that the next subquery returns as NULL.
 	unused map[int]bool
+	// physicalOf are the subquery scans that return all of the subquery.
+	physicalOf []*SubqueryScan
 }
 
 // targetLevel is what the walk knows of a query level.
@@ -101,13 +103,19 @@ func PlanTargets(root Node) map[Node][]OutputEntry {
 			w.unused = nil
 		}
 	})
+	for _, x := range w.physicalOf {
+		// build_physical_tlist also takes the entries that only sort or group.
+		if below, own := w.lists[PrintedNode(x.Child)], w.lists[x]; x.resjunk && own != nil && len(below) > len(own) {
+			w.lists[x] = append(slices.Clip(own), below[len(own):]...)
+		}
+	}
 	return w.lists
 }
 
 // unusedColumns are the columns of a subquery that remove_unused_subquery_outputs
 // makes NULL.
 func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
-	key := map[OutputEntry]bool{}
+	var key []OutputEntry
 	for n := x.Child; ; {
 		var keys []SortKey
 		switch y := n.(type) {
@@ -118,7 +126,7 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 			for _, k := range y.orderBy {
 				k, ok := relocated(k.Expr, y.Child.Output())
 				if e, found := exprEntry(k, y.Child, nil); ok && found {
-					key[e] = true
+					key = append(key, e)
 				}
 			}
 			n = y.Child
@@ -132,14 +140,14 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 		case *DistinctOn:
 			for _, i := range y.KeyCols {
 				e, _ := EntryOf(y, i)
-				key[e] = true
+				key = append(key, e)
 			}
 			n = y.Child
 			continue
 		case *Aggregate:
 			for i := range y.GroupExprs {
 				e, _ := EntryOf(y, i)
-				key[e] = true
+				key = append(key, e)
 			}
 			n = y.Child
 			continue
@@ -155,14 +163,17 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 		}
 		for i := range keys {
 			if e, ok := exprEntry(keys[i].Source(), n, nil); ok {
-				key[e] = true
+				key = append(key, e)
 			}
 		}
 	}
 	out := map[int]bool{}
 	for i, c := range x.schema {
 		e, ok := EntryOf(x.Child, i)
-		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
+		if _, null := e.Expr.(*NullConst); null {
+			continue
+		}
+		if ok && (e.Column.Column != "" || e.Expr != nil && !targetIsVolatile(e.Expr, nil) || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !hasEntry(key, e) && !slices.ContainsFunc(used, func(u OutputEntry) bool {
 			return u.Column.Column == "*" || u.Column.Column == c.Name
 		}) {
 			out[i] = true
@@ -216,6 +227,11 @@ func (w *targetWalker) root(n Node, exists bool) {
 	var list []OutputEntry
 	if !exists || !dropsExistsTargets(n) {
 		list = w.all(n)
+		if isElided(n) {
+			for i := range list {
+				list[i], _ = entryOf(n, i)
+			}
+		}
 		if w.unused != nil {
 			home := computer(n)
 			for d, ok := home.(*DistinctOn); ok; d, ok = home.(*DistinctOn) {
@@ -658,6 +674,15 @@ func joinColumn(n Node, i int) (Node, int) {
 // EntryOf finds what output column i of n is: it goes down to the relation that
 // has the column, or to the node that computes it.
 func EntryOf(n Node, i int) (OutputEntry, bool) {
+	e, ok := entryOf(n, i)
+	if e.Expr != nil && isElided(n) {
+		e.Nullable = true // a Var of the subquery, also if it is constant
+	}
+	return e, ok
+}
+
+// entryOf is EntryOf as the query of n itself sees it.
+func entryOf(n Node, i int) (OutputEntry, bool) {
 	none := OutputEntry{}
 	if r, ok := changedRowOf(n); ok {
 		return r.returned(i)
@@ -693,7 +718,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		return EntryOf(x.Child, i)
 	case *CTEScan:
 		if x.Inlined() {
-			return EntryOf(x.Child, i)
+			e, ok := EntryOf(x.Child, i)
+			e.Nullable = e.Nullable || e.Expr != nil
+			return e, ok
 		}
 	case *Sort:
 		return EntryOf(x.Child, i)
@@ -993,11 +1020,42 @@ func owns(leaf Node, e OutputEntry) bool {
 	return e.Column == leafOutput(leaf, e.Column.Column)
 }
 
+// elided handles the plan n of a subquery that has no Subquery Scan. need and extra
+// are what the query around it reads.
+func (w *targetWalker) elided(n Node, need, extra []OutputEntry) []OutputEntry {
+	var used []OutputEntry
+	for i, c := range n.Output() {
+		if e, ok := EntryOf(n, i); !ok || hasEntry(need, e) || hasEntry(extra, e) {
+			used = append(used, OutputEntry{Column: RelOutput{Column: c.Name}})
+		}
+	}
+	w.unused = unusedColumns(&SubqueryScan{Child: n, schema: n.Output()}, used)
+	w.root(n, false)
+	top := PrintedNode(n)
+	if list := slices.Clone(w.lists[top]); list != nil {
+		for i := range list {
+			list[i].Nullable = list[i].Nullable || list[i].Expr != nil
+		}
+		w.lists[HashAbove{top}] = list
+	}
+	return w.all(n)
+}
+
 // walk sets the lists of n and the nodes below it. need has what is read above
 // n, extra what a condition above the node that n stands for reads. With target,
 // need is the list to return; else it is about more relations than n has, and
 // the order is that of the relations.
 func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target bool) []OutputEntry {
+	if n != w.level.root && isElided(n) {
+		f, ok := n.(*ForeignScan)
+		if ok {
+			up, _ := f.Grouping()
+			ok = up != nil // w.foreign gives its list
+		}
+		if !ok {
+			return w.elided(n, need, extra)
+		}
+	}
 	need = slices.Clip(need)
 	var out []OutputEntry
 	switch n.(type) {
@@ -1304,6 +1362,9 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 		return out
 	}
 	whole := func(e OutputEntry) bool {
+		if _, null := e.Expr.(*NullConst); null && !slices.Contains(up.TargetAt, -1) {
+			return true // a column that is not read
+		}
 		for i := range up.Out {
 			if sameEntry(w.source(x, i), e) {
 				return true
@@ -1313,7 +1374,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	}
 	var out, here []OutputEntry
 	for _, e := range need {
-		if !whole(e) {
+		if !whole(e) && e.Home == Node(x) {
 			here = append(here, e)
 		}
 	}
@@ -1386,6 +1447,9 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 			w.level.attrs = w.attrs(n, list, nil)
 		}
 		return w.ordered(list, nil, func(OutputEntry) bool { return true }), true
+	}
+	if sq, ok := n.(*SubqueryScan); ok {
+		w.physicalOf = append(w.physicalOf, sq)
 	}
 	var out []OutputEntry
 	for i, c := range n.Output() {
@@ -1975,6 +2039,10 @@ func appendMemberRTIDs(x *SetOp) map[int32]int32 {
 
 // ResultAbove stands in PlanTargets for the Result above an Append.
 type ResultAbove struct{ *SetOp }
+
+// HashAbove stands in PlanTargets for the Hash over a subquery that has no Subquery
+// Scan.
+type HashAbove struct{ Node }
 
 // belowResult is the target list of x if a Result above it computes the list
 // target: an Append does not project (create_projection_plan). For a partitioned

@@ -2160,6 +2160,15 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 		keyExpr = ch
 	}
 	s := collatedText(keyExpr, reg, qualify)
+	if text, ok := reg.unnamedKeyText(p.GroupExprs[gi], p.Child, s, qualify); ok {
+		// A constant of the subquery is also one in the lists above it.
+		e, _ := optimizer.EntryOfExpr(p.GroupExprs[gi], p.Child)
+		e.Nullable = false
+		if constant := reg.entryText(e, theHash, qualify); !strings.HasPrefix(constant, "(") {
+			return constant
+		}
+		return text
+	}
 	if keyChildPassesThrough(p.Child) && !reg.hasResult(p.Child) {
 		s = reg.keyParen(keyExpr, s)
 	}
@@ -3930,6 +3939,18 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 			return out
 		}
 		l, r = bareKey(k.Left, l), bareKey(k.Right, r)
+		if p.Left != nil {
+			if text, ok := reg.unnamedKeyText(k.Left, p.Left, l, qualify); ok {
+				l = text
+			}
+			if c, ok := k.Right.(*optimizer.ColumnRef); ok && c.Index >= len(p.Left.Output()) {
+				key := *c
+				key.Index -= len(p.Left.Output())
+				if text, ok := reg.unnamedKeyText(&key, p.Right, r, qualify); ok {
+					r = text
+				}
+			}
+		}
 		// M0146-0005h: a key read from a set-operation input deparses
 		// through the set operation's first branch, as PG's does.
 		if qualify && p.Left != nil {
@@ -4031,6 +4052,7 @@ func formatJoinFilter(p *optimizer.Join, reg *subPlanReg, qualify bool) string {
 	if isLiteralOneTimeFilterConst(residual) {
 		return formatExprQual(residual, reg, qualify)
 	}
+	defer reg.nameComputed(residual, p.Left, p.Right, qualify)()
 	return qualText(residual, reg, qualify)
 }
 

@@ -252,29 +252,6 @@
 +                                       Output: ft2.*, ft2.c2, ft2.c1
 +                                       Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
 +(28 rows)
-#### 1094 join,output
-# explain (verbose, costs off)
-# select c2, sum from "S 1"."T 1" t1, lateral (select sum(t2.c1 + t1."C 1") sum from ft2 t2 group by t2.c1) qry where t1.c2 * 2 = qry.sum and t1.c2 < 3 and t1."C 1" < 100 order by 1;
-                                               QUERY PLAN                                              
- ------------------------------------------------------------------------------------------------------
-  Sort
-    Output: t1.c2, qry.sum
-    Sort Key: t1.c2
-    ->  Nested Loop
-          Output: t1.c2, qry.sum
-          ->  Index Scan using t1_pkey on "S 1"."T 1" t1
-                Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
-                Index Cond: (t1."C 1" < 100)
-                Filter: (t1.c2 < 3)
-          ->  Subquery Scan on qry
--               Output: qry.sum, t2.c1
-+               Output: qry.sum
-                Filter: ((t1.c2 * 2) = qry.sum)
-                ->  Foreign Scan
-                      Output: (sum((t2.c1 + t1."C 1"))), t2.c1
-                      Relations: Aggregate on (public.ft2 t2)
-                      Remote SQL: SELECT sum(("C 1" + $1::integer)), "C 1" FROM "S 1"."T 1" GROUP BY 2
- (16 rows)
 #### 1100 param,join,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT ref_0.c2, subq_1.*
@@ -328,40 +305,6 @@
 +                     Output: ref_3.c3
 +                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
 +(17 rows)
-#### 1126 subquery,output,rtindex,columns
-# explain (verbose, costs off)
-# select sum(q.a), count(q.b) from ft4 left join (select 13, avg(ft1.c1), sum(ft2.c1) from ft1 right join ft2 on (ft1.c1 = ft2.c1)) q(a, b, c) on (ft4.c1 <= q.b);
--                                                                        QUERY PLAN                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                     QUERY PLAN                                                                     
-+----------------------------------------------------------------------------------------------------------------------------------------------------
-  Aggregate
--   Output: sum(q.a), count(q.b)
-+   Output: sum(13), count((avg(ft1.c1)))
-    ->  Nested Loop Left Join
--         Output: q.a, q.b
-+         Output: 13, (avg(ft1.c1))
-          Inner Unique: true
--         Join Filter: ((ft4.c1)::numeric <= q.b)
-+         Join Filter: ((ft4.c1)::numeric <= b)
-          ->  Foreign Scan on public.ft4
-                Output: ft4.c1, ft4.c2, ft4.c3
-                Remote SQL: SELECT c1 FROM "S 1"."T 3"
-          ->  Materialize
--               Output: q.a, q.b
--               ->  Subquery Scan on q
--                     Output: q.a, q.b
--                     ->  Foreign Scan
--                           Output: 13, (avg(ft1.c1)), NULL::bigint
--                           Relations: Aggregate on ((public.ft2) LEFT JOIN (public.ft1))
--                           Remote SQL: SELECT 13, avg(r1."C 1"), NULL::bigint FROM ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1"))))
--(17 rows)
-+               Output: 13, (avg(ft1.c1)), NULL::bigint, ft4.c1
-+               ->  Foreign Scan
-+                     Output: 13, (avg(ft1.c1)), NULL::bigint, ft4.c1
-+                     Relations: Aggregate on ((public.ft2) LEFT JOIN (public.ft1))
-+                     Remote SQL: SELECT 13, avg(r1."C 1"), NULL::bigint FROM ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1"))))
-+(15 rows)
 #### 1557 epq,output
 #   EXPLAIN (verbose, costs off)
 #   UPDATE ft2 SET c3 = 'bar'

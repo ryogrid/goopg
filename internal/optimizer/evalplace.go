@@ -276,6 +276,7 @@ func mergeCharge(a, b InitPlanCharge) InitPlanCharge {
 	a.levelTop = a.levelTop || b.levelTop
 	a.queryLevelTop = a.queryLevelTop || b.queryLevelTop
 	a.partialWall = a.partialWall || b.partialWall
+	a.elided = a.elided || b.elided
 	if a.perms == nil {
 		a.perms = b.perms
 	}
