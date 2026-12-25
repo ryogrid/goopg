@@ -1,0 +1,13 @@
+create table f1(c char(4)[], d bpchar[], i int, e varchar(3)[]); insert into f1 values ('{a,b}','{"a  ",b}',9,'{"a ",b}');
+select pg_typeof(c[1]), c[1] = 'a', c[1]='a '::bpchar, c[1]::text='a', length(c[1]), c[1]||'x', c[1] < 'a   ', 'a'=c[1], c[1] in ('a','x'), c[1]=e[1], e[1]='a' from f1;
+drop table f1;
+select array[1.0,2] @> array[1::numeric], array[1.0] && array[1.00], array[1.0] <@ array[1.00], array[1.0] = array[1.00], array['1 day'::interval] @> array['24 hours'::interval], array[0::float8] @> array['-0'::float8], array_position(array[1.0], 1.00), array_remove(array[1.0,2],1.00), array_replace(array[1.0,2],1.00,3), array_positions(array[1.0,1],1.00);
+select array['1 day'::interval] && array['24 hours'::interval], array['{"a":1.0}'::jsonb] @> array['{"a":1.00}'::jsonb], array[row(1.0)] @> array[row(1.00)], 1.0 = any(array[1.00]), array[[1.0,2]] @> array[2.0];
+select array[1.0, null] @> array[null::numeric], array_position(array[1.0,null],null), array_remove(array[null,1.0],null);
+create table ar(n numeric[], f float8[], i interval[], c char(3)[], t timestamptz[], j jsonb[], b bytea[], x int[], d date[], e varchar(3)[]);
+insert into ar values ('{1.0,2.50}','{0,1.5}','{1 day}','{a,b}','{2020-01-01 00:00+00}','[0:1]={"{\"a\":1.0}",2}','{\\x01}','{1,2}','{2020-1-1}','{a}'),(null,null,null,null,null,null,null,null,null,null),('{}','{NULL}','{}','{}','{}','{}','{}','{NULL}','{}','{}');
+select n @> '{2.5}', n && '{7,1}', '{1}' <@ n, f @> '{-0}', i @> '{24:00}', c @> '{a}', c && array['b '::char(5)], t @> '{2020-01-01 09:00+09}', j @> '{"{\"a\": 1.00}"}', b @> '{\\x01}', x @> '{1}', d <@ '{2020-01-01,2021-1-1}', e @> '{a}' from ar;
+select n @> '{}', f @> '{NULL}', f && '{NULL}', x <@ '{1,NULL}', n <@ array[null::numeric] from ar; select count(*) from ar where n @> '{1}'; select count(*) from ar where not n && '{1}';
+select x @> array[1.0] from ar; select n @> array[1] from ar; select n @> array[1]::int[]::numeric[] from ar;
+select array_position(c,'b '), array_positions(i,'24 hours'), array_remove(i,'24:00'), array_position(t,'2020-01-01 09:00+09'), array_position(j,'2.0') from ar;
+drop table ar;
