@@ -170,8 +170,8 @@ table); joins and aggregates are done above the Append, not per shard.
   prepared INSERT of a batch again at each Execute; the whole setup of the demo 450 s against 91 s
 - [ ] S-14 (first) goopg as a shard for Q18 and Q12: the grouped view 0.69 s against 0.42 s with PostgreSQL shards, the join of Q12 0.35 s
   against 0.27 s
-- [ ] S-15 (first) Q18 as written on the coordinator: the time per row of 1.2 million fetched rows; memory and spilling at scale factor 1, on
-  shard and coordinator
+- [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
+- [ ] S-18 (first) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
