@@ -345,6 +345,8 @@ func (in joinInputs) publishedLayout(jt JoinType) outputLayout {
 // this is the single place they meet, so a jointype that reaches a plan through
 // one route and not another is impossible by construction.
 //
+// A noMatch path becomes a LEFT or RIGHT join with Join.NoMatch.
+//
 // The refusal is a producer bug in createplan.go's sense:
 //
 //   - CROSS never reaches a path: `joinIsLegal` builds no SpecialJoinInfo for
@@ -369,10 +371,16 @@ func planJoinTypeFor(p *Path, kind string) JoinType {
 	case parser.JoinSemi:
 		return JoinTypeSemi
 	case parser.JoinAnti:
+		if p.noMatch() {
+			return JoinTypeLeft
+		}
 		return JoinTypeAnti
 	case parser.JoinRightSemi:
 		return JoinTypeRightSemi
 	case parser.JoinRightAnti:
+		if p.noMatch() {
+			return JoinTypeRight
+		}
 		return JoinTypeRightAnti
 	default:
 		var relids uint32
@@ -654,6 +662,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		Right:       in.inner,
 		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		// M0146-0002: the build side is partial and built cooperatively.
 		ParallelHash: p.ParallelHash,
 		// `HashKeys[0] IS (LeftKey, RightKey), by pointer` (plan.go:840) — the
@@ -848,6 +857,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		Right:       in.inner,
 		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		HashKeys:    pairs,
 		schema:      in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.

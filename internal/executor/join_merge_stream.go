@@ -891,6 +891,12 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		if m.fillRight {
 			m.groupMatched[i] = true
 		}
+		if m.o.plan.NoMatch {
+			if !m.fillRight {
+				m.groupIdx = m.groupCount
+			}
+			return nil, false, nil
+		}
 		if m.o.plan.InnerUnique {
 			m.groupIdx = m.groupCount // single_match
 		}

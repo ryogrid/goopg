@@ -885,7 +885,7 @@ func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
-		Explicit:   true,
+		Explicit:   !x.Assignment,
 	})
 }
 
@@ -1107,6 +1107,8 @@ type SeqScan struct {
 	// Same cached-plan exposure as EstRelRows: a plan carries the index set
 	// that was live when it was planned. M0127-P5.6-f.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// LockParentOID, when non-zero, is the OID of a partitioned parent that was
 	// expanded into this leaf scan. Scanning a partitioned table THROUGH the
 	// parent takes AccessShare on the parent relation too (PostgreSQL locks the
@@ -1356,6 +1358,8 @@ type IndexScan struct {
 	// a SeqScan: the relation's uniqueness evidence is a property of the
 	// relation, not of how this plan chose to read it.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1).
 	// Field exists for the §4 minimal set; stamping of IndexScan nodes is
 	// a later cut, so this stays 0 (today's rendering) throughout cut 1.
@@ -1423,6 +1427,7 @@ type NestedLoopIndexJoin struct {
 	InnerMemo *Memoize
 	// InnerUnique is that of a Join.
 	InnerUnique bool
+	NoMatch     bool  // that of a Join
 	marks       []int // as those of a Join
 }
 
@@ -1755,6 +1760,11 @@ type Join struct {
 	// satisfies Predicate for an outer row, so the executor reads no further
 	// after the first.
 	InnerUnique bool
+	// NoMatch makes an anti join of a LEFT or RIGHT join: it returns only the rows
+	// without a match, with NULLs for the other side. That is an outer join under
+	// IS NULL (reduceOuterJoins), whose nullable side can be read above, where
+	// JoinTypeAnti returns the outer side alone.
+	NoMatch bool
 
 	// ParallelAware is PG's `Plan.parallel_aware` for this node: the join
 	// participates in parallelism itself rather than merely sitting under a
@@ -1825,34 +1835,6 @@ type Join struct {
 	// nextLazy/openLazyHashJoin special-case this flag instead of
 	// reusing the NOT-EXISTS-shaped default.
 	NullAware bool
-	// FromOuterReduction marks a JoinTypeAnti produced by the LEFT->ANTI
-	// outer-join reduction (reduce_outer_joins.go's S9.3 rule, transplanted
-	// to the plan by reduceOuterJoins) rather than by the unnest rewrite.
-	// R40/K69.
-	//
-	// It exists because the NLI cost gate's SEMI/ANTI arm
-	// (nl_index_join.go's nliCostGateAccepts) was calibrated on ONE
-	// population — unnest-sourced joins, whose outer is "the small side by
-	// construction of the unnest rewrite", as that file's own comment
-	// records. The reduction is a SECOND population that breaks the premise:
-	// TPC-DS Q78 hands the gate a 1,439,608-row store_sales outer, and the
-	// gate accepts by a hair (1,439,608 < 1,583,094) only because it charges
-	// a B-tree descent as 1 unit — the same as a hash probe. Measured, that
-	// NLI ran Q78 at 54s against 14s for the hash plan PG's own shape implies
-	// (PG picks Merge Anti Join here).
-	//
-	// Capping the gate by outer size instead was tried and REJECTED by
-	// measurement: it also catches unnest-sourced semi joins, where the
-	// premise fails in the other direction — TPC-H Q4's EXISTS has a 385k
-	// outer but a 6M-row lineitem inner, so NLI is genuinely right there and
-	// the cap made it 1.5s -> 13.1s (8.6x). The two populations need
-	// different answers, so the marker distinguishes them rather than a
-	// threshold pretending they are one.
-	//
-	// Retire this flag when the gate learns a real index-descent probe cost;
-	// that is join-METHOD parity work with its own blast radius, not this
-	// round's.
-	FromOuterReduction bool
 	// joinOrder is the order of the inputs in the FROM list (noteJoinOrder).
 	joinOrder joinOrder
 	// AvgVarBytes is the average total variable-width payload of a build-side
@@ -2183,6 +2165,9 @@ type Aggregate struct {
 	// aggregate (AGG_PLAIN) returns one. EXPLAIN labels it GroupAggregate
 	// (Group without aggregates) with no Group Key line.
 	GroupedNoKeys bool
+	// DroppedAggs says that the query has aggregates, though none that is read
+	// (dropUnusedAggregates): PostgreSQL's parse->hasAggs.
+	DroppedAggs bool
 
 	// InputTarget / InputTargetKnown is the aggregate's input-column keep list —
 	// B-01c second cut (COMPUTE-ONLY group_input_target): the ascending
@@ -4535,6 +4520,8 @@ type BitmapHeapScan struct {
 	BitmapQual []Expr
 	// Outer is the bitmap-producing subtree (BitmapIndexScan / BitmapAnd / BitmapOr).
 	Outer Node
+	// exprKeys: as in SeqScan.
+	exprKeys []exprKey
 	// Cond is a residual filter evaluated per heap tuple — PostgreSQL's
 	// `Filter:` line on a Bitmap Heap Scan, which sits alongside
 	// `Recheck Cond:` rather than in a separate node. ColumnRefs are in the

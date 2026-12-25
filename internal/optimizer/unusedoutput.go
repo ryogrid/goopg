@@ -3,6 +3,7 @@ package optimizer
 import (
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -15,7 +16,11 @@ import (
 // PostgreSQL does it before it plans the subquery, and so for plain columns too.
 func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parser.Stmt, cat catalog.Catalog) Node {
 	s := rv.Subquery
-	if !losesOutputs(s, stmt) {
+	// UPDATE, DELETE, MERGE and a locking clause read the row (preprocess_rowmarks).
+	if sel, ok := stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+		return n
+	}
+	if s == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil {
 		return n
 	}
 	keys := sortGroupKeys(s)
@@ -76,71 +81,82 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 	return n
 }
 
-// losesOutputs reports whether stmt can leave outputs of its subquery s away.
-func losesOutputs(s *parser.SelectStmt, stmt parser.Stmt) bool {
-	// UPDATE, DELETE, MERGE and a locking clause read the row (preprocess_rowmarks).
-	if sel, ok := stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
-		return false
-	}
-	return s != nil && s.SetOp == nil && s.SetOpOperand == nil && !(s.Distinct && len(s.DistinctOn) == 0) && s.GroupingSets == nil
+// subqueryUse is a subquery in the FROM list of stmt.
+type subqueryUse struct {
+	rv   *parser.RangeVar
+	stmt parser.Stmt
 }
 
-// unreadAggregates is the part of removeUnusedOutputs that has to be done before
-// the subquery is planned: its aggregates that only outputs contain which stmt
-// does not read. It returns the outputs that are left.
-func unreadAggregates(rv *parser.RangeVar, stmt parser.Stmt, cat catalog.Catalog) []parser.ResTarget {
-	s := rv.Subquery
-	if !losesOutputs(s, stmt) {
-		return nil
+// dropUnusedAggregates replaces the aggregates in the select list of s, the
+// subquery of u, that the statement does not read, so that nobody computes them:
+// removeUnusedOutputs comes when the grouping is planned.
+func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (*parser.SelectStmt, error) {
+	if u == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil ||
+		slices.ContainsFunc(s.Targets, isStarTarget) || !mayNeedAggregateStage(s, cat) {
+		return s, nil
 	}
-	var u *outputUses
-	kept := []parser.ResTarget{}
-	keys := sortGroupKeys(s)
+	if sel, ok := u.stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+		return s, nil
+	}
+	own := func(e parser.Expr) (*parser.FuncCall, error) {
+		if fc, ok := e.(*parser.FuncCall); ok && fc.Over == nil {
+			agg, err := ownAggCall(fc, ctx, cat)
+			if agg == parser.Expr(fc) || err != nil {
+				return fc, err
+			}
+		}
+		return nil, nil
+	}
+	var uses *outputUses
+	keys, targets := sortGroupKeys(s), s.Targets
 	for i, t := range s.Targets {
-		aggregates, stays := false, false
-		var call func(fc *parser.FuncCall) error
-		call = func(fc *parser.FuncCall) error {
-			stays = stays || fc.Over != nil || parserFuncVolatile(fc, cat)
-			if isAggregateFunc(fc) || isUserAggregateFunc(fc, cat) {
-				aggregates = true
-				inputs := append(slices.Clone(fc.Args), fc.Filter) // walkExpr leaves them out
-				for _, o := range slices.Concat(fc.OrderBy, fc.WithinGroup) {
-					inputs = append(inputs, o.Expr)
-				}
-				for _, e := range inputs {
-					stays = stays || hasParserSublink(e)
-					if err := walkExpr(e, call); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
+		fc, err := own(t.Expr)
+		if err != nil {
+			return nil, err
+		} else if fc == nil || isSortGroupKey(keys, i, len(s.Targets), s.Targets) {
+			continue
 		}
-		if err := walkExpr(t.Expr, call); err != nil {
-			return nil
+		name := t.Alias
+		if name == "" {
+			name = strings.ToLower(fc.Name.Name)
 		}
-		name, ok := targetOutputName(t)
-		if !ok {
-			return nil // the outputs have no numbers here
+		as := name
+		if i < len(u.rv.Columns) && u.rv.Columns[i] != "" {
+			as = u.rv.Columns[i]
 		}
-		if i < len(rv.Columns) && rv.Columns[i] != "" {
-			name = rv.Columns[i]
+		if uses == nil {
+			uses = &outputUses{rv: u.rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
+			uses.walk(reflect.ValueOf(u.stmt), 0)
 		}
-		if aggregates && !stays && !hasParserSublink(t.Expr) && !isSortGroupKey(keys, i, len(s.Targets), s.Targets) {
-			if u == nil {
-				u = &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
-				u.walk(reflect.ValueOf(stmt), 0)
-			}
-			if u.found && !u.all && !u.words[name] {
-				continue
-			}
+		if !uses.found || uses.all || uses.words[as] {
+			continue
 		}
-		kept = append(kept, t)
+		agg, err := buildAggregateCall(fc, ctx, cat)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(append(aggregateArgExprs(&agg), agg.Filter), func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
+			continue
+		}
+		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)
+		if as, err := resolveExpr(null, ctx); err != nil || !reflect.DeepEqual(exprType(as), agg.Type) {
+			continue
+		}
+		if &targets[0] == &s.Targets[0] {
+			targets = slices.Clone(targets)
+		}
+		targets[i].Expr, targets[i].Alias = null, name
 	}
-	if len(kept) == len(s.Targets) {
-		return nil
+	if &targets[0] == &s.Targets[0] {
+		return s, nil
 	}
-	return kept
+	c := *s
+	c.Targets = targets
+	if !needsAggregateStage(&c, ctx, cat) {
+		return s, nil // still one row
+	}
+	ctx.droppedAggs = true
+	return &c, nil
 }
 
 // replacesOnly reports whether by is n with other outputs replaced than those

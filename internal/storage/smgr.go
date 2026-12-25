@@ -123,6 +123,9 @@ type Manager struct {
 	// OnBlockWritten invalidates any external page cache that shadows
 	// data-file writes done directly through smgr (for example WAL replay).
 	OnBlockWritten func(rel RelFileNode, blk BlockNumber)
+
+	// OnForkTruncated does the same for a fork cut to n blocks or removed (0).
+	OnForkTruncated func(rel RelFileNode, n BlockNumber)
 }
 
 // ManagerConfig controls how files are opened.
@@ -463,6 +466,9 @@ func (m *Manager) ReadBlocks(rel RelFileNode, first BlockNumber, bufs [][]byte) 
 	return f.readBlocks(first, bufs)
 }
 
+// ChecksumsEnabled says whether the cluster has data-page checksums.
+func (m *Manager) ChecksumsEnabled() bool { return m.cfg.ChecksumsEnabled }
+
 // WriteBlock writes buf as block #blk of rel. buf must be BlockSize
 // bytes. The block must already exist (i.e. blk < NBlocks); use
 // Extend to grow the relation.
@@ -696,6 +702,9 @@ func (m *Manager) DropRelation(rel RelFileNode) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
+	if m.OnForkTruncated != nil {
+		m.OnForkTruncated(rel, 0)
+	}
 	return nil
 }
 
@@ -736,6 +745,9 @@ func (m *Manager) TruncateRelation(rel RelFileNode) error {
 	if err != nil || !opened {
 		return err
 	}
+	if m.OnForkTruncated != nil {
+		defer m.OnForkTruncated(rel, 0)
+	}
 	return f.truncateToZero()
 }
 
@@ -755,6 +767,9 @@ func (m *Manager) TruncateRelationTo(rel RelFileNode, n BlockNumber) error {
 	}
 	if f.nBlocks() <= n {
 		return nil
+	}
+	if m.OnForkTruncated != nil {
+		defer m.OnForkTruncated(rel, n)
 	}
 	return f.truncateTo(n)
 }

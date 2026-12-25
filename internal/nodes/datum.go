@@ -23,6 +23,7 @@ const (
 	OidVarchar     = 1043
 	OidBpchar      = 1042
 	OidDate        = 1082
+	OidRegclass    = 2205
 	OidTime        = 1083
 	OidTimestamp   = 1114
 	OidTimestamptz = 1184

@@ -84,6 +84,8 @@ import (
 // at any depth: they are subscripts into THESE slices, whatever sub-problem is
 // being planned.
 type joinlistProblem struct {
+	// joinRels is the length of join_rel_list after the searches of the sub-lists.
+	joinRels int
 	// bindings / scans / relInfos are the three parallel per-FROM-item slices
 	// the pre-search pipeline already assembles (bushy.go:184-196) — the same
 	// trio `buildInitialRels` takes, in the same order a joinlist leaf's `rel`
@@ -449,7 +451,7 @@ func joinInfoListHas(list []*SpecialJoinInfo, sj *SpecialJoinInfo) bool {
 		return false
 	}
 	for _, x := range list {
-		if x == sj {
+		if x == sj || x != nil && x.grownFrom == sj {
 			return true
 		}
 	}
@@ -671,7 +673,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
-	s.conjuncts = prob.conjuncts
+	s.conjuncts, s.joinRelsBefore = prob.conjuncts, prob.joinRels
 	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
 		return joinlistRel{}, err
@@ -834,11 +836,14 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 			if effort < 1 {
 				effort = 5
 			}
-			return geqoSearch(s, builder, effort)
+			p, err := geqoSearch(s, builder, effort)
+			prob.joinRels += s.nrels - 1
+			return p, err
 		}
 		if _, err := s.joinSearch(s.clauses, builder); err != nil {
 			return nil, err
 		}
+		prob.joinRels += s.joinRelCount()
 		return s.finalPath()
 	}()
 	if err != nil {
@@ -853,7 +858,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i := range items {
 		bit := RelSet(1) << uint(i)
 		for _, sj := range sjis {
-			if sj != nil && (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti) &&
+			if sj.dropsInner() &&
 				sj.SynRighthand&bit != 0 {
 				semiAntiRHSItem[i] = true
 				break
@@ -964,7 +969,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 // none of them null-extends a relation visible above it (M0146-0200).
 func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
 	for _, sj := range sjis {
-		if sj == nil || (sj.Jointype != parser.JoinSemi && sj.Jointype != parser.JoinAnti) {
+		if !sj.dropsInner() {
 			return false
 		}
 	}
@@ -975,7 +980,7 @@ func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
 func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 	var r RelSet
 	for _, sj := range sjis {
-		if sj != nil && sj.Jointype == parser.JoinAnti {
+		if sj.dropsInner() && sj.Jointype == parser.JoinAnti {
 			r |= sj.SynRighthand
 		}
 	}
@@ -988,7 +993,7 @@ func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
 		if sj == nil {
 			continue
 		}
-		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull {
+		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.NullsInner {
 			sides = append(sides, sj.SynRighthand)
 		}
 		if sj.Jointype == parser.JoinFull {

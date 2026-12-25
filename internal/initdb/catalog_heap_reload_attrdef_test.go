@@ -55,7 +55,7 @@ func TestRebuildAttrdefExpr(t *testing.T) {
 				t.Fatalf("adbin %q canonical=%v want %v", adbin, adbin[0] == '{', tc.canonical)
 			}
 
-			got, err := rebuildAttrdefExpr(adbin)
+			got, err := rebuildAttrdefExpr(catalog.NewInMemory(), adbin, 0)
 			if err != nil {
 				t.Fatalf("rebuildAttrdefExpr(%q): %v", adbin, err)
 			}
@@ -70,10 +70,10 @@ func TestRebuildAttrdefExpr(t *testing.T) {
 // error (so the reload degrades that one column to a NULL default rather than
 // panicking) and a bad SQL text likewise errors.
 func TestRebuildAttrdefExprMalformed(t *testing.T) {
-	if _, err := rebuildAttrdefExpr("{NOTANODE :x 1}"); err == nil {
+	if _, err := rebuildAttrdefExpr(catalog.NewInMemory(), "{NOTANODE :x 1}", 0); err == nil {
 		t.Fatal("malformed canonical adbin: want error, got nil")
 	}
-	if _, err := rebuildAttrdefExpr("40 +"); err == nil {
+	if _, err := rebuildAttrdefExpr(catalog.NewInMemory(), "40 +", 0); err == nil {
 		t.Fatal("malformed SQL adbin: want error, got nil")
 	}
 }

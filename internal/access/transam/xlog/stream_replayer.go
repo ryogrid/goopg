@@ -55,18 +55,19 @@ type StreamReplayer struct {
 	// PrepareRedoRemove). M0149-0015b.
 	onPrepareReplay  func(endLSN uint64, state []byte)
 	onPreparedFinish func(xid storage.TransactionID)
-	// onCatalogReplay / catalogDBs: the live catalog refresh (M0149-0010a).
-	onCatalogReplay func(dbOid uint32)
+	// onCatalogReplay / catalogXIDs: the live catalog refresh (M0149-0010a).
+	onCatalogReplay func()
 	onInplaceReplay func(tag storage.BufferTag, line uint16)
 	// onApplied runs after each record is applied (SetAppliedHook).
 	onApplied func()
 	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
 	onStatsDropReplay func(items []transam.XactStatsItem)
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
-	onRelDropReplay func(rel storage.RelFileNode)
-	onSeqReplay     func(rel storage.RelFileNode) // M0149-0077a
-	history         *DecodingHistory
-	catalogDBs      map[uint32]struct{}
+	onRelDropReplay  func(rel storage.RelFileNode)
+	onSeqReplay      func(rel storage.RelFileNode) // M0149-0077a
+	history          *DecodingHistory
+	catalogXIDs      map[uint32]struct{}
+	catalogKnownFrom storage.TransactionID // see SetCatalogReplayHook
 	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
 	standbyLocks StandbyLockHooks
 	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
@@ -277,13 +278,16 @@ func (sr *StreamReplayer) acquireStandbyLocks(ctx context.Context, rec Record) {
 // pinned meanwhile up to date. Call it before Run. M0146-0161.
 func (sr *StreamReplayer) SetAppliedHook(fn func()) { sr.onApplied = fn }
 
-// SetCatalogReplayHook installs a callback invoked, after a replayed commit,
-// for every database whose system catalogs the replayed WAL changed since the
-// previous commit. It is the standby's counterpart of the relcache
+// SetCatalogReplayHook installs a callback invoked, after the replayed
+// commit of a transaction that changed system catalogs. It is the standby's counterpart of the relcache
 // invalidation PG's commit records carry (XACT_XINFO_HAS_INVALS): the hook
 // refreshes the running standby's catalog so relations the primary created
 // become visible without a restart. Must be called before Run. M0149-0010a.
-func (sr *StreamReplayer) SetCatalogReplayHook(fn func(dbOid uint32)) {
+//
+// next is the next transaction ID at that time. The older transactions can have
+// changed catalogs in WAL that this replayer does not see.
+func (sr *StreamReplayer) SetCatalogReplayHook(next storage.TransactionID, fn func()) {
+	sr.catalogKnownFrom = next
 	sr.onCatalogReplay = fn
 }
 
@@ -315,29 +319,44 @@ func (sr *StreamReplayer) dropReplayedRelBuffers(rec Record) {
 	}
 }
 
-// noteCatalogBlocks records the databases of the system-catalog relations
-// (relfilenode below FirstNormalObjectId) rec changed.
+// noteCatalogBlocks remembers that the transaction of rec has changed a system
+// catalog (relfilenode below FirstNormalObjectId). Key 0 is for records without
+// a transaction: the next commit refreshes.
 func (sr *StreamReplayer) noteCatalogBlocks(rec Record) {
 	if sr.onCatalogReplay == nil || rec.XLog == nil {
 		return
 	}
 	for _, b := range rec.XLog.Blocks {
-		// Key 0 is for the shared pg_database (global/1262), which refreshes
-		// the database list (M0149-0032f), and pg_parameter_acl (6243).
-		if (b.Rel.RelOid == 1262 || b.Rel.RelOid == 6243) && b.Rel.DBOid == 0 {
-			if sr.catalogDBs == nil {
-				sr.catalogDBs = make(map[uint32]struct{})
+		if b.Rel.RelOid != 0 && b.Rel.RelOid < 16384 {
+			if sr.catalogXIDs == nil {
+				sr.catalogXIDs = make(map[uint32]struct{})
 			}
-			sr.catalogDBs[0] = struct{}{}
-			continue
-		}
-		if b.Rel.RelOid != 0 && b.Rel.RelOid < 16384 && b.Rel.DBOid != 0 {
-			if sr.catalogDBs == nil {
-				sr.catalogDBs = make(map[uint32]struct{})
-			}
-			sr.catalogDBs[b.Rel.DBOid] = struct{}{}
+			sr.catalogXIDs[rec.XLog.Header.XID] = struct{}{}
+			return
 		}
 	}
+}
+
+// changedCatalogs reports whether the transaction tree that rec ends has
+// changed system catalogs, and forgets it.
+func (sr *StreamReplayer) changedCatalogs(rec Record, xid storage.TransactionID, committed bool) bool {
+	changed := sr.catalogKnownFrom != 0 && storage.XIDPrecedes(xid, sr.catalogKnownFrom)
+	if rec.XLog != nil && rec.XLog.Header.Rmid == RmgrXact {
+		if parsed, err := ParseXactRecord(rec.XLog.Header.Info, rec.XLog.MainData); err == nil {
+			changed = changed || parsed.Xinfo&xactXinfoHasInvals != 0
+		}
+	}
+	keys := []storage.TransactionID{xid}
+	if committed {
+		keys = append(keys, 0)
+	}
+	for _, x := range append(keys, replayedSubxacts(rec)...) {
+		if _, ok := sr.catalogXIDs[uint32(x)]; ok {
+			changed = true
+			delete(sr.catalogXIDs, uint32(x))
+		}
+	}
+	return changed && committed
 }
 
 // ApplyLSN returns the LSN of the most recently applied record (or
@@ -493,8 +512,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				}
 				sr.onXactReplay(xid, committed)
 			}
+			if sr.changedCatalogs(rec, xid, committed) && sr.onCatalogReplay != nil {
+				sr.onCatalogReplay()
+			}
 			// xact_redo_commit / xact_redo_abort: StandbyReleaseLockTree
-			// once the transaction tree is marked (M0149-0031a).
+			// once the transaction tree is marked (M0149-0031a) and the
+			// catalog has its changes: who waited for the lock looks there.
 			if sr.standbyLocks.Release != nil {
 				sr.standbyLocks.Release(xid, replayedSubxacts(rec))
 			}
@@ -505,12 +528,6 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				if parsed, err := ParseXactRecord(rec.XLog.Header.Info, rec.XLog.MainData); err == nil && len(parsed.DroppedStats) > 0 {
 					sr.onStatsDropReplay(parsed.DroppedStats)
 				}
-			}
-			if committed && sr.onCatalogReplay != nil && len(sr.catalogDBs) > 0 {
-				for db := range sr.catalogDBs {
-					sr.onCatalogReplay(db)
-				}
-				sr.catalogDBs = nil
 			}
 		}
 		// RecoveryRestartPoint (xlog.c): remember the checkpoint for the

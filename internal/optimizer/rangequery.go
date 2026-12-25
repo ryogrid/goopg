@@ -181,6 +181,16 @@ func rangeVarKey(cr *ColumnRef) string {
 // bit-identical to the pre-B-05b one.
 func conjunctionSelectivity(conjuncts []Expr, child Node) float64 {
 	extSel, estimated := statextClauselistSelectivity(conjuncts, child)
+	bound := child
+	for i, c := range conjuncts {
+		if e, scan := bindExprKeys(c, child); scan != child {
+			if bound == child {
+				conjuncts = append([]Expr(nil), conjuncts...)
+			}
+			conjuncts[i], bound = e, scan // all have the same columns
+		}
+	}
+	child = bound
 	var groups []*rangeQueryClause
 	find := func(key string) *rangeQueryClause {
 		for _, g := range groups {

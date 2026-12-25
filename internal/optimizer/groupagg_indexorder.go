@@ -77,7 +77,7 @@ func buildIndexOrderedScan(seqScan *SeqScan, idx *catalog.Index, aggNode *Aggreg
 		return &IndexScan{
 			pos: seqScan.pos, Table: seqScan.Table, Alias: seqScan.Alias, LockParentOID: seqScan.LockParentOID,
 			Index: idx, schema: oldSchema,
-			SmallDim: seqScan.SmallDim, UniqueKeys: seqScan.UniqueKeys,
+			SmallDim: seqScan.SmallDim, UniqueKeys: seqScan.UniqueKeys, exprKeys: seqScan.exprKeys,
 		}, true
 	}
 

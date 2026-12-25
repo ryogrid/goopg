@@ -611,15 +611,10 @@ func (s *searchCtx) joinSearchOneLevel(lev int) error {
 				return err
 			}
 		}
-		// PG errors only when `join_info_list == NIL && !hasLateralRTEs`
-		// (:252-255), because with special joins an empty level can be legal
-		// and recoverable one level up. In v1 special joins never enter the
-		// search (03 §4.4), so PG's guard condition is unconditionally true
-		// here and a still-empty level is a planner bug. It is returned as an
-		// error rather than raised: 03 §4.2 requires the caller to fall back
-		// to the syntactic shape for the whole search problem, never to fail
-		// the statement.
-		if len(s.levelRels(lev)) == 0 {
+		// With special joins an empty level can be legal (joinrels.c:252): the
+		// next levels still have the pairs of larger relations. An error makes the
+		// caller take the order of the statement.
+		if len(s.levelRels(lev)) == 0 && len(s.joinInfoList) == 0 {
 			return fmt.Errorf("join search: failed to build any %d-way joins", lev)
 		}
 	}
@@ -745,6 +740,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 		}
 		joinrel = newRelOptInfo(joinrelids, rows, width)
 		joinrel.usefulKeys = s.pathkeyUsefulnessFor(joinrelids)
+		joinrel.nullsInner = s.nullsInner
 		// M0146-0185: canonical pathkeys, only where no special join can
 		// null-extend a class member (the same gate as ecReduce).
 		if s.clauses != nil && s.clauses.ecReduce && joinrel.usefulKeys != nil {

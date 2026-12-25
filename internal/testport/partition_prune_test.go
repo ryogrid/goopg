@@ -156,6 +156,43 @@ func TestPort_OuterJoinKeys(t *testing.T) {
 	comparePlans(t, "outer_join_keys")
 }
 
+// TestPort_SubpartitionOrder: an Append of partitions in the order of the keys, where
+// a partition that is partitioned itself is a Merge Append below it. Three levels are
+// compared by their rows only: the plan here lacks the Append of the second level.
+func TestPort_SubpartitionOrder(t *testing.T) {
+	comparePlans(t, "subpartition_order")
+}
+
+// TestPort_UnusedAggregates: remove_unused_subquery_outputs before the grouping is
+// planned, so that no column is read for an aggregate that nobody reads.
+func TestPort_UnusedAggregates(t *testing.T) {
+	comparePlans(t, "unused_aggregates")
+}
+
+// TestPort_IndexExpressionStats: ANALYZE collects statistics of the expressions that
+// are keys of an index, and the estimates use them (examine_variable). They are there
+// after a restart.
+func TestPort_IndexExpressionStats(t *testing.T) {
+	comparePlans(t, "index_expression_stats")
+
+	n := tapnode.NewGoopg(t, repoRoot(t), "exprstats", "--encoding=UTF8", "--locale=C")
+	n.Start()
+	defer n.Stop("fast")
+	n.SafePSQL("postgres", `CREATE TABLE r (a int, t varchar(10));
+		INSERT INTO r SELECT i % 7, 'T' || i FROM generate_series(1, 700) i;
+		CREATE INDEX r_i ON r (a, (a % 5), lower(t)); ANALYZE r`)
+	const stats = `SELECT * FROM pg_stats WHERE tablename = 'r_i' ORDER BY attname;
+		EXPLAIN SELECT a % 5 FROM r GROUP BY a % 5`
+	before := n.SafePSQL("postgres", stats)
+	if strings.Count(before, "|r_i|") != 2 || !strings.Contains(before, "rows=5 ") {
+		t.Errorf("statistics of r_i and a plan with 5 groups expected:\n%s", before)
+	}
+	n.Restart()
+	if after := n.SafePSQL("postgres", stats); after != before {
+		t.Errorf("after a restart:\n%s\nbefore:\n%s", after, before)
+	}
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the

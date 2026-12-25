@@ -125,11 +125,7 @@ func sizingJointype(sjinfo *SpecialJoinInfo) parser.JoinType {
 // child, `({a,c},{b})` carries cols(a,c) via a SEMI pair, `({a},{b,c})` is
 // illegal.
 func joinPublishesInner(sjinfo *SpecialJoinInfo) bool {
-	switch sizingJointype(sjinfo) {
-	case parser.JoinSemi, parser.JoinAnti:
-		return false
-	}
-	return true
+	return !sjinfo.dropsInner()
 }
 
 // pushedDownSelectivity is `calc_joinrel_size_estimate`'s `pselec`

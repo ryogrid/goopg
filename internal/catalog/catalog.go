@@ -2625,6 +2625,11 @@ type Index struct {
 	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
 	// PostgreSQL server wrote them (Column.StoredExpr).
 	StoredExprs, StoredPredicate string
+	// KeyRelation is the index as a relation of its key columns, with what ANALYZE
+	// found in the expressions among them (compute_index_stats): Columns are
+	// parallel to those of the index, and so are Stats.Columns. nil without such
+	// statistics. It is replaced, never changed.
+	KeyRelation     *Table   `json:"-"`
 	IncludeColumns  []string // non-key covering columns from INCLUDE (…)
 	// ColDescending / ColNullsFirst capture the per-key-column ASC/DESC + NULLS
 	// ordering, parallel to Columns. They mirror pg_index.indoption so
@@ -6799,17 +6804,6 @@ func (c *InMemory) RegisterDatabaseDuringRecovery(name string, owner, oid uint32
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
 	}
-}
-
-// UnregisterDatabaseDuringRecovery is the idempotent counterpart to
-// `RegisterDatabaseDuringRecovery` — used for replaying
-// `RecordKindDropDatabase`.
-func (c *InMemory) UnregisterDatabaseDuringRecovery(name string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.databases, name)
-	delete(c.databaseOwner, name)
-	delete(c.databaseOid, name)
 }
 
 // dbRoleSettingConfigName returns the GUC name half of a "name=value"
@@ -13679,30 +13673,6 @@ func (c *InMemory) TryRegisterUserTable(tbl *Table, dbOid ...uint32) error {
 	return nil
 }
 
-// SetRelFileNodeDuringRecovery applies a replayed pg_class relfilenode to a
-// table the catalog already holds: the relcache invalidation a PG standby
-// gets when the primary's VACUUM FULL / CLUSTER / TRUNCATE swaps the
-// relation's files (swap_relation_files). The swap also gives the table a new
-// TOAST relation file, so a real (non-synthetic) TOAST identity is replaced
-// as well. It returns the table, or nil when the catalog does not hold it; a
-// relfilenode equal to the OID clears the override. M0149-0029g.
-func (c *InMemory) SetRelFileNodeDuringRecovery(oid, fileNode, toastRelid, toastFileNode uint32, dbOid ...uint32) *Table {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.tableByOID(oid, resolveDBOid(dbOid))
-	if !ok || oid < FirstUserOID {
-		return nil
-	}
-	if fileNode == oid {
-		fileNode = 0
-	}
-	t.RelFileNodeOID = fileNode
-	if toastRelid != 0 && toastRelid != ToastRelOID(oid) {
-		t.PGToastRelOID, t.PGToastRelFileNode = toastRelid, toastFileNode
-	}
-	return t
-}
-
 // RegisterRealTable installs a heap-backed system catalog table.
 // Used at startup to register pg_type and pg_attribute after their
 // relfiles are confirmed present on disk. The table must have
@@ -14473,6 +14443,13 @@ func (c *InMemory) SetTableStats(table *Table, stats *TableStats) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	table.Stats = stats
+}
+
+// SetIndexKeyRelation gives idx the statistics of its key expressions.
+func (c *InMemory) SetIndexKeyRelation(idx *Index, keys *Table) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx.KeyRelation = keys
 }
 
 // UpdateRelStats publishes VACUUM's pg_class.reltuples / relpages counters
@@ -18180,26 +18157,6 @@ func (c *InMemory) RegisterEventTriggerDuringRecovery(et *EventTrigger) {
 	out.Tags = append([]string(nil), et.Tags...)
 	c.eventTriggers[et.Name] = &out
 	c.advanceNextOIDLocked(et.OID)
-}
-
-// ReplaceEventTriggersDuringRecovery replaces the whole event trigger
-// registry and its heap TID cache with ets/tids — a running standby's
-// refresh from the replayed pg_event_trigger heap, which is the only source
-// of truth there (no local DDL runs during recovery). M0149-0077h.
-func (c *InMemory) ReplaceEventTriggersDuringRecovery(ets []EventTrigger, tids map[uint32]SchemaHeapTID) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.eventTriggers = make(map[string]*EventTrigger, len(ets))
-	c.eventTriggerHeapTIDs = make(map[uint32]SchemaHeapTID, len(tids))
-	for i := range ets {
-		out := ets[i]
-		out.Tags = append([]string(nil), ets[i].Tags...)
-		c.eventTriggers[out.Name] = &out
-		c.advanceNextOIDLocked(out.OID)
-	}
-	for oid, tid := range tids {
-		c.eventTriggerHeapTIDs[oid] = tid
-	}
 }
 
 // DropEventTriggerDuringRecovery is the idempotent counterpart used for
@@ -24054,13 +24011,13 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 			var seqOID uint32
 			switch {
 			case IsSerialTypeName(col.Type.Name):
-				// pg_dump runs with an empty search_path, and pg_get_expr passes
-				// adbin through, so the name is qualified here.
+				// pg_get_expr qualifies a stored name if search_path does not
+				// find it, as in pg_dump.
 				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, col.Name)]
 				if seq == nil {
 					continue
 				}
-				adbin = "nextval(" + StringSQL(&parser.StringConst{Value: QualifiedNameSQL(cmp.Or(seq.Schema, "public"), seq.Name)}) + "::regclass)"
+				adbin = "nextval(" + StringSQL(&parser.StringConst{Value: QualifiedNameSQL(StoredName(seq.OID), seq.Name)}) + "::regclass)"
 				seqOID = seq.OID
 			case col.DefaultExpr != nil:
 				adbin = formatExprForAttrdef(col.DefaultExpr)
