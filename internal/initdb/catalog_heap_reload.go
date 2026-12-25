@@ -503,7 +503,7 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 			}
 			if col.GeneratedAlways {
 				col.GeneratedExpr = executor.StoredExprText(tbl, ad.adbin)
-			} else if expr, perr := rebuildAttrdefExpr(ad.adbin); perr == nil {
+			} else if expr, perr := rebuildAttrdefExpr(cat, ad.adbin, heapDBOid); perr == nil {
 				col.DefaultExpr = expr
 			} else if expr := parseUnquotedDefault(cat, ad.adbin, heapDBOid); expr != nil {
 				col.DefaultExpr = expr
@@ -1286,13 +1286,9 @@ func parseUnquotedDefault(cat *catalog.InMemory, text string, dbOid uint32) pars
 	return nil
 }
 
-func rebuildAttrdefExpr(adbin string) (parser.Expr, error) {
+func rebuildAttrdefExpr(cat catalog.Catalog, adbin string, dbOid uint32) (parser.Expr, error) {
 	if len(adbin) > 0 && adbin[0] == '{' {
-		node, err := nodes.Read(adbin)
-		if err != nil {
-			return nil, err
-		}
-		return nodes.Rebuild(node)
+		return executor.StoredDefault(cat, adbin, dbOid)
 	}
 	return parser.ParseExpr(adbin)
 }
