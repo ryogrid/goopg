@@ -160,7 +160,7 @@ func (o *ddlOp) createKeyIndex(s *parser.CreateTableStmt, tbl *catalog.Table, k 
 		return constraintExists(tbl, k.Name)
 	}
 	name := parser.ObjectName{Schema: s.Name.Schema, Name: k.Name}
-	k.ExclusionWhere, _ = bindTreeNames(o.ctx, k.ExclusionWhere, "", tableScope("", tbl.Columns))
+	k.ExclusionWhere, _ = bindTreeNames(o.ctx, k.ExclusionWhere, "", tableScope("", tbl.Name, tbl.Columns))
 	btreeExclusion := k.IsExclusion && k.ExclusionOp == "=" && strings.EqualFold(k.Method, "btree")
 	if k.IsExclusion && !btreeExclusion {
 		return o.createExclusionIndexStub(s.Pos(), name, tbl, k)

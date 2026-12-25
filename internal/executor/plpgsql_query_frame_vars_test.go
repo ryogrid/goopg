@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -60,9 +61,17 @@ $$`)
 		// RETURN QUERY useful and the one PG users actually write.
 		mustDDL(`CREATE FUNCTION qfv_ret_where(lo int) RETURNS TABLE (a int) LANGUAGE plpgsql AS $$
 begin
-  return query select a from qfv_t where a >= lo order by a;
+  return query select t.a from qfv_t t where t.a >= lo order by t.a;
 end;
 $$`)
+		mustDDL(`CREATE FUNCTION qfv_both() RETURNS TABLE (a int) LANGUAGE plpgsql AS $$
+begin
+  return query select a from qfv_t;
+end;
+$$`)
+		if err := runQueryExpectErr(ctx, `SELECT * FROM qfv_both()`); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Errorf("a column and an output parameter a: %v", err)
+		}
 		rows := runQuery(t, ctx, `SELECT * FROM qfv_ret_where(2)`)
 		if len(rows) != 2 {
 			t.Fatalf("qfv_ret_where(2) returned %d rows, want 2", len(rows))

@@ -642,6 +642,32 @@ func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) E
 }
 
 
+// overlapsCall is `row OVERLAPS row`.
+func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
+	ls, _ := l.(*lexerState)
+	var args []Expr
+	for i, e := range []Expr{left, right} {
+		var elems []Expr
+		if r, ok := e.(*RowExpr); ok {
+			elems = r.Elems
+		} else if f, ok := e.(*FuncCall); ok && f.Name.Schema == "" && f.Name.Name == "row" {
+			elems = f.Args
+		} else {
+			if ls != nil && ls.err == nil {
+				ls.err = &SyntaxError{Raw: true, Pos: pos, Message: `syntax error at or near "OVERLAPS"`}
+			}
+			return left
+		}
+		if len(elems) != 2 && ls != nil && ls.err == nil {
+			ls.err = &SyntaxError{Raw: true, Pos: e.Pos(), Message: "wrong number of parameters on " + [2]string{"left", "right"}[i] + " side of OVERLAPS expression"}
+		}
+		args = append(args, elems...)
+	}
+	call := specialFormCall(pos, "overlaps", args)
+	call.Name.Schema = "pg_catalog"
+	return call
+}
+
 // buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
 func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
 	patVal, patNull, patOK := similarToLiteralValue(pattern)
@@ -723,7 +749,11 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 	} else if prec > 6 {
 		prec = 6 // MAX_INTERVAL_PRECISION clamp
 	}
-	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec)
+	typmod := packIntervalTypmod(intervalRangeMask(hi, unit), -1)
+	if hasPrec {
+		typmod = packIntervalTypmod(intervalRangeMask(hi, unit), prec)
+	}
+	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec, typmod)
 }
 
 // castType carries a cast-target type name through the grammar: optional
@@ -735,12 +765,6 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 type castType struct {
 	schema, name string
 	args         []int64
-	// ivCol is the COLUMN-position typmod of an interval qualifier. The cast
-	// and column paths pack the same qualifier into different numbers (see
-	// IntervalQualTypmods), and cast_target cannot know which position
-	// it is in, so it fills args with the cast packing — which every cast site
-	// already consumes — and parks the column packing here for col_type_name.
-	ivCol []int64
 }
 
 // withArrays appends n "[]" pairs the way legacy folds them into Name.
@@ -758,6 +782,12 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
+	if elem, _ := trimArrayTail(name); elem == "interval" && len(given) == 1 && given[0] <= intervalFullPrecision {
+		// interval(p); with fields it is packed already.
+		if typmod, ok := IntervalQualTypmod("", "", int(given[0])); ok {
+			return []int64{typmod}
+		}
+	}
 	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
@@ -1756,7 +1786,16 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	// canonDump but is a real errposition for a failed argument coercion.
 	fc := NewFuncCall(pos, ObjectName{pos: pos, Name: name}, args, false)
 	fc.Variadic = nil
+	fc.SQLSyntax = true
 	return fc
+}
+
+// plainCall is for the spelling with commas, which is an ordinary function call.
+func plainCall(e Expr) Expr {
+	if fc, ok := e.(*FuncCall); ok {
+		fc.SQLSyntax = false
+	}
+	return e
 }
 
 // tzZone is the zone operand of AT TIME ZONE, unchanged. It used to degrade a
@@ -2848,11 +2887,11 @@ type ivQual struct {
 
 // colTypmodArgs applies a trailing `( N )` typmod. Interval is the one type
 // where the number is not stored raw: legacy packs it with the full range mask
-// (packIntervalColumnTypmod), so `interval(3)` and `numeric(3)` differ.
+// (packIntervalTypmod), so `interval(3)` and `numeric(3)` differ.
 func colTypmodArgs(tw *typeWithArgs, n int64) []int64 {
 	if strings.EqualFold(tw.ct.name, "interval") && tw.ct.schema == "" {
-		if _, col, ok := IntervalQualTypmods("", "", int(n)); ok {
-			return []int64{col}
+		if typmod, ok := IntervalQualTypmod("", "", int(n)); ok {
+			return []int64{typmod}
 		}
 	}
 	return []int64{n}
@@ -2904,7 +2943,7 @@ func tzIntervalValue(body string, q ivQual) string {
 	typmod := int64(-1)
 	unit := "second"
 	if q.hi != "" || q.prec >= 0 {
-		_, col, ok := IntervalQualTypmods(q.hi, q.lo, q.prec)
+		col, ok := IntervalQualTypmod(q.hi, q.lo, q.prec)
 		if !ok {
 			return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 		}
@@ -2915,11 +2954,14 @@ func tzIntervalValue(body string, q ivQual) string {
 			unit = q.hi
 		}
 	}
-	months, days, micros, ok := ParseIntervalBodyWithDefault(body, unit)
+	months, days, micros, ok := ParseIntervalBodyWithDefault(body, IntervalBodyUnit(typmod, unit))
 	if !ok {
 		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	months, days, micros, ok = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
+	}
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 

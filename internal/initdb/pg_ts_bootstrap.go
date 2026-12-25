@@ -6,48 +6,12 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/tsearch"
 )
 
-// Bootstrap text-search catalogs (M0149-0001g slice 20): the rows
-// postgres.bki seeds — the default parser, four templates, the "simple"
-// dictionary and configuration and its token map — generated into
-// pg_ts_bootstrap_generated.go by scripts/gen-pg-ts-bootstrap.py. Without them
-// a PostgreSQL node on a goopg directory has no text search configuration at
-// all (to_tsvector('simple', …) fails). Slice 21 appends what initdb's
-// snowball_create.sql adds (pg_ts_snowball_generated.go): the snowball template,
-// the per-language dictionaries/configurations and their maps; the dict_snowball
-// C functions they call join the pg_proc seed (pgTSSnowballProcs).
-
-type pgTSParserRow struct {
-	OID                                       uint32
-	Name                                      string
-	Nsp, Start, Token, End, Headline, LexType uint32
-}
-
-type pgTSTemplateRow struct {
-	OID               uint32
-	Name              string
-	Nsp, Init, Lexize uint32
-}
-
-type pgTSDictRow struct {
-	OID                  uint32
-	Name                 string
-	Nsp, Owner, Template uint32
-	InitOption           string // dictinitoption; "" = NULL
-}
-
-type pgTSConfigRow struct {
-	OID                uint32
-	Name               string
-	Nsp, Owner, Parser uint32
-}
-
-type pgTSConfigMapRow struct {
-	Cfg            uint32
-	TokenType, Seq int32
-	Dict           uint32
-}
+// Bootstrap text-search catalogs (M0149-0001g slices 20 and 21): the rows of postgres.bki
+// and of snowball_create.sql, which internal/tsearch has for the live catalog too. The C
+// functions of the snowball template join the pg_proc seed (pgTSSnowballProcs).
 
 type tsNamedRow struct {
 	oid  uint32
@@ -71,7 +35,7 @@ func bootstrapPgTS(dataDir string) error {
 	var r rel
 	r = rel{file: "3601", oidIdx: 3607, nmIdx: 3606, cols: []catalog.Column{col("oid", "oid"), col("prsname", "name"), col("prsnamespace", "oid"),
 		col("prsstart", "regproc"), col("prstoken", "regproc"), col("prsend", "regproc"), col("prsheadline", "regproc"), col("prslextype", "regproc")}}
-	for _, p := range pgTSParserBKI {
+	for _, p := range tsearch.Parsers() {
 		r.rows = append(r.rows, executor.Row{i(p.OID), s(p.Name), i(p.Nsp), i(p.Start), i(p.Token), i(p.End), i(p.Headline), i(p.LexType)})
 		r.named = append(r.named, tsNamedRow{p.OID, p.Name, p.Nsp})
 	}
@@ -79,7 +43,7 @@ func bootstrapPgTS(dataDir string) error {
 
 	r = rel{file: "3764", oidIdx: 3767, nmIdx: 3766, cols: []catalog.Column{col("oid", "oid"), col("tmplname", "name"), col("tmplnamespace", "oid"),
 		col("tmplinit", "regproc"), col("tmpllexize", "regproc")}}
-	for _, t := range append(append([]pgTSTemplateRow{}, pgTSTemplateBKI...), pgTSTemplateInitdb...) {
+	for _, t := range tsearch.Templates() {
 		r.rows = append(r.rows, executor.Row{i(t.OID), s(t.Name), i(t.Nsp), i(t.Init), i(t.Lexize)})
 		r.named = append(r.named, tsNamedRow{t.OID, t.Name, t.Nsp})
 	}
@@ -87,7 +51,7 @@ func bootstrapPgTS(dataDir string) error {
 
 	r = rel{file: "3600", oidIdx: 3605, nmIdx: 3604, cols: []catalog.Column{col("oid", "oid"), col("dictname", "name"), col("dictnamespace", "oid"),
 		col("dictowner", "oid"), col("dicttemplate", "oid"), col("dictinitoption", "text")}}
-	for _, d := range append(append([]pgTSDictRow{}, pgTSDictBKI...), pgTSDictInitdb...) {
+	for _, d := range tsearch.Dictionaries() {
 		initOpt := executor.NullDatum
 		if d.InitOption != "" {
 			initOpt = s(d.InitOption)
@@ -99,7 +63,7 @@ func bootstrapPgTS(dataDir string) error {
 
 	r = rel{file: "3602", oidIdx: 3712, nmIdx: 3608, cols: []catalog.Column{col("oid", "oid"), col("cfgname", "name"), col("cfgnamespace", "oid"),
 		col("cfgowner", "oid"), col("cfgparser", "oid")}}
-	for _, c := range append(append([]pgTSConfigRow{}, pgTSConfigBKI...), pgTSConfigInitdb...) {
+	for _, c := range tsearch.Configs() {
 		r.rows = append(r.rows, executor.Row{i(c.OID), s(c.Name), i(c.Nsp), i(c.Owner), i(c.Parser)})
 		r.named = append(r.named, tsNamedRow{c.OID, c.Name, c.Nsp})
 	}
@@ -150,7 +114,7 @@ func bootstrapPgTS(dataDir string) error {
 
 	// pg_ts_config_map (3603), index 3609 on (mapcfg, maptokentype, mapseqno).
 	mapCols := []catalog.Column{col("mapcfg", "oid"), col("maptokentype", "int4"), col("mapseqno", "int4"), col("mapdict", "oid")}
-	allMaps := append(append([]pgTSConfigMapRow{}, pgTSConfigMapBKI...), pgTSConfigMapInitdb...)
+	allMaps := tsearch.ConfigMaps()
 	mapRows := make([]executor.Row, len(allMaps))
 	for k, m := range allMaps {
 		mapRows[k] = executor.Row{i(m.Cfg), executor.NewIntDatum(int64(m.TokenType)), executor.NewIntDatum(int64(m.Seq)), i(m.Dict)}
@@ -160,7 +124,7 @@ func bootstrapPgTS(dataDir string) error {
 		return fmt.Errorf("pg_ts_config_map heap: %w", err)
 	}
 	type mk struct {
-		m   pgTSConfigMapRow
+		m   tsearch.ConfigMapRow
 		tid heapTID
 	}
 	ms := make([]mk, len(allMaps))

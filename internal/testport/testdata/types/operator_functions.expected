@@ -1,0 +1,1927 @@
+-- every operator of pg_operator that goopg has, and the function behind it
+\pset tuples_only on
+set timezone='UTC';
+SET
+select '<(boolean,boolean)', 't'::boolean < 'f'::boolean, boollt('t'::boolean, 'f'::boolean);
+ <(boolean,boolean) | f        | f
+
+select '<=(boolean,boolean)', 't'::boolean <= 'f'::boolean, boolle('t'::boolean, 'f'::boolean);
+ <=(boolean,boolean) | f        | f
+
+select '<>(boolean,boolean)', 't'::boolean <> 'f'::boolean, boolne('t'::boolean, 'f'::boolean);
+ <>(boolean,boolean) | t        | t
+
+select '=(boolean,boolean)', 't'::boolean = 'f'::boolean, booleq('t'::boolean, 'f'::boolean);
+ =(boolean,boolean) | f        | f
+
+select '>(boolean,boolean)', 't'::boolean > 'f'::boolean, boolgt('t'::boolean, 'f'::boolean);
+ >(boolean,boolean) | t        | t
+
+select '>=(boolean,boolean)', 't'::boolean >= 'f'::boolean, boolge('t'::boolean, 'f'::boolean);
+ >=(boolean,boolean) | t        | t
+
+select '!~~(bytea,bytea)', E'\\x0102'::bytea !~~ E'\\x01'::bytea, byteanlike(E'\\x0102'::bytea, E'\\x01'::bytea);
+ !~~(bytea,bytea) | t        | t
+
+select '<(bytea,bytea)', E'\\x0102'::bytea < E'\\x01'::bytea, bytealt(E'\\x0102'::bytea, E'\\x01'::bytea);
+ <(bytea,bytea) | f        | f
+
+select '<=(bytea,bytea)', E'\\x0102'::bytea <= E'\\x01'::bytea, byteale(E'\\x0102'::bytea, E'\\x01'::bytea);
+ <=(bytea,bytea) | f        | f
+
+select '<>(bytea,bytea)', E'\\x0102'::bytea <> E'\\x01'::bytea, byteane(E'\\x0102'::bytea, E'\\x01'::bytea);
+ <>(bytea,bytea) | t        | t
+
+select '=(bytea,bytea)', E'\\x0102'::bytea = E'\\x01'::bytea, byteaeq(E'\\x0102'::bytea, E'\\x01'::bytea);
+ =(bytea,bytea) | f        | f
+
+select '>(bytea,bytea)', E'\\x0102'::bytea > E'\\x01'::bytea, byteagt(E'\\x0102'::bytea, E'\\x01'::bytea);
+ >(bytea,bytea) | t        | t
+
+select '>=(bytea,bytea)', E'\\x0102'::bytea >= E'\\x01'::bytea, byteage(E'\\x0102'::bytea, E'\\x01'::bytea);
+ >=(bytea,bytea) | t        | t
+
+select '||(bytea,bytea)', E'\\x0102'::bytea || E'\\x01'::bytea, byteacat(E'\\x0102'::bytea, E'\\x01'::bytea);
+ ||(bytea,bytea) | \x010201 | \x010201
+
+select '~~(bytea,bytea)', E'\\x0102'::bytea ~~ E'\\x01'::bytea, bytealike(E'\\x0102'::bytea, E'\\x01'::bytea);
+ ~~(bytea,bytea) | f        | f
+
+select '<(name,name)', 'abc'::name < 'abd'::name, namelt('abc'::name, 'abd'::name);
+ <(name,name) | t        | t
+
+select '<=(name,name)', 'abc'::name <= 'abd'::name, namele('abc'::name, 'abd'::name);
+ <=(name,name) | t        | t
+
+select '<>(name,name)', 'abc'::name <> 'abd'::name, namene('abc'::name, 'abd'::name);
+ <>(name,name) | t        | t
+
+select '=(name,name)', 'abc'::name = 'abd'::name, nameeq('abc'::name, 'abd'::name);
+ =(name,name) | f        | f
+
+select '>(name,name)', 'abc'::name > 'abd'::name, namegt('abc'::name, 'abd'::name);
+ >(name,name) | f        | f
+
+select '>=(name,name)', 'abc'::name >= 'abd'::name, namege('abc'::name, 'abd'::name);
+ >=(name,name) | f        | f
+
+select '<(text,name)', 'abc'::text < 'abd'::name, textltname('abc'::text, 'abd'::name);
+ <(text,name) | t        | t
+
+select '<=(text,name)', 'abc'::text <= 'abd'::name, textlename('abc'::text, 'abd'::name);
+ <=(text,name) | t        | t
+
+select '<>(text,name)', 'abc'::text <> 'abd'::name, textnename('abc'::text, 'abd'::name);
+ <>(text,name) | t        | t
+
+select '=(text,name)', 'abc'::text = 'abd'::name, texteqname('abc'::text, 'abd'::name);
+ =(text,name) | f        | f
+
+select '>(text,name)', 'abc'::text > 'abd'::name, textgtname('abc'::text, 'abd'::name);
+ >(text,name) | f        | f
+
+select '>=(text,name)', 'abc'::text >= 'abd'::name, textgename('abc'::text, 'abd'::name);
+ >=(text,name) | f        | f
+
+select '#(bigint,bigint)', '9'::bigint # '4'::bigint, int8xor('9'::bigint, '4'::bigint);
+ #(bigint,bigint) |       13 |      13
+
+select '%(bigint,bigint)', '9'::bigint % '4'::bigint, int8mod('9'::bigint, '4'::bigint);
+ %(bigint,bigint) |        1 |       1
+
+select '&(bigint,bigint)', '9'::bigint & '4'::bigint, int8and('9'::bigint, '4'::bigint);
+ &(bigint,bigint) |        0 |       0
+
+select '*(bigint,bigint)', '9'::bigint * '4'::bigint, int8mul('9'::bigint, '4'::bigint);
+ *(bigint,bigint) |       36 |      36
+
+select '+(bigint,bigint)', '9'::bigint + '4'::bigint, int8pl('9'::bigint, '4'::bigint);
+ +(bigint,bigint) |       13 |     13
+
+select '-(bigint,bigint)', '9'::bigint - '4'::bigint, int8mi('9'::bigint, '4'::bigint);
+ -(bigint,bigint) |        5 |      5
+
+select '/(bigint,bigint)', '9'::bigint / '4'::bigint, int8div('9'::bigint, '4'::bigint);
+ /(bigint,bigint) |        2 |       2
+
+select '<(bigint,bigint)', '9'::bigint < '4'::bigint, int8lt('9'::bigint, '4'::bigint);
+ <(bigint,bigint) | f        | f
+
+select '<=(bigint,bigint)', '9'::bigint <= '4'::bigint, int8le('9'::bigint, '4'::bigint);
+ <=(bigint,bigint) | f        | f
+
+select '<>(bigint,bigint)', '9'::bigint <> '4'::bigint, int8ne('9'::bigint, '4'::bigint);
+ <>(bigint,bigint) | t        | t
+
+select '=(bigint,bigint)', '9'::bigint = '4'::bigint, int8eq('9'::bigint, '4'::bigint);
+ =(bigint,bigint) | f        | f
+
+select '>(bigint,bigint)', '9'::bigint > '4'::bigint, int8gt('9'::bigint, '4'::bigint);
+ >(bigint,bigint) | t        | t
+
+select '>=(bigint,bigint)', '9'::bigint >= '4'::bigint, int8ge('9'::bigint, '4'::bigint);
+ >=(bigint,bigint) | t        | t
+
+select '|(bigint,bigint)', '9'::bigint | '4'::bigint, int8or('9'::bigint, '4'::bigint);
+ |(bigint,bigint) |       13 |     13
+
+select '*(smallint,bigint)', '5'::smallint * '4'::bigint, int28mul('5'::smallint, '4'::bigint);
+ *(smallint,bigint) |       20 |       20
+
+select '+(smallint,bigint)', '5'::smallint + '4'::bigint, int28pl('5'::smallint, '4'::bigint);
+ +(smallint,bigint) |        9 |       9
+
+select '-(smallint,bigint)', '5'::smallint - '4'::bigint, int28mi('5'::smallint, '4'::bigint);
+ -(smallint,bigint) |        1 |       1
+
+select '/(smallint,bigint)', '5'::smallint / '4'::bigint, int28div('5'::smallint, '4'::bigint);
+ /(smallint,bigint) |        1 |        1
+
+select '<(smallint,bigint)', '5'::smallint < '4'::bigint, int28lt('5'::smallint, '4'::bigint);
+ <(smallint,bigint) | f        | f
+
+select '<=(smallint,bigint)', '5'::smallint <= '4'::bigint, int28le('5'::smallint, '4'::bigint);
+ <=(smallint,bigint) | f        | f
+
+select '<>(smallint,bigint)', '5'::smallint <> '4'::bigint, int28ne('5'::smallint, '4'::bigint);
+ <>(smallint,bigint) | t        | t
+
+select '=(smallint,bigint)', '5'::smallint = '4'::bigint, int28eq('5'::smallint, '4'::bigint);
+ =(smallint,bigint) | f        | f
+
+select '>(smallint,bigint)', '5'::smallint > '4'::bigint, int28gt('5'::smallint, '4'::bigint);
+ >(smallint,bigint) | t        | t
+
+select '>=(smallint,bigint)', '5'::smallint >= '4'::bigint, int28ge('5'::smallint, '4'::bigint);
+ >=(smallint,bigint) | t        | t
+
+select '*(integer,bigint)', '7'::integer * '4'::bigint, int48mul('7'::integer, '4'::bigint);
+ *(integer,bigint) |       28 |       28
+
+select '+(integer,bigint)', '7'::integer + '4'::bigint, int48pl('7'::integer, '4'::bigint);
+ +(integer,bigint) |       11 |      11
+
+select '-(integer,bigint)', '7'::integer - '4'::bigint, int48mi('7'::integer, '4'::bigint);
+ -(integer,bigint) |        3 |       3
+
+select '/(integer,bigint)', '7'::integer / '4'::bigint, int48div('7'::integer, '4'::bigint);
+ /(integer,bigint) |        1 |        1
+
+select '<(integer,bigint)', '7'::integer < '4'::bigint, int48lt('7'::integer, '4'::bigint);
+ <(integer,bigint) | f        | f
+
+select '<=(integer,bigint)', '7'::integer <= '4'::bigint, int48le('7'::integer, '4'::bigint);
+ <=(integer,bigint) | f        | f
+
+select '<>(integer,bigint)', '7'::integer <> '4'::bigint, int48ne('7'::integer, '4'::bigint);
+ <>(integer,bigint) | t        | t
+
+select '=(integer,bigint)', '7'::integer = '4'::bigint, int48eq('7'::integer, '4'::bigint);
+ =(integer,bigint) | f        | f
+
+select '>(integer,bigint)', '7'::integer > '4'::bigint, int48gt('7'::integer, '4'::bigint);
+ >(integer,bigint) | t        | t
+
+select '>=(integer,bigint)', '7'::integer >= '4'::bigint, int48ge('7'::integer, '4'::bigint);
+ >=(integer,bigint) | t        | t
+
+select '*(money,bigint)', '$5.00'::money * '4'::bigint, cash_mul_int8('$5.00'::money, '4'::bigint);
+ *(money,bigint) |   $20.00 |        $20.00
+
+select '/(money,bigint)', '$5.00'::money / '4'::bigint, cash_div_int8('$5.00'::money, '4'::bigint);
+ /(money,bigint) |    $1.25 |         $1.25
+
+select '+(inet,bigint)', '1.2.3.4/24'::inet + '4'::bigint, inetpl('1.2.3.4/24'::inet, '4'::bigint);
+ +(inet,bigint) | 1.2.3.8/24 | 1.2.3.8/24
+
+select '-(inet,bigint)', '1.2.3.4/24'::inet - '4'::bigint, inetmi_int8('1.2.3.4/24'::inet, '4'::bigint);
+ -(inet,bigint) | 1.2.3.0/24 | 1.2.3.0/24
+
+select '+(NONE,bigint)',  + '4'::bigint, int8up('4'::bigint);
+ +(NONE,bigint) |        4 |      4
+
+select '-(NONE,bigint)',  - '4'::bigint, int8um('4'::bigint);
+ -(NONE,bigint) |       -4 |     -4
+
+select '@(NONE,bigint)',  @ '4'::bigint, int8abs('4'::bigint);
+ @(NONE,bigint) |        4 |       4
+
+select '~(NONE,bigint)',  ~ '4'::bigint, int8not('4'::bigint);
+ ~(NONE,bigint) |       -5 |      -5
+
+select '*(bigint,smallint)', '9'::bigint * '3'::smallint, int82mul('9'::bigint, '3'::smallint);
+ *(bigint,smallint) |       27 |       27
+
+select '+(bigint,smallint)', '9'::bigint + '3'::smallint, int82pl('9'::bigint, '3'::smallint);
+ +(bigint,smallint) |       12 |      12
+
+select '-(bigint,smallint)', '9'::bigint - '3'::smallint, int82mi('9'::bigint, '3'::smallint);
+ -(bigint,smallint) |        6 |       6
+
+select '/(bigint,smallint)', '9'::bigint / '3'::smallint, int82div('9'::bigint, '3'::smallint);
+ /(bigint,smallint) |        3 |        3
+
+select '<(bigint,smallint)', '9'::bigint < '3'::smallint, int82lt('9'::bigint, '3'::smallint);
+ <(bigint,smallint) | f        | f
+
+select '<=(bigint,smallint)', '9'::bigint <= '3'::smallint, int82le('9'::bigint, '3'::smallint);
+ <=(bigint,smallint) | f        | f
+
+select '<>(bigint,smallint)', '9'::bigint <> '3'::smallint, int82ne('9'::bigint, '3'::smallint);
+ <>(bigint,smallint) | t        | t
+
+select '=(bigint,smallint)', '9'::bigint = '3'::smallint, int82eq('9'::bigint, '3'::smallint);
+ =(bigint,smallint) | f        | f
+
+select '>(bigint,smallint)', '9'::bigint > '3'::smallint, int82gt('9'::bigint, '3'::smallint);
+ >(bigint,smallint) | t        | t
+
+select '>=(bigint,smallint)', '9'::bigint >= '3'::smallint, int82ge('9'::bigint, '3'::smallint);
+ >=(bigint,smallint) | t        | t
+
+select '#(smallint,smallint)', '5'::smallint # '3'::smallint, int2xor('5'::smallint, '3'::smallint);
+ #(smallint,smallint) |        6 |       6
+
+select '%(smallint,smallint)', '5'::smallint % '3'::smallint, int2mod('5'::smallint, '3'::smallint);
+ %(smallint,smallint) |        2 |       2
+
+select '&(smallint,smallint)', '5'::smallint & '3'::smallint, int2and('5'::smallint, '3'::smallint);
+ &(smallint,smallint) |        1 |       1
+
+select '*(smallint,smallint)', '5'::smallint * '3'::smallint, int2mul('5'::smallint, '3'::smallint);
+ *(smallint,smallint) |       15 |      15
+
+select '+(smallint,smallint)', '5'::smallint + '3'::smallint, int2pl('5'::smallint, '3'::smallint);
+ +(smallint,smallint) |        8 |      8
+
+select '-(smallint,smallint)', '5'::smallint - '3'::smallint, int2mi('5'::smallint, '3'::smallint);
+ -(smallint,smallint) |        2 |      2
+
+select '/(smallint,smallint)', '5'::smallint / '3'::smallint, int2div('5'::smallint, '3'::smallint);
+ /(smallint,smallint) |        1 |       1
+
+select '<(smallint,smallint)', '5'::smallint < '3'::smallint, int2lt('5'::smallint, '3'::smallint);
+ <(smallint,smallint) | f        | f
+
+select '<=(smallint,smallint)', '5'::smallint <= '3'::smallint, int2le('5'::smallint, '3'::smallint);
+ <=(smallint,smallint) | f        | f
+
+select '<>(smallint,smallint)', '5'::smallint <> '3'::smallint, int2ne('5'::smallint, '3'::smallint);
+ <>(smallint,smallint) | t        | t
+
+select '=(smallint,smallint)', '5'::smallint = '3'::smallint, int2eq('5'::smallint, '3'::smallint);
+ =(smallint,smallint) | f        | f
+
+select '>(smallint,smallint)', '5'::smallint > '3'::smallint, int2gt('5'::smallint, '3'::smallint);
+ >(smallint,smallint) | t        | t
+
+select '>=(smallint,smallint)', '5'::smallint >= '3'::smallint, int2ge('5'::smallint, '3'::smallint);
+ >=(smallint,smallint) | t        | t
+
+select '|(smallint,smallint)', '5'::smallint | '3'::smallint, int2or('5'::smallint, '3'::smallint);
+ |(smallint,smallint) |        7 |      7
+
+select '*(integer,smallint)', '7'::integer * '3'::smallint, int42mul('7'::integer, '3'::smallint);
+ *(integer,smallint) |       21 |       21
+
+select '+(integer,smallint)', '7'::integer + '3'::smallint, int42pl('7'::integer, '3'::smallint);
+ +(integer,smallint) |       10 |      10
+
+select '-(integer,smallint)', '7'::integer - '3'::smallint, int42mi('7'::integer, '3'::smallint);
+ -(integer,smallint) |        4 |       4
+
+select '/(integer,smallint)', '7'::integer / '3'::smallint, int42div('7'::integer, '3'::smallint);
+ /(integer,smallint) |        2 |        2
+
+select '<(integer,smallint)', '7'::integer < '3'::smallint, int42lt('7'::integer, '3'::smallint);
+ <(integer,smallint) | f        | f
+
+select '<=(integer,smallint)', '7'::integer <= '3'::smallint, int42le('7'::integer, '3'::smallint);
+ <=(integer,smallint) | f        | f
+
+select '<>(integer,smallint)', '7'::integer <> '3'::smallint, int42ne('7'::integer, '3'::smallint);
+ <>(integer,smallint) | t        | t
+
+select '=(integer,smallint)', '7'::integer = '3'::smallint, int42eq('7'::integer, '3'::smallint);
+ =(integer,smallint) | f        | f
+
+select '>(integer,smallint)', '7'::integer > '3'::smallint, int42gt('7'::integer, '3'::smallint);
+ >(integer,smallint) | t        | t
+
+select '>=(integer,smallint)', '7'::integer >= '3'::smallint, int42ge('7'::integer, '3'::smallint);
+ >=(integer,smallint) | t        | t
+
+select '*(money,smallint)', '$5.00'::money * '3'::smallint, cash_mul_int2('$5.00'::money, '3'::smallint);
+ *(money,smallint) |   $15.00 |        $15.00
+
+select '/(money,smallint)', '$5.00'::money / '3'::smallint, cash_div_int2('$5.00'::money, '3'::smallint);
+ /(money,smallint) |    $1.66 |         $1.66
+
+select '+(NONE,smallint)',  + '3'::smallint, int2up('3'::smallint);
+ +(NONE,smallint) |        3 |      3
+
+select '-(NONE,smallint)',  - '3'::smallint, int2um('3'::smallint);
+ -(NONE,smallint) |       -3 |     -3
+
+select '@(NONE,smallint)',  @ '3'::smallint, int2abs('3'::smallint);
+ @(NONE,smallint) |        3 |       3
+
+select '~(NONE,smallint)',  ~ '3'::smallint, int2not('3'::smallint);
+ ~(NONE,smallint) |       -4 |      -4
+
+select '*(bigint,integer)', '9'::bigint * '2'::integer, int84mul('9'::bigint, '2'::integer);
+ *(bigint,integer) |       18 |       18
+
+select '+(bigint,integer)', '9'::bigint + '2'::integer, int84pl('9'::bigint, '2'::integer);
+ +(bigint,integer) |       11 |      11
+
+select '-(bigint,integer)', '9'::bigint - '2'::integer, int84mi('9'::bigint, '2'::integer);
+ -(bigint,integer) |        7 |       7
+
+select '/(bigint,integer)', '9'::bigint / '2'::integer, int84div('9'::bigint, '2'::integer);
+ /(bigint,integer) |        4 |        4
+
+select '<(bigint,integer)', '9'::bigint < '2'::integer, int84lt('9'::bigint, '2'::integer);
+ <(bigint,integer) | f        | f
+
+select '<<(bigint,integer)', '9'::bigint << '2'::integer, int8shl('9'::bigint, '2'::integer);
+ <<(bigint,integer) |       36 |      36
+
+select '<=(bigint,integer)', '9'::bigint <= '2'::integer, int84le('9'::bigint, '2'::integer);
+ <=(bigint,integer) | f        | f
+
+select '<>(bigint,integer)', '9'::bigint <> '2'::integer, int84ne('9'::bigint, '2'::integer);
+ <>(bigint,integer) | t        | t
+
+select '=(bigint,integer)', '9'::bigint = '2'::integer, int84eq('9'::bigint, '2'::integer);
+ =(bigint,integer) | f        | f
+
+select '>(bigint,integer)', '9'::bigint > '2'::integer, int84gt('9'::bigint, '2'::integer);
+ >(bigint,integer) | t        | t
+
+select '>=(bigint,integer)', '9'::bigint >= '2'::integer, int84ge('9'::bigint, '2'::integer);
+ >=(bigint,integer) | t        | t
+
+select '>>(bigint,integer)', '9'::bigint >> '2'::integer, int8shr('9'::bigint, '2'::integer);
+ >>(bigint,integer) |        2 |       2
+
+select '*(smallint,integer)', '5'::smallint * '2'::integer, int24mul('5'::smallint, '2'::integer);
+ *(smallint,integer) |       10 |       10
+
+select '+(smallint,integer)', '5'::smallint + '2'::integer, int24pl('5'::smallint, '2'::integer);
+ +(smallint,integer) |        7 |       7
+
+select '-(smallint,integer)', '5'::smallint - '2'::integer, int24mi('5'::smallint, '2'::integer);
+ -(smallint,integer) |        3 |       3
+
+select '/(smallint,integer)', '5'::smallint / '2'::integer, int24div('5'::smallint, '2'::integer);
+ /(smallint,integer) |        2 |        2
+
+select '<(smallint,integer)', '5'::smallint < '2'::integer, int24lt('5'::smallint, '2'::integer);
+ <(smallint,integer) | f        | f
+
+select '<<(smallint,integer)', '5'::smallint << '2'::integer, int2shl('5'::smallint, '2'::integer);
+ <<(smallint,integer) |       20 |      20
+
+select '<=(smallint,integer)', '5'::smallint <= '2'::integer, int24le('5'::smallint, '2'::integer);
+ <=(smallint,integer) | f        | f
+
+select '<>(smallint,integer)', '5'::smallint <> '2'::integer, int24ne('5'::smallint, '2'::integer);
+ <>(smallint,integer) | t        | t
+
+select '=(smallint,integer)', '5'::smallint = '2'::integer, int24eq('5'::smallint, '2'::integer);
+ =(smallint,integer) | f        | f
+
+select '>(smallint,integer)', '5'::smallint > '2'::integer, int24gt('5'::smallint, '2'::integer);
+ >(smallint,integer) | t        | t
+
+select '>=(smallint,integer)', '5'::smallint >= '2'::integer, int24ge('5'::smallint, '2'::integer);
+ >=(smallint,integer) | t        | t
+
+select '>>(smallint,integer)', '5'::smallint >> '2'::integer, int2shr('5'::smallint, '2'::integer);
+ >>(smallint,integer) |        1 |       1
+
+select '#(integer,integer)', '7'::integer # '2'::integer, int4xor('7'::integer, '2'::integer);
+ #(integer,integer) |        5 |       5
+
+select '%(integer,integer)', '7'::integer % '2'::integer, int4mod('7'::integer, '2'::integer);
+ %(integer,integer) |        1 |       1
+
+select '&(integer,integer)', '7'::integer & '2'::integer, int4and('7'::integer, '2'::integer);
+ &(integer,integer) |        2 |       2
+
+select '*(integer,integer)', '7'::integer * '2'::integer, int4mul('7'::integer, '2'::integer);
+ *(integer,integer) |       14 |      14
+
+select '+(integer,integer)', '7'::integer + '2'::integer, int4pl('7'::integer, '2'::integer);
+ +(integer,integer) |        9 |      9
+
+select '-(integer,integer)', '7'::integer - '2'::integer, int4mi('7'::integer, '2'::integer);
+ -(integer,integer) |        5 |      5
+
+select '/(integer,integer)', '7'::integer / '2'::integer, int4div('7'::integer, '2'::integer);
+ /(integer,integer) |        3 |       3
+
+select '<(integer,integer)', '7'::integer < '2'::integer, int4lt('7'::integer, '2'::integer);
+ <(integer,integer) | f        | f
+
+select '<<(integer,integer)', '7'::integer << '2'::integer, int4shl('7'::integer, '2'::integer);
+ <<(integer,integer) |       28 |      28
+
+select '<=(integer,integer)', '7'::integer <= '2'::integer, int4le('7'::integer, '2'::integer);
+ <=(integer,integer) | f        | f
+
+select '<>(integer,integer)', '7'::integer <> '2'::integer, int4ne('7'::integer, '2'::integer);
+ <>(integer,integer) | t        | t
+
+select '=(integer,integer)', '7'::integer = '2'::integer, int4eq('7'::integer, '2'::integer);
+ =(integer,integer) | f        | f
+
+select '>(integer,integer)', '7'::integer > '2'::integer, int4gt('7'::integer, '2'::integer);
+ >(integer,integer) | t        | t
+
+select '>=(integer,integer)', '7'::integer >= '2'::integer, int4ge('7'::integer, '2'::integer);
+ >=(integer,integer) | t        | t
+
+select '>>(integer,integer)', '7'::integer >> '2'::integer, int4shr('7'::integer, '2'::integer);
+ >>(integer,integer) |        1 |       1
+
+select '|(integer,integer)', '7'::integer | '2'::integer, int4or('7'::integer, '2'::integer);
+ |(integer,integer) |        7 |      7
+
+select '<>(xid,integer)', '5'::xid <> '2'::integer, xidneqint4('5'::xid, '2'::integer);
+ <>(xid,integer) | t        | t
+
+select '=(xid,integer)', '5'::xid = '2'::integer, xideqint4('5'::xid, '2'::integer);
+ =(xid,integer) | f        | f
+
+select '*(money,integer)', '$5.00'::money * '2'::integer, cash_mul_int4('$5.00'::money, '2'::integer);
+ *(money,integer) |   $10.00 |        $10.00
+
+select '/(money,integer)', '$5.00'::money / '2'::integer, cash_div_int4('$5.00'::money, '2'::integer);
+ /(money,integer) |    $2.50 |         $2.50
+
+select '+(date,integer)', '2020-01-05'::date + '2'::integer, date_pli('2020-01-05'::date, '2'::integer);
+ +(date,integer) | 2020-01-07 | 2020-01-07
+
+select '-(date,integer)', '2020-01-05'::date - '2'::integer, date_mii('2020-01-05'::date, '2'::integer);
+ -(date,integer) | 2020-01-03 | 2020-01-03
+
+select '<<(bit,integer)', '101'::bit << '2'::integer, bitshiftleft('101'::bit, '2'::integer);
+ <<(bit,integer) | 0        | 0
+
+select '>>(bit,integer)', '101'::bit >> '2'::integer, bitshiftright('101'::bit, '2'::integer);
+ >>(bit,integer) | 0        | 0
+
+select '->(jsonb,integer)', '{"a": 1, "b": [1, 2]}'::jsonb -> '2'::integer, jsonb_array_element('{"a": 1, "b": [1, 2]}'::jsonb, '2'::integer);
+ ->(jsonb,integer) |          | 
+
+select '->>(jsonb,integer)', '{"a": 1, "b": [1, 2]}'::jsonb ->> '2'::integer, jsonb_array_element_text('{"a": 1, "b": [1, 2]}'::jsonb, '2'::integer);
+ ->>(jsonb,integer) |          | 
+
+select '+(NONE,integer)',  + '2'::integer, int4up('2'::integer);
+ +(NONE,integer) |        2 |      2
+
+select '-(NONE,integer)',  - '2'::integer, int4um('2'::integer);
+ -(NONE,integer) |       -2 |     -2
+
+select '@(NONE,integer)',  @ '2'::integer, int4abs('2'::integer);
+ @(NONE,integer) |        2 |       2
+
+select '~(NONE,integer)',  ~ '2'::integer, int4not('2'::integer);
+ ~(NONE,integer) |       -3 |      -3
+
+select '!~(name,text)', 'abc'::name !~ 'b%'::text, nameregexne('abc'::name, 'b%'::text);
+ !~(name,text) | t        | t
+
+select '!~*(name,text)', 'abc'::name !~* 'b%'::text, nameicregexne('abc'::name, 'b%'::text);
+ !~*(name,text) | t        | t
+
+select '!~~(name,text)', 'abc'::name !~~ 'b%'::text, namenlike('abc'::name, 'b%'::text);
+ !~~(name,text) | t        | t
+
+select '!~~*(name,text)', 'abc'::name !~~* 'b%'::text, nameicnlike('abc'::name, 'b%'::text);
+ !~~*(name,text) | t        | t
+
+select '<(name,text)', 'abc'::name < 'b%'::text, namelttext('abc'::name, 'b%'::text);
+ <(name,text) | t        | t
+
+select '<=(name,text)', 'abc'::name <= 'b%'::text, nameletext('abc'::name, 'b%'::text);
+ <=(name,text) | t        | t
+
+select '<>(name,text)', 'abc'::name <> 'b%'::text, namenetext('abc'::name, 'b%'::text);
+ <>(name,text) | t        | t
+
+select '=(name,text)', 'abc'::name = 'b%'::text, nameeqtext('abc'::name, 'b%'::text);
+ =(name,text) | f        | f
+
+select '>(name,text)', 'abc'::name > 'b%'::text, namegttext('abc'::name, 'b%'::text);
+ >(name,text) | f        | f
+
+select '>=(name,text)', 'abc'::name >= 'b%'::text, namegetext('abc'::name, 'b%'::text);
+ >=(name,text) | f        | f
+
+select '~(name,text)', 'abc'::name ~ 'b%'::text, nameregexeq('abc'::name, 'b%'::text);
+ ~(name,text) | f        | f
+
+select '~*(name,text)', 'abc'::name ~* 'b%'::text, nameicregexeq('abc'::name, 'b%'::text);
+ ~*(name,text) | f        | f
+
+select '~~(name,text)', 'abc'::name ~~ 'b%'::text, namelike('abc'::name, 'b%'::text);
+ ~~(name,text) | f        | f
+
+select '~~*(name,text)', 'abc'::name ~~* 'b%'::text, nameiclike('abc'::name, 'b%'::text);
+ ~~*(name,text) | f        | f
+
+select '!~(text,text)', 'abc'::text !~ 'b%'::text, textregexne('abc'::text, 'b%'::text);
+ !~(text,text) | t        | t
+
+select '!~*(text,text)', 'abc'::text !~* 'b%'::text, texticregexne('abc'::text, 'b%'::text);
+ !~*(text,text) | t        | t
+
+select '!~~(text,text)', 'abc'::text !~~ 'b%'::text, textnlike('abc'::text, 'b%'::text);
+ !~~(text,text) | t        | t
+
+select '!~~*(text,text)', 'abc'::text !~~* 'b%'::text, texticnlike('abc'::text, 'b%'::text);
+ !~~*(text,text) | t        | t
+
+select '<(text,text)', 'abc'::text < 'b%'::text, text_lt('abc'::text, 'b%'::text);
+ <(text,text) | t        | t
+
+select '<=(text,text)', 'abc'::text <= 'b%'::text, text_le('abc'::text, 'b%'::text);
+ <=(text,text) | t        | t
+
+select '<>(text,text)', 'abc'::text <> 'b%'::text, textne('abc'::text, 'b%'::text);
+ <>(text,text) | t        | t
+
+select '=(text,text)', 'abc'::text = 'b%'::text, texteq('abc'::text, 'b%'::text);
+ =(text,text) | f        | f
+
+select '>(text,text)', 'abc'::text > 'b%'::text, text_gt('abc'::text, 'b%'::text);
+ >(text,text) | f        | f
+
+select '>=(text,text)', 'abc'::text >= 'b%'::text, text_ge('abc'::text, 'b%'::text);
+ >=(text,text) | f        | f
+
+select '@@(text,text)', 'abc'::text @@ 'b%'::text, ts_match_tt('abc'::text, 'b%'::text);
+ @@(text,text) | f        | f
+
+select '^@(text,text)', 'abc'::text ^@ 'b%'::text, starts_with('abc'::text, 'b%'::text);
+ ^@(text,text) | f        | f
+
+select '||(text,text)', 'abc'::text || 'b%'::text, textcat('abc'::text, 'b%'::text);
+ ||(text,text) | abcb%    | abcb%
+
+select '~(text,text)', 'abc'::text ~ 'b%'::text, textregexeq('abc'::text, 'b%'::text);
+ ~(text,text) | f        | f
+
+select '~*(text,text)', 'abc'::text ~* 'b%'::text, texticregexeq('abc'::text, 'b%'::text);
+ ~*(text,text) | f        | f
+
+select '~<=~(text,text)', 'abc'::text ~<=~ 'b%'::text, text_pattern_le('abc'::text, 'b%'::text);
+ ~<=~(text,text) | t        | t
+
+select '~<~(text,text)', 'abc'::text ~<~ 'b%'::text, text_pattern_lt('abc'::text, 'b%'::text);
+ ~<~(text,text) | t        | t
+
+select '~>=~(text,text)', 'abc'::text ~>=~ 'b%'::text, text_pattern_ge('abc'::text, 'b%'::text);
+ ~>=~(text,text) | f        | f
+
+select '~>~(text,text)', 'abc'::text ~>~ 'b%'::text, text_pattern_gt('abc'::text, 'b%'::text);
+ ~>~(text,text) | f        | f
+
+select '~~(text,text)', 'abc'::text ~~ 'b%'::text, textlike('abc'::text, 'b%'::text);
+ ~~(text,text) | f        | f
+
+select '~~*(text,text)', 'abc'::text ~~* 'b%'::text, texticlike('abc'::text, 'b%'::text);
+ ~~*(text,text) | f        | f
+
+select '!~(character,text)', 'a'::character !~ 'b%'::text, bpcharregexne('a'::character, 'b%'::text);
+ !~(character,text) | t        | t
+
+select '!~(character,text)', 'ab '::character !~ 'b%'::text, bpcharregexne('ab '::character, 'b%'::text);
+ !~(character,text) | t        | t
+
+select '!~*(character,text)', 'a'::character !~* 'b%'::text, bpcharicregexne('a'::character, 'b%'::text);
+ !~*(character,text) | t        | t
+
+select '!~*(character,text)', 'ab '::character !~* 'b%'::text, bpcharicregexne('ab '::character, 'b%'::text);
+ !~*(character,text) | t        | t
+
+select '!~~(character,text)', 'ab '::character !~~ 'b%'::text, bpcharnlike('ab '::character, 'b%'::text);
+ !~~(character,text) | t        | t
+
+select '!~~(character,text)', 'a'::character !~~ 'b%'::text, bpcharnlike('a'::character, 'b%'::text);
+ !~~(character,text) | t        | t
+
+select '!~~*(character,text)', 'ab '::character !~~* 'b%'::text, bpcharicnlike('ab '::character, 'b%'::text);
+ !~~*(character,text) | t        | t
+
+select '!~~*(character,text)', 'a'::character !~~* 'b%'::text, bpcharicnlike('a'::character, 'b%'::text);
+ !~~*(character,text) | t        | t
+
+select '~(character,text)', 'a'::character ~ 'b%'::text, bpcharregexeq('a'::character, 'b%'::text);
+ ~(character,text) | f        | f
+
+select '~(character,text)', 'ab '::character ~ 'b%'::text, bpcharregexeq('ab '::character, 'b%'::text);
+ ~(character,text) | f        | f
+
+select '~*(character,text)', 'a'::character ~* 'b%'::text, bpcharicregexeq('a'::character, 'b%'::text);
+ ~*(character,text) | f        | f
+
+select '~*(character,text)', 'ab '::character ~* 'b%'::text, bpcharicregexeq('ab '::character, 'b%'::text);
+ ~*(character,text) | f        | f
+
+select '~~(character,text)', 'ab '::character ~~ 'b%'::text, bpcharlike('ab '::character, 'b%'::text);
+ ~~(character,text) | f        | f
+
+select '~~(character,text)', 'a'::character ~~ 'b%'::text, bpcharlike('a'::character, 'b%'::text);
+ ~~(character,text) | f        | f
+
+select '~~*(character,text)', 'ab '::character ~~* 'b%'::text, bpchariclike('ab '::character, 'b%'::text);
+ ~~*(character,text) | f        | f
+
+select '~~*(character,text)', 'a'::character ~~* 'b%'::text, bpchariclike('a'::character, 'b%'::text);
+ ~~*(character,text) | f        | f
+
+select '-(jsonb,text)', '{"a": 1, "b": [1, 2]}'::jsonb - 'b%'::text, jsonb_delete('{"a": 1, "b": [1, 2]}'::jsonb, 'b%'::text);
+ -(jsonb,text) | {"a": 1, "b": [1, 2]} | {"a": 1, "b": [1, 2]}
+
+select '->(jsonb,text)', '{"a": 1, "b": [1, 2]}'::jsonb -> 'b%'::text, jsonb_object_field('{"a": 1, "b": [1, 2]}'::jsonb, 'b%'::text);
+ ->(jsonb,text) |          | 
+
+select '->>(jsonb,text)', '{"a": 1, "b": [1, 2]}'::jsonb ->> 'b%'::text, jsonb_object_field_text('{"a": 1, "b": [1, 2]}'::jsonb, 'b%'::text);
+ ->>(jsonb,text) |          | 
+
+select '?(jsonb,text)', '{"a": 1, "b": [1, 2]}'::jsonb ? 'b%'::text, jsonb_exists('{"a": 1, "b": [1, 2]}'::jsonb, 'b%'::text);
+ ?(jsonb,text) | f        | f
+
+select '<(oid,oid)', '5'::oid < '6'::oid, oidlt('5'::oid, '6'::oid);
+ <(oid,oid) | t        | t
+
+select '<=(oid,oid)', '5'::oid <= '6'::oid, oidle('5'::oid, '6'::oid);
+ <=(oid,oid) | t        | t
+
+select '<>(oid,oid)', '5'::oid <> '6'::oid, oidne('5'::oid, '6'::oid);
+ <>(oid,oid) | t        | t
+
+select '=(oid,oid)', '5'::oid = '6'::oid, oideq('5'::oid, '6'::oid);
+ =(oid,oid) | f        | f
+
+select '>(oid,oid)', '5'::oid > '6'::oid, oidgt('5'::oid, '6'::oid);
+ >(oid,oid) | f        | f
+
+select '>=(oid,oid)', '5'::oid >= '6'::oid, oidge('5'::oid, '6'::oid);
+ >=(oid,oid) | f        | f
+
+select '<(tid,tid)', '(0,1)'::tid < '(0,2)'::tid, tidlt('(0,1)'::tid, '(0,2)'::tid);
+ <(tid,tid) | t        | t
+
+select '<=(tid,tid)', '(0,1)'::tid <= '(0,2)'::tid, tidle('(0,1)'::tid, '(0,2)'::tid);
+ <=(tid,tid) | t        | t
+
+select '<>(tid,tid)', '(0,1)'::tid <> '(0,2)'::tid, tidne('(0,1)'::tid, '(0,2)'::tid);
+ <>(tid,tid) | t        | t
+
+select '=(tid,tid)', '(0,1)'::tid = '(0,2)'::tid, tideq('(0,1)'::tid, '(0,2)'::tid);
+ =(tid,tid) | f        | f
+
+select '>(tid,tid)', '(0,1)'::tid > '(0,2)'::tid, tidgt('(0,1)'::tid, '(0,2)'::tid);
+ >(tid,tid) | f        | f
+
+select '>=(tid,tid)', '(0,1)'::tid >= '(0,2)'::tid, tidge('(0,1)'::tid, '(0,2)'::tid);
+ >=(tid,tid) | f        | f
+
+select '<>(xid,xid)', '5'::xid <> '6'::xid, xidneq('5'::xid, '6'::xid);
+ <>(xid,xid) | t        | t
+
+select '=(xid,xid)', '5'::xid = '6'::xid, xideq('5'::xid, '6'::xid);
+ =(xid,xid) | f        | f
+
+select '=(cid,cid)', '5'::cid = '6'::cid, cideq('5'::cid, '6'::cid);
+ =(cid,cid) | f        | f
+
+select '*(point,point)', '(1,2)'::point * '(3,0.5)'::point, point_mul('(1,2)'::point, '(3,0.5)'::point);
+ *(point,point) | (2,6.5)  | (2,6.5)
+
+select '+(point,point)', '(1,2)'::point + '(3,0.5)'::point, point_add('(1,2)'::point, '(3,0.5)'::point);
+ +(point,point) | (4,2.5)  | (4,2.5)
+
+select '-(point,point)', '(1,2)'::point - '(3,0.5)'::point, point_sub('(1,2)'::point, '(3,0.5)'::point);
+ -(point,point) | (-2,1.5) | (-2,1.5)
+
+select '/(point,point)', '(1,2)'::point / '(3,0.5)'::point, point_div('(1,2)'::point, '(3,0.5)'::point);
+ /(point,point) | (0.43243243243243246,0.5945945945945946) | (0.43243243243243246,0.5945945945945946)
+
+select '<->(point,point)', '(1,2)'::point <-> '(3,0.5)'::point, point_distance('(1,2)'::point, '(3,0.5)'::point);
+ <->(point,point) |      2.5 |            2.5
+
+select '<<(point,point)', '(1,2)'::point << '(3,0.5)'::point, point_left('(1,2)'::point, '(3,0.5)'::point);
+ <<(point,point) | t        | t
+
+select '<<|(point,point)', '(1,2)'::point <<| '(3,0.5)'::point, point_below('(1,2)'::point, '(3,0.5)'::point);
+ <<|(point,point) | f        | f
+
+select '<>(point,point)', '(1,2)'::point <> '(3,0.5)'::point, point_ne('(1,2)'::point, '(3,0.5)'::point);
+ <>(point,point) | t        | t
+
+select '<^(point,point)', '(1,2)'::point <^ '(3,0.5)'::point, point_below('(1,2)'::point, '(3,0.5)'::point);
+ <^(point,point) | f        | f
+
+select '>>(point,point)', '(1,2)'::point >> '(3,0.5)'::point, point_right('(1,2)'::point, '(3,0.5)'::point);
+ >>(point,point) | f        | f
+
+select '>^(point,point)', '(1,2)'::point >^ '(3,0.5)'::point, point_above('(1,2)'::point, '(3,0.5)'::point);
+ >^(point,point) | t        | t
+
+select '?-(point,point)', '(1,2)'::point ?- '(3,0.5)'::point, point_horiz('(1,2)'::point, '(3,0.5)'::point);
+ ?-(point,point) | f        | f
+
+select '?|(point,point)', '(1,2)'::point ?| '(3,0.5)'::point, point_vert('(1,2)'::point, '(3,0.5)'::point);
+ ?|(point,point) | f        | f
+
+select '|>>(point,point)', '(1,2)'::point |>> '(3,0.5)'::point, point_above('(1,2)'::point, '(3,0.5)'::point);
+ |>>(point,point) | t        | t
+
+select '~=(point,point)', '(1,2)'::point ~= '(3,0.5)'::point, point_eq('(1,2)'::point, '(3,0.5)'::point);
+ ~=(point,point) | f        | f
+
+select '*(path,point)', '((0,0),(1,1),(2,0))'::path * '(3,0.5)'::point, path_mul_pt('((0,0),(1,1),(2,0))'::path, '(3,0.5)'::point);
+ *(path,point) | ((0,0),(2.5,3.5),(6,1)) | ((0,0),(2.5,3.5),(6,1))
+
+select '+(path,point)', '((0,0),(1,1),(2,0))'::path + '(3,0.5)'::point, path_add_pt('((0,0),(1,1),(2,0))'::path, '(3,0.5)'::point);
+ +(path,point) | ((3,0.5),(4,1.5),(5,0.5)) | ((3,0.5),(4,1.5),(5,0.5))
+
+select '-(path,point)', '((0,0),(1,1),(2,0))'::path - '(3,0.5)'::point, path_sub_pt('((0,0),(1,1),(2,0))'::path, '(3,0.5)'::point);
+ -(path,point) | ((-3,-0.5),(-2,0.5),(-1,-0.5)) | ((-3,-0.5),(-2,0.5),(-1,-0.5))
+
+select '/(path,point)', '((0,0),(1,1),(2,0))'::path / '(3,0.5)'::point, path_div_pt('((0,0),(1,1),(2,0))'::path, '(3,0.5)'::point);
+ /(path,point) | ((0,0),(0.3783783783783784,0.2702702702702703),(0.6486486486486487,-0.10810810810810811)) | ((0,0),(0.3783783783783784,0.2702702702702703),(0.6486486486486487,-0.10810810810810811))
+
+select '*(box,point)', '(3,3),(1,1)'::box * '(3,0.5)'::point, box_mul('(3,3),(1,1)'::box, '(3,0.5)'::point);
+ *(box,point) | (7.5,10.5),(2.5,3.5) | (7.5,10.5),(2.5,3.5)
+
+select '+(box,point)', '(3,3),(1,1)'::box + '(3,0.5)'::point, box_add('(3,3),(1,1)'::box, '(3,0.5)'::point);
+ +(box,point) | (6,3.5),(4,1.5) | (6,3.5),(4,1.5)
+
+select '-(box,point)', '(3,3),(1,1)'::box - '(3,0.5)'::point, box_sub('(3,3),(1,1)'::box, '(3,0.5)'::point);
+ -(box,point) | (0,2.5),(-2,0.5) | (0,2.5),(-2,0.5)
+
+select '/(box,point)', '(3,3),(1,1)'::box / '(3,0.5)'::point, box_div('(3,3),(1,1)'::box, '(3,0.5)'::point);
+ /(box,point) | (1.135135135135135,0.8108108108108109),(0.3783783783783784,0.2702702702702703) | (1.135135135135135,0.8108108108108109),(0.3783783783783784,0.2702702702702703)
+
+select '@>(box,point)', '(3,3),(1,1)'::box @> '(3,0.5)'::point, box_contain_pt('(3,3),(1,1)'::box, '(3,0.5)'::point);
+ @>(box,point) | f        | f
+
+select '*(circle,point)', '<(1,1),2>'::circle * '(3,0.5)'::point, circle_mul_pt('<(1,1),2>'::circle, '(3,0.5)'::point);
+ *(circle,point) | <(2.5,3.5),6.0827625302982185> | <(2.5,3.5),6.0827625302982185>
+
+select '+(circle,point)', '<(1,1),2>'::circle + '(3,0.5)'::point, circle_add_pt('<(1,1),2>'::circle, '(3,0.5)'::point);
+ +(circle,point) | <(4,1.5),2> | <(4,1.5),2>
+
+select '-(circle,point)', '<(1,1),2>'::circle - '(3,0.5)'::point, circle_sub_pt('<(1,1),2>'::circle, '(3,0.5)'::point);
+ -(circle,point) | <(-2,0.5),2> | <(-2,0.5),2>
+
+select '/(circle,point)', '<(1,1),2>'::circle / '(3,0.5)'::point, circle_div_pt('<(1,1),2>'::circle, '(3,0.5)'::point);
+ /(circle,point) | <(0.3783783783783784,0.2702702702702703),0.6575959492214293> | <(0.3783783783783784,0.2702702702702703),0.6575959492214293>
+
+select '<->(circle,point)', '<(1,1),2>'::circle <-> '(3,0.5)'::point, dist_cpoint('<(1,1),2>'::circle, '(3,0.5)'::point);
+ <->(circle,point) | 0.06155281280883029 | 0.06155281280883029
+
+select '@>(circle,point)', '<(1,1),2>'::circle @> '(3,0.5)'::point, circle_contain_pt('<(1,1),2>'::circle, '(3,0.5)'::point);
+ @>(circle,point) | f        | f
+
+select '<(lseg,lseg)', '[(0,0),(2,2)]'::lseg < '[(0,2),(2,0)]'::lseg, lseg_lt('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ <(lseg,lseg) | f        | f
+
+select '<=(lseg,lseg)', '[(0,0),(2,2)]'::lseg <= '[(0,2),(2,0)]'::lseg, lseg_le('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ <=(lseg,lseg) | t        | t
+
+select '<>(lseg,lseg)', '[(0,0),(2,2)]'::lseg <> '[(0,2),(2,0)]'::lseg, lseg_ne('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ <>(lseg,lseg) | t        | t
+
+select '=(lseg,lseg)', '[(0,0),(2,2)]'::lseg = '[(0,2),(2,0)]'::lseg, lseg_eq('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ =(lseg,lseg) | f        | f
+
+select '>(lseg,lseg)', '[(0,0),(2,2)]'::lseg > '[(0,2),(2,0)]'::lseg, lseg_gt('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ >(lseg,lseg) | f        | f
+
+select '>=(lseg,lseg)', '[(0,0),(2,2)]'::lseg >= '[(0,2),(2,0)]'::lseg, lseg_ge('[(0,0),(2,2)]'::lseg, '[(0,2),(2,0)]'::lseg);
+ >=(lseg,lseg) | t        | t
+
+select '?-(NONE,lseg)',  ?- '[(0,2),(2,0)]'::lseg, lseg_horizontal('[(0,2),(2,0)]'::lseg);
+ ?-(NONE,lseg) | f        | f
+
+select '?|(NONE,lseg)',  ?| '[(0,2),(2,0)]'::lseg, lseg_vertical('[(0,2),(2,0)]'::lseg);
+ ?|(NONE,lseg) | f        | f
+
+select '@-@(NONE,lseg)',  @-@ '[(0,2),(2,0)]'::lseg, lseg_length('[(0,2),(2,0)]'::lseg);
+ @-@(NONE,lseg) | 2.8284271247461903 | 2.8284271247461903
+
+select '@@(NONE,lseg)',  @@ '[(0,2),(2,0)]'::lseg, lseg_center('[(0,2),(2,0)]'::lseg);
+ @@(NONE,lseg) | (1,1)    | (1,1)
+
+select '<@(point,path)', '(1,2)'::point <@ '((0,0),(1,2))'::path, on_ppath('(1,2)'::point, '((0,0),(1,2))'::path);
+ <@(point,path) | t        | t
+
+select '+(path,path)', '((0,0),(1,1),(2,0))'::path + '((0,0),(1,2))'::path, path_add('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ +(path,path) |          | 
+
+select '<(path,path)', '((0,0),(1,1),(2,0))'::path < '((0,0),(1,2))'::path, path_n_lt('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ <(path,path) | f        | f
+
+select '<=(path,path)', '((0,0),(1,1),(2,0))'::path <= '((0,0),(1,2))'::path, path_n_le('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ <=(path,path) | f        | f
+
+select '=(path,path)', '((0,0),(1,1),(2,0))'::path = '((0,0),(1,2))'::path, path_n_eq('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ =(path,path) | f        | f
+
+select '>(path,path)', '((0,0),(1,1),(2,0))'::path > '((0,0),(1,2))'::path, path_n_gt('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ >(path,path) | t        | t
+
+select '>=(path,path)', '((0,0),(1,1),(2,0))'::path >= '((0,0),(1,2))'::path, path_n_ge('((0,0),(1,1),(2,0))'::path, '((0,0),(1,2))'::path);
+ >=(path,path) | t        | t
+
+select '#(NONE,path)',  # '((0,0),(1,2))'::path, path_npoints('((0,0),(1,2))'::path);
+ #(NONE,path) |        2 |            2
+
+select '@-@(NONE,path)',  @-@ '((0,0),(1,2))'::path, path_length('((0,0),(1,2))'::path);
+ @-@(NONE,path) | 4.47213595499958 | 4.47213595499958
+
+select '<@(point,box)', '(1,2)'::point <@ '(2,2),(0,0)'::box, on_pb('(1,2)'::point, '(2,2),(0,0)'::box);
+ <@(point,box) | t        | t
+
+select '#(box,box)', '(3,3),(1,1)'::box # '(2,2),(0,0)'::box, box_intersect('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ #(box,box) | (2,2),(1,1) | (2,2),(1,1)
+
+select '&&(box,box)', '(3,3),(1,1)'::box && '(2,2),(0,0)'::box, box_overlap('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ &&(box,box) | t        | t
+
+select '&<(box,box)', '(3,3),(1,1)'::box &< '(2,2),(0,0)'::box, box_overleft('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ &<(box,box) | f        | f
+
+select '&<|(box,box)', '(3,3),(1,1)'::box &<| '(2,2),(0,0)'::box, box_overbelow('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ &<|(box,box) | f        | f
+
+select '&>(box,box)', '(3,3),(1,1)'::box &> '(2,2),(0,0)'::box, box_overright('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ &>(box,box) | t        | t
+
+select '<(box,box)', '(3,3),(1,1)'::box < '(2,2),(0,0)'::box, box_lt('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <(box,box) | f        | f
+
+select '<->(box,box)', '(3,3),(1,1)'::box <-> '(2,2),(0,0)'::box, box_distance('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <->(box,box) | 1.4142135623730951 | 1.4142135623730951
+
+select '<<(box,box)', '(3,3),(1,1)'::box << '(2,2),(0,0)'::box, box_left('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <<(box,box) | f        | f
+
+select '<<|(box,box)', '(3,3),(1,1)'::box <<| '(2,2),(0,0)'::box, box_below('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <<|(box,box) | f        | f
+
+select '<=(box,box)', '(3,3),(1,1)'::box <= '(2,2),(0,0)'::box, box_le('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <=(box,box) | t        | t
+
+select '<@(box,box)', '(3,3),(1,1)'::box <@ '(2,2),(0,0)'::box, box_contained('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <@(box,box) | f        | f
+
+select '<^(box,box)', '(3,3),(1,1)'::box <^ '(2,2),(0,0)'::box, box_below_eq('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ <^(box,box) | f        | f
+
+select '=(box,box)', '(3,3),(1,1)'::box = '(2,2),(0,0)'::box, box_eq('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ =(box,box) | t        | t
+
+select '>(box,box)', '(3,3),(1,1)'::box > '(2,2),(0,0)'::box, box_gt('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ >(box,box) | f        | f
+
+select '>=(box,box)', '(3,3),(1,1)'::box >= '(2,2),(0,0)'::box, box_ge('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ >=(box,box) | t        | t
+
+select '>>(box,box)', '(3,3),(1,1)'::box >> '(2,2),(0,0)'::box, box_right('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ >>(box,box) | f        | f
+
+select '>^(box,box)', '(3,3),(1,1)'::box >^ '(2,2),(0,0)'::box, box_above_eq('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ >^(box,box) | f        | f
+
+select '@>(box,box)', '(3,3),(1,1)'::box @> '(2,2),(0,0)'::box, box_contain('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ @>(box,box) | f        | f
+
+select '|&>(box,box)', '(3,3),(1,1)'::box |&> '(2,2),(0,0)'::box, box_overabove('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ |&>(box,box) | t        | t
+
+select '|>>(box,box)', '(3,3),(1,1)'::box |>> '(2,2),(0,0)'::box, box_above('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ |>>(box,box) | f        | f
+
+select '~=(box,box)', '(3,3),(1,1)'::box ~= '(2,2),(0,0)'::box, box_same('(3,3),(1,1)'::box, '(2,2),(0,0)'::box);
+ ~=(box,box) | f        | f
+
+select '@@(NONE,box)',  @@ '(2,2),(0,0)'::box, box_center('(2,2),(0,0)'::box);
+ @@(NONE,box) | (1,1)    | (1,1)
+
+select '~=(polygon,polygon)', '((0,0),(1,1),(2,0))'::polygon ~= '((0,0),(1,2),(2,0))'::polygon, poly_same('((0,0),(1,1),(2,0))'::polygon, '((0,0),(1,2),(2,0))'::polygon);
+ ~=(polygon,polygon) | f        | f
+
+select '#(NONE,polygon)',  # '((0,0),(1,2),(2,0))'::polygon, poly_npoints('((0,0),(1,2),(2,0))'::polygon);
+ #(NONE,polygon) |        3 |            3
+
+select '=(line,line)', '{1,-1,0}'::line = '{1,1,-2}'::line, line_eq('{1,-1,0}'::line, '{1,1,-2}'::line);
+ =(line,line) | f        | f
+
+select '?-(NONE,line)',  ?- '{1,1,-2}'::line, line_horizontal('{1,1,-2}'::line);
+ ?-(NONE,line) | f        | f
+
+select '?|(NONE,line)',  ?| '{1,1,-2}'::line, line_vertical('{1,1,-2}'::line);
+ ?|(NONE,line) | f        | f
+
+select '*(real,real)', '1.5'::real * '2.5'::real, float4mul('1.5'::real, '2.5'::real);
+ *(real,real) |     3.75 |      3.75
+
+select '+(real,real)', '1.5'::real + '2.5'::real, float4pl('1.5'::real, '2.5'::real);
+ +(real,real) |        4 |        4
+
+select '-(real,real)', '1.5'::real - '2.5'::real, float4mi('1.5'::real, '2.5'::real);
+ -(real,real) |       -1 |       -1
+
+select '/(real,real)', '1.5'::real / '2.5'::real, float4div('1.5'::real, '2.5'::real);
+ /(real,real) |      0.6 |       0.6
+
+select '<(real,real)', '1.5'::real < '2.5'::real, float4lt('1.5'::real, '2.5'::real);
+ <(real,real) | t        | t
+
+select '<=(real,real)', '1.5'::real <= '2.5'::real, float4le('1.5'::real, '2.5'::real);
+ <=(real,real) | t        | t
+
+select '<>(real,real)', '1.5'::real <> '2.5'::real, float4ne('1.5'::real, '2.5'::real);
+ <>(real,real) | t        | t
+
+select '=(real,real)', '1.5'::real = '2.5'::real, float4eq('1.5'::real, '2.5'::real);
+ =(real,real) | f        | f
+
+select '>(real,real)', '1.5'::real > '2.5'::real, float4gt('1.5'::real, '2.5'::real);
+ >(real,real) | f        | f
+
+select '>=(real,real)', '1.5'::real >= '2.5'::real, float4ge('1.5'::real, '2.5'::real);
+ >=(real,real) | f        | f
+
+select '*(double precision,real)', '6.5'::double precision * '2.5'::real, float84mul('6.5'::double precision, '2.5'::real);
+ *(double precision,real) |    16.25 |      16.25
+
+select '+(double precision,real)', '6.5'::double precision + '2.5'::real, float84pl('6.5'::double precision, '2.5'::real);
+ +(double precision,real) |        9 |         9
+
+select '-(double precision,real)', '6.5'::double precision - '2.5'::real, float84mi('6.5'::double precision, '2.5'::real);
+ -(double precision,real) |        4 |         4
+
+select '/(double precision,real)', '6.5'::double precision / '2.5'::real, float84div('6.5'::double precision, '2.5'::real);
+ /(double precision,real) |      2.6 |        2.6
+
+select '<(double precision,real)', '6.5'::double precision < '2.5'::real, float84lt('6.5'::double precision, '2.5'::real);
+ <(double precision,real) | f        | f
+
+select '<=(double precision,real)', '6.5'::double precision <= '2.5'::real, float84le('6.5'::double precision, '2.5'::real);
+ <=(double precision,real) | f        | f
+
+select '<>(double precision,real)', '6.5'::double precision <> '2.5'::real, float84ne('6.5'::double precision, '2.5'::real);
+ <>(double precision,real) | t        | t
+
+select '=(double precision,real)', '6.5'::double precision = '2.5'::real, float84eq('6.5'::double precision, '2.5'::real);
+ =(double precision,real) | f        | f
+
+select '>(double precision,real)', '6.5'::double precision > '2.5'::real, float84gt('6.5'::double precision, '2.5'::real);
+ >(double precision,real) | t        | t
+
+select '>=(double precision,real)', '6.5'::double precision >= '2.5'::real, float84ge('6.5'::double precision, '2.5'::real);
+ >=(double precision,real) | t        | t
+
+select '*(money,real)', '$5.00'::money * '2.5'::real, cash_mul_flt4('$5.00'::money, '2.5'::real);
+ *(money,real) |   $12.50 |        $12.50
+
+select '/(money,real)', '$5.00'::money / '2.5'::real, cash_div_flt4('$5.00'::money, '2.5'::real);
+ /(money,real) |    $2.00 |         $2.00
+
+select '+(NONE,real)',  + '2.5'::real, float4up('2.5'::real);
+ +(NONE,real) |      2.5 |      2.5
+
+select '-(NONE,real)',  - '2.5'::real, float4um('2.5'::real);
+ -(NONE,real) |     -2.5 |     -2.5
+
+select '@(NONE,real)',  @ '2.5'::real, float4abs('2.5'::real);
+ @(NONE,real) |      2.5 |       2.5
+
+select '*(real,double precision)', '1.5'::real * '2'::double precision, float48mul('1.5'::real, '2'::double precision);
+ *(real,double precision) |        3 |          3
+
+select '+(real,double precision)', '1.5'::real + '2'::double precision, float48pl('1.5'::real, '2'::double precision);
+ +(real,double precision) |      3.5 |       3.5
+
+select '-(real,double precision)', '1.5'::real - '2'::double precision, float48mi('1.5'::real, '2'::double precision);
+ -(real,double precision) |     -0.5 |      -0.5
+
+select '/(real,double precision)', '1.5'::real / '2'::double precision, float48div('1.5'::real, '2'::double precision);
+ /(real,double precision) |     0.75 |       0.75
+
+select '<(real,double precision)', '1.5'::real < '2'::double precision, float48lt('1.5'::real, '2'::double precision);
+ <(real,double precision) | t        | t
+
+select '<=(real,double precision)', '1.5'::real <= '2'::double precision, float48le('1.5'::real, '2'::double precision);
+ <=(real,double precision) | t        | t
+
+select '<>(real,double precision)', '1.5'::real <> '2'::double precision, float48ne('1.5'::real, '2'::double precision);
+ <>(real,double precision) | t        | t
+
+select '=(real,double precision)', '1.5'::real = '2'::double precision, float48eq('1.5'::real, '2'::double precision);
+ =(real,double precision) | f        | f
+
+select '>(real,double precision)', '1.5'::real > '2'::double precision, float48gt('1.5'::real, '2'::double precision);
+ >(real,double precision) | f        | f
+
+select '>=(real,double precision)', '1.5'::real >= '2'::double precision, float48ge('1.5'::real, '2'::double precision);
+ >=(real,double precision) | f        | f
+
+select '*(double precision,double precision)', '6.5'::double precision * '2'::double precision, float8mul('6.5'::double precision, '2'::double precision);
+ *(double precision,double precision) |       13 |        13
+
+select '+(double precision,double precision)', '6.5'::double precision + '2'::double precision, float8pl('6.5'::double precision, '2'::double precision);
+ +(double precision,double precision) |      8.5 |      8.5
+
+select '-(double precision,double precision)', '6.5'::double precision - '2'::double precision, float8mi('6.5'::double precision, '2'::double precision);
+ -(double precision,double precision) |      4.5 |      4.5
+
+select '/(double precision,double precision)', '6.5'::double precision / '2'::double precision, float8div('6.5'::double precision, '2'::double precision);
+ /(double precision,double precision) |     3.25 |      3.25
+
+select '<(double precision,double precision)', '6.5'::double precision < '2'::double precision, float8lt('6.5'::double precision, '2'::double precision);
+ <(double precision,double precision) | f        | f
+
+select '<=(double precision,double precision)', '6.5'::double precision <= '2'::double precision, float8le('6.5'::double precision, '2'::double precision);
+ <=(double precision,double precision) | f        | f
+
+select '<>(double precision,double precision)', '6.5'::double precision <> '2'::double precision, float8ne('6.5'::double precision, '2'::double precision);
+ <>(double precision,double precision) | t        | t
+
+select '=(double precision,double precision)', '6.5'::double precision = '2'::double precision, float8eq('6.5'::double precision, '2'::double precision);
+ =(double precision,double precision) | f        | f
+
+select '>(double precision,double precision)', '6.5'::double precision > '2'::double precision, float8gt('6.5'::double precision, '2'::double precision);
+ >(double precision,double precision) | t        | t
+
+select '>=(double precision,double precision)', '6.5'::double precision >= '2'::double precision, float8ge('6.5'::double precision, '2'::double precision);
+ >=(double precision,double precision) | t        | t
+
+select '^(double precision,double precision)', '6.5'::double precision ^ '2'::double precision, dpow('6.5'::double precision, '2'::double precision);
+ ^(double precision,double precision) |    42.25 | 42.25
+
+select '*(money,double precision)', '$5.00'::money * '2'::double precision, cash_mul_flt8('$5.00'::money, '2'::double precision);
+ *(money,double precision) |   $10.00 |        $10.00
+
+select '/(money,double precision)', '$5.00'::money / '2'::double precision, cash_div_flt8('$5.00'::money, '2'::double precision);
+ /(money,double precision) |    $2.50 |         $2.50
+
+select '*(interval,double precision)', '1 day 02:00'::interval * '2'::double precision, interval_mul('1 day 02:00'::interval, '2'::double precision);
+ *(interval,double precision) | 2 days 04:00:00 | 2 days 04:00:00
+
+select '/(interval,double precision)', '1 day 02:00'::interval / '2'::double precision, interval_div('1 day 02:00'::interval, '2'::double precision);
+ /(interval,double precision) | 13:00:00 | 13:00:00
+
+select '+(NONE,double precision)',  + '2'::double precision, float8up('2'::double precision);
+ +(NONE,double precision) |        2 |        2
+
+select '-(NONE,double precision)',  - '2'::double precision, float8um('2'::double precision);
+ -(NONE,double precision) |       -2 |       -2
+
+select '@(NONE,double precision)',  @ '2'::double precision, float8abs('2'::double precision);
+ @(NONE,double precision) |        2 |         2
+
+select '|/(NONE,double precision)',  |/ '2'::double precision, dsqrt('2'::double precision);
+ |/(NONE,double precision) | 1.4142135623730951 | 1.4142135623730951
+
+select '||/(NONE,double precision)',  ||/ '2'::double precision, dcbrt('2'::double precision);
+ ||/(NONE,double precision) | 1.2599210498948734 | 1.2599210498948734
+
+select '<->(point,circle)', '(1,2)'::point <-> '<(2,2),1>'::circle, dist_pc('(1,2)'::point, '<(2,2),1>'::circle);
+ <->(point,circle) |        0 |       0
+
+select '<@(point,circle)', '(1,2)'::point <@ '<(2,2),1>'::circle, pt_contained_circle('(1,2)'::point, '<(2,2),1>'::circle);
+ <@(point,circle) | t        | t
+
+select '&&(circle,circle)', '<(1,1),2>'::circle && '<(2,2),1>'::circle, circle_overlap('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ &&(circle,circle) | t        | t
+
+select '&<(circle,circle)', '<(1,1),2>'::circle &< '<(2,2),1>'::circle, circle_overleft('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ &<(circle,circle) | t        | t
+
+select '&<|(circle,circle)', '<(1,1),2>'::circle &<| '<(2,2),1>'::circle, circle_overbelow('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ &<|(circle,circle) | t        | t
+
+select '&>(circle,circle)', '<(1,1),2>'::circle &> '<(2,2),1>'::circle, circle_overright('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ &>(circle,circle) | f        | f
+
+select '<(circle,circle)', '<(1,1),2>'::circle < '<(2,2),1>'::circle, circle_lt('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <(circle,circle) | f        | f
+
+select '<->(circle,circle)', '<(1,1),2>'::circle <-> '<(2,2),1>'::circle, circle_distance('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <->(circle,circle) |        0 |               0
+
+select '<<(circle,circle)', '<(1,1),2>'::circle << '<(2,2),1>'::circle, circle_left('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <<(circle,circle) | f        | f
+
+select '<<|(circle,circle)', '<(1,1),2>'::circle <<| '<(2,2),1>'::circle, circle_below('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <<|(circle,circle) | f        | f
+
+select '<=(circle,circle)', '<(1,1),2>'::circle <= '<(2,2),1>'::circle, circle_le('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <=(circle,circle) | f        | f
+
+select '<>(circle,circle)', '<(1,1),2>'::circle <> '<(2,2),1>'::circle, circle_ne('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <>(circle,circle) | t        | t
+
+select '<@(circle,circle)', '<(1,1),2>'::circle <@ '<(2,2),1>'::circle, circle_contained('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ <@(circle,circle) | f        | f
+
+select '=(circle,circle)', '<(1,1),2>'::circle = '<(2,2),1>'::circle, circle_eq('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ =(circle,circle) | f        | f
+
+select '>(circle,circle)', '<(1,1),2>'::circle > '<(2,2),1>'::circle, circle_gt('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ >(circle,circle) | t        | t
+
+select '>=(circle,circle)', '<(1,1),2>'::circle >= '<(2,2),1>'::circle, circle_ge('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ >=(circle,circle) | t        | t
+
+select '>>(circle,circle)', '<(1,1),2>'::circle >> '<(2,2),1>'::circle, circle_right('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ >>(circle,circle) | f        | f
+
+select '@>(circle,circle)', '<(1,1),2>'::circle @> '<(2,2),1>'::circle, circle_contain('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ @>(circle,circle) | f        | f
+
+select '|&>(circle,circle)', '<(1,1),2>'::circle |&> '<(2,2),1>'::circle, circle_overabove('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ |&>(circle,circle) | f        | f
+
+select '|>>(circle,circle)', '<(1,1),2>'::circle |>> '<(2,2),1>'::circle, circle_above('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ |>>(circle,circle) | f        | f
+
+select '~=(circle,circle)', '<(1,1),2>'::circle ~= '<(2,2),1>'::circle, circle_same('<(1,1),2>'::circle, '<(2,2),1>'::circle);
+ ~=(circle,circle) | f        | f
+
+select '@@(NONE,circle)',  @@ '<(2,2),1>'::circle, circle_center('<(2,2),1>'::circle);
+ @@(NONE,circle) | (2,2)    | (2,2)
+
+select '&(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 & '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_and('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ &(macaddr8,macaddr8) | 08:00:2b:01:02:03:04:04 | 08:00:2b:01:02:03:04:04
+
+select '<(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 < '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_lt('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ <(macaddr8,macaddr8) | t        | t
+
+select '<=(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 <= '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_le('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ <=(macaddr8,macaddr8) | t        | t
+
+select '<>(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 <> '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_ne('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ <>(macaddr8,macaddr8) | t        | t
+
+select '=(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 = '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_eq('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ =(macaddr8,macaddr8) | f        | f
+
+select '>(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 > '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_gt('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ >(macaddr8,macaddr8) | f        | f
+
+select '>=(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 >= '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_ge('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ >=(macaddr8,macaddr8) | f        | f
+
+select '|(macaddr8,macaddr8)', '08:00:2b:01:02:03:04:05'::macaddr8 | '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_or('08:00:2b:01:02:03:04:05'::macaddr8, '08:00:2b:01:02:03:04:06'::macaddr8);
+ |(macaddr8,macaddr8) | 08:00:2b:01:02:03:04:07 | 08:00:2b:01:02:03:04:07
+
+select '~(NONE,macaddr8)',  ~ '08:00:2b:01:02:03:04:06'::macaddr8, macaddr8_not('08:00:2b:01:02:03:04:06'::macaddr8);
+ ~(NONE,macaddr8) | f7:ff:d4:fe:fd:fc:fb:f9 | f7:ff:d4:fe:fd:fc:fb:f9
+
+select '*(bigint,money)', '9'::bigint * '$2.00'::money, int8_mul_cash('9'::bigint, '$2.00'::money);
+ *(bigint,money) |   $18.00 |        $18.00
+
+select '*(smallint,money)', '5'::smallint * '$2.00'::money, int2_mul_cash('5'::smallint, '$2.00'::money);
+ *(smallint,money) |   $10.00 |        $10.00
+
+select '*(integer,money)', '7'::integer * '$2.00'::money, int4_mul_cash('7'::integer, '$2.00'::money);
+ *(integer,money) |   $14.00 |        $14.00
+
+select '*(real,money)', '1.5'::real * '$2.00'::money, flt4_mul_cash('1.5'::real, '$2.00'::money);
+ *(real,money) |    $3.00 |         $3.00
+
+select '*(double precision,money)', '6.5'::double precision * '$2.00'::money, flt8_mul_cash('6.5'::double precision, '$2.00'::money);
+ *(double precision,money) |   $13.00 |        $13.00
+
+select '+(money,money)', '$5.00'::money + '$2.00'::money, cash_pl('$5.00'::money, '$2.00'::money);
+ +(money,money) |    $7.00 |   $7.00
+
+select '-(money,money)', '$5.00'::money - '$2.00'::money, cash_mi('$5.00'::money, '$2.00'::money);
+ -(money,money) |    $3.00 |   $3.00
+
+select '/(money,money)', '$5.00'::money / '$2.00'::money, cash_div_cash('$5.00'::money, '$2.00'::money);
+ /(money,money) |      2.5 |           2.5
+
+select '<(money,money)', '$5.00'::money < '$2.00'::money, cash_lt('$5.00'::money, '$2.00'::money);
+ <(money,money) | f        | f
+
+select '<=(money,money)', '$5.00'::money <= '$2.00'::money, cash_le('$5.00'::money, '$2.00'::money);
+ <=(money,money) | f        | f
+
+select '<>(money,money)', '$5.00'::money <> '$2.00'::money, cash_ne('$5.00'::money, '$2.00'::money);
+ <>(money,money) | t        | t
+
+select '=(money,money)', '$5.00'::money = '$2.00'::money, cash_eq('$5.00'::money, '$2.00'::money);
+ =(money,money) | f        | f
+
+select '>(money,money)', '$5.00'::money > '$2.00'::money, cash_gt('$5.00'::money, '$2.00'::money);
+ >(money,money) | t        | t
+
+select '>=(money,money)', '$5.00'::money >= '$2.00'::money, cash_ge('$5.00'::money, '$2.00'::money);
+ >=(money,money) | t        | t
+
+select '&(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr & '08:00:2b:01:02:04'::macaddr, macaddr_and('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ &(macaddr,macaddr) | 08:00:2b:01:02:00 | 08:00:2b:01:02:00
+
+select '<(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr < '08:00:2b:01:02:04'::macaddr, macaddr_lt('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ <(macaddr,macaddr) | t        | t
+
+select '<=(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr <= '08:00:2b:01:02:04'::macaddr, macaddr_le('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ <=(macaddr,macaddr) | t        | t
+
+select '<>(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr <> '08:00:2b:01:02:04'::macaddr, macaddr_ne('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ <>(macaddr,macaddr) | t        | t
+
+select '=(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr = '08:00:2b:01:02:04'::macaddr, macaddr_eq('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ =(macaddr,macaddr) | f        | f
+
+select '>(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr > '08:00:2b:01:02:04'::macaddr, macaddr_gt('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ >(macaddr,macaddr) | f        | f
+
+select '>=(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr >= '08:00:2b:01:02:04'::macaddr, macaddr_ge('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ >=(macaddr,macaddr) | f        | f
+
+select '|(macaddr,macaddr)', '08:00:2b:01:02:03'::macaddr | '08:00:2b:01:02:04'::macaddr, macaddr_or('08:00:2b:01:02:03'::macaddr, '08:00:2b:01:02:04'::macaddr);
+ |(macaddr,macaddr) | 08:00:2b:01:02:07 | 08:00:2b:01:02:07
+
+select '~(NONE,macaddr)',  ~ '08:00:2b:01:02:04'::macaddr, macaddr_not('08:00:2b:01:02:04'::macaddr);
+ ~(NONE,macaddr) | f7:ff:d4:fe:fd:fb | f7:ff:d4:fe:fd:fb
+
+select '+(bigint,inet)', '9'::bigint + '1.2.3.0/16'::inet, int8pl_inet('9'::bigint, '1.2.3.0/16'::inet);
+ +(bigint,inet) | 1.2.3.9/16 | 1.2.3.9/16
+
+select '&(inet,inet)', '1.2.3.4/24'::inet & '1.2.3.0/16'::inet, inetand('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ &(inet,inet) | 1.2.3.0/24 | 1.2.3.0/24
+
+select '&&(inet,inet)', '1.2.3.4/24'::inet && '1.2.3.0/16'::inet, network_overlap('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ &&(inet,inet) | t        | t
+
+select '-(inet,inet)', '1.2.3.4/24'::inet - '1.2.3.0/16'::inet, inetmi('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ -(inet,inet) |        4 |      4
+
+select '<(inet,inet)', '1.2.3.4/24'::inet < '1.2.3.0/16'::inet, network_lt('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ <(inet,inet) | f        | f
+
+select '<<(inet,inet)', '1.2.3.4/24'::inet << '1.2.3.0/16'::inet, network_sub('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ <<(inet,inet) | t        | t
+
+select '<<=(inet,inet)', '1.2.3.4/24'::inet <<= '1.2.3.0/16'::inet, network_subeq('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ <<=(inet,inet) | t        | t
+
+select '<=(inet,inet)', '1.2.3.4/24'::inet <= '1.2.3.0/16'::inet, network_le('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ <=(inet,inet) | f        | f
+
+select '<>(inet,inet)', '1.2.3.4/24'::inet <> '1.2.3.0/16'::inet, network_ne('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ <>(inet,inet) | t        | t
+
+select '=(inet,inet)', '1.2.3.4/24'::inet = '1.2.3.0/16'::inet, network_eq('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ =(inet,inet) | f        | f
+
+select '>(inet,inet)', '1.2.3.4/24'::inet > '1.2.3.0/16'::inet, network_gt('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ >(inet,inet) | t        | t
+
+select '>=(inet,inet)', '1.2.3.4/24'::inet >= '1.2.3.0/16'::inet, network_ge('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ >=(inet,inet) | t        | t
+
+select '>>(inet,inet)', '1.2.3.4/24'::inet >> '1.2.3.0/16'::inet, network_sup('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ >>(inet,inet) | f        | f
+
+select '>>=(inet,inet)', '1.2.3.4/24'::inet >>= '1.2.3.0/16'::inet, network_supeq('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ >>=(inet,inet) | f        | f
+
+select '|(inet,inet)', '1.2.3.4/24'::inet | '1.2.3.0/16'::inet, inetor('1.2.3.4/24'::inet, '1.2.3.0/16'::inet);
+ |(inet,inet) | 1.2.3.4/24 | 1.2.3.4/24
+
+select '~(NONE,inet)',  ~ '1.2.3.0/16'::inet, inetnot('1.2.3.0/16'::inet);
+ ~(NONE,inet) | 254.253.252.255/16 | 254.253.252.255/16
+
+select '#-(jsonb,text[])', '{"a": 1, "b": [1, 2]}'::jsonb #- '{b}'::text[], jsonb_delete_path('{"a": 1, "b": [1, 2]}'::jsonb, '{b}'::text[]);
+ #-(jsonb,text[]) | {"a": 1} | {"a": 1}
+
+select '?&(jsonb,text[])', '{"a": 1, "b": [1, 2]}'::jsonb ?& '{b}'::text[], jsonb_exists_all('{"a": 1, "b": [1, 2]}'::jsonb, '{b}'::text[]);
+ ?&(jsonb,text[]) | t        | t
+
+select '?|(jsonb,text[])', '{"a": 1, "b": [1, 2]}'::jsonb ?| '{b}'::text[], jsonb_exists_any('{"a": 1, "b": [1, 2]}'::jsonb, '{b}'::text[]);
+ ?|(jsonb,text[]) | t        | t
+
+select '<(character,character)', 'a'::character < 'b'::character, bpcharlt('a'::character, 'b'::character);
+ <(character,character) | t        | t
+
+select '<(character,character)', 'ab '::character < 'abc'::character, bpcharlt('ab '::character, 'abc'::character);
+ <(character,character) | f        | f
+
+select '<(character,character)', 'a'::character < 'abc'::character, bpcharlt('a'::character, 'abc'::character);
+ <(character,character) | f        | f
+
+select '<(character,character)', 'ab '::character < 'b'::character, bpcharlt('ab '::character, 'b'::character);
+ <(character,character) | t        | t
+
+select '<=(character,character)', 'a'::character <= 'b'::character, bpcharle('a'::character, 'b'::character);
+ <=(character,character) | t        | t
+
+select '<=(character,character)', 'a'::character <= 'abc'::character, bpcharle('a'::character, 'abc'::character);
+ <=(character,character) | t        | t
+
+select '<=(character,character)', 'ab '::character <= 'abc'::character, bpcharle('ab '::character, 'abc'::character);
+ <=(character,character) | t        | t
+
+select '<=(character,character)', 'ab '::character <= 'b'::character, bpcharle('ab '::character, 'b'::character);
+ <=(character,character) | t        | t
+
+select '<>(character,character)', 'a'::character <> 'b'::character, bpcharne('a'::character, 'b'::character);
+ <>(character,character) | t        | t
+
+select '<>(character,character)', 'ab '::character <> 'b'::character, bpcharne('ab '::character, 'b'::character);
+ <>(character,character) | t        | t
+
+select '<>(character,character)', 'a'::character <> 'abc'::character, bpcharne('a'::character, 'abc'::character);
+ <>(character,character) | f        | f
+
+select '<>(character,character)', 'ab '::character <> 'abc'::character, bpcharne('ab '::character, 'abc'::character);
+ <>(character,character) | f        | f
+
+select '=(character,character)', 'ab '::character = 'abc'::character, bpchareq('ab '::character, 'abc'::character);
+ =(character,character) | t        | t
+
+select '=(character,character)', 'ab '::character = 'b'::character, bpchareq('ab '::character, 'b'::character);
+ =(character,character) | f        | f
+
+select '=(character,character)', 'a'::character = 'b'::character, bpchareq('a'::character, 'b'::character);
+ =(character,character) | f        | f
+
+select '=(character,character)', 'a'::character = 'abc'::character, bpchareq('a'::character, 'abc'::character);
+ =(character,character) | t        | t
+
+select '>(character,character)', 'a'::character > 'abc'::character, bpchargt('a'::character, 'abc'::character);
+ >(character,character) | f        | f
+
+select '>(character,character)', 'ab '::character > 'b'::character, bpchargt('ab '::character, 'b'::character);
+ >(character,character) | f        | f
+
+select '>(character,character)', 'a'::character > 'b'::character, bpchargt('a'::character, 'b'::character);
+ >(character,character) | f        | f
+
+select '>(character,character)', 'ab '::character > 'abc'::character, bpchargt('ab '::character, 'abc'::character);
+ >(character,character) | f        | f
+
+select '>=(character,character)', 'ab '::character >= 'abc'::character, bpcharge('ab '::character, 'abc'::character);
+ >=(character,character) | t        | t
+
+select '>=(character,character)', 'ab '::character >= 'b'::character, bpcharge('ab '::character, 'b'::character);
+ >=(character,character) | f        | f
+
+select '>=(character,character)', 'a'::character >= 'abc'::character, bpcharge('a'::character, 'abc'::character);
+ >=(character,character) | t        | t
+
+select '>=(character,character)', 'a'::character >= 'b'::character, bpcharge('a'::character, 'b'::character);
+ >=(character,character) | f        | f
+
+select '~<=~(character,character)', 'ab '::character ~<=~ 'b'::character, bpchar_pattern_le('ab '::character, 'b'::character);
+ ~<=~(character,character) | t        | t
+
+select '~<=~(character,character)', 'a'::character ~<=~ 'b'::character, bpchar_pattern_le('a'::character, 'b'::character);
+ ~<=~(character,character) | t        | t
+
+select '~<=~(character,character)', 'ab '::character ~<=~ 'abc'::character, bpchar_pattern_le('ab '::character, 'abc'::character);
+ ~<=~(character,character) | t        | t
+
+select '~<=~(character,character)', 'a'::character ~<=~ 'abc'::character, bpchar_pattern_le('a'::character, 'abc'::character);
+ ~<=~(character,character) | t        | t
+
+select '~<~(character,character)', 'ab '::character ~<~ 'abc'::character, bpchar_pattern_lt('ab '::character, 'abc'::character);
+ ~<~(character,character) | f        | f
+
+select '~<~(character,character)', 'ab '::character ~<~ 'b'::character, bpchar_pattern_lt('ab '::character, 'b'::character);
+ ~<~(character,character) | t        | t
+
+select '~<~(character,character)', 'a'::character ~<~ 'abc'::character, bpchar_pattern_lt('a'::character, 'abc'::character);
+ ~<~(character,character) | f        | f
+
+select '~<~(character,character)', 'a'::character ~<~ 'b'::character, bpchar_pattern_lt('a'::character, 'b'::character);
+ ~<~(character,character) | t        | t
+
+select '~>=~(character,character)', 'a'::character ~>=~ 'abc'::character, bpchar_pattern_ge('a'::character, 'abc'::character);
+ ~>=~(character,character) | t        | t
+
+select '~>=~(character,character)', 'ab '::character ~>=~ 'b'::character, bpchar_pattern_ge('ab '::character, 'b'::character);
+ ~>=~(character,character) | f        | f
+
+select '~>=~(character,character)', 'a'::character ~>=~ 'b'::character, bpchar_pattern_ge('a'::character, 'b'::character);
+ ~>=~(character,character) | f        | f
+
+select '~>=~(character,character)', 'ab '::character ~>=~ 'abc'::character, bpchar_pattern_ge('ab '::character, 'abc'::character);
+ ~>=~(character,character) | t        | t
+
+select '~>~(character,character)', 'ab '::character ~>~ 'b'::character, bpchar_pattern_gt('ab '::character, 'b'::character);
+ ~>~(character,character) | f        | f
+
+select '~>~(character,character)', 'a'::character ~>~ 'abc'::character, bpchar_pattern_gt('a'::character, 'abc'::character);
+ ~>~(character,character) | f        | f
+
+select '~>~(character,character)', 'ab '::character ~>~ 'abc'::character, bpchar_pattern_gt('ab '::character, 'abc'::character);
+ ~>~(character,character) | f        | f
+
+select '~>~(character,character)', 'a'::character ~>~ 'b'::character, bpchar_pattern_gt('a'::character, 'b'::character);
+ ~>~(character,character) | f        | f
+
+select '+(integer,date)', '7'::integer + '2020-01-02'::date, integer_pl_date('7'::integer, '2020-01-02'::date);
+ +(integer,date) | 2020-01-09 | 2020-01-09
+
+select '-(date,date)', '2020-01-05'::date - '2020-01-02'::date, date_mi('2020-01-05'::date, '2020-01-02'::date);
+ -(date,date) |        3 |       3
+
+select '<(date,date)', '2020-01-05'::date < '2020-01-02'::date, date_lt('2020-01-05'::date, '2020-01-02'::date);
+ <(date,date) | f        | f
+
+select '<=(date,date)', '2020-01-05'::date <= '2020-01-02'::date, date_le('2020-01-05'::date, '2020-01-02'::date);
+ <=(date,date) | f        | f
+
+select '<>(date,date)', '2020-01-05'::date <> '2020-01-02'::date, date_ne('2020-01-05'::date, '2020-01-02'::date);
+ <>(date,date) | t        | t
+
+select '=(date,date)', '2020-01-05'::date = '2020-01-02'::date, date_eq('2020-01-05'::date, '2020-01-02'::date);
+ =(date,date) | f        | f
+
+select '>(date,date)', '2020-01-05'::date > '2020-01-02'::date, date_gt('2020-01-05'::date, '2020-01-02'::date);
+ >(date,date) | t        | t
+
+select '>=(date,date)', '2020-01-05'::date >= '2020-01-02'::date, date_ge('2020-01-05'::date, '2020-01-02'::date);
+ >=(date,date) | t        | t
+
+select '+(time without time zone,date)', '10:00'::time without time zone + '2020-01-02'::date, timedate_pl('10:00'::time without time zone, '2020-01-02'::date);
+ +(time without time zone,date) | 2020-01-02 10:00:00 | 2020-01-02 10:00:00
+
+select '<(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone < '2020-01-02'::date, timestamp_lt_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ <(timestamp without time zone,date) | f        | f
+
+select '<=(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone <= '2020-01-02'::date, timestamp_le_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ <=(timestamp without time zone,date) | f        | f
+
+select '<>(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone <> '2020-01-02'::date, timestamp_ne_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ <>(timestamp without time zone,date) | t        | t
+
+select '=(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone = '2020-01-02'::date, timestamp_eq_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ =(timestamp without time zone,date) | f        | f
+
+select '>(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone > '2020-01-02'::date, timestamp_gt_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ >(timestamp without time zone,date) | t        | t
+
+select '>=(timestamp without time zone,date)', '2020-01-05 10:00'::timestamp without time zone >= '2020-01-02'::date, timestamp_ge_date('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::date);
+ >=(timestamp without time zone,date) | t        | t
+
+select '<(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone < '2020-01-02'::date, timestamptz_lt_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ <(timestamp with time zone,date) | f        | f
+
+select '<=(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone <= '2020-01-02'::date, timestamptz_le_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ <=(timestamp with time zone,date) | f        | f
+
+select '<>(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone <> '2020-01-02'::date, timestamptz_ne_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ <>(timestamp with time zone,date) | t        | t
+
+select '=(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone = '2020-01-02'::date, timestamptz_eq_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ =(timestamp with time zone,date) | f        | f
+
+select '>(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone > '2020-01-02'::date, timestamptz_gt_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ >(timestamp with time zone,date) | t        | t
+
+select '>=(timestamp with time zone,date)', '2020-01-05 10:00+00'::timestamp with time zone >= '2020-01-02'::date, timestamptz_ge_date('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::date);
+ >=(timestamp with time zone,date) | t        | t
+
+select '+(interval,date)', '1 day 02:00'::interval + '2020-01-02'::date, interval_pl_date('1 day 02:00'::interval, '2020-01-02'::date);
+ +(interval,date) | 2020-01-03 02:00:00 | 2020-01-03 02:00:00
+
+select '+(time with time zone,date)', '10:00+01'::time with time zone + '2020-01-02'::date, timetzdate_pl('10:00+01'::time with time zone, '2020-01-02'::date);
+ +(time with time zone,date) | 2020-01-02 09:00:00+00 | 2020-01-02 09:00:00+00
+
+select '+(date,time without time zone)', '2020-01-05'::date + '09:00'::time without time zone, datetime_pl('2020-01-05'::date, '09:00'::time without time zone);
+ +(date,time without time zone) | 2020-01-05 09:00:00 | 2020-01-05 09:00:00
+
+select '-(time without time zone,time without time zone)', '10:00'::time without time zone - '09:00'::time without time zone, time_mi_time('10:00'::time without time zone, '09:00'::time without time zone);
+ -(time without time zone,time without time zone) | 01:00:00 | 01:00:00
+
+select '<(time without time zone,time without time zone)', '10:00'::time without time zone < '09:00'::time without time zone, time_lt('10:00'::time without time zone, '09:00'::time without time zone);
+ <(time without time zone,time without time zone) | f        | f
+
+select '<=(time without time zone,time without time zone)', '10:00'::time without time zone <= '09:00'::time without time zone, time_le('10:00'::time without time zone, '09:00'::time without time zone);
+ <=(time without time zone,time without time zone) | f        | f
+
+select '<>(time without time zone,time without time zone)', '10:00'::time without time zone <> '09:00'::time without time zone, time_ne('10:00'::time without time zone, '09:00'::time without time zone);
+ <>(time without time zone,time without time zone) | t        | t
+
+select '=(time without time zone,time without time zone)', '10:00'::time without time zone = '09:00'::time without time zone, time_eq('10:00'::time without time zone, '09:00'::time without time zone);
+ =(time without time zone,time without time zone) | f        | f
+
+select '>(time without time zone,time without time zone)', '10:00'::time without time zone > '09:00'::time without time zone, time_gt('10:00'::time without time zone, '09:00'::time without time zone);
+ >(time without time zone,time without time zone) | t        | t
+
+select '>=(time without time zone,time without time zone)', '10:00'::time without time zone >= '09:00'::time without time zone, time_ge('10:00'::time without time zone, '09:00'::time without time zone);
+ >=(time without time zone,time without time zone) | t        | t
+
+select '+(interval,time without time zone)', '1 day 02:00'::interval + '09:00'::time without time zone, interval_pl_time('1 day 02:00'::interval, '09:00'::time without time zone);
+ +(interval,time without time zone) | 11:00:00 | 11:00:00
+
+select '<(date,timestamp without time zone)', '2020-01-05'::date < '2020-01-02'::timestamp without time zone, date_lt_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ <(date,timestamp without time zone) | f        | f
+
+select '<=(date,timestamp without time zone)', '2020-01-05'::date <= '2020-01-02'::timestamp without time zone, date_le_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ <=(date,timestamp without time zone) | f        | f
+
+select '<>(date,timestamp without time zone)', '2020-01-05'::date <> '2020-01-02'::timestamp without time zone, date_ne_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ <>(date,timestamp without time zone) | t        | t
+
+select '=(date,timestamp without time zone)', '2020-01-05'::date = '2020-01-02'::timestamp without time zone, date_eq_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ =(date,timestamp without time zone) | f        | f
+
+select '>(date,timestamp without time zone)', '2020-01-05'::date > '2020-01-02'::timestamp without time zone, date_gt_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ >(date,timestamp without time zone) | t        | t
+
+select '>=(date,timestamp without time zone)', '2020-01-05'::date >= '2020-01-02'::timestamp without time zone, date_ge_timestamp('2020-01-05'::date, '2020-01-02'::timestamp without time zone);
+ >=(date,timestamp without time zone) | t        | t
+
+select '-(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone - '2020-01-02'::timestamp without time zone, timestamp_mi('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ -(timestamp without time zone,timestamp without time zone) | 3 days 10:00:00 | 3 days 10:00:00
+
+select '<(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone < '2020-01-02'::timestamp without time zone, timestamp_lt('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ <(timestamp without time zone,timestamp without time zone) | f        | f
+
+select '<=(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone <= '2020-01-02'::timestamp without time zone, timestamp_le('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ <=(timestamp without time zone,timestamp without time zone) | f        | f
+
+select '<>(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone <> '2020-01-02'::timestamp without time zone, timestamp_ne('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ <>(timestamp without time zone,timestamp without time zone) | t        | t
+
+select '=(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone = '2020-01-02'::timestamp without time zone, timestamp_eq('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ =(timestamp without time zone,timestamp without time zone) | f        | f
+
+select '>(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone > '2020-01-02'::timestamp without time zone, timestamp_gt('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ >(timestamp without time zone,timestamp without time zone) | t        | t
+
+select '>=(timestamp without time zone,timestamp without time zone)', '2020-01-05 10:00'::timestamp without time zone >= '2020-01-02'::timestamp without time zone, timestamp_ge('2020-01-05 10:00'::timestamp without time zone, '2020-01-02'::timestamp without time zone);
+ >=(timestamp without time zone,timestamp without time zone) | t        | t
+
+select '<(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone < '2020-01-02'::timestamp without time zone, timestamptz_lt_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ <(timestamp with time zone,timestamp without time zone) | f        | f
+
+select '<=(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone <= '2020-01-02'::timestamp without time zone, timestamptz_le_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ <=(timestamp with time zone,timestamp without time zone) | f        | f
+
+select '<>(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone <> '2020-01-02'::timestamp without time zone, timestamptz_ne_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ <>(timestamp with time zone,timestamp without time zone) | t        | t
+
+select '=(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone = '2020-01-02'::timestamp without time zone, timestamptz_eq_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ =(timestamp with time zone,timestamp without time zone) | f        | f
+
+select '>(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone > '2020-01-02'::timestamp without time zone, timestamptz_gt_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ >(timestamp with time zone,timestamp without time zone) | t        | t
+
+select '>=(timestamp with time zone,timestamp without time zone)', '2020-01-05 10:00+00'::timestamp with time zone >= '2020-01-02'::timestamp without time zone, timestamptz_ge_timestamp('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02'::timestamp without time zone);
+ >=(timestamp with time zone,timestamp without time zone) | t        | t
+
+select '+(interval,timestamp without time zone)', '1 day 02:00'::interval + '2020-01-02'::timestamp without time zone, interval_pl_timestamp('1 day 02:00'::interval, '2020-01-02'::timestamp without time zone);
+ +(interval,timestamp without time zone) | 2020-01-03 02:00:00 | 2020-01-03 02:00:00
+
+select '<(date,timestamp with time zone)', '2020-01-05'::date < '2020-01-02 00:00+00'::timestamp with time zone, date_lt_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ <(date,timestamp with time zone) | f        | f
+
+select '<=(date,timestamp with time zone)', '2020-01-05'::date <= '2020-01-02 00:00+00'::timestamp with time zone, date_le_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ <=(date,timestamp with time zone) | f        | f
+
+select '<>(date,timestamp with time zone)', '2020-01-05'::date <> '2020-01-02 00:00+00'::timestamp with time zone, date_ne_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ <>(date,timestamp with time zone) | t        | t
+
+select '=(date,timestamp with time zone)', '2020-01-05'::date = '2020-01-02 00:00+00'::timestamp with time zone, date_eq_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ =(date,timestamp with time zone) | f        | f
+
+select '>(date,timestamp with time zone)', '2020-01-05'::date > '2020-01-02 00:00+00'::timestamp with time zone, date_gt_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ >(date,timestamp with time zone) | t        | t
+
+select '>=(date,timestamp with time zone)', '2020-01-05'::date >= '2020-01-02 00:00+00'::timestamp with time zone, date_ge_timestamptz('2020-01-05'::date, '2020-01-02 00:00+00'::timestamp with time zone);
+ >=(date,timestamp with time zone) | t        | t
+
+select '<(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone < '2020-01-02 00:00+00'::timestamp with time zone, timestamp_lt_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <(timestamp without time zone,timestamp with time zone) | f        | f
+
+select '<=(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone <= '2020-01-02 00:00+00'::timestamp with time zone, timestamp_le_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <=(timestamp without time zone,timestamp with time zone) | f        | f
+
+select '<>(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone <> '2020-01-02 00:00+00'::timestamp with time zone, timestamp_ne_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <>(timestamp without time zone,timestamp with time zone) | t        | t
+
+select '=(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone = '2020-01-02 00:00+00'::timestamp with time zone, timestamp_eq_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ =(timestamp without time zone,timestamp with time zone) | f        | f
+
+select '>(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone > '2020-01-02 00:00+00'::timestamp with time zone, timestamp_gt_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ >(timestamp without time zone,timestamp with time zone) | t        | t
+
+select '>=(timestamp without time zone,timestamp with time zone)', '2020-01-05 10:00'::timestamp without time zone >= '2020-01-02 00:00+00'::timestamp with time zone, timestamp_ge_timestamptz('2020-01-05 10:00'::timestamp without time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ >=(timestamp without time zone,timestamp with time zone) | t        | t
+
+select '-(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone - '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_mi('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ -(timestamp with time zone,timestamp with time zone) | 3 days 10:00:00 | 3 days 10:00:00
+
+select '<(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone < '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_lt('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <(timestamp with time zone,timestamp with time zone) | f        | f
+
+select '<=(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone <= '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_le('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <=(timestamp with time zone,timestamp with time zone) | f        | f
+
+select '<>(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone <> '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_ne('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ <>(timestamp with time zone,timestamp with time zone) | t        | t
+
+select '=(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone = '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_eq('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ =(timestamp with time zone,timestamp with time zone) | f        | f
+
+select '>(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone > '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_gt('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ >(timestamp with time zone,timestamp with time zone) | t        | t
+
+select '>=(timestamp with time zone,timestamp with time zone)', '2020-01-05 10:00+00'::timestamp with time zone >= '2020-01-02 00:00+00'::timestamp with time zone, timestamptz_ge('2020-01-05 10:00+00'::timestamp with time zone, '2020-01-02 00:00+00'::timestamp with time zone);
+ >=(timestamp with time zone,timestamp with time zone) | t        | t
+
+select '+(interval,timestamp with time zone)', '1 day 02:00'::interval + '2020-01-02 00:00+00'::timestamp with time zone, interval_pl_timestamptz('1 day 02:00'::interval, '2020-01-02 00:00+00'::timestamp with time zone);
+ +(interval,timestamp with time zone) | 2020-01-03 02:00:00+00 | 2020-01-03 02:00:00+00
+
+select '*(double precision,interval)', '6.5'::double precision * '3 hours'::interval, mul_d_interval('6.5'::double precision, '3 hours'::interval);
+ *(double precision,interval) | 19:30:00 | 19:30:00
+
+select '+(date,interval)', '2020-01-05'::date + '3 hours'::interval, date_pl_interval('2020-01-05'::date, '3 hours'::interval);
+ +(date,interval) | 2020-01-05 03:00:00 | 2020-01-05 03:00:00
+
+select '-(date,interval)', '2020-01-05'::date - '3 hours'::interval, date_mi_interval('2020-01-05'::date, '3 hours'::interval);
+ -(date,interval) | 2020-01-04 21:00:00 | 2020-01-04 21:00:00
+
+select '+(time without time zone,interval)', '10:00'::time without time zone + '3 hours'::interval, time_pl_interval('10:00'::time without time zone, '3 hours'::interval);
+ +(time without time zone,interval) | 13:00:00 | 13:00:00
+
+select '-(time without time zone,interval)', '10:00'::time without time zone - '3 hours'::interval, time_mi_interval('10:00'::time without time zone, '3 hours'::interval);
+ -(time without time zone,interval) | 07:00:00 | 07:00:00
+
+select '+(timestamp without time zone,interval)', '2020-01-05 10:00'::timestamp without time zone + '3 hours'::interval, timestamp_pl_interval('2020-01-05 10:00'::timestamp without time zone, '3 hours'::interval);
+ +(timestamp without time zone,interval) | 2020-01-05 13:00:00 | 2020-01-05 13:00:00
+
+select '-(timestamp without time zone,interval)', '2020-01-05 10:00'::timestamp without time zone - '3 hours'::interval, timestamp_mi_interval('2020-01-05 10:00'::timestamp without time zone, '3 hours'::interval);
+ -(timestamp without time zone,interval) | 2020-01-05 07:00:00 | 2020-01-05 07:00:00
+
+select '+(timestamp with time zone,interval)', '2020-01-05 10:00+00'::timestamp with time zone + '3 hours'::interval, timestamptz_pl_interval('2020-01-05 10:00+00'::timestamp with time zone, '3 hours'::interval);
+ +(timestamp with time zone,interval) | 2020-01-05 13:00:00+00 | 2020-01-05 13:00:00+00
+
+select '-(timestamp with time zone,interval)', '2020-01-05 10:00+00'::timestamp with time zone - '3 hours'::interval, timestamptz_mi_interval('2020-01-05 10:00+00'::timestamp with time zone, '3 hours'::interval);
+ -(timestamp with time zone,interval) | 2020-01-05 07:00:00+00 | 2020-01-05 07:00:00+00
+
+select '+(interval,interval)', '1 day 02:00'::interval + '3 hours'::interval, interval_pl('1 day 02:00'::interval, '3 hours'::interval);
+ +(interval,interval) | 1 day 05:00:00 | 1 day 05:00:00
+
+select '-(interval,interval)', '1 day 02:00'::interval - '3 hours'::interval, interval_mi('1 day 02:00'::interval, '3 hours'::interval);
+ -(interval,interval) | 1 day -01:00:00 | 1 day -01:00:00
+
+select '<(interval,interval)', '1 day 02:00'::interval < '3 hours'::interval, interval_lt('1 day 02:00'::interval, '3 hours'::interval);
+ <(interval,interval) | f        | f
+
+select '<=(interval,interval)', '1 day 02:00'::interval <= '3 hours'::interval, interval_le('1 day 02:00'::interval, '3 hours'::interval);
+ <=(interval,interval) | f        | f
+
+select '<>(interval,interval)', '1 day 02:00'::interval <> '3 hours'::interval, interval_ne('1 day 02:00'::interval, '3 hours'::interval);
+ <>(interval,interval) | t        | t
+
+select '=(interval,interval)', '1 day 02:00'::interval = '3 hours'::interval, interval_eq('1 day 02:00'::interval, '3 hours'::interval);
+ =(interval,interval) | f        | f
+
+select '>(interval,interval)', '1 day 02:00'::interval > '3 hours'::interval, interval_gt('1 day 02:00'::interval, '3 hours'::interval);
+ >(interval,interval) | t        | t
+
+select '>=(interval,interval)', '1 day 02:00'::interval >= '3 hours'::interval, interval_ge('1 day 02:00'::interval, '3 hours'::interval);
+ >=(interval,interval) | t        | t
+
+select '+(time with time zone,interval)', '10:00+01'::time with time zone + '3 hours'::interval, timetz_pl_interval('10:00+01'::time with time zone, '3 hours'::interval);
+ +(time with time zone,interval) | 13:00:00+01 | 13:00:00+01
+
+select '-(time with time zone,interval)', '10:00+01'::time with time zone - '3 hours'::interval, timetz_mi_interval('10:00+01'::time with time zone, '3 hours'::interval);
+ -(time with time zone,interval) | 07:00:00+01 | 07:00:00+01
+
+select '-(NONE,interval)',  - '3 hours'::interval, interval_um('3 hours'::interval);
+ -(NONE,interval) | -03:00:00 | -03:00:00
+
+select '+(date,time with time zone)', '2020-01-05'::date + '09:00+02'::time with time zone, datetimetz_pl('2020-01-05'::date, '09:00+02'::time with time zone);
+ +(date,time with time zone) | 2020-01-05 07:00:00+00 | 2020-01-05 07:00:00+00
+
+select '+(interval,time with time zone)', '1 day 02:00'::interval + '09:00+02'::time with time zone, interval_pl_timetz('1 day 02:00'::interval, '09:00+02'::time with time zone);
+ +(interval,time with time zone) | 11:00:00+02 | 11:00:00+02
+
+select '<(time with time zone,time with time zone)', '10:00+01'::time with time zone < '09:00+02'::time with time zone, timetz_lt('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ <(time with time zone,time with time zone) | f        | f
+
+select '<=(time with time zone,time with time zone)', '10:00+01'::time with time zone <= '09:00+02'::time with time zone, timetz_le('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ <=(time with time zone,time with time zone) | f        | f
+
+select '<>(time with time zone,time with time zone)', '10:00+01'::time with time zone <> '09:00+02'::time with time zone, timetz_ne('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ <>(time with time zone,time with time zone) | t        | t
+
+select '=(time with time zone,time with time zone)', '10:00+01'::time with time zone = '09:00+02'::time with time zone, timetz_eq('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ =(time with time zone,time with time zone) | f        | f
+
+select '>(time with time zone,time with time zone)', '10:00+01'::time with time zone > '09:00+02'::time with time zone, timetz_gt('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ >(time with time zone,time with time zone) | t        | t
+
+select '>=(time with time zone,time with time zone)', '10:00+01'::time with time zone >= '09:00+02'::time with time zone, timetz_ge('10:00+01'::time with time zone, '09:00+02'::time with time zone);
+ >=(time with time zone,time with time zone) | t        | t
+
+select '#(bit,bit)', '101'::bit # '011'::bit, bitxor('101'::bit, '011'::bit);
+ #(bit,bit) | 1        | 1
+
+select '&(bit,bit)', '101'::bit & '011'::bit, bitand('101'::bit, '011'::bit);
+ &(bit,bit) | 0        | 0
+
+select '<(bit,bit)', '101'::bit < '011'::bit, bitlt('101'::bit, '011'::bit);
+ <(bit,bit) | f        | f
+
+select '<=(bit,bit)', '101'::bit <= '011'::bit, bitle('101'::bit, '011'::bit);
+ <=(bit,bit) | f        | f
+
+select '<>(bit,bit)', '101'::bit <> '011'::bit, bitne('101'::bit, '011'::bit);
+ <>(bit,bit) | t        | t
+
+select '=(bit,bit)', '101'::bit = '011'::bit, biteq('101'::bit, '011'::bit);
+ =(bit,bit) | f        | f
+
+select '>(bit,bit)', '101'::bit > '011'::bit, bitgt('101'::bit, '011'::bit);
+ >(bit,bit) | t        | t
+
+select '>=(bit,bit)', '101'::bit >= '011'::bit, bitge('101'::bit, '011'::bit);
+ >=(bit,bit) | t        | t
+
+select '|(bit,bit)', '101'::bit | '011'::bit, bitor('101'::bit, '011'::bit);
+ |(bit,bit) | 1        | 1
+
+select '~(NONE,bit)',  ~ '011'::bit, bitnot('011'::bit);
+ ~(NONE,bit) | 1        | 1
+
+select '<(bit varying,bit varying)', '1010'::bit varying < '0110'::bit varying, varbitlt('1010'::bit varying, '0110'::bit varying);
+ <(bit varying,bit varying) | f        | f
+
+select '<=(bit varying,bit varying)', '1010'::bit varying <= '0110'::bit varying, varbitle('1010'::bit varying, '0110'::bit varying);
+ <=(bit varying,bit varying) | f        | f
+
+select '<>(bit varying,bit varying)', '1010'::bit varying <> '0110'::bit varying, varbitne('1010'::bit varying, '0110'::bit varying);
+ <>(bit varying,bit varying) | t        | t
+
+select '=(bit varying,bit varying)', '1010'::bit varying = '0110'::bit varying, varbiteq('1010'::bit varying, '0110'::bit varying);
+ =(bit varying,bit varying) | f        | f
+
+select '>(bit varying,bit varying)', '1010'::bit varying > '0110'::bit varying, varbitgt('1010'::bit varying, '0110'::bit varying);
+ >(bit varying,bit varying) | t        | t
+
+select '>=(bit varying,bit varying)', '1010'::bit varying >= '0110'::bit varying, varbitge('1010'::bit varying, '0110'::bit varying);
+ >=(bit varying,bit varying) | t        | t
+
+select '||(bit varying,bit varying)', '1010'::bit varying || '0110'::bit varying, bitcat('1010'::bit varying, '0110'::bit varying);
+ ||(bit varying,bit varying) | 10100110 | 10100110
+
+select '%(numeric,numeric)', '7.5'::numeric % '2.5'::numeric, numeric_mod('7.5'::numeric, '2.5'::numeric);
+ %(numeric,numeric) |      0.0 |         0.0
+
+select '*(numeric,numeric)', '7.5'::numeric * '2.5'::numeric, numeric_mul('7.5'::numeric, '2.5'::numeric);
+ *(numeric,numeric) |    18.75 |       18.75
+
+select '+(numeric,numeric)', '7.5'::numeric + '2.5'::numeric, numeric_add('7.5'::numeric, '2.5'::numeric);
+ +(numeric,numeric) |     10.0 |        10.0
+
+select '-(numeric,numeric)', '7.5'::numeric - '2.5'::numeric, numeric_sub('7.5'::numeric, '2.5'::numeric);
+ -(numeric,numeric) |      5.0 |         5.0
+
+select '/(numeric,numeric)', '7.5'::numeric / '2.5'::numeric, numeric_div('7.5'::numeric, '2.5'::numeric);
+ /(numeric,numeric) | 3.0000000000000000 | 3.0000000000000000
+
+select '<(numeric,numeric)', '7.5'::numeric < '2.5'::numeric, numeric_lt('7.5'::numeric, '2.5'::numeric);
+ <(numeric,numeric) | f        | f
+
+select '<=(numeric,numeric)', '7.5'::numeric <= '2.5'::numeric, numeric_le('7.5'::numeric, '2.5'::numeric);
+ <=(numeric,numeric) | f        | f
+
+select '<>(numeric,numeric)', '7.5'::numeric <> '2.5'::numeric, numeric_ne('7.5'::numeric, '2.5'::numeric);
+ <>(numeric,numeric) | t        | t
+
+select '=(numeric,numeric)', '7.5'::numeric = '2.5'::numeric, numeric_eq('7.5'::numeric, '2.5'::numeric);
+ =(numeric,numeric) | f        | f
+
+select '>(numeric,numeric)', '7.5'::numeric > '2.5'::numeric, numeric_gt('7.5'::numeric, '2.5'::numeric);
+ >(numeric,numeric) | t        | t
+
+select '>=(numeric,numeric)', '7.5'::numeric >= '2.5'::numeric, numeric_ge('7.5'::numeric, '2.5'::numeric);
+ >=(numeric,numeric) | t        | t
+
+select '^(numeric,numeric)', '7.5'::numeric ^ '2.5'::numeric, numeric_power('7.5'::numeric, '2.5'::numeric);
+ ^(numeric,numeric) | 154.04696929832797 | 154.04696929832797
+
+select '+(pg_lsn,numeric)', '0/10'::pg_lsn + '2.5'::numeric, pg_lsn_pli('0/10'::pg_lsn, '2.5'::numeric);
+ +(pg_lsn,numeric) | 0/13     | 0/13
+
+select '-(pg_lsn,numeric)', '0/10'::pg_lsn - '2.5'::numeric, pg_lsn_mii('0/10'::pg_lsn, '2.5'::numeric);
+ -(pg_lsn,numeric) | 0/E      | 0/E
+
+select '+(NONE,numeric)',  + '2.5'::numeric, numeric_uplus('2.5'::numeric);
+ +(NONE,numeric) |      2.5 |           2.5
+
+select '-(NONE,numeric)',  - '2.5'::numeric, numeric_uminus('2.5'::numeric);
+ -(NONE,numeric) |     -2.5 |           -2.5
+
+select '@(NONE,numeric)',  @ '2.5'::numeric, numeric_abs('2.5'::numeric);
+ @(NONE,numeric) |      2.5 |         2.5
+
+select '<(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid < '00000000-0000-0000-0000-000000000002'::uuid, uuid_lt('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ <(uuid,uuid) | t        | t
+
+select '<=(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid <= '00000000-0000-0000-0000-000000000002'::uuid, uuid_le('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ <=(uuid,uuid) | t        | t
+
+select '<>(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid <> '00000000-0000-0000-0000-000000000002'::uuid, uuid_ne('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ <>(uuid,uuid) | t        | t
+
+select '=(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid = '00000000-0000-0000-0000-000000000002'::uuid, uuid_eq('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ =(uuid,uuid) | f        | f
+
+select '>(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid > '00000000-0000-0000-0000-000000000002'::uuid, uuid_gt('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ >(uuid,uuid) | f        | f
+
+select '>=(uuid,uuid)', '00000000-0000-0000-0000-000000000001'::uuid >= '00000000-0000-0000-0000-000000000002'::uuid, uuid_ge('00000000-0000-0000-0000-000000000001'::uuid, '00000000-0000-0000-0000-000000000002'::uuid);
+ >=(uuid,uuid) | f        | f
+
+select '+(numeric,pg_lsn)', '7.5'::numeric + '0/8'::pg_lsn, numeric_pl_pg_lsn('7.5'::numeric, '0/8'::pg_lsn);
+ +(numeric,pg_lsn) | 0/10     | 0/10
+
+select '-(pg_lsn,pg_lsn)', '0/10'::pg_lsn - '0/8'::pg_lsn, pg_lsn_mi('0/10'::pg_lsn, '0/8'::pg_lsn);
+ -(pg_lsn,pg_lsn) |        8 |         8
+
+select '<(pg_lsn,pg_lsn)', '0/10'::pg_lsn < '0/8'::pg_lsn, pg_lsn_lt('0/10'::pg_lsn, '0/8'::pg_lsn);
+ <(pg_lsn,pg_lsn) | f        | f
+
+select '<=(pg_lsn,pg_lsn)', '0/10'::pg_lsn <= '0/8'::pg_lsn, pg_lsn_le('0/10'::pg_lsn, '0/8'::pg_lsn);
+ <=(pg_lsn,pg_lsn) | f        | f
+
+select '<>(pg_lsn,pg_lsn)', '0/10'::pg_lsn <> '0/8'::pg_lsn, pg_lsn_ne('0/10'::pg_lsn, '0/8'::pg_lsn);
+ <>(pg_lsn,pg_lsn) | t        | t
+
+select '=(pg_lsn,pg_lsn)', '0/10'::pg_lsn = '0/8'::pg_lsn, pg_lsn_eq('0/10'::pg_lsn, '0/8'::pg_lsn);
+ =(pg_lsn,pg_lsn) | f        | f
+
+select '>(pg_lsn,pg_lsn)', '0/10'::pg_lsn > '0/8'::pg_lsn, pg_lsn_gt('0/10'::pg_lsn, '0/8'::pg_lsn);
+ >(pg_lsn,pg_lsn) | t        | t
+
+select '>=(pg_lsn,pg_lsn)', '0/10'::pg_lsn >= '0/8'::pg_lsn, pg_lsn_ge('0/10'::pg_lsn, '0/8'::pg_lsn);
+ >=(pg_lsn,pg_lsn) | t        | t
+
+select '<(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb < '{"a": 1}'::jsonb, jsonb_lt('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ <(jsonb,jsonb) | f        | f
+
+select '<=(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb <= '{"a": 1}'::jsonb, jsonb_le('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ <=(jsonb,jsonb) | f        | f
+
+select '<>(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb <> '{"a": 1}'::jsonb, jsonb_ne('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ <>(jsonb,jsonb) | t        | t
+
+select '<@(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb <@ '{"a": 1}'::jsonb, jsonb_contained('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ <@(jsonb,jsonb) | f        | f
+
+select '=(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb = '{"a": 1}'::jsonb, jsonb_eq('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ =(jsonb,jsonb) | f        | f
+
+select '>(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb > '{"a": 1}'::jsonb, jsonb_gt('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ >(jsonb,jsonb) | t        | t
+
+select '>=(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb >= '{"a": 1}'::jsonb, jsonb_ge('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ >=(jsonb,jsonb) | t        | t
+
+select '@>(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb @> '{"a": 1}'::jsonb, jsonb_contains('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ @>(jsonb,jsonb) | t        | t
+
+select '||(jsonb,jsonb)', '{"a": 1, "b": [1, 2]}'::jsonb || '{"a": 1}'::jsonb, jsonb_concat('{"a": 1, "b": [1, 2]}'::jsonb, '{"a": 1}'::jsonb);
+ ||(jsonb,jsonb) | {"a": 1, "b": [1, 2]} | {"a": 1, "b": [1, 2]}
+
+select '<(xid8,xid8)', '5'::xid8 < '6'::xid8, xid8lt('5'::xid8, '6'::xid8);
+ <(xid8,xid8) | t        | t
+
+select '<=(xid8,xid8)', '5'::xid8 <= '6'::xid8, xid8le('5'::xid8, '6'::xid8);
+ <=(xid8,xid8) | t        | t
+
+select '<>(xid8,xid8)', '5'::xid8 <> '6'::xid8, xid8ne('5'::xid8, '6'::xid8);
+ <>(xid8,xid8) | t        | t
+
+select '=(xid8,xid8)', '5'::xid8 = '6'::xid8, xid8eq('5'::xid8, '6'::xid8);
+ =(xid8,xid8) | f        | f
+
+select '>(xid8,xid8)', '5'::xid8 > '6'::xid8, xid8gt('5'::xid8, '6'::xid8);
+ >(xid8,xid8) | f        | f
+
+select '>=(xid8,xid8)', '5'::xid8 >= '6'::xid8, xid8ge('5'::xid8, '6'::xid8);
+ >=(xid8,xid8) | f        | f
+

@@ -1,0 +1,668 @@
+-- Text search dictionaries and configurations: the statements of tsearchcmds.c and the
+-- rows that initdb makes.
+\dF
+               List of text search configurations
+   Schema   |    Name    |              Description              
+------------+------------+---------------------------------------
+ pg_catalog | arabic     | configuration for arabic language
+ pg_catalog | armenian   | configuration for armenian language
+ pg_catalog | basque     | configuration for basque language
+ pg_catalog | catalan    | configuration for catalan language
+ pg_catalog | danish     | configuration for danish language
+ pg_catalog | dutch      | configuration for dutch language
+ pg_catalog | english    | configuration for english language
+ pg_catalog | estonian   | configuration for estonian language
+ pg_catalog | finnish    | configuration for finnish language
+ pg_catalog | french     | configuration for french language
+ pg_catalog | german     | configuration for german language
+ pg_catalog | greek      | configuration for greek language
+ pg_catalog | hindi      | configuration for hindi language
+ pg_catalog | hungarian  | configuration for hungarian language
+ pg_catalog | indonesian | configuration for indonesian language
+ pg_catalog | irish      | configuration for irish language
+ pg_catalog | italian    | configuration for italian language
+ pg_catalog | lithuanian | configuration for lithuanian language
+ pg_catalog | nepali     | configuration for nepali language
+ pg_catalog | norwegian  | configuration for norwegian language
+ pg_catalog | portuguese | configuration for portuguese language
+ pg_catalog | romanian   | configuration for romanian language
+ pg_catalog | russian    | configuration for russian language
+ pg_catalog | serbian    | configuration for serbian language
+ pg_catalog | simple     | simple configuration
+ pg_catalog | spanish    | configuration for spanish language
+ pg_catalog | swedish    | configuration for swedish language
+ pg_catalog | tamil      | configuration for tamil language
+ pg_catalog | turkish    | configuration for turkish language
+ pg_catalog | yiddish    | configuration for yiddish language
+(30 rows)
+
+\dFd
+                             List of text search dictionaries
+   Schema   |      Name       |                        Description                        
+------------+-----------------+-----------------------------------------------------------
+ pg_catalog | arabic_stem     | snowball stemmer for arabic language
+ pg_catalog | armenian_stem   | snowball stemmer for armenian language
+ pg_catalog | basque_stem     | snowball stemmer for basque language
+ pg_catalog | catalan_stem    | snowball stemmer for catalan language
+ pg_catalog | danish_stem     | snowball stemmer for danish language
+ pg_catalog | dutch_stem      | snowball stemmer for dutch language
+ pg_catalog | english_stem    | snowball stemmer for english language
+ pg_catalog | estonian_stem   | snowball stemmer for estonian language
+ pg_catalog | finnish_stem    | snowball stemmer for finnish language
+ pg_catalog | french_stem     | snowball stemmer for french language
+ pg_catalog | german_stem     | snowball stemmer for german language
+ pg_catalog | greek_stem      | snowball stemmer for greek language
+ pg_catalog | hindi_stem      | snowball stemmer for hindi language
+ pg_catalog | hungarian_stem  | snowball stemmer for hungarian language
+ pg_catalog | indonesian_stem | snowball stemmer for indonesian language
+ pg_catalog | irish_stem      | snowball stemmer for irish language
+ pg_catalog | italian_stem    | snowball stemmer for italian language
+ pg_catalog | lithuanian_stem | snowball stemmer for lithuanian language
+ pg_catalog | nepali_stem     | snowball stemmer for nepali language
+ pg_catalog | norwegian_stem  | snowball stemmer for norwegian language
+ pg_catalog | portuguese_stem | snowball stemmer for portuguese language
+ pg_catalog | romanian_stem   | snowball stemmer for romanian language
+ pg_catalog | russian_stem    | snowball stemmer for russian language
+ pg_catalog | serbian_stem    | snowball stemmer for serbian language
+ pg_catalog | simple          | simple dictionary: just lower case and check for stopword
+ pg_catalog | spanish_stem    | snowball stemmer for spanish language
+ pg_catalog | swedish_stem    | snowball stemmer for swedish language
+ pg_catalog | tamil_stem      | snowball stemmer for tamil language
+ pg_catalog | turkish_stem    | snowball stemmer for turkish language
+ pg_catalog | yiddish_stem    | snowball stemmer for yiddish language
+(30 rows)
+
+\dFp
+        List of text search parsers
+   Schema   |  Name   |     Description     
+------------+---------+---------------------
+ pg_catalog | default | default word parser
+(1 row)
+
+\dFt
+                           List of text search templates
+   Schema   |   Name    |                        Description                        
+------------+-----------+-----------------------------------------------------------
+ pg_catalog | ispell    | ispell dictionary
+ pg_catalog | simple    | simple dictionary: just lower case and check for stopword
+ pg_catalog | snowball  | snowball stemmer
+ pg_catalog | synonym   | synonym dictionary: replace word by its synonym
+ pg_catalog | thesaurus | thesaurus dictionary: phrase by phrase substitution
+(5 rows)
+
+\dF+ english
+Text search configuration "pg_catalog.english"
+Parser: "pg_catalog.default"
+      Token      | Dictionaries 
+-----------------+--------------
+ asciihword      | english_stem
+ asciiword       | english_stem
+ email           | simple
+ file            | simple
+ float           | simple
+ host            | simple
+ hword           | english_stem
+ hword_asciipart | english_stem
+ hword_numpart   | simple
+ hword_part      | english_stem
+ int             | simple
+ numhword        | simple
+ numword         | simple
+ sfloat          | simple
+ uint            | simple
+ url             | simple
+ url_path        | simple
+ version         | simple
+ word            | english_stem
+
+\dFp+
+    Text search parser "pg_catalog.default"
+     Method      |    Function    | Description 
+-----------------+----------------+-------------
+ Start parse     | prsd_start     | (internal)
+ Get next token  | prsd_nexttoken | (internal)
+ End parse       | prsd_end       | (internal)
+ Get headline    | prsd_headline  | (internal)
+ Get token types | prsd_lextype   | (internal)
+
+        Token types for parser "pg_catalog.default"
+   Token name    |               Description                
+-----------------+------------------------------------------
+ asciihword      | Hyphenated word, all ASCII
+ asciiword       | Word, all ASCII
+ blank           | Space symbols
+ email           | Email address
+ entity          | XML entity
+ file            | File or path name
+ float           | Decimal notation
+ host            | Host
+ hword           | Hyphenated word, all letters
+ hword_asciipart | Hyphenated word part, all ASCII
+ hword_numpart   | Hyphenated word part, letters and digits
+ hword_part      | Hyphenated word part, all letters
+ int             | Signed integer
+ numhword        | Hyphenated word, letters and digits
+ numword         | Word, letters and digits
+ protocol        | Protocol head
+ sfloat          | Scientific notation
+ tag             | XML tag
+ uint            | Unsigned integer
+ url             | URL
+ url_path        | URL path
+ version         | Version number
+ word            | Word, all letters
+(23 rows)
+
+\dFd+ simple
+                                          List of text search dictionaries
+   Schema   |  Name  |     Template      | Init options |                        Description                        
+------------+--------+-------------------+--------------+-----------------------------------------------------------
+ pg_catalog | simple | pg_catalog.simple |              | simple dictionary: just lower case and check for stopword
+(1 row)
+
+\dFt+ simple
+                                          List of text search templates
+   Schema   |  Name  |     Init     |     Lexize     |                        Description                        
+------------+--------+--------------+----------------+-----------------------------------------------------------
+ pg_catalog | simple | dsimple_init | dsimple_lexize | simple dictionary: just lower case and check for stopword
+(1 row)
+
+select count(*), sum(hashtext(x::text)::int8) from pg_ts_config x;
+ count |    sum     
+-------+------------
+    30 | -548838770
+(1 row)
+
+select count(*), sum(hashtext(x::text)::int8) from pg_ts_dict x;
+ count |    sum    
+-------+-----------
+    30 | 288280568
+(1 row)
+
+select count(*), sum(hashtext(x::text)::int8) from pg_ts_config_map x;
+ count |     sum      
+-------+--------------
+   570 | -56718247709
+(1 row)
+
+select count(*), sum(hashtext(x::text)::int8) from pg_ts_template x;
+ count |    sum     
+-------+------------
+     5 | 3139583956
+(1 row)
+
+select count(*), sum(hashtext(x::text)::int8) from pg_ts_parser x;
+ count |    sum    
+-------+-----------
+     1 | 973169905
+(1 row)
+
+create schema tsa; create schema tsb; set search_path = tsa, public;
+CREATE SCHEMA
+CREATE SCHEMA
+SET
+create text search dictionary d1 (template = simple);
+CREATE TEXT SEARCH DICTIONARY
+do $$ begin create text search dictionary d1 (template = simple); exception when unique_violation then raise notice '%', sqlerrm; end $$;
+NOTICE:  duplicate key value violates unique constraint "pg_ts_dict_dictname_index"
+DO
+create text search dictionary "D1" (template = pg_catalog.simple, accept = false);
+CREATE TEXT SEARCH DICTIONARY
+create text search dictionary d2 (template = nosuch);
+ERROR:  text search template "nosuch" does not exist
+create text search dictionary d2 (template = tsa.simple);
+ERROR:  text search template "tsa.simple" does not exist
+create text search dictionary d2 (accept = false);
+ERROR:  text search template is required
+create text search dictionary d2 (template = simple, foo = 1);
+ERROR:  unrecognized simple dictionary parameter: "foo"
+create text search dictionary nosuch.d2 (template = simple);
+ERROR:  schema "nosuch" does not exist
+alter text search dictionary d1 rename to "D1";
+ERROR:  text search dictionary "D1" already exists in schema "tsa"
+alter text search dictionary d1 rename to d3;
+ALTER TEXT SEARCH DICTIONARY
+create text search dictionary tsb.d3 (template = simple);
+CREATE TEXT SEARCH DICTIONARY
+alter text search dictionary d3 set schema tsb;
+ERROR:  text search dictionary "d3" already exists in schema "tsb"
+alter text search dictionary d3 set schema nosuch;
+ERROR:  schema "nosuch" does not exist
+alter text search dictionary d3 set schema tsa;
+ALTER TEXT SEARCH DICTIONARY
+alter text search dictionary d3 (accept = false);
+ALTER TEXT SEARCH DICTIONARY
+alter text search dictionary d3 (accept);
+ALTER TEXT SEARCH DICTIONARY
+alter text search dictionary d3 (foo = 3);
+ERROR:  unrecognized simple dictionary parameter: "foo"
+alter text search dictionary nosuch (accept);
+ERROR:  text search dictionary "nosuch" does not exist
+alter text search dictionary nosuch.x rename to y;
+ERROR:  schema "nosuch" does not exist
+drop text search dictionary simple;
+ERROR:  cannot drop text search dictionary simple because it is required by the database system
+drop text search configuration simple;
+ERROR:  cannot drop text search configuration simple because it is required by the database system
+drop text search configuration nosuch.x;
+ERROR:  schema "nosuch" does not exist
+drop text search configuration if exists nosuch.x;
+NOTICE:  schema "nosuch" does not exist, skipping
+DROP TEXT SEARCH CONFIGURATION
+create text search configuration c1 (copy = english);
+CREATE TEXT SEARCH CONFIGURATION
+do $$ begin create text search configuration c1 (copy = english); exception when unique_violation then raise notice '%', sqlerrm; end $$;
+NOTICE:  duplicate key value violates unique constraint "pg_ts_config_cfgname_index"
+DO
+create text search configuration c2 (parser = nosuch);
+ERROR:  text search parser "nosuch" does not exist
+create text search configuration c2 (parser = default, copy = simple);
+ERROR:  cannot specify both PARSER and COPY options
+create text search configuration c2 (parser = default, foo = simple);
+ERROR:  text search configuration parameter "foo" not recognized
+create text search configuration c2;
+ERROR:  syntax error at or near ";"
+LINE 1: create text search configuration c2;
+                                           ^
+create text search configuration c2 ();
+ERROR:  syntax error at or near ")"
+LINE 1: create text search configuration c2 ();
+                                             ^
+create text search configuration c2 (copy = nosuch);
+ERROR:  text search configuration "nosuch" does not exist
+create text search configuration c2 (copy = pg_catalog.simple);
+CREATE TEXT SEARCH CONFIGURATION
+create text search configuration "C2" (parser = pg_catalog."default");
+CREATE TEXT SEARCH CONFIGURATION
+alter text search configuration c1 rename to c2;
+ERROR:  text search configuration "c2" already exists in schema "tsa"
+alter text search configuration c1 rename to c3;
+ALTER TEXT SEARCH CONFIGURATION
+create text search configuration tsb.c3 (parser = "default");
+CREATE TEXT SEARCH CONFIGURATION
+alter text search configuration c3 set schema tsb;
+ERROR:  text search configuration "c3" already exists in schema "tsb"
+alter text search configuration c3 alter mapping for asciiword, word with d3, simple;
+ALTER TEXT SEARCH CONFIGURATION
+do $$ begin alter text search configuration c3 add mapping for asciiword with d3; exception when unique_violation then raise notice '%', sqlerrm; end $$;
+NOTICE:  duplicate key value violates unique constraint "pg_ts_config_map_index"
+DO
+alter text search configuration c3 add mapping for asciiword with nosuch;
+ERROR:  text search dictionary "nosuch" does not exist
+alter text search configuration c3 add mapping for nosuch with nosuch;
+ERROR:  token type "nosuch" does not exist
+alter text search configuration c3 drop mapping for asciiword, asciiword;
+ALTER TEXT SEARCH CONFIGURATION
+alter text search configuration c3 drop mapping for asciiword;
+ERROR:  mapping for token type "asciiword" does not exist
+alter text search configuration c3 drop mapping if exists for asciiword;
+NOTICE:  mapping for token type "asciiword" does not exist, skipping
+ALTER TEXT SEARCH CONFIGURATION
+alter text search configuration c3 alter mapping for word replace simple with english_stem;
+ALTER TEXT SEARCH CONFIGURATION
+alter text search configuration c3 alter mapping replace simple with tsa."D1";
+ALTER TEXT SEARCH CONFIGURATION
+alter text search configuration nosuch add mapping for word with d3;
+ERROR:  text search configuration "nosuch" does not exist
+select c.cfgname, n.nspname, t.alias, m.mapseqno, m.mapdict::regdictionary from pg_ts_config c join pg_namespace n on n.oid = cfgnamespace join pg_ts_config_map m on m.mapcfg = c.oid join ts_token_type('default') t on t.tokid = m.maptokentype where c.oid >= 16384 order by 1,2,m.maptokentype,4;
+ cfgname | nspname |      alias      | mapseqno |   mapdict    
+---------+---------+-----------------+----------+--------------
+ c2      | tsa     | asciiword       |        1 | simple
+ c2      | tsa     | word            |        1 | simple
+ c2      | tsa     | numword         |        1 | simple
+ c2      | tsa     | email           |        1 | simple
+ c2      | tsa     | url             |        1 | simple
+ c2      | tsa     | host            |        1 | simple
+ c2      | tsa     | sfloat          |        1 | simple
+ c2      | tsa     | version         |        1 | simple
+ c2      | tsa     | hword_numpart   |        1 | simple
+ c2      | tsa     | hword_part      |        1 | simple
+ c2      | tsa     | hword_asciipart |        1 | simple
+ c2      | tsa     | numhword        |        1 | simple
+ c2      | tsa     | asciihword      |        1 | simple
+ c2      | tsa     | hword           |        1 | simple
+ c2      | tsa     | url_path        |        1 | simple
+ c2      | tsa     | file            |        1 | simple
+ c2      | tsa     | float           |        1 | simple
+ c2      | tsa     | int             |        1 | simple
+ c2      | tsa     | uint            |        1 | simple
+ c3      | tsa     | word            |        1 | d3
+ c3      | tsa     | word            |        2 | english_stem
+ c3      | tsa     | numword         |        1 | "D1"
+ c3      | tsa     | email           |        1 | "D1"
+ c3      | tsa     | url             |        1 | "D1"
+ c3      | tsa     | host            |        1 | "D1"
+ c3      | tsa     | sfloat          |        1 | "D1"
+ c3      | tsa     | version         |        1 | "D1"
+ c3      | tsa     | hword_numpart   |        1 | "D1"
+ c3      | tsa     | hword_part      |        1 | english_stem
+ c3      | tsa     | hword_asciipart |        1 | english_stem
+ c3      | tsa     | numhword        |        1 | "D1"
+ c3      | tsa     | asciihword      |        1 | english_stem
+ c3      | tsa     | hword           |        1 | english_stem
+ c3      | tsa     | url_path        |        1 | "D1"
+ c3      | tsa     | file            |        1 | "D1"
+ c3      | tsa     | float           |        1 | "D1"
+ c3      | tsa     | int             |        1 | "D1"
+ c3      | tsa     | uint            |        1 | "D1"
+(38 rows)
+
+select dictname, nspname, dicttemplate, dictinitoption from pg_ts_dict join pg_namespace n on n.oid = dictnamespace where pg_ts_dict.oid >= 16384 order by 1,2;
+ dictname | nspname | dicttemplate |  dictinitoption  
+----------+---------+--------------+------------------
+ D1       | tsa     |         3727 | accept = 'false'
+ d3       | tsa     |         3727 | 
+ d3       | tsb     |         3727 | 
+(3 rows)
+
+drop text search dictionary d3;
+ERROR:  cannot drop text search dictionary d3 because other objects depend on it
+DETAIL:  text search configuration c3 depends on text search dictionary d3
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop text search dictionary d3 cascade;
+NOTICE:  drop cascades to text search configuration c3
+DROP TEXT SEARCH DICTIONARY
+drop text search configuration c3, "C2";
+ERROR:  text search configuration "c3" does not exist
+create role tsr;
+CREATE ROLE
+alter text search configuration c2 owner to tsr;
+ALTER TEXT SEARCH CONFIGURATION
+alter text search dictionary "D1" owner to tsr;
+ALTER TEXT SEARCH DICTIONARY
+alter text search dictionary "D1" owner to nosuch;
+ERROR:  role "nosuch" does not exist
+select cfgname, cfgowner::regrole from pg_ts_config where oid >= 16384 order by 1;
+ cfgname | cfgowner 
+---------+----------
+ C2      | postgres
+ c2      | tsr
+ c3      | postgres
+(3 rows)
+
+select dictname, dictowner::regrole from pg_ts_dict where oid >= 16384 order by 1;
+ dictname | dictowner 
+----------+-----------
+ D1       | tsr
+ d3       | postgres
+(2 rows)
+
+select count(*), sum(hashtext(x::text)) from pg_ts_config x where oid < 16384;
+ count |    sum     
+-------+------------
+    30 | -548838770
+(1 row)
+
+select count(*), sum(hashtext(x::text)) from pg_ts_dict x where oid < 16384;
+ count |    sum    
+-------+-----------
+    30 | 288280568
+(1 row)
+
+select count(*), sum(hashtext(x::text)) from pg_ts_config_map x where mapcfg < 16384;
+ count |     sum      
+-------+--------------
+   570 | -56718247709
+(1 row)
+
+select * from pg_ts_template; select * from pg_ts_parser;
+  oid  | tmplname  | tmplnamespace |    tmplinit    |    tmpllexize    
+-------+-----------+---------------+----------------+------------------
+  3727 | simple    |            11 | dsimple_init   | dsimple_lexize
+  3730 | synonym   |            11 | dsynonym_init  | dsynonym_lexize
+  3733 | ispell    |            11 | dispell_init   | dispell_lexize
+  3742 | thesaurus |            11 | thesaurus_init | thesaurus_lexize
+ 13214 | snowball  |            11 | dsnowball_init | dsnowball_lexize
+(5 rows)
+
+ oid  | prsname | prsnamespace |  prsstart  |    prstoken    |  prsend  |  prsheadline  |  prslextype  
+------+---------+--------------+------------+----------------+----------+---------------+--------------
+ 3722 | default |           11 | prsd_start | prsd_nexttoken | prsd_end | prsd_headline | prsd_lextype
+(1 row)
+
+select pg_ts_dict_is_visible(3765), pg_ts_config_is_visible(3748), pg_ts_parser_is_visible(3722), pg_ts_template_is_visible(3727), pg_ts_dict_is_visible(1);
+ pg_ts_dict_is_visible | pg_ts_config_is_visible | pg_ts_parser_is_visible | pg_ts_template_is_visible | pg_ts_dict_is_visible 
+-----------------------+-------------------------+-------------------------+---------------------------+-----------------------
+ t                     | t                       | t                       | t                         | 
+(1 row)
+
+create text search configuration tsa.simple (parser = "default");
+CREATE TEXT SEARCH CONFIGURATION
+select pg_ts_config_is_visible(oid), oid::regconfig, oid::regconfig::text from pg_ts_config where cfgname = 'simple' order by oid;
+ERROR:  ORDER BY "oid" is ambiguous
+LINE 1: ...ext from pg_ts_config where cfgname = 'simple' order by oid;
+                                                                   ^
+set search_path = tsa, pg_catalog;
+SET
+select pg_ts_config_is_visible(oid), oid::regconfig, oid::regconfig::text from pg_ts_config where cfgname = 'simple' order by oid;
+ERROR:  ORDER BY "oid" is ambiguous
+LINE 1: ...ext from pg_ts_config where cfgname = 'simple' order by oid;
+                                                                   ^
+reset search_path;
+RESET
+show default_text_search_config;
+ default_text_search_config 
+----------------------------
+ pg_catalog.english
+(1 row)
+
+set default_text_search_config = german; show default_text_search_config;
+SET
+ default_text_search_config 
+----------------------------
+ pg_catalog.german
+(1 row)
+
+set default_text_search_config = 'tsa.c2'; show default_text_search_config;
+SET
+ default_text_search_config 
+----------------------------
+ tsa.c2
+(1 row)
+
+set default_text_search_config = nosuch;
+ERROR:  invalid value for parameter "default_text_search_config": "nosuch"
+reset default_text_search_config;
+RESET
+select get_current_ts_config();
+ get_current_ts_config 
+-----------------------
+ english
+(1 row)
+
+drop schema tsa cascade; drop schema tsb cascade; drop role tsr;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to text search dictionary tsa."D1"
+drop cascades to text search configuration tsa.c2
+drop cascades to text search configuration tsa."C2"
+drop cascades to text search configuration tsa.simple
+DROP SCHEMA
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to text search dictionary tsb.d3
+drop cascades to text search configuration tsb.c3
+DROP SCHEMA
+DROP ROLE
+create text search dictionary d ("template" = 'simple', "StopWords" = english);
+ERROR:  unrecognized simple dictionary parameter: "StopWords"
+create text search dictionary d (template = simple, accept);
+ERROR:  accept requires a parameter
+create text search configuration c (parser = default, copy = );
+ERROR:  syntax error at or near ")"
+LINE 1: ...ate text search configuration c (parser = default, copy = );
+                                                                     ^
+create text search configuration c (parser);
+ERROR:  parser requires a parameter
+alter text search configuration simple add mapping for word;
+ERROR:  syntax error at or near ";"
+LINE 1: alter text search configuration simple add mapping for word;
+                                                                   ^
+select * from ts_token_type('nosuch');
+ERROR:  text search parser "nosuch" does not exist
+select alias from ts_token_type(3722) order by tokid limit 2;
+   alias   
+-----------
+ asciiword
+ word
+(2 rows)
+
+\dF
+               List of text search configurations
+   Schema   |    Name    |              Description              
+------------+------------+---------------------------------------
+ pg_catalog | arabic     | configuration for arabic language
+ pg_catalog | armenian   | configuration for armenian language
+ pg_catalog | basque     | configuration for basque language
+ pg_catalog | catalan    | configuration for catalan language
+ pg_catalog | danish     | configuration for danish language
+ pg_catalog | dutch      | configuration for dutch language
+ pg_catalog | english    | configuration for english language
+ pg_catalog | estonian   | configuration for estonian language
+ pg_catalog | finnish    | configuration for finnish language
+ pg_catalog | french     | configuration for french language
+ pg_catalog | german     | configuration for german language
+ pg_catalog | greek      | configuration for greek language
+ pg_catalog | hindi      | configuration for hindi language
+ pg_catalog | hungarian  | configuration for hungarian language
+ pg_catalog | indonesian | configuration for indonesian language
+ pg_catalog | irish      | configuration for irish language
+ pg_catalog | italian    | configuration for italian language
+ pg_catalog | lithuanian | configuration for lithuanian language
+ pg_catalog | nepali     | configuration for nepali language
+ pg_catalog | norwegian  | configuration for norwegian language
+ pg_catalog | portuguese | configuration for portuguese language
+ pg_catalog | romanian   | configuration for romanian language
+ pg_catalog | russian    | configuration for russian language
+ pg_catalog | serbian    | configuration for serbian language
+ pg_catalog | simple     | simple configuration
+ pg_catalog | spanish    | configuration for spanish language
+ pg_catalog | swedish    | configuration for swedish language
+ pg_catalog | tamil      | configuration for tamil language
+ pg_catalog | turkish    | configuration for turkish language
+ pg_catalog | yiddish    | configuration for yiddish language
+(30 rows)
+
+\dFd
+                             List of text search dictionaries
+   Schema   |      Name       |                        Description                        
+------------+-----------------+-----------------------------------------------------------
+ pg_catalog | arabic_stem     | snowball stemmer for arabic language
+ pg_catalog | armenian_stem   | snowball stemmer for armenian language
+ pg_catalog | basque_stem     | snowball stemmer for basque language
+ pg_catalog | catalan_stem    | snowball stemmer for catalan language
+ pg_catalog | danish_stem     | snowball stemmer for danish language
+ pg_catalog | dutch_stem      | snowball stemmer for dutch language
+ pg_catalog | english_stem    | snowball stemmer for english language
+ pg_catalog | estonian_stem   | snowball stemmer for estonian language
+ pg_catalog | finnish_stem    | snowball stemmer for finnish language
+ pg_catalog | french_stem     | snowball stemmer for french language
+ pg_catalog | german_stem     | snowball stemmer for german language
+ pg_catalog | greek_stem      | snowball stemmer for greek language
+ pg_catalog | hindi_stem      | snowball stemmer for hindi language
+ pg_catalog | hungarian_stem  | snowball stemmer for hungarian language
+ pg_catalog | indonesian_stem | snowball stemmer for indonesian language
+ pg_catalog | irish_stem      | snowball stemmer for irish language
+ pg_catalog | italian_stem    | snowball stemmer for italian language
+ pg_catalog | lithuanian_stem | snowball stemmer for lithuanian language
+ pg_catalog | nepali_stem     | snowball stemmer for nepali language
+ pg_catalog | norwegian_stem  | snowball stemmer for norwegian language
+ pg_catalog | portuguese_stem | snowball stemmer for portuguese language
+ pg_catalog | romanian_stem   | snowball stemmer for romanian language
+ pg_catalog | russian_stem    | snowball stemmer for russian language
+ pg_catalog | serbian_stem    | snowball stemmer for serbian language
+ pg_catalog | simple          | simple dictionary: just lower case and check for stopword
+ pg_catalog | spanish_stem    | snowball stemmer for spanish language
+ pg_catalog | swedish_stem    | snowball stemmer for swedish language
+ pg_catalog | tamil_stem      | snowball stemmer for tamil language
+ pg_catalog | turkish_stem    | snowball stemmer for turkish language
+ pg_catalog | yiddish_stem    | snowball stemmer for yiddish language
+(30 rows)
+
+\dFp
+        List of text search parsers
+   Schema   |  Name   |     Description     
+------------+---------+---------------------
+ pg_catalog | default | default word parser
+(1 row)
+
+\dFt
+                           List of text search templates
+   Schema   |   Name    |                        Description                        
+------------+-----------+-----------------------------------------------------------
+ pg_catalog | ispell    | ispell dictionary
+ pg_catalog | simple    | simple dictionary: just lower case and check for stopword
+ pg_catalog | snowball  | snowball stemmer
+ pg_catalog | synonym   | synonym dictionary: replace word by its synonym
+ pg_catalog | thesaurus | thesaurus dictionary: phrase by phrase substitution
+(5 rows)
+
+\dF+ english
+Text search configuration "pg_catalog.english"
+Parser: "pg_catalog.default"
+      Token      | Dictionaries 
+-----------------+--------------
+ asciihword      | english_stem
+ asciiword       | english_stem
+ email           | simple
+ file            | simple
+ float           | simple
+ host            | simple
+ hword           | english_stem
+ hword_asciipart | english_stem
+ hword_numpart   | simple
+ hword_part      | english_stem
+ int             | simple
+ numhword        | simple
+ numword         | simple
+ sfloat          | simple
+ uint            | simple
+ url             | simple
+ url_path        | simple
+ version         | simple
+ word            | english_stem
+
+create text search dictionary d (template = simple, accept = maybe);
+ERROR:  accept requires a Boolean value
+create text search dictionary d (template = simple, accept = 1, accept = off);
+ERROR:  multiple Accept parameters
+create text search dictionary d (template = simple, accept = 2);
+ERROR:  accept requires a Boolean value
+create text search dictionary d (template = simple, "Accept" = 'ON', nosuch = 1);
+ERROR:  unrecognized simple dictionary parameter: "Accept"
+create text search dictionary d (template = simple, accept = 'ON');
+CREATE TEXT SEARCH DICTIONARY
+create text search dictionary d (template = simple, accept = 0);
+ERROR:  duplicate key value violates unique constraint "pg_ts_dict_dictname_index"
+DETAIL:  Key (dictname, dictnamespace)=(d, 2200) already exists.
+alter text search dictionary d (accept = maybe);
+ERROR:  accept requires a Boolean value
+alter text search dictionary d (language = english);
+ERROR:  unrecognized simple dictionary parameter: "language"
+alter text search dictionary d (accept = off);
+ALTER TEXT SEARCH DICTIONARY
+create text search dictionary d2 (template = snowball);
+ERROR:  missing Language parameter
+create text search dictionary d2 (template = snowball, language = nosuch);
+ERROR:  no Snowball stemmer available for language "nosuch" and encoding "UTF8"
+create text search dictionary d2 (template = snowball, language = 'Finnish');
+CREATE TEXT SEARCH DICTIONARY
+create text search dictionary d3 (template = synonym);
+ERROR:  missing Synonyms parameter
+create text search dictionary d3 (template = ispell);
+ERROR:  missing AffFile parameter
+create text search dictionary d3 (template = thesaurus, dictionary = simple);
+ERROR:  missing DictFile parameter
+create text search dictionary d3 (template = synonym, casesensitive = 'x');
+ERROR:  casesensitive requires a Boolean value
+drop text search configuration if exists nosuch.x, nosuch;
+NOTICE:  schema "nosuch" does not exist, skipping
+NOTICE:  text search configuration "nosuch" does not exist, skipping
+DROP TEXT SEARCH CONFIGURATION
+drop text search dictionary if exists nosuch.x, nosuch, d, d2;
+NOTICE:  schema "nosuch" does not exist, skipping
+NOTICE:  text search dictionary "nosuch" does not exist, skipping
+DROP TEXT SEARCH DICTIONARY
+select dictname, dictinitoption from pg_ts_dict where oid >= 16384;
+ dictname | dictinitoption 
+----------+----------------
+(0 rows)
+

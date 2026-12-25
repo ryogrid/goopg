@@ -12,19 +12,19 @@ import (
 // as the scalar subquery `(SELECT <expr>)`; a plain expression stays as is.
 // M0149-0017.
 func TestPLExprWithFromClause(t *testing.T) {
-	e, err := parsePLExpr("setting::int FROM pg_settings WHERE name = 'wal_segment_size'")
+	e, _, err := parsePLExpr("setting::int FROM pg_settings WHERE name = 'wal_segment_size'")
 	if err != nil {
 		t.Fatalf("FROM-clause expression: %v", err)
 	}
 	if _, ok := e.(*parser.SubqueryExpr); !ok {
 		t.Fatalf("FROM-clause expression parsed as %T, want a scalar subquery", e)
 	}
-	if e, err := parsePLExpr("remain < 2 * 8192"); err != nil {
+	if e, _, err := parsePLExpr("remain < 2 * 8192"); err != nil {
 		t.Fatalf("plain expression: %v", err)
 	} else if _, ok := e.(*parser.SubqueryExpr); ok {
 		t.Fatalf("plain expression wrapped in a subquery")
 	}
-	if _, err := parsePLExpr("1 +"); err == nil {
+	if _, _, err := parsePLExpr("1 +"); err == nil {
 		t.Fatalf("broken expression accepted")
 	}
 	body := `

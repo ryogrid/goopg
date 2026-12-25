@@ -28,8 +28,8 @@ import (
 // the same overload, including for overloads goopg's evaluator implements
 // loosely.
 //
-// This is deliberately a separate, stricter entry point from inferExprType,
-// which answers "what type should lag()/lead() report" and defaults to text for
+// This is deliberately a separate, stricter entry point from exprType,
+// which defaults to text for
 // everything it does not recognize. A text default is exactly what a key
 // decoder must NOT be handed, so the two must not be merged.
 func ExprResultType(e Expr) (catalog.Type, bool) {
@@ -83,7 +83,7 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		}
 		return catalog.Type{Name: x.Type}, true
 	case *IntervalLit:
-		return catalog.Type{Name: "interval"}, true
+		return x.resultType(), true
 	case *SubqueryExpr:
 		// A scalar sublink's value is its subplan's single output column
 		// (exprType of a SubLink / Param is the first target's type), e.g.
@@ -179,6 +179,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 // node already (FuncCall.ReturnType), which takes precedence — it is not in the
 // built-in seed.
 func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if strings.EqualFold(x.Name, "pg_typeof") {
+		return catalog.Type{Name: "regtype"}, true
+	}
 	if x.ReturnType != "" {
 		return catalog.Type{Name: x.ReturnType}, true
 	}
@@ -312,4 +315,12 @@ func typedElement(args []Expr) Expr {
 		}
 	}
 	return args[0]
+}
+
+func (e *IntervalLit) resultType() catalog.Type {
+	t := catalog.Type{Name: "interval"}
+	if e.Typmod != 0 {
+		t.Args = []int64{e.Typmod}
+	}
+	return t
 }

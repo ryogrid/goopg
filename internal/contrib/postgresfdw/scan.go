@@ -90,6 +90,17 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 	return s, nil
 }
 
+// Continue has the scan use the cursor number of ended, as
+// postgresReScanForeignScan does.
+func (s *scanState) Continue(ended executor.ForeignScanState) {
+	if e, ok := ended.(*scanState); ok && e.conn == s.conn && !e.cursor.open {
+		if c := s.conn.cache; c.cursorNumber == s.cursor.number {
+			c.cursorNumber--
+		}
+		s.cursor.number = e.cursor.number
+	}
+}
+
 // Next is postgresIterateForeignScan.
 func (s *scanState) Next() (executor.Row, storage.ItemPointer, error) {
 	row, tid, err := s.nextRow()

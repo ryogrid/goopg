@@ -1,6 +1,9 @@
 package datetime
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // packIntervalTypmod packs a range mask and precision into the INTERVAL_TYPMOD
 // value a column typmod carries, mirroring PG's INTERVAL_TYPMOD(p,r) macro
@@ -115,7 +118,7 @@ func TestAdjustIntervalForTypmod(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gotMonths, gotDays, gotMicros := AdjustIntervalForTypmod(c.months, c.days, int64(c.micros), c.typmod)
+			gotMonths, gotDays, gotMicros, _ := AdjustIntervalForTypmod(c.months, c.days, int64(c.micros), c.typmod)
 			if gotMonths != c.wantMonths || gotDays != c.wantDays || gotMicros != c.wantMicros {
 				t.Fatalf("AdjustIntervalForTypmod(%d,%d,%d,%d) = (%d,%d,%d), want (%d,%d,%d)",
 					c.months, c.days, c.micros, c.typmod,
@@ -123,5 +126,13 @@ func TestAdjustIntervalForTypmod(t *testing.T) {
 					c.wantMonths, c.wantDays, c.wantMicros)
 			}
 		})
+	}
+}
+
+func TestAdjustIntervalForTypmodOverflow(t *testing.T) {
+	for _, micros := range []int64{math.MaxInt64, math.MinInt64} {
+		if _, _, _, ok := AdjustIntervalForTypmod(0, 0, micros, packIntervalTypmod(intervalFullRange, 2)); ok {
+			t.Errorf("%d rounded to two digits: no overflow", micros)
+		}
 	}
 }

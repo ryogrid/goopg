@@ -367,6 +367,15 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-22 (done) DELETE or UPDATE of a foreign table with a subquery over foreign tables in USING or FROM took a scan of the subquery for the target and changed nothing
 - [x] P18-23 (done) A subquery with LATERAL in a condition sent as a parameter: "scan of foreign table was not planned"; LATERAL below a full join: "outer column ref out of range"
 - [x] P18-24 (done) DELETE or UPDATE of a partitioned table with foreign partitions changed nothing if the plan had an Incremental Sort
+- [x] P17-26 (done) DETACH PARTITION with an unqualified name silently did nothing; a missing table, schema or partition is an error now
+- [x] P17-27 (done) ATTACH PARTITION in a transaction was put off to COMMIT, so the transaction's own rows went to the default partition; other sessions do not see it before COMMIT, neither in plans nor in `pg_inherits` and `pg_class`
+- [x] P17-28 (done) A BEFORE UPDATE trigger of a foreign table saw the old value of a stored generated column in NEW; PostgreSQL has NULL there
+- [x] P17-29 (done) EXECUTE of a query ignored `lock_timeout` and `statement_timeout` while it waited for a table lock
+- [x] P17-30 (done) Untyped literals of bytea were read twice: `b = '\x5c5c'` found nothing or failed; also in LIKE, IN, `||`, position, overlay and trim
+- [x] P17-31 (done) COALESCE, GREATEST, LEAST, ARRAY and CASE returned an untyped literal beside a value of bytea, uuid, jsonb, inet, a range, an array, an enum or a composite type as it was written and did not check it; RETURNING did so for interval and bytea
+- [ ] P17-32 COALESCE and CASE accept values of types that do not match (uuid and inet, `text[]` and `int[]`), PostgreSQL refuses them; `standard_conforming_strings = off` has no effect
+- [x] P17-33 Arrays with several dimensions or a lower bound other than 1 lost their shape when they were stored, sent in binary form, sliced, joined or read by a function
+- [ ] P17-34 A B-tree index does not take an array with several dimensions or a lower bound other than 1 (0A000); `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist; the length of `bit(n)[]` elements is not checked and `"char"[]` elements are not cut
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -388,12 +397,15 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-71 `%TYPE`: the second NOTICE for a column of RETURNS TABLE is missing, one error points two characters off, and a table named by an unreserved keyword is refused (`begin.a%type`)
 - [ ] P15-72 A cast to a type of a missing schema says that the type does not exist, PostgreSQL that the schema does not; `pg_typeof` of a domain column read through a subquery in the select list gives the base type
 - [ ] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
+- [ ] P15-74 PL/pgSQL has no `FOREACH ... IN ARRAY` (syntax error at its END).
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
-- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique
+- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique **Done: operands whose outputs are plain columns, on every side and with joins in the body (design 12, section 8).** Left: EXISTS and IN in the body; constants and expressions (PlaceHolderVars)
+- [ ] P16-79 A join of a table with itself on a unique column is not removed (`enable_self_join_elimination`, `remove_useless_self_joins` in analyzejoins.c): `select * from (select * from l1) s, l1 where s.a = l1.a` stays a hash join.
+- [ ] P16-80 `a LEFT JOIN b ON a.k = b.k AND b.w > 10 WHERE b.k IS NULL`, an anti join in PostgreSQL (reduce_outer_joins): goopg keeps the left join if another column of b is read (NULL there), checks `b.w > 10` at the join and not in the scan of b, plans a join on the right side alone, and never joins partitionwise. NOT EXISTS has none of this
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
@@ -455,7 +467,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-30 `row_to_json(x)` of a view with column aliases gives the aliases as names, PostgreSQL the names of the columns of the view
 - [ ] P15-31 Multiranges are plain text: the input is not checked or put in canonical form, and there are no constructors, operators, `range_agg` or `range_intersect_agg`
 - [ ] P16-59 `ON CONFLICT ... DO UPDATE SET (a, b) = row(excluded.*)` is refused; a wider predicate infers a partial index; an ORDER BY key known from an equality is not removed
-- [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
+- [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied; the action is kept and printed (`pg_get_ruledef`, `pg_dump`) as the text of the statement, so it does not follow renamed objects and its literals are read under the settings of the reading session
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)

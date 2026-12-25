@@ -26,7 +26,7 @@ func TestPubQueryPrattrs(t *testing.T) {
 			{Name: "oid", Type: catalog.Type{Name: "oid"}},
 			{Name: "prpubid", Type: catalog.Type{Name: "oid"}},
 			{Name: "prrelid", Type: catalog.Type{Name: "oid"}},
-			{Name: "prqual", Type: catalog.Type{Name: "text"}},
+			{Name: "prqual", Type: catalog.Type{Name: "pg_node_tree"}},
 			{Name: "prattrs", Type: catalog.Type{Name: "int2vector"}},
 		},
 		Virtual: true, VirtualRows: func() [][]string { return nil },

@@ -380,6 +380,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
@@ -1023,7 +1024,7 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
 	}
 	if ee.InternalQuery != "" {
-		if ee.InternalPos > 0 {
+		if ee.InternalPos > 0 || ee.AtStart {
 			fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalPosition, Value: strconv.Itoa(ee.InternalPos + 1)})
 		}
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})

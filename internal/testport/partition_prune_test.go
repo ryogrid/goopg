@@ -150,6 +150,12 @@ func comparePlans(t *testing.T, name string) {
 	}
 }
 
+// TestPort_OuterJoinKeys: a.x and a.y are not equal in
+// a LEFT JOIN b ON a.x = b.k AND a.y = b.k, so neither condition is redundant.
+func TestPort_OuterJoinKeys(t *testing.T) {
+	comparePlans(t, "outer_join_keys")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the
@@ -199,3 +205,20 @@ func TestPort_PartitionConstraintExclusion(t *testing.T) {
 
 // TestPort_PartitionPruned: a table with one partition is pruned like others.
 func TestPort_PartitionPruned(t *testing.T) { runCompareScript(t, "partition_pruned") }
+
+// TestPort_SubqueryQuals: conditions on the columns of a grouped subquery move into
+// its WHERE or HAVING, also those of ON and those with columns of outer queries.
+func TestPort_SubqueryQuals(t *testing.T) {
+	comparePlans(t, "subquery_quals")
+}
+
+// TestPort_FunctionSettings: a statement in a function is planned with the settings
+// that hold there.
+func TestPort_FunctionSettings(t *testing.T) {
+	comparePlans(t, "function_settings")
+}
+
+// TestPort_LateralPlans: LATERAL items take part in the join search.
+func TestPort_LateralPlans(t *testing.T) {
+	comparePlans(t, "lateral_plans")
+}

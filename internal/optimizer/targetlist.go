@@ -447,6 +447,7 @@ func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, Pr
 
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
+	e = SortOperand(e) // the operator is a part of the sort operation
 	if c, ok := e.(*CastExpr); ok && c.Assigned != nil {
 		e = c.Operand // the node above has the assignment
 	}
@@ -989,7 +990,7 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		marks, identity := x.RowMarkOutputs()
 		w.addedLate(identity)
 		for _, m := range slices.Concat(marks, identity) {
-			need = addEntries(need, markEntry(m))
+			need = append(need, markEntry(m)) // again if the query selects it too
 		}
 		out = w.walk(x.Child, need, extra, listExact, target)
 	case *Distinct:
@@ -1498,7 +1499,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	} else if nl, ok := n.(*NestedLoopIndexJoin); ok {
 		inner = nl.Type == JoinTypeInner
 	}
-	if r := minRTID(right); inner && r != 0 && r < minRTID(left) {
+	if inner && rightFirst(n, left, right) {
 		first, second = right, left
 	}
 	lists := map[Node][]OutputEntry{

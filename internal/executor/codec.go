@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/array"
@@ -420,6 +421,18 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 			return "", perr
 		}
 		s = pointCanonicalText(px, py)
+	} else if tname == "tsvector" {
+		v, err := tsearch.ParseVector(s)
+		if err != nil {
+			return "", tsError(err, 0)
+		}
+		s = v.String()
+	} else if tname == "tsquery" {
+		q, err := tsearch.ParseQuery(s, nil)
+		if err != nil {
+			return "", tsError(err, 0)
+		}
+		s = q.String()
 	} else if tname == "polygon" {
 		// polygon: validate + canonicalize on assignment, mirroring poly_in
 		// (postgres/src/backend/utils/adt/geo_ops.c), same chokepoint
@@ -1365,7 +1378,14 @@ func roundIntervalDatumToTypmod(d Datum, typmod int64) (Datum, error) {
 	if err != nil {
 		return Datum{}, err
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	return adjustedInterval(months, days, micros, typmod, 0)
+}
+
+func adjustedInterval(months, days int32, micros, typmod int64, pos int) (Datum, error) {
+	months, days, micros, ok := datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return Datum{}, &ExecError{Code: "22008", Pos: pos, Message: "interval out of range"}
+	}
 	return NewIntervalDatumFull(months, days, micros), nil
 }
 
@@ -2300,12 +2320,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		}
 		switch tname {
 		case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
-			// The digits of the OID. Columns of old versions can hold what was
-			// written in the statement; that stays text.
+			// The digits of the OID.
 			if oid, digits, oerr := parseRegDashOrOid(string(payload)); digits && oerr == nil {
-				return NewIntDatum(int64(oid)), n, nil
-			}
-			if oid, ok := builtinTextSearchObject(tname, string(payload)); ok && isTextSearchRegType(tname) {
 				return NewIntDatum(int64(oid)), n, nil
 			}
 		}

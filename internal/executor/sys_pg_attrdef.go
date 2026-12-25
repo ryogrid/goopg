@@ -79,6 +79,10 @@ func isDomainColumn(ctx *Context, col catalog.Column) bool {
 // labelledDefault is the default with the type of the column on an untyped
 // literal, which pg_get_expr shows (coerce_type makes the constant one of it).
 func labelledDefault(ctx *Context, col catalog.Column) parser.Expr {
+	if col.Type.Name == "interval" && !col.Type.IsArray && len(col.Type.Args) == 0 && intervalFields(col.DefaultExpr) {
+		// The constant loses its fields to a column without any.
+		return &parser.CastExpr{Operand: col.DefaultExpr, Type: parser.ObjectName{Name: "interval"}}
+	}
 	lit, ok := col.DefaultExpr.(*parser.StringConst)
 	if !ok || lit.BitString {
 		return col.DefaultExpr
@@ -89,7 +93,23 @@ func labelledDefault(ctx *Context, col catalog.Column) parser.Expr {
 	if typ == 0 || typ == catalog.OIDText || name == "" {
 		return col.DefaultExpr
 	}
-	return &parser.CastExpr{Operand: lit, Type: parser.ObjectName{Name: name}}
+	cast := &parser.CastExpr{Operand: lit, Type: parser.ObjectName{Name: name}}
+	if typ == catalog.OIDInterval {
+		cast.Typmods = col.Type.Args
+	}
+	return cast
+}
+
+// intervalFields says that e is a constant of a type like interval hour to minute.
+func intervalFields(e parser.Expr) bool {
+	switch x := e.(type) {
+	case *parser.IntervalLit:
+		return x.Typmod != 0
+	case *parser.CastExpr:
+		_, constant := x.Operand.(*parser.StringConst)
+		return constant && len(x.Typmods) > 0 && x.Type.Name == "interval"
+	}
+	return false
 }
 
 // shownAttrdefRows gives the literals among the defaults their type and leaves out

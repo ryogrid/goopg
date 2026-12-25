@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -89,14 +90,45 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 		if left {
 			return nil
 		}
+		if op == "||" {
+			newLiteralTyper(cat).byteaWithText(l, r)
+			return nil
+		}
 		return checkTextOperand(cat, pos, op, *l, *r)
 	}
 	if !left {
 		lit, other = r, *l
 	}
 	t := newLiteralTyper(cat)
+	if op == "||" || op == "~~" || op == "!~~" { // the others read their literal themselves
+		if t.isBytea(other) {
+			return t.coerce(lit, parsefunc.ByteaOID)
+		}
+		return nil
+	}
 	typ := t.literalType(op, t.operandType(other), left)
 	return t.coerce(lit, typ)
+}
+
+// isBytea says that e has the type bytea or a domain over it.
+func (t literalTyper) isBytea(e Expr) bool {
+	return t.c.GetBaseType(t.operandType(e)) == parsefunc.ByteaOID
+}
+
+// byteaWithText casts the bytea in bytea || text to text (textanycat, anytextcat).
+func (t literalTyper) byteaWithText(l, r *Expr) {
+	text := func(e Expr) bool {
+		info := t.c.Type(t.c.GetBaseType(t.operandType(e)))
+		return info != nil && info.Category == 'S'
+	}
+	switch {
+	case t.isBytea(*l) && text(*r):
+	case t.isBytea(*r) && text(*l):
+		l = r
+	default:
+		return
+	}
+	*l = &CastExpr{pos: (*l).Pos(), Operand: *l, TargetType: "text", SourceType: "bytea"}
 }
 
 // literalType is the type of the literal opposite an operand of type other, 0 if
@@ -347,8 +379,25 @@ func checkCoercedLiterals(cat catalog.Catalog, args []Expr) error {
 
 func operatorName(op parser.OpCode) string { return parsefunc.BinaryOpNames[op] }
 
-// coerceCaseLiterals is coerceLiterals for the comparisons of CASE x WHEN.
+// coerceCaseLiterals types the literals among the results of a CASE and in the
+// comparisons of CASE x WHEN.
 func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
+	results := make([]Expr, 0, len(c.Whens)+1)
+	for i := range c.Whens {
+		results = append(results, c.Whens[i].Then)
+	}
+	if c.Else != nil {
+		results = append(results, c.Else)
+	}
+	if err := coerceCommonLiterals(cat, results); err != nil {
+		return err
+	}
+	for i := range c.Whens {
+		c.Whens[i].Then = results[i]
+	}
+	if c.Else != nil {
+		c.Else = results[len(c.Whens)]
+	}
 	if c.Operand == nil || openLiteral(c.Operand) != nil {
 		return nil // CASE 'x' compares texts
 	}
@@ -360,6 +409,58 @@ func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
 	return nil
 }
 
+// coerceCaseResults casts the results of a CASE to their common type.
+func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
+	results := []*Expr{}
+	if c.Else != nil {
+		results = append(results, &c.Else) // comes first in transformCaseExpr
+	}
+	for i := range c.Whens {
+		results = append(results, &c.Whens[i].Then)
+	}
+	if cat == nil {
+		return nil
+	}
+	t := newLiteralTyper(cat)
+	es := make([]Expr, len(results))
+	for i, r := range results {
+		es[i] = *r
+	}
+	typ := t.commonType(es)
+	if typ == 0 || t.c.GetBaseType(typ) != typ {
+		return nil
+	}
+	name := t.c.GoopgTypeName(typ)
+	for _, r := range results {
+		if _, null := (*r).(*NullConst); null {
+			continue
+		}
+		if err := t.coerce(r, typ); err != nil {
+			return err
+		}
+		from := UnknownTypeName
+		if openLiteral(*r) == nil {
+			have := t.operandType(*r)
+			if have == typ {
+				continue
+			}
+			from = t.c.GoopgTypeName(have)
+		} else if typ != parsefunc.Int2OID { // coerce leaves that to an operator
+			continue // a string
+		}
+		if n, ok := (*r).(*IntegerConst); ok && name == "numeric" {
+			*r = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
+			continue
+		}
+		cast, err := coerceCast(cat, &CastExpr{pos: (*r).Pos(), Operand: *r, TargetType: name, SourceType: from}, parsefunc.CoerceImplicit)
+		if err != nil {
+			return err
+		}
+		*r = cast
+	}
+	return nil
+}
+
 // coerceCommonArgs is coerceCommonTypeArgs with the values of the literals read.
 func coerceCommonArgs(cat catalog.Catalog, fc *FuncCall) error {
 	if strings.EqualFold(fc.Name, "nullif") && len(fc.Args) == 2 {
@@ -367,12 +468,36 @@ func coerceCommonArgs(cat catalog.Catalog, fc *FuncCall) error {
 			return err
 		}
 	}
-	if err := coerceCommonTypeArgs(fc); err != nil {
+	common := false
+	switch strings.ToLower(fc.Name) {
+	case "position", "strpos", "overlay", "btrim", "ltrim", "rtrim":
+		if t := newLiteralTyper(cat); cat != nil && len(fc.Args) > 1 && (t.isBytea(fc.Args[0]) || t.isBytea(fc.Args[1])) {
+			return coerceCommonLiterals(cat, fc.Args[:2])
+		}
+	case "coalesce", "greatest", "least", "array_construct":
+		common = true
+		if err := coerceCommonLiterals(cat, fc.Args); err != nil {
+			return err
+		}
+	}
+	if err := coerceCommonTypeArgs(fc); err != nil || !common {
 		return err
 	}
-	switch strings.ToLower(fc.Name) {
-	case "coalesce", "greatest", "least", "array_construct":
-		return checkCoercedLiterals(cat, fc.Args)
+	return checkCoercedLiterals(cat, fc.Args)
+}
+
+// coerceCommonLiterals gives the untyped literals among es the common type of the
+// others, whichever type that is.
+func coerceCommonLiterals(cat catalog.Catalog, es []Expr) error {
+	if cat == nil || !slices.ContainsFunc(es, func(e Expr) bool { return openLiteral(e) != nil }) {
+		return nil
+	}
+	t := newLiteralTyper(cat)
+	common := t.commonType(es)
+	for i := range es {
+		if err := t.coerce(&es[i], common); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -334,14 +334,10 @@ col_type_name:
 				   path. `bpchar` spelled directly stays unbounded. A following
 				   typmod alternative simply overwrites Args. */
 				ct := $1
-				if len(ct.ivCol) > 0 {
-					$$ = &typeWithArgs{ct: ct, args: ct.ivCol}
-				} else {
-					$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
-				}
+				$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
 			}
 	/* `interval(3)` is not a plain typmod: legacy packs the precision together
-	   with the full range mask (packIntervalColumnTypmod). */
+	   with the full range mask (packIntervalTypmod). */
 	| col_type_name '(' ICONST ')' opt_array_tail               { tw := $1.(*typeWithArgs); tw.args = colTypmodArgs(tw, int64($3)); tw.ct = tw.ct.withArrays($5); $$ = tw }
 	| col_type_name '(' ICONST ',' ICONST ')' opt_array_tail    { tw := $1.(*typeWithArgs); tw.args = []int64{int64($3), int64($5)}; tw.ct = tw.ct.withArrays($7); $$ = tw }
 	/* The array brackets come AFTER the typmod (`char(10)[]`), which
@@ -3477,7 +3473,7 @@ alter_type_action:
 		ADD_P VALUE_P opt_if_not_exists SCONST opt_enum_pos
 			{ $$ = altTypeAddValue($3, $4, $5.(*enumPos)) }
 	| RENAME VALUE_P SCONST TO SCONST      { $$ = altTypeRenameValue($3, $5) }
-	| RENAME ATTRIBUTE attr_name TO attr_name opt_drop_behavior
+	| RENAME ATTRIBUTE ColId TO ColId opt_drop_behavior
 			{ $$ = altTypeRenameAttr($3, $5) }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
@@ -3510,19 +3506,16 @@ attr_cmd_list:
 	| attr_cmd_list ',' attr_cmd       { $$ = append($1, $3) }
 
 attr_cmd:
-		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
+		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
-	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
+	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
-	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
+	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
 
-/* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
-   and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal
-   there while a plain ColId would refuse it. */
+/* ColLabel in gram.y: every keyword can name a column after a dot. */
 attr_name:
-		ColId      { $$ = $1 }
-	| ONLY         { $$ = "only" }
+		as_col_label  { $$ = $1 }
 
 opt_set_data:
 		/* empty */   { }

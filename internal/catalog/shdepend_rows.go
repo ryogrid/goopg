@@ -153,6 +153,12 @@ func (c *InMemory) SharedDependencies() []SharedDependency {
 	for _, t := range c.rangeTypes {
 		inDB(shdepClassPgType, t.DBOid, t.OID, t.Owner)
 	}
+	for _, d := range c.userTSDicts {
+		inDB(shdepClassPgTSDict, d.DBOid, d.OID, d.Owner)
+	}
+	for _, t := range c.userTSConfigs {
+		inDB(shdepClassPgTSConfig, t.DBOid, t.OID, t.Owner)
+	}
 	for _, d := range c.defaultACLs {
 		dep := SharedDependency{DB: NamespaceDBOid(d.DBOid), Class: shdepClassPgDefaultACL, Obj: d.OID, Role: d.RoleOID, Type: 'o', Desc: c.defaultACLDescLocked(d)}
 		add(dep)

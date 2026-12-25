@@ -9,7 +9,6 @@ package executor
 // queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -20,7 +19,6 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 )
@@ -377,7 +375,12 @@ func lockReferencedRow(ctx *Context, owner, stored *catalog.Table, fk catalog.Fo
 		return nil
 	}
 	defer ctx.beginRIQuery(parent.PartitionMethod != "")()
-	found, err := lockRowWithKey(ctx, parent, refCols, vals)
+	found := false
+	query := &riQuery{command: "SELECT 1", tbl: parent, cols: refCols, other: owner, given: fk.Columns, referenced: true}
+	err := ctx.inErrContext(query, func() (err error) {
+		found, err = lockRowWithKey(ctx, parent, refCols, vals)
+		return err
+	})
 	if err != nil || found {
 		return err
 	}
@@ -1255,7 +1258,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 			return false, nil
 		}
 		// Wait for the in-flight updater.
-		if err := waitForXact(ctx, pending.xid); err != nil {
+		if err := waitForXact(ctx, pending.xid, nil); err != nil {
 			return false, err
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's
@@ -1438,127 +1441,73 @@ func checksByName(tbl *catalog.Table) []int {
 	return order
 }
 
+// tableChecks are the enforced checks of a table, compiled from texts.
+type tableChecks struct {
+	texts   []string
+	columns int
+	checks  []tableCheck
+}
+
+type tableCheck struct {
+	index int // in CheckConstraints
+	expr  optimizer.Expr
+}
+
+// compiledChecks compiles the checks of tbl once per statement, as ExecRelCheck does.
+func compiledChecks(ctx *Context, tbl *catalog.Table) ([]tableCheck, error) {
+	if c, ok := ctx.tableChecks[tbl]; ok && c.columns == len(tbl.Columns) && slices.Equal(c.texts, tbl.CheckConstraints) {
+		return c.checks, nil
+	}
+	c := tableChecks{texts: slices.Clone(tbl.CheckConstraints), columns: len(tbl.Columns)}
+	cat := storedPlanCatalog(ctx)
+	for _, ci := range checksByName(tbl) {
+		if tbl.CheckConstraints[ci] == "" || ci < len(tbl.NamedChecks) && tbl.NamedChecks[ci].NotEnforced {
+			continue
+		}
+		e, err := generatedExprAST(tbl.CheckConstraints[ci])
+		var expr optimizer.Expr
+		if err == nil {
+			expr, err = optimizer.ResolveExprOver(e, cat, "CHECK", []*catalog.Table{tbl}, []string{""})
+		}
+		if err != nil {
+			name := ""
+			if ci < len(tbl.NamedChecks) {
+				name = tbl.NamedChecks[ci].Name
+			}
+			return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not evaluate check constraint \"%s\" on relation \"%s\": %v", name, tbl.Name, err)}
+		}
+		c.checks = append(c.checks, tableCheck{ci, expr})
+	}
+	if ctx.tableChecks == nil {
+		ctx.tableChecks = map[*catalog.Table]tableChecks{}
+	}
+	ctx.tableChecks[tbl] = c
+	return c.checks, nil
+}
+
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
 // Returns SQLSTATE 23514 (check_violation) if any constraint fails. M0097-0014.
 func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	if len(tbl.CheckConstraints) == 0 {
 		return nil
 	}
-	// Build FROM clause with actual column values so the planner can
-	// resolve column names. Format:
-	//   SELECT (expr) FROM (VALUES (v1::t1, v2::t2,...)) AS _chk(c1, c2,...)
-	colNames := make([]string, len(tbl.Columns))
-	for i, col := range tbl.Columns {
-		colNames[i] = pgQuoteIdent(col.Name)
+	checks, err := compiledChecks(ctx, tbl)
+	if err != nil || len(checks) == 0 {
+		return err
 	}
-	// tableoid is the only system column a CHECK expression may reference
-	// (validateCheckExprSystemColumns, operators_ddl.go, rejects every other
-	// one at DDL time). Bind it here as an extra synthetic column so such
-	// expressions resolve against the planner instead of failing to plan —
-	// previously that plan error was silently swallowed by the `continue`
-	// below, so a CHECK referencing tableoid was accepted at DDL time but
-	// never enforced at INSERT (M0134-0005aa, PG oracle:
-	// postgres/src/backend/parser/parse_relation.c scanNSItemForColumn).
-	colNames = append(colNames, "tableoid")
-	colNamesJoined := strings.Join(colNames, ", ")
-
-	for _, ci := range checksByName(tbl) {
-		exprSQL := tbl.CheckConstraints[ci]
-		if exprSQL == "" {
-			continue
+	values := row
+	if enums := ctx.enumColumns(tbl.Columns); enums != nil || len(row) < len(tbl.Columns) {
+		values = make(Row, max(len(row), len(tbl.Columns)))
+		for i := copy(values, row); i < len(values); i++ {
+			values[i] = NullDatum
 		}
-		// Skip not enforced constraint. Mirrors PG's ExecRelCheck, which
-		// never builds an ExprState for a check with ccenforced=false
-		// (postgres/src/backend/executor/execMain.c:1813-1815).
-		if ci < len(tbl.NamedChecks) && tbl.NamedChecks[ci].NotEnforced {
-			continue
-		}
-		// Build actual-value from clause for this row. The values ride as
-		// bound parameters ($1, $2, …), not as interpolated text: a Datum's
-		// Format() output is a DISPLAY rendering, not necessarily a literal
-		// that re-parses to the same value in its own type. A `date` column
-		// under a CHECK constraint made that concrete — Format() renders
-		// "05-06-2020", which the re-parse rejects, so a valid INSERT died
-		// with XX000 "could not evaluate check constraint"
-		// (review/260831-2 EO1-9). Parameters skip the render/re-parse round
-		// trip entirely.
-		colVals := make([]string, len(tbl.Columns))
-		params := make([]Datum, 0, len(tbl.Columns))
-		for i, col := range tbl.Columns {
-			typeName := rowValueTypeName(col.Type)
-			if i < len(row) && !row[i].IsNull() {
-				params = append(params, row[i])
-				colVals[i] = fmt.Sprintf("$%d::%s", len(params), typeName)
-			} else {
-				colVals[i] = "NULL::" + typeName
-			}
-		}
-		colVals = append(colVals, fmt.Sprintf("%d::oid", tbl.OID))
-		rowFrom := " FROM (VALUES (" + strings.Join(colVals, ", ") + ")) AS _chk(" + colNamesJoined + ")"
-		fullSQL := "SELECT (" + exprSQL + ")" + rowFrom
-		// Every failure from here down used to `continue`, silently passing
-		// the row instead of enforcing (or even reporting) an unevaluable
-		// CHECK constraint. That is the durable half of M0134-0005aa: the
-		// tableoid binding above fixes ONE cause of an unevaluable CHECK,
-		// but any other cause must still be loud, not silently skipped.
-		unevaluable := func(stage string, cause error) error {
-			// An error of the expression is the user's (ExecRelCheck adds nothing).
-			var ee *ExecError
-			if errors.As(cause, &ee) && !strings.HasPrefix(ee.Code, "XX") {
-				return ee
-			}
-			var pe *optimizer.PlanError // folded while planning
-			if errors.As(cause, &pe) && strings.HasPrefix(pe.Code, "22") {
-				return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
-			}
-			name := ""
-			if ci < len(tbl.NamedChecks) {
-				name = tbl.NamedChecks[ci].Name
-			}
-			return &ExecError{
-				Code: "XX000",
-				Message: fmt.Sprintf("internal error: could not evaluate check constraint %q on relation %q (%s): %v",
-					name, tbl.Name, stage, cause),
-			}
-		}
-		stmts, err := parser.Parse(fullSQL)
+		applyEnumColumns(values, enums)
+	}
+	for _, check := range checks {
+		ci := check.index
+		result, err := evalExpr(check.expr, values, ctx)
 		if err != nil {
-			return unevaluable("parse", err)
-		}
-		if len(stmts) == 0 {
-			return unevaluable("parse", fmt.Errorf("no statement produced"))
-		}
-		plan, err := optimizer.Plan(stmts[0], storedPlanCatalog(ctx))
-		if err != nil {
-			return unevaluable("plan", err)
-		}
-		op, err := buildStatementScoped(plan)
-		if err != nil {
-			return unevaluable("build", err)
-		}
-		synthCtx := *ctx
-		synthCtx.Params = params
-		if err := op.Open(&synthCtx); err != nil {
-			op.Close()
-			return unevaluable("open", err)
-		}
-		slot, err2 := op.Next()
-		// Read slot data BEFORE Close (Close releases the backing row memory).
-		var result Datum
-		hasResult := false
-		if err2 == nil && slot != nil {
-			sr := slotRow(slot)
-			if len(sr) > 0 {
-				result = sr[0]
-				hasResult = true
-			}
-		}
-		op.Close()
-		if !hasResult {
-			if err2 != nil {
-				return unevaluable("next", err2)
-			}
-			return unevaluable("next", fmt.Errorf("evaluation produced no result"))
+			return err
 		}
 		// NULL check result → pass (SQL NULL is not a constraint failure)
 		if result.IsNull() {

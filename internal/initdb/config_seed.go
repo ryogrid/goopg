@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/tsearch"
 )
 
 // GUCSetting is a single name=value GUC override seeded into
@@ -32,9 +33,6 @@ type GUCSetting struct {
 // commented-out) assignment line is rewritten in place, otherwise a new
 // line is appended.
 func seedPostgresqlConf(abs, tsConfig, passwordEncryption string, allowGroupAccess bool, localeGUCs, extra []GUCSetting) error {
-	if tsConfig == "" && passwordEncryption == "" && !allowGroupAccess && len(localeGUCs) == 0 && len(extra) == 0 {
-		return nil
-	}
 	path := filepath.Join(abs, "postgresql.conf")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -53,10 +51,8 @@ func seedPostgresqlConf(abs, tsConfig, passwordEncryption string, allowGroupAcce
 		lines = replaceGUCValue(lines, g.Name, g.Value)
 	}
 
-	if tsConfig != "" {
-		// initdb.c:1343 always prefixes the catalog schema.
-		lines = replaceGUCValue(lines, "default_text_search_config", "pg_catalog."+tsConfig)
-	}
+	// initdb.c:1343 always prefixes the catalog schema.
+	lines = replaceGUCValue(lines, "default_text_search_config", "pg_catalog."+tsConfig)
 	if passwordEncryption != "" {
 		// initdb.c:1402-1413: md5 is chosen as the encryption when an md5
 		// auth method was selected (unless scram-sha-256 was chosen for the
@@ -168,4 +164,56 @@ func gucValueRequiresQuotes(v string) bool {
 		return strings.Trim(rest, gucLetters) != ""
 	}
 	return true // all else must be quoted
+}
+
+// textSearchConfigOf is find_matching_ts_config: the configuration for the language of a
+// value of lc_ctype, or simple.
+func textSearchConfigOf(ctype string) string {
+	if i := strings.IndexAny(ctype, "_-.@"); i >= 0 {
+		ctype = ctype[:i]
+	}
+	language := strings.ToLower(ctype)
+	if name, ok := textSearchLanguages[language]; ok {
+		return name
+	}
+	for _, c := range tsearch.Configs() { // the full name of the language
+		if c.Name == language {
+			return language
+		}
+	}
+	return "simple"
+}
+
+var textSearchLanguages = map[string]string{
+	"ar":    "arabic",
+	"hy":    "armenian",
+	"eu":    "basque",
+	"ca":    "catalan",
+	"da":    "danish",
+	"nl":    "dutch",
+	"c":     "english",
+	"posix": "english",
+	"en":    "english",
+	"et":    "estonian",
+	"fi":    "finnish",
+	"fr":    "french",
+	"de":    "german",
+	"el":    "greek",
+	"hi":    "hindi",
+	"hu":    "hungarian",
+	"id":    "indonesian",
+	"ga":    "irish",
+	"it":    "italian",
+	"lt":    "lithuanian",
+	"ne":    "nepali",
+	"no":    "norwegian",
+	"pt":    "portuguese",
+	"ro":    "romanian",
+	"ru":    "russian",
+	"sr":    "serbian",
+	"es":    "spanish",
+	"sv":    "swedish",
+	"ta":    "tamil",
+	"tr":    "turkish",
+	"yi":    "yiddish",
 }

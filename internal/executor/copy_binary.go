@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/adt/fixedgeo"
 )
 
@@ -117,7 +118,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			return rows, true, pos, nil
 		}
 		if int(fieldCount) != len(cols) {
-			return nil, false, 0, &ExecError{Code: "22P04", Message: fmt.Sprintf("row field count is %d, expected %d", fieldCount, len(cols))}
+			return rows, false, start, &ExecError{Code: "22P04", Message: fmt.Sprintf("row field count is %d, expected %d", fieldCount, len(cols))}
 		}
 		pos += 2
 		row := make(Row, fieldCount)
@@ -132,7 +133,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 				continue
 			}
 			if length < 0 {
-				return nil, false, 0, &ExecError{Code: "22P04", Message: "invalid field size"}
+				return rows, false, start, &copyColumnError{cols[i].Name, nil, &ExecError{Code: "22P04", Message: "invalid field size"}}
 			}
 			if pos+int(length) > len(data) {
 				return rows, false, start, nil
@@ -141,13 +142,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			pos += int(length)
 			d, err := copyBinaryToDatum(cols[i].Type, payload)
 			if err != nil {
-				var ee *ExecError
-				if errors.As(err, &ee) {
-					// A receive function's own SQLSTATE and message reach
-					// the client as PG reports them.
-					return nil, false, 0, err
-				}
-				return nil, false, 0, fmt.Errorf("column %q: %w", cols[i].Name, err)
+				return rows, false, start, &copyColumnError{cols[i].Name, payload, err}
 			}
 			row[i] = d
 		}
@@ -321,6 +316,18 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		b := make([]byte, 8)
 		binary.BigEndian.PutUint64(b, v)
 		return b, nil
+	case "tsvector":
+		v, err := tsearch.ParseVector(d.StringValue())
+		if err != nil {
+			return nil, tsError(err, 0)
+		}
+		return v.Send(), nil
+	case "tsquery":
+		q, err := tsearch.ParseQuery(d.StringValue(), nil)
+		if err != nil {
+			return nil, tsError(err, 0)
+		}
+		return q.Send(), nil
 	case "uuid":
 		// uuid_send (postgres/src/backend/utils/adt/uuid.c:192) is
 		// pq_sendbytes(uuid->data, UUID_LEN) — the raw 16 bytes, which is
@@ -629,6 +636,18 @@ func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 			return Datum{}, binaryLengthError(len(payload), 8)
 		}
 		return NewIntDatum(int64(binary.BigEndian.Uint64(payload))), nil
+	case "tsvector":
+		v, err := tsearch.ReceiveVector(payload)
+		if err != nil {
+			return Datum{}, tsError(err, 0)
+		}
+		return NewStringDatum(v.String()), nil
+	case "tsquery":
+		q, err := tsearch.ReceiveQuery(payload)
+		if err != nil {
+			return Datum{}, tsError(err, 0)
+		}
+		return NewStringDatum(q.String()), nil
 	case "uuid":
 		// uuid_recv (uuid.c:181) copies exactly UUID_LEN bytes. The Datum is the
 		// canonical lowercase-with-dashes KindString the heap decode produces —

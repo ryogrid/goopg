@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
@@ -241,6 +242,8 @@ type Context struct {
 	parentVirtual map[[2]*catalog.Column][]optimizer.VirtualColumn
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
+	// tableChecks holds the compiled CHECK constraints of each table written.
+	tableChecks map[*catalog.Table]tableChecks
 	// domainColumns are the columns with such constraints.
 	domainColumns map[columnList][]domainColumn
 
@@ -450,6 +453,8 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// tsConfigs has the text search configurations that the statement uses.
+	tsConfigs map[uint32]*tsearch.Config
 	// keyEncoders are the key images of the types that the statement compares
 	// (key_image.go).
 	keyEncoders *keyEncoderCache
@@ -471,6 +476,8 @@ type Context struct {
 	// uniqueHolder is an open transaction that decides a conflict the last
 	// check found (noteKeyHolder).
 	uniqueHolder storage.TransactionID
+	// exclusionWait is what to report if the wait for it fails.
+	exclusionWait *lockWait
 
 	// heapFillfactorCache memoises the `fillfactor` reloption per relation
 	// OID for this session — goopg's stand-in for the rd_options PG reads off
@@ -577,6 +584,10 @@ type Context struct {
 	// nil means SQL built-ins like current_setting() cannot resolve
 	// session state in this context.
 	GetSetting func(name string) (string, bool)
+
+	// PlannerSettings returns the planner settings of the session, for the
+	// statements in functions; nil means the defaults.
+	PlannerSettings func() optimizer.PlannerSettings
 
 	// SetSetting applies a session or transaction-local GUC mutation.
 	// Wired by the server so SQL built-ins like set_config() can mutate
@@ -726,6 +737,12 @@ type Context struct {
 	// the first continuation as the DETAIL field and psql formats the rest as
 	// plain continuation lines in its output. M0097-0020.
 	NoticesWithDetail []NoticeWithDetail
+
+	// QueryText is what the client sent, to which the positions of errors refer.
+	QueryText string
+
+	// errContexts is error_context_stack.
+	errContexts *errContextEntry
 
 	// SendNotice, when non-nil, sends a NOTICE or WARNING to the client at once,
 	// as ereport does, so that it arrives before anything that may block and
@@ -1176,6 +1193,9 @@ type Context struct {
 	// round-trip probe unblock).
 	PgTSConfigRows func() [][]string
 
+	// PgTSConfigMapRows is the same for pg_ts_config_map.
+	PgTSConfigMapRows func() [][]string
+
 	// PgPublicationRows mirrors PgTSDictRows above for the pg_publication
 	// catalog table: it lists CurrentDatabaseOid's own CREATE PUBLICATION'd
 	// publications rather than always DefaultDBOid's (catalog.PubSub's
@@ -1557,7 +1577,7 @@ type SettingValue struct {
 // PostgreSQL's real-time notice delivery). M0100-0005.
 func (c *Context) AddNotice(msg string) {
 	if c.SendNotice != nil {
-		c.SendNotice("NOTICE", "00000", msg, "", "", "")
+		c.SendNotice("NOTICE", "00000", msg, "", "", c.noticeContext(""))
 		return
 	}
 	c.Notices = append(c.Notices, msg)
@@ -1571,7 +1591,7 @@ func (c *Context) AddNoticeFields(code, msg, detail, hint string) {
 	}
 	switch {
 	case c.SendNotice != nil:
-		c.SendNotice("NOTICE", code, msg, detail, hint, "")
+		c.SendNotice("NOTICE", code, msg, detail, hint, c.noticeContext(""))
 	case code == "00000" && detail == "" && hint == "":
 		c.AddNotice(msg)
 	default:
@@ -1639,7 +1659,7 @@ func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
 // possible; where is its CONTEXT, which the queue does not keep.
 func (c *Context) AddWarningFields(code, msg, detail, hint, where string) {
 	if c.SendNotice != nil {
-		c.SendNotice("WARNING", code, msg, detail, hint, where)
+		c.SendNotice("WARNING", code, msg, detail, hint, c.noticeContext(where))
 		return
 	}
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint, Detail: detail})

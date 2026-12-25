@@ -1,0 +1,42 @@
+\set SHOW_CONTEXT always
+create table a(i int, j text, k int[]); 
+CREATE TABLE
+do $$ declare r a; s record; begin select * into r from a; raise notice '%', r; select * into s from a; raise notice '%', s; for r in select * from a loop end loop; raise notice '%', r; execute 'select 1, 2 where false' into s; raise notice '% %', s, s is null; end $$;
+NOTICE:  (,,)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  (,,)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  (,,)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  (,) t
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+DO
+do $$ declare s record; begin for s in select 1 as a, 2 as b loop raise notice '%', s; end loop; raise notice '%', s; s := null; raise notice '%', s; raise notice '%', s.a; end $$;
+NOTICE:  (1,2)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  (1,2)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  <NULL>
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR:  record "s" is not assigned yet
+DETAIL:  The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT:  PL/pgSQL expression "s.a"
+PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare s record; begin for s in select 1 as a, 2 as b loop raise notice '%', s; end loop; s := row(3, 4); raise notice '% %', s, s.f1; raise notice '%', s.a; end $$;
+NOTICE:  (1,2)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  (3,4) 3
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR:  record "s" has no field "a"
+CONTEXT:  PL/pgSQL expression "s.a"
+PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare r a; begin insert into a values (5, 'x') returning * into r; r := row(8, 'n', null); insert into a values (r.*); insert into a select (r).*; r := null; insert into a values (r.*); end $$; select * from a;
+DO
+ i | j | k 
+---+---+---
+ 5 | x | 
+ 8 | n | 
+ 8 | n | 
+   |   | 
+(4 rows)
+

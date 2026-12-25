@@ -2593,7 +2593,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// apply AdjustIntervalForTypmod exactly as interval_in does at input.
 			v := row[i]
 			if v.Kind == KindString {
-				v = NewStringDatum(intervalBody(ctx, v.StringValue()))
+				if v, cerr = evalCast(v, "interval", pos, ctx); cerr != nil {
+					return cerr
+				}
 			}
 			coerced, cerr = roundIntervalDatumToTypmod(v, intervalColumnTypmod(col.Type))
 		case "numeric", "decimal":
@@ -2621,7 +2623,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			var text string
 			text, cerr = coerceTextLikeDatum(col.Type, row[i])
 			coerced = NewStringDatum(text)
-		case "uuid", "jsonb":
+		case "uuid", "jsonb", "bytea":
 			if row[i].Kind != KindString {
 				continue
 			}
@@ -5380,7 +5382,7 @@ func selfRowLockMember(ctx *Context, h storage.HeapTupleHeader) bool {
 // wait; a genuine concurrent updater is still handled by the caller's EPQ loop.
 // Each holder is waited on via waitForRowHolder, which registers a wait-for-graph edge,
 // so a lock cycle surfaces as a 40001 deadlock rather than hanging.
-func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16, reqStatus multixact.Status, pos int) error {
+func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16, reqStatus multixact.Status) error {
 	tupleTagged := false
 	for {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -5420,8 +5422,7 @@ func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storag
 			tupleTagged = true
 		}
 		for _, hx := range holders {
-			if err := waitForXact(ctx, hx); err != nil {
-				err.Pos = pos
+			if err := waitForXact(ctx, hx, &lockWait{waitLock, storage.ItemPointer{Block: blk, Offset: slot}, rel}); err != nil {
 				return err
 			}
 		}
@@ -6111,10 +6112,10 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
-		if err := waitForKeyHolders(ctx, pos, func() error { return check(1) }); err != nil {
+		if err := waitForKeyHolders(ctx, func() error { return check(1) }); err != nil {
 			return err
 		}
-		p.check = func() error { return waitForKeyHolders(ctx, pos, func() error { return check(2) }) }
+		p.check = func() error { return waitForKeyHolders(ctx, func() error { return check(2) }) }
 		p.free = func() bool { return check(2) == nil }
 		keepUniqueProbe(ctx, row, p)
 		return nil
@@ -6163,7 +6164,7 @@ func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
 		p := beginUniqueProbe(ctx, idx, cols, key)
 		once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
-		p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+		p.check = func() error { return waitForKeyHolders(ctx, once) }
 		if err := p.check(); err != nil {
 			return err
 		}
@@ -6231,7 +6232,7 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 			if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
 				return false, err
 			}
-			noteKeyHolder(ctx, tup.Header)
+			noteExclusionHolder(ctx, tup.Header, ptr, rel)
 			return true, (&ExecError{
 				Code:    "23P01",
 				Pos:     pos,
@@ -6243,7 +6244,7 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 	}
 	// Boxes that overlap are not equal, so the whole index is one stripe.
 	p := beginUniqueProbe(ctx, idx, cols, nil)
-	p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+	p.check = func() error { return waitForKeyHolders(ctx, once) }
 	if err := p.check(); err != nil {
 		return err
 	}
@@ -6266,10 +6267,10 @@ func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 		// liveness check runs per member (M0143-0010, same defect class as
 		// uniqueCheckWithWait).
 		stop := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, at uint16) bool {
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				liveConflict = true
-				noteKeyHolder(ctx, tuple.Header)
+				noteExclusionHolder(ctx, tuple.Header, storage.ItemPointer{Block: ptr.Block, Offset: at}, rel)
 				stop = true
 				return false
 			}
@@ -6394,8 +6395,8 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			if err := waitForXact(ctx, holder); err != nil {
-				err.Pos = pos
+			// PostgreSQL names the new tuple, which goopg stores after the check.
+			if err := waitForXact(ctx, holder, nil); err != nil {
 				return err
 			}
 			if err := scanOnce(); err != nil {

@@ -1,0 +1,56 @@
+\set VERBOSITY terse
+create table kw(key int, "table" int, value text);
+CREATE TABLE
+create function kwf() returns trigger language plpgsql as $$ begin new.key := new.key + 1; new.table := 7; select 'v' into new.value; return new; end $$;
+CREATE FUNCTION
+create trigger kwt before insert on kw for each row execute function kwf();
+CREATE TRIGGER
+insert into kw values (1, 2, 'a') returning *;
+ key | table | value 
+-----+-------+-------
+   2 |     7 | v
+(1 row)
+
+INSERT 0 1
+do $$ declare r record; begin select 1 as key, 2 as "select" into r; r.key := 5; r.select := 6; raise notice '% % %', r, r.key, r.select; end $$;
+NOTICE:  (5,6) 5 6
+DO
+select x.select, x.key from (select 1 as "select", 2 as key) x;
+ select | key 
+--------+-----
+      1 |   2
+(1 row)
+
+select (x).select from (select 1 as "select", 2 as key) x;
+ select 
+--------
+      1
+(1 row)
+
+select x.from, x.select as a from (select 1 as "select", 2 as "from") x where x.select = 1;
+ from | a 
+------+---
+    2 | 1
+(1 row)
+
+do $$ declare r record; x int; begin select 1 as key, 2 as "select" into r; raise notice '%', r.select; x := r.select; raise notice '%', x; x := r."select" + 1; raise notice '%', x; raise notice '%', r.nosuch; end $$;
+NOTICE:  2
+NOTICE:  2
+NOTICE:  3
+ERROR:  record "r" has no field "nosuch"
+do $$ declare x int; begin raise notice '%', 1/0; end $$;
+ERROR:  division by zero
+do $$ declare x int; begin raise notice '%', (select 1 limit 1), 2; end $$;
+ERROR:  too many parameters specified for RAISE
+do $$ begin raise nosuch; end $$;
+ERROR:  unrecognized exception condition "nosuch"
+do $$ begin raise notice '% %', 1; end $$;
+ERROR:  too few parameters specified for RAISE
+do $$ begin raise notice '% %% %', 1, null; end $$;
+NOTICE:  1 % <NULL>
+DO
+do $$ begin raise notice E'a\tb %', 'x, y' using detail = 'd', hint := 'h' || 'i'; end $$;
+NOTICE:  a	b x, y
+DO
+create function f() returns void language plpgsql as $$ begin raise notice '%'; end $$;
+ERROR:  too few parameters specified for RAISE

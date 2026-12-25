@@ -48,7 +48,7 @@ func resolveSortUsing(cat catalog.Catalog, sb parser.SortBy, e Expr) (*SortUsing
 	if err != nil {
 		return nil, err
 	}
-	if r.Builtin {
+	if r.Builtin || r.Call.OID < parsefunc.FirstGenbkiObjectID {
 		switch name {
 		case "<", ">", "~<~", "~>~", "*<", "*>":
 			return nil, nil

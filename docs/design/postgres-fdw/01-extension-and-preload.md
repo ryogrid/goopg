@@ -43,8 +43,9 @@ optional `.so` suffix removed, so `postgres_fdw`, `$libdir/postgres_fdw` and
 path is accepted but never needed (R3).
 
 The four entries of the former `knownExtensions` moved into this registry.
-`pg_prewarm` runs its real scripts too; `amcheck`, `hstore` and
-`injection_points` keep their built-in Go implementations and have empty scripts.
+`pg_prewarm` runs its real scripts too; `amcheck` and `injection_points` keep
+their built-in Go implementations and have empty scripts. That of `hstore` creates
+only the type with its input and output functions; the rest is built in.
 
 ### The `postgres_fdw` extension
 

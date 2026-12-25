@@ -17,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -3156,13 +3157,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// M0141-S2b-4d: the hashed DISTINCT's `Group Key:` (explain.c
 		// show_agg_keys) lists the distinct clause in PG's order — the ORDER
 		// BY items first (Distinct.SortKeys), else every output column.
-		keys := p.SortKeys
-		if len(keys) != len(p.Output()) {
-			keys = keys[:0:0]
-			for i, c := range p.Output() {
-				keys = append(keys, optimizer.SortKey{Expr: &optimizer.ColumnRef{Index: i, Name: c.Name, Type: c.Type}})
-			}
-		}
+		keys := p.Keys()
 		// Rendered as the *optimizer.Aggregate arm renders a HashAggregate's
 		// keys: a ColumnRef chases past republishing layers to the source PG
 		// prints, and no OUTER_VAR wrap (the hash sits on its input). A
@@ -4694,7 +4689,7 @@ func nestLoopParamThroughOuter(x *optimizer.OuterColumnRef, reg *subPlanReg, use
 	}
 	if rel := reg.names().resolveLabelInAncestor(anc, x.Name); rel != "" {
 		if useLabel {
-			return rel + "." + x.Name, true
+			return explainIdent(rel) + "." + explainIdent(x.Name), true
 		}
 		return "", false
 	}
@@ -4851,6 +4846,9 @@ type explainEnv struct {
 	regOID func(typ, text string) (uint32, bool)
 	// constant prints a constant that is coerced to a type.
 	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
+	// regText is what the output function writes for such a literal.
+	regText func(typ, text string) string
+	catalog catalog.Catalog
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4870,7 +4868,13 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 		}
 		oid, err := regIdentifierOIDFromDatum(v, typ)
 		return oid, err == nil
-	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }}
+	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }, func(typ, text string) string {
+		v, err := regIdentifierInput(NewStringDatum(text), typ, ctx, 0)
+		if err != nil {
+			return text
+		}
+		return OutputText(ctx, catalog.Type{Name: typ}, v)
+	}, ctx.Catalog}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -5976,7 +5980,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		defer restore()
 		if reg != nil && reg.paramInner {
 			if rel := reg.names().resolveLabelInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-				return rel + "." + x.Name
+				return explainIdent(rel) + "." + explainIdent(x.Name)
 			}
 			// M0146-0042: an ambiguous name (two relations of the outer
 			// plan expose it) narrows by the reference's binding id before
@@ -5985,7 +5989,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			// branch's `item`).
 			if x.SourceTableIdx != 0 {
 				if rel := reg.names().resolveLabelInAncestorSrc(reg.ancestorNode(), x.Name, x.SourceTableIdx); rel != "" {
-					return rel + "." + x.Name
+					return explainIdent(rel) + "." + explainIdent(x.Name)
 				}
 			}
 		}
@@ -5998,7 +6002,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// resolve the name against the ancestor plan node
 		// (push_ancestor_plan).
 		if rel := reg.names().resolveInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-			return rel + "." + x.Name
+			return explainIdent(rel) + "." + explainIdent(x.Name)
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
@@ -6062,7 +6066,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if l, r, ok := formatConvertedOperands(x, reg, qualify); ok {
 			return "(" + l + " " + x.Op.String() + " " + r + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + formatExprQual(x.Right, reg, qualify) + ")"
+		right := formatExprQual(x.Right, reg, qualify)
+		if _, ok := x.Right.(*optimizer.StringConst); ok {
+			switch x.Op {
+			case parser.OpJSONGet, parser.OpJSONGetText:
+				right += "::text"
+			case parser.OpJSONPathGet, parser.OpJSONPathGetText:
+				right += "::text[]"
+			}
+		}
+		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
@@ -6079,6 +6092,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// even when the operator resolution added it implicitly.
 		if isTimeOfDaySource(x.SourceType) && x.TargetType == "interval" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::interval"
+		}
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok && isRegIdentifierTypeName(x.TargetType) {
+			text := lit.Value
+			if reg != nil && reg.regText != nil {
+				text = reg.regText(x.TargetType, text)
+			}
+			return quoteLiteral(text) + "::" + x.TargetType
 		}
 		if x.Explicit {
 			if txt, ok := explicitCastText(x, reg, qualify); ok {
@@ -6110,10 +6130,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
+		if x.Math != nil && x.Math.Coercion {
+			return formatExprQual(x.CastForm(), reg, qualify)
+		}
 		if x.Cast != nil {
 			// get_func_expr with showimplicit; see explainScanProjectionOutput.
 			typ, ok := castTypeName(x.Cast.TargetType, 0)
@@ -6121,6 +6147,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				typ = x.Cast.TargetType
 			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
+		if x.Math != nil && x.Math.Name == "overlaps" && len(x.Args) == 4 {
+			parts := make([]any, 4)
+			for i, a := range x.Args {
+				if c, ok := a.(*optimizer.CastExpr); ok && !c.Explicit {
+					a = c.Operand
+				}
+				parts[i] = formatExprQual(a, reg, qualify)
+			}
+			return fmt.Sprintf("((%s, %s) OVERLAPS (%s, %s))", parts...)
 		}
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
@@ -6243,21 +6279,18 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.Star && len(x.Args) == 0 && !x.Distinct {
 			return x.Name + "(*)"
 		}
-		args := make([]string, len(x.Args))
+		name := strings.ToLower(x.Name)
+		if x.RoutineOID != 0 {
+			name = "" // its arguments have the casts
+		}
+		args := reg.argTexts(name, x.Args, nil, func(a optimizer.Expr) string { return formatExprQual(a, reg, qualify) })
 		for i, a := range x.Args {
-			args[i] = formatExprQual(a, reg, qualify)
 			// M0148-0001f3: a string literal is an unknown-type Const that
 			// parse analysis coerces to the parameter's type, and
 			// get_const_expr labels a text Const: `string_agg((x)::text,
 			// ','::text)`, `regexp_split_to_array(t, ','::text)`.
 			if sc, isStr := a.(*optimizer.StringConst); isStr && literalArgIsText(x, i) {
-				args[i] = "'" + strings.ReplaceAll(sc.Value, "'", "''") + "'::text"
-			}
-			// M0146-0005cn: a text-only function's string argument is
-			// coerced to text, and get_func_expr shows argument coercions
-			// (`substr((ca_zip)::text, 1, 5)`, `upper((ca_country)::text)`).
-			if i == 0 && textOnlyFuncs[strings.ToLower(x.Name)] && isCharOrVarchar(a) {
-				args[i] = "(" + args[i] + ")::text"
+				args[i] = quoteLiteral(sc.Value) + "::text"
 			}
 		}
 		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
@@ -6273,7 +6306,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if kw, ok := explainKeywordFuncs[strings.ToLower(x.Name)]; ok {
 			return kw + "(" + strings.Join(args, ", ") + ")"
 		}
-		return x.Name + "(" + strings.Join(args, ", ") + ")"
+		fn := x.Name
+		if !strings.Contains(fn, ".") && fn != "GROUPING" {
+			fn = pgQuoteIdent(fn) // "left"(...)
+		}
+		return fn + "(" + strings.Join(args, ", ") + ")"
 	case *optimizer.ParamRef:
 		return fmt.Sprintf("$%d", x.Number)
 	case *optimizer.ExecParamRef:
@@ -6291,11 +6328,21 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "'" + strings.ReplaceAll(typedLiteralValueText(x.Type, x.Value), "'", "''") + "'::" + typedLiteralTypeName(x.Type)
 	case *optimizer.IntervalLit:
-		// `interval 'N' <unit>` (Qualified) folds the unit into the
-		// literal text so the rendering stays a single typed constant.
+		// A Const upstream: the value as interval_out prints it.
+		y := *x
+		if d, err := evalIntervalLit(&y); err == nil {
+			mod := ""
+			if x.Typmod != 0 {
+				mod = datetime.IntervalTypmodSQL(x.Typmod)
+			}
+			return "'" + datetime.FormatInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()) + "'::interval" + mod
+		}
 		lit := x.Value
 		if x.Unit != "" {
 			lit += " " + x.Unit
+		}
+		if d, err := evalIntervalLit(x); err == nil {
+			lit = d.Format()
 		}
 		return "'" + strings.ReplaceAll(lit, "'", "''") + "'::interval"
 	case *optimizer.ExistsExpr:
@@ -7338,11 +7385,6 @@ func stringTypeName(e optimizer.Expr) string {
 		}
 	}
 	return ""
-}
-
-func isCharOrVarchar(e optimizer.Expr) bool {
-	k := stringTypeName(e)
-	return k == "varchar" || k == "bpchar"
 }
 
 // formatConvertedOperands renders an operator the way make_op resolves it: an

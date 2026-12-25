@@ -72,6 +72,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -140,6 +141,8 @@ type joinlistProblem struct {
 	// `buildInitialRels` can store it on the search context. nil for
 	// inner-join-only FROM clauses. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// leafRanks is the place of each leaf in PostgreSQL's joinlist, nil for the same.
+	leafRanks []int
 
 	// tupleFraction is the query's `root->tuple_fraction`, applied to the
 	// TOP-level problem only (see makeRelFromJoinlist).
@@ -655,6 +658,12 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	if err != nil {
 		return joinlistRel{}, err
 	}
+	if prob.leafRanks != nil {
+		s.itemRank = make([]int, len(items))
+		for i, it := range items {
+			s.itemRank[i] = slices.Min(prob.leafRanks[it.lo:it.hi])
+		}
+	}
 	for i, it := range items {
 		// The joins above can still be offered to the wrapper of this one.
 		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
@@ -697,7 +706,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0200: an ANTI join's qual is never a class member (it is
 	// outerjoin-delayed in PG's distribute_qual_to_rels), so its RHS's
 	// clauses stay out of the equivalence classes.
-	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis))
+	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis), nullableSides(sjis)...)
 	s.clauses.dropVolatileKeys(prob.cat)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
@@ -971,6 +980,22 @@ func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 		}
 	}
 	return r
+}
+
+// nullableSides are the sides that the outer joins fill up with NULLs.
+func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
+	for _, sj := range sjis {
+		if sj == nil {
+			continue
+		}
+		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull {
+			sides = append(sides, sj.SynRighthand)
+		}
+		if sj.Jointype == parser.JoinFull {
+			sides = append(sides, sj.SynLefthand)
+		}
+	}
+	return sides
 }
 
 func onlySemiJoins(sjis []*SpecialJoinInfo) bool {
