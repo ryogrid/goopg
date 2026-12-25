@@ -304,3 +304,5 @@ busy with other work, so only large differences mean anything.
 
 **What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. goopg needs seven times the instructions at the coordinator (2.3
 against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row once; PostgreSQL does not copy it.
+
+`bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.
