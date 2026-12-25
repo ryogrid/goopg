@@ -384,7 +384,8 @@ order of the relations, partitioned tables on the way down included, as `add_oth
 entries when the scan is made. Pruning runs later here than in PostgreSQL, so `renumberMembers` does the last step again after it, before there are
 any paths. The relations of an INSERT's SELECT that is pulled up begin at 3. The sharding list went from 127 to 74 entries by this.
 Open: relations are still found by name within `transformFromClause` order; the two causes above; members that a constraint excludes have a number in
-PostgreSQL but not here if the statement is planned a second time (`planPruned`); UPDATE and DELETE count from their own list.
+PostgreSQL but not here if the statement is planned a second time (`planPruned`). In an UPDATE or DELETE of views, `rewriteTargetView` adds one entry for
+each view after FROM; the last one is the table (`foreignRTable.views`).
 
 ## 9. Names, casts and labels
 
