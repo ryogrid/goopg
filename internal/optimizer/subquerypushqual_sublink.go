@@ -84,11 +84,19 @@ func pushValuesIntoSublinks(s *parser.SelectStmt, cat catalog.Catalog, scope *rt
 				if !ok || !readsOuterQuery(r, inner) {
 					continue
 				}
-				if v, ok := valueOf(r); ok && v.fits(inner[own.item].typeOf(own.column, cat)) {
-					conds = append(conds, parser.NewBinaryOp(link.Pos(), parser.OpEq, l, v.value))
+				v, ok := valueOf(r)
+				if !ok || !v.fits(inner[own.item].typeOf(own.column, cat)) {
+					continue
 				}
+				conds = append(conds, parser.NewBinaryOp(link.Pos(), parser.OpEq, l, v.value))
 			}
-			if len(conds) == written {
+			changes := len(conds) > written
+			if e, ok := c.(*parser.ExistsExpr); !ok || e.Negated {
+				// The join search has the constants of a semi join's classes, but for an
+				// anti join only that of the linked column (deriveOuterLinkConstants).
+				conds = append(sameValues(sub, conds[:written], conds[written:], inner, cat), conds[written:]...)
+			}
+			if !changes {
 				continue
 			}
 			body := *sub
@@ -138,15 +146,7 @@ func (v columnValue) fits(sig string) bool {
 // together with it, equates to a constant.
 func columnValues(s *parser.SelectStmt, where []parser.Expr, items []*qualItem, cat catalog.Catalog) map[itemColumn]columnValue {
 	values := map[itemColumn]columnValue{}
-	conds := slices.Clone(where)
-	for _, f := range s.FromExprs {
-		for _, j := range f.Joins {
-			if j.Type != parser.JoinInner {
-				break // of a join above it the ON restricts still, but that is rare
-			}
-			conds = splitParserConjuncts(j.On, conds)
-		}
-	}
+	conds := withInnerJoins(s, where)
 	for _, c := range conds {
 		if col, value, ok := columnIsValue(c); ok {
 			if at, ok := resolveQualColumn(col, items); ok {
@@ -204,4 +204,62 @@ func withSublink(c parser.Expr, body *parser.SelectStmt) parser.Expr {
 		return &exists
 	}
 	return c
+}
+
+// sameValues is conds with conditions `column = value` for the columns that it makes
+// equal to those of linked, which are such conditions, in place of the equalities.
+func sameValues(sub *parser.SelectStmt, conds, linked []parser.Expr, items []*qualItem, cat catalog.Catalog) (out []parser.Expr) {
+	if len(linked) == 0 || len(items) < 2 {
+		return conds
+	}
+	written := append(slices.Clip(conds), linked...)
+	all, known := columnValues(sub, written, items, cat), map[itemColumn]columnValue{}
+	for _, c := range written {
+		if col, _, ok := columnIsValue(c); ok {
+			if at, ok := resolveQualColumn(col, items); ok {
+				known[at] = all[at]
+			}
+		}
+	}
+	for i, c := range withInnerJoins(sub, conds) {
+		l, r, ok := columnEquality(c)
+		if !ok {
+			if i < len(conds) {
+				out = append(out, c)
+			}
+			continue
+		}
+		at, okL := resolveQualColumn(l, items)
+		bt, okR := resolveQualColumn(r, items)
+		a, hasA := all[at]
+		b, hasB := all[bt]
+		same := okL && okR && hasA && hasB && parserExprsSame(a.value, b.value)
+		for _, col := range []*parser.ColumnRef{l, r} {
+			at, ok := resolveQualColumn(col, items)
+			v, has := all[at]
+			if _, done := known[at]; ok && has && !done {
+				known[at] = v
+				out = append(out, parser.NewBinaryOp(c.Pos(), parser.OpEq, col, v.value))
+			}
+		}
+		if i < len(conds) && !same {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// withInnerJoins is where with the ON conditions that hold for all rows of the FROM
+// clause of s, or for all in which their columns are not null.
+func withInnerJoins(s *parser.SelectStmt, where []parser.Expr) []parser.Expr {
+	conds := slices.Clone(where)
+	for _, f := range s.FromExprs {
+		for _, j := range f.Joins {
+			if j.Type != parser.JoinInner {
+				break // of a join above it the ON restricts still, but that is rare
+			}
+			conds = splitParserConjuncts(j.On, conds)
+		}
+	}
+	return conds
 }

@@ -60,3 +60,10 @@ EXPLAIN (COSTS OFF) select c, d, count(*) from ej group by rollup(c, d) order by
 select c, qty, x from ej, ei where c=qty and x<20 order by qty desc, c, x, o_orderkey limit 5;
 select distinct c, d from ej order by d, c desc, d desc limit 5;
 select sum(s) from (select sum(c) over (order by c, d, c) s from ej) q;
+SET enable_nestloop = off;
+EXPLAIN (COSTS OFF) SELECT * FROM ej WHERE o_orderkey = 2 AND NOT EXISTS (SELECT FROM ei e, ej x WHERE x.c = e.l_orderkey AND e.l_orderkey = ej.o_orderkey);
+RESET enable_nestloop;
+SELECT count(*) FROM ej WHERE o_orderkey = 2 AND NOT EXISTS (SELECT FROM ei e LEFT JOIN ej x ON x.c = e.l_orderkey WHERE e.l_orderkey = ej.o_orderkey);
+SELECT count(*) FROM ej WHERE o_orderkey = 2 AND NOT EXISTS (SELECT FROM ei e, ej x WHERE x.c = e.l_orderkey AND e.l_orderkey = ej.o_orderkey AND x.c = 3);
+SELECT count(*) FROM ej WHERE o_orderkey = 2 AND NOT EXISTS (SELECT FROM ei e, ej x, ej y WHERE x.c = e.l_orderkey AND e.l_orderkey = ej.o_orderkey AND x.c = 2 AND x.c = y.o_orderkey AND y.o_orderkey = e.x);
+SELECT count(*) FROM ej WHERE o_orderkey = 2 AND NOT EXISTS (SELECT FROM ei e, ej x, ej y WHERE x.c = e.l_orderkey AND e.l_orderkey = ej.o_orderkey AND x.c = 2 AND x.c = y.o_orderkey AND y.o_orderkey = 2);

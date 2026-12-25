@@ -240,3 +240,18 @@ Sort
 73|0
 72|0
 1258065166
+Nested Loop Anti Join
+  Disabled: true
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Nested Loop
+        Disabled: true
+        ->  Seq Scan on ej x
+              Filter: (c = 2)
+        ->  Materialize
+              ->  Index Only Scan using ei_k on ei e
+                    Index Cond: (l_orderkey = 2)
+0
+1
+1
+0
