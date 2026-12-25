@@ -162,7 +162,11 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 	}
 	start := time.Now()
 	selected := columnsToAnalyze(tbl, cols)
-	stats, dead, err := analyzeRelationCtx(ctx, selected)
+	var indexes []*catalog.Index // with expressions, unless there is a column list
+	if cols == nil {
+		indexes = expressionIndexes(ctx, tbl)
+	}
+	stats, keys, dead, err := analyzeRelationCtx(ctx, selected, indexes)
 	if err != nil {
 		return err
 	}
@@ -177,6 +181,14 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 	if werr := persistStatsToPGStatistic(ctx, selected, stats); werr != nil {
 		// Non-fatal: stats are in memory; log and continue.
 		_ = werr
+	}
+	for i, idx := range indexes {
+		if keys[i] == nil {
+			continue // no sampled row is in the index
+		}
+		if err := setIndexKeyRelation(ctx, idx, keys[i]); err != nil {
+			return err
+		}
 	}
 	reportAnalyze(ctx, tbl, stats.RowCount, dead, cols == nil, start)
 	return nil
@@ -813,8 +825,9 @@ func analyzeSeedFor(tbl *catalog.Table) int64 {
 // analyzeRelationCtx is the Context-aware entry point that
 // honours StatsTarget / AnalyzeRandSeed.
 //
-// dead is the estimated number of dead rows.
-func analyzeRelationCtx(ctx *Context, tbl *catalog.Table) (stats *catalog.TableStats, dead int64, err error) {
+// dead is the estimated number of dead rows, and keys are the statistics of the
+// expressions of indexes.
+func analyzeRelationCtx(ctx *Context, tbl *catalog.Table, indexes []*catalog.Index) (stats *catalog.TableStats, keys []*catalog.Table, dead int64, err error) {
 	target := ctx.StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
@@ -823,7 +836,17 @@ func analyzeRelationCtx(ctx *Context, tbl *catalog.Table) (stats *catalog.TableS
 	if seed == 0 {
 		seed = analyzeSeedFor(tbl)
 	}
-	return analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, target, rand.New(rand.NewSource(seed)), ctx.MultiXact, ctx)
+	var sample *relationSample
+	stats, sample, err = analyzeRelationSample(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, target, rand.New(rand.NewSource(seed)), ctx.MultiXact, ctx, len(indexes) > 0)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(sample.rows) > 0 {
+		keys, err = computeIndexStats(ctx, indexes, sample.rows, target, stats.RowCount)
+	} else {
+		keys = make([]*catalog.Table, len(indexes))
+	}
+	return stats, keys, sample.deadRows, err
 }
 
 // analyzeRelation is kept as a thin wrapper for tests that don't
@@ -849,9 +872,24 @@ func analyzeRelation(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catal
 // session context is available (falls back to ISO/MDY, matching
 // Datum.Format()'s pre-existing hardcoded default).
 func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (stats *catalog.TableStats, dead int64, err error) {
-	sample, err := acquireSampleRows(pool, mgr, cat, tbl, sampleRowsWanted(tbl, target), rng, mxs, dsCtx)
+	stats, sample, err := analyzeRelationSample(pool, mgr, cat, tbl, target, rng, mxs, dsCtx, false)
 	if err != nil {
 		return nil, 0, err
+	}
+	return stats, sample.deadRows, nil
+}
+
+// analyzeRelationSample is analyzeRelationWith that returns the sample too. An
+// index expression has the default statistics target, so exprs makes the sample
+// large enough for it.
+func analyzeRelationSample(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context, exprs bool) (stats *catalog.TableStats, sample *relationSample, err error) {
+	wanted := sampleRowsWanted(tbl, target)
+	if exprs {
+		wanted = max(wanted, target*upstreamSampleMultiplier)
+	}
+	sample, err = acquireSampleRows(pool, mgr, cat, tbl, wanted, rng, mxs, dsCtx)
+	if err != nil {
+		return nil, nil, err
 	}
 	stats = &catalog.TableStats{
 		RowCount: sample.totalRows,
@@ -868,7 +906,7 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 		if tbl.Stats != nil {
 			stats.Columns = tbl.Stats.Columns
 		}
-		return stats, sample.deadRows, nil
+		return stats, sample, nil
 	}
 	stats.Columns = computeSampleStats(tbl, sample.rows, target, stats.RowCount, false, dsCtx)
 	// B-05a: extended statistics (pg_statistic_ext_data _data write path).
@@ -879,7 +917,7 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 	if dsCtx != nil {
 		_ = buildAndStoreExtStatistics(dsCtx, tbl, target, sample.rows, stats.RowCount)
 	}
-	return stats, sample.deadRows, nil
+	return stats, sample, nil
 }
 
 // relationSample is what an acquisition function of ANALYZE returns.
@@ -1424,6 +1462,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		pos int
 	}
 	var corrPairs []valuePosition
+	compare := statCompare(colType, dsCtx)
 
 	for _, row := range sample {
 		if colIdx >= len(row) {
@@ -1517,7 +1556,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		// clustered inside an unrelated [0.12,0.15] correlation band under
 		// the old unstable sort.
 		sort.SliceStable(corrPairs, func(i, j int) bool {
-			cmp, err := compareDatum(corrPairs[i].d, corrPairs[j].d, 0)
+			cmp, err := compare(corrPairs[i].d, corrPairs[j].d)
 			if err != nil {
 				return false
 			}
@@ -1525,7 +1564,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		})
 		// Verify sort succeeded: if the first pair comparison failed, skip
 		// the correlation (it stays 0).
-		if _, err := compareDatum(corrPairs[0].d, corrPairs[1].d, 0); err == nil {
+		if _, err := compare(corrPairs[0].d, corrPairs[1].d); err == nil {
 			var corrXYSum float64
 			for sortedPos, vp := range corrPairs {
 				corrXYSum += float64(vp.pos) * float64(sortedPos)
@@ -1575,7 +1614,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		if !orderable {
 			return false
 		}
-		cmp, err := compareDatum(buckets[i].val, buckets[j].val, 0)
+		cmp, err := compare(buckets[i].val, buckets[j].val)
 		if err != nil {
 			return false
 		}
@@ -1662,9 +1701,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		}
 	}
 
-	// Histogram boundaries from the non-MCV portion. Sortable
-	// kinds only; non-orderable kinds (bytes, interval) leave
-	// Histogram empty.
+	// Histogram boundaries from the non-MCV portion.
 	nonMCV := buckets[mcvCount:]
 	if len(nonMCV) < 2 {
 		return stats
@@ -1684,7 +1721,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if len(expanded) < 2 {
 		return stats
 	}
-	sortErr := sortDatumsAscending(expanded)
+	sortErr := sortDatumsAscending(expanded, compare)
 	if sortErr != nil {
 		// Defensive: compareDatum complained about a kind we
 		// thought was orderable. Skip the histogram rather
@@ -1728,27 +1765,36 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	return stats
 }
 
-// isOrderableKind reports whether compareDatum produces a stable
-// total order for kind k. The histogram bucketer needs that;
-// kinds without one (bytes, interval) have empty histograms.
+// statCompare compares values of a column as its type sorts (compare_scalars),
+// not as their texts do.
+func statCompare(colType catalog.Type, ctx *Context) func(a, b Datum) (int, error) {
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	col := &optimizer.ColumnRef{Type: colType}
+	return func(a, b Datum) (int, error) { return compareValues(ctx, a, b, 0, col) }
+}
+
+// isOrderableKind reports whether statCompare produces a stable
+// total order for kind k. The histogram bucketer needs that.
 func isOrderableKind(k DatumKind) bool {
 	switch k {
-	case KindInt, KindBool, KindString, KindTime, KindNumeric:
+	case KindInt, KindBool, KindString, KindTime, KindNumeric, KindInterval, KindBytes, KindEnum:
 		return true
 	}
 	return false
 }
 
-// sortDatumsAscending sorts in place using compareDatum. Returns
+// sortDatumsAscending sorts in place using compare. Returns
 // the first comparison error encountered; on success the slice
 // is in ascending order.
-func sortDatumsAscending(ds []Datum) error {
+func sortDatumsAscending(ds []Datum, compare func(a, b Datum) (int, error)) error {
 	var firstErr error
 	sort.Slice(ds, func(i, j int) bool {
 		if firstErr != nil {
 			return false
 		}
-		cmp, err := compareDatum(ds[i], ds[j], 0)
+		cmp, err := compare(ds[i], ds[j])
 		if err != nil {
 			firstErr = err
 			return false

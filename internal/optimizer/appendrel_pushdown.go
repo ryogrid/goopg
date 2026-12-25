@@ -241,7 +241,8 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 					if c.Index < 0 || c.Index >= len(p.Targets) {
 						return nil, false
 					}
-					return cloneExprRefs(p.Targets[c.Index], scopeVeto, exprRewriter{})
+					t, ok := cloneExprRefs(p.Targets[c.Index], scopeVeto, exprRewriter{})
+					return atPositionOf(t, c), ok
 				}); !tok {
 					ok = false
 					break
@@ -356,6 +357,15 @@ func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, boo
 	return out, ok && fits && !sublink
 }
 
+// atPositionOf gives e, a copy, the position of c if it is a column too: by that,
+// foreignNeed knows a condition of a member.
+func atPositionOf(e Expr, c *ColumnRef) Expr {
+	if col, ok := e.(*ColumnRef); ok && c.pos > 0 {
+		col.pos = c.pos
+	}
+	return e
+}
+
 // appendRelConjunctPushable: only same-scope column references into the
 // appendrel's output, no outer references, no sublinks. A reference must
 // also name the output column it indexes: a Filter's references are not
@@ -403,7 +413,7 @@ func substituteProjectTargets(e Expr, targets []Expr) (Expr, bool) {
 				failed = true
 				return x
 			}
-			return t
+			return atPositionOf(t, cr)
 		},
 	})
 	if !ok || failed {

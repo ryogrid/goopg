@@ -21,6 +21,9 @@ type SpecialJoinInfo struct {
 	SynLefthand  RelSet // base+OJ relids syntactically within LHS
 	SynRighthand RelSet // base+OJ relids syntactically within RHS
 	Jointype     parser.JoinType
+	// grownFrom is the entry that this one stands for since a sublink of its ON
+	// clause has been pulled up (growSides).
+	grownFrom *SpecialJoinInfo
 	Ojrelid      int // outer join's RT index; 0 if none (SEMI/ANTI, or no RT entry yet)
 
 	// commute_above_l/r and commute_below_l/r replace PG≤15's delay_upper_joins
@@ -41,6 +44,9 @@ type SpecialJoinInfo struct {
 	// only be performed with the LHS probing — never as JOIN_RIGHT_ANTI
 	// (M0146-0005dj).
 	NullAware bool
+	// NullsInner says that the anti join was an outer join as written: the columns of
+	// the right side can be read above it and are NULL there (Join.NoMatch).
+	NullsInner bool
 
 	// Semi/anti fields — meaningful only for JOIN_SEMI; populated later (P1.4).
 	SemiCanBtree bool        // true if semi_operators are all btree
@@ -60,6 +66,11 @@ type SpecialJoinInfo struct {
 	// pathnode.c:1955-1975); goopg's rel carries no parse tree, so the
 	// pull-up answers it and records it here.
 	SemiRhsDistinct bool
+}
+
+// dropsInner reports whether nothing above the join sees its right side.
+func (sj *SpecialJoinInfo) dropsInner() bool {
+	return sj != nil && (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti && !sj.NullsInner)
 }
 
 // makeSpecialJoinInfo builds a SpecialJoinInfo for an outer/semi/anti join
@@ -144,44 +155,6 @@ func reduceRightLink(left, right RelSet) (jointype parser.JoinType, preserved, n
 	return parser.JoinLeft, right, left
 }
 
-// demotedAntiSJInfo builds an inert placeholder *SpecialJoinInfo for a
-// reduce_outer_joins-demoted ANTI join, at the ONE call site (planFromItem,
-// planner.go) that constructs its plan-tree *Join node with
-// self-contained bit0/bit1 numbering: the search's real per-call leaf numbering
-// is not available at construction time.
-//
-// M0142-0008a-3i-plumbing-c18 (design doc §54) found this producer left
-// `.SJInfo` nil, which made
-// `semiAntiLinksHaveSJInfos` decline every Q78-shaped ANTI join
-// (design doc §55, c19). `ctx.joinInfoList`'s deconstruction-time entries
-// (`makeSpecialJoinInfoScoped`) are NOT a usable fallback here: a leading
-// SEMI/ANTI link is deliberately excluded from that numbering by
-// `antiCollapsedJoins` (collapse.go, R41/K74) because it gets no
-// `rangeBinding`/leaf index there at all, so no relids in that space could
-// ever match `extractSearchLeaves`'s own — a fresh placeholder, renumbered
-// in place, is the only representation
-// that lines up.
-//
-// `extractSearchLeaves` (joinsearchseam.go) overwrites SynLefthand/
-// SynRighthand/MinLefthand/MinRighthand with real leaf-index bits once it
-// walks this node, and `LhsStrict` is left at its zero value: SEMI/ANTI never reads it
-// (`LhsStrict` gates only `Jointype == parser.JoinLeft`, joinsearchlevel.go
-// :288), so there is nothing to compute here that any reader would consult.
-func demotedAntiSJInfo(jt JoinType) *SpecialJoinInfo {
-	const synL, synR RelSet = 1, 2
-	pjt := parser.JoinSemi
-	if jt == JoinTypeAnti {
-		pjt = parser.JoinAnti
-	}
-	return &SpecialJoinInfo{
-		Jointype:     pjt,
-		SynLefthand:  synL,
-		SynRighthand: synR,
-		MinLefthand:  synL,
-		MinRighthand: synR,
-	}
-}
-
 func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, innerRels RelSet, joinQual parser.Expr, using *usingRelids, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), innerRels, joinQual, using, sc, item, lower)
 }
@@ -209,8 +182,12 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels 
 	}
 
 	// RIGHT: reduce_outer_joins has exchanged the sides in PostgreSQL.
-	if jointype == parser.JoinRight {
+	if jointype == parser.JoinRight || jointype == parser.JoinRightAnti {
+		anti := jointype == parser.JoinRightAnti
 		jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
+		if anti {
+			jointype = parser.JoinAnti
+		}
 		sj.Jointype, sj.Exchanged = jointype, true
 	}
 
@@ -354,7 +331,7 @@ func newSjiScope(from []parser.FromExpr, cat catalog.Catalog) *sjiScope {
 					add(inner)
 					continue
 				}
-				if j.Type == parser.JoinSemi || j.Type == parser.JoinAnti {
+				if j.Type == parser.JoinSemi {
 					sc.addLeaf(j.Right, cat, deferred)
 					deferred++
 					continue

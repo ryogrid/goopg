@@ -8779,6 +8779,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 		flagInval = true
 		droppedOIDs = append(droppedOIDs, dropOID)
+		if err := dropIndexStatistics(o.ctx, idx, dropOID); err != nil {
+			return err
+		}
 		if err := dropRelationStorage(o.ctx, rel, false); err != nil {
 			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 				ee.Pos = s.Pos()
@@ -16102,6 +16105,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// (encodeInetBTreeKey / decodeScalarBTreeKey). Both share the
 		// btree/inet_ops opclass (cidr binary-coerces to it).
 		isInetType(name) || isCidrType(name) ||
+		name == "jsonb" || // btree_jsonb_key.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
 		isMoneyTypeName(name)
 }

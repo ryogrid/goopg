@@ -382,7 +382,7 @@ func (s *searchCtx) tableoidBelowJoin(rel *RelOptInfo, i int) bool {
 	}
 	for _, sj := range s.joinInfoList {
 		switch sj.Jointype {
-		case parser.JoinLeft:
+		case parser.JoinLeft, parser.JoinAnti:
 			if relsOverlap(sj.SynRighthand, rel.Relids) {
 				return true
 			}
@@ -726,6 +726,9 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 	m := joinrel.part.members[at]
 	if m == nil {
 		// build_child_join_rel
+		if s.memberJoins != nil {
+			*s.memberJoins++
+		}
 		rows, width := own.builder.sizeJoinRel(c1, c2, ownClauses, sj)
 		if !(rows >= 1) {
 			rows = 1
@@ -738,6 +741,7 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 		child.OutputCols, child.OutputColsKnown = joinrel.OutputCols, joinrel.OutputColsKnown
 		child.usefulKeys, child.pathkeyClass = joinrel.usefulKeys, joinrel.pathkeyClass
 		child.joinNarrow = joinrel.joinNarrow
+		child.nullsInner = joinrel.nullsInner
 		child.memberRels = slices.Concat(c1.baseMembers(), c2.baseMembers())
 		child.publishedMembers = slices.Clone(c1.publishedBaseMembers())
 		child.colVarFrom, child.colVarPending = [2]*RelOptInfo{c1, nil}, true

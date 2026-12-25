@@ -198,7 +198,7 @@ func (x *ownXact) chain(ctx *executor.Context, rollback bool) error {
 // the client, not by a function.
 func (x *ownXact) betweenRelations(stmt parser.Stmt) func(*executor.Context) error {
 	switch stmt.(type) {
-	case *parser.VacuumStmt, *parser.AnalyzeStmt:
+	case *parser.VacuumStmt, *parser.AnalyzeStmt, *parser.ReindexStmt:
 		return func(ctx *executor.Context) error { return x.chain(ctx, false) }
 	}
 	return nil

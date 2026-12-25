@@ -922,6 +922,9 @@ type JoinExpr struct {
 	// UsingAlias names the merged columns, JOIN ... USING (x) AS UsingAlias.
 	UsingAlias string    `dump:"omitempty"`
 	written    *JoinType `dump:"omitempty"` // see Reduce
+	// NoMatch says of a RIGHT JOIN that conditions above keep only the rows without
+	// a match. For a LEFT JOIN that is JoinAnti.
+	NoMatch bool `dump:"omitempty"`
 }
 
 func (j JoinExpr) Pos() int { return j.pos }

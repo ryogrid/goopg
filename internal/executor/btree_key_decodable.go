@@ -55,8 +55,8 @@ func indexKeyColumnIsDecodable(col catalog.Column) bool {
 		}
 		return indexKeyColumnIsDecodable(catalog.Column{Name: col.Name, Type: catalog.Type{Name: name}})
 	}
-	// interval: refused by construction — see intervalKeyNotDecodable.
-	return !isIntervalTypeName(name)
+	// interval and jsonb: refused by construction — see intervalKeyNotDecodable.
+	return !isIntervalTypeName(name) && name != "jsonb"
 }
 
 // indexKeyColumnRendersHeapText is the SECOND question an index-only scan has to

@@ -38,6 +38,9 @@ func mergeColumn(pos int, typ parser.JoinType, col string, bindings []rangeBindi
 			commonTypeDisplayName(commonTypeCanonical(exprType(l).Name)), commonTypeDisplayName(commonTypeCanonical(exprType(r).Name))),
 			Hint: "No operator matches the given name and argument types. You might need to add explicit type casts."}
 	}
+	if err, ok := checkComparisonExists(leftCtx.cat, 0, "=", l, r).(*PlanError); ok {
+		return err
+	}
 	var e Expr
 	carriers := bindings[:len(leftCtx.bindings)]
 	switch typ {

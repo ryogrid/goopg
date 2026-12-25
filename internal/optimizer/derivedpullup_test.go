@@ -271,7 +271,8 @@ func TestDerivedPullupOuterJoinOperand(t *testing.T) {
 		"SELECT * FROM b LEFT JOIN (SELECT 1 AS k FROM a) s ON b.bx = s.k":                                                     0, // no column
 		"SELECT * FROM b LEFT JOIN (SELECT ax AS bx FROM a) s USING (bx)":                                                      0,
 		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a LIMIT 1) s ON b.bx = s.k":                                            0,
-		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a WHERE EXISTS (SELECT 1 FROM d WHERE dx = ay)) s ON b.bx = s.k":       0,
+		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a WHERE EXISTS (SELECT 1 FROM d WHERE dx = ay)) s ON b.bx = s.k":       1,
+		"SELECT * FROM b FULL JOIN (SELECT ax AS k FROM a WHERE EXISTS (SELECT 1 FROM d WHERE dx = ay)) s ON b.bx = s.k":       0,
 		"SELECT * FROM b FULL JOIN (SELECT ax AS k FROM a LEFT JOIN c ON ay = cx WHERE cy IS NULL OR cy > ax) s ON b.bx = s.k": 0,
 	} {
 		_, _, rctx := pullupPlanFrom(t, q)

@@ -515,14 +515,14 @@ func narrowJoinWidths(p *Path) {
 	// SEMI/ANTI publish the LHS only — the same rule the rel level applies via
 	// `joinPublishesInner`. Keyed on Jointype because the SpecialJoinInfo is
 	// not in scope at the constructors. RIGHT and FULL publish BOTH sides.
-	if p.Jointype == parser.JoinSemi || p.Jointype == parser.JoinAnti {
+	if p.Jointype == parser.JoinSemi || p.Jointype == parser.JoinAnti && !p.noMatch() {
 		p.NCols = pathNCols(outer)
 		p.AvgVarBytes = pathAvgVarBytes(outer)
 		p.OutputWidth = pathWidth(outer)
 		return
 	}
 	// M0146-0005dj: the right forms publish the INNER (the hashed LHS).
-	if p.Jointype == parser.JoinRightSemi || p.Jointype == parser.JoinRightAnti {
+	if p.Jointype == parser.JoinRightSemi || p.Jointype == parser.JoinRightAnti && !p.noMatch() {
 		p.NCols = pathNCols(inner)
 		p.AvgVarBytes = pathAvgVarBytes(inner)
 		p.OutputWidth = pathWidth(inner)

@@ -643,7 +643,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Inner))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	// SEMI/ANTI: the output is a subset of the OUTER, sized by match
@@ -663,7 +663,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -796,7 +796,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Right))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	sel := lateralNLIMatchFraction(j)
@@ -804,7 +804,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -1539,12 +1539,13 @@ func estimateJoin(j *Join) int64 {
 	// costsize.c's JOIN_SEMI / JOIN_ANTI arms; the residual is folded
 	// into `jselec` because a row only counts as matched when the whole
 	// join condition holds.
-	if j.Type == JoinTypeSemi || j.Type == JoinTypeAnti {
+	leftAnti := j.Type == JoinTypeAnti || j.Type == JoinTypeLeft && j.NoMatch
+	if j.Type == JoinTypeSemi || leftAnti {
 		sel := semiJoinMatchFraction(j, r) * joinResidualSelectivity(j)
 		if sel > 1 {
 			sel = 1
 		}
-		if j.Type == JoinTypeAnti {
+		if leftAnti {
 			sel = 1 - sel
 		}
 		return scaleByFloat(l, sel)
@@ -2262,6 +2263,21 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 	var varinfos []groupVarInfo
 	seen := make(map[groupVarKey]bool)
 	for i, ge := range groupExprs {
+		// "If examine_variable is able to deduce anything about the GROUP BY
+		// expression, treat it as a single variable even if it's really more
+		// complicated."
+		if ref, k, ok := exprKeyVariable(ge, child); ok && (k.stats != nil || k.unique) {
+			nd := ref.rawRows
+			if !k.unique {
+				nd = float64(k.stats.ResolvedNDistinct(ref.rawRows))
+			}
+			key := groupVarKey{rel: ref.scan, col: k.name}
+			if !seen[key] {
+				seen[key] = true
+				varinfos = append(varinfos, groupVarInfo{rel: ref.scan, ndistinct: groupVarNDistinct(nd, ref.rawRows), rawRows: ref.rawRows, tableOID: ref.table.OID})
+			}
+			continue
+		}
 		vars, enumerated := groupVarsOfExpr(ge)
 		if len(vars) == 0 && !enumerated {
 			// An expression this package cannot decompose is still a

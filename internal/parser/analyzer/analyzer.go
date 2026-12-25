@@ -1233,12 +1233,66 @@ func checkComparable(ctx *scope, pos int, op parser.OpCode, left, right parser.E
 	// The type of an array is exact only in the planner, which looks its
 	// operator up (checkArrayOperator).
 	isArr := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if lr, rr := rowItems(left), rowItems(right); lr != nil && len(lr) == len(rr) {
+		return checkRowComparison(ctx, pos, op, lr, rr)
+	}
 	if isArr(l) || isArr(r) || isComparable(l, r) || isComparable(domainBase(scopeCatalog(ctx), l), domainBase(scopeCatalog(ctx), r)) || xidIntEquality(op, l, r) || isRowType(scopeCatalog(ctx), l) && isRowType(scopeCatalog(ctx), r) {
 		return nil
 	}
 	return analyzeErrorWithHint(pos, "42883", fmt.Sprintf("operator does not exist: %s %s %s",
 		operandTypeDisplayName(scopeCatalog(ctx), left, l), op, operandTypeDisplayName(scopeCatalog(ctx), right, r)),
 		"No operator matches the given name and argument types. You might need to add explicit type casts.")
+}
+
+// rowItems are the items of a row constructor.
+func rowItems(e parser.Expr) []parser.Expr {
+	switch x := e.(type) {
+	case *parser.RowExpr:
+		return x.Elems
+	case *parser.FuncCall:
+		if x.Name.Schema == "" && x.Name.Name == "row" {
+			return x.Args
+		}
+	}
+	return nil
+}
+
+// checkRowComparison is make_row_comparison_op: each pair needs the operator, which
+// must be of a btree operator family.
+func checkRowComparison(ctx *scope, pos int, op parser.OpCode, l, r []parser.Expr) error {
+	for i := range l {
+		lt, err := analyzeExpr(l[i], ctx)
+		if err != nil {
+			return err
+		}
+		rt, err := analyzeExpr(r[i], ctx)
+		if err != nil {
+			return err
+		}
+		if userCastFrom(scopeCatalog(ctx), lt, rt) {
+			continue
+		}
+		if err := checkComparable(ctx, pos, op, l[i], r[i], lt, rt); err != nil {
+			return err
+		}
+	}
+	for i := range l {
+		if t, _ := analyzeExpr(l[i], ctx); op != parser.OpEq && notInBtree(domainBase(scopeCatalog(ctx), t)) {
+			return analyzeErrorWithHint(pos, "0A000", "could not determine interpretation of row comparison operator "+op.String(),
+				"Row comparison operators must be associated with btree operator families.")
+		}
+	}
+	return nil
+}
+
+// notInBtree tells a type with an equality operator and without a btree operator
+// class.
+func notInBtree(t catalog.Type) bool {
+	switch t.Name {
+	case "aclitem", "box", "cid", "circle", "line", "lseg", "path", "point", "xid":
+		return !t.IsArray
+	}
+	return false
 }
 
 func analyzeStar(star *parser.StarExpr, ctx *scope) error {

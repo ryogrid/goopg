@@ -523,6 +523,10 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 						t.Fatalf("%s: process %d stays", step, pid)
 					}
 				}
+				// While its cgroup is short of memory, Linux sends the FIN of a socket whose
+				// last data is not acknowledged only with the retransmission
+				// (tcp_send_fin), 200 ms later; `closed` is false until then.
+				time.Sleep(500 * time.Millisecond)
 			case `\truncate`:
 				remote.Exec(t, "TRUNCATE d")
 			case `\gone`:

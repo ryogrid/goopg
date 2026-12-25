@@ -200,6 +200,13 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	nullsInner   []*SpecialJoinInfo // those with NullsInner
+	// joinRelsBefore is the number of join relations of the other searches of the
+	// query so far.
+	joinRelsBefore int
+	// memberJoins counts the joins of members (build_child_join_rel), which are in
+	// join_rel_list too.
+	memberJoins *int
 	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
 	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
@@ -297,13 +304,32 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	if nrels > maxSearchRels {
 		return nil, fmt.Errorf("join search: %d base relations exceeds the %d-relation relset width", nrels, maxSearchRels)
 	}
-	return &searchCtx{
+	s := &searchCtx{
 		joinrels:     make([][]*RelOptInfo, nrels+1),
+		memberJoins:  new(int),
 		relMap:       make(map[RelSet]*RelOptInfo),
 		nrels:        nrels,
 		cp:           cp,
 		joinInfoList: joinInfoList,
-	}, nil
+	}
+	for _, sj := range joinInfoList {
+		if sj != nil && sj.NullsInner {
+			s.nullsInner = append(s.nullsInner, sj)
+		}
+	}
+	return s, nil
+}
+
+// joinRelCount is the length of join_rel_list.
+func (s *searchCtx) joinRelCount() int {
+	n := 0
+	if s.memberJoins != nil {
+		n = *s.memberJoins
+	}
+	for lev := 2; lev < len(s.joinrels); lev++ {
+		n += len(s.joinrels[lev])
+	}
+	return n
 }
 
 // levelRels returns the rels at the given level, or nil when the level is out
