@@ -634,6 +634,13 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		if err := syncIndexToCatalogHeap(o.ctx, idx); err != nil {
 			return err
 		}
+		// CopyStatistics, and the old index is dropped.
+		if err := dropIndexStatistics(o.ctx, idx, oldOID); err != nil {
+			return err
+		}
+		if err := writeIndexStatistics(o.ctx, idx); err != nil {
+			return err
+		}
 		if err := writeMovedConstraints(o.ctx, constraints, oldOID, idx.OID); err != nil {
 			return err
 		}

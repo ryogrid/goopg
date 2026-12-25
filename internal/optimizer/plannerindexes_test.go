@@ -26,7 +26,7 @@ func TestPlannerIndexesLeavesOutUnusable(t *testing.T) {
 		for _, idx := range plannerIndexes(cat, nil) {
 			got += idx.Name + " "
 		}
-		if got != "good checked " {
+		if got != "checked good " {
 			t.Errorf("usable indexes: %s", got)
 		}
 	}

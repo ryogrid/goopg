@@ -68,6 +68,9 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	if EvalConst == nil {
 		return nil
 	}
+	if c, ok := e.(*CastExpr); ok && f.readRegLiteral(c) {
+		return nil // it depends on the catalogs
+	}
 	args := foldOperands(e)
 	allConst, anyNull := true, false
 	for _, a := range args {
@@ -121,6 +124,65 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		panic(foldEvalPanic{err})
 	}
 	return v
+}
+
+// CheckRegLiteral reads the literal of a reg* type for its errors.
+var CheckRegLiteral func(session FdwSession, typ, text string) *PlanError
+
+// readRegLiteral tells whether x is the literal of a reg* type, and raises the error of
+// its input function. The body of a view was read when the view was created.
+func (f *folder) readRegLiteral(x *CastExpr) bool {
+	s, ok := x.Operand.(*StringConst)
+	if !ok || !s.IsUntyped() || !strings.HasPrefix(x.TargetType, "reg") {
+		return false
+	}
+	session := fdwSessionOf(f.cat)
+	if st := planStateOf(f.cat); session == nil || CheckRegLiteral == nil || st != nil && st.inView {
+		return true
+	}
+	if err := CheckRegLiteral(session, x.TargetType, s.Value); err != nil {
+		err.Pos = s.pos
+		panic(foldEvalPanic{err})
+	}
+	return true
+}
+
+// constantRow makes ROW(...) of constants one constant if it is of a named type. An
+// anonymous row stays: operators compare its elements one by one.
+func (f *folder) constantRow(x *CastExpr) Expr {
+	row, ok := x.Operand.(*RowExpr)
+	if !ok || EvalConst == nil || f.cat == nil || x.Typmod != 0 || x.Elem != nil || !row.Constructor {
+		return nil
+	}
+	if !constantFields(row) {
+		return nil
+	}
+	c := f.typer().c
+	oid := c.TypeOID(catalog.Type{Name: x.TargetType})
+	if info := c.Type(oid); oid == 0 || info == nil || info.TypType != 'c' {
+		return nil
+	}
+	if v, err := EvalConst(f.cat, x, catalog.Type{Name: x.TargetType}, false); err == nil {
+		return v
+	}
+	return nil
+}
+
+func constantFields(row *RowExpr) bool {
+	for _, e := range row.Elems {
+		if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+			if r, ok := c.Operand.(*RowExpr); ok && r.Constructor && constantFields(r) {
+				continue
+			}
+			if c.Typmod != 0 || c.Assigned != nil {
+				e = c.Operand
+			}
+		}
+		if _, ok := isConstForm(e); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // readLiterals raises the errors of the literals in e, which parse analysis finds. A

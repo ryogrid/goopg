@@ -361,15 +361,15 @@ func TestColumnNDistinctOverride(t *testing.T) {
 	cases := []struct {
 		name    string
 		options []string
-		wantND  int64
+		want    float64 // stadistinct
 		wantOK  bool
 	}{
 		{"absolute", []string{"n_distinct=5"}, 5, true},
 		{"absolute-rounds", []string{"n_distinct=7.6"}, 8, true},
-		{"fraction-half", []string{"n_distinct=-0.5"}, 500, true},
-		{"fraction-all-distinct", []string{"n_distinct=-1"}, 1000, true},
-		{"fraction-tiny-floors-at-one", []string{"n_distinct=-0.0000001"}, 1, true},
-		{"below-range-clamps-to-minus-one", []string{"n_distinct=-2"}, 1000, true},
+		{"fraction-half", []string{"n_distinct=-0.5"}, -0.5, true},
+		{"fraction-all-distinct", []string{"n_distinct=-1"}, -1, true},
+		{"fraction-tiny", []string{"n_distinct=-0.0000001"}, -0.0000001, true},
+		{"below-range-clamps-to-minus-one", []string{"n_distinct=-2"}, -1, true},
 		{"zero-is-no-op", []string{"n_distinct=0"}, 0, false},
 		{"unset", nil, 0, false},
 		{"other-option-ignored", []string{"foo=3"}, 0, false},
@@ -380,14 +380,15 @@ func TestColumnNDistinctOverride(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			col := &catalog.Column{Options: tc.options}
-			nd, ok := columnNDistinctOverride(col, rows, false)
-			if ok != tc.wantOK || nd != tc.wantND {
-				t.Errorf("columnNDistinctOverride(%v)=(%d,%v) want (%d,%v)", tc.options, nd, ok, tc.wantND, tc.wantOK)
+			nd, frac, ok := columnNDistinctOverride(col, rows, false)
+			got := catalog.ColumnStats{NDistinct: nd, NDistinctFrac: frac}.StaDistinct()
+			if ok != tc.wantOK || got != tc.want {
+				t.Errorf("columnNDistinctOverride(%v)=(%v,%v) want (%v,%v)", tc.options, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
 	col := &catalog.Column{Options: []string{"n_distinct=5", "n_distinct_inherited=7"}}
-	if nd, ok := columnNDistinctOverride(col, rows, true); !ok || nd != 7 {
+	if nd, _, ok := columnNDistinctOverride(col, rows, true); !ok || nd != 7 {
 		t.Errorf("inheritance tree: (%d,%v)", nd, ok)
 	}
 }
@@ -1025,7 +1026,7 @@ func TestAnalyzeSeesOwnUncommittedInserts(t *testing.T) {
 	// No commit: ANALYZE runs at a later command of the same transaction,
 	// mirroring the wire path's per-statement CommandCounterIncrement.
 	advanceStmtCounter(ctx)
-	stats, _, err := analyzeRelationCtx(ctx, tbl)
+	stats, _, _, err := analyzeRelationCtx(ctx, tbl, nil)
 	if err != nil {
 		t.Fatalf("analyzeRelationCtx: %v", err)
 	}

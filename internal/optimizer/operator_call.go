@@ -338,12 +338,7 @@ func checkArrayOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Exp
 		return err
 	}
 	// The analyzer does not know the types of the parameters.
-	check := hasArrayType(l) || hasArrayType(r) || isTypedParam(l) || isTypedParam(r)
-	switch op {
-	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
-		check = check || hasNoArithmetic(l) || hasNoArithmetic(r)
-	}
-	if !check {
+	if !hasArrayType(l) && !hasArrayType(r) && !isTypedParam(l) && !isTypedParam(r) && !NoArithmetic(cat, op, l, r) {
 		return nil
 	}
 	name, ok := parsefunc.BinaryOpNames[op] // LIKE is ~~
@@ -411,16 +406,68 @@ func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l,
 	return nil
 }
 
+// OtherCategories says that op compares values of two built-in types without a common
+// type, such as a date and a number.
+func OtherCategories(op parser.OpCode, l, r Expr) bool {
+	switch op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	default:
+		return false
+	}
+	lt, rt := exprType(l), exprType(r)
+	if lt.Name == rt.Name || isUntypedLiteral(l) || isUntypedLiteral(r) {
+		return false
+	}
+	c := builtinTypes()
+	lo, ro := c.TypeOID(lt), c.TypeOID(rt)
+	if lo == 0 || ro == 0 || lo == parsefunc.UnknownOID || ro == parsefunc.UnknownOID {
+		return false
+	}
+	lc, _ := c.Category(lo)
+	rc, _ := c.Category(ro)
+	return lc != rc
+}
+
+// NoArithmetic says that an operator of arithmetic has operands for which it may not
+// exist.
+func NoArithmetic(cat catalog.Catalog, op parser.OpCode, l, r Expr) bool {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		return hasNoArithmetic(cat, l) || hasNoArithmetic(cat, r) || isUntypedLiteral(l) && isUntypedLiteral(r)
+	}
+	return false
+}
+
 // hasNoArithmetic: + - * / % take an operand of this type only through a cast.
-func hasNoArithmetic(e Expr) bool {
+func hasNoArithmetic(cat catalog.Catalog, e Expr) bool {
 	if isUntypedLiteral(e) {
 		return false
 	}
 	switch t := exprType(e); t.Name {
-	case "text", "varchar", "bpchar", "char", "name", "bool", "boolean", "bytea", "uuid", "json", "jsonb":
+	case "text", "varchar", "bpchar", "char", "name", "bool", "boolean", "bytea", "uuid", "json", "jsonb", "record":
 		return !t.IsArray
+	default:
+		return catalog.TypeNameToOID(t.Name) == catalog.OIDText && parsefunc.NewCatalog(cat).IsEnumOrRow(t)
 	}
-	return false
+}
+
+// unaryOperand is the operand of the built-in prefix operator, coerced if it is a
+// literal without a type.
+func unaryOperand(cat catalog.Catalog, pos int, op parser.OpCode, operand Expr) (Expr, error) {
+	name := map[parser.OpCode]string{parser.OpUnaryNeg: "-", parser.OpUnaryPos: "+", parser.OpBitNot: "~"}[op]
+	literal := isUntypedLiteral(operand)
+	if cat == nil || name == "" || !literal && !hasNoArithmetic(cat, operand) {
+		return operand, nil
+	}
+	res, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, []Expr{operand})
+	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res.Builtin {
+		return nil, err
+	}
+	if literal && op != parser.OpBitNot {
+		err := newLiteralTyper(cat).coerce(&operand, parsefunc.Float8OID) // the preferred type
+		return operand, err
+	}
+	return operand, nil
 }
 
 func isArrayType(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }

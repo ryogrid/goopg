@@ -1886,6 +1886,23 @@ func (p *Pool) invalidateBlock(tag BufferTag, waitWrite bool) {
 	}
 }
 
+// ReplayTruncated discards, on a hot standby, the pages from n on of a fork that
+// replay truncated (smgrtruncate's DropRelationBuffers). An index page left
+// behind led queries to rows of before the TRUNCATE. The replayed lock keeps
+// queries away, so a pin can only be transient.
+func (p *Pool) ReplayTruncated(rel RelFileNode, n BlockNumber) {
+	if !p.hotStandby.Load() {
+		return
+	}
+	rel = rel.Canonical()
+	match := func(t BufferTag) bool { return t.Rel == rel && t.Block >= n }
+	for i := range p.slots {
+		if s := &p.slots[i]; match(s.tag) {
+			p.invalidateSlot(s, int32(i), match, true, true)
+		}
+	}
+}
+
 // SetHotStandby tells the pool that WAL replay, which writes the data files
 // directly, is changing pages under the queries that read through the pool.
 //

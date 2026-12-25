@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // PostgreSQL stores a view, CHECK constraint or default as a node tree that
@@ -578,7 +579,8 @@ func displayOperators(ctx *Context, sql string) string {
 		return sql
 	}
 	var path []string
-	if sp, ok := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)).(*catalog.SearchPathCatalog); ok && sp.OperatorSchemas != nil {
+	sp, ok := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)).(*catalog.SearchPathCatalog)
+	if ok && sp.OperatorSchemas != nil {
 		path = sp.OperatorPath()
 	}
 	im := catalog.BaseInMemory(ctx.Catalog)
@@ -610,6 +612,10 @@ func displayOperators(ctx *Context, sql string) string {
 				continue
 			}
 			t.Schema, stored = userOperatorSchema(im, op), true
+			if len(path) > 0 && parsefunc.NewCatalog(sp).OperatorVisible(oid) {
+				sql = replaceOperator(sql, t, t.Name)
+				continue
+			}
 		}
 		if visible(t.Schema, t.Name) {
 			sql = replaceOperator(sql, t, t.Name)

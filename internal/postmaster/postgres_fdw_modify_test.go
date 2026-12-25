@@ -16,11 +16,6 @@ const fdwModifyFile = "testdata/postgres_fdw_modify.txt"
 
 // fdwModifyDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwModifyDiffers = differs(map[string][]string{
-	"EXPLAIN writes INSERT, Result and target lists differently for local tables too": {
-		`EXPLAIN INSERT INTO t (a) VALUES (1)`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t2 SET c = 7 WHERE a = 3`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) INSERT INTO batch VALUES (1, 'x')`,
-	},
 	"a view's table has another number, and the join condition is sent although constants imply it": {
 		`UPDATE v SET vb = t2.b || 'x' FROM t2 WHERE v.va = t2.a AND t2.a = 300 RETURNING t2.a, v.va, vb, t2.b`,
 		`DELETE FROM v USING t2 WHERE v.va = t2.a AND t2.a = 301 RETURNING v.*, t2.b`,

@@ -921,6 +921,9 @@ type RowExpr struct {
 	// column, and NULL is unknown (make_row_comparison_op). Any other row is
 	// one value, compared with record_eq, where NULLs are equal.
 	Constructor bool
+	// ImplicitCast marks a constructor that is cast to its type only as a field of
+	// another row; EXPLAIN does not show that cast.
+	ImplicitCast bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
@@ -1000,6 +1003,8 @@ type FuncCall struct {
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
 	Recursive bool
+	// Identity marks nextval for an identity column, a NextValueExpr.
+	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
 }
@@ -1112,6 +1117,8 @@ type SeqScan struct {
 	// Same cached-plan exposure as EstRelRows: a plan carries the index set
 	// that was live when it was planned. M0127-P5.6-f.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// LockParentOID, when non-zero, is the OID of a partitioned parent that was
 	// expanded into this leaf scan. Scanning a partitioned table THROUGH the
 	// parent takes AccessShare on the parent relation too (PostgreSQL locks the
@@ -1361,6 +1368,8 @@ type IndexScan struct {
 	// a SeqScan: the relation's uniqueness evidence is a property of the
 	// relation, not of how this plan chose to read it.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1).
 	// Field exists for the §4 minimal set; stamping of IndexScan nodes is
 	// a later cut, so this stays 0 (today's rendering) throughout cut 1.
@@ -4521,6 +4530,8 @@ type BitmapHeapScan struct {
 	BitmapQual []Expr
 	// Outer is the bitmap-producing subtree (BitmapIndexScan / BitmapAnd / BitmapOr).
 	Outer Node
+	// exprKeys: as in SeqScan.
+	exprKeys []exprKey
 	// Cond is a residual filter evaluated per heap tuple — PostgreSQL's
 	// `Filter:` line on a Bitmap Heap Scan, which sits alongside
 	// `Recheck Cond:` rather than in a separate node. ColumnRefs are in the

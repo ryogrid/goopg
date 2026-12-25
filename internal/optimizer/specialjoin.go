@@ -21,6 +21,9 @@ type SpecialJoinInfo struct {
 	SynLefthand  RelSet // base+OJ relids syntactically within LHS
 	SynRighthand RelSet // base+OJ relids syntactically within RHS
 	Jointype     parser.JoinType
+	// grownFrom is the entry that this one stands for since a sublink of its ON
+	// clause has been pulled up (growSides).
+	grownFrom *SpecialJoinInfo
 	Ojrelid      int // outer join's RT index; 0 if none (SEMI/ANTI, or no RT entry yet)
 
 	// commute_above_l/r and commute_below_l/r replace PG≤15's delay_upper_joins

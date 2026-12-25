@@ -76,6 +76,9 @@ func (f *folder) fold(e Expr) Expr {
 		if v := f.simplify(out); v != nil {
 			return v
 		}
+		if v := f.constantRow(out); v != nil {
+			return v
+		}
 		return out
 
 	// ── Unary operator ─────────────────────────────────────────────────

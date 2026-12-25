@@ -2,6 +2,7 @@ package executor
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -39,20 +40,59 @@ func storedAttrdefHolds(cat catalog.Catalog, tbl *catalog.Table, col catalog.Col
 	if col.GeneratedExpr != "" {
 		return storedTreeHolds(cat, tbl, col.StoredExpr, col.GeneratedExpr)
 	}
-	e, err := storedDefault(col.StoredExpr)
+	e, err := StoredDefault(cat, col.StoredExpr, tbl.DBOid)
 	if err != nil {
 		// A default goopg cannot evaluate. SET and DROP DEFAULT clear StoredExpr.
 		return col.DefaultExpr == nil
 	}
-	return col.DefaultExpr != nil && catalog.FormatExprForAttrdef(e) == catalog.FormatExprForAttrdef(col.DefaultExpr)
+	return col.DefaultExpr != nil && catalog.FormatExprForAttrdef(e) == catalog.FormatExprForAttrdef(storedRegclass(cat, col.DefaultExpr, tbl.DBOid))
 }
 
-func storedDefault(tree string) (parser.Expr, error) {
+// StoredDefault reads a default that PostgreSQL has stored.
+func StoredDefault(cat catalog.Catalog, tree string, dbOid uint32) (parser.Expr, error) {
 	n, err := nodes.Read(tree)
 	if err != nil {
 		return nil, err
 	}
-	return nodes.Rebuild(n)
+	e, err := nodes.Rebuild(n)
+	if err != nil {
+		return nil, err
+	}
+	return storedRegclass(cat, e, dbOid), nil
+}
+
+// storedRegclass gives the constants of regclass in e, which are OIDs or stored
+// names, the stored name of the relation as it is called now.
+func storedRegclass(cat catalog.Catalog, e parser.Expr, dbOid uint32) parser.Expr {
+	im := catalog.BaseInMemory(cat)
+	if im == nil {
+		return e
+	}
+	return rewriteParserExpr(e, func(x parser.Expr) (parser.Expr, bool) {
+		cast, ok := x.(*parser.CastExpr)
+		if !ok || cast.Type.Name != "regclass" {
+			return nil, false
+		}
+		lit, ok := cast.Operand.(*parser.StringConst)
+		if !ok {
+			return nil, false
+		}
+		schema, _, _ := splitRegQualifiedName(lit.Value)
+		oid, ok := catalog.StoredOID(schema)
+		if !ok {
+			n, err := strconv.ParseUint(lit.Value, 10, 32)
+			if err != nil {
+				return nil, false
+			}
+			oid = uint32(n)
+		}
+		rel, ok := im.LookupTableByOID(oid, catalog.NamespaceDBOid(dbOid))
+		if !ok {
+			return nil, false
+		}
+		name := quoteQualifiedIdentifier(catalog.StoredName(oid), rel.Name)
+		return &parser.CastExpr{Operand: &parser.StringConst{Value: name}, Type: cast.Type}, true
+	})
 }
 
 // storedIndexExprs is indexprs for an index that PostgreSQL made.

@@ -41,7 +41,9 @@ const (
 	// WalReceiverIdx is the standby's walreceiver, held while it streams.
 	// M0149-0078f.
 	WalReceiverIdx = 6
-	// Indices 7–15 available for future workers.
+	// StartupIdx is the standby's startup process, held while it replays.
+	StartupIdx = 7
+	// Indices 8–15 available for future workers.
 )
 
 // activitySlot is a 64-byte cache-line-aligned per-backend state block.

@@ -69,6 +69,7 @@ type upsertOp struct {
 	ctx          *Context
 	child        Operator
 	rowsAffected int64
+	conflicts    *conflictCounts // for EXPLAIN ANALYZE
 	done         bool
 	// uncheckedInserted is uncheckedColumns for rows that are inserted.
 	uncheckedInserted func(*catalog.Column) bool
@@ -116,7 +117,7 @@ type upsertOp struct {
 func (o *upsertOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpsertOp(p *optimizer.Insert, child Operator) *upsertOp {
-	return &upsertOp{plan: p, child: child}
+	return &upsertOp{plan: p, child: child, conflicts: &conflictCounts{}}
 }
 
 func (o *upsertOp) Schema() optimizer.Schema {
@@ -453,6 +454,7 @@ func (o *upsertOp) insertRows() error {
 					}
 				}
 				if conflict.otherIndex {
+					o.conflicts.rows++
 					continue // bare DO NOTHING: skip the row
 				}
 				if o.plan.OnConflict.Action == optimizer.OnConflictActionNothing {
@@ -476,6 +478,7 @@ func (o *upsertOp) insertRows() error {
 				continue
 			}
 		}
+		o.conflicts.rows++
 		switch o.plan.OnConflict.Action {
 		case optimizer.OnConflictActionNothing:
 			// PostgreSQL's conflict-nothing path evaluates the arbiter expression
@@ -533,6 +536,7 @@ func (o *upsertOp) insertRows() error {
 					return err
 				}
 				if skip {
+					o.conflicts.filtered++
 					continue nextSourceRow
 				}
 				inProgressXID, isInFlightInsert, hasInProgress := o.findInProgressConflictKey(rel, arbiterKey)
@@ -622,6 +626,7 @@ func (o *upsertOp) insertRows() error {
 							return err
 						}
 						o.rowsAffected++
+						o.conflicts.rows--
 						continue nextSourceRow
 					}
 					// Update evalConflictRow for the re-probed conflict row.

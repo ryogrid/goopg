@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -113,6 +114,9 @@ func statValueText(d Datum, colType catalog.Type, ctx *Context) string {
 		// cash_out: money statistics read like PG's pg_stats ("$12.34"),
 		// and the optimizer compares them through cash_in. M0149-0001k5.
 		return MoneyText(d)
+	}
+	if d.Kind == KindBytes && isByteaType(colType.Name) && !colType.IsArray {
+		return "\\x" + hex.EncodeToString(d.BytesValue())
 	}
 	if d.Kind == KindTime && !colType.IsArray {
 		switch colType.Name {

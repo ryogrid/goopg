@@ -394,10 +394,27 @@ func (c *FdwRelContext) subproblems() []*searchCtx {
 	return out
 }
 
+// semiJoinRestrictions are the restrictions of the relations in c that a semi join
+// checks.
+func (c *FdwRelContext) semiJoinRestrictions() (out []Expr) {
+	if c.Join == nil {
+		return nil
+	}
+	if c.Join.Type == parser.JoinSemi {
+		for _, b := range c.Join.Inner.BaseContexts() {
+			out = append(out, b.Restrict...)
+		}
+	} else {
+		out = c.Join.Inner.semiJoinRestrictions()
+	}
+	return append(out, c.Join.Outer.semiJoinRestrictions()...)
+}
+
 // foreignNeedAbove finds the output columns that something other than the
 // conditions that are done reads, by the query they are in.
 func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
+	pulled := c.semiJoinRestrictions()
 	for _, b := range c.BaseContexts() {
 		quals := append(slices.Clone(done(b.Scan.need)), b.Restrict...)
 		if b.Scan.need != nil {
@@ -413,7 +430,7 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 		if _, whole := need.rowValue(b.Scan); whole {
 			need = need.withoutRow(b.Scan)
 		}
-		read := need.columnsAbove(b.Scan, quals)
+		read := need.columnsAbove(b.Scan, quals, pulled)
 		for i := range read {
 			if at := c.OutputColumn(b.Offset + i); at >= 0 && read[i] {
 				out[at] = true
@@ -440,15 +457,16 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 // columnsAbove is columns for a relation under a join that checked quals. The
 // planner's clause and the conjunct as written are only taken for the same if
 // they name the same columns: a clause derived from others has the position of
-// one of them.
-func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
+// one of them. pulled are the restrictions of relations of sublinks: the conjunct
+// that had such a sublink is done only if they are.
+func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals, pulled []Expr) []bool {
 	if n == nil {
 		return n.columns(scan, quals)
 	}
 	// A condition can also come back changed, or as several (an IN). It is done
 	// if everything it reads is read by those of quals.
 	covered := map[foreignRefPos]bool{}
-	for _, q := range quals {
+	for _, q := range slices.Concat(quals, pulled) {
 		walkForeignExpr(q, func(e Expr) {
 			if x, ok := e.(*ColumnRef); ok {
 				covered[foreignRefPos{x.Name, x.Pos()}] = true

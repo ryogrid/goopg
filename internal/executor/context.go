@@ -763,7 +763,7 @@ type Context struct {
 	Warnings []string
 	// WarningsWithHint are WARNINGs that carry their own SQLSTATE and a HINT
 	// (errcode + errhint in an upstream ereport(WARNING, ...)); Warnings above
-	// always go out as 55000 with no hint.
+	// always go out as 01000 with no hint.
 	WarningsWithHint []WarningWithHint
 
 	// Sequence session state — maps sequence key → last nextval result

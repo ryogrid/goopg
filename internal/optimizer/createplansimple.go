@@ -104,6 +104,7 @@ func createSeqScanPlan(p *Path) Node {
 		EstRelRows:            id.estRelRows,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		LockParentOID:         id.lockParentOID,
 		SkipIfVanished:        id.skipIfVanished,
 		InheritParentOID:      id.inheritParentOID,

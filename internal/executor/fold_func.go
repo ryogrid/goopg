@@ -12,6 +12,20 @@ import (
 func init() {
 	optimizer.EvalConstFunc = foldConstFuncCall
 	optimizer.EvalConst = evalConst
+	optimizer.CheckRegLiteral = checkRegLiteral
+}
+
+func checkRegLiteral(session optimizer.FdwSession, typ, text string) *optimizer.PlanError {
+	ctx, ok := session.(*Context)
+	if !ok || !isRegIdentifierTypeName(typ) {
+		return nil
+	}
+	_, err := regIdentifierInput(NewStringDatum(text), typ, ctx, 0)
+	ee, ok := err.(*ExecError)
+	if !ok {
+		return nil
+	}
+	return &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint}
 }
 
 // foldConstFuncCall is the planner's function folding (optimizer.EvalConstFunc,

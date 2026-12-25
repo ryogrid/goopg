@@ -177,13 +177,13 @@ func typeWidth(t catalog.Type) int {
 	switch t.Name {
 	case "bool", "boolean":
 		return 1
-	case "int2", "smallint":
+	case "int2", "smallint", "smallserial", "serial2":
 		return 2
-	case "int4", "integer", "int", "date", "float4", "real", "oid", "xid", "cid",
+	case "int4", "integer", "int", "serial", "serial4", "date", "float4", "real", "oid", "xid", "cid",
 		"regclass", "regproc", "regprocedure", "regoper", "regoperator", "regtype",
 		"regrole", "regnamespace", "regconfig", "regdictionary", "regcollation":
 		return 4
-	case "int8", "bigint", "float8", "double precision", "double",
+	case "int8", "bigint", "bigserial", "serial8", "float8", "double precision", "double",
 		"money", "time", "timestamp", "timestamptz", "timestamp with time zone",
 		"timestamp without time zone", "time without time zone", "xid8", "pg_lsn", "macaddr8":
 		return 8
