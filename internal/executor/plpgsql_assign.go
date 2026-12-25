@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -151,7 +152,7 @@ func assignPart(s *plpgsql.PartAssignStmt, frame *plpgsqlFrame, ctx *Context) er
 		// A record variable has no type that tells its fields.
 		idx, i, typ, err := frame.fieldOf(ctx, s.Target, field, s.Pos())
 		if err != nil {
-			return err
+			return frame.asQuery(ctx, s.Value, func() error { return err })
 		}
 		old := NullDatum
 		if whole := frame.values[idx]; !whole.IsNull() {
@@ -206,8 +207,17 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 	part := frame.parts[s]
 	if part == nil {
 		var err error
+		src := frame.exprContext(s.Value)
+		if src != nil { // PostgreSQL calls the parameter by the first word of the text
+			name = src.query[:max(0, strings.IndexAny(src.query, ".[ "))]
+		}
 		if part, err = optimizer.NewPart(ctxPlanCatalog(ctx), name, typ, path); err != nil {
-			return NullDatum, planErrorAsExec(err)
+			var ee *ExecError
+			if err = planErrorAsExec(err); src == nil || !errors.As(err, &ee) || !strings.HasPrefix(ee.Message, "cannot ") {
+				return NullDatum, err
+			}
+			ee.Pos, ee.AtStart = -src.shift, true
+			return NullDatum, ctx.inErrContext(src, func() error { return ee })
 		}
 		if frame.parts == nil {
 			frame.parts = map[*plpgsql.PartAssignStmt]*optimizer.Part{}

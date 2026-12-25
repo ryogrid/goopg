@@ -71,7 +71,9 @@ func typeOfColumn(ctx *Context, of []string) (out parser.ColumnType, oid uint32,
 	n := len(of)
 	rel := parser.ObjectName{Name: of[n-2]}
 	if n > 2 {
-		rel.Schema = of[n-3]
+		if rel.Schema = of[n-3]; !schemaExistsForReg(ctx, rel.Schema) {
+			return out, 0, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", rel.Schema)}
+		}
 	}
 	tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
 	if !ok {
@@ -279,6 +281,12 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 		rel := parser.ObjectName{Name: d.TypeOf[n-1]}
 		if n > 1 {
 			rel.Schema = d.TypeOf[n-2]
+		}
+		if n > 2 && d.TypeOf[0] != ctx.CurrentDatabase {
+			return fail("0A000", "cross-database references are not implemented: \"%s\"", strings.Join(d.TypeOf, "."))
+		}
+		if n > 1 && !schemaExistsForReg(ctx, rel.Schema) {
+			return fail("3F000", "schema \"%s\" does not exist", rel.Schema)
 		}
 		tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
 		if !ok {

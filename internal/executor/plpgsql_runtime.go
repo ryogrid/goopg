@@ -3460,6 +3460,12 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				// Trigger column variables are stored as "_old_<colname>" / "_new_<colname>".
 				varKey := "_" + which + "_" + x.Column
 				idx, ok := frame.lookup(varKey)
+				if !ok && x.Column == "tableoid" {
+					if row, _ := frame.lookup(which); frame.values[row].IsNull() {
+						return optimizer.NewCastExpr(x.Pos(), &optimizer.NullConst{}, "oid", false), nil
+					}
+					return optimizer.NewCastExpr(x.Pos(), &optimizer.IntegerConst{Value: int64(frame.trig.TGRel.OID)}, "oid", false), nil
+				}
 				if !ok {
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
 						Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", which, x.Column)}
