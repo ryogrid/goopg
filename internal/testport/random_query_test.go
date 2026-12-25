@@ -3,6 +3,7 @@ package testport
 import (
 	"fmt"
 	"math/rand"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,15 @@ func (c *choices) n(limit int) int {
 
 // rare is true in p of 100 cases.
 func (c *choices) rare(p int) bool { return c.n(100) >= 100-p }
+
+// lateralItems of 100 items that can be LATERAL are.
+var lateralItems = 15
+
+func init() {
+	if v, err := strconv.Atoi(os.Getenv("GOOPG_RANDOM_LATERAL")); err == nil {
+		lateralItems = v
+	}
+}
 
 type sqlType byte
 
@@ -296,7 +306,7 @@ func (q *queryMaker) from(outer *sqlScope, depth int) (string, *sqlScope) {
 	item := q.joined(outer, depth)
 	s := &sqlScope{rels: item.rels, names: item.names, outer: outer}
 	sql := " from " + item.sql
-	if q.rare(12) && q.budget > 0 {
+	if q.rare(lateralItems) && q.budget > 0 {
 		more := q.item(s, depth, true)
 		sql += ", " + more.sql
 		s.rels = append(slices.Clip(s.rels), more.rels...)
@@ -318,7 +328,7 @@ func (q *queryMaker) joined(outer *sqlScope, depth int) fromItem {
 			if len(right.rels) > 1 {
 				right.sql = "(" + right.sql + ")"
 			}
-		} else if lateral := kind != " right join " && kind != " full join " && q.rare(15); lateral {
+		} else if lateral := kind != " right join " && kind != " full join " && q.rare(lateralItems); lateral {
 			right = q.item(&sqlScope{rels: left.rels, names: left.names, outer: outer}, depth, true)
 		} else {
 			right = q.item(outer, depth, false)
@@ -395,6 +405,10 @@ func (q *queryMaker) item(outer *sqlScope, depth int, lateral bool) fromItem {
 	name := q.alias()
 	of := func(sql string, cols []sqlColumn) fromItem {
 		return fromItem{sql: sql, rels: []sqlRel{{name, cols}}, names: cols}
+	}
+	if lateral && q.rare(15) {
+		sql := "generate_series(1, least(" + q.expr(sqlInt, outer, 0) + ", 4)::int)"
+		return of(sql+" "+name+"(k)", []sqlColumn{{"k", sqlInt}})
 	}
 	if lateral && q.budget > 0 {
 		q.budget--
