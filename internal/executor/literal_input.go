@@ -39,7 +39,7 @@ func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok 
 		case strings.HasPrefix(e.Code, "0A"), strings.HasPrefix(e.Code, "XX"), e.Code == "":
 			return "", false, nil
 		}
-		return "", false, &optimizer.PlanError{Pos: pos, Code: e.Code, Message: e.Message, Detail: e.Detail, Hint: e.Hint}
+		return "", false, &optimizer.PlanError{Pos: pos, Code: e.Code, Message: e.Message, Detail: e.Detail, Hint: e.Hint, Context: e.Context}
 	} else if err != nil {
 		return "", false, nil
 	}
