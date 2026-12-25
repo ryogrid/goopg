@@ -173,7 +173,7 @@ func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinIn
 func reducedPulledEqualities(inner, tail []Expr, spans []leafSpan, pulled RelSet, joinInfo []*SpecialJoinInfo, nullable RelSet) []Expr {
 	special := nullable
 	for _, sj := range joinInfo {
-		if sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti {
+		if sj.dropsInner() {
 			special |= sj.SynRighthand
 		}
 	}
@@ -207,7 +207,7 @@ func pathKeepsRels(p *Path, rels RelSet) bool {
 	}
 	switch p.Jointype {
 	case parser.JoinSemi, parser.JoinAnti, parser.JoinRightSemi, parser.JoinRightAnti:
-		if len(p.Children) == 2 {
+		if len(p.Children) == 2 && !p.noMatch() {
 			lost := 1
 			if p.Jointype == parser.JoinRightSemi || p.Jointype == parser.JoinRightAnti {
 				lost = 0

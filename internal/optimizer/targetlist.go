@@ -74,8 +74,8 @@ type targetLevel struct {
 	attrs map[RelOutput]int
 	// labels are the columns that the node above sorts or groups by.
 	labels []OutputEntry
-	// windows says that the walk is below the first WindowAgg.
-	windows bool
+	// windows are the keys of all windows and groups, below the first WindowAgg.
+	windows []OutputEntry
 	// unknown says that the level has a node that is not handled here.
 	unknown bool
 }
@@ -116,7 +116,7 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 			continue
 		case *Project:
 			for _, k := range y.orderBy {
-				k, ok := relocated(k, y.Child.Output())
+				k, ok := relocated(k.Expr, y.Child.Output())
 				if e, found := exprEntry(k, y.Child, nil); ok && found {
 					key[e] = true
 				}
@@ -211,18 +211,9 @@ func (w *targetWalker) root(n Node, exists bool) {
 	if !exists || !dropsExistsTargets(n) {
 		list = w.all(n)
 		if w.unused != nil {
-			home := projector(n)
-			for changed := true; changed; {
-				switch x := home.(type) {
-				case *Limit:
-					home = projector(x.Child)
-				case *LockRows:
-					home = projector(x.Child)
-				case *DistinctOn:
-					home = projector(x.Child)
-				default:
-					changed = false
-				}
+			home := computer(n)
+			for d, ok := home.(*DistinctOn); ok; d, ok = home.(*DistinctOn) {
+				home = computer(d.Child)
 			}
 			for i := range w.unused {
 				list[i] = OutputEntry{Expr: &NullConst{}, Home: home, Type: &n.Output()[i].Type}
@@ -309,19 +300,15 @@ func (w *targetWalker) orderedBy(list []OutputEntry, n Node) []OutputEntry {
 		case *LockRows:
 			n = x.Child
 		case *Project:
-			below := PrintedNode(x.Child)
-			if l, ok := below.(*Limit); ok {
-				below = PrintedNode(l.Child)
+			sorted := PrintedNode(x.Child)
+			if l, ok := sorted.(*Limit); ok {
+				sorted = PrintedNode(l.Child)
 			}
-			switch below.(type) {
-			case *Sort, *IncrementalSort, *GatherMerge, *Aggregate, *WindowAgg, *ProjectSet:
-				if !x.isResult() {
-					return list
-				}
-			}
+			keys, below, _ := levelSort(sorted)
 			for _, k := range x.orderBy {
-				k, ok := relocated(k, x.Child.Output())
-				if e, found := exprEntry(k, x.Child, below); ok && found {
+				if !k.Constant && len(keys) > 0 {
+					list, keys = w.sortKeys(list, keys[:1], *below), keys[1:]
+				} else if e, ok := planned(k.Expr, x.Child, computer(x.Child)); ok {
 					list = addEntries(list, e)
 				}
 			}
@@ -330,6 +317,30 @@ func (w *targetWalker) orderedBy(list []OutputEntry, n Node) []OutputEntry {
 			return list
 		}
 	}
+}
+
+// planned is the entry for e, which is over n as n was when the query was
+// planned. A column that n does not return any more is one of the scan.
+func planned(e Expr, n, home Node) (OutputEntry, bool) {
+	if moved, ok := relocated(e, n.Output()); ok {
+		out, ok := exprEntry(moved, n, home)
+		if out.Expr != nil {
+			t := exprType(e)
+			out.Type = &t
+			reads := false
+			walkExprTreeDeep(e, 0, func(x Expr, _ int) { _, col := x.(*ColumnRef); reads = reads || col })
+			if !reads {
+				out.Over = nil // the same over the input of n
+			}
+		}
+		return out, ok
+	}
+	if c, ok := e.(*ColumnRef); ok && c.SourceTableIdx != 0 {
+		if leaf := scanOfSource(n, c.SourceTableIdx); leaf != nil {
+			return OutputEntry{Column: leafOutput(leaf, c.Name)}, true
+		}
+	}
+	return OutputEntry{}, false
 }
 
 // relocated is e with its columns looked up by name in schema: e was not kept up
@@ -421,6 +432,47 @@ func PrintedNode(n Node) Node {
 	}
 }
 
+// computer is the node that computes what a projection over n has in addition
+// to the columns of n: a Limit or LockRows does not.
+func computer(n Node) Node {
+	for {
+		n = projector(n)
+		switch x := n.(type) {
+		case *Limit:
+			n = x.Child
+		case *LockRows:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
+// computerOf is computer for the expression e, which a Gather computes if the
+// workers may not.
+func computerOf(e Expr, n Node) Node {
+	if isParallelSafeExpr(e, nil) {
+		return computer(n)
+	}
+	for {
+		n = PrintedNode(n)
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *IncrementalSort:
+			n = x.Child
+		case *Materialize:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *LockRows:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
 // projector is the node below n that computes what n sorts or groups by.
 func projector(n Node) Node {
 	for {
@@ -467,6 +519,16 @@ func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 	if r, ok := e.(*RowExpr); ok && over != nil {
 		if c, ok := wholeRow(r, func(i int) OutputEntry { c, _ := EntryOf(over, i); return c }); ok {
 			return c, true
+		}
+	}
+	if fs, ok := home.(*ForeignScan); ok {
+		// The columns below a projection over a grouping are those of the Aggregate.
+		if up, agg := fs.Grouping(); up != nil && over != nil && len(over.Output()) == len(agg.schema) {
+			for i, o := range up.Out {
+				if o.Expr != nil && exprEqual(o.Expr, e) {
+					return EntryOf(fs, i)
+				}
+			}
 		}
 	}
 	return OutputEntry{Expr: e, Over: sameRow(over), Home: home}, true
@@ -605,7 +667,7 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		if x.isResult() {
 			return exprEntry(x.Targets[i], x.Child, x)
 		}
-		return exprEntry(x.Targets[i], x.Child, PrintedNode(x.Child))
+		return exprEntry(x.Targets[i], x.Child, computerOf(x.Targets[i], x.Child))
 	case *Result:
 		if len(x.Targets) == 0 && x.Child != nil {
 			return EntryOf(x.Child, i)
@@ -728,13 +790,22 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 				return none, false
 			}
 			if c, ok := up.Out[i].Expr.(*ColumnRef); ok {
-				e, ok := EntryOf(agg, c.Index)
+				e, ok := none, false
+				if at := c.Index - len(agg.GroupExprs) - len(agg.Aggs); c.Index < len(agg.schema) {
+					e, ok = EntryOf(agg, c.Index)
+				} else if up.pinnedInputs[at] >= 0 {
+					e, ok = EntryOf(agg.Child, up.pinnedInputs[at])
+				}
 				if e.Home != nil {
 					e.Home, e.Remote = n, true
 				}
 				return e, ok
 			}
-			return OutputEntry{Expr: up.Out[i].Expr, Over: agg, Home: n, Remote: true}, true
+			e := OutputEntry{Expr: up.Out[i].Expr, Over: agg, Home: n, Remote: true}
+			if !readsRow(e.Expr) {
+				e.Type = &up.Out[i].Type
+			}
+			return e, true
 		}
 		if rel, col := x.RelColumn(i); rel != nil && col < len(rel.schema) {
 			return OutputEntry{Column: leafOutput(rel, rel.schema[col].Name)}, true
@@ -997,6 +1068,14 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		w.level.labels = w.all(n)
 		out = addEntries(w.all(n), need...)
 		w.walk(x.Child, out, extra, listLabel, true)
+		// A sort-group reference makes a Var also of a constant, only here
+		// (set_upper_references).
+		own := slices.Clone(out)
+		for i := range own {
+			own[i].Nullable = own[i].Nullable || own[i].Expr != nil
+		}
+		w.level.lists[n] = own
+		return out
 	case *DistinctOn:
 		var keys []OutputEntry
 		for _, i := range x.KeyCols {
@@ -1344,12 +1423,53 @@ func forEachPlanNode(n Node, visit func(Node) bool) {
 	}
 }
 
+// grouped adds the items of GROUP BY to the select list, also those that x does
+// not group by since they are constant.
+func (w *targetWalker) grouped(list []OutputEntry, x *Aggregate, groups []OutputEntry) []OutputEntry {
+	for _, it := range x.Written {
+		if it.Key >= 0 && it.Key < len(groups) {
+			list = addEntries(list, groups[it.Key])
+			continue
+		}
+		if it.Target >= 0 {
+			continue
+		}
+		if e, ok := planned(it.Expr, x.Child, x); ok {
+			list = addEntries(list, e)
+		}
+	}
+	return addEntries(list, groups...)
+}
+
+// groupedBelow is grouped for a grouping n below windows, here or remote.
+func (w *targetWalker) groupedBelow(list []OutputEntry, n Node) []OutputEntry {
+	switch x := n.(type) {
+	case *Aggregate:
+		var groups []OutputEntry
+		for i := range x.GroupExprs {
+			groups = append(groups, w.source(x, i))
+		}
+		return w.grouped(list, x, groups)
+	case *ForeignScan:
+		up, _ := x.Grouping()
+		if up == nil {
+			break
+		}
+		for _, g := range up.Clause {
+			if at := up.TargetAt[g.Target]; at >= 0 {
+				list = addEntries(list, w.source(x, at))
+			}
+		}
+	}
+	return list
+}
+
 func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []OutputEntry {
 	var groups []OutputEntry
 	for i := range x.GroupExprs {
 		groups = append(groups, w.source(x, i))
 	}
-	list := addEntries(need, groups...)
+	list := w.grouped(need, x, groups)
 	if x.Mode == AggModePartial {
 		list = w.all(x)
 	}
@@ -1375,8 +1495,6 @@ func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []Outp
 	return list
 }
 
-// window is make_window_input_target: the keys of the windows and the columns
-// of the select list, then what else is needed.
 // windowKeys are the columns of ORDER BY and PARTITION BY.
 func (w *targetWalker) windowKeys(x *WindowAgg) []OutputEntry {
 	keys := w.sortKeys(nil, x.OrderBy, x.Child)
@@ -1387,25 +1505,24 @@ func (w *targetWalker) windowKeys(x *WindowAgg) []OutputEntry {
 	return keys
 }
 
-func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputEntry {
-	keys := w.windowKeys(x)
-	if up := w.level.windows; !up {
-		// The keys of all windows are in the query's list (transformWindowDefinitions).
-		w.level.windows = true
-		defer func() { w.level.windows = up }()
-		need = addEntries(need, keys...)
-		for below := projector(x.Child); ; {
-			b, ok := below.(*WindowAgg)
-			if !ok {
-				break
-			}
-			need = addEntries(need, w.windowKeys(b)...)
-			below = projector(b.Child)
+// constantKeys are the items of PARTITION BY that x does not group by.
+func (x *WindowAgg) constantKeys() []OutputEntry {
+	if len(x.partition) == len(x.PartitionBy) {
+		return nil
+	}
+	var out []OutputEntry
+	for _, e := range x.partition {
+		if k, ok := planned(e, x.Child, x); ok {
+			out = addEntries(out, k)
 		}
 	}
-	// make_window_input_target: first the keys of windows and groups, in the
-	// order of the query's list.
-	first := slices.Clone(keys)
+	return out
+}
+
+// allWindowKeys are the keys of x, the first window, of those below it and of the
+// groups.
+func (w *targetWalker) allWindowKeys(x *WindowAgg) []OutputEntry {
+	first := w.windowKeys(x)
 	for below := projector(x.Child); ; {
 		if b, ok := below.(*WindowAgg); ok {
 			first = append(first, w.windowKeys(b)...)
@@ -1425,11 +1542,42 @@ func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputE
 				}
 			}
 		}
-		break
+		return first
 	}
+}
+
+// window is make_window_input_target: the keys of the windows and the columns
+// of the select list, then what else is needed.
+func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputEntry {
+	keys := w.windowKeys(x)
+	if w.level.windows == nil {
+		// The keys of all windows are in the query's list (transformWindowDefinitions).
+		w.level.windows = append([]OutputEntry{}, w.allWindowKeys(x)...) // not nil for OVER ()
+		defer func() { w.level.windows = nil }()
+		below := projector(x.Child)
+		for {
+			b, ok := below.(*WindowAgg)
+			if !ok {
+				break
+			}
+			below = projector(b.Child)
+		}
+		need = addEntries(w.groupedBelow(need, below), keys...)
+		need = addEntries(need, x.constantKeys()...)
+		for below = projector(x.Child); ; {
+			b, ok := below.(*WindowAgg)
+			if !ok {
+				break
+			}
+			need = addEntries(addEntries(need, w.windowKeys(b)...), b.constantKeys()...)
+			below = projector(b.Child)
+		}
+	}
+	// make_window_input_target: first the keys of windows and groups, in the
+	// order of the query's list.
 	var input []OutputEntry
 	for _, e := range need {
-		if hasEntry(first, e) {
+		if hasEntry(w.level.windows, e) {
 			input = append(input, e)
 		}
 	}

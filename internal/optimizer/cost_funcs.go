@@ -553,7 +553,7 @@ func costAgg(cp costParams, strategy AggStrategy, inputRows, inputStartup, input
 // arms have to agree, or one of them wins by its startup cost alone.
 func costAggNode(cp costParams, agg *Aggregate, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, inWidth int, ac aggCosts) Cost {
 	if agg.GroupedNoKeys && numGroupCols == 0 {
-		if len(agg.Aggs) == 0 {
+		if len(agg.Aggs) == 0 && !agg.DroppedAggs {
 			return Cost{Startup: inputStartup, Total: inputTotal}
 		}
 		strategy = AggStrategySorted

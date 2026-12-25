@@ -525,25 +525,6 @@
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
-#### 354 rtindex
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, i.qty FROM orders o JOIN items i ON o.oid = i.oid WHERE o.oid = 42 ORDER BY i.line;
--Foreign Scan
-+Sort
-   Output: o.oid, i.line, i.qty
--  Relations: (public.orders_1 o) INNER JOIN (public.items_1 i)
--  Remote SQL: SELECT r4.oid, r5.line, r5.qty FROM (public.orders r4 INNER JOIN public.items r5 ON (((r5.oid = 42)) AND ((r4.oid = 42)))) ORDER BY r5.line ASC NULLS LAST
-+  Sort Key: i.line
-+  ->  Foreign Scan
-+        Output: o.oid, i.line, i.qty
-+        Relations: (public.orders_1 o) INNER JOIN (public.items_1 i)
-+        Remote SQL: SELECT r4.oid, r5.line, r5.qty FROM (public.orders r4 INNER JOIN public.items r5 ON (((r5.oid = 42)) AND ((r4.oid = 42))))
- s1 < SET search_path = pg_catalog
- s1 < SET timezone = 'GMT'
- s1 < SET datestyle = ISO
- s1 < SET intervalstyle = postgres
- s1 < SET extra_float_digits = 3
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < COMMIT TRANSACTION
 #### 365 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(v), sum(w) FROM ev JOIN ev2 USING (tenant, day);
  Finalize Aggregate
@@ -647,32 +628,6 @@
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < COMMIT TRANSACTION
-#### 411 initplan,output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
- Append
--  InitPlan 2
--    ->  Result
--          Output: (InitPlan 1).col1
--          InitPlan 1
--            ->  Limit
--                  Output: ref1.id
--                  ->  Foreign Scan on public.ref1
--                        Output: ref1.id
--                        Remote SQL: SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
-+  InitPlan 1
-+    ->  Foreign Scan
-+          Output: (max(ref1.id))
-+          Relations: Aggregate on (public.ref1)
-+          Remote SQL: SELECT max(id) FROM public.ref
-   ->  Async Foreign Scan on public.orders_1
-         Output: orders_1.cust
-         Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-   ->  Async Foreign Scan on public.orders_2
-         Output: orders_2.cust
-         Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-   ->  Async Foreign Scan on public.orders_3
-         Output: orders_3.cust
-         Remote SQL: SELECT cust FROM public.orders WHERE ((oid = $1::integer))
 #### 412 initplan
 # SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  20
@@ -684,8 +639,7 @@
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: 
  s1 < bind: "20"
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.ref
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
  s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
 -s2 < COMMIT TRANSACTION
 -s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ

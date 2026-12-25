@@ -344,6 +344,7 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 		Right:       in.inner,
 		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 		SJInfo:      p.SJInfo,
 	}, in.publishedLayout(jt)

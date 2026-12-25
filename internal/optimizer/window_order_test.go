@@ -45,7 +45,7 @@ func TestOrderWindowDefsLikePG(t *testing.T) {
 				defs = append(defs, fc.Over)
 			}
 		}
-		if got := fmt.Sprint(orderWindowDefsLikePG(s, defs)); got != c.want {
+		if got := fmt.Sprint(orderWindowDefsLikePG(s, defs, &resolveContext{})); got != c.want {
 			t.Errorf("%s:\n got %s, want %s", c.sql, got, c.want)
 		}
 	}

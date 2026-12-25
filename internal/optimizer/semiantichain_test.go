@@ -62,7 +62,7 @@ func TestSemiAntiLinksHaveSJInfos_MatchesRealSJInfo(t *testing.T) {
 		pred = &BinaryOp{Op: parser.OpEq, Left: j.LeftKey, Right: j.RightKey}
 	}
 
-	sj := demotedAntiSJInfo(JoinTypeSemi)
+	sj := &SpecialJoinInfo{Jointype: parser.JoinSemi, SynLefthand: 1, SynRighthand: 2, MinLefthand: 1, MinRighthand: 2}
 	link := semiAntiChainLink{jointype: parser.JoinSemi, lhs: sj.SynLefthand, rhs: sj.SynRighthand, pred: pred}
 
 	if !semiAntiLinksHaveSJInfos([]semiAntiChainLink{link}, []*SpecialJoinInfo{sj}) {

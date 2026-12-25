@@ -264,7 +264,10 @@ The core keeps the reltarget (`FdwRelContext.Target`), and `build_tlist_to_depar
 - GROUP BY goes to the wrapper as written (`Aggregate.Written`, `FdwUpper.Clause`): in its order, with the keys that a constant makes redundant and
   with repeated ones. The aggregation here groups by each key once (`processed_groupClause`).
 
-Open: the columns of the window clause in the target of the grouping (`make_window_input_target`); a condition of the query around a subquery in a JOIN is
+- A grouping below windows computes their keys too (`windowNeeds`, `make_window_input_target`). Keys that are constant are not grouped, sorted or
+  compared here (`columnClasses`, `isConstantKey`), but are in GROUP BY of the remote query.
+
+Open: a condition of the query around a subquery in a JOIN is
 checked here, not by the server; EXPLAIN of a local join does not show the class members (`PlanTargets`).
 
 ### Done (P18-9), smaller than planned

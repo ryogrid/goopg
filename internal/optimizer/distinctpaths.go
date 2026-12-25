@@ -27,7 +27,6 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 )
 
 // distinctProducer strings for the DPPATH trace (pathtrace.go). With
@@ -131,7 +130,7 @@ func sizeDistinctRelFromNode(rel *RelOptInfo, distinctNode *Distinct) {
 		return
 	}
 	cols := distinctNode.Output()
-	rows := estimateDistinctRows(cols, distinctNode.Child)
+	rows := estimateDistinctRows(distinctNode)
 	if rows < 1 {
 		rows = 1
 	}
@@ -199,45 +198,6 @@ func distinctAllColKeys(child Node) []SortKey {
 	return keys
 }
 
-// Keys is the distinct clause without the columns that add nothing to it
-// (root->processed_distinctClause).
-func (n *Distinct) Keys() []SortKey {
-	if len(n.SortKeys) > 0 && len(n.SortKeys)+n.Redundant == len(n.Output()) {
-		return n.SortKeys
-	}
-	return distinctAllColKeys(n)
-}
-
-// redundantDistinctColumns says which of the outputs of a SELECT DISTINCT are equal
-// in all rows that agree in the ones before them in keys (pathkey_is_redundant):
-// constants, and columns that a condition sets equal to a constant or to another
-// output.
-func redundantDistinctColumns(s *parser.SelectStmt, targets []Expr, keys []SortKey, ctx *resolveContext) map[int]bool {
-	exprs, cols := make([]Expr, 0, len(keys)), make([]int, 0, len(keys))
-	out := map[int]bool{}
-	for _, k := range keys {
-		c, ok := k.Expr.(*ColumnRef)
-		if !ok || c.Index >= len(targets) {
-			return nil
-		}
-		if len(s.Targets) == len(targets) && parserPseudoConstant(s.Targets[c.Index].Expr) {
-			out[c.Index] = true
-			continue
-		}
-		exprs, cols = append(exprs, targets[c.Index]), append(cols, c.Index)
-	}
-	keep, _ := redundantConstGroupKeys(exprs, s, ctx)
-	for i, k := range keep {
-		if !k {
-			out[cols[i]] = true
-		}
-	}
-	if len(out) == len(keys) {
-		return nil
-	}
-	return out
-}
-
 // distinctClauseKeys is transformDistinctClause's distinct-clause order
 // (parse_clause.c) for SELECT DISTINCT with an ORDER BY: each ORDER BY item
 // first, keeping its direction and NULLS placement, then every output
@@ -271,13 +231,15 @@ func distinctClauseKeys(orderKeys []SortKey, cols Schema) []SortKey {
 	return keys
 }
 
-// distinctAllKeyCols is every output position — the `DistinctOn.KeyCols`
-// for the unique candidate (full-row dedup).
-func distinctAllKeyCols(child Node) []int {
-	n := len(child.Output())
-	cols := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		cols = append(cols, i)
+// keyCols are the output columns to compare, for the unique candidate: those of
+// Keys, or all if they are all constant.
+func (n *Distinct) keyCols() []int {
+	all := !slices.Contains(n.Redundant, false)
+	var cols []int
+	for i := range n.schema {
+		if all || i >= len(n.Redundant) || !n.Redundant[i] {
+			cols = append(cols, i)
+		}
 	}
 	return cols
 }
@@ -542,10 +504,11 @@ func addPartialDistinctPaths(u *upperRels, distinctRel *RelOptInfo, seed *Path, 
 	}
 	// Upstream's numDistinctRows (planner.c:4897-4900): estimate_num_groups
 	// over the cheapest_partial_path's row count — the per-worker scale.
-	// Same ColumnRef-over-output-schema exprs estimateDistinctRows builds.
+	// Same exprs that estimateDistinctRows builds.
 	cols := child.Output()
 	exprs := make([]Expr, 0, len(cols))
-	for i, c := range cols {
+	for _, i := range distinctNode.keyCols() {
+		c := cols[i]
 		exprs = append(exprs, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
 	}
 	partialGroups := float64(estimateNumGroups(exprs, child, int64(perWorkerRows)))
