@@ -26,7 +26,7 @@ type pathTarget struct {
 type pathStep struct {
 	typ, domain   uint32
 	subs          []*parser.ArraySubscriptExpr // or a field
-	slice         bool
+	slice, hstore bool
 	field, fields int
 	args          []Expr // the subscripts, for a slice the pairs of bounds
 }
@@ -107,6 +107,11 @@ func (a *assigner) path(ord, pos int, path []parser.Indirection) (t *pathTarget,
 			if elem = ti.Elem; ti.Subscript == 'r' && ti.Name != "point" {
 				parsefunc.Fail("subscripts of type " + ti.Name)
 			}
+		case 'h':
+			if st.slice || len(st.subs) != 1 {
+				return nil, errHstoreOneSubscript()
+			}
+			st.hstore, elem = true, parsefunc.TextOID
 		case 0, '-':
 		default:
 			parsefunc.Fail("subscripts of type " + ti.Name)
@@ -139,7 +144,12 @@ func (a *assigner) subscripts(t *pathTarget, ctx *resolveContext) error {
 				if e, err = resolveExpr(b, ctx); err != nil {
 					return err
 				}
-				if e, err = a.subscript(typedNull(e, "int4")); err != nil {
+				if st.hstore {
+					e, err = hstoreSubscript(a.c, e, a.cat)
+				} else {
+					e, err = a.subscript(typedNull(e, "int4"))
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -217,6 +227,8 @@ func (a *assigner) storeSteps(t *pathTarget, i int, base, val Expr) Expr {
 		args = append(args, &IntegerConst{Value: int64(st.field)}, &IntegerConst{Value: int64(st.fields)})
 	case st.slice:
 		f.Name = assignSliceFunc
+	case st.hstore:
+		f.Name = HstoreAssignFunc
 	default:
 		f.Name = assignElementFunc
 	}
@@ -415,10 +427,11 @@ func AssignedType(cat catalog.Catalog, tbl *catalog.Table, ord int, path []parse
 // Part is the part at a path of a value of some type.
 type Part struct {
 	Type catalog.Type
-	// Subscripts are those in the path.
-	Subscripts []parser.Expr
+	// Subscripts are those in the path, SubscriptTypes what each must be.
+	Subscripts     []parser.Expr
+	SubscriptTypes []catalog.Type
 	// Store makes the new value of a row of the old value, one for the part and the
-	// subscripts as int4.
+	// subscripts.
 	Store Expr
 }
 
@@ -436,7 +449,12 @@ func NewPart(cat catalog.Catalog, name string, typ catalog.Type, path []parser.I
 			var e Expr = &NullConst{} // left out
 			if b != nil {
 				p.Subscripts = append(p.Subscripts, b)
-				e = &ColumnRef{Index: 1 + len(p.Subscripts), Type: catalog.Type{Name: "int4"}}
+				typ := catalog.Type{Name: "int4"}
+				if st.hstore {
+					typ.Name = "text"
+				}
+				p.SubscriptTypes = append(p.SubscriptTypes, typ)
+				e = &ColumnRef{Index: 1 + len(p.Subscripts), Type: typ}
 			}
 			st.args = append(st.args, e)
 		}

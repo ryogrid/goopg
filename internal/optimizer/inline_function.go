@@ -380,7 +380,7 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		switch strings.TrimPrefix(strings.ToLower(x.Name), "pg_catalog.") {
 		case "coalesce", "least", "greatest", "nullif", "array_construct", "row":
 			return nonstrict
-		case "array_subscript", "array_slice":
+		case "array_subscript", "array_slice", HstoreFetchFunc:
 			return quiet
 		case "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
 			"current_user", "localtime", "localtimestamp", "session_user", "user":

@@ -1,0 +1,133 @@
+-- Scales below zero and above the precision, modifiers before a literal, and names of
+-- types that only the grammar has.
+create table n1(a numeric(3,-1), b numeric(3,5));
+CREATE TABLE
+insert into n1 values (1234, 0.00999);
+INSERT 0 1
+insert into n1 values (99999, 1);
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale -1 must round to an absolute value less than 10^4.
+select * from n1;
+  a   |    b    
+------+---------
+ 1230 | 0.00999
+(1 row)
+
+select attname, atttypmod, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'n1'::regclass and attnum > 0;
+ attname | atttypmod |  format_type  
+---------+-----------+---------------
+ a       |    198659 | numeric(3,-1)
+ b       |    196617 | numeric(3,5)
+(2 rows)
+
+select 1234::numeric(3,-1), 0.00012345::numeric(3,5), cast(1255 as numeric(3,-1));
+ numeric | numeric | numeric 
+---------+---------+---------
+    1230 | 0.00012 |    1260
+(1 row)
+
+select 12345::numeric(3,-1);
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale -1 must round to an absolute value less than 10^4.
+select 1::numeric(3,1001);
+ERROR:  NUMERIC scale 1001 must be between -1000 and 1000
+LINE 1: select 1::numeric(3,1001);
+                  ^
+select 1::numeric(3,-1001);
+ERROR:  NUMERIC scale -1001 must be between -1000 and 1000
+LINE 1: select 1::numeric(3,-1001);
+                  ^
+select 1::numeric(0);
+ERROR:  NUMERIC precision 0 must be between 1 and 1000
+LINE 1: select 1::numeric(0);
+                  ^
+select numeric(3,-1) '1234', pg_catalog.numeric(3,1) '1.25', "numeric"(3,1) '1.25', decimal(4,1) '1.25';
+ numeric | numeric | numeric | numeric 
+---------+---------+---------+---------
+    1230 |     1.3 |     1.3 |     1.3
+(1 row)
+
+select varchar(2) 'abc', char(4) 'ab' || 'x', bpchar(2) 'abc', nchar(2) 'abc', national character varying(2) 'abc';
+ varchar | ?column? | bpchar | bpchar | varchar 
+---------+----------+--------+--------+---------
+ ab      | abx      | ab     | ab     | ab
+(1 row)
+
+select character varying(2) 'abc', bit varying(2) '101', bit(3) '101';
+ varchar | varbit | bit 
+---------+--------+-----
+ ab      | 10     | 101
+(1 row)
+
+select bit(3) '1011';
+ bit 
+-----
+ 101
+(1 row)
+
+select "char"(3) 'x';
+ERROR:  type modifier is not allowed for type "char"
+LINE 1: select "char"(3) 'x';
+               ^
+select time(0) with time zone '1:2:3.9+00', timestamp(0) without time zone '2020-01-01 1:2:3.9';
+   timetz    |      timestamp      
+-------------+---------------------
+ 01:02:04+00 | 2020-01-01 01:02:04
+(1 row)
+
+select 1::"int", 2;
+ERROR:  type "int" does not exist
+LINE 1: select 1::"int", 2;
+                  ^
+select 1::"integer";
+ERROR:  type "integer" does not exist
+LINE 1: select 1::"integer";
+                  ^
+select 1::"smallint";
+ERROR:  type "smallint" does not exist
+LINE 1: select 1::"smallint";
+                  ^
+select 1::"bigint";
+ERROR:  type "bigint" does not exist
+LINE 1: select 1::"bigint";
+                  ^
+select 1::"real";
+ERROR:  type "real" does not exist
+LINE 1: select 1::"real";
+                  ^
+select 1::"decimal";
+ERROR:  type "decimal" does not exist
+LINE 1: select 1::"decimal";
+                  ^
+select 1::"dec";
+ERROR:  type "dec" does not exist
+LINE 1: select 1::"dec";
+                  ^
+select 1::"boolean";
+ERROR:  type "boolean" does not exist
+LINE 1: select 1::"boolean";
+                  ^
+select 'a'::"character";
+ERROR:  type "character" does not exist
+LINE 1: select 'a'::"character";
+                    ^
+select 1::pg_catalog.integer;
+ERROR:  type "pg_catalog.integer" does not exist
+LINE 1: select 1::pg_catalog.integer;
+                  ^
+create table t8(a "dec");
+ERROR:  type "dec" does not exist
+LINE 1: create table t8(a "dec");
+                          ^
+create function fs(setof int) returns int language sql as 'select 1';
+ERROR:  functions cannot accept set arguments
+LINE 1: create function fs(setof int) returns int language sql as 's...
+                           ^
+create function fs(a setof int) returns int language sql as 'select 1';
+ERROR:  functions cannot accept set arguments
+LINE 1: create function fs(a setof int) returns int language sql as ...
+                           ^
+create procedure fs(a setof int) language sql as 'select 1';
+ERROR:  procedures cannot accept set arguments
+LINE 1: create procedure fs(a setof int) language sql as 'select 1';
+                            ^

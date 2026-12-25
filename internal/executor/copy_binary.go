@@ -39,7 +39,7 @@ func CopyBinaryHeader() []byte {
 
 // AppendCopyBinaryRow encodes one row into binary COPY format and
 // appends it to dst. Caller owns dst; returned slice may alias dst.
-func AppendCopyBinaryRow(dst []byte, row Row, cols []catalog.Column) ([]byte, error) {
+func AppendCopyBinaryRow(ctx *Context, dst []byte, row Row, cols []catalog.Column) ([]byte, error) {
 	if len(row) != len(cols) {
 		return nil, fmt.Errorf("binary COPY: %d cols vs %d datums", len(cols), len(row))
 	}
@@ -50,7 +50,7 @@ func AppendCopyBinaryRow(dst []byte, row Row, cols []catalog.Column) ([]byte, er
 			dst = appendInt32(dst, -1)
 			continue
 		}
-		payload, err := datumToCopyBinary(col.Type, d)
+		payload, err := sendValue(ctx, columnDeclaredType(ctx, col), d)
 		if err != nil {
 			return nil, fmt.Errorf("column %q: %w", col.Name, err)
 		}
@@ -104,7 +104,7 @@ func ParseCopyBinaryHeader(data []byte) (int, error) {
 // Returns (rows, trailerFound, bytesConsumed, error). trailerFound is
 // true when the int16(-1) trailer was present in data. A row that is not
 // complete is not consumed, so that the caller parses it again with the rest.
-func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, trailerFound bool, consumed int, err error) {
+func ParseCopyBinaryRows(ctx *Context, data []byte, cols []catalog.Column) (rows []Row, trailerFound bool, consumed int, err error) {
 	pos := 0
 	for pos < len(data) {
 		start := pos
@@ -139,7 +139,10 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			}
 			payload := data[pos : pos+int(length)]
 			pos += int(length)
-			d, err := copyBinaryToDatum(cols[i].Type, payload)
+			d, err := recvValue(ctx, columnDeclaredType(ctx, cols[i]), payload)
+			if err == nil && ctx != nil {
+				d, err = applyColumnLength(ctx, cols[i].Name, cols[i].Type, d)
+			}
 			if err != nil {
 				return rows, false, start, &copyColumnError{cols[i].Name, payload, err}
 			}
@@ -182,7 +185,7 @@ func isValidJSONText(s string) bool {
 
 func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 	if t.IsArray {
-		return arraySendBinary(t, d)
+		return arraySendBinary(nil, t, d)
 	}
 	if isHstoreTypeName(t.Name) {
 		s, ok := datumAsString(d)
@@ -190,6 +193,9 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 			return nil, fmt.Errorf("expected string for hstore, got kind %d", d.Kind)
 		}
 		return hstoreSend(s)
+	}
+	if b, ok, err := sendFromText(t.Name, d); ok {
+		return b, err
 	}
 	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":
@@ -538,11 +544,14 @@ func binaryLengthError(got, want int) error {
 
 func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 	if t.IsArray {
-		return arrayRecvBinary(t, payload)
+		return arrayRecvBinary(nil, t, payload)
 	}
 	if isHstoreTypeName(t.Name) {
 		s, err := hstoreRecv(payload)
 		return NewStringDatum(s), err
+	}
+	if d, ok, err := recvToText(t, payload); ok {
+		return d, err
 	}
 	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":

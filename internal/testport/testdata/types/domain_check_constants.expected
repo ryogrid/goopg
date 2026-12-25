@@ -1,0 +1,24 @@
+-- the constants of a new CHECK are evaluated even if no table has the domain
+create domain di as int;
+CREATE DOMAIN
+alter domain di add check (1/0 > value);
+ERROR:  division by zero
+alter domain di add constraint c check (value < 10);
+ALTER DOMAIN
+create table t (d di);
+CREATE TABLE
+insert into t values (5);
+INSERT 0 1
+alter domain di add check (value/0 > 1);
+ERROR:  division by zero
+alter domain di add check (value > 7);
+ERROR:  column "d" of table "t" contains values that violate the new constraint
+alter domain di add check (value > 1/1);
+ALTER DOMAIN
+\dD di
+                                            List of domains
+ Schema | Name |  Type   | Collation | Nullable | Default |                   Check                    
+--------+------+---------+-----------+----------+---------+--------------------------------------------
+ public | di   | integer |           |          |         | CHECK (VALUE < 10) CHECK (VALUE > (1 / 1))
+(1 row)
+

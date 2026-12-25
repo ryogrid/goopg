@@ -161,6 +161,8 @@ type applyRel struct {
 	localIdx []int
 	claimed  []bool
 	close    func()
+	// newContext makes the context for receive functions that read the catalog.
+	newContext func() *Context
 }
 
 // NewApplyWorker wires an apply worker to local storage handles.
@@ -447,7 +449,7 @@ func (w *ApplyWorker) applyRelation(m *xlog.DecodedMessage) error {
 	// empty in v0's pgoutput emit path; treat empty as "default
 	// schema" (LookupTable handles unqualified lookup itself).
 	local, _ := w.cat.LookupTable(parser.ObjectName{Schema: rel.Schema, Name: rel.Name})
-	w.relations[rel.OID] = &applyRel{remote: rel, local: local}
+	w.relations[rel.OID] = &applyRel{remote: rel, local: local, newContext: w.newContext}
 	return nil
 }
 
@@ -1354,7 +1356,7 @@ func (r *applyRel) decodeTuple(tup []xlog.DecodedColumn) (Row, []bool, []bool, e
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return decodePgoutputTupleAsRowWith(localIdx, claimed, r.remote.Columns, r.local.Columns, tup)
+	return decodePgoutputTupleAsRowWith(r.newContext, localIdx, claimed, r.remote.Columns, r.local.Columns, tup)
 }
 
 // columnMapValid reports that the cached column map still describes the
@@ -1404,12 +1406,12 @@ func decodePgoutputTupleAsRow(remoteCols []xlog.DecodedAttr, localCols []catalog
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return decodePgoutputTupleAsRowWith(localIdx, claimed, remoteCols, localCols, tup)
+	return decodePgoutputTupleAsRowWith(nil, localIdx, claimed, remoteCols, localCols, tup)
 }
 
 // decodePgoutputTupleAsRowWith is decodePgoutputTupleAsRow over a PRE-RESOLVED
 // column map (review/260831 EC-3).
-func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []xlog.DecodedAttr, localCols []catalog.Column, tup []xlog.DecodedColumn) (Row, []bool, []bool, error) {
+func decodePgoutputTupleAsRowWith(newContext func() *Context, localIdx []int, claimed []bool, remoteCols []xlog.DecodedAttr, localCols []catalog.Column, tup []xlog.DecodedColumn) (Row, []bool, []bool, error) {
 	if len(tup) != len(remoteCols) {
 		return nil, nil, nil, fmt.Errorf("tuple has %d cols, R message described %d", len(tup), len(remoteCols))
 	}
@@ -1430,6 +1432,7 @@ func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []x
 			missing[j] = true
 		}
 	}
+	var ctx *Context
 	for i, col := range tup {
 		j := localIdx[i]
 		local := localCols[j]
@@ -1445,7 +1448,10 @@ func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []x
 		case 'b':
 			// LOGICALREP_COLUMN_BINARY: the value in the type's binary send
 			// format, read with its receive function (slot_store_data).
-			d, err := copyBinaryToDatum(local.Type, col.Bytes)
+			if ctx == nil && newContext != nil && (local.DeclaredTypeName != "" || !receivedWithoutCatalog(local.Type)) {
+				ctx = newContext()
+			}
+			d, err := recvValue(ctx, columnDeclaredType(ctx, local), col.Bytes)
 			if err != nil {
 				return nil, nil, nil, err
 			}

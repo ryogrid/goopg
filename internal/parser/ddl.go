@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -1403,8 +1404,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 	} else {
 		return parseSkipToSemicolonHelper(p, stmt)
 	}
-	typeObj, _ := p.parseTypeNameAfterCast()
-	stmt.ForType = typeObj.String()
+	stmt.ForType = p.operatorArgType()
 	// USING method (USING is a reserved keyword).
 	if !p.acceptKeyword(KwUsing) {
 		return parseSkipToSemicolonHelper(p, stmt)
@@ -1440,8 +1440,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		isStorage := tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "storage")
 		if isStorage {
 			p.advance() // consume "storage"
-			storageType, _ := p.parseTypeNameAfterCast()
-			stmt.StorageType = storageType.String()
+			stmt.StorageType = p.operatorArgType()
 		} else if isOperator {
 			p.advance() // consume "operator"
 			strategyNum := 0
@@ -1460,15 +1459,8 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			// types — resolved from the operator itself at exec time) OR
 			// OPERATOR num operator_with_argtypes opclass_purpose, where
 			// operator_with_argtypes appends an explicit (lefttype, righttype).
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = lt.String()
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = rt.String()
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			// opclass_purpose: FOR SEARCH | FOR ORDER BY any_name | empty.
 			// "search" after FOR is not in goopg's keyword map (ORDER/BY ARE
@@ -1504,15 +1496,8 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			// which follows the name); FUNCTION num function_with_argtypes
 			// (no leading parens) leaves both unspecified — resolved from
 			// the function's own signature at exec time.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = lt.String()
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = rt.String()
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			funcName, err := p.parseObjectName()
 			if err != nil {
@@ -1536,6 +1521,26 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 	return stmt, nil
 }
 
+// opClassMemberTypes reads the optional (lefttype [, righttype]) of a member.
+func (p *parser) opClassMemberTypes(m *OpClassMember) error {
+	if !p.acceptSymbol("(") {
+		return nil
+	}
+	m.HasExplicitArgTypes = true
+	if m.LeftType = p.operatorArgType(); m.LeftType == "" {
+		return p.errSyntaxAtCur()
+	}
+	if p.acceptSymbol(",") {
+		if m.RightType = p.operatorArgType(); m.RightType == "" {
+			return p.errSyntaxAtCur()
+		}
+	}
+	if !p.acceptSymbol(")") {
+		return p.errSyntaxAtCur()
+	}
+	return nil
+}
+
 // parseOpClassFuncArgs reads the argument types of a support function, nil if
 // there is no list.
 func (p *parser) parseOpClassFuncArgs() []string {
@@ -1544,11 +1549,11 @@ func (p *parser) parseOpClassFuncArgs() []string {
 	}
 	args := []string{}
 	for !p.acceptSymbol(")") {
-		t, err := p.parseTypeNameAfterCast()
-		if err != nil {
+		t := p.operatorArgType()
+		if t == "" {
 			return args
 		}
-		args = append(args, strings.ToLower(t.String()))
+		args = append(args, t)
 		p.acceptSymbol(",")
 	}
 	return args
@@ -1649,16 +1654,8 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 				return parseSkipToSemicolonHelper(p, stmt)
 			}
 			member := OpClassMember{Number: strategyNum, Schema: opRef.Schema, Name: opRef.Name}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = lt.String()
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = rt.String()
-				}
-				p.acceptSymbol(")")
-				member.HasExplicitArgTypes = true
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			// opclass_purpose: FOR SEARCH | FOR ORDER BY any_name | empty.
 			if p.acceptKeyword(KwFor) {
@@ -1682,15 +1679,8 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 				p.advance()
 			}
 			member := OpClassMember{IsFunction: true, Number: supportNum}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = lt.String()
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = rt.String()
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			funcName, ferr := p.parseObjectName()
 			if ferr != nil {
@@ -1737,24 +1727,13 @@ func (p *parser) parseAlterOpFamilyDropTail(pos int, name ObjectName, method str
 			member.Number, _ = strconv.Atoi(p.cur().Value)
 			p.advance()
 		}
-		if !p.acceptSymbol("(") {
+		if t := p.cur(); t.Kind != TokenSymbol || t.Value != "(" {
 			return parseSkipToSemicolonHelper(p, stmt)
 		}
-		lt, lterr := p.parseTypeNameAfterCast()
-		if lterr != nil {
-			return parseSkipToSemicolonHelper(p, stmt)
+		if err := p.opClassMemberTypes(&member); err != nil {
+			return nil, err
 		}
-		member.LeftType = lt.String()
-		member.RightType = member.LeftType // opclass_drop defaults righttype = lefttype (processTypesSpec)
-		if p.acceptSymbol(",") {
-			rt, rterr := p.parseTypeNameAfterCast()
-			if rterr != nil {
-				return parseSkipToSemicolonHelper(p, stmt)
-			}
-			member.RightType = rt.String()
-		}
-		p.acceptSymbol(")")
-		member.HasExplicitArgTypes = true
+		member.RightType = cmp.Or(member.RightType, member.LeftType) // processTypesSpec
 		stmt.Members = append(stmt.Members, member)
 		if !p.acceptSymbol(",") {
 			break
@@ -1891,12 +1870,8 @@ func (p *parser) parseRuleAction() (Stmt, error) {
 			depth--
 		}
 	}
-	stmts, err := Parse(p.captureSrcSpan(first.Pos, p.cur()))
-	if se, ok := err.(*SyntaxError); ok {
-		moved := *se
-		moved.Pos += first.Pos
-		return nil, &moved
-	}
+	// The spaces keep the positions.
+	stmts, err := Parse(strings.Repeat(" ", first.Pos) + p.captureSrcSpan(first.Pos, p.cur()))
 	if err != nil {
 		return nil, err
 	}
@@ -4965,6 +4940,27 @@ func isSerialTypeName(typeName string) bool {
 	}
 }
 
+// ParseTypeName is parseTypeString (parse_type.c): text is the name of a type, with its
+// modifier, and nothing else.
+func ParseTypeName(text string) (ColumnType, error) {
+	toks, err := lexInto(nil, text)
+	if err != nil {
+		return ColumnType{}, err
+	}
+	p := parser{tokens: toks, src: text}
+	t, err := p.parseColumnType()
+	if err == nil && p.cur().Kind != TokenEOF {
+		err = p.errSyntaxAtCur()
+	}
+	if err != nil {
+		return ColumnType{}, err
+	}
+	if e := numericTypmodError(t.Name, t.Args, 0); e != nil {
+		return ColumnType{}, e
+	}
+	return t, nil
+}
+
 // parseColumnType parses the type name plus an optional ( N [, N …] )
 // argument list. v0 keeps args as int64; non-integer args (numeric(10,
 // 2.5) say) are rejected here.
@@ -7712,10 +7708,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 	// COLLATION's dedicated branch above. ALTER OPERATOR CLASS|FAMILY are a
 	// different object type (guarded out below); OWNER TO / SET SCHEMA on a
 	// plain operator, or any other trailing form, fall back to the same
-	// consume-and-succeed no-op the generic stub loop used to give this whole
-	// statement — goopg does not yet track per-operator ownership/namespace
-	// changes at ALTER time (only at CREATE, via UserOperator.Owner/
-	// NamespaceOID) — so only the SET (...) def-list form is modeled here.
+	// AlterOpClassStmt.
 	// M0119-0004 (DU-002), closes the slice-407 ledger follow-up.
 	if p.acceptIdentKeyword("operator") {
 		if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "family") {
@@ -7757,19 +7750,12 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return nil, p.errAtCur("expected ')' after operator argument types")
 			}
 		}
-		// Only `SET ( option = value, ... )` — the def-list form — is modeled.
-		// `SET SCHEMA name`, `OWNER TO role`, or any other/unrecognized tail is
-		// consumed as a no-op, preserving the prior stub's always-succeeds
-		// behaviour for those forms.
 		if !(p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet &&
 			p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(") {
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
+			if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "rename") {
+				return nil, p.errSyntaxAtCur()
 			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER OPERATOR"}, nil
+			return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: t.Pos, Kind: "operator", Name: opName, ArgTypes: []string{leftType, rightType}})
 		}
 		p.advance() // SET
 		p.advance() // '('

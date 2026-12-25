@@ -21,7 +21,7 @@ func attTypmod(typOID uint32, args []int64) int64 {
 		case 1:
 			return ((args[0] << 16) & 0xffffffff) + 4
 		case 2:
-			return ((args[0]<<16 | args[1]&0xffff) & 0xffffffff) + 4
+			return ((args[0]<<16 | args[1]&0x7ff) & 0xffffffff) + 4
 		}
 	case 1042, 1043: // character(n) / character varying(n): n + VARHDRSZ
 		if len(args) >= 1 {

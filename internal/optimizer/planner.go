@@ -12336,6 +12336,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 					}
 				}
 			}
+			if oid := subqueryDomainTypeOID(agg.cat, x.Args[0]); oid != 0 {
+				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
+			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}
 		// pg_collation_for(ordered-set-agg(...) WITHIN GROUP (...)): the same
@@ -18115,7 +18118,7 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 		// indirection list) and recurses into the base expression's own
 		// name — e.g. `(array_agg(x))[1:2]` labels as "array_agg", not a
 		// name derived from the slice itself. M0134-0079.
-		if (fc.Name == "array_subscript" || fc.Name == "array_slice") && len(fc.Args) > 0 {
+		if (fc.Name == "array_subscript" || fc.Name == "array_slice" || fc.Name == HstoreFetchFunc) && len(fc.Args) > 0 {
 			name, _ := targetMeta(fc.Args[0], t)
 			return name, exprType(e)
 		}
@@ -18214,7 +18217,7 @@ func encodeTypmod(typeName string, typmods []int64) int64 {
 	switch typeName {
 	case "numeric", "decimal":
 		if len(typmods) >= 2 {
-			return (typmods[0] << 16) | typmods[1]
+			return (typmods[0] << 16) | typmods[1]&0xffff
 		} else if len(typmods) == 1 {
 			// numeric(p) is scale 0 (numerictypmodin): pack (p<<16)|0, the
 			// layout every reader decodes. A bare p read back as the
@@ -18557,7 +18560,7 @@ func castTypmodArgs(typeName string, typmod int64) []int64 {
 	switch typeName {
 	case "numeric", "decimal":
 		if typmod >= 1<<16 {
-			return []int64{typmod >> 16, typmod & 0xffff}
+			return []int64{typmod >> 16, int64(int16(typmod))}
 		}
 		return []int64{typmod}
 	case "interval":
@@ -21152,6 +21155,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			arg, err := resolveExpr(x.Args[0], ctx)
 			if err != nil {
 				return nil, err
+			}
+			if oid := subqueryDomainTypeOID(ctx.cat, x.Args[0]); oid != 0 {
+				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
 			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}

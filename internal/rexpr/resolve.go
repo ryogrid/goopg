@@ -930,6 +930,13 @@ func (r *resolver) call(x *optimizer.FuncCall) Node {
 		return r.arrayExpr(x.Args, 0, 0, -1)
 	case "array_subscript", "array_slice":
 		return r.subscript(x)
+	case optimizer.HstoreFetchFunc:
+		base := r.expr(x.Args[0])
+		key := r.coerceToTargetType(r.expr(x.Args[1]), parsefunc.TextOID, -1, parsefunc.CoerceAssignment, ImplicitCast)
+		if key == nil {
+			parsefunc.Fail("hstore subscript")
+		}
+		return &SubscriptingRef{Base: Base{TypeOID: parsefunc.TextOID, TypeMod: -1}, Container: base.Type(), Expr: base, Upper: []Node{key}}
 	case "coalesce", "greatest", "least":
 		args := r.exprs(x.Args)
 		types := make([]uint32, len(args))

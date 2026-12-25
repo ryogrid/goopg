@@ -66,7 +66,7 @@ func (t *RoutineTypes) Apply(r *catalog.Routine) *catalog.Routine {
 // unlistedFuncNames are the calls that goopg's parser makes of syntax, and the
 // functions of extensions, that the executor knows by name.
 var unlistedFuncNames = map[string]bool{
-	"array_assign_slice": true, "array_assign_subscript": true, "field_store": true, "array_construct": true, "array_slice": true, "array_subscript": true,
+	"array_assign_slice": true, "array_assign_subscript": true, "field_store": true, "array_construct": true, "array_slice": true, "array_subscript": true, HstoreFetchFunc: true, HstoreAssignFunc: true,
 	"coalesce": true, "greatest": true, "least": true, "nullif": true, "row": true, "grouping": true, "merge_action": true,
 	"current_catalog": true, "current_date": true, "current_role": true, "current_time": true, "current_timestamp": true,
 	"localtime": true, "localtimestamp": true, "user": true,
