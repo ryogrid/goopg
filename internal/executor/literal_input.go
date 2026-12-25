@@ -43,6 +43,9 @@ func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok 
 	} else if err != nil {
 		return "", false, nil
 	}
+	if d.Kind == KindBytes { // the bytes themselves would be read a second time
+		return byteaOutMode(d.BytesValue(), "hex"), true, nil
+	}
 	if d.Kind == KindBool {
 		if d.BoolValue() {
 			return "t", true, nil

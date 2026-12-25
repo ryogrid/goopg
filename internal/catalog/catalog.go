@@ -2673,6 +2673,11 @@ type Index struct {
 	// index is invalid until every partition has a valid attached index
 	// (validatePartitionedIndex). M0148-0001c3a8a.
 	Invalid bool
+	// CheckXmin, if not zero, is pg_index.indcheckxmin with the xid of the
+	// transaction that made the index: the build left out versions of rows that
+	// a snapshot from before it can see, so that those must not use the index
+	// (IndexHeldBack).
+	CheckXmin storage.TransactionID
 	// NotReady is pg_index.indisready = false: a failed concurrent build
 	// never reached index_concurrently_build's ready flip.
 	NotReady bool
@@ -3152,6 +3157,7 @@ type catalogCommon struct {
 	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
 	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
 	tempLeftovers    []TempLeftover // see TakeTempLeftovers
+	indexHold        indexHold
 
 
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
@@ -8914,7 +8920,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			boolStr(idx.IsImmediate()),       // indimmediate (M0134-0161)
 			boolStr(idx.IsClustered),         // indisclustered (DU-002 slice 320)
 			boolStr(!idx.Invalid),            // indisvalid (M0148-0001c3a8a)
-			"f",                              // indcheckxmin
+			boolStr(idx.CheckXmin != 0),      // indcheckxmin
 			boolStr(!idx.NotReady),           // indisready
 			"t",                              // indislive
 			boolStr(idx.IsReplicaIdentity),   // indisreplident (DU-002 slice 306)
@@ -25633,6 +25639,9 @@ type SearchPathCatalog struct {
 	// Zero for snapshot-less contexts (no filtering). Design 0118-0059
 	// (M0118-0008 detach-partition-concurrently).
 	SnapshotPartitionDetachEpoch uint64
+	// TransactionXmin is the oldest xid that is running for a snapshot of the
+	// transaction. nil stands for the oldest of all transactions.
+	TransactionXmin func() storage.TransactionID
 	// DisableSeqScan mirrors the querying session's `enable_seqscan = off` GUC.
 	// goopg's planner is otherwise rule-based and ignores the planner toggle
 	// GUCs, but the planner reads this one (via SeqScanDisabled) to promote an

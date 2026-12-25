@@ -139,7 +139,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	for i, e := range entries {
 		items[i] = item{ptr: e.Ptr, key: append([]byte(nil), e.Key...)}
 	}
-	sort.SliceStable(items, func(i, j int) bool { return bt.format().compare(items[i].key, items[j].key) < 0 })
+	sortBulkItems(bt.format(), items)
 
 	// Build without dedup: each entry becomes a regular item.
 	leafRaws := bt.format().itemsToRawItems(items)
@@ -187,6 +187,17 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	metaSlot.Unlock()
 	pool.Unpin(metaSlot)
 	return bt, nil
+}
+
+// sortBulkItems sorts by key and, as comparetup_index_btree does, equal keys by
+// TID: that of a heap-only tuple is its root's, so the heap's order is not enough.
+func sortBulkItems(f indexFormat, items []item) {
+	sort.Slice(items, func(i, j int) bool {
+		if c := f.compare(items[i].key, items[j].key); c != 0 {
+			return c < 0
+		}
+		return compareItemPointers(items[i].ptr, items[j].ptr) < 0
+	})
 }
 
 // BulkCreateWithOptions is BulkCreate with explicit Options.
@@ -263,9 +274,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	for i, e := range entries {
 		items[i] = item{ptr: e.Ptr, key: append([]byte(nil), e.Key...)}
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return bt.format().compare(items[i].key, items[j].key) < 0
-	})
+	sortBulkItems(bt.format(), items)
 
 	// Phase 1: build leaf level with deduplication (M0047-0003).
 	// Same-key entries are grouped into posting-list items so a key
