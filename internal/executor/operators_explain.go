@@ -101,6 +101,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		defer UseIndexReadSets(ctx, o.plan.Child)()
 		if err := inner.Open(ctx); err != nil {
 			return err
 		}

@@ -356,6 +356,8 @@ adds up over the shards.
   of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
 - **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
   memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
+- **Columns that nobody reads.** The probe of a nested loop decodes only what the join, its parent and its own condition read (`nliReadSets`), and a
+  projection below another does not compute what that one leaves out (`deadTarget`). EXPLAIN ANALYZE and the extended protocol do the same.
 - **Conditions on the page** (`pageQual`). A sequential scan evaluates the leading conditions that compare columns of integers, `numeric`, dates,
   timestamps and character strings with constants or each other (also a short IN list, IS NULL) on the bytes in the page, before it decodes the
   row. A value it cannot judge there (out of line, compressed, NaN, a wide `numeric`) leaves the row to the ordinary qual.

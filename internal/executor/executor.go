@@ -238,86 +238,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, newMemoizeScanOp(p, child), scope), nil
 	case *optimizer.NestedLoopIndexJoin:
-		// EX1-02: the outer follows the left-side rule; inner rescans
-		// stay out (EX1-02b).
-		outer, err := buildNode(p.Outer, deformNLIOuterBound(p, bound), scope)
-		if err != nil {
-			return nil, err
-		}
-		// Inner is a probe node the join re-executes per outer row. The
-		// legal kinds are enumerated here and by `nliInnerProbe` in the
-		// optimizer; both operators satisfy `nliInner`, which is what lets
-		// the join driver stay ignorant of which one it got.
-		var innerScan nliInner
-		// EX1-02b: the inner probe's consumer set is plan-static (the join
-		// Predicate's inner-side refs plus the probe-local Cond, plus the
-		// parent refs mapped to inner-output space), so the bound threads
-		// once at build into the probe's deformBound field and Rescan does
-		// no per-call work. The Predicate evaluates per joined pair against
-		// the merged (outer++inner) row, so its refs split by the exprSide
-		// cutoff exactly like the outer half of the frozen left-side rule
-		// (index-space split, never face-value). Key probe exprs are never
-		// folded — they index outer space on an inner. The Memoize wrap
-		// below preserves the stamped child untouched.
-		outerW := deformSideWidth(p.Outer)
-		switch in := p.Inner.(type) {
-		case *optimizer.IndexScan:
-			iop := newIndexScanOp(in)
-			innerW := deformNLIInnerWidth(in)
-			_, innerPred := deformSplitPredicate(p.Predicate, outerW, innerW)
-			innerAbove := deformUnionBound(deformNLIMappedInner(bound, outerW, innerW), innerPred)
-			innerNcols := 0
-			if in.Table != nil {
-				innerNcols = len(in.Table.Columns)
-			}
-			iop.deformBound = effectiveDeformBound(deformIndexLeafBound(
-				innerAbove, in.Cond, in.Index, in.Table), innerNcols)
-			innerScan = iop
-		case *optimizer.IndexOnlyScan:
-			// No plan walk: the consumer is the Covered list (local fixes
-			// in operators_indexonly.go).
-			innerScan = newIndexOnlyScanOp(in)
-		case *optimizer.BitmapHeapScan:
-			bop := newBitmapHeapScanOp(in)
-			innerW := deformNLIInnerWidth(in)
-			_, innerPred := deformSplitPredicate(p.Predicate, outerW, innerW)
-			innerAbove := deformUnionBound(deformNLIMappedInner(bound, outerW, innerW), innerPred)
-			bitmapNcols := 0
-			if in.Table != nil {
-				bitmapNcols = len(in.Table.Columns)
-			}
-			bop.deformBound = effectiveDeformBound(deformBitmapLeafBound(
-				innerAbove, in.BitmapQual, in.Cond), bitmapNcols)
-			innerScan = bop
-		default:
-			return nil, &ExecError{Code: "XX000", Pos: p.Pos(),
-				Message: fmt.Sprintf("NestedLoopIndexJoin inner is a %T, which is not a re-probeable scan", p.Inner)}
-		}
-		// The memoize cache (S7) wraps an index probe — plain or, since
-		// M0146-0005bq, index-only; the optimizer builds it over no other
-		// inner kind.
-		if p.InnerMemo != nil {
-			probe, ok := innerScan.(memoProbe)
-			if !ok {
-				return nil, &ExecError{Code: "XX000", Pos: p.Pos(),
-					Message: fmt.Sprintf("NestedLoopIndexJoin memoizes a %T, which is not an index probe", innerScan)}
-			}
-			// EXPLAIN ANALYZE instruments both nodes (M0122-0021 slice 2):
-			// the cache under InnerMemo and the probe under InnerMemo.Child
-			// — the node EXPLAIN renders below the Memoize, which a rewrite
-			// that replaces Inner can leave distinct from it (unwrap's
-			// remap, inner-join qual pushdown) — no-ops without a scope.
-			innerScan = instrumentNLIInner(p.InnerMemo, newMemoizeOp(p.InnerMemo, instrumentMemoProbe(p.InnerMemo.Child, probe, scope)), scope)
-		} else {
-			innerScan = instrumentNLIInner(p.Inner, innerScan, scope)
-		}
-		// M0071-0013 Stage D-1: NLI now composes outer + inner via
-		// a persistent VirtualSlot. outerMS.row is overwritten per
-		// outer row before the inner Rescan; the IndexScan still
-		// reads outer columns from the bound Row (slot-aware
-		// BindOuter is M0072 future work). No borrow contract
-		// needed at this boundary.
-		return maybeInstrument(p, newNestedLoopIndexJoinOp(p, outer, innerScan), scope), nil
+		return buildNLINode(p, bound, func(b int) (Operator, error) { return buildNode(p.Outer, b, scope) }, scope)
 	case *optimizer.Aggregate:
 		var child Operator
 		var err error
@@ -722,12 +643,12 @@ func buildCompleteChild(n optimizer.Node, bound int, consumers []optimizer.Expr,
 		}
 		return finishIncrementalSortNode(p, child, scope), nil
 	case *optimizer.Join:
-		// The join's left rows reach only the consumers (through the merged
-		// output) and the join's own predicate and left keys, so the left
-		// subtree is consumer-complete too (M0122-0012 slice 66). TPC-DS
+		// The rows of each side reach only the consumers (through the merged
+		// output) and the join's own predicate and keys, so the subtrees are
+		// consumer-complete too (M0122-0012 slice 66). TPC-DS
 		// Q39's HashAggregate → Hash Join → Gather shipped every column of
 		// its inventory × date_dim × warehouse rows across the queue.
-		leftConsumers, ok := joinLeftConsumers(p, consumers)
+		leftConsumers, rightConsumers, ok := joinConsumers(p, consumers)
 		if !ok {
 			break
 		}
@@ -736,11 +657,17 @@ func buildCompleteChild(n optimizer.Node, bound int, consumers []optimizer.Expr,
 		if err != nil {
 			return nil, err
 		}
-		right, err := buildNode(p.Right, rightBound, scope)
+		right, err := buildCompleteChild(p.Right, rightBound, rightConsumers, scope)
 		if err != nil {
 			return nil, err
 		}
 		return finishJoinNode(p, left, right, leftBound, rightBound, scope), nil
+	case *optimizer.NestedLoopIndexJoin:
+		if outer, _ := nliReadSets(p, consumerLiveColumns(consumers)); outer != nil {
+			return buildNLINode(p, bound, func(b int) (Operator, error) {
+				return buildCompleteChild(p.Outer, b, columnRefs(outer), scope)
+			}, scope)
+		}
 	case *optimizer.SeqScan:
 		return buildCompleteScan(n, bound, consumers, scope)
 	case *optimizer.Filter:
@@ -752,6 +679,91 @@ func buildCompleteChild(n optimizer.Node, bound int, consumers []optimizer.Expr,
 		}
 	}
 	return buildNode(n, bound, scope)
+}
+
+// buildNLINode builds a NestedLoopIndexJoin over the outer side that buildOuter makes
+// with the bound given to it.
+func buildNLINode(p *optimizer.NestedLoopIndexJoin, bound int, buildOuter func(bound int) (Operator, error), scope *instrumenter) (Operator, error) {
+	// EX1-02: the outer follows the left-side rule; inner rescans
+	// stay out (EX1-02b).
+	outer, err := buildOuter(deformNLIOuterBound(p, bound))
+	if err != nil {
+		return nil, err
+	}
+	// Inner is a probe node the join re-executes per outer row. The
+	// legal kinds are enumerated here and by `nliInnerProbe` in the
+	// optimizer; both operators satisfy `nliInner`, which is what lets
+	// the join driver stay ignorant of which one it got.
+	var innerScan nliInner
+	// EX1-02b: the inner probe's consumer set is plan-static (the join
+	// Predicate's inner-side refs plus the probe-local Cond, plus the
+	// parent refs mapped to inner-output space), so the bound threads
+	// once at build into the probe's deformBound field and Rescan does
+	// no per-call work. The Predicate evaluates per joined pair against
+	// the merged (outer++inner) row, so its refs split by the exprSide
+	// cutoff exactly like the outer half of the frozen left-side rule
+	// (index-space split, never face-value). Key probe exprs are never
+	// folded — they index outer space on an inner. The Memoize wrap
+	// below preserves the stamped child untouched.
+	outerW := deformSideWidth(p.Outer)
+	switch in := p.Inner.(type) {
+	case *optimizer.IndexScan:
+		iop := newIndexScanOp(in)
+		innerW := deformNLIInnerWidth(in)
+		_, innerPred := deformSplitPredicate(p.Predicate, outerW, innerW)
+		innerAbove := deformUnionBound(deformNLIMappedInner(bound, outerW, innerW), innerPred)
+		innerNcols := 0
+		if in.Table != nil {
+			innerNcols = len(in.Table.Columns)
+		}
+		iop.deformBound = effectiveDeformBound(deformIndexLeafBound(
+			innerAbove, in.Cond, in.Index, in.Table), innerNcols)
+		innerScan = iop
+	case *optimizer.IndexOnlyScan:
+		// No plan walk: the consumer is the Covered list (local fixes
+		// in operators_indexonly.go).
+		innerScan = newIndexOnlyScanOp(in)
+	case *optimizer.BitmapHeapScan:
+		bop := newBitmapHeapScanOp(in)
+		innerW := deformNLIInnerWidth(in)
+		_, innerPred := deformSplitPredicate(p.Predicate, outerW, innerW)
+		innerAbove := deformUnionBound(deformNLIMappedInner(bound, outerW, innerW), innerPred)
+		bitmapNcols := 0
+		if in.Table != nil {
+			bitmapNcols = len(in.Table.Columns)
+		}
+		bop.deformBound = effectiveDeformBound(deformBitmapLeafBound(
+			innerAbove, in.BitmapQual, in.Cond), bitmapNcols)
+		innerScan = bop
+	default:
+		return nil, &ExecError{Code: "XX000", Pos: p.Pos(),
+			Message: fmt.Sprintf("NestedLoopIndexJoin inner is a %T, which is not a re-probeable scan", p.Inner)}
+	}
+	// The memoize cache (S7) wraps an index probe — plain or, since
+	// M0146-0005bq, index-only; the optimizer builds it over no other
+	// inner kind.
+	if p.InnerMemo != nil {
+		probe, ok := innerScan.(memoProbe)
+		if !ok {
+			return nil, &ExecError{Code: "XX000", Pos: p.Pos(),
+				Message: fmt.Sprintf("NestedLoopIndexJoin memoizes a %T, which is not an index probe", innerScan)}
+		}
+		// EXPLAIN ANALYZE instruments both nodes (M0122-0021 slice 2):
+		// the cache under InnerMemo and the probe under InnerMemo.Child
+		// — the node EXPLAIN renders below the Memoize, which a rewrite
+		// that replaces Inner can leave distinct from it (unwrap's
+		// remap, inner-join qual pushdown) — no-ops without a scope.
+		innerScan = instrumentNLIInner(p.InnerMemo, newMemoizeOp(p.InnerMemo, instrumentMemoProbe(p.InnerMemo.Child, probe, scope)), scope)
+	} else {
+		innerScan = instrumentNLIInner(p.Inner, innerScan, scope)
+	}
+	// M0071-0013 Stage D-1: NLI now composes outer + inner via
+	// a persistent VirtualSlot. outerMS.row is overwritten per
+	// outer row before the inner Rescan; the IndexScan still
+	// reads outer columns from the bound Row (slot-aware
+	// BindOuter is M0072 future work). No borrow contract
+	// needed at this boundary.
+	return maybeInstrument(p, newNestedLoopIndexJoinOp(p, outer, innerScan), scope), nil
 }
 
 // buildCompleteScan builds a seq scan (or a Filter absorbed into one) whose
@@ -1037,34 +1049,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate)}}), nil
 
 	case *optimizer.Project:
-		if p.RowCopyWidth() >= 0 {
-			op, err := buildNode(p, bound, nil)
-			if err != nil {
-				return noChild, err
-			}
-			return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: op}}), nil
-		}
-		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))
-		if err != nil {
-			return noChild, err
-		}
-		// Phase C.3: target expressions compiled into exprTreeSlab; projectState
-		// holds only compiled indices — no GC-traced *planner.Project or schema slice.
-		// Schema is pooled in opTreeSlab.schemas; projectState stores an int32 index.
-		// Every target is live: a slab parent is never a consumer-complete
-		// Aggregate (buildProjectNode is the only narrowing builder).
-		if so, ok := tree.ops[childIdx].state.(*seqScanOp); ok {
-			markProjectScanReads(p, so, nil)
-		}
-		targExprs := make([]int32, len(p.Targets))
-		for i, t := range p.Targets {
-			targExprs[i] = tree.exprs.buildExpr(t)
-		}
-		schemaIdx := int32(len(tree.schemas))
-		tree.schemas = append(tree.schemas, p.Output())
-		return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
-			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...),
-				copyComputed: readsJoinCells(p.Child), ownNulls: p.OwnNulls}}), nil
+		return tree.buildProject(p, bound, nil)
 
 	case *optimizer.Limit:
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))
@@ -1183,6 +1168,59 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		}
 		return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: legacyOp}}), nil
 	}
+}
+
+// buildProject builds a projection that evaluates only the targets live marks (nil =
+// all of them), as buildProjectNode does.
+func (tree *opTreeSlab) buildProject(p *optimizer.Project, bound int, live []bool) (int32, error) {
+	if p.RowCopyWidth() >= 0 {
+		op, err := buildNode(p, bound, nil)
+		if err != nil {
+			return noChild, err
+		}
+		return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: op}}), nil
+	}
+	var childIdx int32
+	var err error
+	below := deformProjectBelow(p, bound, live)
+	switch c := p.Child.(type) {
+	case *optimizer.Join, *optimizer.NestedLoopIndexJoin:
+		// Its rows reach only the targets, as in buildProjectNode.
+		var op Operator
+		if op, err = buildCompleteChild(p.Child, below, liveProjectTargets(p, live), nil); err == nil {
+			if j, ok := op.(*joinOp); ok {
+				childIdx = tree.add(OpNode{Kind: OpJoin, childA: noChild, childB: noChild, state: &joinOpState{op: j, schema: p.Child.Output()}})
+			} else {
+				childIdx = tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: op}})
+			}
+		}
+	case *optimizer.Project:
+		childIdx, err = tree.buildProject(c, below, projectLiveSet(c, liveProjectTargets(p, live)))
+	default:
+		childIdx, err = tree.buildRec(p.Child, below)
+	}
+	if err != nil {
+		return noChild, err
+	}
+	// Phase C.3: target expressions compiled into exprTreeSlab; projectState
+	// holds only compiled indices — no GC-traced *planner.Project or schema slice.
+	// Schema is pooled in opTreeSlab.schemas; projectState stores an int32 index.
+	if so, ok := tree.ops[childIdx].state.(*seqScanOp); ok {
+		markProjectScanReads(p, so, live)
+	}
+	targExprs := make([]int32, len(p.Targets))
+	for i, t := range p.Targets {
+		if live != nil && !live[i] {
+			targExprs[i] = deadTarget
+			continue
+		}
+		targExprs[i] = tree.exprs.buildExpr(t)
+	}
+	schemaIdx := int32(len(tree.schemas))
+	tree.schemas = append(tree.schemas, p.Output())
+	return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
+		state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(liveProjectTargets(p, live)...),
+			copyComputed: readsJoinCells(p.Child), ownNulls: p.OwnNulls}}), nil
 }
 
 // BuildFast constructs an op-tree slab from plan and returns the slab and
