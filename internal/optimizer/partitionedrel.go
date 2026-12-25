@@ -816,7 +816,7 @@ func (s *searchCtx) addMemberAppends(rel *RelOptInfo, parents []*SetOp, rels []*
 			return best
 		})
 	}
-	for _, keys := range s.childOrderings(rels) {
+	for _, keys := range s.childOrderings(rel, rels) {
 		// An Append in the order of the partitions is for base relations only
 		// (generate_orderedappend_paths).
 		s.addMergeAppendRelChildPaths(rel, parents, rels, fills, keys)
