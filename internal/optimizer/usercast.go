@@ -69,12 +69,33 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 	}
 	c := userCasts(cat)
 	if c == nil {
-		if cat == nil || !isUserTypeName(typeName) && !isUserTypeName(x.SourceType) {
+		if cat == nil {
 			return x, nil
+		}
+		if err := builtinCastError(cat, x); err != nil || !isUserTypeName(typeName) && !isUserTypeName(x.SourceType) {
+			return x, err
 		}
 		c = parsefunc.NewCatalog(cat)
 	}
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
+}
+
+// builtinCastError is the error of transformTypeCast if no cast between the two built-in
+// types exists.
+func builtinCastError(cat catalog.Catalog, x *CastExpr) error {
+	c := parsefunc.NewCatalog(cat)
+	target := c.TypeOID(catalog.Type{Name: x.TargetType})
+	if target == 0 {
+		return nil
+	}
+	if x.TargetType == "char" && x.Typmod != 0 {
+		target = parsefunc.BpcharOID
+	}
+	from := certainType(c, x.Operand)
+	if from == 0 || from == target || max(from, target) >= parsefunc.FirstGenbkiObjectID || c.CanCoerceType([]uint32{from}, []uint32{target}, parsefunc.CoerceExplicit) {
+		return nil
+	}
+	return &PlanError{Pos: x.pos, Code: "42846", Message: fmt.Sprintf("cannot cast type %s to %s", c.FormatTypeBE(from), c.FormatTypeBE(target))}
 }
 
 // castTypeName is goopg's name of the type that a cast names.
@@ -104,7 +125,7 @@ func coerceCast(cat catalog.Catalog, x *CastExpr, cc parsefunc.CoercionContext) 
 
 // ApplyCast is coerce_to_target_type for the cast x: where a user's cast decides, it
 // returns the expression that computes it, else x. An explicit cast that does not exist
-// is an error if a type of a user is involved; the executor finds the others.
+// is an error, for built-in types see builtinCastError.
 func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsefunc.CoercionContext) (out Expr, err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -130,8 +151,7 @@ func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsef
 	}
 	path, fn, user := c.UserCastPathway(target, from, cc)
 	if !user {
-		if cc == parsefunc.CoerceExplicit && (from >= parsefunc.FirstGenbkiObjectID || target >= parsefunc.FirstGenbkiObjectID) &&
-			isTypeKnown(t, x.Operand) && !c.CastsUncertain() && !c.CanCoerceType([]uint32{from}, []uint32{target}, cc) {
+		if cc == parsefunc.CoerceExplicit && isTypeKnown(t, x.Operand) && !c.CastsUncertain() && !c.CanCoerceType([]uint32{from}, []uint32{target}, cc) {
 			return nil, &PlanError{Pos: x.pos, Code: "42846", Message: fmt.Sprintf("cannot cast type %s to %s", c.FormatTypeBE(from), c.FormatTypeBE(target))}
 		}
 		return x, nil

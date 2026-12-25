@@ -387,8 +387,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-43 TRUNCATE, DROP, ALTER TABLE, CREATE INDEX, CLUSTER, REINDEX and REFRESH went ahead on a table that an open cursor or the statement around them reads, or that has pending trigger events
 - [x] P17-45 (done) `array_position`, `array_positions`, `array_remove` and `array_replace` compared the texts of the elements (`'24:00'` and `1 day`, dates with another DateStyle, `jsonb`, ranges)
 - [x] P17-46 (done) `ARRAY[1,'NaN']::float8[]` brought the elements to a common type before the cast, `= ANY (ARRAY[1.5,'3']::int[])` did not cast them at all, `x::varchar(1)[]` and `x::numeric(3,1)[]` were syntax errors, `x::timestamp(0)[]` ignored the precision
-- [ ] P17-47 `1::date`, `true::date`, `1.5::date` return the number instead of the error 42846 `cannot cast type integer to date`; `date '2020-01-01'::int` has another message
-- [ ] P17-48 `varchar_column = ANY ('{a,b}'::text[])` does not use the index on the column
+- [x] P17-47 (done) `1::date`, `true::date`, `1.5::date` returned the number: a cast between built-in types that does not exist is the error 42846 of parse analysis now
+- [ ] P17-48 `col = ANY ('{a,b}'::type[])` does not use the index if col is `name` or `char(n)`, or a `text` compared with a `bpchar[]` (`varchar` with `text[]`, and elements in quotes, are done)
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts

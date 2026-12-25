@@ -878,14 +878,20 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := x.Type.Name
-	return castRecord(cat, &CastExpr{
+	c := &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   !x.Assignment,
-	})
+	}
+	if cat != nil && c.Explicit && !HasUserCasts(cat) {
+		if err := builtinCastError(cat, c); err != nil {
+			return nil, err
+		}
+	}
+	return castRecord(cat, c)
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
