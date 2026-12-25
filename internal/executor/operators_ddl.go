@@ -22143,9 +22143,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			}
 			// "Domains are allowed for historical reasons, but we warn."
 			if castDomainBase(im, s.ArgTypes[0], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the source data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the source data type is a domain", "")
 			} else if castDomainBase(im, s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the target data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the target data type is a domain", "")
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.

@@ -143,7 +143,7 @@ func aclitemIn(s string, ctx *Context) (string, *ExecError) {
 			grantor = "postgres"
 		}
 		if ctx != nil {
-			ctx.AddWarning("defaulting grantor to user ID 10")
+			ctx.AddWarningWithHint("0L000", "defaulting grantor to user ID 10", "")
 		}
 	}
 	for len(rest) > 0 && aclIsSpace(rest[0]) {
