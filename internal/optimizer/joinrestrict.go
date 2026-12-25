@@ -296,8 +296,18 @@ func buildRestrictInfos(conjuncts []Expr, inferredCount int, spans []leafSpan) *
 // l1.l_orderkey` is a plain join clause, not a member of {o_orderkey,
 // l1.l_orderkey, l2.l_orderkey}. Nothing outside an ANTI join can name its
 // RHS, so every clause touching the RHS is that join's own qual.
-func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []leafSpan, noEC RelSet) *restrictInfoList {
+//
+// nullable are the sides of the outer joins that they fill up with NULLs. A clause
+// between such a side and other relations is that of the outer join, which keeps a
+// row that does not fulfil it: it makes nothing equal. In
+// `a LEFT JOIN b ON a.x = b.k AND a.y = b.k`, a.x and a.y are not equal.
+func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []leafSpan, noEC RelSet, nullable ...RelSet) *restrictInfoList {
 	l := &restrictInfoList{}
+	isMember := func(relids RelSet) bool {
+		return !relsOverlap(relids, noEC) && !slices.ContainsFunc(nullable, func(side RelSet) bool {
+			return relsOverlap(relids, side) && !relsSubset(relids, side)
+		})
+	}
 
 	// explicitEnd mirrors buildJoinGraph's split: conjuncts at or after it are
 	// the synthesised tail.
@@ -356,7 +366,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 		l.all = append(l.all, ri)
 
 		var key *columnIdent
-		if li, rid, isECEq := ecEqualityIdents(e); isECEq && ri.isEquijoin && !relsOverlap(relids, noEC) {
+		if li, rid, isECEq := ecEqualityIdents(e); isECEq && ri.isEquijoin && isMember(relids) {
 			ec.union(li, rid)
 			l.ecPairs[orderedPair(li, rid)] = true
 			i, lin := orderOf[li]
