@@ -1,0 +1,956 @@
+create table t1(a int primary key, b int, c text); create table t2(a int, b int, d date);
+CREATE TABLE
+CREATE TABLE
+create table "Pt"(k int, v text) partition by list(k); create table pt1 partition of "Pt" for values in (1); create table pt2 partition of "Pt" for values in (2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into t1 select g, g%10, 'x'||g from generate_series(1,1000) g; insert into t2 select g, g%7, '2020-01-01' from generate_series(1,500) g; insert into "Pt" values (1,'a'),(2,'b');
+INSERT 0 1000
+INSERT 0 500
+INSERT 0 2
+analyze t1; analyze t2; analyze "Pt";
+ANALYZE
+ANALYZE
+ANALYZE
+\pset format unaligned
+Output format is unaligned.
+explain (format json, costs off) select * from t1 where b = 3 and c <> 'a"b<c>\d';
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Seq Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Filter": "((c <> 'a\"b<c>\\d'::text) AND (b = 3))"
+    }
+  }
+]
+(1 row)
+explain (format json, costs off, verbose) select x.a, y.b, 'q, r' from t1 x join t2 y on x.a = y.a where x.b > 1 order by y.b desc, x.c collate "C";
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Sort",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Output": ["x.a", "y.b", "'q, r'::text", "((x.c)::text)"],
+      "Sort Key": ["y.b DESC", "((x.c)::text) COLLATE \"C\""],
+      "Plans": [
+        {
+          "Node Type": "Hash Join",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Join Type": "Inner",
+          "Disabled": false,
+          "Output": ["x.a", "y.b", "'q, r'::text", "x.c"],
+          "Inner Unique": true,
+          "Hash Cond": "(y.a = x.a)",
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t2",
+              "Schema": "public",
+              "Alias": "y",
+              "Disabled": false,
+              "Output": ["y.a", "y.b", "y.d"]
+            },
+            {
+              "Node Type": "Hash",
+              "Parent Relationship": "Inner",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Disabled": false,
+              "Output": ["x.a", "x.c"],
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "t1",
+                  "Schema": "public",
+                  "Alias": "x",
+                  "Disabled": false,
+                  "Output": ["x.a", "x.c"],
+                  "Filter": "(x.b > 1)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format yaml, costs off, verbose) select b, count(*) from t1 group by b order by 2;
+QUERY PLAN
+- Plan: 
+    Node Type: "Sort"
+    Parallel Aware: false
+    Async Capable: false
+    Disabled: false
+    Output: 
+      - "b"
+      - "(count(*))"
+    Sort Key: 
+      - "(count(*))"
+    Plans: 
+      - Node Type: "Aggregate"
+        Strategy: "Hashed"
+        Partial Mode: "Simple"
+        Parent Relationship: "Outer"
+        Parallel Aware: false
+        Async Capable: false
+        Disabled: false
+        Output: 
+          - "b"
+          - "count(*)"
+        Group Key: 
+          - "t1.b"
+        Plans: 
+          - Node Type: "Seq Scan"
+            Parent Relationship: "Outer"
+            Parallel Aware: false
+            Async Capable: false
+            Relation Name: "t1"
+            Schema: "public"
+            Alias: "t1"
+            Disabled: false
+            Output: 
+              - "a"
+              - "b"
+              - "c"
+(1 row)
+explain (format xml, costs off, verbose) select b, count(*) from t1 group by b having count(*) > 1;
+QUERY PLAN
+<explain xmlns="http://www.postgresql.org/2009/explain">
+  <Query>
+    <Plan>
+      <Node-Type>Aggregate</Node-Type>
+      <Strategy>Hashed</Strategy>
+      <Partial-Mode>Simple</Partial-Mode>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Disabled>false</Disabled>
+      <Output>
+        <Item>b</Item>
+        <Item>count(*)</Item>
+      </Output>
+      <Group-Key>
+        <Item>t1.b</Item>
+      </Group-Key>
+      <Filter>(count(*) &gt; 1)</Filter>
+      <Plans>
+        <Plan>
+          <Node-Type>Seq Scan</Node-Type>
+          <Parent-Relationship>Outer</Parent-Relationship>
+          <Parallel-Aware>false</Parallel-Aware>
+          <Async-Capable>false</Async-Capable>
+          <Relation-Name>t1</Relation-Name>
+          <Schema>public</Schema>
+          <Alias>t1</Alias>
+          <Disabled>false</Disabled>
+          <Output>
+            <Item>a</Item>
+            <Item>b</Item>
+            <Item>c</Item>
+          </Output>
+        </Plan>
+      </Plans>
+    </Plan>
+  </Query>
+</explain>
+(1 row)
+explain (format json, costs off) select b, a, count(*) from t1 group by grouping sets ((b, a), (b), ());
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Aggregate",
+      "Strategy": "Mixed",
+      "Partial Mode": "Simple",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Grouping Sets": [
+        {
+          "Hash Keys": [
+            ["b", "a"]
+          ]
+        },
+        {
+          "Hash Keys": [
+            ["b"]
+          ]
+        },
+        {
+          "Group Keys": [
+            []
+          ]
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "t1",
+          "Alias": "t1",
+          "Disabled": false
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format xml, costs off) select b, c, count(*) from t1 group by grouping sets ((b), (c), ());
+QUERY PLAN
+<explain xmlns="http://www.postgresql.org/2009/explain">
+  <Query>
+    <Plan>
+      <Node-Type>Aggregate</Node-Type>
+      <Strategy>Mixed</Strategy>
+      <Partial-Mode>Simple</Partial-Mode>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Disabled>false</Disabled>
+      <Grouping-Sets>
+        <Grouping-Set>
+          <Hash-Keys>
+            <Hash-Key>
+              <Item>b</Item>
+            </Hash-Key>
+          </Hash-Keys>
+        </Grouping-Set>
+        <Grouping-Set>
+          <Hash-Keys>
+            <Hash-Key>
+              <Item>c</Item>
+            </Hash-Key>
+          </Hash-Keys>
+        </Grouping-Set>
+        <Grouping-Set>
+          <Group-Keys>
+            <Group-Key>
+            </Group-Key>
+          </Group-Keys>
+        </Grouping-Set>
+      </Grouping-Sets>
+      <Plans>
+        <Plan>
+          <Node-Type>Seq Scan</Node-Type>
+          <Parent-Relationship>Outer</Parent-Relationship>
+          <Parallel-Aware>false</Parallel-Aware>
+          <Async-Capable>false</Async-Capable>
+          <Relation-Name>t1</Relation-Name>
+          <Alias>t1</Alias>
+          <Disabled>false</Disabled>
+        </Plan>
+      </Plans>
+    </Plan>
+  </Query>
+</explain>
+(1 row)
+explain (format yaml, costs off) select b, c, count(*) from t1 group by cube(b, c);
+QUERY PLAN
+- Plan: 
+    Node Type: "Aggregate"
+    Strategy: "Mixed"
+    Partial Mode: "Simple"
+    Parallel Aware: false
+    Async Capable: false
+    Disabled: false
+    Grouping Sets: 
+      - Hash Keys: 
+          - ["b", "c"]
+      - Hash Keys: 
+          - ["b"]
+      - Hash Keys: 
+          - ["c"]
+      - Group Keys: 
+          - []
+    Plans: 
+      - Node Type: "Seq Scan"
+        Parent Relationship: "Outer"
+        Parallel Aware: false
+        Async Capable: false
+        Relation Name: "t1"
+        Alias: "t1"
+        Disabled: false
+(1 row)
+explain (format json, costs off) select * from "Pt" where k < 5 union all select 1, 'x';
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Append",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Subplans Removed": 0,
+      "Plans": [
+        {
+          "Node Type": "Append",
+          "Parent Relationship": "Member",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Subplans Removed": 0,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "pt1",
+              "Alias": "Pt_1",
+              "Disabled": false,
+              "Filter": "(k < 5)"
+            },
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "pt2",
+              "Alias": "Pt_2",
+              "Disabled": false,
+              "Filter": "(k < 5)"
+            }
+          ]
+        },
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "Member",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select * from t1 left join t2 using (a) where t2.b is null;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Right",
+      "Disabled": false,
+      "Inner Unique": true,
+      "Hash Cond": "(t2.a = t1.a)",
+      "Filter": "(t2.b IS NULL)",
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "t2",
+          "Alias": "t2",
+          "Disabled": false
+        },
+        {
+          "Node Type": "Hash",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t1",
+              "Alias": "t1",
+              "Disabled": false
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select * from t1 where a = 5;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Scan Direction": "Forward",
+      "Index Name": "t1_pkey",
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Index Cond": "(a = 5)"
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select a from t1 where a > 990 order by a desc;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Index Only Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Scan Direction": "Backward",
+      "Index Name": "t1_pkey",
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Index Cond": "(a > 990)"
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select *, (select max(b) from t2 where t2.a = t1.a), (select count(*) from t2) from t1;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Seq Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "InitPlan 2",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t2",
+              "Alias": "t2_1",
+              "Disabled": false
+            }
+          ]
+        },
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "SubPlan",
+          "Subplan Name": "SubPlan 1",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t2",
+              "Alias": "t2",
+              "Disabled": false,
+              "Filter": "(a = t1.a)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) with w as materialized (select * from t1) select * from w w1, w where w1.a = w.b;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Inner",
+      "Disabled": false,
+      "Inner Unique": false,
+      "Hash Cond": "(w.b = w1.a)",
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "CTE w",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "t1",
+          "Alias": "t1",
+          "Disabled": false
+        },
+        {
+          "Node Type": "CTE Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "CTE Name": "w",
+          "Alias": "w",
+          "Disabled": false
+        },
+        {
+          "Node Type": "Hash",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Plans": [
+            {
+              "Node Type": "CTE Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "CTE Name": "w",
+              "Alias": "w1",
+              "Disabled": false
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off, verbose) select * from generate_series(1,3) g(x), (values (1),(2)) v(y);
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Nested Loop",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Inner",
+      "Disabled": false,
+      "Output": ["g.x", "\"*VALUES*\".column1"],
+      "Inner Unique": false,
+      "Plans": [
+        {
+          "Node Type": "Function Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Function Name": "generate_series",
+          "Schema": "pg_catalog",
+          "Alias": "g",
+          "Disabled": false,
+          "Output": ["g.x"],
+          "Function Call": "generate_series(1, 3)"
+        },
+        {
+          "Node Type": "Materialize",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Output": ["\"*VALUES*\".column1"],
+          "Plans": [
+            {
+              "Node Type": "Values Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Alias": "*VALUES*",
+              "Disabled": false,
+              "Output": ["\"*VALUES*\".column1"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) insert into t1 values (1,2,'z') on conflict (a) do update set b = 3 where t1.b = 1;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Insert",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Conflict Resolution": "UPDATE",
+      "Conflict Arbiter Indexes": ["t1_pkey"],
+      "Conflict Filter": "(t1.b = 1)",
+      "Plans": [
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off, verbose) update "Pt" set v = 'z';
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Update",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "Pt",
+      "Schema": "public",
+      "Alias": "Pt",
+      "Disabled": false,
+      "Target Tables": [
+        {
+          "Relation Name": "pt1",
+          "Schema": "public",
+          "Alias": "Pt_1"
+        },
+        {
+          "Relation Name": "pt2",
+          "Schema": "public",
+          "Alias": "Pt_2"
+        }
+      ],
+      "Plans": [
+        {
+          "Node Type": "Append",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Subplans Removed": 0,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "pt1",
+              "Schema": "public",
+              "Alias": "Pt_1",
+              "Disabled": false,
+              "Output": ["'z'::text", "\"Pt_1\".tableoid", "\"Pt_1\".ctid"]
+            },
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "pt2",
+              "Schema": "public",
+              "Alias": "Pt_2",
+              "Disabled": false,
+              "Output": ["'z'::text", "\"Pt_2\".tableoid", "\"Pt_2\".ctid"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) update t1 set b = 3 where a = 1;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Update",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Index Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Scan Direction": "Forward",
+          "Index Name": "t1_pkey",
+          "Relation Name": "t1",
+          "Alias": "t1",
+          "Disabled": false,
+          "Index Cond": "(a = 1)"
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) delete from t1 where a in (select a from t2);
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Delete",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Hash Join",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Join Type": "Semi",
+          "Disabled": false,
+          "Inner Unique": false,
+          "Hash Cond": "(t1.a = t2.a)",
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t1",
+              "Alias": "t1",
+              "Disabled": false
+            },
+            {
+              "Node Type": "Hash",
+              "Parent Relationship": "Inner",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Disabled": false,
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "t2",
+                  "Alias": "t2",
+                  "Disabled": false
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select a from t1 intersect select a from t2;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "SetOp",
+      "Strategy": "Hashed",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Command": "Intersect",
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "t2",
+          "Alias": "t2",
+          "Disabled": false
+        },
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "t1",
+          "Alias": "t1",
+          "Disabled": false
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select distinct b from t1 limit 3;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Limit",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Plans": [
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Hashed",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Group Key": ["b"],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t1",
+              "Alias": "t1",
+              "Disabled": false
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select a, rank() over (partition by b order by a) from t1;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "WindowAgg",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Window": "w1 AS (PARTITION BY b ORDER BY a ROWS UNBOUNDED PRECEDING)",
+      "Plans": [
+        {
+          "Node Type": "Sort",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Disabled": false,
+          "Sort Key": ["b", "a"],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "t1",
+              "Alias": "t1",
+              "Disabled": false
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
+(1 row)
+explain (format json, costs off) select * from t1 tablesample bernoulli (10) repeatable (3);
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Sample Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Disabled": false,
+      "Sampling Method": "bernoulli",
+      "Sampling Parameters": ["'10'::real"],
+      "Repeatable Seed": "'3'::double precision"
+    }
+  }
+]
+(1 row)
+explain (format json, costs off, analyze, timing off, summary off, buffers off) select * from t1 where b = 3;
+QUERY PLAN
+[
+  {
+    "Plan": {
+      "Node Type": "Seq Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "t1",
+      "Alias": "t1",
+      "Actual Rows": 100.00,
+      "Actual Loops": 1,
+      "Disabled": false,
+      "Filter": "(b = 3)",
+      "Rows Removed by Filter": 900
+    },
+    "Triggers": [
+    ]
+  }
+]
+(1 row)
+explain (format xml, costs off, analyze, timing off, summary off) select 1;
+QUERY PLAN
+<explain xmlns="http://www.postgresql.org/2009/explain">
+  <Query>
+    <Plan>
+      <Node-Type>Result</Node-Type>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Actual-Rows>1.00</Actual-Rows>
+      <Actual-Loops>1</Actual-Loops>
+      <Disabled>false</Disabled>
+      <Shared-Hit-Blocks>0</Shared-Hit-Blocks>
+      <Shared-Read-Blocks>0</Shared-Read-Blocks>
+      <Shared-Dirtied-Blocks>0</Shared-Dirtied-Blocks>
+      <Shared-Written-Blocks>0</Shared-Written-Blocks>
+      <Local-Hit-Blocks>0</Local-Hit-Blocks>
+      <Local-Read-Blocks>0</Local-Read-Blocks>
+      <Local-Dirtied-Blocks>0</Local-Dirtied-Blocks>
+      <Local-Written-Blocks>0</Local-Written-Blocks>
+      <Temp-Read-Blocks>0</Temp-Read-Blocks>
+      <Temp-Written-Blocks>0</Temp-Written-Blocks>
+    </Plan>
+    <Planning>
+      <Shared-Hit-Blocks>0</Shared-Hit-Blocks>
+      <Shared-Read-Blocks>0</Shared-Read-Blocks>
+      <Shared-Dirtied-Blocks>0</Shared-Dirtied-Blocks>
+      <Shared-Written-Blocks>0</Shared-Written-Blocks>
+      <Local-Hit-Blocks>0</Local-Hit-Blocks>
+      <Local-Read-Blocks>0</Local-Read-Blocks>
+      <Local-Dirtied-Blocks>0</Local-Dirtied-Blocks>
+      <Local-Written-Blocks>0</Local-Written-Blocks>
+      <Temp-Read-Blocks>0</Temp-Read-Blocks>
+      <Temp-Written-Blocks>0</Temp-Written-Blocks>
+    </Planning>
+    <Triggers>
+    </Triggers>
+  </Query>
+</explain>
+(1 row)
+drop table t1, t2, "Pt";
+DROP TABLE

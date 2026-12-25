@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -232,51 +231,6 @@ func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
 		return name
 	}
 	return m.Table.Name
-}
-
-// foreignExplainObject adds a foreign scan's properties to a node of the other
-// formats.
-func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm *explainNames) {
-	scan, ok := n.(*optimizer.ForeignScan)
-	if !ok {
-		if t := foreignTargetOf(n); t != nil {
-			for _, p := range foreignModifyProperties(t, verbose) {
-				obj[p.label] = p.value
-			}
-		} else if t := treeOf(n); t != nil && t.Expanded {
-			var targets []any
-			for _, m := range t.List {
-				o := map[string]any{"Relation Name": m.Table.Name, "Alias": treeMemberName(m, nm)}
-				if verbose {
-					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
-				}
-				if m.Foreign != nil {
-					for _, p := range foreignModifyProperties(m.Foreign, verbose) {
-						o[p.label] = p.value
-					}
-				}
-				targets = append(targets, o)
-			}
-			obj["Target Tables"] = targets
-		}
-		return
-	}
-	obj["Node Type"] = "Foreign Scan"
-	obj["Operation"] = map[optimizer.ForeignOp]string{optimizer.ForeignSelect: "Select",
-		optimizer.ForeignUpdate: "Update", optimizer.ForeignDelete: "Delete"}[scan.Operation]
-	if scan.Rels == nil {
-		obj["Relation Name"] = scan.Table.Name
-		if verbose {
-			obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
-		}
-		obj["Alias"] = scan.Table.Name
-		if scan.Alias != "" {
-			obj["Alias"] = scan.Alias
-		}
-	}
-	for _, p := range foreignExplainProperties(scan, verbose, nm) {
-		obj[p.label] = p.value
-	}
 }
 
 // EvalForeignExprs evaluates the expressions a wrapper left in its scan, for

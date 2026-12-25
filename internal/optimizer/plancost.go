@@ -214,6 +214,11 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		return out
 	}
 	switch x := n.(type) {
+	case *Values:
+		if len(x.Rows) > 1 { // cost_valuesscan; a single row is a Result
+			perRow += cp.cpuOperatorCost * float64(rows)
+		}
+		out.TotalCost = perRow
 	case *SeqScan:
 		if x.Table == nil || x.Table.Virtual {
 			out.TotalCost = perRow

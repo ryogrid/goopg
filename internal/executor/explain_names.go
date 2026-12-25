@@ -1168,6 +1168,10 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 				crossed, n = true, p.Left
 				continue
 			}
+			if partial := partialAggregateBelow(p); partial != nil {
+				crossed, n = true, partial // groups, not rows, of the partitions
+				continue
+			}
 			// A join residual stops here: an appendrel (inheritance or
 			// partition) Var deparses with the PARENT's alias
 			// (`tuplesest_parted.b`, regress inherit), which the
@@ -1297,6 +1301,10 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			cr, ok := p.GroupExprs[idx].(*optimizer.ColumnRef)
 			if !ok {
 				return ""
+			}
+			if p.Mode == optimizer.AggModeFinal && p.PartialSource != nil {
+				n = p.Child // the partial groups have the key at the same place
+				continue
 			}
 			n, idx = p.Child, cr.Index
 		default:

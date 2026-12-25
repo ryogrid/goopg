@@ -1,0 +1,94 @@
+create type pair as (a int, b text); create type outerp as (p pair, n numeric(4,1)); create table tp(id int, p pair, b varchar(10), a int, t text, o outerp);
+CREATE TYPE
+CREATE TYPE
+CREATE TABLE
+explain (costs off, verbose) select row(1,'x')::pair, row(1,null)::pair, row(a,'x')::pair, row(a,null)::pair, row(a,t)::pair, row(a,b)::pair, row(1.6,2)::pair, row(a::int8,b)::pair from tp;
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.tp
+   Output: '(1,x)'::pair, '(1,)'::pair, ROW(a, 'x'::text)::pair, ROW(a, NULL::text)::pair, ROW(a, t)::pair, ROW(a, (b)::text)::pair, '(2,2)'::pair, ROW(((a)::bigint)::integer, (b)::text)::pair
+(2 rows)
+
+explain (costs off, verbose) select row(row(1,'x'),2)::outerp, row(row(a,'x'),2.55)::outerp, row(p,a)::outerp from tp;
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.tp
+   Output: '("(1,x)",2.0)'::outerp, ROW(ROW(a, 'x'::text), 2.6::numeric(4,1))::outerp, ROW(p, (a)::numeric(4,1))::outerp
+(2 rows)
+
+explain (costs off, verbose) select (row(1,'x')::pair).a, (row(a,'x')::pair).a, (row(a,'x')::pair).b, (p).a, row(1,'(a "b')::pair, row(1,'')::pair from tp;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Seq Scan on public.tp
+   Output: 1, a, 'x'::text, (p).a, '(1,"(a ""b")'::pair, '(1,"")'::pair
+(2 rows)
+
+explain (costs off, verbose) insert into tp(id,p) values (1,row(1,'x')), (2, row(1.6, null));
+                                                          QUERY PLAN                                                          
+------------------------------------------------------------------------------------------------------------------------------
+ Insert on public.tp
+   ->  Values Scan on "*VALUES*"
+         Output: "*VALUES*".column1, "*VALUES*".column2, NULL::character varying(10), NULL::integer, NULL::text, NULL::outerp
+(3 rows)
+
+explain (costs off, verbose) insert into tp(p) values (row(1,'x'));
+                                                     QUERY PLAN                                                     
+--------------------------------------------------------------------------------------------------------------------
+ Insert on public.tp
+   ->  Result
+         Output: NULL::integer, '(1,x)'::pair, NULL::character varying(10), NULL::integer, NULL::text, NULL::outerp
+(3 rows)
+
+explain (costs off, verbose) select * from tp where p in (row(1,'x')::pair, row(2,'y')::pair) or p = '(1,x)' or p is null;
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: ... p in (row(1,'x')::pair, row(2,'y')::pair) or p = '(1,x)' or...
+                                                             ^
+explain (costs off, verbose) select * from tp where p = row(1,a::text)::pair and (p).a = 3 and row(id,a) = row(1,2) and row(id,a) < row(1,2);
+                                                              QUERY PLAN                                                              
+--------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.tp
+   Output: id, p, b, a, t, o
+   Filter: (((tp.p).a = 3) AND (tp.id = 1) AND (tp.a = 2) AND (ROW(tp.id, tp.a) < ROW(1, 2)) AND (tp.p = ROW(1, (tp.a)::text)::pair))
+(3 rows)
+
+explain (costs off, verbose) select * from tp where row(id,t) = p;
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on public.tp
+   Output: id, p, b, a, t, o
+   Filter: (ROW(tp.id, tp.t) = tp.p)
+(3 rows)
+
+explain (costs off, verbose) select array[row(1,'x')::pair, p], coalesce(p, row(1,'x')::pair), case when id = 1 then row(1,'x')::pair end from tp;
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.tp
+   Output: ARRAY['(1,x)'::pair, p], COALESCE(p, '(1,x)'::pair), CASE WHEN (id = 1) THEN '(1,x)'::pair ELSE NULL::pair END
+(2 rows)
+
+create table tq(id int default 3, p pair default row(1,'x')::pair); 
+CREATE TABLE
+explain (costs off, verbose) insert into tq values (1); select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid='tq'::regclass order by adnum;
+            QUERY PLAN            
+----------------------------------
+ Insert on public.tq
+   ->  Result
+         Output: 1, '(1,x)'::pair
+(3 rows)
+
+       pg_get_expr       
+-------------------------
+ 3
+ ROW(1, 'x'::text)::pair
+(2 rows)
+
+create view vq as select row(1,'x')::pair as x, row(id,'x')::pair as y, row(id, 'x') as z from tp; select pg_get_viewdef('vq'::regclass);
+ERROR:  column "z" has pseudo-type record
+ERROR:  relation "vq" does not exist
+LINE 1: select pg_get_viewdef('vq'::regclass);
+                              ^
+drop view vq; drop table tq, tp; drop type outerp; drop type pair;
+ERROR:  view "vq" does not exist
+DROP TABLE
+DROP TYPE
+DROP TYPE

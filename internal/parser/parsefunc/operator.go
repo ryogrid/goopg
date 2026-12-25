@@ -367,6 +367,20 @@ func (c *Catalog) operatorDisplay(o *OperInfo, nargs int) string {
 	return (&parser.OperatorName{Schema: o.Schema, Name: o.Name}).String()
 }
 
+// OperatorVisible says that the bare name finds the operator for operands of its own
+// types: generate_operator_name then writes no schema.
+func (c *Catalog) OperatorVisible(oid uint32) bool {
+	o := c.Oper(oid)
+	if o == nil {
+		return false
+	}
+	nargs := 2
+	if o.Left == 0 {
+		nargs = 1
+	}
+	return c.operatorDisplay(o, nargs) == o.Name
+}
+
 // BinaryOpNames is pg_operator.oprname of the operators that have an OpCode.
 var BinaryOpNames = map[parser.OpCode]string{
 	parser.OpAdd: "+", parser.OpSub: "-", parser.OpMul: "*", parser.OpDiv: "/", parser.OpMod: "%", parser.OpPow: "^",
