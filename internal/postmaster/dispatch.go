@@ -667,7 +667,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
-							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
+							lockCtx, _, cancel := statementContext(ctx, sess)
+							ectx.Ctx = lockCtx
+							plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan)
+							cancel()
+							ectx.Ctx = ctx
+							if planErr != nil {
 								return s.writeQueryError(w, execErrCode(planErr), execErrMsg(planErr), execErrDetailFields(planErr)...)
 							}
 						}
