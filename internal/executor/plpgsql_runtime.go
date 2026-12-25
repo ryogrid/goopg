@@ -4632,11 +4632,11 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, 
 	return rows, nil
 }
 
-// planIsDMLStatement reports whether plan is an INSERT, UPDATE, DELETE or
-// MERGE statement, including one led by data-modifying WITH queries.
+// planIsDMLStatement reports whether plan is an INSERT, UPDATE, DELETE,
+// MERGE or COPY statement, including one led by data-modifying WITH queries.
 func planIsDMLStatement(plan optimizer.Node) bool {
 	switch p := plan.(type) {
-	case *optimizer.Insert, *optimizer.Update, *optimizer.Delete, *optimizer.Merge:
+	case *optimizer.Insert, *optimizer.Update, *optimizer.Delete, *optimizer.Merge, *optimizer.Copy:
 		return true
 	case *optimizer.CTEDMLPrefix:
 		return planIsDMLStatement(p.Body)

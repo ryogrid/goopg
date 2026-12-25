@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"errors"
 	"slices"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -85,13 +84,11 @@ func (c *CopyFromExecutor) flushForeign() error {
 	return nil
 }
 
-// copyError adds the context of CopyFromErrorCallback to an error of a batch.
+// copyError gives an error of a batch its context, which names only the table.
 func (c *CopyFromExecutor) copyError(err error) error {
-	var ee *ExecError
-	if errors.As(err, &ee) {
-		return WithErrorContext(err, "COPY "+c.plan.Table.Name)
-	}
-	return err
+	c.at.table = true
+	defer func() { c.at.table = false }()
+	return c.ctx.withErrContext(err)
 }
 
 // foreignCopyRoute is for a partitioned target with foreign partitions.
