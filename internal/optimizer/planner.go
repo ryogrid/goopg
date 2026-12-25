@@ -8178,6 +8178,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	}
 	type unnestEntry struct {
 		colIdx   int
+		pos      int
 		arrExpr  parser.Expr
 		castType string // element-level cast type (e.g. "int4"); empty = no cast. M0097-0035.
 		funcName string // the SQL function the unnest stands in for (string_to_table); "" = unnest
@@ -8229,7 +8230,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, &PlanError{Pos: fc.Pos(), Code: "42883",
 					Message: "unnest requires exactly 1 argument"}
 			}
-			unnests = append(unnests, unnestEntry{colIdx: i, arrExpr: fc.Args[0], castType: srfCastType})
+			unnests = append(unnests, unnestEntry{colIdx: i, pos: fc.Pos(), arrExpr: fc.Args[0], castType: srfCastType})
 			continue
 		}
 		// regexp_matches(string, pattern[, flags]) → setof text[], one row
@@ -8464,7 +8465,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			args[j] = r
 		}
-		if err := checkGenerateSeriesArgs(args, e.pos); err != nil {
+		if err := coerceSetFuncArgs(ctx.cat, "generate_series", args, e.pos); err != nil {
 			return nil, err
 		}
 		srfCols[k] = newGenerateSeriesCol(e.colIdx, args)
@@ -8502,6 +8503,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		arrResolved, err := resolve(u.arrExpr)
 		if err != nil {
 			return nil, err
+		}
+		if u.funcName == "" {
+			if err := coerceSetFuncArgs(ctx.cat, "unnest", []Expr{arrResolved}, u.pos); err != nil {
+				return nil, err
+			}
 		}
 		castType := u.castType
 		if castType == "" {
@@ -8962,7 +8968,7 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 			return nil, rangeBinding{}, err
 		}
 	}
-	if err := checkGenerateSeriesArgs(seriesArgs, tf.Pos()); err != nil {
+	if err := coerceSetFuncArgs(cat, tf.Name, seriesArgs, tf.Pos()); err != nil {
 		return nil, rangeBinding{}, err
 	}
 	series := newGenerateSeriesCol(0, seriesArgs)
@@ -9079,6 +9085,14 @@ func planGenerateSubscripts(rv parser.RangeVar, cat catalog.Catalog, sourceIdx i
 			return nil, rangeBinding{}, err
 		}
 	}
+	args := []Expr{arrExpr, dimExpr, revExpr}[:len(tf.Args)]
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
+	arrExpr, dimExpr = args[0], args[1]
+	if len(args) == 3 {
+		revExpr = args[2]
+	}
 	alias := rv.Alias
 	if alias == "" {
 		alias = "generate_subscripts"
@@ -9193,6 +9207,9 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		// Single-arg form (original behaviour).
 		arrExpr, err := resolveExpr(tf.Args[0], ctx)
 		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		if err := coerceSetFuncArgs(cat, tf.Name, []Expr{arrExpr}, tf.Pos()); err != nil {
 			return nil, rangeBinding{}, err
 		}
 		colName := alias
@@ -9432,6 +9449,9 @@ func planScalarFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 		}
 		args = append(args, pa)
 	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
 	fc := &FuncCall{pos: tf.Pos(), Name: strings.ToLower(tf.Name), Args: args}
 	schema := Schema{SchemaColumn{Name: colName, Type: catalog.Type{Name: colType}, SourceTableIdx: sourceIdx}}
 	tbl := &catalog.Table{
@@ -9461,6 +9481,9 @@ func planRecordFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 			return nil, rangeBinding{}, err
 		}
 		args = append(args, pa)
+	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
 	}
 	names := append([]string(nil), colNames...)
 	for i := range names {
@@ -10779,6 +10802,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
+			return WindowFunc{}, err
+		}
 		inputTyp := exprType(argResolved)
 		outTyp, _ := plainAggregateType(inputCtx.cat, name, argResolved)
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
@@ -10815,6 +10841,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		}
 		argResolved, err := resolveExprForWindowInput(fc.Args[0], inputCtx, agg)
 		if err != nil {
+			return WindowFunc{}, err
+		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
 			return WindowFunc{}, err
 		}
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: catalog.Type{Name: "int4"}, Args: []Expr{argResolved}}, nil
