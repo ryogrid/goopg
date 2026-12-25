@@ -183,6 +183,24 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
+		// The catalogs that goopg reads are not rewritten: they get a VACUUM.
+		if vs.Full && vt.heapRel == nil && tbl.OID >= firstNormalObjectOID {
+			if err := o.ctx.lockForRewrite(tbl); err != nil {
+				return nil, err
+			}
+			if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
+				continue
+			}
+			if err := clusterRel(o.ctx, tbl, nil, vs.Verbose); err != nil {
+				return nil, err
+			}
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
+			continue
+		}
 		// One VACUUM per relation from the first heap pass through the second
 		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
 		// above is only waited for). SKIP_LOCKED skips a relation another

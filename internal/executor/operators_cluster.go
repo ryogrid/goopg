@@ -1,25 +1,18 @@
 package executor
 
-// operators_cluster.go — CLUSTER statement executor (M0095-0008).
-//
-// CLUSTER is a no-op in goopg v0: no physical index-ordered heap rewrite
-// is performed. The executor validates the target table exists (so that
-// CLUSTER nonexistent returns an error as PostgreSQL would) and then
-// returns EOF immediately.
+// CLUSTER (cluster.c). clusterRel does the work.
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
 
 // clusterOp implements the CLUSTER statement.
-// CLUSTER without a target always succeeds.
-// CLUSTER tablename errors if the table does not exist.
 type clusterOp struct {
 	stmt *parser.ClusterStmt
 	ctx  *Context
@@ -45,90 +38,182 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
-
-	if o.stmt.Target == nil {
-		// CLUSTER with no table — no-op, always succeed.
+	if o.ctx == nil || o.ctx.Catalog == nil || o.ctx.Pool == nil || o.ctx.TxnMgr == nil {
 		return nil, EOF
 	}
-
-	// CLUSTER tablename — verify the table exists.
-	if o.ctx != nil && o.ctx.Catalog != nil {
-		tbl, ok := lookupTableOnSearchPath(o.ctx, *o.stmt.Target, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok {
-			return nil, &ExecError{
-				Code:    "42P01",
-				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name),
-			}
-		}
-		if err := checkMaintainsTable(o.ctx, tbl); err != nil {
+	if o.stmt.Target == nil {
+		if err := preventInTransactionBlock(o.ctx, "CLUSTER"); err != nil {
 			return nil, err
 		}
-		// CLUSTER takes an AccessExclusiveLock on the table (cluster.c
-		// cluster_rel → LockRelationOid(AccessExclusiveLock)). That conflicts with
-		// every other lock mode, so CLUSTER blocks behind a concurrent
-		// LOCK ... IN SHARE UPDATE EXCLUSIVE MODE until the holder commits, then
-		// proceeds. acquireRelLockMaybeTransient holds the lock to commit inside an
-		// explicit transaction and acquires+releases it transiently in autocommit
-		// (so the wait still happens during acquisition). M0118-0008
-		// (cluster-conflict).
-		if tbl != nil {
-			rel := o.ctx.Catalog.RelFileNode(tbl)
-			if err := o.ctx.acquireRelLockMaybeTransient(rel, lmgr.AccessExclusiveLock); err != nil {
-				if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-					ee.Pos = o.stmt.Pos()
-				}
-				return nil, err
+		return nil, o.many(o.clusteredTables(), true)
+	}
+
+	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	tbl, ok := lookupTableOnSearchPath(o.ctx, *o.stmt.Target, db)
+	if !ok {
+		return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name)}
+	}
+	if err := checkMaintainsTable(o.ctx, tbl); err != nil {
+		return nil, err
+	}
+	if err := o.ctx.lockForRewrite(tbl); err != nil {
+		var ee *ExecError
+		if errors.As(err, &ee) && ee.Pos == 0 {
+			ee.Pos = o.stmt.Pos()
+		}
+		return nil, err
+	}
+	if !relationStillExists(o.ctx, tbl) {
+		return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name)}
+	}
+
+	var idx *catalog.Index
+	if o.stmt.IndexName == "" {
+		for _, i := range o.ctx.Catalog.IndexesOnTable(tbl, db) {
+			if i.IsClustered {
+				idx = i
 			}
 		}
-		if o.stmt.IndexName != "" && tbl != nil {
-			// CLUSTER tbl USING idx — mark the chosen index as the table's
-			// clustering index and clear the flag on every other index
-			// (mark_index_clustered, cluster.c). The `ALTER TABLE <t> CLUSTER ON
-			// <idx>` clause records the same selection (slice 321). DU-002 slice 320.
-			done := recordCatalogChanges(o.ctx, true)
-			err := markTableClusterIndex(o.ctx, tbl, o.stmt.IndexName, o.stmt.Pos())
-			if conflict := done(); err == nil {
-				err = conflict
-			}
-			if err != nil {
-				return nil, err
-			}
+		if idx == nil {
+			return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("there is no previously clustered index for table \"%s\"", o.stmt.Target.Name)}
 		}
 	}
-	// Table exists — no physical reorder; the clustering selection (if any)
-	// is recorded above for dump fidelity.
+	if tbl.PartitionMethod != "" {
+		if err := preventInTransactionBlock(o.ctx, "CLUSTER"); err != nil {
+			return nil, err
+		}
+		idx, err := clusterableIndex(o.ctx, tbl, o.stmt.IndexName)
+		if err != nil {
+			return nil, err
+		}
+		return nil, o.many(o.partitionsToCluster(idx), false)
+	}
+	if idx != nil {
+		if err := checkClusterable(idx); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		if idx, err = clusterableIndex(o.ctx, tbl, o.stmt.IndexName); err != nil {
+			return nil, err
+		}
+	}
+	if err := o.one(tbl, idx); err != nil {
+		return nil, err
+	}
 	return nil, EOF
 }
 
-// markTableClusterIndex marks idxName as table tbl's clustering index
-// (pg_index.indisclustered = true) and clears the flag on every other index of
-// the table, mirroring mark_index_clustered (cluster.c). goopg performs no
-// physical index-ordered heap rewrite, but it records the selection so pg_dump
-// re-emits a trailing `ALTER TABLE <t> CLUSTER ON <idx>;` after the index's
-// CREATE INDEX / ADD CONSTRAINT, keyed on pg_index.indisclustered (pg_dump.c
-// dumpIndex / dumpConstraint). The flag lives on the in-memory catalog.Index
-// and in the pg_index HEAP row pg_dump reads, so each changed index's heap row
-// is re-synced (mirrors the REPLICA IDENTITY USING INDEX path). Shared by the
-// `CLUSTER <t> USING <idx>` statement (slice 320) and the `ALTER TABLE <t>
-// CLUSTER ON <idx>` action (slice 321). Returns 42704 if no such index exists.
-func markTableClusterIndex(ctx *Context, tbl *catalog.Table, idxName string, pos int) error {
-	var chosen *catalog.Index
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if idx.Name == idxName {
-			chosen = idx
-			break
+// one is rebuild_relation with an index. The caller has the lock.
+func (o *clusterOp) one(tbl *catalog.Table, idx *catalog.Index) error {
+	done := recordCatalogChanges(o.ctx, true)
+	err := markIndexClustered(o.ctx, tbl, idx)
+	if conflict := done(); err == nil {
+		err = conflict
+	}
+	if err != nil {
+		return err
+	}
+	return clusterRel(o.ctx, tbl, idx, o.stmt.Verbose)
+}
+
+type tableToCluster struct{ table, index uint32 }
+
+// clusteredTables are the tables with a clustered index that the user may
+// cluster (get_tables_to_cluster).
+func (o *clusterOp) clusteredTables() (out []tableToCluster) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	for _, tbl := range im.UserTableHandles(db) {
+		for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, db) {
+			if idx.IsClustered && o.permitted(tbl) {
+				out = append(out, tableToCluster{tbl.OID, idx.OID})
+			}
 		}
 	}
-	if chosen == nil {
-		return &ExecError{
-			Code:    "42704",
-			Pos:     pos,
-			Message: fmt.Sprintf("index %q for table %q does not exist", idxName, tbl.Name),
+	return out
+}
+
+// partitionsToCluster are the leaf partitions with their part of a partitioned
+// index (get_tables_to_cluster_partitioned).
+func (o *clusterOp) partitionsToCluster(root *catalog.Index) (out []tableToCluster) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	for tree := []*catalog.Index{root}; len(tree) > 0; tree = tree[1:] {
+		idx := tree[0]
+		tree = append(tree, im.IndexPartitionChildren(idx.OID, db)...)
+		if idx.Table != nil && idx.Table.PartitionMethod == "" && o.permitted(idx.Table) {
+			out = append(out, tableToCluster{idx.Table.OID, idx.OID})
 		}
 	}
+	return out
+}
+
+func (o *clusterOp) permitted(tbl *catalog.Table) bool {
+	if maintenancePermitted(o.ctx, tbl) {
+		return true
+	}
+	o.ctx.AddWarning(fmt.Sprintf("permission denied to cluster \"%s\", skipping it", tbl.Name))
+	return false
+}
+
+// many clusters each table in a transaction of its own (cluster_multiple_rels)
+// if it is still as it was, with marked set also the choice of the index.
+func (o *clusterOp) many(list []tableToCluster, marked bool) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return EOF
+	}
+	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	for _, t := range list {
+		if err := o.ctx.commitBetweenRelations(); err != nil {
+			return err
+		}
+		tbl, in, ok := im.LookupTableByOIDAllDBs(t.table)
+		if !ok || in != db {
+			continue
+		}
+		if err := o.ctx.lockForRewrite(tbl); err != nil {
+			return err
+		}
+		idx, ok := im.LookupIndexByOID(t.index, db)
+		if !ok || !relationStillExists(o.ctx, tbl) || marked && !idx.IsClustered || !o.permitted(tbl) {
+			continue
+		}
+		if err := checkClusterable(idx); err != nil {
+			return err
+		}
+		if err := o.one(tbl, idx); err != nil {
+			return err
+		}
+	}
+	return EOF
+}
+
+// markTableClusterIndex is ALTER TABLE ... CLUSTER ON (ATExecClusterOn).
+func markTableClusterIndex(ctx *Context, tbl *catalog.Table, idxName string) error {
+	idx, err := clusterableIndex(ctx, tbl, idxName)
+	if err != nil {
+		return err
+	}
+	return markIndexClustered(ctx, tbl, idx)
+}
+
+// markIndexClustered is mark_index_clustered.
+func markIndexClustered(ctx *Context, tbl *catalog.Table, chosen *catalog.Index) error {
+	if tbl.PartitionMethod != "" {
+		return &ExecError{Code: "0A000", Message: "cannot mark index clustered in partitioned table"}
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		want := idx == chosen
+		want := idx.OID == chosen.OID
 		if idx.IsClustered != want {
+			recordCatalogUndo(ctx, func() { idx.IsClustered = !want })
 			idx.IsClustered = want
 			if err := resyncIndexHeapRow(ctx, idx); err != nil {
 				return err
@@ -143,6 +228,9 @@ func markTableClusterIndex(ctx *Context, tbl *catalog.Table, idxName string, pos
 // CLUSTER` (tablecmds.c ATExecSetWithoutCluster → mark_index_clustered(rel,
 // InvalidOid)). DU-002 slice 321.
 func clearTableClusterIndex(ctx *Context, tbl *catalog.Table) error {
+	if tbl.PartitionMethod != "" {
+		return &ExecError{Code: "0A000", Message: "cannot mark index clustered in partitioned table"}
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.IsClustered {
 			idx.IsClustered = false

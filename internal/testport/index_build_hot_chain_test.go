@@ -215,6 +215,8 @@ func TestPort_IndexBuildRandom(t *testing.T) {
 		}
 		run("DROP TABLE IF EXISTS h; CREATE TABLE h (id int, a int, b int, c int); INSERT INTO h SELECT g, g % 20, g % 10, 0 FROM generate_series(1, 60) g")
 		var old *tapnode.BackgroundPSQL
+		const rows = "SELECT count(*), md5(string_agg(h::text, ' ' ORDER BY h::text)) FROM h;"
+		seen := "" // by the old snapshot
 		made := 0
 		for step := 0; step < 60 && !t.Failed(); step++ {
 			switch k := rnd.Intn(12); {
@@ -236,9 +238,18 @@ func TestPort_IndexBuildRandom(t *testing.T) {
 			case k == 7 && old == nil:
 				old = n.BackgroundPSQL("postgres", true)
 				old.QuerySafe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM other;")
+				seen = do(rows)
 				log = append(log, "-- old snapshot")
 			case k == 8:
-				run([]string{"REINDEX TABLE h", "REINDEX TABLE CONCURRENTLY h"}[rnd.Intn(2)])
+				sql := []string{"REINDEX TABLE h", "REINDEX TABLE CONCURRENTLY h", "VACUUM FULL h", "CLUSTER h USING "}[rnd.Intn(4)]
+				if strings.HasPrefix(sql, "CLUSTER") {
+					idx := do("SELECT relname FROM pg_index JOIN pg_class c ON c.oid = indexrelid JOIN pg_am a ON a.oid = relam WHERE indrelid = 'h'::regclass AND indpred IS NULL AND amname = 'btree' AND pg_get_indexdef(indexrelid) !~ 'hash' ORDER BY 1 LIMIT 1")
+					if idx == "" {
+						continue
+					}
+					sql += idx
+				}
+				run(sql)
 			case k == 9 && made > 2:
 				run(fmt.Sprintf("DROP INDEX IF EXISTS h%d", rnd.Intn(made)))
 			default:
@@ -260,6 +271,9 @@ func TestPort_IndexBuildRandom(t *testing.T) {
 			checkHotIndex(t, n, do, fmt.Sprintf("seed %d step %d", seed, step), "id", conds...)
 			if old != nil {
 				checkHotIndex(t, n, func(sql string) string { return old.QuerySafe(sql) }, fmt.Sprintf("seed %d step %d, old snapshot", seed, step), "id", conds...)
+				if got := old.QuerySafe(rows); got != seen {
+					t.Errorf("seed %d step %d: the old snapshot has %s, before %s", seed, step, got, seen)
+				}
 				old.QuerySafe("COMMIT;")
 				_ = old.Quit()
 				old = nil
