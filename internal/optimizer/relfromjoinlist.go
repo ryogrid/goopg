@@ -745,6 +745,8 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s.queryPathkeys, s.queryPathkeysCut = prob.queryPathkeys, prob.queryPathkeysCut
 	if lo == 0 && hi == len(prob.bindings) {
 		s.queryPathkeys = s.pathkeyUsefulnessFor(RelSet(1)<<uint(s.nrels) - 1).dropRedundant(s.queryPathkeys)
+	} else {
+		s.partOfQuery = true
 	}
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan

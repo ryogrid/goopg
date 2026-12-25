@@ -1,0 +1,414 @@
+-- Sort keys that a condition of a subquery makes equal to a constant.
+create table psk_a (id int primary key, v int, w text); insert into psk_a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table psk_b (id int primary key, v int, w text); insert into psk_b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze psk_a, psk_b;
+CREATE TABLE
+INSERT 0 1000
+VACUUM
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server lo foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server lo options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table psk_fa (id int, v int, w text) server lo options (table_name 'psk_a'); create foreign table psk_fb (id int, v int, w text) server lo options (table_name 'psk_b');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create table psk_c as select * from psk_a a where id < 50; vacuum analyze psk_c; create foreign table psk_fc (id int, v int, w text) server lo options (table_name 'psk_c');
+SELECT 49
+VACUUM
+CREATE FOREIGN TABLE
+create view psk_v as select id, v, w from psk_a a where v = 3;
+CREATE VIEW
+explain (verbose, costs off) select x.v, x.id from psk_v x join psk_b b on x.id = b.id order by x.v, x.id;
+                  QUERY PLAN                  
+----------------------------------------------
+ Sort
+   Output: a.v, a.id
+   Sort Key: a.id
+   ->  Hash Join
+         Output: a.v, a.id
+         Inner Unique: true
+         Hash Cond: (b.id = a.id)
+         ->  Seq Scan on public.psk_b b
+               Output: b.id, b.v, b.w
+         ->  Hash
+               Output: a.v, a.id
+               ->  Seq Scan on public.psk_a a
+                     Output: a.v, a.id
+                     Filter: (a.v = 3)
+(14 rows)
+
+explain (verbose, costs off) select x.v, x.w, count(*) from psk_v x, psk_b b where x.id = b.v group by x.v, x.w;
+                  QUERY PLAN                  
+----------------------------------------------
+ HashAggregate
+   Output: a.v, a.w, count(*)
+   Group Key: a.w
+   ->  Hash Join
+         Output: a.w, a.v
+         Inner Unique: true
+         Hash Cond: (b.v = a.id)
+         ->  Seq Scan on public.psk_b b
+               Output: b.id, b.v, b.w
+         ->  Hash
+               Output: a.v, a.w, a.id
+               ->  Seq Scan on public.psk_a a
+                     Output: a.v, a.w, a.id
+                     Filter: (a.v = 3)
+(14 rows)
+
+explain (verbose, costs off) select x.v, b.v, count(*) from psk_v x join psk_b b on x.v = b.v group by x.v, b.v;
+                  QUERY PLAN                  
+----------------------------------------------
+ GroupAggregate
+   Output: a.v, b.v, count(*)
+   ->  Nested Loop
+         Output: a.v, b.v
+         ->  Seq Scan on public.psk_a a
+               Output: a.id, a.v, a.w
+               Filter: (a.v = 3)
+         ->  Materialize
+               Output: b.v
+               ->  Seq Scan on public.psk_b b
+                     Output: b.v
+                     Filter: (b.v = 3)
+(12 rows)
+
+explain (verbose, costs off) select distinct x.v, b.w from psk_v x join psk_b b on x.id = b.id order by x.v, b.w;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Unique
+   Output: a.v, b.w
+   ->  Sort
+         Output: a.v, b.w
+         Sort Key: b.w
+         ->  Hash Join
+               Output: a.v, b.w
+               Inner Unique: true
+               Hash Cond: (b.id = a.id)
+               ->  Seq Scan on public.psk_b b
+                     Output: b.id, b.v, b.w
+               ->  Hash
+                     Output: a.v, a.id
+                     ->  Seq Scan on public.psk_a a
+                           Output: a.v, a.id
+                           Filter: (a.v = 3)
+(16 rows)
+
+explain (verbose, costs off) select x.v, x.id, rank() over (partition by x.v order by b.w) from psk_v x join psk_b b on x.id = b.id;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ WindowAgg
+   Output: a.v, a.id, rank() OVER w1, b.w
+   Window: w1 AS (ORDER BY b.w ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Output: b.w, a.v, a.id
+         Sort Key: b.w
+         ->  Hash Join
+               Output: b.w, a.v, a.id
+               Inner Unique: true
+               Hash Cond: (b.id = a.id)
+               ->  Seq Scan on public.psk_b b
+                     Output: b.id, b.v, b.w
+               ->  Hash
+                     Output: a.v, a.id
+                     ->  Seq Scan on public.psk_a a
+                           Output: a.v, a.id
+                           Filter: (a.v = 3)
+(17 rows)
+
+explain (verbose, costs off) select x.v, psk_c.id from psk_c left join psk_v x on x.id = psk_c.id order by x.v, psk_c.id;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Sort
+   Output: a.v, psk_c.id
+   Sort Key: a.v, psk_c.id
+   ->  Merge Right Join
+         Output: a.v, psk_c.id
+         Merge Cond: (a.id = psk_c.id)
+         ->  Index Scan using psk_a_pkey on public.psk_a a
+               Output: a.id, a.v, a.w
+               Filter: (a.v = 3)
+         ->  Sort
+               Output: psk_c.id
+               Sort Key: psk_c.id
+               ->  Seq Scan on public.psk_c
+                     Output: psk_c.id
+(14 rows)
+
+explain (verbose, costs off) select x.v, psk_c.id from psk_c left join psk_v x on x.id = psk_c.id where x.v is not null order by x.v, psk_c.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Merge Join
+   Output: a.v, psk_c.id
+   Merge Cond: (a.id = psk_c.id)
+   ->  Index Scan using psk_a_pkey on public.psk_a a
+         Output: a.id, a.v, a.w
+         Filter: ((a.v IS NOT NULL) AND (a.v = 3))
+   ->  Sort
+         Output: psk_c.id
+         Sort Key: psk_c.id
+         ->  Seq Scan on public.psk_c
+               Output: psk_c.id
+(11 rows)
+
+explain (verbose, costs off) select x.v, psk_c.id from psk_v x left join psk_c on x.id = psk_c.id order by x.v, psk_c.id;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Output: a.v, psk_c.id
+   Sort Key: psk_c.id
+   ->  Hash Left Join
+         Output: a.v, psk_c.id
+         Hash Cond: (a.id = psk_c.id)
+         ->  Seq Scan on public.psk_a a
+               Output: a.id, a.v, a.w
+               Filter: (a.v = 3)
+         ->  Hash
+               Output: psk_c.id
+               ->  Seq Scan on public.psk_c
+                     Output: psk_c.id
+(13 rows)
+
+explain (verbose, costs off) select x.v, psk_c.id from psk_v x full join psk_c on x.id = psk_c.id order by x.v, psk_c.id;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Output: a.v, psk_c.id
+   Sort Key: a.v, psk_c.id
+   ->  Hash Full Join
+         Output: a.v, psk_c.id
+         Hash Cond: (a.id = psk_c.id)
+         ->  Seq Scan on public.psk_a a
+               Output: a.id, a.v, a.w
+               Filter: (a.v = 3)
+         ->  Hash
+               Output: psk_c.id
+               ->  Seq Scan on public.psk_c
+                     Output: psk_c.id
+(13 rows)
+
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_a a where v = 3 and id < 100) x order by x.v, x.id limit 5;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Limit
+   Output: a.v, a.id
+   ->  Index Scan using psk_a_pkey on public.psk_a a
+         Output: a.v, a.id
+         Index Cond: (a.id < 100)
+         Filter: (a.v = 3)
+(6 rows)
+
+explain (verbose, costs off) select x.v, y.v, y.id from psk_v x, (select id, v from psk_b b) y where x.v = y.v order by y.v, x.v, y.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Nested Loop
+   Output: a.v, b.v, b.id
+   ->  Index Scan using psk_b_pkey on public.psk_b b
+         Output: b.id, b.v, b.w
+         Filter: (b.v = 3)
+   ->  Materialize
+         Output: a.v
+         ->  Seq Scan on public.psk_a a
+               Output: a.v
+               Filter: (a.v = 3)
+(10 rows)
+
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_fa where v = 3) x join psk_fb on x.id = psk_fb.id order by x.v, x.id;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: psk_fa.v, psk_fa.id
+   Sort Key: psk_fa.id
+   ->  Foreign Scan
+         Output: psk_fa.v, psk_fa.id
+         Relations: (public.psk_fa) INNER JOIN (public.psk_fb)
+         Remote SQL: SELECT r4.v, r4.id FROM (public.psk_a r4 INNER JOIN public.psk_b r2 ON (((r4.id = r2.id)) AND ((r4.v = 3))))
+(7 rows)
+
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_fa where v = 3) x, psk_fb where x.id = psk_fb.id order by x.v, x.id;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: psk_fa.v, psk_fa.id
+   Sort Key: psk_fa.id
+   ->  Foreign Scan
+         Output: psk_fa.v, psk_fa.id
+         Relations: (public.psk_fa) INNER JOIN (public.psk_fb)
+         Remote SQL: SELECT r3.v, r3.id FROM (public.psk_a r3 INNER JOIN public.psk_b r2 ON (((r3.id = r2.id)) AND ((r3.v = 3))))
+(7 rows)
+
+explain (costs off) select t1.id, b.id from (select id from psk_a a where id = 50) t1 join psk_b b on true where b.id < 60 order by t1.id, b.id for update of t1;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ LockRows
+   ->  Nested Loop
+         ->  Index Scan using psk_b_pkey on psk_b b
+               Index Cond: (id < 60)
+         ->  Materialize
+               ->  Index Scan using psk_a_pkey on psk_a a
+                     Index Cond: (id = 50)
+(7 rows)
+
+explain (costs off) select a.id, b.id from psk_a a join psk_b b on true where a.id = 50 and b.id < 60 order by a.id, b.id for update of a;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ LockRows
+   ->  Nested Loop
+         ->  Index Scan using psk_b_pkey on psk_b b
+               Index Cond: (id < 60)
+         ->  Materialize
+               ->  Index Scan using psk_a_pkey on psk_a a
+                     Index Cond: (id = 50)
+(7 rows)
+
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: b.id, psk_c.id
+   ->  Nested Loop
+         ->  Index Only Scan using psk_a_pkey on psk_a a
+               Index Cond: (id = 50)
+         ->  Merge Full Join
+               Merge Cond: (b.id = psk_c.id)
+               ->  Index Only Scan using psk_b_pkey on psk_b b
+                     Index Cond: ((id >= 50) AND (id <= 60))
+               ->  Sort
+                     Sort Key: psk_c.id
+                     ->  Seq Scan on psk_c
+                           Filter: ((id >= 50) AND (id <= 60))
+(13 rows)
+
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b for update of t1;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ LockRows
+   ->  Sort
+         Sort Key: b.id, psk_c.id
+         ->  Nested Loop
+               ->  Index Scan using psk_a_pkey on psk_a a
+                     Index Cond: (id = 50)
+               ->  Merge Full Join
+                     Merge Cond: (b.id = psk_c.id)
+                     ->  Index Scan using psk_b_pkey on psk_b b
+                           Index Cond: ((id >= 50) AND (id <= 60))
+                     ->  Sort
+                           Sort Key: psk_c.id
+                           ->  Seq Scan on psk_c
+                                 Filter: ((id >= 50) AND (id <= 60))
+(14 rows)
+
+explain (costs off) select t1.id, ss.a, ss.b from psk_a t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true where t1.id = 50 order by t1.id, ss.a, ss.b;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: b.id, psk_c.id
+   ->  Nested Loop
+         ->  Index Only Scan using psk_a_pkey on psk_a t1
+               Index Cond: (id = 50)
+         ->  Merge Full Join
+               Merge Cond: (b.id = psk_c.id)
+               ->  Index Only Scan using psk_b_pkey on psk_b b
+                     Index Cond: ((id >= 50) AND (id <= 60))
+               ->  Sort
+                     Sort Key: psk_c.id
+                     ->  Seq Scan on psk_c
+                           Filter: ((id >= 50) AND (id <= 60))
+(13 rows)
+
+explain (costs off) select t1.id, ss.a, ss.b from psk_a t1 join (select t2.id, t3.id from psk_b t2 full join psk_c t3 on t2.id = t3.id) ss(a,b) on true where t1.id = 50 order by t1.id, ss.a, ss.b;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Sort
+   Sort Key: t2.id, t3.id
+   ->  Nested Loop
+         ->  Index Only Scan using psk_a_pkey on psk_a t1
+               Index Cond: (id = 50)
+         ->  Hash Full Join
+               Hash Cond: (t2.id = t3.id)
+               ->  Seq Scan on psk_b t2
+               ->  Hash
+                     ->  Seq Scan on psk_c t3
+(10 rows)
+
+explain (verbose, costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_fb where id between 50 and 60) t2 full join (select id from psk_fc where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b;
+                                                                                                               QUERY PLAN                                                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: a.id, psk_fb.id, psk_fc.id
+   Sort Key: psk_fb.id, psk_fc.id
+   ->  Nested Loop
+         Output: a.id, psk_fb.id, psk_fc.id
+         ->  Index Only Scan using psk_a_pkey on public.psk_a a
+               Output: a.id
+               Index Cond: (a.id = 50)
+         ->  Foreign Scan
+               Output: psk_fb.id, psk_fc.id
+               Relations: (public.psk_fb) FULL JOIN (public.psk_fc)
+               Remote SQL: SELECT s8.c1, s9.c1 FROM ((SELECT id FROM public.psk_b WHERE ((id >= 50)) AND ((id <= 60))) s8(c1) FULL JOIN (SELECT id FROM public.psk_c WHERE ((id >= 50)) AND ((id <= 60))) s9(c1) ON (((s8.c1 = s9.c1))))
+(12 rows)
+
+explain (verbose, costs off) select t2.*, t3.id, t2 from (select * from psk_fb where id between 50 and 60) t2 full join (select * from psk_fc where id between 50 and 60) t3 on t2.id = t3.id for share;
+ERROR:  FOR SHARE cannot be applied to the nullable side of an outer join
+explain (verbose, costs off) select t2.id, t3.id, l.id from psk_a l left join ((select * from psk_fb where id between 50 and 60) t2 full join (select * from psk_fc where id between 50 and 60) t3 on t2.id = t3.id) on true for update of l;
+                                                                                                                                            QUERY PLAN                                                                                                                                             
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ LockRows
+   Output: psk_fb.id, psk_fc.id, l.id, l.ctid, psk_fb.*, psk_fc.*
+   ->  Nested Loop Left Join
+         Output: psk_fb.id, psk_fc.id, l.id, l.ctid, psk_fb.*, psk_fc.*
+         ->  Seq Scan on public.psk_a l
+               Output: l.id, l.ctid
+         ->  Materialize
+               Output: psk_fb.id, psk_fb.*, psk_fc.id, psk_fc.*
+               ->  Foreign Scan
+                     Output: psk_fb.id, psk_fb.*, psk_fc.id, psk_fc.*
+                     Relations: (public.psk_fb) FULL JOIN (public.psk_fc)
+                     Remote SQL: SELECT s6.c1, s6.c2, s7.c1, s7.c2 FROM ((SELECT id, ROW(id, v, w) FROM public.psk_b WHERE ((id >= 50)) AND ((id <= 60))) s6(c1, c2) FULL JOIN (SELECT id, ROW(id, v, w) FROM public.psk_c WHERE ((id >= 50)) AND ((id <= 60))) s7(c1, c2) ON (((s6.c1 = s7.c1))))
+                     ->  Hash Full Join
+                           Output: psk_fb.id, psk_fb.*, psk_fc.id, psk_fc.*
+                           Hash Cond: (psk_fb.id = psk_fc.id)
+                           ->  Foreign Scan on public.psk_fb
+                                 Output: psk_fb.id, psk_fb.*
+                                 Remote SQL: SELECT id, v, w FROM public.psk_b WHERE ((id >= 50)) AND ((id <= 60))
+                           ->  Hash
+                                 Output: psk_fc.id, psk_fc.*
+                                 ->  Foreign Scan on public.psk_fc
+                                       Output: psk_fc.id, psk_fc.*
+                                       Remote SQL: SELECT id, v, w FROM public.psk_c WHERE ((id >= 50)) AND ((id <= 60))
+(23 rows)
+
+explain (costs off) select t1.id, b.id from (select id from psk_a a where id = 50) t1 join psk_b b on true where b.id < 60 order by t1.id, b.id;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop
+   ->  Index Only Scan using psk_b_pkey on psk_b b
+         Index Cond: (id < 60)
+   ->  Materialize
+         ->  Index Only Scan using psk_a_pkey on psk_a a
+               Index Cond: (id = 50)
+(6 rows)
+
+-- the FULL JOIN is planned on its own, and its order is used above
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_fb where id between 50 and 60) t2 full join (select id from psk_fc where id between 50 and 60) t3 on t2.id = t3.id where t2.id is null or t2.id is not null) ss(a,b) on true order by t1.id, ss.a, ss.b for update of t1;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ LockRows
+   ->  Sort
+         Sort Key: psk_fb.id, psk_fc.id
+         ->  Nested Loop
+               ->  Index Scan using psk_a_pkey on psk_a
+                     Index Cond: (id = 50)
+               ->  Foreign Scan
+                     Relations: (psk_fb) FULL JOIN (psk_fc)
+                     ->  Hash Full Join
+                           Hash Cond: (psk_fb.id = psk_fc.id)
+                           Filter: ((psk_fb.id IS NULL) OR (psk_fb.id IS NOT NULL))
+                           ->  Foreign Scan on psk_fb
+                           ->  Hash
+                                 ->  Foreign Scan on psk_fc
+(14 rows)
+

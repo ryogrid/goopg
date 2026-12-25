@@ -720,6 +720,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// deconstruct_distribute goes from the joins at the bottom to the WHERE clause,
 	// which gives the members of the equivalence classes their order.
 	conjuncts = places.inOrder(append(conjuncts, whereConjuncts...))
+	conjuncts = slices.DeleteFunc(conjuncts, func(e Expr) bool { // ON TRUE beside others
+		b, ok := e.(*BooleanConst)
+		return ok && b.Value
+	})
 	var stays []Expr
 	for _, c := range heldAbovePrefix {
 		if rs, ok := relidsWithSublinks(c, spans); ok && rs != 0 && !sublinkReadsRow(c) {
