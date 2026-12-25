@@ -163,6 +163,13 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
+- [ ] S-13 (first, user 2026-12-25) Loading through goopg into goopg shards: 13.1 s for 60000 rows, PostgreSQL 2.9 s; the shard parses the
+  prepared INSERT of a batch again at each Execute; the whole setup of the demo 450 s against 91 s
+- [ ] S-14 (first) goopg as a shard for Q18 and Q12: the grouped view 0.69 s against 0.42 s with PostgreSQL shards, the join of Q12 0.35 s
+  against 0.27 s
+- [ ] S-15 (first) Q18 as written on the coordinator: the time per row of 1.2 million fetched rows; memory and spilling at scale factor 1, on
+  shard and coordinator
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
@@ -394,7 +401,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
-- [ ] P17-48 `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
+- [x] P17-48 (done) `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
+- [x] P17-54 (done) `char(n) = varchar` kept the trailing blanks of the varchar value, so joins and IN lost rows; the remote server compared as PostgreSQL does
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
