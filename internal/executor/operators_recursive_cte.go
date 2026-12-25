@@ -175,20 +175,6 @@ func (o *recursiveUnionOp) keep(slot TupleSlot) (TupleSlot, error) {
 	return &o.slot, nil
 }
 
-// rowKey builds a string key for row deduplication. M0097-0006.
-func rowKey(row Row) string {
-	return rowKeyExcluding(row, nil)
-}
-
-// rowKeyExcluding is rowKey over only the non-skipped positions. Used for
-// whole-row dedup under rowmark ctid injection: a resjunk column rides the
-// row (PG's resjunk tlist mark — it must survive to LockRows) but is not
-// part of the dedup key, exactly as PG dedups on the distinct clause
-// columns rather than the physical tuple. M0143-0009.
-func rowKeyExcluding(row Row, skip map[int]bool) string {
-	return rowKeyTrimmed(nil, row, skip, nil)
-}
-
 // rowKeyTrimmed is the key of a row, each column in its form: a char(20) 'x' and a
 // char(5) 'x', or two texts of one array, are the same in UNION, INTERSECT, EXCEPT
 // and DISTINCT. M0146.

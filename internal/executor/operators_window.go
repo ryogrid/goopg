@@ -1302,39 +1302,3 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 	}
 	return true, nil
 }
-
-// compareSortDatums compares two datums for sort purposes.
-// nullsFirst determines whether NULLs sort before or after non-NULLs.
-// The returned cmp is in "natural" order; the caller applies direction (desc).
-// NULLs vs non-NULLs: the sign is chosen so that after applying the desc
-// direction test (cmp < 0 for ASC, cmp > 0 for DESC) we get the correct
-// "comes first" answer.
-//
-// Formula for NULL vs non-null:
-//   cmp = 1  when nullsFirst == desc  (both true or both false)
-//   cmp = -1 when nullsFirst != desc
-func compareSortDatums(ctx *Context, a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
-	if a.IsNull() && !b.IsNull() {
-		if nullsFirst == desc {
-			return 1, true, nil
-		}
-		return -1, true, nil
-	}
-	if !a.IsNull() && b.IsNull() {
-		if nullsFirst == desc {
-			return -1, true, nil
-		}
-		return 1, true, nil
-	}
-	if a.IsNull() && b.IsNull() {
-		return 0, false, nil
-	}
-	c, err := compareSortValues(ctx, e, a, b, pos)
-	if err != nil {
-		return 0, false, err
-	}
-	if c == 0 {
-		return 0, false, nil
-	}
-	return c, true, nil
-}
