@@ -1,0 +1,26 @@
+-- an index-only scan of a partial index does not test what the predicate implies.
+set client_min_messages = warning;
+create table a (id int primary key, v int, w text, n numeric not null); insert into a select i, nullif(i % 100, 7), i, i from generate_series(1, 3000) i; create index on a(n) where n > 10; create index on a(v) where v is not null; create index a_w on a(w, id) where v = 5;
+vacuum analyze a;
+explain (costs off) select n from a where n > 20 order by n limit 3;
+explain (costs off) select n from a where n > 2900;
+explain (costs off) select n from a where n > 10 order by n limit 3;
+explain (costs off) select v from a where v is not null order by v limit 3;
+explain (costs off) select v from a where v > 98;
+explain (costs off) select v from a where v = 5;
+explain (costs off) select count(*) from a where v = 5;
+explain (costs off) select min(v), max(v) from a;
+explain (costs off) select min(n) from a where n > 10;
+create table ch (like a); insert into ch select * from a; create index on ch(v) where v is not null; create index on ch(n) where n > 10; 
+create table mp (f int, g int); create table mc () inherits (mp); insert into mc select nullif(i%50,3), i from generate_series(1,3000) i; insert into mp select null, i from generate_series(1,9) i; create index mc_f on mc(f) where f is not null; create index mp_f on mp(f); vacuum analyze mp, mc, ch;
+explain (costs off) select min(f), max(f) from mp;
+select min(f), max(f) from mp;
+explain (costs off) select v from a where v is not null order by v limit 2 for update;
+select v from a where v is not null order by v limit 2 for update;
+explain (costs off) update a set v = v where v = 98 and w > '2999';
+explain (costs off) delete from ch where v > 98 and id < 0;
+select count(*) from a; select count(*) from a where v is null; select count(*), sum(v) from a where v is not null; select count(v) from a; select v, count(*) from a where v > 96 group by v order by v;
+explain (costs off) select a.v from a join ch on a.v = ch.v where a.v > 97 and ch.v > 97;
+select count(*) from a join ch on a.v = ch.v where a.v > 97 and ch.v > 97;
+begin; insert into a values (5000, 1000, 'x', 11); update a set v = null where v = 1; select min(v), max(v), count(v) from a; rollback;
+select min(v), max(v), count(v) from a;

@@ -1225,7 +1225,7 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 			if !ok {
 				continue
 			}
-		} else if !indexUnboundKeysNotNull(tbl, idx, 0) {
+		} else if idx.HasPredicate || !indexUnboundKeysNotNull(tbl, idx, 0) {
 			continue
 		}
 		s.addOneIndexOnlyPath(s.cat, rel, tbl, idx, needed, clauses, colExprs, relPages, relTuples, totalPages)

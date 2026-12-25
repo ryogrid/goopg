@@ -72,6 +72,8 @@ type jtPullup struct {
 	onPulled map[*parser.SelectStmt]bool
 	// scopes are the relations below the outer join for the conditions of these.
 	scopes map[Expr]RelSet
+	// places gets the place of the conditions of the bodies.
+	places qualPlaces
 	// base is the leaf-item index of the first pulled leaf — the
 	// joinlist's relation count at pull-up time, when the bodies'
 	// leaf items were appended to ctx.joinlist (M0145-0005 slice 2).
@@ -1350,6 +1352,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 				notePullupClassify("unattributable")
 				return false
 			}
+			pu.places.add(rebased, pb.scope)
 			if pb.side != 0 {
 				if sublinkReadsRow(rebased) {
 					notePullupClassify("on-qual-reads-row")

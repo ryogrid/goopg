@@ -304,11 +304,11 @@ func TestRewriteMinMaxAggMultiInitPlans(t *testing.T) {
 		if !isSQ || !SublinkIsInitPlan(sq) {
 			t.Fatalf("Result target %d is %T, want the InitPlan SubqueryExpr", k, res.Targets[k])
 		}
-		lim, isLim := sq.Plan.(*Limit)
+		lim, isLim := minmaxNode(sq.Plan).(*Limit)
 		if !isLim {
 			t.Fatalf("InitPlan %d plan is %T, want *Limit", k+1, sq.Plan)
 		}
-		ios, isIOS := lim.Child.(*IndexOnlyScan)
+		ios, isIOS := minmaxNode(lim.Child).(*IndexOnlyScan)
 		if !isIOS {
 			t.Fatalf("InitPlan %d Limit child is %T, want *IndexOnlyScan", k+1, lim.Child)
 		}

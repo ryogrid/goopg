@@ -159,9 +159,9 @@ func createPlanAtSearchRootRange(p *Path, base, width int, fill func(int) (Schem
 		// subtree whether or not a Project was needed. In the identity case
 		// its map would come out the identity too and the skip would look
 		// optional — but only for the shapes where it does.
-		return stampSearchPathkeys(markSearchedTree(n), p)
+		return stampSearchPathkeys(markSearchedTree(n), p, base)
 	}
-	return stampSearchPathkeys(markSearchedTree(projectToBindingOrder(n, m, fills)), p)
+	return stampSearchPathkeys(markSearchedTree(projectToBindingOrder(n, m, fills)), p, base)
 }
 
 // stampSearchPathkeys records, on the published root, the ordering the WINNING
@@ -170,7 +170,7 @@ func createPlanAtSearchRootRange(p *Path, base, width int, fill func(int) (Schem
 // rather than translated out of the search's inner coordinate space; a key the
 // published schema cannot confirm truncates the list, and an empty list is the
 // pre-C-07 behaviour exactly. Nothing here can fail the plan.
-func stampSearchPathkeys(root Node, p *Path) Node {
+func stampSearchPathkeys(root Node, p *Path, base int) Node {
 	if root == nil || p == nil {
 		return root
 	}
@@ -189,7 +189,19 @@ func stampSearchPathkeys(root Node, p *Path) Node {
 	if len(p.Pathkeys) == 0 {
 		return root
 	}
-	s.setSearchPathkeys(validatedSearchPathkeys(p.Pathkeys, root.Output()))
+	keys := p.Pathkeys
+	if base != 0 { // a part of the FROM clause, whose row starts at base
+		keys = nil
+		for _, k := range p.Pathkeys {
+			e, ok := shiftColumns(k.Expr, -base)
+			if !ok {
+				break
+			}
+			k.Expr = e
+			keys = append(keys, k)
+		}
+	}
+	s.setSearchPathkeys(validatedSearchPathkeys(keys, root.Output()))
 	return root
 }
 

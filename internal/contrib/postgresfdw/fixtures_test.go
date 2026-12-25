@@ -139,7 +139,7 @@ func (f *fixture) where(t *testing.T, scope *rexpr.Scope, table, cond string) ([
 	}
 	pred := predicate(plan)
 	if pred == nil {
-		t.Fatalf("no filter for %s", cond)
+		return nil, "" // a condition that is always true
 	}
 	return scope.ResolveQual(pred)
 }

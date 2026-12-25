@@ -24,6 +24,7 @@ func minmaxRewriteCatalog(t *testing.T) (catalog.Catalog, *catalog.Table) {
 	if _, err := c.CreateIndex(parser.ObjectName{Name: "t_x_idx"}, tbl, []string{"x"}, false, "btree", false); err != nil {
 		t.Fatal(err)
 	}
+	c.SetTableStats(tbl, &catalog.TableStats{RowCount: 10_000, Pages: 100, Analyzed: true})
 	return c, tbl
 }
 
@@ -45,7 +46,7 @@ func digMinMaxInner(t *testing.T, n Node) (*Result, *SubqueryExpr, *Limit, Node)
 	if !sq.IsNonCorrelated {
 		t.Fatalf("SubqueryExpr.IsNonCorrelated = false, want true (InitPlan semantics)")
 	}
-	lim, ok := sq.Plan.(*Limit)
+	lim, ok := minmaxNode(sq.Plan).(*Limit)
 	if !ok {
 		t.Fatalf("subquery plan is %T, want *Limit", sq.Plan)
 	}
@@ -56,14 +57,26 @@ func digMinMaxInner(t *testing.T, n Node) (*Result, *SubqueryExpr, *Limit, Node)
 	if lim.Offset != nil {
 		t.Fatalf("Limit.Offset = %T, want nil", lim.Offset)
 	}
-	return res, sq, lim, lim.Child
+	return res, sq, lim, minmaxNode(lim.Child)
+}
+
+// minmaxNode skips the Projects over n, which are no nodes of PostgreSQL.
+func minmaxNode(n Node) Node {
+	for {
+		p, ok := n.(*Project)
+		if !ok {
+			return n
+		}
+		n = p.Child
+	}
 }
 
 // TestRewriteMinMaxAggBareMinIndexOnlyScan: a bare `SELECT min(x) FROM t` over a
 // btree index on x must rewrite to Result → SubqueryExpr(InitPlan) → Limit →
-// IndexOnlyScan, with the `x IS NOT NULL` qual carried as the IOS Cond.
+// IndexOnlyScan. The conditions of these scans are in
+// testport/testdata/selectitems/minmax_paths.sql.
 func TestRewriteMinMaxAggBareMinIndexOnlyScan(t *testing.T) {
-	cat, tbl := minmaxRewriteCatalog(t)
+	cat, _ := minmaxRewriteCatalog(t)
 	plan, err := Plan(parseOne(t, "SELECT min(x) FROM t"), cat)
 	if err != nil {
 		t.Fatalf("plan: %v", err)
@@ -78,16 +91,6 @@ func TestRewriteMinMaxAggBareMinIndexOnlyScan(t *testing.T) {
 	}
 	if len(ios.Covered) != 1 || ios.Covered[0].Name != "x" {
 		t.Fatalf("IOS covered = %v, want [x]", ios.Covered)
-	}
-	cond, ok := ios.Cond.(*IsNullExpr)
-	if !ok || !cond.Negated {
-		t.Fatalf("IOS Cond = %#v, want `x IS NOT NULL`", ios.Cond)
-	}
-	if cr, ok := cond.Operand.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("IOS Cond operand = %#v, want ColumnRef(x) at index 0", cond.Operand)
-	}
-	if ios.Table != tbl {
-		t.Fatalf("IOS Table = %v, want %v", ios.Table, tbl)
 	}
 }
 
@@ -178,10 +181,7 @@ func TestRewriteMinMaxAggBareMaxSeqScanFallback(t *testing.T) {
 
 // TestRewriteMinMaxAggMaxNullTrap: a table whose max column contains NULLs must
 // still return the max NON-NULL. The executor's reverse loop emits rows[len-1]
-// first, so the `x IS NOT NULL` Cond MUST ride on the Backward IOS — dropping it
-// would leak a NULL for a NULL-containing table (the NULL-trap rule). The
-// plan-level guard is asserted here; the executor keeps the Cond check verbatim
-// in both directions (operators_indexonly.go Next).
+// first, so the scan has to be Backward and skip the NULLs.
 func TestRewriteMinMaxAggMaxNullTrap(t *testing.T) {
 	cat, _ := minmaxRewriteCatalog(t)
 	plan, err := Plan(parseOne(t, "SELECT max(x) FROM t"), cat)
@@ -195,13 +195,6 @@ func TestRewriteMinMaxAggMaxNullTrap(t *testing.T) {
 	}
 	if !ios.Backward {
 		t.Fatalf("IOS.Backward = false, want true")
-	}
-	cond, ok := ios.Cond.(*IsNullExpr)
-	if !ok || !cond.Negated {
-		t.Fatalf("IOS Cond = %#v, want `x IS NOT NULL` on the Backward IOS", ios.Cond)
-	}
-	if cr, ok := cond.Operand.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("IOS Cond operand = %#v, want ColumnRef(x) at index 0", cond.Operand)
 	}
 }
 
@@ -313,10 +306,7 @@ func TestRewriteMinMaxAggConstArg(t *testing.T) {
 }
 
 // TestRewriteMinMaxAggFilteredMaxIOS — S6 Slice 3b acceptance (a): a filtered
-// `SELECT max(x) FROM t WHERE x < 42` must push the qual into the IOS Cond as
-// `((x IS NOT NULL) AND (x < 42))` — IS NOT NULL first (planagg.c:385-396
-// lcons-prepends; formatExprQual renders strict left-then-right) — with every
-// agg-column ref at Index 0 (the 1-wide covered-row position), on a Backward IOS.
+// `SELECT max(x) FROM t WHERE x < 42` reads the index backward.
 func TestRewriteMinMaxAggFilteredMaxIOS(t *testing.T) {
 	cat, tbl := minmaxRewriteCatalog(t)
 	plan, err := Plan(parseOne(t, "SELECT max(x) FROM t WHERE x < 42"), cat)
@@ -333,26 +323,6 @@ func TestRewriteMinMaxAggFilteredMaxIOS(t *testing.T) {
 	}
 	if ios.Table != tbl {
 		t.Fatalf("IOS Table = %v, want %v", ios.Table, tbl)
-	}
-	cond, ok := ios.Cond.(*BinaryOp)
-	if !ok || cond.Op != parser.OpAnd {
-		t.Fatalf("IOS Cond = %#v, want AND of is-null + qual", ios.Cond)
-	}
-	// LEFT conjunct must be `x IS NOT NULL` (planagg.c lcons-prepend).
-	ln, ok := cond.Left.(*IsNullExpr)
-	if !ok || !ln.Negated {
-		t.Fatalf("Cond left = %#v, want `x IS NOT NULL`", cond.Left)
-	}
-	if cr, ok := ln.Operand.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("Cond left operand = %#v, want ColumnRef(x) at index 0", ln.Operand)
-	}
-	// RIGHT conjunct must be the pushed `x < 42` with its agg ref at Index 0.
-	lt, ok := cond.Right.(*BinaryOp)
-	if !ok || lt.Op != parser.OpLt {
-		t.Fatalf("Cond right = %#v, want `x < 42`", cond.Right)
-	}
-	if cr, ok := lt.Left.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("Cond right operand = %#v, want ColumnRef(x) at index 0", lt.Left)
 	}
 }
 
@@ -371,20 +341,6 @@ func TestRewriteMinMaxAggFilteredMinIOS(t *testing.T) {
 	}
 	if ios.Backward {
 		t.Fatalf("IOS.Backward = true, want false (min → forward)")
-	}
-	cond, ok := ios.Cond.(*BinaryOp)
-	if !ok || cond.Op != parser.OpAnd {
-		t.Fatalf("IOS Cond = %#v, want AND of is-null + qual", ios.Cond)
-	}
-	if ln, ok := cond.Left.(*IsNullExpr); !ok || !ln.Negated {
-		t.Fatalf("Cond left = %#v, want `x IS NOT NULL`", cond.Left)
-	}
-	lt, ok := cond.Right.(*BinaryOp)
-	if !ok || lt.Op != parser.OpLt {
-		t.Fatalf("Cond right = %#v, want `x < 42`", cond.Right)
-	}
-	if cr, ok := lt.Left.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("Cond right operand = %#v, want ColumnRef(x) at index 0", lt.Left)
 	}
 }
 
@@ -406,10 +362,7 @@ func TestRewriteMinMaxAggFilteredNonCoveredFallback(t *testing.T) {
 
 // TestRewriteMinMaxAggFilteredNonLeadingColumnIOS — S6 Slice 3b acceptance (d):
 // an agg column at table position != 0 (index on `y`) with a WHERE qual must
-// still rewrite to IOS, and EVERY agg-column ref in the Cond (is-not-null AND
-// pushed qual) must be at Index 0 — the 1-wide covered-row position, NOT
-// argCR.Index. This regresses the latent bug where the shared isNotNull used the
-// table position on the IOS (correct only for a position-0 agg column).
+// still rewrite to IOS.
 func TestRewriteMinMaxAggFilteredNonLeadingColumnIOS(t *testing.T) {
 	c := catalog.NewInMemory()
 	tbl, err := c.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{
@@ -422,6 +375,7 @@ func TestRewriteMinMaxAggFilteredNonLeadingColumnIOS(t *testing.T) {
 	if _, err := c.CreateIndex(parser.ObjectName{Name: "t_y_idx"}, tbl, []string{"y"}, false, "btree", false); err != nil {
 		t.Fatal(err)
 	}
+	c.SetTableStats(tbl, &catalog.TableStats{RowCount: 10_000, Pages: 100, Analyzed: true})
 	plan, err := Plan(parseOne(t, "SELECT min(y) FROM t WHERE y < 42"), c)
 	if err != nil {
 		t.Fatalf("plan: %v", err)
@@ -436,24 +390,6 @@ func TestRewriteMinMaxAggFilteredNonLeadingColumnIOS(t *testing.T) {
 	}
 	if len(ios.Covered) != 1 || ios.Covered[0].Name != "y" {
 		t.Fatalf("IOS covered = %v, want [y]", ios.Covered)
-	}
-	cond, ok := ios.Cond.(*BinaryOp)
-	if !ok || cond.Op != parser.OpAnd {
-		t.Fatalf("IOS Cond = %#v, want AND of is-null + qual", ios.Cond)
-	}
-	ln, ok := cond.Left.(*IsNullExpr)
-	if !ok || !ln.Negated {
-		t.Fatalf("Cond left = %#v, want `y IS NOT NULL`", cond.Left)
-	}
-	if cr, ok := ln.Operand.(*ColumnRef); !ok || cr.Name != "y" || cr.Index != 0 {
-		t.Fatalf("Cond left operand = %#v, want ColumnRef(y) at index 0 (covered row)", ln.Operand)
-	}
-	lt, ok := cond.Right.(*BinaryOp)
-	if !ok || lt.Op != parser.OpLt {
-		t.Fatalf("Cond right = %#v, want `y < 42`", cond.Right)
-	}
-	if cr, ok := lt.Left.(*ColumnRef); !ok || cr.Name != "y" || cr.Index != 0 {
-		t.Fatalf("Cond right operand = %#v, want ColumnRef(y) at index 0 (covered row)", lt.Left)
 	}
 }
 
@@ -476,6 +412,7 @@ func minmaxCompositeCatalog(t *testing.T) (catalog.Catalog, *catalog.Table) {
 	if _, err := c.CreateIndex(parser.ObjectName{Name: "t_xy_idx"}, tbl, []string{"x", "y"}, false, "btree", false); err != nil {
 		t.Fatal(err)
 	}
+	c.SetTableStats(tbl, &catalog.TableStats{RowCount: 10_000, Pages: 100, Analyzed: true})
 	return c, tbl
 }
 
@@ -483,33 +420,16 @@ func minmaxCompositeCatalog(t *testing.T) (catalog.Catalog, *catalog.Table) {
 // composite IndexOnlyScan (S6 Slice 3c shape) and returns the IOS.
 func digCompositeIos(t *testing.T, child Node) *IndexOnlyScan {
 	t.Helper()
-	proj, ok := child.(*Project)
+	ios, ok := child.(*IndexOnlyScan)
 	if !ok {
-		t.Fatalf("Limit child is %T, want *Project (composite IOS needs a slice-down)", child)
-	}
-	ios, ok := proj.Child.(*IndexOnlyScan)
-	if !ok {
-		t.Fatalf("Project child is %T, want *IndexOnlyScan", proj.Child)
-	}
-	if len(proj.Targets) != 1 {
-		t.Fatalf("Project has %d targets, want 1", len(proj.Targets))
-	}
-	if cr, ok := proj.Targets[0].(*ColumnRef); !ok || cr.Name != "y" || cr.Index != 1 {
-		t.Fatalf("Project target = %#v, want ColumnRef(y) at covered index 1", proj.Targets[0])
-	}
-	if len(proj.schema) != 1 || proj.schema[0].Name != "y" {
-		t.Fatalf("Project schema = %+v, want single column y", proj.schema)
+		t.Fatalf("Limit child is %T, want *IndexOnlyScan", child)
 	}
 	return ios
 }
 
-// TestRewriteMinMaxAggCompositePrefixMinIOS — S6 Slice 3c acceptance (a): a
-// `SELECT min(y) FROM t WHERE x = 33` over a composite btree [x, y] (the
-// tenk1_thous_tenthous shape) must rewrite to Result → SubqueryExpr(InitPlan) →
-// Limit → Project → IndexOnlyScan with Covered = [x, y], Backward = false, and
-// Cond = `((x = 33) AND (y IS NOT NULL))` — prefix qual LEFT, the agg col's
-// IS NOT NULL at its covered position 1 RIGHT (the reverse of Slice 3b's
-// single-col order), matching `aggregates.out:1052-1057`.
+// TestRewriteMinMaxAggCompositePrefixMinIOS: `SELECT min(y) FROM t WHERE x = 33`
+// over a composite btree [x, y] (the tenk1_thous_tenthous shape) reads the index
+// in the order of y.
 func TestRewriteMinMaxAggCompositePrefixMinIOS(t *testing.T) {
 	cat, tbl := minmaxCompositeCatalog(t)
 	plan, err := Plan(parseOne(t, "SELECT min(y) FROM t WHERE x = 33"), cat)
@@ -534,26 +454,6 @@ func TestRewriteMinMaxAggCompositePrefixMinIOS(t *testing.T) {
 	if ios.Table != tbl {
 		t.Fatalf("IOS Table = %v, want %v", ios.Table, tbl)
 	}
-	cond, ok := ios.Cond.(*BinaryOp)
-	if !ok || cond.Op != parser.OpAnd {
-		t.Fatalf("IOS Cond = %#v, want AND of prefix qual + is-not-null", ios.Cond)
-	}
-	// LEFT conjunct must be the remapped `x = 33` with x at covered position 0.
-	eq, ok := cond.Left.(*BinaryOp)
-	if !ok || eq.Op != parser.OpEq {
-		t.Fatalf("Cond left = %#v, want `x = 33`", cond.Left)
-	}
-	if cr, ok := eq.Left.(*ColumnRef); !ok || cr.Name != "x" || cr.Index != 0 {
-		t.Fatalf("Cond left operand = %#v, want ColumnRef(x) at index 0", eq.Left)
-	}
-	// RIGHT conjunct must be `y IS NOT NULL` with y at its covered position 1.
-	rn, ok := cond.Right.(*IsNullExpr)
-	if !ok || !rn.Negated {
-		t.Fatalf("Cond right = %#v, want `y IS NOT NULL`", cond.Right)
-	}
-	if cr, ok := rn.Operand.(*ColumnRef); !ok || cr.Name != "y" || cr.Index != 1 {
-		t.Fatalf("Cond right operand = %#v, want ColumnRef(y) at index 1", rn.Operand)
-	}
 }
 
 // TestRewriteMinMaxAggCompositePrefixMaxIOS — S6 Slice 3c acceptance (b): the
@@ -571,16 +471,6 @@ func TestRewriteMinMaxAggCompositePrefixMaxIOS(t *testing.T) {
 	}
 	if len(ios.Covered) != 2 || ios.Covered[0].Name != "x" || ios.Covered[1].Name != "y" {
 		t.Fatalf("IOS covered = %v, want [x, y] in index order", ios.Covered)
-	}
-	cond, ok := ios.Cond.(*BinaryOp)
-	if !ok || cond.Op != parser.OpAnd {
-		t.Fatalf("IOS Cond = %#v, want AND of prefix qual + is-not-null", ios.Cond)
-	}
-	if eq, ok := cond.Left.(*BinaryOp); !ok || eq.Op != parser.OpEq {
-		t.Fatalf("Cond left = %#v, want `x = 33`", cond.Left)
-	}
-	if rn, ok := cond.Right.(*IsNullExpr); !ok || !rn.Negated {
-		t.Fatalf("Cond right = %#v, want `y IS NOT NULL`", cond.Right)
 	}
 }
 

@@ -43,10 +43,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"an output that nobody reads is planned like the others": {
 		`SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id`,
 	},
-	"an aggregate of this level that a subquery holds is computed here": {
-		`SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id`,
-		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1`,
-	},
 	"the join is ordered by the other side of the equality": {
 		`SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a`,
 	},
