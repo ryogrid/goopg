@@ -78,20 +78,24 @@ Shards on machines of their own have not been measured. The whole `setup` at thi
 
 ## The plan on a shard
 
-`postgres_fdw` reads through a cursor, and a cursor is planned for the first `cursor_tuple_fraction` (0.1) of its rows, by PostgreSQL and by goopg. For Q18,
-which reads all rows, this can be the wrong plan. The coordinator can change it without touching the shard, by the server option `options` of
-libpq: `SHARD_OPTIONS="-c cursor_tuple_fraction=1"` for `setup` or `attach`, or `ALTER SERVER ... OPTIONS (ADD options '-c cursor_tuple_fraction=1')`.
-Any other setting of the session, `work_mem` for example, can be given in the same way.
+`postgres_fdw` reads through a cursor, and a cursor is planned for the first `cursor_tuple_fraction` (0.1) of its rows, by PostgreSQL and by goopg. With
+goopg's default `work_mem` of 512 MB the join of Q18 then becomes a nested loop with Memoize, with PostgreSQL's 4 MB a hash join, which is
+faster for all rows. PostgreSQL with 512 MB chooses the nested loop too.
 
-3 shards, scale factor 0.2, the fraction 0.1 / 1. Instructions (thousand millions, user mode) are those of all shards together, with PostgreSQL as
-coordinator, and hardly vary. The milliseconds are the best of 6 runs with goopg as coordinator, on a busy machine, where differences below a third
-mean little. `work_mem` is the default, 512 MB in goopg and 4 MB in PostgreSQL. The rows were equal everywhere.
+The coordinator can give the sessions on the shards other settings without touching the shards, by the server option `options` of libpq:
+`SHARD_OPTIONS="-c work_mem=4MB"` for `setup` or `attach`, or `ALTER SERVER ... OPTIONS (ADD options '-c work_mem=4MB')`.
 
-| | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
-|---|---|---|---|---|
-| goopg shards, instructions | 39.0 / 23.9 | 9.4 / 6.9 | 3.7 / 3.7 | 2.4 / 3.6 |
-| goopg shards, ms | 2132 / 1838 | 485 / 452 | 370 / 523 | 140 / 187 |
-| PostgreSQL shards, instructions | 20.5 / 25.6 | 6.7 / 11.1 | 3.7 / 3.7 | 3.5 / 3.7 |
-| PostgreSQL shards, ms | 1551 / 1672 | 392 / 575 | 476 / 538 | 187 / 233 |
+**These settings are for goopg shards only. PostgreSQL shards get slower with `cursor_tuple_fraction=1`, and have 4 MB already.**
 
-The option helps Q18 on goopg shards only, and Q12 with the CTE gets slower. With PostgreSQL shards leave it out.
+Instructions (thousand millions, user mode) of all 3 shards together, scale factor 0.2, PostgreSQL as coordinator. The rows were equal everywhere.
+The machine was too busy for times that could tell the settings apart.
+
+| shards | settings | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
+|---|---|---|---|---|---|
+| goopg | default | 33.5 | 8.9 | 3.3 | 2.4 |
+| goopg | `work_mem=4MB` | 23.5 | 8.9 | 3.3 | 2.4 |
+| goopg | `cursor_tuple_fraction=1` | 19.7 | 5.9 | 3.3 | 3.3 |
+| PostgreSQL | default | 20.5 | 6.7 | 3.7 | 3.5 |
+| PostgreSQL | `cursor_tuple_fraction=1` | 25.6 | 11.1 | 3.7 | 3.7 |
+
+For goopg shards `work_mem=4MB` costs none of the four queries anything; `cursor_tuple_fraction=1` is best for Q18 and worse for Q12 with the CTE.
