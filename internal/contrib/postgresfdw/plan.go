@@ -394,10 +394,13 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	if !p.useRemoteEstimate {
 		return out
 	}
-	merge, outer := c.MergeKeys()
+	merge, sorted, outer := c.MergeKeys(func(k optimizer.PathKey) bool {
+		_, ok := p.remoteSortKeys(c, []optimizer.PathKey{k}, true)
+		return ok
+	})
 	for i, k := range merge {
 		keys := []optimizer.PathKey{k}
-		if remote, ok := p.remoteSortKeys(c, keys, outer[i]); ok && len(remote) > 0 {
+		if remote, ok := p.remoteSortKeys(c, sorted[i:i+1], outer[i]); ok && len(remote) > 0 {
 			out = append(out, sortOrder{keys, remote})
 		}
 	}
