@@ -623,6 +623,10 @@ type Context struct {
 	// boot-value rows. M0095-0004b3.
 	SettingsRows func() [][]string
 
+	// PlannerSettings are the session's settings for a statement in a function;
+	// nil means the defaults.
+	PlannerSettings func() optimizer.PlannerSettings
+
 	// GetSettingDisplay and AllSettingsDisplay are the client-visible-display
 	// counterparts of GetSetting/AllSettings — unit-flagged GUCs come back
 	// formatted like real PG's SHOW/current_setting() (e.g. "77MB" rather

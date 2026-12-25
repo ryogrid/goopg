@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -27,6 +28,7 @@ func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWork
 				_, v, ok := sess.Get(name)
 				return v, ok
 			}
+			ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 			ectx.GetSettingDisplay = func(name string) (string, bool) {
 				_, v, ok := sess.GetDisplay(name)
 				return v, ok

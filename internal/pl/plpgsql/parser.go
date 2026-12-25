@@ -553,27 +553,11 @@ func (p *bodyParser) parseFor() (Stmt, error) {
 	}
 	isReverse := p.acceptKeyword(parser.KwReverse)
 
-	// Determine if this is a query-based FOR (starts with SELECT, EXECUTE,
-	// or a subquery parenthesis) or an integer-range FOR (contains ..).
-	// Peek ahead: if the first real token is SELECT/EXECUTE/( it's a query FOR.
 	isQueryFor := false
 	if !isReverse {
-		t := p.cur()
-		if t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwSelect ||
-			t.Keyword == parser.KwInsert || t.Keyword == parser.KwUpdate ||
-			t.Keyword == parser.KwDelete || t.Keyword == parser.KwWith ||
-			t.Keyword == parser.KwExecute) {
-			isQueryFor = true
-		} else if t.Kind == parser.TokenSymbol && t.Value == "(" {
-			// A leading '(' is ambiguous: `FOR r IN (SELECT …) LOOP` is a
-			// query FOR, but `FOR i IN (1+1)..4 LOOP` is an integer range
-			// whose lower bound merely happens to be parenthesised. PG
-			// resolves it by which terminator the bound expression stops at
-			// (pl_gram.y for_control: read_sql_expression2(K_DOTDOT, K_LOOP)),
-			// i.e. a top-level `..` ahead of LOOP means integer FOR. Measured
-			// on PG 18.3: `FOR i IN (1+1)..4 LOOP s := s + i;` sums to 9.
-			isQueryFor = !p.dotDotBeforeLoop()
-		}
+		// A top-level `..` ahead of LOOP makes it an integer FOR (pl_gram.y
+		// for_control: read_sql_construct(K_DOTDOT, K_LOOP)).
+		isQueryFor = p.cur().Kind == parser.TokenKeyword && p.cur().Keyword == parser.KwExecute || !p.dotDotBeforeLoop()
 	}
 
 	if isQueryFor {

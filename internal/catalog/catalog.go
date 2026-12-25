@@ -25818,7 +25818,18 @@ func (c *SearchPathCatalog) ParamValue(n int) *ParamValue {
 // the planner can promote an ordered covering index scan to an IndexOnlyScan
 // (dropping the Sort). The planner discovers it via a seqScanToggleCarrier
 // interface walk over the catalog wrapper chain. Design 0118-0103 (horizons).
-func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.DisableSeqScan }
+func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.off("enable_seqscan", c.DisableSeqScan) }
+
+// off is whether the setting name is off now: a function can change it between
+// its statements. start is what it was when the wrapper was made.
+func (c *SearchPathCatalog) off(name string, start bool) bool {
+	if c.Settings != nil {
+		if v, ok := c.Settings(name); ok {
+			return strings.EqualFold(v, "off")
+		}
+	}
+	return start
+}
 
 // ForeignTableRestricted reports RestrictForeignTable to the planner, which
 // finds it by the same carrier walk.
@@ -25829,13 +25840,17 @@ func (c *SearchPathCatalog) ForeignTableRestricted() bool { return c.RestrictFor
 // GUCs so the planner can decline that scan shape. Siblings of
 // SeqScanDisabled, discovered by the same carrier-interface walk over the
 // catalog wrapper chain. review/260831-2 X-8.
-func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.DisableIndexScan }
+func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.off("enable_indexscan", c.DisableIndexScan) }
 
 // BitmapScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) BitmapScanDisabled() bool { return c.DisableBitmapScan }
+func (c *SearchPathCatalog) BitmapScanDisabled() bool {
+	return c.off("enable_bitmapscan", c.DisableBitmapScan)
+}
 
 // IndexOnlyScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool { return c.DisableIndexOnlyScan }
+func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool {
+	return c.off("enable_indexonlyscan", c.DisableIndexOnlyScan)
+}
 
 // CurrentPartitionDetachEpoch returns the querying statement's snapshot
 // partition-detach epoch so the planner's partition-expansion site can apply
