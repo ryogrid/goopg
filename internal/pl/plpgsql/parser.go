@@ -23,6 +23,8 @@ type SyntaxError struct {
 	InExpr bool
 	// NoPos is set if PostgreSQL gives no position.
 	NoPos bool
+	// Context is a line of the context.
+	Context string
 	// Near is the position whose line PostgreSQL names as "near line".
 	Near int
 }
@@ -47,7 +49,11 @@ func (e *SyntaxError) Error() string {
 //
 // IF / ELSIF / ELSE, LOOP / WHILE / FOR, EXIT / CONTINUE, PERFORM,
 // SELECT INTO, and embedded SQL arrive in subsequent slices.
-func Parse(src string) (*Block, error) {
+func Parse(src string) (*Block, error) { return ParseFunction(src, nil) }
+
+// ParseFunction is Parse with the check that the variables that are assigned to exist,
+// which needs those from outside.
+func ParseFunction(src string, outer *Outer) (*Block, error) {
 	src, conflict, err := cutOptions(src)
 	if err != nil {
 		return nil, err
@@ -58,6 +64,9 @@ func Parse(src string) (*Block, error) {
 		// so callers see a plpgsql.SyntaxError typed envelope
 		// without losing the location.
 		if le, ok := err.(*parser.LexError); ok {
+			if le.Message == "unterminated string literal" {
+				return nil, &SyntaxError{Pos: le.Pos, Code: "42601", Message: fmt.Sprintf("unterminated quoted string at or near \"%s\"", src[le.Pos:])}
+			}
 			return nil, &SyntaxError{Pos: le.Pos, Message: le.Message}
 		}
 		return nil, &SyntaxError{Pos: 0, Message: err.Error()}
@@ -67,7 +76,14 @@ func Parse(src string) (*Block, error) {
 			toks[i].Kind = parser.TokenIdent
 		}
 	}
-	p := &bodyParser{src: src, tokens: toks}
+	p := &bodyParser{src: src, tokens: toks, outer: outer}
+	if outer != nil {
+		s := scope{label: outer.Function}
+		for _, name := range outer.Vars {
+			s.vars = append(s.vars, &Declaration{Name: name, outer: true})
+		}
+		p.scopes = []scope{s}
+	}
 	b, err := p.parseTopBlock()
 	if err != nil {
 		if se, ok := err.(*SyntaxError); ok {
@@ -75,6 +91,7 @@ func Parse(src string) (*Block, error) {
 		}
 		return nil, err
 	}
+	b.Numbered = slices.ContainsFunc(toks, func(t parser.Token) bool { return t.Kind == parser.TokenParam })
 	b.VariableConflict, b.Declared, b.Sources, b.Returns = conflict, p.declared, p.sources, p.returns
 	return b, nil
 }
@@ -139,42 +156,16 @@ type bodyParser struct {
 	src    string
 	tokens []parser.Token
 	idx    int
-	// scopes are the variables of the blocks and loops around the current token.
-	scopes   []map[string]*Declaration
+	// scopes are the blocks and loops around the current token.
+	scopes   []scope
+	outer    *Outer // nil if not known
 	declared []*Declaration
 	sources  map[parser.Expr]Source
 	returns  []Return
 	// latest is the position of the last declaration or completed statement
 	// (plpgsql_latest_lineno).
 	latest int
-	loops  int // around the current token
-}
-
-// enter opens a scope with the variables of decls, until leave is called.
-func (p *bodyParser) enter(decls []*Declaration) (leave func()) {
-	scope := map[string]*Declaration{}
-	for _, d := range decls {
-		scope[d.Name] = d
-	}
-	p.scopes = append(p.scopes, scope)
-	return func() { p.scopes = p.scopes[:len(p.scopes)-1] }
-}
-
-// checkAssignable is check_assignable of pl_gram.y for targets, of which each may
-// have a field.
-func (p *bodyParser) checkAssignable(pos int, targets ...string) error {
-	for _, t := range targets {
-		name, _, _ := strings.Cut(t, ".")
-		for _, scope := range slices.Backward(p.scopes) {
-			if d, ok := scope[name]; ok {
-				if d.Constant {
-					return &SyntaxError{Pos: pos, Code: "22005", Message: fmt.Sprintf("variable \"%s\" is declared CONSTANT", name)}
-				}
-				break
-			}
-		}
-	}
-	return nil
+	cases  int // the CASE statements with a test expression so far
 }
 
 // intoTargets reads `[STRICT] target, ...` after INTO.
@@ -183,25 +174,53 @@ func (p *bodyParser) intoTargets() (targets []string, strict bool, err error) {
 		strict = true
 		p.advance()
 	}
-	pos := p.cur().Pos
-	targets = p.targetList()
-	return targets, strict, p.checkAssignable(pos, targets...)
+	targets, err = p.targetList()
+	return targets, strict, err
 }
 
 // targetList reads variables and fields of records, separated by commas.
-func (p *bodyParser) targetList() (targets []string) {
-	for p.isPLVarNameToken(p.cur()) {
-		name := p.advance().Value
-		for p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." && isLabel(p.peek(1)) {
-			p.advance()
-			name += "." + p.advance().Value
+func (p *bodyParser) targetList() (targets []string, err error) {
+	names, positions := p.nameList()
+	for i, n := range names {
+		t, err := p.targetName(positions[i], n)
+		if err != nil {
+			return nil, err
 		}
-		targets = append(targets, name)
+		targets = append(targets, t)
+	}
+	return targets, nil
+}
+
+// nameList reads names of up to three parts, separated by commas.
+func (p *bodyParser) nameList() (names [][]string, positions []int) {
+	for {
+		at := p.cur().Pos
+		name := p.dottedName()
+		if name == nil {
+			return names, positions
+		}
+		names, positions = append(names, name), append(positions, at)
 		if !p.acceptSymbol(",") {
-			break
+			return names, positions
 		}
 	}
-	return targets
+}
+
+// dottedName reads a name with its parts, nil if there is none.
+func (p *bodyParser) dottedName() (name []string) {
+	if t := p.cur(); t.Kind == parser.TokenParam {
+		p.advance()
+		return []string{"$" + strings.TrimPrefix(t.Value, "$")}
+	}
+	if !p.isPLVarNameToken(p.cur()) {
+		return nil
+	}
+	name = []string{p.advance().Value}
+	for p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." && isLabel(p.peek(1)) {
+		p.advance()
+		name = append(name, p.advance().Value)
+	}
+	return name
 }
 
 func (p *bodyParser) cur() parser.Token {
@@ -249,36 +268,72 @@ func (p *bodyParser) errAt(pos int, format string, args ...interface{}) error {
 	return &SyntaxError{Pos: pos, Message: fmt.Sprintf(format, args...)}
 }
 
-func (p *bodyParser) errAtCur(format string, args ...interface{}) error {
-	return p.errAt(p.cur().Pos, format, args...)
-}
-
 // isLabel tells whether t can name a field, as every keyword can.
 func isLabel(t parser.Token) bool {
 	return t.Kind == parser.TokenIdent || t.Kind == parser.TokenKeyword
 }
 
-func (p *bodyParser) syntaxErrorAt(t parser.Token) error {
-	return &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("syntax error at or near \"%s\"", t.Value)}
-}
+// unexpected is the error of the grammar for the current token.
+func (p *bodyParser) unexpected() error { return p.yyerror(p.cur(), "syntax error") }
 
 // yyerror is plpgsql_yyerror for the token t.
 func (p *bodyParser) yyerror(t parser.Token, msg string) error {
 	if t.Kind == parser.TokenEOF {
-		return &SyntaxError{Pos: t.Pos, Code: "42601", Message: msg + " at end of input"}
+		return &SyntaxError{Pos: len(p.src), Code: "42601", Message: msg + " at end of input"}
 	}
-	text := t.Value
-	if t.Kind == parser.TokenStringLit {
-		text = "'" + strings.ReplaceAll(text, "'", "''") + "'"
+	return &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("%s at or near \"%s\"", msg, p.source(t))}
+}
+
+// source is the token t as it is written; a name with its parts is one token.
+func (p *bodyParser) source(t parser.Token) string {
+	end := p.end(t)
+	if p.isPLVarNameToken(t) {
+		at := slices.IndexFunc(p.tokens, func(o parser.Token) bool { return o.Pos == t.Pos })
+		for i := at; i+2 < len(p.tokens) && i < at+4 && p.tokens[i+1].Value == "." && isLabel(p.tokens[i+2]); i += 2 {
+			end = p.end(p.tokens[i+2])
+		}
 	}
-	return &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("%s at or near \"%s\"", msg, text)}
+	return p.src[t.Pos:end]
+}
+
+// end is the position after the token t.
+func (p *bodyParser) end(t parser.Token) int {
+	src := p.src[t.Pos:]
+	if t.Kind == parser.TokenStringLit || p.isQuoted(t) {
+		if src[0] == '$' {
+			tag := src[:strings.IndexByte(src[1:], '$')+2]
+			return t.Pos + 2*len(tag) + strings.Index(src[len(tag):], tag)
+		}
+		i := strings.IndexAny(src, `'"`)
+		quote, escapes := src[max(i, 0)], i == 1 && src[0]|0x20 == 'e'
+		for i++; i < len(src); i++ {
+			if src[i] == '\\' && escapes {
+				i++
+			} else if src[i] == quote {
+				if i+1 == len(src) || src[i+1] != quote {
+					return t.Pos + i + 1
+				}
+				i++
+			}
+		}
+		return len(p.src)
+	}
+	if t.Value != "" && len(src) >= len(t.Value) && strings.EqualFold(src[:len(t.Value)], t.Value) {
+		return t.Pos + len(t.Value)
+	}
+	for _, next := range p.tokens { // a number in another notation
+		if next.Pos > t.Pos {
+			return t.Pos + len(strings.TrimRight(p.src[t.Pos:min(next.Pos, len(p.src))], " \t\r\n"))
+		}
+	}
+	return len(p.src)
 }
 
 // exprError is the error of the SQL parser for the expression that starts at pos.
-func (p *bodyParser) exprError(pos int, ctx string, err error) error {
+func (p *bodyParser) exprError(pos, textLen int, err error) error {
 	se, ok := err.(*parser.SyntaxError)
 	if !ok {
-		return p.errAt(pos, "%s: %v", ctx, err)
+		return p.errAt(pos, "%v", err)
 	}
 	code := se.Code
 	if code == "" {
@@ -287,6 +342,11 @@ func (p *bodyParser) exprError(pos int, ctx string, err error) error {
 	msg := se.Message
 	if !se.Raw {
 		msg = fmt.Sprintf("syntax error at or near \"%s\"", msg)
+	}
+	if strings.HasSuffix(msg, "at end of input") {
+		pos += textLen
+	} else {
+		pos += se.Pos
 	}
 	return &SyntaxError{Pos: pos, Code: code, Message: msg, InExpr: true}
 }
@@ -306,7 +366,7 @@ func (p *bodyParser) expectKeyword(kw parser.Keyword) (parser.Token, error) {
 		p.advance()
 		return t, nil
 	}
-	return parser.Token{}, p.errAtCur("expected keyword %q", string(kw))
+	return parser.Token{}, p.unexpected()
 }
 
 func (p *bodyParser) acceptSymbol(sym string) bool {
@@ -318,55 +378,57 @@ func (p *bodyParser) acceptSymbol(sym string) bool {
 	return false
 }
 
-// parseTopBlock parses `[DECLARE decls] BEGIN ... END [;]`.
-// Trailing semicolon after END is optional — upstream's surface
-// accepts it, and PL/pgSQL function bodies frequently include it.
+// parseTopBlock parses the outermost block, whose semicolon is optional.
 func (p *bodyParser) parseTopBlock() (*Block, error) {
-	startPos := p.cur().Pos
-	var decls []*Declaration
-	if p.cur().Kind == parser.TokenKeyword && p.cur().Keyword == parser.KwDeclare {
-		p.advance()
-		var err error
-		decls, err = p.parseDeclSection()
-		if err != nil {
-			return nil, err
-		}
-	}
-	beginTok, err := p.expectKeyword(parser.KwBegin)
-	if err != nil {
-		return nil, p.errAtCur("expected BEGIN at start of PL/pgSQL body")
-	}
-	if len(decls) == 0 {
-		startPos = beginTok.Pos
-	}
-	defer p.enter(decls)()
-	block := &Block{pos: startPos, Declarations: decls}
-	// parseStmtList terminates at END or at "exception" identifier.
-	stmts, excBlock, err := p.parseStmtListWithException(parser.KwEnd)
+	label, err := p.parseLabel()
 	if err != nil {
 		return nil, err
 	}
-	if excBlock != nil {
-		// The statements preceding EXCEPTION are the protected body: wrap them in
-		// the ExceptionBlock's TryBody so a runtime error in any of them is caught
-		// by the WHEN handlers. (Previously they were appended as siblings, leaving
-		// TryBody empty — so an error aborted the list before the handler could
-		// run.) M0118-0009 (intra-grant-inplace perm 10, design 0118-0117).
-		excBlock.TryBody = stmts
-		block.Statements = []Stmt{excBlock}
-	} else {
-		block.Statements = stmts
+	block, err := p.parseBlock(label)
+	if err != nil {
+		return nil, err
+	}
+	p.acceptSymbol(";")
+	if p.cur().Kind != parser.TokenEOF {
+		return nil, p.unexpected()
+	}
+	return block, nil
+}
+
+// parseBlock parses `[DECLARE decls] BEGIN stmts [EXCEPTION ...] END [label]`.
+func (p *bodyParser) parseBlock(label string) (*Block, error) {
+	block := &Block{Label: label}
+	var err error
+	if p.acceptKeyword(parser.KwDeclare) {
+		if block.Declarations, err = p.parseDeclSection(label); err != nil {
+			return nil, err
+		}
+	}
+	begin, err := p.expectKeyword(parser.KwBegin)
+	if err != nil {
+		return nil, err
+	}
+	block.pos = begin.Pos
+	defer p.enter(scope{label: label, vars: block.Declarations})()
+	stmts, handlers, err := p.parseStmtListWithException(parser.KwEnd)
+	if err != nil {
+		return nil, err
+	}
+	block.Statements = stmts
+	if handlers != nil {
+		// The statements before EXCEPTION are those whose errors the handlers catch.
+		// M0118-0009 (intra-grant-inplace perm 10, design 0118-0117).
+		handlers.TryBody = stmts
+		block.Statements = []Stmt{handlers}
 	}
 	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
 		return nil, err
 	}
-	// Optional trailing semicolon after END — both `END` and
-	// `END;` are upstream-legal.
-	p.acceptSymbol(";")
-	if p.cur().Kind != parser.TokenEOF {
-		return nil, p.errAtCur("unexpected tokens after END")
+	end := p.cur()
+	if p.isPLVarNameToken(end) {
+		p.advance()
 	}
-	return block, nil
+	return block, p.checkEndLabel(label, end)
 }
 
 // parseStmtListWithException parses statements until END or EXCEPTION.
@@ -378,7 +440,7 @@ Loop:
 	for {
 		t := p.cur()
 		if t.Kind == parser.TokenEOF {
-			return nil, nil, p.errAtCur("unexpected EOF (expected END)")
+			return nil, nil, p.unexpected()
 		}
 		if t.Kind == parser.TokenKeyword {
 			for _, term := range terminators {
@@ -425,39 +487,14 @@ func (p *bodyParser) parseExceptionBlock() (*ExceptionBlock, error) {
 			break
 		}
 		p.advance() // consume WHEN
-		// Collect condition names until THEN.
-		var conditions []string
-		for {
-			ct := p.cur()
-			if ct.Kind == parser.TokenKeyword && ct.Keyword == parser.KwThen {
-				p.advance()
-				break
-			}
-			if ct.Kind == parser.TokenEOF {
-				break
-			}
-			if (ct.Kind == parser.TokenIdent || ct.Kind == parser.TokenKeyword) &&
-				strings.EqualFold(ct.Value, "sqlstate") && p.peek(1).Kind == parser.TokenStringLit {
-				// WHEN SQLSTATE 'xxxxx' (pl_gram.y proc_condition): five
-				// characters from [0-9A-Z], else "invalid SQLSTATE code".
-				code := p.peek(1).Value
-				if len(code) != 5 || strings.Trim(code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
-					return nil, p.errAtCur("invalid SQLSTATE code")
-				}
-				conditions = append(conditions, SQLStateConditionPrefix+code)
-				p.advance()
-				p.advance()
-				continue
-			}
-			if ct.Kind == parser.TokenIdent || ct.Kind == parser.TokenKeyword {
-				if !strings.EqualFold(ct.Value, "or") {
-					conditions = append(conditions, ct.Value)
-				}
-			}
-			p.advance()
+		conditions, err := p.parseConditions()
+		if err != nil {
+			return nil, err
 		}
 		// Parse handler body until next WHEN or END.
+		leave := p.enter(scope{vars: []*Declaration{{Name: "sqlstate", Constant: true}, {Name: "sqlerrm", Constant: true}}})
 		handlerStmts, _, err := p.parseStmtListWithException(parser.KwEnd, parser.KwWhen)
+		leave()
 		if err != nil {
 			return nil, err
 		}
@@ -475,6 +512,42 @@ func (p *bodyParser) parseExceptionBlock() (*ExceptionBlock, error) {
 	return excBlk, nil
 }
 
+// parseConditions parses `condition [OR ...] THEN`.
+func (p *bodyParser) parseConditions() (conditions []string, err error) {
+	for {
+		t := p.cur()
+		if !p.isPLVarNameToken(t) {
+			return nil, p.unexpected()
+		}
+		p.advance()
+		if strings.EqualFold(t.Value, "sqlstate") {
+			code := p.cur()
+			if code.Kind != parser.TokenStringLit {
+				return nil, p.unexpected()
+			}
+			if len(code.Value) != 5 || strings.Trim(code.Value, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+				return nil, p.yyerror(code, "invalid SQLSTATE code")
+			}
+			p.advance()
+			conditions = append(conditions, SQLStateConditionPrefix+code.Value)
+		} else {
+			if t.Value != "others" && len(errcodes.PLpgSQLConditionCodes(t.Value)) == 0 {
+				return nil, &SyntaxError{Pos: t.Pos, NoPos: true, Code: "42704",
+					Message: fmt.Sprintf("unrecognized exception condition \"%s\"", t.Value)}
+			}
+			conditions = append(conditions, t.Value)
+		}
+		if isWord(p.cur(), "or") {
+			p.advance()
+			continue
+		}
+		if _, err := p.expectKeyword(parser.KwThen); err != nil {
+			return nil, err
+		}
+		return conditions, nil
+	}
+}
+
 // parseStmtList parses zero-or-more statements terminated by one
 // of the provided keywords. Does NOT consume the terminator.
 func (p *bodyParser) parseStmtList(terminators ...parser.Keyword) ([]Stmt, error) {
@@ -483,7 +556,7 @@ Loop:
 	for {
 		t := p.cur()
 		if t.Kind == parser.TokenEOF {
-			return nil, p.errAtCur("unexpected EOF (expected one of %v)", terminators)
+			return nil, p.unexpected()
 		}
 		if t.Kind == parser.TokenKeyword {
 			for _, term := range terminators {
@@ -501,16 +574,95 @@ Loop:
 	return stmts, nil
 }
 
-func (p *bodyParser) parseLoopBody() ([]Stmt, error) {
-	p.loops++
-	defer func() { p.loops-- }()
-	return p.parseStmtList(parser.KwEnd)
+// parseLoopBody parses `stmts END LOOP [label];` of a loop with a label or "" and with
+// variables of its own.
+func (p *bodyParser) parseLoopBody(label string, vars ...*Declaration) ([]Stmt, error) {
+	defer p.enter(scope{label: label, loop: true, vars: vars})()
+	body, err := p.parseStmtList(parser.KwEnd)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
+		return nil, err
+	}
+	if _, err := p.expectKeyword(parser.KwLoop); err != nil {
+		return nil, p.unexpected()
+	}
+	end := p.cur()
+	if p.isPLVarNameToken(end) {
+		p.advance()
+	}
+	if !p.acceptSymbol(";") {
+		return nil, p.unexpected()
+	}
+	return body, p.checkEndLabel(label, end)
+}
+
+// checkEndLabel is check_labels for what follows END.
+func (p *bodyParser) checkEndLabel(label string, end parser.Token) error {
+	msg := ""
+	switch {
+	case !p.isPLVarNameToken(end) || end.Value == label:
+		return nil
+	case label == "":
+		msg = fmt.Sprintf("end label \"%s\" specified for unlabeled block", end.Value)
+	default:
+		msg = fmt.Sprintf("end label \"%s\" differs from block's label \"%s\"", end.Value, label)
+	}
+	return &SyntaxError{Pos: end.Pos, Code: "42601", Message: msg}
+}
+
+// parseLabel reads `<<label>>`, if that is what follows.
+func (p *bodyParser) parseLabel() (string, error) {
+	if t := p.cur(); t.Kind != parser.TokenOperator || t.Value != "<<" {
+		return "", nil
+	}
+	p.advance()
+	if !p.isPLVarNameToken(p.cur()) {
+		return "", p.unexpected()
+	}
+	if t := p.peek(1); t.Kind == parser.TokenSymbol && t.Value == "." {
+		return "", p.unexpected()
+	}
+	label := p.advance().Value
+	if t := p.cur(); t.Kind != parser.TokenOperator || t.Value != ">>" {
+		return "", p.unexpected()
+	}
+	p.advance()
+	return label, nil
+}
+
+// parseLabeled parses a block or a loop with a label.
+func (p *bodyParser) parseLabeled() (Stmt, error) {
+	label, err := p.parseLabel()
+	if err != nil {
+		return nil, err
+	}
+	t := p.cur()
+	if t.Kind == parser.TokenKeyword {
+		switch t.Keyword {
+		case parser.KwLoop:
+			return p.parseLoop(label)
+		case parser.KwWhile:
+			return p.parseWhile(label)
+		case parser.KwFor:
+			return p.parseFor(label)
+		case parser.KwBegin, parser.KwDeclare:
+			return p.parseNestedBlock(label)
+		}
+	}
+	if isWord(t, "foreach") {
+		return p.parseForeach(label)
+	}
+	return nil, p.unexpected()
 }
 
 func (p *bodyParser) parseStmt() (Stmt, error) {
 	t := p.cur()
 	switch {
-	case p.isQuoted(t):
+	case t.Kind == parser.TokenOperator && t.Value == "<<":
+		return p.parseLabeled()
+	case p.isQuoted(t), t.Kind == parser.TokenParam:
 		return p.parseAssign()
 	// A keyword-named variable being assigned (`exists := ...`, and the
 	// PL/pgSQL unreserved keywords: `return := return + 1`). pl_scanner.c
@@ -523,16 +675,20 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		return p.parseAssign()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwReturn:
 		return p.parseReturn()
+	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwCase:
+		return p.parseCase()
+	case isWord(t, "assert") && !p.identStartsAssignment():
+		return p.parseAssert()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwIf:
 		return p.parseIf()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwLoop:
-		return p.parseLoop()
+		return p.parseLoop("")
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwWhile:
-		return p.parseWhile()
+		return p.parseWhile("")
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwFor:
-		return p.parseFor()
+		return p.parseFor("")
 	case t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwBegin || t.Keyword == parser.KwDeclare):
-		return p.parseNestedBlock()
+		return p.parseNestedBlock("")
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwPerform:
 		return p.parsePerform()
 	// `NULL;` — the no-op placeholder statement (e.g. an empty EXCEPTION
@@ -541,7 +697,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		nullTok := p.cur()
 		p.advance() // consume NULL
 		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate NULL statement")
+			return nil, p.unexpected()
 		}
 		return &NullStmt{pos: nullTok.Pos}, nil
 	// COMMIT; / ROLLBACK; — PL/pgSQL transaction control (non-atomic context
@@ -551,13 +707,11 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		rollback := t.Keyword == parser.KwRollback
 		p.advance() // consume COMMIT/ROLLBACK
 		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate transaction-control statement")
+			return nil, p.unexpected()
 		}
 		return &TxControlStmt{pos: tok.Pos, Rollback: rollback}, nil
-	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwExit:
+	case t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwExit || t.Keyword == parser.KwContinue):
 		return p.parseExit()
-	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwContinue:
-		return p.parseContinue()
 	// SQL DML/DDL statements embedded in PL/pgSQL body. M0096-0012.
 	case t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwInsert ||
 		t.Keyword == parser.KwUpdate || t.Keyword == parser.KwDelete ||
@@ -578,7 +732,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		t.Keyword == parser.KwMerge || t.Keyword == parser.KwReset ||
 		t.Keyword == parser.KwShow || t.Keyword == parser.KwPrepare ||
 		t.Keyword == parser.KwDeallocate || t.Keyword == parser.KwValues ||
-		t.Keyword == parser.KwWith || t.Keyword == parser.KwTable ||
+		t.Keyword == parser.KwWith ||
 		t.Keyword == parser.KwCall):
 		return p.parseSQLStmt()
 	// EXECUTE expr [INTO var] [USING expr, ...]. M0100-0005.
@@ -605,7 +759,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 	// GET [CURRENT | STACKED] DIAGNOSTICS … (pl_gram.y stmt_getdiag).
 	// M0146-0081.
 	case isWord(t, "foreach"):
-		return p.parseForeach()
+		return p.parseForeach("")
 	case t.Kind == parser.TokenIdent && strings.EqualFold(t.Value, "get") && !p.identStartsAssignment():
 		return p.parseGetDiag()
 	case t.Kind == parser.TokenIdent:
@@ -623,90 +777,106 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 			return p.parseSQLStmt()
 		}
 		return p.parseAssign()
+	case t.Kind == parser.TokenKeyword && !plReservedKeywords[t.Value] && (!plUnreservedKeywords[t.Value] || t.Value == "do"):
+		return p.parseSQLStmt()
 	}
-	return nil, p.errAtCur("unsupported PL/pgSQL statement")
+	return nil, p.unexpected()
 }
 
-// parseNestedBlock parses a nested `[DECLARE decls] BEGIN [stmts] [EXCEPTION ...] END ;`
-// sub-block statement. Returns a *Block. M0097-0003.
-func (p *bodyParser) parseNestedBlock() (*Block, error) {
-	var decls []*Declaration
-	if p.acceptKeyword(parser.KwDeclare) {
-		var err error
-		if decls, err = p.parseDeclSection(); err != nil {
-			return nil, err
-		}
+// parseNestedBlock parses a block that is a statement. M0097-0003.
+func (p *bodyParser) parseNestedBlock(label string) (*Block, error) {
+	block, err := p.parseBlock(label)
+	if err == nil && !p.acceptSymbol(";") {
+		err = p.unexpected()
 	}
-	beginTok, err := p.expectKeyword(parser.KwBegin)
-	if err != nil {
-		return nil, err
-	}
-	defer p.enter(decls)()
-	stmts, excBlock, err := p.parseStmtListWithException(parser.KwEnd)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-		return nil, p.errAtCur("expected END to close nested BEGIN block")
-	}
-	p.acceptSymbol(";")
-	block := &Block{pos: beginTok.Pos, Declarations: decls, Statements: stmts}
-	if excBlock != nil {
-		// Wrap the preceding statements as the ExceptionBlock's protected body so
-		// their errors are caught by the handlers (see parseTopBlock). M0118-0009.
-		excBlock.TryBody = stmts
-		block.Statements = []Stmt{excBlock}
-	}
-	return block, nil
+	return block, err
 }
 
-// parseLoop parses `LOOP stmts END LOOP ;`.
-func (p *bodyParser) parseLoop() (*LoopStmt, error) {
-	loopTok, err := p.expectKeyword(parser.KwLoop)
-	if err != nil {
-		return nil, err
-	}
-	body, err := p.parseLoopBody()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwLoop); err != nil {
-		return nil, p.errAtCur("expected END LOOP to close LOOP statement")
-	}
-	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate LOOP statement")
-	}
-	return &LoopStmt{pos: loopTok.Pos, Body: body}, nil
+func (p *bodyParser) parseLoop(label string) (*LoopStmt, error) {
+	s := &LoopStmt{pos: p.advance().Pos, Label: label}
+	var err error
+	s.Body, err = p.parseLoopBody(label)
+	return s, err
 }
 
 // parseWhile parses `WHILE cond LOOP stmts END LOOP ;`.
-func (p *bodyParser) parseWhile() (*WhileStmt, error) {
-	whileTok, err := p.expectKeyword(parser.KwWhile)
-	if err != nil {
-		return nil, err
-	}
-	cond, err := p.scanExprToKeyword("WHILE condition", parser.KwLoop)
-	if err != nil {
+func (p *bodyParser) parseWhile(label string) (*WhileStmt, error) {
+	s := &WhileStmt{pos: p.advance().Pos, Label: label}
+	var err error
+	if s.Cond, err = p.scanExprToKeyword(parser.KwLoop); err != nil {
 		return nil, err
 	}
 	p.advance() // LOOP
-	body, err := p.parseLoopBody()
-	if err != nil {
-		return nil, err
+	s.Body, err = p.parseLoopBody(label)
+	return s, err
+}
+
+// parseCase parses stmt_case.
+func (p *bodyParser) parseCase() (*CaseStmt, error) {
+	s := &CaseStmt{pos: p.advance().Pos}
+	when := func(t parser.Token) bool { return t.Kind == parser.TokenKeyword && t.Keyword == parser.KwWhen }
+	then := func(t parser.Token) bool { return t.Kind == parser.TokenKeyword && t.Keyword == parser.KwThen }
+	var err error
+	if !when(p.cur()) {
+		if s.Test, err = p.scanExprTo("WHEN", when); err != nil {
+			return nil, err
+		}
+		p.cases++
+		n := p.cases + len(p.declared)
+		if p.outer != nil {
+			n += p.outer.Params
+		}
+		s.Var = fmt.Sprintf("__Case__Variable_%d__", n) // about the number that PostgreSQL gives
+	}
+	for when(p.cur()) {
+		p.advance()
+		var w CaseWhen
+		before, after := "", ""
+		if s.Test != nil {
+			before, after = "\""+s.Var+"\" IN (", ")"
+		}
+		if w.Cond, err = p.scanExprIn("THEN", before, after, then); err != nil {
+			return nil, err
+		}
+		p.advance() // THEN
+		if w.Then, err = p.parseStmtList(parser.KwWhen, parser.KwElse, parser.KwEnd); err != nil {
+			return nil, err
+		}
+		s.Whens = append(s.Whens, w)
+	}
+	if s.HasElse = p.acceptKeyword(parser.KwElse); s.HasElse {
+		if s.Else, err = p.parseStmtList(parser.KwEnd); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
 		return nil, err
 	}
-	if _, err := p.expectKeyword(parser.KwLoop); err != nil {
-		return nil, p.errAtCur("expected END LOOP to close WHILE statement")
+	if _, err := p.expectKeyword(parser.KwCase); err != nil {
+		return nil, err
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate WHILE statement")
+		return nil, p.unexpected()
 	}
-	return &WhileStmt{pos: whileTok.Pos, Cond: cond, Body: body}, nil
+	return s, nil
+}
+
+// parseAssert parses stmt_assert.
+func (p *bodyParser) parseAssert() (*AssertStmt, error) {
+	s := &AssertStmt{pos: p.advance().Pos}
+	symbol := func(t parser.Token, v string) bool { return t.Kind == parser.TokenSymbol && t.Value == v }
+	var err error
+	s.Cond, err = p.scanExprTo(", or ;", func(t parser.Token) bool { return symbol(t, ",") || symbol(t, ";") })
+	if err != nil {
+		return nil, err
+	}
+	if p.acceptSymbol(",") {
+		if s.Message, err = p.scanExprToSemicolon(); err != nil {
+			return nil, err
+		}
+	}
+	p.advance() // ;
+	return s, nil
 }
 
 // dotDotBeforeLoop reports whether a `..` range separator appears at paren
@@ -732,15 +902,15 @@ func (p *bodyParser) dotDotBeforeLoop() bool {
 
 // parseFor parses FOR loops: integer-range (`FOR var IN low..high`)
 // or query-based (`FOR rec IN SELECT ...`). M0097-0012 extended.
-func (p *bodyParser) parseFor() (Stmt, error) {
+func (p *bodyParser) parseFor(label string) (Stmt, error) {
 	forTok, err := p.expectKeyword(parser.KwFor)
 	if err != nil {
 		return nil, err
 	}
 	varPos := p.cur().Pos
-	targets := p.targetList()
-	if targets == nil {
-		return nil, p.errAtCur("expected loop variable name")
+	vars, positions := p.nameList()
+	if vars == nil {
+		return nil, p.unexpected()
 	}
 	if _, err := p.expectKeyword(parser.KwIn); err != nil {
 		return nil, err
@@ -753,66 +923,54 @@ func (p *bodyParser) parseFor() (Stmt, error) {
 		if isReverse && !execute {
 			return nil, &SyntaxError{Pos: varPos, Code: "42601", Message: "cannot specify REVERSE in query FOR loop"}
 		}
-		if err := p.checkAssignable(varPos, targets...); err != nil {
-			return nil, err
+		loop := &ForSelectStmt{pos: forTok.Pos, Label: label}
+		for i, names := range vars {
+			if d, _ := p.variable(names); d == nil && p.outer != nil && len(vars) == 1 {
+				return nil, &SyntaxError{Pos: varPos, Code: "42601",
+					Message: "loop variable of loop over rows must be a record variable or list of scalar variables"}
+			}
+			t, err := p.targetName(positions[i], names)
+			if err != nil {
+				return nil, err
+			}
+			loop.Targets = append(loop.Targets, t)
 		}
-		loop := &ForSelectStmt{pos: forTok.Pos, Targets: targets}
 		atLoop := func(t parser.Token) bool { return t.Kind == parser.TokenKeyword && t.Keyword == parser.KwLoop }
 		if execute {
 			loop.Execute = &ExecuteStmt{pos: p.advance().Pos}
 			using := func(t parser.Token) bool { return t.Kind == parser.TokenKeyword && t.Keyword == parser.KwUsing }
-			if loop.Execute.Query, err = p.scanExprTo("EXECUTE query", func(t parser.Token) bool { return atLoop(t) || using(t) }); err != nil {
+			if loop.Execute.Query, err = p.scanExprTo("LOOP or USING", func(t parser.Token) bool { return atLoop(t) || using(t) }); err != nil {
 				return nil, err
 			}
 			if using(p.cur()) {
-				if loop.Execute.Using, err = p.usingArgs(atLoop); err != nil {
+				if loop.Execute.Using, err = p.usingArgs(", or LOOP", atLoop); err != nil {
 					return nil, err
 				}
 			}
 		} else {
-			start, depth := p.cur().Pos, 0
-			for ; p.cur().Kind != parser.TokenEOF; p.advance() {
-				t := p.cur()
-				if t.Kind == parser.TokenSymbol && t.Value == "(" {
-					depth++
-				} else if t.Kind == parser.TokenSymbol && t.Value == ")" {
-					depth--
-				} else if depth == 0 && atLoop(t) {
-					break
-				}
+			if _, loop.SQL, err = p.scanSQL("LOOP", true, atLoop); err != nil {
+				return nil, err
 			}
-			loop.SQL = strings.TrimSpace(p.src[start:p.cur().Pos])
 		}
 		if _, err := p.expectKeyword(parser.KwLoop); err != nil {
 			return nil, err
 		}
-		if loop.Body, err = p.parseLoopBody(); err != nil {
-			return nil, err
-		}
-		if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-			return nil, err
-		}
-		if _, err := p.expectKeyword(parser.KwLoop); err != nil {
-			return nil, p.errAtCur("expected END LOOP to close FOR statement")
-		}
-		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate FOR statement")
-		}
-		return loop, nil
+		loop.Body, err = p.parseLoopBody(label)
+		return loop, err
 	}
-	if len(targets) > 1 {
+	if len(vars) > 1 {
 		return nil, &SyntaxError{Pos: varPos, Code: "42601", Message: "integer FOR loop must have only one target variable"}
 	}
 
 	// Integer-range FOR: FOR var IN [REVERSE] lower..upper [BY step] LOOP.
-	lower, err := p.scanExprTo("lower bound", func(t parser.Token) bool {
+	lower, err := p.scanExprTo("LOOP", func(t parser.Token) bool {
 		return t.Kind == parser.TokenOperator && t.Value == ".."
 	})
 	if err != nil {
 		return nil, err
 	}
 	p.advance() // ..
-	upper, err := p.scanExprTo("upper bound", func(t parser.Token) bool {
+	upper, err := p.scanExprTo("LOOP", func(t parser.Token) bool {
 		return t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwLoop || t.Keyword == parser.KwBy)
 	})
 	if err != nil {
@@ -820,30 +978,21 @@ func (p *bodyParser) parseFor() (Stmt, error) {
 	}
 	var step parser.Expr
 	if p.acceptKeyword(parser.KwBy) {
-		step, err = p.scanExprToKeyword("BY step", parser.KwLoop)
+		step, err = p.scanExprToKeyword(parser.KwLoop)
 		if err != nil {
 			return nil, err
 		}
 	}
 	p.advance() // LOOP
 	// The loop has a variable of its own.
-	defer p.enter([]*Declaration{{Name: targets[0], Type: parser.ColumnType{Name: "int4"}}})()
-	body, err := p.parseLoopBody()
+	body, err := p.parseLoopBody(label, &Declaration{Name: vars[0][0], Type: parser.ColumnType{Name: "int4"}})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwLoop); err != nil {
-		return nil, p.errAtCur("expected END LOOP to close FOR statement")
-	}
-	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate FOR statement")
-	}
 	return &ForStmt{
 		pos:     forTok.Pos,
-		Var:     targets[0],
+		Label:   label,
+		Var:     vars[0][0],
 		Reverse: isReverse,
 		Lower:   lower,
 		Upper:   upper,
@@ -864,24 +1013,15 @@ func (p *bodyParser) parsePerform() (*PerformStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	srcStart := p.cur().Pos
-	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
-		return nil, p.errAt(srcStart, "PERFORM expression requires a non-empty expression")
-	}
-	for p.cur().Kind != parser.TokenEOF {
-		if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
-			break
-		}
+	if isSemicolon(p.cur()) {
 		p.advance()
+		return &PerformStmt{pos: perfTok.Pos}, nil // SELECT without columns
 	}
-	if p.cur().Kind != parser.TokenSymbol || p.cur().Value != ";" {
-		return nil, p.errAtCur("expected ';' to terminate PERFORM statement")
+	_, raw, err := p.scanSQL(";", false, isSemicolon)
+	if err != nil {
+		return nil, err
 	}
-	raw := strings.TrimSpace(p.src[srcStart:p.cur().Pos])
-	p.advance() // consume ';'
-	if raw == "" {
-		return nil, p.errAt(srcStart, "PERFORM expression requires a non-empty expression")
-	}
+	p.advance() // ;
 	stmt := &PerformStmt{pos: perfTok.Pos, Query: raw}
 	// Scalar fast path: keep the parsed expression when the source is a plain
 	// expression. A query form (FROM/WHERE/…) fails ParseExpr and is executed
@@ -926,17 +1066,21 @@ func (p *bodyParser) parseGetDiag() (*GetDiagStmt, error) {
 		}
 	}
 	if t := p.cur(); !strings.EqualFold(t.Value, "diagnostics") {
-		return nil, p.errAtCur("syntax error at or near %q", t.Value)
+		return nil, p.unexpected()
 	}
 	p.advance() // consume DIAGNOSTICS
 	for {
 		target := p.cur()
-		if target.Kind != parser.TokenIdent && target.Kind != parser.TokenKeyword {
-			return nil, p.errAtCur("syntax error at or near %q", target.Value)
+		names := p.dottedName()
+		if names == nil {
+			return nil, p.unexpected()
 		}
-		p.advance()
+		to, err := p.targetName(target.Pos, names)
+		if err != nil {
+			return nil, err
+		}
 		if op := p.cur(); !assigns(op) || op.Value == "[" {
-			return nil, p.errAtCur("syntax error at or near %q", op.Value)
+			return nil, p.unexpected()
 		}
 		p.advance()
 		itemTok := p.cur()
@@ -944,75 +1088,69 @@ func (p *bodyParser) parseGetDiag() (*GetDiagStmt, error) {
 		stackedOnly, known := getDiagItems[item]
 		if item != "PG_CONTEXT" {
 			if !known || (itemTok.Kind != parser.TokenIdent && itemTok.Kind != parser.TokenKeyword) {
-				return nil, p.errAtCur("unrecognized GET DIAGNOSTICS item")
+				return nil, p.yyerror(itemTok, "unrecognized GET DIAGNOSTICS item")
 			}
 			if stackedOnly && !stmt.Stacked {
-				return nil, p.errAt(getTok.Pos, "diagnostics item %s is not allowed in GET CURRENT DIAGNOSTICS", item)
+				return nil, &SyntaxError{Pos: getTok.Pos, Code: "42601", Message: fmt.Sprintf("diagnostics item %s is not allowed in GET CURRENT DIAGNOSTICS", item)}
 			}
 			if !stackedOnly && stmt.Stacked {
-				return nil, p.errAt(getTok.Pos, "diagnostics item %s is not allowed in GET STACKED DIAGNOSTICS", item)
+				return nil, &SyntaxError{Pos: getTok.Pos, Code: "42601", Message: fmt.Sprintf("diagnostics item %s is not allowed in GET STACKED DIAGNOSTICS", item)}
 			}
 		}
 		p.advance()
-		if err := p.checkAssignable(target.Pos, target.Value); err != nil {
-			return nil, err
-		}
-		stmt.Items = append(stmt.Items, GetDiagItem{Target: target.Value, Item: item})
+		stmt.Items = append(stmt.Items, GetDiagItem{Target: to, Item: item})
 		if p.acceptSymbol(",") {
 			continue
 		}
 		break
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("syntax error at or near %q", p.cur().Value)
+		return nil, p.unexpected()
 	}
 	return stmt, nil
 }
 
-// parseExit parses `EXIT [ WHEN cond ] ;`.
-func (p *bodyParser) parseExit() (*ExitStmt, error) {
-	exitTok, err := p.expectKeyword(parser.KwExit)
-	if err != nil {
-		return nil, err
+// parseExit parses `EXIT|CONTINUE [label] [WHEN cond];`.
+func (p *bodyParser) parseExit() (Stmt, error) {
+	tok := p.advance()
+	isExit := tok.Keyword == parser.KwExit
+	labelTok, label := p.cur(), ""
+	if p.isPLVarNameToken(labelTok) {
+		label = p.advance().Value
 	}
-	e := &ExitStmt{pos: exitTok.Pos}
+	var cond parser.Expr
 	if p.acceptKeyword(parser.KwWhen) {
-		cond, err := p.scanExprToSemicolon("EXIT WHEN condition")
-		if err != nil {
+		var err error
+		if cond, err = p.scanExprToSemicolon(); err != nil {
 			return nil, err
 		}
-		e.Cond = cond
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate EXIT statement")
+		return nil, p.unexpected()
 	}
-	if p.loops == 0 {
-		return nil, &SyntaxError{Pos: e.pos, Code: "42601", Message: "EXIT cannot be used outside a loop, unless it has a label"}
-	}
-	return e, nil
-}
-
-// parseContinue parses `CONTINUE [ WHEN cond ] ;`.
-func (p *bodyParser) parseContinue() (*ContinueStmt, error) {
-	contTok, err := p.expectKeyword(parser.KwContinue)
-	if err != nil {
-		return nil, err
-	}
-	c := &ContinueStmt{pos: contTok.Pos}
-	if p.acceptKeyword(parser.KwWhen) {
-		cond, err := p.scanExprToSemicolon("CONTINUE WHEN condition")
-		if err != nil {
-			return nil, err
+	msg, pos := "", labelTok.Pos
+	if label != "" {
+		msg = fmt.Sprintf("there is no label \"%s\" attached to any block or loop enclosing this statement", label)
+		for _, s := range slices.Backward(p.scopes) {
+			if s.label == label {
+				if msg = ""; !s.loop && !isExit {
+					msg = fmt.Sprintf("block label \"%s\" cannot be used in CONTINUE", label)
+				}
+				break
+			}
 		}
-		c.Cond = cond
+	} else if !slices.ContainsFunc(p.scopes, func(s scope) bool { return s.loop }) {
+		if pos, msg = tok.Pos, "CONTINUE cannot be used outside a loop"; isExit {
+			msg = "EXIT cannot be used outside a loop, unless it has a label"
+		}
 	}
-	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate CONTINUE statement")
+	if msg != "" {
+		return nil, &SyntaxError{Pos: pos, Code: "42601", Message: msg}
 	}
-	if p.loops == 0 {
-		return nil, &SyntaxError{Pos: c.pos, Code: "42601", Message: "CONTINUE cannot be used outside a loop"}
+	if isExit {
+		return &ExitStmt{pos: tok.Pos, Label: label, Cond: cond}, nil
 	}
-	return c, nil
+	return &ContinueStmt{pos: tok.Pos, Label: label, Cond: cond}, nil
 }
 
 // parseIf parses `IF cond THEN stmts [ ELSIF cond THEN stmts ]* [ ELSE stmts ] END IF ;`.
@@ -1021,7 +1159,7 @@ func (p *bodyParser) parseIf() (*IfStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	cond, err := p.scanExprToKeyword("IF condition", parser.KwThen)
+	cond, err := p.scanExprToKeyword(parser.KwThen)
 	if err != nil {
 		return nil, err
 	}
@@ -1037,7 +1175,7 @@ func (p *bodyParser) parseIf() (*IfStmt, error) {
 			break
 		}
 		elsifPos := p.advance().Pos
-		elsifCond, err := p.scanExprToKeyword("ELSIF condition", parser.KwThen)
+		elsifCond, err := p.scanExprToKeyword(parser.KwThen)
 		if err != nil {
 			return nil, err
 		}
@@ -1056,62 +1194,101 @@ func (p *bodyParser) parseIf() (*IfStmt, error) {
 		ifStmt.Else = elseStmts
 	}
 	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-		return nil, p.errAtCur("expected END IF to close IF statement")
+		return nil, p.unexpected()
 	}
 	if _, err := p.expectKeyword(parser.KwIf); err != nil {
-		return nil, p.errAtCur("expected END IF (missing IF keyword)")
+		return nil, p.unexpected()
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate IF statement")
+		return nil, p.unexpected()
 	}
 	return ifStmt, nil
 }
 
-// scanExprToKeyword scans tokens up to (but not including) the
-// provided terminator keyword, slices the original source, and
-// feeds it through `parser.ParseExpr`.
-func (p *bodyParser) scanExprToKeyword(ctx string, term parser.Keyword) (parser.Expr, error) {
-	return p.scanExprTo(ctx, func(t parser.Token) bool {
+// scanExprToKeyword reads an expression that ends before the keyword term.
+func (p *bodyParser) scanExprToKeyword(term parser.Keyword) (parser.Expr, error) {
+	return p.scanExprTo(strings.ToUpper(string(term)), func(t parser.Token) bool {
 		return t.Kind == parser.TokenKeyword && t.Keyword == term
 	})
 }
 
-// scanExprTo scans tokens until the predicate matches, slices the
-// original source, and feeds it through `parser.ParseExpr`.
-func (p *bodyParser) scanExprTo(ctx string, stop func(parser.Token) bool) (parser.Expr, error) {
-	exprStart := p.cur().Pos
+// scanExprToSemicolon reads an expression that ends before a semicolon.
+func (p *bodyParser) scanExprToSemicolon() (parser.Expr, error) {
+	return p.scanExprTo(";", isSemicolon)
+}
+
+func isSemicolon(t parser.Token) bool { return t.Kind == parser.TokenSymbol && t.Value == ";" }
+
+// scanExprTo reads an expression up to a token for which stop is true. expected describes
+// these for an error.
+func (p *bodyParser) scanExprTo(expected string, stop func(parser.Token) bool) (parser.Expr, error) {
+	return p.scanExprIn(expected, "", "", stop)
+}
+
+// scanExprIn is scanExprTo for an expression that is before, the text and after.
+func (p *bodyParser) scanExprIn(expected, before, after string, stop func(parser.Token) bool) (parser.Expr, error) {
+	start, text, err := p.scanSQL(expected, true, stop)
+	if err != nil {
+		return nil, err
+	}
+	text = before + text + after
+	expr, moved, err := parsePLExpr(text)
+	if err != nil {
+		return nil, p.exprError(start-len(before), len(text)-len(after), err)
+	}
+	if p.sources == nil {
+		p.sources = map[parser.Expr]Source{}
+	}
+	p.sources[expr] = Source{Text: text, Offset: -moved, Query: moved > 0}
+	return expr, nil
+}
+
+// scanSQL is read_sql_construct: the text of an expression or a statement, where it starts,
+// and the errors for one that is not there or does not end.
+func (p *bodyParser) scanSQL(expected string, isExpr bool, stop func(parser.Token) bool) (start int, text string, err error) {
+	start = p.cur().Pos
 	depth := 0
-	for t := p.cur(); t.Kind != parser.TokenEOF; t = p.cur() {
-		if depth <= 0 && stop(t) {
-			break
+	for ; depth != 0 || !stop(p.cur()); p.advance() {
+		t := p.cur()
+		if t.Kind == parser.TokenEOF || isSemicolon(t) {
+			if depth != 0 {
+				return 0, "", p.yyerror(t, "mismatched parentheses")
+			}
+			if t.Kind == parser.TokenEOF && strings.Count(expected, " or ") < 2 { // it ends the text and is then no token that can follow
+				msg := "syntax error"
+				if strings.TrimSpace(p.src[start:]) == "" {
+					if msg = "missing SQL statement"; isExpr {
+						msg = "missing expression"
+					}
+				}
+				return 0, "", p.yyerror(t, msg)
+			}
+			kind := "statement"
+			if isExpr {
+				kind = "expression"
+			}
+			return 0, "", &SyntaxError{Pos: t.Pos, Code: "42601", Message: fmt.Sprintf("missing \"%s\" at end of SQL %s", expected, kind)}
 		}
 		if t.Kind == parser.TokenSymbol || t.Kind == parser.TokenOperator {
 			switch t.Value {
 			case "(", "[":
 				depth++
 			case ")", "]":
-				depth--
+				if depth--; depth < 0 {
+					return 0, "", p.yyerror(t, "mismatched parentheses")
+				}
 			}
 		}
-		p.advance()
 	}
-	exprEnd := p.cur().Pos
-	if !stop(p.cur()) {
-		return nil, p.errAtCur("unexpected end of %s", ctx)
+	if p.cur().Pos > start {
+		text = p.src[start:p.end(p.tokens[p.idx-1])]
+	} else {
+		if isExpr {
+			return 0, "", p.yyerror(p.cur(), "missing expression")
+		}
+		return 0, "", p.yyerror(p.cur(), "missing SQL statement")
 	}
-	exprSrc := strings.TrimSpace(p.src[exprStart:exprEnd])
-	if exprSrc == "" {
-		return nil, p.errAt(exprStart, "%s requires a non-empty expression", ctx)
-	}
-	expr, moved, err := parsePLExpr(exprSrc)
-	if err != nil {
-		return nil, p.exprError(exprStart, ctx, err)
-	}
-	if p.sources == nil {
-		p.sources = map[parser.Expr]Source{}
-	}
-	p.sources[expr] = Source{Text: exprSrc, Offset: -moved, Query: moved > 0}
-	return expr, nil
+	return start, text, nil
 }
 
 // parseDeclSection parses one-or-more declarations terminated by
@@ -1119,24 +1296,33 @@ func (p *bodyParser) scanExprTo(ctx string, stop func(parser.Token) bool) (parse
 // BEGIN END` form) are upstream-legal but useless; we accept them
 // since the alternative is a special-case lookahead the future
 // label-prefix parser would have to undo anyway.
-func (p *bodyParser) parseDeclSection() ([]*Declaration, error) {
+func (p *bodyParser) parseDeclSection(label string) ([]*Declaration, error) {
+	defer p.enter(scope{label: label})()
+	own := &p.scopes[len(p.scopes)-1]
 	var decls []*Declaration
 	for {
 		if p.cur().Kind == parser.TokenKeyword && p.cur().Keyword == parser.KwBegin {
 			return decls, nil
 		}
-		if p.cur().Kind == parser.TokenEOF {
-			return nil, p.errAtCur("expected BEGIN after DECLARE section")
+		if p.acceptKeyword(parser.KwDeclare) {
+			continue // allowed and useless
+		}
+		at := p.cur()
+		if label, err := p.parseLabel(); err != nil {
+			return nil, err
+		} else if label != "" {
+			return nil, &SyntaxError{Pos: at.Pos, Code: "42601", Message: "block label must be placed before DECLARE, not after"}
 		}
 		name := p.cur()
 		if slices.ContainsFunc(decls, func(d *Declaration) bool { return d.Name == name.Value }) {
 			return nil, p.yyerror(name, "duplicate declaration")
 		}
-		d, err := p.parseDeclaration(decls)
+		d, err := p.parseDeclaration()
 		if err != nil {
 			return nil, err
 		}
 		decls = append(decls, d)
+		own.vars = decls
 	}
 }
 
@@ -1171,14 +1357,16 @@ func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
 
 // parseDeclaration parses
 // `varname [CONSTANT] type [NOT NULL] [{DEFAULT | := | =} expr];`.
-// before are the declarations before it in the same section.
-func (p *bodyParser) parseDeclaration(before []*Declaration) (*Declaration, error) {
+func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	if !p.isPLVarNameToken(p.cur()) {
-		return nil, p.errAtCur("expected variable name in DECLARE section")
+		return nil, p.unexpected()
 	}
 	nameTok := p.advance()
 	d := &Declaration{pos: nameTok.Pos, Name: nameTok.Value}
 	p.latest = d.pos
+	if isWord(p.cur(), "alias") && !p.isQuoted(p.cur()) && p.peek(1).Kind == parser.TokenKeyword && p.peek(1).Keyword == parser.KwFor {
+		return d, p.parseAlias(d)
+	}
 	if isWord(p.cur(), "constant") && !p.isQuoted(p.cur()) {
 		p.advance()
 		d.Constant = true
@@ -1187,8 +1375,15 @@ func (p *bodyParser) parseDeclaration(before []*Declaration) (*Declaration, erro
 	var err error
 	if d.TypeOf, d.IsRow = p.typeOf(); d.TypeOf != nil {
 		isArray := p.arrayDecoration()
-		if v := p.variable(before, d.TypeOf); v != nil && !d.IsRow {
-			d.Type, d.TypeOf, d.IsRow = v.Type, v.TypeOf, v.IsRow
+		if v, used := p.variable(d.TypeOf); used == len(d.TypeOf) && !d.IsRow {
+			switch {
+			case v.outer:
+				d.TypeOf = []string{v.Name}
+			case v.AliasFor != nil:
+				d.TypeOf = v.AliasFor
+			default:
+				d.Type, d.TypeOf, d.IsRow = v.Type, v.TypeOf, v.IsRow
+			}
 		}
 		d.Type.IsArray = d.Type.IsArray || isArray
 	} else if d.Type, err = p.parseTypeRef(); err != nil {
@@ -1206,12 +1401,12 @@ func (p *bodyParser) parseDeclaration(before []*Declaration) (*Declaration, erro
 	if t := p.cur(); t.Kind == parser.TokenKeyword && t.Keyword == parser.KwDefault ||
 		t.Kind == parser.TokenOperator && (t.Value == ":=" || t.Value == "=") {
 		p.advance()
-		if d.Default, err = p.scanExprToSemicolon("declaration initializer"); err != nil {
+		if d.Default, err = p.scanExprToSemicolon(); err != nil {
 			return nil, err
 		}
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate declaration")
+		return nil, p.unexpected()
 	}
 	if d.NotNull && d.Default == nil {
 		return nil, &SyntaxError{Pos: notNullPos, Code: "22004",
@@ -1220,19 +1415,66 @@ func (p *bodyParser) parseDeclaration(before []*Declaration) (*Declaration, erro
 	return d, nil
 }
 
+// parseAlias parses the rest of `name ALIAS FOR variable;`.
+func (p *bodyParser) parseAlias(d *Declaration) error {
+	p.advance()
+	p.advance()
+	pos := p.cur().Pos
+	d.typePos = pos
+	if t := p.cur(); t.Kind == parser.TokenParam {
+		d.AliasFor = []string{"$" + strings.TrimPrefix(t.Value, "$")}
+		p.advance()
+	} else {
+		for p.isPLVarNameToken(p.cur()) || len(d.AliasFor) > 0 && isLabel(p.cur()) {
+			d.AliasFor = append(d.AliasFor, p.advance().Value)
+			if len(d.AliasFor) == 3 || !p.acceptSymbol(".") {
+				break
+			}
+		}
+		if d.AliasFor == nil {
+			return p.unexpected()
+		}
+	}
+	if !p.acceptSymbol(";") {
+		return p.unexpected()
+	}
+	v, _ := p.variable(d.AliasFor)
+	if v == nil && p.outer != nil {
+		return &SyntaxError{Pos: pos, Code: "42704", Message: fmt.Sprintf("variable \"%s\" does not exist", strings.Join(d.AliasFor, "."))}
+	}
+	d.alias = v
+	p.declared = append(p.declared, d)
+	return nil
+}
+
+// Alias is the variable declared in the body that AliasFor means, else nil.
+func (d *Declaration) Alias() *Declaration { return d.alias }
+
 // parseAssign parses `target := value;` or `target = value;`.
 // Also handles `ident.field = expr;` — for `NEW.field` this is a real
 // assignment to the trigger's new-row column (BEFORE triggers in PG can
 // rewrite NEW.*); for `OLD.field` it is a no-op (OLD is immutable).
 // M0096-0012; NEW-write path added M0100-0005p.
 func (p *bodyParser) parseAssign() (Stmt, error) {
-	nameTok := p.advance()
+	nameTok := p.cur()
+	begin := p.idx
+	names := p.dottedName()
+	name, err := p.targetName(nameTok.Pos, names)
+	if err != nil {
+		return nil, err
+	}
+	if _, used := p.variable(names); used == 2 {
+		p.idx = begin + 3
+		name = LabeledName(names[0], names[1])
+	} else {
+		p.idx, name = begin+1, names[0]
+	}
 	// Handle dotted target: `ident.field ...`.
 	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." {
-		return p.parseDottedExprStmt(nameTok)
+		return p.parseDottedExprStmt(nameTok, name)
 	}
 	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "[" {
-		return p.parsePartAssign(nameTok, p.cur().Pos)
+		return p.parsePartAssign(nameTok, name, p.cur().Pos)
 	}
 	isAssign := false
 	if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
@@ -1242,18 +1484,18 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 		isAssign = true
 	}
 	if !isAssign {
-		return nil, p.errAtCur("expected ':=' or '=' after %q", nameTok.Value)
+		return nil, p.unexpected()
 	}
 	p.advance() // := or =
-	expr, err := p.scanExprToSemicolon("assignment value")
+	expr, err := p.scanExprToSemicolon()
 	if err != nil {
 		return nil, err
 	}
 	p.assigned(nameTok.Pos, expr)
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate assignment")
+		return nil, p.unexpected()
 	}
-	return &AssignStmt{pos: nameTok.Pos, Target: nameTok.Value, Value: expr}, p.checkAssignable(nameTok.Pos, nameTok.Value)
+	return &AssignStmt{pos: nameTok.Pos, Target: name, Value: expr}, nil
 }
 
 // parseDottedExprStmt parses `ident.field [= expr] ;`.
@@ -1262,20 +1504,16 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 // (BEFORE triggers in PG can rewrite NEW.*). For `OLD.field = ...` and
 // any other prefix it is a no-op (OLD is immutable; record types are not
 // supported in v0). M0096-0012; NEW-write path added M0100-0005p.
-func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
+func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token, prefix string) (Stmt, error) {
 	pos, dot := nameTok.Pos, p.cur().Pos
-	prefix := nameTok.Value
 	// Consume the '.' then the field identifier.
 	p.advance() // '.'
 	if !isLabel(p.cur()) {
-		return nil, p.syntaxErrorAt(p.cur())
+		return nil, p.unexpected()
 	}
 	field := p.advance().Value
-	if err := p.checkAssignable(pos, prefix); err != nil {
-		return nil, err
-	}
 	if v := p.cur().Value; p.cur().Kind == parser.TokenSymbol && (v == "[" || v == ".") {
-		return p.parsePartAssign(nameTok, dot)
+		return p.parsePartAssign(nameTok, prefix, dot)
 	}
 	// `NEW.<field> := <expr>` / `OLD.<field> := <expr>` (or `=` form) —
 	// capture the RHS expression so the assignment actually fires at
@@ -1290,13 +1528,13 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 	}
 	if isAssign && (prefix == "new" || prefix == "old") {
 		p.advance() // := or =
-		expr, err := p.scanExprToSemicolon("assignment value")
+		expr, err := p.scanExprToSemicolon()
 		if err != nil {
 			return nil, err
 		}
 		p.assigned(pos, expr)
 		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate assignment")
+			return nil, p.unexpected()
 		}
 		return &AssignStmt{pos: pos, Target: "_" + prefix + "_" + field, Value: expr}, nil
 	}
@@ -1305,27 +1543,27 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
 	// can distinguish it from a plain variable assignment. M0097-composite.
 	if isAssign && prefix != "new" && prefix != "old" {
 		p.advance() // consume ':=' or '='
-		expr, err := p.scanExprToSemicolon("assignment value")
+		expr, err := p.scanExprToSemicolon()
 		if err != nil {
 			return nil, err
 		}
 		p.assigned(pos, expr)
 		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate assignment")
+			return nil, p.unexpected()
 		}
 		return &AssignStmt{pos: pos, Target: prefix + "\x00" + field, Value: expr}, nil
 	}
-	return nil, p.syntaxErrorAt(nameTok)
+	return nil, p.unexpected()
 }
 
 // parsePartAssign parses the rest of `x[1].f := value;`, in which the path to the part
 // starts at the offset from.
-func (p *bodyParser) parsePartAssign(nameTok parser.Token, from int) (Stmt, error) {
+func (p *bodyParser) parsePartAssign(nameTok parser.Token, target string, from int) (Stmt, error) {
 	depth, end := 0, from
 	for ; ; p.advance() {
 		t := p.cur()
 		if t.Kind == parser.TokenEOF || t.Kind == parser.TokenSymbol && t.Value == ";" {
-			return nil, p.errAtCur("expected ':=' or '=' in assignment")
+			return nil, p.unexpected()
 		}
 		switch t.Value {
 		case "[", "(":
@@ -1358,18 +1596,14 @@ func (p *bodyParser) parsePartAssign(nameTok parser.Token, from int) (Stmt, erro
 		}
 	}()
 	p.advance() // := or =
-	value, err := p.scanExprToSemicolon("assignment value")
+	value, err := p.scanExprToSemicolon()
 	if err != nil {
 		return nil, err
 	}
 	p.assigned(nameTok.Pos, value)
 	end = p.cur().Pos
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate assignment")
-	}
-	target := nameTok.Value
-	if err := p.checkAssignable(nameTok.Pos, target); err != nil {
-		return nil, err
+		return nil, p.unexpected()
 	}
 	if (target == "new" || target == "old") && path[0].Field != "" {
 		target, path = "_"+target+"_"+path[0].Field, path[1:]
@@ -1452,7 +1686,7 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 		prev = t
 		p.advance()
 	}
-	return nil, p.errAtCur("unterminated embedded SQL statement")
+	return nil, p.yyerror(p.cur(), "unexpected end of function definition")
 }
 
 // parseExecute parses stmt_dynexecute: INTO and USING come in either order.
@@ -1463,7 +1697,7 @@ func (p *bodyParser) parseExecute() (*ExecuteStmt, error) {
 			t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwInto || t.Keyword == parser.KwUsing)
 	}
 	var err error
-	if stmt.Query, err = p.scanExprTo("EXECUTE query", ends); err != nil {
+	if stmt.Query, err = p.scanExprTo("INTO or USING or ;", ends); err != nil {
 		return nil, err
 	}
 	for {
@@ -1474,27 +1708,27 @@ func (p *bodyParser) parseExecute() (*ExecuteStmt, error) {
 				return nil, err
 			}
 			if stmt.Into == nil {
-				return nil, p.errAtCur("expected variable name after INTO")
+				return nil, p.unexpected()
 			}
 		case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwUsing && stmt.Using == nil:
-			if stmt.Using, err = p.usingArgs(ends); err != nil {
+			if stmt.Using, err = p.usingArgs(", or ; or INTO", ends); err != nil {
 				return nil, err
 			}
 		case t.Kind == parser.TokenSymbol && t.Value == ";":
 			p.advance()
 			return stmt, nil
 		default:
-			return nil, p.syntaxErrorAt(t)
+			return nil, p.unexpected()
 		}
 	}
 }
 
 // usingArgs reads `USING expr, ...` up to a token that ends.
-func (p *bodyParser) usingArgs(ends func(parser.Token) bool) (args []parser.Expr, err error) {
+func (p *bodyParser) usingArgs(expected string, ends func(parser.Token) bool) (args []parser.Expr, err error) {
 	comma := func(t parser.Token) bool { return t.Kind == parser.TokenSymbol && t.Value == "," }
 	for {
 		p.advance() // USING or the comma
-		arg, err := p.scanExprTo("USING argument", func(t parser.Token) bool { return comma(t) || ends(t) })
+		arg, err := p.scanExprTo(expected, func(t parser.Token) bool { return comma(t) || ends(t) })
 		if err != nil {
 			return nil, err
 		}
@@ -1539,7 +1773,7 @@ func (p *bodyParser) parseRaise() (*RaiseStmt, error) {
 		}
 		for isSym(p.cur(), ",") {
 			p.advance()
-			param, err := p.scanExprTo("RAISE parameter", func(t parser.Token) bool {
+			param, err := p.scanExprTo(", or ; or USING", func(t parser.Token) bool {
 				return isSym(t, ",") || isSym(t, ";") || isUsing(t)
 			})
 			if err != nil {
@@ -1587,7 +1821,7 @@ func (p *bodyParser) parseRaise() (*RaiseStmt, error) {
 			}
 			p.advance()
 			var err error
-			opt.Expr, err = p.scanExprTo("RAISE option", func(t parser.Token) bool { return isSym(t, ",") || isSym(t, ";") })
+			opt.Expr, err = p.scanExprTo(", or ;", func(t parser.Token) bool { return isSym(t, ",") || isSym(t, ";") })
 			if err != nil {
 				return nil, err
 			}
@@ -1635,23 +1869,6 @@ func (p *bodyParser) typeOf() (names []string, row bool) {
 	return names, row
 }
 
-// variable is the declaration of a variable around the current token or in decls, nil if
-// name is none.
-func (p *bodyParser) variable(decls []*Declaration, name []string) *Declaration {
-	if len(name) != 1 {
-		return nil
-	}
-	if i := slices.IndexFunc(decls, func(d *Declaration) bool { return d.Name == name[0] }); i >= 0 {
-		return decls[i]
-	}
-	for _, scope := range slices.Backward(p.scopes) {
-		if d := scope[name[0]]; d != nil {
-			return d
-		}
-	}
-	return nil
-}
-
 // arrayDecoration reads `[ARRAY] [[n]]...`.
 func (p *bodyParser) arrayDecoration() (isArray bool) {
 	symbol := func(v string) bool { return p.cur().Kind == parser.TokenSymbol && p.cur().Value == v }
@@ -1669,76 +1886,57 @@ func (p *bodyParser) arrayDecoration() (isArray bool) {
 	return isArray
 }
 
-// parseTypeRef captures a SQL type spec — `name` or `schema.name`,
-// optionally followed by `(N [, N ...])`. We re-use the SQL
-// parser's type machinery by serialising the matched tokens into
-// a string and feeding them through `parser.Parse("CREATE TABLE
-// _ (_ <type>)")` — keeping a single source of truth for type
-// parsing without exposing `parseColumnType` publicly.
+// parseTypeRef is the last part of read_datatype: it takes what stands before something that
+// can follow a type in a declaration and lets the SQL parser read it as a column's type.
 func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
-	if p.cur().Kind != parser.TokenIdent {
-		return parser.ColumnType{}, p.errAtCur("expected type name in declaration")
-	}
-	startPos := p.cur().Pos
-	endPos := startPos
-	consume := func() {
-		t := p.advance()
-		if endPos = t.Pos + len(t.Value); p.isQuoted(t) {
-			endPos = t.Pos + len(strings.TrimRight(p.src[t.Pos:min(p.cur().Pos, len(p.src))], " \t\r\n"))
-		}
-	}
-	consume() // first ident
-	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." {
-		consume()
-		if p.cur().Kind != parser.TokenIdent {
-			return parser.ColumnType{}, p.errAtCur("expected type name after '.'")
-		}
-		consume()
-	}
-	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "(" {
-		// Walk to the matching ')' — type arg lists never nest in
-		// Stage A. Capture verbatim source so the SQL type parser
-		// reads the same bytes.
-		depth := 1
-		consume() // '('
-		for depth > 0 {
-			t := p.cur()
-			if t.Kind == parser.TokenEOF {
-				return parser.ColumnType{}, p.errAtCur("unterminated '(' in type spec")
+	fail := func(err error) (parser.ColumnType, error) { return parser.ColumnType{}, err }
+	first := p.cur()
+	for depth := 0; !isSemicolon(p.cur()); p.advance() {
+		t := p.cur()
+		if t.Kind == parser.TokenEOF {
+			if depth != 0 {
+				return fail(p.yyerror(t, "mismatched parentheses"))
 			}
-			if t.Kind == parser.TokenSymbol && t.Value == "(" {
-				depth++
-			} else if t.Kind == parser.TokenSymbol && t.Value == ")" {
-				depth--
-			}
-			consume()
+			return fail(p.yyerror(t, "incomplete data type declaration"))
+		}
+		if isWord(t, "collate") && !p.isQuoted(t) || t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwNot || t.Keyword == parser.KwDefault) {
+			break
+		}
+		if t.Kind != parser.TokenSymbol && t.Kind != parser.TokenOperator {
+			continue
+		}
+		if t.Value == "=" || t.Value == ":=" || depth == 0 && (t.Value == "," || t.Value == ")") {
+			break
+		}
+		switch t.Value {
+		case "(":
+			depth++
+		case ")":
+			depth--
 		}
 	}
-	// Save endPos before consuming array suffix — the SQL parser doesn't
-	// support `text[]` notation, so we parse the base type only. M0097-0003.
-	baseEndPos := endPos
-	// Array suffix: text[] — consume '[]' pairs from token stream but exclude
-	// from the source fed to the SQL type parser.
-	isArray := p.arrayDecoration()
-	src := p.src[startPos:baseEndPos]
-	stmts, err := parser.Parse("CREATE TABLE _t (_c " + src + ")")
+	src := strings.TrimSpace(p.src[first.Pos:p.cur().Pos])
+	if src == "" {
+		return fail(p.yyerror(p.cur(), "missing data type declaration"))
+	}
+	const prefix = "CREATE TABLE _t (_c "
+	stmts, err := parser.Parse(prefix + src + ")")
 	if err != nil {
-		return parser.ColumnType{}, p.errAt(startPos, "type %q: %v", src, err)
+		err = p.exprError(first.Pos-len(prefix), len(prefix)+len(src), err)
+		if se, ok := err.(*SyntaxError); ok {
+			if se.Pos >= first.Pos+len(src) {
+				se.Pos, se.Message = first.Pos+len(src), "syntax error at end of input"
+			}
+			se.Context = fmt.Sprintf("invalid type name \"%s\"", src)
+		}
+		return fail(err)
 	}
-	if len(stmts) != 1 {
-		return parser.ColumnType{}, p.errAt(startPos, "type %q: expected 1 stmt", src)
+	if len(stmts) == 1 {
+		if ct, ok := stmts[0].(*parser.CreateTableStmt); ok && len(ct.Columns) == 1 {
+			return ct.Columns[0].Type, nil
+		}
 	}
-	ct, ok := stmts[0].(*parser.CreateTableStmt)
-	if !ok || len(ct.Columns) != 1 {
-		return parser.ColumnType{}, p.errAt(startPos, "type %q: parser produced unexpected shape", src)
-	}
-	typ := ct.Columns[0].Type
-	// The suffix is excluded from the parsed source, so the array-ness is
-	// recorded here. It was dropped, typing `a int[]` as int (M0146-0080).
-	if isArray {
-		typ.IsArray = true
-	}
-	return typ, nil
+	return fail(p.yyerror(first, "syntax error"))
 }
 
 // parsePLExpr parses a PL/pgSQL expression. PL/pgSQL evaluates every
@@ -1771,41 +1969,6 @@ func (p *bodyParser) assigned(start int, value parser.Expr) {
 	p.sources[value] = src
 }
 
-// scanExprToSemicolon scans tokens up to (but not including) the
-// next top-level `;`, slices the original source over those
-// bytes, and feeds the slice through `parser.ParseExpr` so the
-// AST shape matches a SELECT target-list expression. Used by
-// RETURN, assignment, and declaration initializers.
-func (p *bodyParser) scanExprToSemicolon(ctx string) (parser.Expr, error) {
-	exprStart := p.cur().Pos
-	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
-		return nil, p.errAt(exprStart, "%s requires a non-empty expression", ctx)
-	}
-	for p.cur().Kind != parser.TokenEOF {
-		if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
-			break
-		}
-		p.advance()
-	}
-	exprEnd := p.cur().Pos
-	if p.cur().Kind != parser.TokenSymbol || p.cur().Value != ";" {
-		return nil, p.errAtCur("expected ';' to terminate %s", ctx)
-	}
-	exprSrc := strings.TrimSpace(p.src[exprStart:exprEnd])
-	if exprSrc == "" {
-		return nil, p.errAt(exprStart, "%s requires a non-empty expression", ctx)
-	}
-	expr, moved, err := parsePLExpr(exprSrc)
-	if err != nil {
-		return nil, p.exprError(exprStart, ctx, err)
-	}
-	if p.sources == nil {
-		p.sources = map[parser.Expr]Source{}
-	}
-	p.sources[expr] = Source{Text: exprSrc, Offset: -moved, Query: moved > 0}
-	return expr, nil
-}
-
 // parseReturn parses `RETURN [NEXT] expr;`. RETURN NEXT emits one row
 // from a SETOF function and continues; plain RETURN exits the function.
 // parseReturn parses `RETURN [NEXT] expr;` or `RETURN QUERY <select>;`.
@@ -1819,6 +1982,9 @@ func (p *bodyParser) parseReturn() (Stmt, error) {
 	// Bare `RETURN;` (no expression) — valid for functions returning VOID, and
 	// the canonical way to exit a procedure / void function early. PostgreSQL
 	// treats the result as NULL. M0118-0009 (subxid-overflow gen_subxids).
+	if p.cur().Kind == parser.TokenEOF {
+		return nil, p.yyerror(p.cur(), "unexpected end of function definition")
+	}
 	ret := Return{Pos: retTok.Pos, ValuePos: p.cur().Pos}
 	if p.acceptSymbol(";") {
 		p.returns = append(p.returns, ret)
@@ -1832,12 +1998,12 @@ func (p *bodyParser) parseReturn() (Stmt, error) {
 		if p.acceptSymbol(";") {
 			return &ReturnNextStmt{pos: retTok.Pos, Expr: nil}, nil
 		}
-		expr, err := p.scanExprToSemicolon("RETURN NEXT expression")
+		expr, err := p.scanExprToSemicolon()
 		if err != nil {
 			return nil, err
 		}
 		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate RETURN NEXT")
+			return nil, p.unexpected()
 		}
 		return &ReturnNextStmt{pos: retTok.Pos, Expr: expr}, nil
 	}
@@ -1851,36 +2017,25 @@ func (p *bodyParser) parseReturn() (Stmt, error) {
 				return nil, err
 			}
 			if dyn.Into != nil {
-				return nil, p.errAt(t.Pos, "RETURN QUERY EXECUTE has no INTO")
+				return nil, &SyntaxError{Pos: t.Pos, Code: "42601", Message: "syntax error at or near \"INTO\""}
 			}
 			return &ReturnQueryStmt{pos: retTok.Pos, Dynamic: dyn}, nil
 		}
-		// Collect the raw SQL text up to the matching semicolon.
-		sqlStart := p.cur().Pos
-		for p.cur().Kind != parser.TokenEOF {
-			if p.cur().Kind == parser.TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
+		_, querySrc, err := p.scanSQL(";", false, isSemicolon)
+		if err != nil {
+			return nil, err
 		}
-		sqlEnd := p.cur().Pos
-		if p.cur().Kind != parser.TokenSymbol || p.cur().Value != ";" {
-			return nil, p.errAtCur("expected ';' to terminate RETURN QUERY")
-		}
-		querySrc := strings.TrimSpace(p.src[sqlStart:sqlEnd])
-		if !p.acceptSymbol(";") {
-			return nil, p.errAtCur("expected ';' to terminate RETURN QUERY")
-		}
+		p.advance() // ;
 		return &ReturnQueryStmt{pos: retTok.Pos, QuerySrc: querySrc}, nil
 	}
 	ret.HasValue = true
 	p.returns = append(p.returns, ret)
-	expr, err := p.scanExprToSemicolon("RETURN expression")
+	expr, err := p.scanExprToSemicolon()
 	if err != nil {
 		return nil, err
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate RETURN")
+		return nil, p.unexpected()
 	}
 	return &ReturnStmt{pos: retTok.Pos, Expr: expr}, nil
 }

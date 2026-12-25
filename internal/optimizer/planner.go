@@ -21691,13 +21691,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
-		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
-		switch x.Op {
-		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
-			parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor, parser.OpBitShiftLeft, parser.OpBitShiftRight:
-			// Set ResultType for overflow checking in the executor. M0097-0003.
-			node.ResultType = exprType(node).Name
-		}
+		node := NewArithmetic(x.Op, l, r)
+		node.pos = x.Pos()
 		return node, nil
 	case *parser.UnaryOp:
 		op, err := resolveExpr(x.Operand, ctx)

@@ -3349,17 +3349,17 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 			Message: fmt.Sprintf("DO block language %q is not supported in v0", s.Language)}
 	}
 	o.ctx.loadPLpgSQL()
-	block, err := plpgsql.Parse(s.Body)
+	r := &catalog.Routine{Name: "inline_code_block", Language: s.Language, Body: s.Body}
+	block, err := plpgsql.ParseFunction(s.Body, outerNames(r))
 	if err != nil {
 		if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 			return compileErrorAtCreate(o.ctx, se, "inline_code_block", s.Body)
 		}
 		return &ExecError{Code: "P0000", Pos: s.Pos(), Message: "invalid PL/pgSQL DO body: " + err.Error()}
 	}
-	if err := checkDeclaredTypes(o.ctx, block, &catalog.Routine{Name: "inline_code_block", Body: s.Body}); err != nil {
+	if err := checkDeclaredTypes(o.ctx, block, r); err != nil {
 		return err
 	}
-	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
 	outer := o.ctx.errContexts
 	defer func() { o.ctx.errContexts = outer }()
@@ -17100,7 +17100,7 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 		return nil
 	}
 	r.Body = body
-	b, err := parsePLpgSQLBody(body)
+	b, err := parsePLpgSQLBody(r)
 	if err == nil {
 		err = checkReturns(r, b)
 	}

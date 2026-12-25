@@ -221,9 +221,12 @@ func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, r *catalog.Routine) erro
 		if r.ReturnType.Name == "trigger" && (strings.HasPrefix(name, "tg_") || name == "new" || name == "old") {
 			return catalog.Type{Name: "text"}, true
 		}
-		return catalog.Type{Name: "text"}, slices.Contains(r.ArgNames, name)
+		return catalog.Type{Name: "text"}, slices.Contains(r.ArgNames, name) || strings.HasPrefix(name, "$")
 	}
 	for _, d := range b.Declared {
+		if d.AliasFor != nil {
+			continue
+		}
 		var err error
 		if d.TypeOf == nil {
 			err = typenameType(ctx, d.Type, d.TypePos())

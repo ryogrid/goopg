@@ -26,23 +26,55 @@ import (
 // interpreter only READS the block (it lowers each statement into fresh
 // optimizer/expression values as it goes), and the key is the body text itself,
 // so a CREATE OR REPLACE simply lands on a different key.
-var plpgsqlBlockCache sync.Map // string -> *plpgsql.Block
+var plpgsqlBlockCache sync.Map // string -> *plpgsqlCached
 
-func parsePLpgSQLBody(body string) (*plpgsql.Block, error) {
-	if v, ok := plpgsqlBlockCache.Load(body); ok {
-		return v.(*plpgsql.Block), nil
+type plpgsqlCached struct {
+	block *plpgsql.Block
+	// What plpgsql.Outer was made of.
+	function, returns string
+	args              []string
+}
+
+func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
+	if v, ok := plpgsqlBlockCache.Load(r.Body); ok {
+		c := v.(*plpgsqlCached)
+		if c.function == r.Name && c.returns == r.ReturnType.Name && slices.Equal(c.args, r.ArgNames) {
+			return c.block, nil
+		}
 	}
-	blk, err := plpgsql.Parse(body)
+	blk, err := plpgsql.ParseFunction(r.Body, outerNames(r))
 	if err != nil {
 		return nil, err
 	}
-	plpgsqlBlockCache.Store(body, blk)
+	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames)})
 	return blk, nil
+}
+
+// outerNames are the names that do_compile makes before it reads the body.
+func outerNames(r *catalog.Routine) *plpgsql.Outer {
+	out := &plpgsql.Outer{Function: r.Name, Vars: []string{"found"}}
+	for i := range max(len(r.ArgTypes), len(r.ArgModes), len(r.ArgNames)) {
+		out.Vars = append(out.Vars, fmt.Sprintf("$%d", i+1))
+		out.Params++
+	}
+	for _, name := range r.ArgNames {
+		if name != "" {
+			out.Vars = append(out.Vars, name)
+		}
+	}
+	switch r.ReturnType.Name {
+	case "trigger":
+		out.Vars = append(out.Vars, "new", "old", "tg_name", "tg_when", "tg_level", "tg_op", "tg_relid",
+			"tg_relname", "tg_table_name", "tg_table_schema", "tg_nargs", "tg_argv")
+	case "event_trigger":
+		out.Vars = append(out.Vars, "tg_event", "tg_tag")
+	}
+	return out
 }
 
 // compilePLpgSQL parses the body of r for a call at pos.
 func compilePLpgSQL(ctx *Context, r *catalog.Routine, pos int) (*plpgsql.Block, error) {
-	b, err := parsePLpgSQLBody(r.Body)
+	b, err := parsePLpgSQLBody(r)
 	if err == nil {
 		err = checkReturns(r, b)
 	}
@@ -132,6 +164,12 @@ type plpgsqlFrame struct {
 	parsed map[string][]parser.Stmt
 	// names are the variables that can be seen, by name.
 	names map[string]*plVariable
+	// scopes are the function and the blocks and loops around the statement.
+	scopes []plScope
+	// params are $1, $2, …, if the body has them.
+	params []*plVariable
+	// exitLabel is what an EXIT or CONTINUE on its way out names.
+	exitLabel string
 	types          []catalog.Type
 	values         Row
 	// trig is non-nil when this frame is for a trigger function body.
@@ -161,8 +199,6 @@ type plpgsqlFrame struct {
 	// (estate->cur_error), read by GET STACKED DIAGNOSTICS; nil outside a
 	// handler.
 	caughtErr *ExecError
-	// hiddenParams are the parameters whose names variables in the body have.
-	hiddenParams map[string]*plVariable
 }
 
 // plpgsqlTrigCtx holds the trigger execution context injected into
@@ -182,12 +218,21 @@ type plpgsqlTrigCtx struct {
 }
 
 func newPLpgSQLFrame() *plpgsqlFrame {
-	return &plpgsqlFrame{names: make(map[string]*plVariable)}
+	return &plpgsqlFrame{names: make(map[string]*plVariable), scopes: make([]plScope, 1, 4)}
 }
 
 // enter puts the function on the error context stack of the context it runs in.
 func (f *plpgsqlFrame) enter(child *Context, r *catalog.Routine, block *plpgsql.Block) {
+	f.describe(child, r, block)
 	f.routine, f.sources = r, block.Sources
+	if f.trig == nil {
+		for _, p := range f.scopes[0].vars {
+			p.v.fields = fieldsOfType(child, f.types[p.v.slot])
+		}
+	}
+	if block.Numbered {
+		f.numberParams(child)
+	}
 	child.pushErrContext(f)
 }
 
@@ -209,11 +254,14 @@ func (f *plpgsqlFrame) resolveTypes(ctx *Context, block *plpgsql.Block) error {
 			continue
 		}
 		t, err := referencedType(ctx, d, func(name string) (catalog.Type, bool) {
-			i, ok := f.lookup(name)
-			if !ok {
+			v := f.scopes[0].variable(name)
+			if strings.HasPrefix(name, "$") {
+				v = f.parameter(name)
+			}
+			if v == nil {
 				return catalog.Type{}, false
 			}
-			return f.types[i], true
+			return f.types[v.slot], true
 		})
 		if err != nil {
 			caller := *ctx
@@ -262,8 +310,9 @@ func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
 	if _, exists := f.names[key]; exists {
 		return fmt.Errorf("duplicate PL/pgSQL variable %q", name)
 	}
-	f.names[key] = f.newVariable(typ, value)
-	f.names[key].param = true
+	v := f.newVariable(typ, value)
+	f.names[key] = v
+	f.scopes[0].vars = append(f.scopes[0].vars, shown{name: key, v: v})
 	return nil
 }
 
@@ -290,7 +339,7 @@ func (f *plpgsqlFrame) noteNotNull(d *plpgsql.Declaration, idx int) error {
 }
 
 func (f *plpgsqlFrame) lookup(name string) (int, bool) {
-	if v := f.names[strings.TrimSpace(name)]; v != nil {
+	if v := f.variable(name); v != nil {
 		return v.slot, true
 	}
 	return 0, false
@@ -298,21 +347,10 @@ func (f *plpgsqlFrame) lookup(name string) (int, bool) {
 
 // param is lookup for a parameter.
 func (f *plpgsqlFrame) param(name string) (int, bool) {
-	if v := f.hiddenParams[name]; v != nil {
+	if v := f.scopes[0].variable(name); v != nil {
 		return v.slot, true
 	}
-	return f.lookup(name)
-}
-
-// setPlpgsqlFrameVar binds name to value, adding the variable as a text scalar if
-// it does not already exist or overwriting it in place if it does. Used to inject
-// the SQLERRM / SQLSTATE diagnostics into an exception handler's frame. M0118-0009.
-func setPlpgsqlFrameVar(f *plpgsqlFrame, name string, value Datum) {
-	if idx, ok := f.lookup(name); ok {
-		f.values[idx] = value
-		return
-	}
-	_ = f.add(name, catalog.Type{Name: "text"}, value)
+	return 0, false
 }
 
 func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catalog.Type, Datum, error) {
@@ -338,9 +376,17 @@ func fieldsOfType(ctx *Context, typ catalog.Type) []catalog.CompositeField {
 	if fields := ctx.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
 		return fields
 	}
+	if catalog.TypeNameToOID(typ.Name) != catalog.OIDText || typ.Name == "text" {
+		return nil
+	}
 	var out []catalog.CompositeField
 	for _, c := range catalog.RowTypeColumns(ctxPlanCatalogBase(ctx), typ) {
 		out = append(out, catalog.CompositeField{Name: c.Name, ColType: fieldTypeText(c.Type)})
+	}
+	if out == nil {
+		if base, err := domainInputType(ctx, typ.Name); err == nil && base != typ.Name {
+			return fieldsOfType(ctx, catalog.Type{Name: base})
+		}
 	}
 	return out
 }
@@ -360,22 +406,20 @@ func fieldTypeText(t catalog.Type) string {
 // enterBlock declares the variables of a block, which hide those of the same name
 // outside until leave is called.
 func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(), err error) {
-	if len(b.Declarations) == 0 {
+	if len(b.Declarations) == 0 && b.Label == "" {
 		return func() {}, nil
 	}
-	names := make([]shown, 0, len(b.Declarations))
+	f.openScope(b.Label)
 	f.errState.text = errTextLocals
 	defer func() { f.errState.text, f.errState.declared = "", nil }()
 	for _, d := range b.Declarations {
 		f.errState.declared = d
-		s, err := f.declare(d, ctx)
-		if err != nil {
-			f.hide(names)
+		if err := f.declare(d, ctx); err != nil {
+			f.closeScope()
 			return nil, ctx.withErrContext(err)
 		}
-		names = append(names, s)
 	}
-	return func() { f.hide(names) }, nil
+	return f.closeScope, nil
 }
 
 // coerceOutColumns converts the row of a function with several output
@@ -1603,7 +1647,6 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
-	frame.describe(ctx, r, block)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -1730,7 +1773,6 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
-	frame.describe(ctx, r, block)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -1744,13 +1786,8 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		}
 		child.Params[i] = coerced
 		if i < len(inNames) {
-			argName := inNames[i]
 			if err := frame.add(inNames[i], declared, coerced); err != nil {
 				return Datum{}, &ExecError{Code: "42P13", Pos: pos, Message: err.Error()}
-			}
-			// If this argument is a composite type, record its field schema.
-			if fields := fieldsOfType(child, declared); len(fields) > 0 {
-				frame.names[argName].fields = fields
 			}
 		}
 	}
@@ -1924,14 +1961,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow.returns() {
-				return res, flow, nil
-			}
-			if flow == flowExit {
-				return Datum{}, flowNone, nil
-			}
-			if flow == flowContinue {
-				continue
+			if leave, out := frame.loopFlow(s.Label, flow); leave {
+				return res, out, nil
 			}
 		}
 
@@ -1948,14 +1979,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow.returns() {
-				return res, flow, nil
-			}
-			if flow == flowExit {
-				return Datum{}, flowNone, nil
-			}
-			if flow == flowContinue {
-				continue
+			if leave, out := frame.loopFlow(s.Label, flow); leave {
+				return res, out, nil
 			}
 		}
 
@@ -2001,44 +2026,27 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 
 		v := frame.local(s, catalog.Type{Name: "int4"}, NullDatum)
 		idx := v.slot
-		defer frame.hide([]shown{frame.show(s.Var, v)})
+		frame.openScope(s.Label)
+		frame.show(s.Var, v)
+		defer frame.closeScope()
 
-		looped := false // the loop sets FOUND when it ends
-		if s.Reverse {
-			for i := l; i >= u; i -= stepVal {
-				looped = true
-				frame.values[idx] = Datum{Kind: KindInt, Int: i}
-				res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
-				if err != nil {
-					return Datum{}, flowNone, err
-				}
-				if flow.returns() {
-					return res, flow, nil
-				}
-				if flow == flowExit {
-					break
-				}
-				if flow == flowContinue {
-					continue
-				}
+		// FOUND is set when the loop ends.
+		looped := false
+		for i := l; s.Reverse && i >= u || !s.Reverse && i <= u; {
+			looped = true
+			frame.values[idx] = Datum{Kind: KindInt, Int: i}
+			res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
+			if err != nil {
+				return Datum{}, flowNone, err
 			}
-		} else {
-			for i := l; i <= u; i += stepVal {
-				looped = true
-				frame.values[idx] = Datum{Kind: KindInt, Int: i}
-				res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
-				if err != nil {
-					return Datum{}, flowNone, err
-				}
-				if flow.returns() {
-					return res, flow, nil
-				}
-				if flow == flowExit {
-					break
-				}
-				if flow == flowContinue {
-					continue
-				}
+			if leave, out := frame.loopFlow(s.Label, flow); leave {
+				frame.found = true
+				return res, out, nil
+			}
+			if s.Reverse {
+				i -= stepVal
+			} else {
+				i += stepVal
 			}
 		}
 		frame.found = looped
@@ -2063,7 +2071,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, nil
 		}
 		// Query form (FROM/WHERE/…): run as SELECT and set FOUND from row count.
-		n, err := execPLpgSQLEmbeddedSQL("SELECT "+s.Query, frame, ctx)
+		n, err := execPLpgSQLEmbeddedSQL("SELECT "+s.Query, frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2107,6 +2115,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, nil
 			}
 		}
+		frame.exitLabel = s.Label
 		return Datum{}, flowExit, nil
 
 	case *plpgsql.ContinueStmt:
@@ -2119,6 +2128,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, nil
 			}
 		}
+		frame.exitLabel = s.Label
 		return Datum{}, flowContinue, nil
 
 	case *plpgsql.ReturnStmt:
@@ -2348,10 +2358,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if len(stmts) == 0 {
 				return nil
 			}
-			switch stmts[0].(type) {
-			case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
-				*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
-				*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+			if isTransactionCommand(stmts[0]) {
 				refused = &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 				return nil
 			}
@@ -2444,7 +2451,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, execPLpgSQLCall(s.SQL, frame, ctx)
 		}
 		// Execute embedded SQL with trigger OLD/NEW substitution. M0096-0012.
-		n, err := execPLpgSQLEmbeddedSQL(s.SQL, frame, ctx)
+		n, err := execPLpgSQLEmbeddedSQL(s.SQL, frame, ctx, false)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2635,11 +2642,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow.returns() {
-				return v, flow, nil
-			}
-			if flow == flowExit {
-				break
+			if leave, out := frame.loopFlow(s.Label, flow); leave {
+				frame.found = true
+				return v, out, nil
 			}
 		}
 		frame.found = len(collected) > 0
@@ -2653,7 +2658,21 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, err
 		}
 		defer leave()
-		return executePLpgSQLStmtList(s.Statements, r, frame, ctx)
+		res, flow, err := executePLpgSQLStmtList(s.Statements, r, frame, ctx)
+		if flow == flowExit && s.Label != "" && frame.exitLabel == s.Label {
+			frame.exitLabel, flow = "", flowNone
+		}
+		return res, flow, err
+
+	case *plpgsql.CaseStmt:
+		body, err := frame.chooseCase(s, ctx)
+		if err != nil {
+			return Datum{}, flowNone, err
+		}
+		return executePLpgSQLStmtList(body, r, frame, ctx)
+
+	case *plpgsql.AssertStmt:
+		return Datum{}, flowNone, frame.assert(s, ctx)
 
 	case *plpgsql.GetDiagStmt:
 		// GET [CURRENT | STACKED] DIAGNOSTICS (pl_exec.c exec_stmt_getdiag).
@@ -2742,8 +2761,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				// handler body can reference them (e.g. RAISE WARNING 'got: %',
 				// regexp_replace(sqlerrm, …)). Mirrors PostgreSQL's exception block.
 				// M0118-0009 (intra-grant-inplace perm 10, design 0118-0117).
-				setPlpgsqlFrameVar(frame, "sqlerrm", NewStringDatum(errMsg))
-				setPlpgsqlFrameVar(frame, "sqlstate", NewStringDatum(sqlstate))
+				frame.openScope("")
+				defer frame.closeScope()
+				for _, v := range [][2]string{{"sqlstate", sqlstate}, {"sqlerrm", errMsg}} {
+					frame.show(v[0], frame.newVariable(catalog.Type{Name: "text"}, NewStringDatum(v[1])))
+				}
 				caught, _ := err.(*ExecError)
 				if caught == nil {
 					caught = &ExecError{Code: sqlstate, Message: errMsg}
@@ -3045,7 +3067,7 @@ func mayNeedSourceType(v Datum, typ catalog.Type) bool {
 	case isTextTypeName(typ.Name) || typ.Name == "name":
 		return v.Kind != KindString
 	}
-	return (v.Kind == KindNumeric || v.Kind == KindString) && isNumberBelowFloat(typ.Name)
+	return (v.Kind == KindNumeric || v.Kind == KindString) && (isNumberBelowFloat(typ.Name) || canonicalNumberType(typ.Name) == "float4")
 }
 
 // assignTyped is the part of the assignment cast from the type from to the type
@@ -3276,10 +3298,13 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 // not such a star or the record's fields are unknown.
 func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, bool) {
 	st, ok := e.(*parser.StarExpr)
-	if !ok || st.Schema != "" || st.Table == "" {
+	if !ok || st.Table == "" {
 		return nil, false
 	}
-	rec := st.Table
+	rec, ok := frame.resolveStar(st)
+	if !ok {
+		return nil, false
+	}
 	var names []string
 	if fields := frame.fieldsOf(rec); len(fields) > 0 {
 		for _, f := range fields {
@@ -3404,7 +3429,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			if err != nil {
 				return nil, err
 			}
-			list = append(list, frame.enumLiteral(v, op))
+			if v = frame.enumLiteral(v, op); mixesFloat(parser.OpEq, op, v) || optimizer.OperandsNeedCasts(parser.OpEq, op, v) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "IN over different types is not supported here"})
+			}
+			list = append(list, v)
 		}
 		return &optimizer.InExpr{Operand: op, Negated: x.Negated, List: list}, nil
 	case *parser.ExistsExpr:
@@ -3416,6 +3444,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.BooleanConst:
 		return &optimizer.BooleanConst{Value: x.Value}, nil
 	case *parser.ParamRef:
+		if frame != nil && x.Number >= 1 && x.Number <= len(frame.params) {
+			slot := frame.params[x.Number-1].slot
+			return &optimizer.ColumnRef{Index: slot, Name: fmt.Sprintf("$%d", x.Number), Type: frame.types[slot]}, nil
+		}
 		p := &optimizer.ParamRef{Number: x.Number}
 		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
 			p.Type = parameterType(frame.paramTypes[x.Number-1])
@@ -3445,6 +3477,21 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return nil, &ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)}
 	case *parser.ColumnRef:
+		if x.Table != "" {
+			name, field, ok := frame.resolveColumn(x)
+			switch {
+			case !ok && x.Table == frame.function && x.Column == "found" && x.Schema == "":
+				return &optimizer.BooleanConst{Value: frame.found}, nil
+			case !ok:
+				return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("missing FROM-clause entry for table \"%s\"", x.Table)}
+			case field == "":
+				idx, _ := frame.lookup(name)
+				return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
+			}
+			ref := *x
+			ref.Schema, ref.Table, ref.Column = "", name, field
+			x = &ref
+		}
 		// Handle OLD.col and NEW.col in trigger context by looking them up
 		// in the pre-injected trigger column variables. M0096-0012.
 		if x.Table != "" && x.Schema == "" && frame.trig != nil {
@@ -3527,8 +3574,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.StarExpr:
 		// `rec.*` of a record variable (`NEW.*::text` in a trigger) is the
 		// record itself, as PG expands it to the whole row (M0146-0080).
-		if x.Schema == "" && x.Table != "" {
-			if idx, ok := frame.lookup(x.Table); ok {
+		if x.Table != "" {
+			if name, ok := frame.resolveStar(x); ok {
+				idx, _ := frame.lookup(name)
 				return &optimizer.ColumnRef{Index: idx, Name: x.Table, Type: frame.types[idx]}, nil
 			}
 		}
@@ -3560,7 +3608,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
-		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
+		return optimizer.NewArithmetic(x.Op, left, right), nil
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
 		// every cast inside a PL/pgSQL expression was a no-op and the
@@ -3727,8 +3775,9 @@ func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
 		}
 	case *parser.ColumnRef:
 		if _, isColumn := le.(*optimizer.ColumnRef); !isColumn && x.Table != "" {
-			for _, field := range f.fieldsOf(x.Table) {
-				if field.Name == x.Column {
+			rec, name, _ := f.resolveColumn(x)
+			for _, field := range f.fieldsOf(rec) {
+				if field.Name == name {
 					return &optimizer.CastExpr{Operand: le, TargetType: field.ColType}, nil
 				}
 			}
@@ -3811,8 +3860,17 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	// the PL/pgSQL statement's own query text, never the calling statement
 	// (cast_invoker in regress plpgsql), so pos would point into the wrong
 	// text.
+	if v.Kind == KindInt && !typ.IsArray && (typ.Name == "oid" || typ.Name == "char") {
+		if typ.Name == "oid" && v.Int < 0 && v.Int >= -1<<31 {
+			return NewIntDatum(int64(uint32(v.Int))), nil // of an int4
+		}
+		return evalCast(v, typ.Name, 0, ctx)
+	}
 	if v.Kind == KindString && !typ.IsArray {
 		tn := typ.Name
+		if tn == "char" || tn == "oid" {
+			return evalCast(v, tn, 0, ctx)
+		}
 		// time / timetz keep the string: their cast (and coerceDatumToType's
 		// time arm) yields a timestamp-shaped Datum that prints with a
 		// 1970-01-01 date wherever the type is not carried, as in RAISE
@@ -3888,26 +3946,12 @@ func coerceDatumToType(ctx *Context, v Datum, typ catalog.Type, pos int, subject
 	case isIntegerTypeName(tn):
 		switch v.Kind {
 		case KindInt:
-			return v, nil
+			if overflowCodeForType(tn) == ovfNone {
+				return v, nil
+			}
+			return evalCast(v, tn, 0, ctx)
 		case KindNumeric:
-			// numeric -> integer rounds half away from zero (numeric_int4 /
-			// numeric_int8, numeric.c): `n int := 2.5` stores 3, and a
-			// RETURNS int function returning 2.5 returns 3. This used to
-			// truncate (M0146-0080).
-			mantissa := v.NumericMantissaValue()
-			scale := v.Scale
-			lastDropped := int64(0)
-			for scale > 0 {
-				lastDropped = mantissa % 10
-				mantissa /= 10
-				scale--
-			}
-			if lastDropped >= 5 {
-				mantissa++
-			} else if lastDropped <= -5 {
-				mantissa--
-			}
-			return Datum{Kind: KindInt, Int: mantissa}, nil
+			return evalCastTyped(v, tn, "numeric", 0, ctx)
 		}
 	case isNumericType(tn):
 		switch v.Kind {
@@ -4191,7 +4235,6 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	bindRoutineScope(child, r, nil)
 	frame := newPLpgSQLFrame()
-	frame.describe(ctx, r, block)
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)
 	frame.enter(child, r, block)
@@ -4443,45 +4486,78 @@ func parseErrorText(err error) string {
 
 // execPLpgSQLEmbeddedSQL runs the SQL statements of a PL/pgSQL body, and returns the
 // number of rows of the last one.
-func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (n int, err error) {
+var errTransactionCommand = errors.New("transaction command")
+
+// execPLpgSQLEmbeddedSQL runs a statement whose rows have no destination; that is an
+// error if there may be rows, unless the statement is to discard them.
+func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context, discard bool) (n int, err error) {
+	var stmt parser.Stmt
+	var hasRows bool
+	refused := false
 	err = ctx.inErrContext(sqlStatementContext(sql), func() (err error) {
-		n, err = runPLpgSQLEmbeddedSQL(sql, frame, ctx)
+		n, stmt, hasRows, err = runPLpgSQLEmbeddedSQL(sql, frame, ctx)
+		if refused = err == errTransactionCommand; refused {
+			return nil // it is no error of the statement
+		}
 		return err
 	})
+	switch {
+	case refused:
+		err = &ExecError{Code: "0A000", Message: "unsupported transaction command in PL/pgSQL"}
+	case err == nil && hasRows && !discard:
+		ee := &ExecError{Code: "42601", Message: "query has no destination for result data"}
+		if _, ok := stmt.(*parser.SelectStmt); ok {
+			ee.Hint = "If you want to discard the results of a SELECT, use PERFORM instead."
+		}
+		err = ee
+	}
 	return n, err
 }
 
-func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
+func isTransactionCommand(stmt parser.Stmt) bool {
+	switch stmt.(type) {
+	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+		*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
+		*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+		return true
+	}
+	return false
+}
+
+func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (rows int, last parser.Stmt, hasRows bool, err error) {
 	frame.bindCatalog(ctx)
 	stmts, err := frame.parse(sql)
 	if err != nil {
 		if handled, derr := runCompatDDL(ctx, sql); handled {
-			return 0, derr
+			return 0, last, hasRows, derr
 		}
-		return 0, syntaxError(err)
+		return 0, last, hasRows, syntaxError(err)
 	}
 	if len(stmts) == 0 {
-		return 0, nil
+		return 0, last, hasRows, nil
 	}
 	// rows counts the result rows produced by the last statement, so callers
 	// can derive FOUND (PostgreSQL sets FOUND from the final query's row count).
-	rows := 0
 	for _, stmt := range stmts {
+		if isTransactionCommand(stmt) {
+			return 0, last, hasRows, errTransactionCommand
+		}
 		stmt, err := frame.bindStatement(ctx, stmt)
 		if err != nil {
-			return 0, err
+			return 0, last, hasRows, err
 		}
 		plan, err := planNested(ctx, stmt)
 		if err != nil {
-			return 0, err
+			return 0, last, hasRows, err
 		}
+		last, hasRows = stmt, len(plan.Output()) > 0 && !isCopy(plan)
 		op, err := buildStatementScoped(plan)
 		if err != nil {
-			return 0, err
+			return 0, last, hasRows, err
 		}
 		if err := op.Open(ctx); err != nil {
 			op.Close()
-			return 0, err
+			return 0, last, hasRows, err
 		}
 		// Drain all rows (side-effect execution), counting them.
 		rows = 0
@@ -4492,7 +4568,7 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, 
 			}
 			if err != nil {
 				op.Close()
-				return 0, err
+				return 0, last, hasRows, err
 			}
 			rows++
 		}
@@ -4508,7 +4584,7 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, 
 			}
 		}
 	}
-	return rows, nil
+	return rows, last, hasRows, nil
 }
 
 // planIsDMLStatement reports whether plan is an INSERT, UPDATE, DELETE,
@@ -4900,3 +4976,8 @@ func updateCompositeField(current Datum, fieldIdx, nFields int, newVal string, n
 	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 }
 
+
+func isCopy(plan optimizer.Node) bool {
+	_, ok := plan.(*optimizer.Copy)
+	return ok
+}

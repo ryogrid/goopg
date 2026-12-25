@@ -16,11 +16,6 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 	fail := func(code, format string, args ...any) (Datum, controlFlow, error) {
 		return Datum{}, flowNone, &ExecError{Code: code, Message: fmt.Sprintf(format, args...)}
 	}
-	for _, name := range s.Targets {
-		if _, ok := frame.lookup(name); !ok {
-			return fail("42601", "loop variable of FOREACH must be a known variable or list of variables")
-		}
-	}
 	v, pe, from, err := evalPLpgSQLTyped(s.Array, frame, ctx)
 	if err != nil {
 		return Datum{}, flowNone, err
@@ -77,11 +72,12 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 			return Datum{}, flowNone, err
 		}
 		res, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
-		if err != nil || flow.returns() {
+		if err != nil {
 			return res, flow, err
 		}
-		if flow == flowExit {
-			break
+		if leave, out := frame.loopFlow(s.Label, flow); leave {
+			frame.found = true
+			return res, out, nil
 		}
 	}
 	frame.found = found

@@ -242,11 +242,12 @@ func (rec *recordResult) addValue(ctx *Context, v Datum, from []catalog.Column, 
 func (f *plpgsqlFrame) recordTypes(e parser.Expr) []catalog.Column {
 	switch x := e.(type) {
 	case *parser.ColumnRef:
-		if x.Table != "" {
+		name, field, ok := f.resolveColumn(x)
+		if !ok || field != "" {
 			return nil
 		}
 		var cols []catalog.Column
-		for _, c := range f.fieldsOf(x.Column) {
+		for _, c := range f.fieldsOf(name) {
 			cols = append(cols, catalog.Column{Name: c.Name, Type: typeFromSpelling(c.ColType)})
 		}
 		return cols

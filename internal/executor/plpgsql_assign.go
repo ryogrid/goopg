@@ -87,7 +87,8 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 	}
 	v := f.values[idx]
 	if v.IsNull() || cols == nil {
-		f.names[name].fields, f.names[name].cells = fieldsOfType(ctx, f.types[idx]), nil
+		of := f.variable(name)
+		of.fields, of.cells = fieldsOfType(ctx, f.types[idx]), nil
 		return nil
 	}
 	vals, nulls, err := recordFields(v.StringValue(), len(cols))
@@ -108,8 +109,9 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 }
 
 // noField is the error for a field that the record variable name does not have.
-func (f *plpgsqlFrame) noField(name, field string) error {
-	if idx, ok := f.lookup(name); ok && f.fieldsOf(name) == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
+func (f *plpgsqlFrame) noField(variable, field string) error {
+	_, name := plpgsql.CutLabel(variable)
+	if idx, ok := f.lookup(variable); ok && f.fieldsOf(variable) == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
 		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
 			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
 	}
@@ -120,6 +122,9 @@ func (f *plpgsqlFrame) noField(name, field string) error {
 func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, typ catalog.Type, v Datum) error {
 	whole, err := updateCompositeField(f.values[idx], i, len(f.fieldsOf(name)), fieldText(ctx, typ, v), v.IsNull())
 	if err != nil {
+		return err
+	}
+	if whole, _, err = coerceDomains(ctx, whole, f.types[idx], false, 0); err != nil {
 		return err
 	}
 	f.values[idx] = whole

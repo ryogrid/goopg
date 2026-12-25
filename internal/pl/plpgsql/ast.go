@@ -37,10 +37,10 @@ type Stmt interface {
 //
 // Stage A 4a accepted the BEGIN/END skeleton with RETURN as the only
 // statement; 4b adds the optional DECLARE prefix and assignment so
-// trivial functions with locals (`x := 1; RETURN x;`) parse. Label
-// and EXCEPTION-block forms remain Stage A 4d+ scope.
+// trivial functions with locals (`x := 1; RETURN x;`) parse.
 type Block struct {
 	pos          int
+	Label        string
 	Declarations []*Declaration
 	Statements   []Stmt
 	// VariableConflict is what #variable_conflict says, on the outermost block.
@@ -49,6 +49,8 @@ type Block struct {
 	Declared []*Declaration
 	// Sources tell where the expressions of the whole body stand, for its outermost block.
 	Sources map[parser.Expr]Source
+	// Numbered tells whether the whole body has a parameter as $n, for its outermost block.
+	Numbered bool
 	// Returns are the RETURN statements of the whole body, for its outermost block.
 	Returns []Return
 }
@@ -88,6 +90,10 @@ type Declaration struct {
 	// before %ROWTYPE, for which IsRow is set. Type then only tells whether it is an array.
 	TypeOf   []string
 	IsRow    bool
+	// AliasFor is the variable for which this is another name; there is no type then.
+	AliasFor []string
+	alias    *Declaration
+	outer    bool // it stands for a name of Outer
 	Default  parser.Expr // nil when no DEFAULT / := initializer
 	Constant bool
 	NotNull  bool
@@ -141,10 +147,41 @@ type Elsif struct {
 	Then []Stmt
 }
 
+// CaseStmt is `CASE [test] WHEN expression [, ...] THEN statements ... [ ELSE statements ]
+// END CASE;`. With a test expression the conditions compare its value, which is in the
+// variable Var.
+type CaseStmt struct {
+	pos     int
+	Test    parser.Expr
+	Var     string
+	Whens   []CaseWhen
+	Else    []Stmt
+	HasElse bool
+}
+
+type CaseWhen struct {
+	Cond parser.Expr
+	Then []Stmt
+}
+
+func (c *CaseStmt) Pos() int         { return c.pos }
+func (c *CaseStmt) plpgsqlStmtNode() {}
+
+// AssertStmt is `ASSERT condition [, message];`.
+type AssertStmt struct {
+	pos     int
+	Cond    parser.Expr
+	Message parser.Expr
+}
+
+func (a *AssertStmt) Pos() int         { return a.pos }
+func (a *AssertStmt) plpgsqlStmtNode() {}
+
 // LoopStmt is `LOOP statements END LOOP;`. Stage A 4d adds the
 // bare loop; WHILE and FOR variants arrive in the same slice.
 type LoopStmt struct {
 	pos  int
+	Label string
 	Body []Stmt
 }
 
@@ -154,6 +191,7 @@ func (l *LoopStmt) plpgsqlStmtNode() {}
 // WhileStmt is `WHILE condition LOOP statements END LOOP;`.
 type WhileStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr
 	Body []Stmt
 }
@@ -166,6 +204,7 @@ func (w *WhileStmt) plpgsqlStmtNode() {}
 // FOR loops.
 type ForStmt struct {
 	pos     int
+	Label   string
 	Var     string
 	Reverse bool
 	Lower   parser.Expr
@@ -181,6 +220,7 @@ func (f *ForStmt) plpgsqlStmtNode() {}
 // `FOR target IN EXECUTE expr [USING expr, ...] LOOP ...`.
 type ForSelectStmt struct {
 	pos     int
+	Label   string
 	Targets []string     // a record or a list of scalar variables
 	SQL     string       // the query, if Execute is nil
 	Execute *ExecuteStmt // its query and USING
@@ -190,19 +230,20 @@ type ForSelectStmt struct {
 func (f *ForSelectStmt) Pos() int         { return f.pos }
 func (f *ForSelectStmt) plpgsqlStmtNode() {}
 
-// ExitStmt is `EXIT [ WHEN condition ];`. Stage A 4d only
-// supports exiting the innermost loop.
+// ExitStmt is `EXIT [ label ] [ WHEN condition ];`.
 type ExitStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr // optional
 }
 
 func (e *ExitStmt) Pos() int         { return e.pos }
 func (e *ExitStmt) plpgsqlStmtNode() {}
 
-// ContinueStmt is `CONTINUE [ WHEN condition ];`.
+// ContinueStmt is `CONTINUE [ label ] [ WHEN condition ];`.
 type ContinueStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr // optional
 }
 
@@ -398,6 +439,7 @@ func (r *RaiseStmt) plpgsqlStmtNode() {}
 // ForeachStmt is `FOREACH target [, ...] [SLICE n] IN ARRAY expression LOOP ... END LOOP`.
 type ForeachStmt struct {
 	pos     int
+	Label   string
 	Targets []string
 	Slice   int
 	Array   parser.Expr

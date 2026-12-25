@@ -1,24 +1,40 @@
 package executor
 
 import (
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
 
 // plVariable is a parameter or a variable of a PL/pgSQL function. Its slots in the frame
 // stay the same for the whole call.
 type plVariable struct {
-	slot  int
-	param bool
+	slot     int
+	constant bool
 	// fields are those of a composite value.
 	fields []catalog.CompositeField
 	// cells are the slots with the fields of a row that a query gave, by name; slots are
 	// all that were made for them.
 	cells map[string]int
 	slots []int
+}
+
+// plScope is the function, a block or a loop, with its variables.
+type plScope struct {
+	label string
+	vars  []shown
+}
+
+// shown is a name with its variable and the one that it meant before.
+type shown struct {
+	name      string
+	v, before *plVariable
 }
 
 func (f *plpgsqlFrame) newSlot(typ catalog.Type, value Datum) int {
@@ -47,53 +63,200 @@ func (f *plpgsqlFrame) local(key any, typ catalog.Type, value Datum) *plVariable
 	return v
 }
 
-// shown is a name with the variable that it meant before.
-type shown struct {
-	name   string
-	before *plVariable
-}
+// openScope begins a block or a loop, until closeScope is called.
+func (f *plpgsqlFrame) openScope(label string) { f.scopes = append(f.scopes, plScope{label: label}) }
 
-// show makes v the variable of a name.
-func (f *plpgsqlFrame) show(name string, v *plVariable) shown {
-	before := f.names[name]
-	if before != nil && before.param && f.hiddenParams[name] == nil {
-		if f.hiddenParams == nil {
-			f.hiddenParams = map[string]*plVariable{}
-		}
-		f.hiddenParams[name] = before
-	}
-	f.names[name] = v
-	return shown{name, before}
-}
-
-// hide undoes calls of show.
-func (f *plpgsqlFrame) hide(names []shown) {
-	for i := len(names) - 1; i >= 0; i-- {
-		if s := names[i]; s.before != nil {
-			f.names[s.name] = s.before
+func (f *plpgsqlFrame) closeScope() {
+	s := f.scopes[len(f.scopes)-1]
+	for _, n := range slices.Backward(s.vars) {
+		if n.before != nil {
+			f.names[n.name] = n.before
 		} else {
-			delete(f.names, s.name)
+			delete(f.names, n.name)
 		}
 	}
+	f.scopes = f.scopes[:len(f.scopes)-1]
+}
+
+// show makes v the variable of a name in the innermost scope.
+func (f *plpgsqlFrame) show(name string, v *plVariable) {
+	s := &f.scopes[len(f.scopes)-1]
+	s.vars = append(s.vars, shown{name, v, f.names[name]})
+	f.names[name] = v
+}
+
+// scopedVariable is a variable of the innermost scope with the label.
+func (f *plpgsqlFrame) scopedVariable(label, name string) *plVariable {
+	for i := len(f.scopes) - 1; i >= 0; i-- {
+		if f.labelOf(i) == label {
+			if v := f.scopes[i].variable(name); v != nil {
+				return v
+			}
+		}
+	}
+	return nil
+}
+
+func (s *plScope) variable(name string) *plVariable {
+	for _, n := range s.vars {
+		if n.name == name {
+			return n.v
+		}
+	}
+	return nil
+}
+
+func (f *plpgsqlFrame) labelOf(scope int) string {
+	if scope == 0 {
+		return f.function
+	}
+	return f.scopes[scope].label
+}
+
+// variable finds a variable by its name or by what plpgsql.LabeledName has made.
+func (f *plpgsqlFrame) variable(name string) *plVariable {
+	if v := f.names[name]; v != nil {
+		return v
+	}
+	if strings.HasPrefix(name, "$") {
+		return f.parameter(name)
+	}
+	if label, name := plpgsql.CutLabel(name); label != "" {
+		return f.scopedVariable(label, name)
+	}
+	return nil
+}
+
+// resolve is plpgsql_ns_lookup for the reference a, a.b or a.b.c: the name for variable, and
+// the field if it means one.
+func (f *plpgsqlFrame) resolve(a, b, c string) (name, field string, ok bool) {
+	if b == "" {
+		return a, "", f.names[a] != nil
+	}
+	for i := len(f.scopes) - 1; i >= 0; i-- {
+		s := &f.scopes[i]
+		if v := s.variable(a); v != nil && (f.isRecord(v) || f.isTriggerRow(a)) {
+			return a, b, c == ""
+		}
+		if f.labelOf(i) != a {
+			continue
+		}
+		if v := s.variable(b); v != nil && (c == "" || f.isRecord(v) || f.isTriggerRow(b)) {
+			if f.names[b] == v {
+				return b, c, true
+			}
+			return plpgsql.LabeledName(a, b), c, true
+		}
+	}
+	return "", "", false
+}
+
+func (f *plpgsqlFrame) resolveColumn(x *parser.ColumnRef) (name, field string, ok bool) {
+	switch {
+	case x.Schema != "":
+		return f.resolve(x.Schema, x.Table, x.Column)
+	case x.Table != "":
+		return f.resolve(x.Table, x.Column, "")
+	}
+	return f.resolve(x.Column, "", "")
+}
+
+// resolveStar is resolve for a.* or a.b.*, which must be a record.
+func (f *plpgsqlFrame) resolveStar(x *parser.StarExpr) (name string, ok bool) {
+	field := ""
+	if x.Schema == "" {
+		name, _, ok = f.resolve(x.Table, "", "")
+	} else {
+		name, field, ok = f.resolve(x.Schema, x.Table, "")
+	}
+	return name, ok && field == ""
+}
+
+// numberParams finds the variables of $1, $2, …, of which some have no name.
+func (f *plpgsqlFrame) numberParams(ctx *Context) {
+	r, input := f.routine, 0
+	for i, t := range r.ArgTypes {
+		out := i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t")
+		at := input
+		if r.IsProcedure {
+			at = i
+		}
+		if !out {
+			input++
+		}
+		if i < len(r.ArgNames) && r.ArgNames[i] != "" {
+			if v := f.scopes[0].variable(r.ArgNames[i]); v != nil {
+				f.params = append(f.params, v)
+				continue
+			}
+		}
+		value, typ := NullDatum, parameterType(t)
+		if !out && at < len(ctx.Params) {
+			value = ctx.Params[at]
+			if at < len(f.paramTypes) {
+				typ = parameterType(f.paramTypes[at])
+			}
+		}
+		v := f.newVariable(typ, value)
+		v.fields = fieldsOfType(ctx, typ)
+		f.params = append(f.params, v)
+	}
+}
+
+// parameter is the variable $n.
+func (f *plpgsqlFrame) parameter(name string) *plVariable {
+	n, err := strconv.Atoi(strings.TrimPrefix(name, "$"))
+	if err != nil || n < 1 || n > len(f.params) {
+		return nil
+	}
+	return f.params[n-1]
+}
+
+// aliased is the variable that a declaration with ALIAS FOR names.
+func (f *plpgsqlFrame) aliased(names []string) *plVariable {
+	if strings.HasPrefix(names[0], "$") {
+		return f.parameter(names[0])
+	}
+	b, c := "", ""
+	if len(names) > 1 {
+		b = names[1]
+	}
+	if len(names) > 2 {
+		c = names[2]
+	}
+	if name, _, ok := f.resolve(names[0], b, c); ok {
+		return f.variable(name)
+	}
+	return nil
 }
 
 // declare evaluates a declaration and shows its variable.
-func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) (shown, error) {
+func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
+	if d.AliasFor != nil {
+		v := f.aliased(d.AliasFor)
+		if v == nil {
+			return &ExecError{Code: "42704", Message: fmt.Sprintf("variable \"%s\" does not exist", strings.Join(d.AliasFor, "."))}
+		}
+		f.show(d.Name, v)
+		return nil
+	}
 	typ, value, err := f.initialValue(d, ctx)
 	if err != nil {
-		return shown{}, err
+		return err
 	}
 	v := f.local(d, typ, value)
+	v.constant = d.Constant
 	if err := f.noteNotNull(d, v.slot); err != nil {
-		return shown{}, err
+		return err
 	}
 	v.fields = fieldsOfType(ctx, typ)
-	return f.show(d.Name, v), nil
+	f.show(d.Name, v)
+	return nil
 }
 
 // fieldsOf are the fields of the composite variable name.
 func (f *plpgsqlFrame) fieldsOf(name string) []catalog.CompositeField {
-	if v := f.names[name]; v != nil {
+	if v := f.variable(name); v != nil {
 		return v.fields
 	}
 	return nil
@@ -101,7 +264,7 @@ func (f *plpgsqlFrame) fieldsOf(name string) []catalog.CompositeField {
 
 // cell finds the slot with a field of a record variable or of a trigger's row.
 func (f *plpgsqlFrame) cell(name, field string) (int, bool) {
-	if v := f.names[name]; v != nil {
+	if v := f.variable(name); v != nil {
 		if slot, ok := v.cells[field]; ok {
 			return slot, true
 		}
@@ -123,9 +286,26 @@ func (f *plpgsqlFrame) isTriggerRow(name string) bool {
 // the way PostgreSQL's expanded-record representation does. M0118-0008
 // (plpgsql-toast assign5/6).
 func (f *plpgsqlFrame) isRecordVar(name string) bool {
-	v := f.names[strings.TrimSpace(name)]
-	return v != nil && (len(v.fields) > 0 || f.types[v.slot].Name == "record" ||
-		f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[v.slot])) > 0)
+	v := f.variable(name)
+	return v != nil && f.isRecord(v)
+}
+
+func (f *plpgsqlFrame) isRecord(v *plVariable) bool {
+	return len(v.fields) > 0 || f.types[v.slot].Name == "record" ||
+		f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[v.slot])) > 0
+}
+
+// loopFlow is LOOP_RC_PROCESSING: whether the loop with the label ends after flow, and what
+// it then gives to what is around it.
+func (f *plpgsqlFrame) loopFlow(label string, flow controlFlow) (leave bool, out controlFlow) {
+	if flow != flowExit && flow != flowContinue {
+		return flow != flowNone, flow
+	}
+	if f.exitLabel != "" && f.exitLabel != label {
+		return true, flow
+	}
+	f.exitLabel = ""
+	return flow == flowExit, flowNone
 }
 
 // bindRecordRowComposite binds a query result row to a record/composite PL/pgSQL
@@ -134,7 +314,7 @@ func (f *plpgsqlFrame) isRecordVar(name string) bool {
 // field schema, so that `r.field` reads, `r.field := …` field assignment, and
 // `r::text` reassembly all observe the row. M0118-0008 (plpgsql-toast assign3/4/5/6).
 func bindRecordRowComposite(name string, row Row, schema optimizer.Schema, frame *plpgsqlFrame, ctx *Context) {
-	v := frame.names[name]
+	v := frame.variable(name)
 	if v == nil {
 		return
 	}

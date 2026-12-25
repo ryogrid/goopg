@@ -183,6 +183,10 @@ func plpgsqlStmtTypename(stmt plpgsql.Stmt) string {
 		return "assignment"
 	case *plpgsql.IfStmt:
 		return "IF"
+	case *plpgsql.CaseStmt:
+		return "CASE"
+	case *plpgsql.AssertStmt:
+		return "ASSERT"
 	case *plpgsql.LoopStmt:
 		return "LOOP"
 	case *plpgsql.WhileStmt:
@@ -404,7 +408,7 @@ func compileErrorAtCreate(ctx *Context, se *plpgsql.SyntaxError, name, body stri
 	if se.NoPos {
 		return ee
 	}
-	ee.Context, ee.Pos = "", se.Pos
+	ee.Context, ee.Pos = se.Context, se.Pos
 	return errorInBody(ctx, body, ee)
 }
 
