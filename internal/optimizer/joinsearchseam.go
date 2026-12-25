@@ -743,7 +743,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(conjuncts, synth...)
 	}
 	foreign := planStateOf(cat).hasForeignLeaves()
-	outerRefs := !ctx.existsSublinkBody || foreign
+	outerRefs := !ctx.existsSublinkBody
 	conjuncts = constantClasses(conjuncts, scans, outerRefs)
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
@@ -1026,6 +1026,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		pruned = pruned || scans[i] != whole
 	}
 	if pruned {
+		planStateOf(cat).stopWhenPruned()
 		ctx.renumberMembers(scans)
 	}
 	for _, lk := range outerLinks {

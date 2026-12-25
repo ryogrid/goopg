@@ -1788,6 +1788,9 @@ type Join struct {
 	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
 	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
 	MergeKeyDesc []bool
+	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
+	// it need not read them to the end before the first row.
+	InputsSorted bool
 	BuildLeft bool // hash join: build on left input instead of right
 	// ParallelHash marks PG's `parallel_hash = true` hash join
 	// (try_partial_hashjoin_path, joinpath.c:1290-1297): the build side is a
@@ -4162,7 +4165,29 @@ func (n *SetOp) Output() Schema {
 	if n.pinnedSchema != nil {
 		return n.pinnedSchema
 	}
-	return n.Left.Output()
+	if n.Right == nil {
+		return n.Left.Output()
+	}
+	return withCommonTypmods(n.Left.Output(), n.Right.Output())
+}
+
+// withCommonTypmods is select_common_typmod: a column keeps its typmod only if both
+// branches have the same.
+func withCommonTypmods(l, r Schema) Schema {
+	out := l
+	for i := range min(len(l), len(r)) {
+		if len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args) {
+			continue
+		}
+		if &out[0] == &l[0] {
+			out = slices.Clone(l)
+		}
+		out[i].Type.Args = nil
+		if n := out[i].Type.Name; n == "char" || n == "character" {
+			out[i].Type.Name = "bpchar" // without a length these are other types
+		}
+	}
+	return out
 }
 
 // Distinct eliminates duplicate rows from its child, implementing

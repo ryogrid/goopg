@@ -42,3 +42,10 @@ select distinct on (a) a, generate_series(1,2) g from (values (1),(1),(2)) t(a) 
 select distinct on (b) generate_series(1,2) g from (values (1,5),(1,4),(2,3)) t(a,b) order by b, g desc fetch first 2 rows with ties;
 select distinct on (g) generate_series(1,2) g from (values (1,5),(1,4),(2,3)) t(a,b) order by g, a desc, b;
 select distinct on (a+b) generate_series(1,2) g from (values (1,5),(2,4),(2,3)) t(a,b) order by a+b;
+select distinct on (1) x as a, y is null as p, x as b from t order by 1, 2, 3;
+select distinct on (a) x as a, x as b from t order by 1, 2;
+select distinct on (a) x as a, x as b from t order by x, 2;
+select distinct on (a) x as a, t.x as b from t order by t.x, 2;
+select distinct on (1) x as a, x as b from t order by 2, 1;
+select distinct on (2) x as a, x as b from t order by 1, 2;
+select distinct on (b, a) x as a, x as b, z from t order by 1, 2, 3;

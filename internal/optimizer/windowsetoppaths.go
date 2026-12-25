@@ -496,7 +496,7 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// only) placement rule.
 	addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
 
-	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp)
+	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp, ps.EnableHashAgg)
 	// M0140-0006b-2: the upper-rel Gather reader — the live site. Reads the
 	// PartialPathlist addPartialSetOpPath files above (which also stamps
 	// ConsiderParallel, the flag the reader gates on, so this must run
@@ -721,12 +721,7 @@ func setOpStreams(n *SetOp) bool {
 // qual-checking or projection", pathnode.c:3862). Every output column is a
 // comparison column here: goopg's `computeBuffered` keys on the whole row.
 //
-// PG's SETOP_SORTED strategy has no goopg counterpart (one executor form) and
-// therefore no candidate; PG's two hash-arm `disabled_nodes` bumps
-// (`enable_hashagg` off, and the hash table not fitting `hash_mem`) are also
-// omitted — with a single candidate a disabled-node count cannot change a
-// selection, and inventing one would only leak into `DisabledNodes` sums
-// above. Both are resume points for the day a sorted set-op form exists.
+// The sorted form of INTERSECT and EXCEPT is addSortedSetOpPath's.
 func costSetOp(cp costParams, streaming bool, leftStartup, leftTotal, leftRows,
 	rightStartup, rightTotal, rightRows, outputRows float64, numCols int) Cost {
 	_ = rightStartup
@@ -738,8 +733,33 @@ func costSetOp(cp costParams, streaming bool, leftStartup, leftTotal, leftRows,
 	return Cost{Startup: startup, Total: startup + cp.cpuOperatorCost*outputRows}
 }
 
-// addSetOpPaths offers the one candidate the executor can run for this node.
-func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams) {
+// setOpHashDisabled says that create_setop_path (pathnode.c) counts the hashed form
+// of an INTERSECT or EXCEPT as disabled: enable_hashagg is off, or the hash table
+// does not look like it fits into hash_mem. These are two disabled nodes if both hold.
+func setOpHashDisabled(setOpRel *RelOptInfo, n *SetOp, cp costParams, enableHashAgg bool) (disabled int) {
+	if n.Op != parser.SetOpIntersect && n.Op != parser.SetOpExcept {
+		return 0
+	}
+	if !enableHashAgg {
+		disabled++
+	}
+	const sizeofMinimalTupleHeader = 16
+	entry := float64((nodeTupleWidth(n.Left)+7)&^7 + sizeofMinimalTupleHeader)
+	groups := setOpRel.Rows
+	if n.All {
+		distinct := *n
+		distinct.All = false
+		groups = float64(estimateSetOp(&distinct))
+	}
+	if cp.workMem > 0 && entry*groups > float64(cp.workMem) {
+		disabled++
+	}
+	return disabled
+}
+
+// addSetOpPaths offers what the executor can run for this node: the sorted form of
+// an INTERSECT or EXCEPT beside the hashed one.
+func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams, enableHashAgg bool) {
 	streaming := setOpStreams(setOpNode)
 	producer := setOpHashedProducer
 	if streaming {
@@ -748,7 +768,7 @@ func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, c
 	addPath(setOpRel, &Path{
 		Kind: PathSetOp, SetOp: setOpNode,
 		Rel: setOpRel, Rows: setOpRel.Rows,
-		DisabledNodes: lseed.DisabledNodes + rseed.DisabledNodes,
+		DisabledNodes: lseed.DisabledNodes + rseed.DisabledNodes + setOpHashDisabled(setOpRel, setOpNode, cp, enableHashAgg),
 		Cost: costSetOp(cp, streaming,
 			lseed.Cost.Startup, lseed.Cost.Total, lseed.Rows,
 			rseed.Cost.Startup, rseed.Cost.Total, rseed.Rows,
@@ -776,9 +796,8 @@ func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, c
 // TPC-DS Q38/Q87's first arm elects HashAggregate once the arm's date range
 // is estimated PG's way (M0146-0005s), and PG still plans SetOp over Unique.
 //
-// Not ported (ledgered): PG also offers the sorted arm over an explicitly
-// Sorted cheapest input when the arm has no presorted path; that candidate
-// only wins under a LIMIT's fractional election.
+// An arm without a sorted path gets a Sort, as in PG. That candidate wins when the
+// hashed one is disabled or under a LIMIT's fractional election.
 func addSortedSetOpPath(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams) {
 	if setOpNode.Op != parser.SetOpIntersect && setOpNode.Op != parser.SetOpExcept {
 		return
@@ -814,15 +833,15 @@ func addSortedSetOpPath(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *Set
 // sortedSetOpArm returns the arm a sorted SetOp reads and its seed path: the
 // arm itself when its plan is already sorted on every output column, or,
 // for a hashed DISTINCT arm, the Sort + Unique candidate distinctCandidates
-// prices over the same input (createDistinctPaths' seed, rebuilt). nil when
-// the arm has no sorted form.
+// prices over the same input (createDistinctPaths' seed, rebuilt). Any other
+// arm gets a Sort; nil when a column has no order.
 func sortedSetOpArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node, *Path) {
 	if setOpArmSortedAllCols(arm) {
 		return arm, seed
 	}
 	d, ok := arm.(*Distinct)
 	if !ok || d.Child == nil {
-		return nil, nil
+		return sortedArm(setOpRel, arm, seed, cp)
 	}
 	distinctRel := &RelOptInfo{}
 	sizeDistinctRelFromNode(distinctRel, d)
@@ -831,9 +850,23 @@ func sortedSetOpArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (
 	_, unique := distinctCandidates(distinctRel, child, d, d.Child, cp, PlannerSettings{EnableHashAgg: true})
 	node, _ := createPlanNode(unique)
 	if node == nil || !setOpArmSortedAllCols(node) {
-		return nil, nil
+		return sortedArm(setOpRel, arm, seed, cp)
 	}
 	return node, seedPathForNode(setOpRel, node)
+}
+
+// sortedArm puts a Sort over all columns above arm.
+func sortedArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node, *Path) {
+	keys := distinctAllColKeys(arm)
+	if len(keys) == 0 || slices.ContainsFunc(keys, func(k SortKey) bool { return !groupingExprSortable(k.Expr) }) {
+		return nil, nil
+	}
+	sp := sortPathForBounded(seed, pathkeysForSortKeys(keys), cp, -1)
+	srt := &Sort{pos: arm.Pos(), Child: arm, Keys: keys}
+	srt.setPlanCost(PlanCost{StartupCost: sp.Cost.Startup, TotalCost: sp.Cost.Total, PlanRows: sp.Rows, PlanWidth: TupleWidth(arm.Output())})
+	p := newPrebuiltPath(setOpRel, srt)
+	p.Rows, p.Cost, p.DisabledNodes = sp.Rows, sp.Cost, sp.DisabledNodes
+	return srt, p
 }
 
 // setOpArmSortedAllCols reports whether a set-operation arm's finished plan

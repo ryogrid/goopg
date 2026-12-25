@@ -1,0 +1,203 @@
+-- partitions are pruned before the plan is made; each use of a table has its own
+CREATE TABLE pe (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE
+CREATE TABLE pe1 PARTITION OF pe FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE pe2 PARTITION OF pe FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+CREATE TABLE pe3 PARTITION OF pe FOR VALUES FROM (200) TO (300);
+CREATE TABLE
+CREATE TABLE pf (id int, w int) PARTITION BY RANGE (id);
+CREATE TABLE
+CREATE TABLE pf1 PARTITION OF pf FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE pf2 PARTITION OF pf FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+CREATE TABLE pf3 PARTITION OF pf FOR VALUES FROM (200) TO (300);
+CREATE TABLE
+INSERT INTO pe SELECT g, g % 10 FROM generate_series(0, 299) g;
+INSERT 0 300
+INSERT INTO pf SELECT g, g % 7 FROM generate_series(0, 299) g;
+INSERT 0 300
+ANALYZE pe, pf;
+ANALYZE
+CREATE VIEW pv AS SELECT * FROM pe x;
+CREATE VIEW
+CREATE FUNCTION pvol(int) RETURNS int LANGUAGE sql VOLATILE AS 'SELECT $1';
+CREATE FUNCTION
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = 5;
+     QUERY PLAN     
+--------------------
+ Seq Scan on pe1 pe
+   Filter: (id = 5)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe AS q (a, b) WHERE a = 5 AND b < 9;
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on pe1 q
+   Filter: ((b < 9) AND (a = 5))
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id IN (5, 205) AND v > 1;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Append
+   ->  Seq Scan on pe1 pe_1
+         Filter: ((id = ANY ('{5,205}'::integer[])) AND (v > 1))
+   ->  Seq Scan on pe3 pe_2
+         Filter: ((id = ANY ('{5,205}'::integer[])) AND (v > 1))
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = 5 AND id = 105;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = pvol(5);
+     QUERY PLAN     
+--------------------
+ Seq Scan on pe1 pe
+   Filter: (id = 5)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id < 100 AND v = (SELECT max(w) FROM pf WHERE id = 150);
+                     QUERY PLAN                     
+----------------------------------------------------
+ Seq Scan on pe1 pe
+   Filter: ((id < 100) AND (v = (InitPlan 1).col1))
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on pf2 pf
+                 Filter: (id = 150)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM pe JOIN pf ON pe.v = pf.w WHERE pe.id = 5 AND pf.id = 105;
+          QUERY PLAN          
+------------------------------
+ Nested Loop
+   Join Filter: (pe.v = pf.w)
+   ->  Seq Scan on pe1 pe
+         Filter: (id = 5)
+   ->  Seq Scan on pf2 pf
+         Filter: (id = 105)
+(6 rows)
+
+-- a view twice, the second time where the first is planned already
+SELECT a.id, b.id FROM pv a, pv b WHERE a.id = 5 AND b.id = 105;
+ id | id  
+----+-----
+  5 | 105
+(1 row)
+
+SELECT id, (SELECT v FROM pv WHERE id = 156) FROM pv WHERE id = 5;
+ id | v 
+----+---
+  5 | 6
+(1 row)
+
+SELECT a.id, (SELECT v FROM pv WHERE id = 156), (SELECT count(*) FROM pv WHERE id >= a.id) FROM pv a JOIN pf USING (id) WHERE a.id = 5;
+ id | v | count 
+----+---+-------
+  5 | 6 |   295
+(1 row)
+
+SELECT a.id, b.w, (SELECT v FROM pv WHERE id = 156 + b.w) FROM pv a JOIN pf b ON a.id = b.id WHERE a.id = 5;
+ id | w | v 
+----+---+---
+  5 | 5 | 1
+(1 row)
+
+SELECT id, (SELECT sum(v) FROM pv c WHERE c.id = pv.id + 200) FROM pv JOIN pf USING (id) WHERE id = 5 UNION ALL SELECT id, v FROM pv WHERE id = 250 ORDER BY 1;
+ id  | sum 
+-----+-----
+   5 |   5
+ 250 |   0
+(2 rows)
+
+WITH c AS (SELECT a.id, b.w FROM pv a JOIN pf b ON a.id = b.id) SELECT x.id, y.w FROM c x, c y WHERE x.id = 5 AND y.id = 105;
+ id | w 
+----+---
+  5 | 0
+(1 row)
+
+SELECT count(*) FROM pe a LEFT JOIN pf b ON a.id = b.id AND b.id = 5;
+ count 
+-------
+   300
+(1 row)
+
+SELECT count(*), count(b.id) FROM pe a LEFT JOIN pf b ON a.id = b.id AND a.id = 5 WHERE a.id < 200;
+ count | count 
+-------+-------
+   200 |     1
+(1 row)
+
+PREPARE pj(int, int) AS SELECT a.id, b.w, (SELECT v FROM pv WHERE id = $2) FROM pv a JOIN pf b ON a.id = b.id WHERE a.id = $1;
+PREPARE
+EXECUTE pj(5, 156);
+ id | w | v 
+----+---+---
+  5 | 5 | 6
+(1 row)
+
+EXECUTE pj(105, 6);
+ id  | w | v 
+-----+---+---
+ 105 | 0 | 6
+(1 row)
+
+EXPLAIN (COSTS OFF) UPDATE pe SET v = v + 1 WHERE id = 5;
+         QUERY PLAN         
+----------------------------
+ Update on pe
+   Update on pe1 pe_1
+   ->  Seq Scan on pe1 pe_1
+         Filter: (id = 5)
+(4 rows)
+
+UPDATE pe SET v = pf.w FROM pf WHERE pe.id = pf.id AND pe.id = 105 RETURNING pe.*;
+ id  | v 
+-----+---
+ 105 | 0
+(1 row)
+
+UPDATE 1
+SELECT * FROM pe WHERE id = 5 OR nosuch = 1;
+ERROR:  column "nosuch" does not exist
+LINE 1: SELECT * FROM pe WHERE id = 5 OR nosuch = 1;
+                                         ^
+-- the first planning ends in the first branch of a set operation, which has a join
+SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT id, v FROM pe WHERE id = 107 ORDER BY 1;
+ id  | w 
+-----+---
+   5 | 5
+ 107 | 7
+(2 rows)
+
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 AND pf.w > 0 UNION SELECT id FROM pf WHERE id IN (7, 207) ORDER BY 1 DESC LIMIT 2;
+ id  
+-----
+ 207
+   7
+(2 rows)
+
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 EXCEPT SELECT 5;
+ id 
+----
+(0 rows)
+
+EXPLAIN (COSTS OFF) SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT 1, 2;
+           QUERY PLAN           
+--------------------------------
+ Append
+   ->  Nested Loop
+         ->  Seq Scan on pe1 pe
+               Filter: (id = 5)
+         ->  Seq Scan on pf1 pf
+               Filter: (id = 5)
+   ->  Result
+(7 rows)
+

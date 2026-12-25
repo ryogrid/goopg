@@ -662,6 +662,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
+	s.conjuncts = prob.conjuncts
 	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
 		return joinlistRel{}, err
@@ -696,7 +697,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0200: an ANTI join's qual is never a class member (it is
 	// outerjoin-delayed in PG's distribute_qual_to_rels), so its RHS's
 	// clauses stay out of the equivalence classes.
-	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis))
+	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis), nullableSides(sjis)...)
 	s.clauses.dropVolatileKeys(prob.cat)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
@@ -970,6 +971,22 @@ func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 		}
 	}
 	return r
+}
+
+// nullableSides are the sides that the outer joins fill up with NULLs.
+func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
+	for _, sj := range sjis {
+		if sj == nil {
+			continue
+		}
+		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull {
+			sides = append(sides, sj.SynRighthand)
+		}
+		if sj.Jointype == parser.JoinFull {
+			sides = append(sides, sj.SynLefthand)
+		}
+	}
+	return sides
 }
 
 func onlySemiJoins(sjis []*SpecialJoinInfo) bool {

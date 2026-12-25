@@ -311,6 +311,9 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		return it, nil, false
 	}
 	cat = ViewCatalog(cat, view)
+	if st := planStateOf(cat); st != nil {
+		st.prune.queries = true
+	}
 	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[b.Name] != nil {
 			return false
@@ -333,7 +336,11 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		return it, nil, false
 	}
 	out := it
-	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: view.View}
+	query := view.View
+	if rv.ViewBody != nil {
+		query = rv.ViewBody // with conditions that left WHERE
+	}
+	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: query}
 	if out.Base.Alias == "" {
 		out.Base.Alias = view.Name
 	}

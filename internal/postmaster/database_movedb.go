@@ -68,8 +68,8 @@ func (s *Server) alterDatabaseSetTablespace(name, spcName, liveDBName, actingRol
 		return nil
 	}
 	if s.cfg.Activity != nil {
-		if n := s.cfg.Activity.CountByDatName(name); n > 0 {
-			return &databaseDDLError{code: errcodes.ObjectInUse, msg: fmt.Sprintf("database %q is being accessed by other users", name)}
+		if n := s.otherBackendsStay(name, liveDBName); n > 0 {
+			return &databaseDDLError{code: errcodes.ObjectInUse, msg: fmt.Sprintf("database \"%s\" is being accessed by other users", name), detail: busyDatabaseDetail(n)}
 		}
 	}
 	if s.cfg.Pool == nil || s.cfg.Pool.Manager().DataDir() == "" {
