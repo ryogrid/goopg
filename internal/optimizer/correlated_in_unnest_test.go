@@ -74,6 +74,10 @@ func assertCorrelatedInKeepsBothConjuncts(t *testing.T, sql string) {
 	if j.LeftKey != nil {
 		conj++
 	}
+	// Or the class {x, y, z} has one of them at the join and y = z at the scan.
+	if f, ok := j.Right.(*Filter); ok && conj == 1 {
+		count(f.Predicate)
+	}
 	if conj < 2 {
 		t.Fatalf("semi join carries %d conjunct(s), want the IN equality AND the correlation qual: %s",
 			conj, planString(node))

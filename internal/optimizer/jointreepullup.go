@@ -2197,7 +2197,7 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 		leafWidths:   leafWidths,
 		opaque:       opaqueLeaves(leafScans),
 		bodyBindings: bodyCtx.bindings,
-		quals:        append(links, quals...),
+		quals:        append(quals, links...),
 		children:     children,
 		largChildren: largChildren,
 	}, "", true

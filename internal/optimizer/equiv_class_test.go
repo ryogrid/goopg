@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -101,30 +102,36 @@ func TestEquivClassMultiHop(t *testing.T) {
 	}
 }
 
-// TestEquivClassRespectsTypes pins that classes do NOT
-// merge across SQL types (int4 = int8 stays as a literal
-// predicate, not converted to closure). (M0075-0001.)
+// The integer types are of one operator family, so of one class; int4 = numeric
+// compares after a cast.
 func TestEquivClassRespectsTypes(t *testing.T) {
-	a := makeColRef("a", 1, "int4")
-	b := makeColRef("b", 2, "int4")
-	c := makeColRef("c", 3, "int8") // different type!
-	conjuncts := []Expr{
-		makeEqExpr(a, b),
-		makeEqExpr(b, c), // cross-type — excluded
+	a, b := makeColRef("a", 1, "int4"), makeColRef("b", 2, "int4")
+	for typ, want := range map[string]int{"int8": 1, "numeric": 0} {
+		c := makeColRef("c", 3, typ)
+		if synth := inferTransitiveEqualities([]Expr{makeEqExpr(a, b), makeEqExpr(b, c)}); len(synth) != want {
+			t.Errorf("%s: %d equalities, want %d", typ, len(synth), want)
+		}
 	}
-	synth := inferTransitiveEqualities(conjuncts)
-	// {a,b} is a class; {c} is alone. No closure to add.
-	// (Specifically: a=c should NOT be synthesised since
-	// b=c was excluded due to type mismatch.)
-	for _, e := range synth {
-		la, lb, ok := isColumnRefEquality(e)
-		if !ok {
-			continue
+}
+
+// Members of one relation are equated in a chain, in the order of the conditions
+// (generate_base_implied_equalities_no_const), those of two relations in pairs.
+func TestScanEqualities(t *testing.T) {
+	x, b, a, i := makeColRef("x", 1, "int4"), makeColRef("b", 2, "int4"), makeColRef("a", 2, "int4"), makeColRef("i", 2, "int4")
+	b.Index, a.Index, i.Index = 1, 2, 3
+	names := func(conds ...Expr) string {
+		var out []string
+		for _, e := range inferTransitiveEqualities(conds) {
+			l, r, _ := isColumnRefEquality(e)
+			out = append(out, l.Name+"="+r.Name)
 		}
-		if la.Type.Name != lb.Type.Name {
-			t.Errorf("synthesised cross-type predicate: %v = %v (types %s vs %s)",
-				la.Name, lb.Name, la.Type.Name, lb.Type.Name)
-		}
+		return strings.Join(out, " ")
+	}
+	if got := names(makeEqExpr(x, i), makeEqExpr(x, a), makeEqExpr(x, b)); got != "i=a a=b" {
+		t.Errorf("chain is %q", got)
+	}
+	if got := names(makeEqExpr(x, i), makeEqExpr(i, a), makeEqExpr(a, b)); got != "a=x b=x" && got != "x=a x=b" {
+		t.Errorf("with the chain written: %q", got)
 	}
 }
 

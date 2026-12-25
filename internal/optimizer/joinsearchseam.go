@@ -968,6 +968,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	conjuncts = append(conjuncts, reduced...)
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
+	conjuncts = append(conjuncts, semiScanEqualities(append(slices.Clip(ecInner), reduced...), semiQuals, spans, ctx.joinInfoList, outerNullable)...)
 	if links := antiLinks(ctx.joinInfoList, semiQuals, spans); len(links) > 0 {
 		for _, lk := range outerLinks {
 			lk.pred = nil // done above

@@ -348,10 +348,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 	// member — M0146-0005do), explicit and inferred alike — the whole
 	// point of 04 §5 is that an inferred member is a full member of its class.
 	ec := newEquivClasses()
-	// order replays process_equivalence to record PG's member order;
-	// orderOf maps a member to its list in `order`.
-	var order [][]columnIdent
-	orderOf := map[columnIdent]int{}
+	order := memberOrder{}
 	l.ecPairs = map[[2]columnIdent]bool{}
 	// classKey remembers, per clause, the ident to look the class up by after
 	// all unions are done (a root chosen mid-build can be superseded).
@@ -359,25 +356,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 
 	equate := func(li, rid columnIdent) {
 		l.ecPairs[orderedPair(li, rid)] = true
-		i, lin := orderOf[li]
-		j, rin := orderOf[rid]
-		switch {
-		case !lin && !rin:
-			orderOf[li], orderOf[rid] = len(order), len(order)
-			order = append(order, []columnIdent{li, rid})
-		case lin && !rin:
-			orderOf[rid] = i
-			order[i] = append(order[i], rid)
-		case !lin && rin:
-			orderOf[li] = j
-			order[j] = append(order[j], li)
-		case i != j:
-			for _, m := range order[j] {
-				orderOf[m] = i
-			}
-			order[i] = append(order[i], order[j]...)
-			order[j] = nil
-		}
+		order.equate(li, rid)
 	}
 	add := func(e Expr, inferred bool) {
 		relids, ok := relidsOfExpr(e, spans)
@@ -461,8 +440,8 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 			continue
 		}
 		if li, _, ok := ecEqualityIdents(ri.clause); ok {
-			if i, in := orderOf[li]; in {
-				l.ecMembers[ri.ecID] = order[i]
+			if class := order[li]; class != nil {
+				l.ecMembers[ri.ecID] = class.members
 			}
 		}
 	}
@@ -762,7 +741,7 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 			im = append(im, m)
 		}
 	}
-	if len(om) == 0 || len(im) == 0 || !l.allEquated(om) || !l.allEquated(im) {
+	if len(om) == 0 || len(im) == 0 || !l.connected(om) || !l.connected(im) {
 		return nil
 	}
 	// A column goes before an expression on each side: best_score of
@@ -800,18 +779,6 @@ func (ri *restrictInfo) written() *restrictInfo {
 		return ri.flipOf
 	}
 	return ri
-}
-
-// allEquated reports whether every pair of ms is equated by a clause.
-func (l *restrictInfoList) allEquated(ms []columnIdent) bool {
-	for i := range ms {
-		for j := i + 1; j < len(ms); j++ {
-			if !l.ecPairs[orderedPair(ms[i], ms[j])] {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // oneClausePerEquatedClass is oneClausePerEquivClass for clauses that a join

@@ -127,16 +127,7 @@ func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*
 // belong to no class. inner holds the conjuncts that were taken the first time.
 // It returns all three lists as they are afterwards.
 func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet, scans []Node, outerRefs bool) (all, newInner, newSemi []Expr) {
-	outside := nullable
-	for _, sj := range joinInfo {
-		switch sj.Jointype {
-		case parser.JoinSemi:
-		case parser.JoinFull:
-			outside |= sj.SynLefthand | sj.SynRighthand
-		default:
-			outside |= sj.SynRighthand
-		}
-	}
+	outside := outsideClasses(joinInfo, nullable)
 	list := slices.Clone(inner)
 	for _, c := range semi {
 		if rs, ok := relidsOfExpr(c, spans); ok && !relsOverlap(rs, outside) {
@@ -162,6 +153,66 @@ func semiConstantClasses(conjuncts, inner, semi []Expr, spans []leafSpan, joinIn
 		}
 	}
 	return all, newInner, newSemi
+}
+
+// semiScanEqualities are the conditions between two members of one relation that the
+// equalities of semijoins give (generate_base_implied_equalities): in
+// `x.i + 1 IN (SELECT a FROM k WHERE a = x.j)` the scan of x checks x.i + 1 = x.j.
+// The arguments are as for semiConstantClasses.
+func semiScanEqualities(inner, semi []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet) []Expr {
+	outside := outsideClasses(joinInfo, nullable)
+	order := memberOrder{}
+	stated := map[[2]columnIdent]bool{}
+	exprs := map[columnIdent]Expr{}
+	rels := map[columnIdent]int{}
+	var semiMembers []columnIdent
+	for i, c := range slices.Concat(inner, semi) {
+		l, r, ok := ecEquality(c)
+		rs, known := relidsOfExpr(c, spans)
+		if !ok || !known || relsOverlap(rs, outside) {
+			continue
+		}
+		li, _ := memberKey(l)
+		ri, _ := memberKey(r)
+		if li == ri {
+			continue
+		}
+		order.equate(li, ri)
+		stated[orderedPair(li, ri)] = true
+		for id, e := range map[columnIdent]Expr{li: l, ri: r} {
+			if rs, _ := relidsOfExpr(e, spans); relLevel(rs) == 1 {
+				rels[id] = int(rs)
+			}
+			exprs[id] = e
+		}
+		if i >= len(inner) {
+			semiMembers = append(semiMembers, li)
+		}
+	}
+	var out []Expr
+	done := map[*orderedClass]bool{}
+	for _, m := range semiMembers {
+		if class := order[m]; !done[class] {
+			done[class] = true
+			out = append(out, scanEqualities(class.members, func(id columnIdent) int { return rels[id] }, stated, exprs)...)
+		}
+	}
+	return out
+}
+
+// outsideClasses are the relations whose conditions make nothing equal.
+func outsideClasses(joinInfo []*SpecialJoinInfo, nullable RelSet) RelSet {
+	outside := nullable
+	for _, sj := range joinInfo {
+		switch sj.Jointype {
+		case parser.JoinSemi:
+		case parser.JoinFull:
+			outside |= sj.SynLefthand | sj.SynRighthand
+		default:
+			outside |= sj.SynRighthand
+		}
+	}
+	return outside
 }
 
 // reducedPulledEqualities are the equalities, also with constants, that the

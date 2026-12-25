@@ -1,0 +1,250 @@
+-- Conditions that PostgreSQL derives from equivalence classes: between columns of one
+-- relation (generate_base_implied_equalities), across the integer types, and from the
+-- equalities of a semijoin.
+CREATE TABLE ea (i int, j int, b bigint, s smallint);
+CREATE TABLE
+CREATE TABLE eb (LIKE ea); CREATE TABLE ec (LIKE ea);
+CREATE TABLE
+CREATE TABLE
+INSERT INTO ea SELECT g, g % 50, g % 30, g % 20 FROM generate_series(1, 1000) g;
+INSERT 0 1000
+INSERT INTO eb SELECT * FROM ea; INSERT INTO ec SELECT * FROM ea;
+INSERT 0 1000
+INSERT 0 1000
+ANALYZE ea; ANALYZE eb; ANALYZE ec;
+ANALYZE
+ANALYZE
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.j;
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (ea.i = eb.i)
+         ->  Seq Scan on ea
+         ->  Hash
+               ->  Seq Scan on eb
+                     Filter: (i = j)
+(7 rows)
+
+SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.j;
+ count 
+-------
+    49
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.b;
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (ea.i = eb.i)
+         ->  Seq Scan on ea
+         ->  Hash
+               ->  Seq Scan on eb
+                     Filter: (i = b)
+(7 rows)
+
+SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.b;
+ count 
+-------
+    29
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.j AND ea.i = eb.b AND ea.i = eb.s;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (ea.i = eb.i)
+         ->  Seq Scan on ea
+         ->  Hash
+               ->  Seq Scan on eb
+                     Filter: ((i = j) AND (j = b) AND (b = s))
+(7 rows)
+
+SELECT count(*) FROM ea, eb WHERE ea.i = eb.i AND ea.i = eb.j AND ea.i = eb.b AND ea.i = eb.s;
+ count 
+-------
+    19
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb WHERE ea.i = eb.b AND eb.b = 5;
+          QUERY PLAN           
+-------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  Seq Scan on ea
+               Filter: (i = 5)
+         ->  Seq Scan on eb
+               Filter: (b = 5)
+(6 rows)
+
+SELECT count(*) FROM ea, eb WHERE ea.i = eb.b AND eb.b = 5;
+ count 
+-------
+    34
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb WHERE ea.i = eb.b AND eb.b = 5000000000;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  Seq Scan on ea
+               Filter: (i = '5000000000'::bigint)
+         ->  Seq Scan on eb
+               Filter: (b = '5000000000'::bigint)
+(6 rows)
+
+SELECT count(*) FROM ea, eb WHERE ea.i = eb.b AND eb.b = 5000000000;
+ count 
+-------
+     0
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea LEFT JOIN eb ON ea.i = eb.b WHERE ea.i = 5;
+          QUERY PLAN           
+-------------------------------
+ Aggregate
+   ->  Nested Loop Left Join
+         ->  Seq Scan on ea
+               Filter: (i = 5)
+         ->  Seq Scan on eb
+               Filter: (b = 5)
+(6 rows)
+
+SELECT count(*) FROM ea LEFT JOIN eb ON ea.i = eb.b WHERE ea.i = 5;
+ count 
+-------
+    34
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea, eb, ec WHERE ea.i = eb.b AND eb.b = ec.s AND ec.i = 7;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (eb.b = ea.i)
+         ->  Seq Scan on eb
+         ->  Hash
+               ->  Hash Join
+                     Hash Cond: (ea.i = ec.s)
+                     ->  Seq Scan on ea
+                     ->  Hash
+                           ->  Seq Scan on ec
+                                 Filter: (i = 7)
+(11 rows)
+
+SELECT count(*) FROM ea, eb, ec WHERE ea.i = eb.b AND eb.b = ec.s AND ec.i = 7;
+ count 
+-------
+    34
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea x WHERE x.i + 1 IN (SELECT i FROM eb WHERE i = x.j);
+                QUERY PLAN                 
+-------------------------------------------
+ Aggregate
+   ->  Hash Right Semi Join
+         Hash Cond: (eb.i = x.j)
+         ->  Seq Scan on eb
+         ->  Hash
+               ->  Seq Scan on ea x
+                     Filter: (j = (i + 1))
+(7 rows)
+
+SELECT count(*) FROM ea x WHERE x.i + 1 IN (SELECT i FROM eb WHERE i = x.j);
+ count 
+-------
+     0
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea x WHERE x.b IN (SELECT i FROM eb WHERE i = x.j);
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Hash Right Semi Join
+         Hash Cond: (eb.i = x.j)
+         ->  Seq Scan on eb
+         ->  Hash
+               ->  Seq Scan on ea x
+                     Filter: (j = b)
+(7 rows)
+
+SELECT count(*) FROM ea x WHERE x.b IN (SELECT i FROM eb WHERE i = x.j);
+ count 
+-------
+   203
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea x WHERE x.i IN (SELECT i FROM eb WHERE j = x.i AND i > 3);
+                    QUERY PLAN                     
+---------------------------------------------------
+ Aggregate
+   ->  Hash Semi Join
+         Hash Cond: (x.i = eb.j)
+         ->  Seq Scan on ea x
+         ->  Hash
+               ->  Seq Scan on eb
+                     Filter: ((i > 3) AND (j = i))
+(7 rows)
+
+SELECT count(*) FROM ea x WHERE x.i IN (SELECT i FROM eb WHERE j = x.i AND i > 3);
+ count 
+-------
+    46
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea x WHERE EXISTS (SELECT FROM eb WHERE eb.i = x.i AND eb.i + 0 = x.i);
+                QUERY PLAN                 
+-------------------------------------------
+ Aggregate
+   ->  Hash Semi Join
+         Hash Cond: (x.i = eb.i)
+         ->  Seq Scan on ea x
+         ->  Hash
+               ->  Seq Scan on eb
+                     Filter: (i = (i + 0))
+(7 rows)
+
+SELECT count(*) FROM ea x WHERE EXISTS (SELECT FROM eb WHERE eb.i = x.i AND eb.i + 0 = x.i);
+ count 
+-------
+  1000
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea x WHERE NOT EXISTS (SELECT FROM eb WHERE eb.i = x.i AND eb.j = x.i);
+                     QUERY PLAN                     
+----------------------------------------------------
+ Aggregate
+   ->  Hash Right Anti Join
+         Hash Cond: ((eb.i = x.i) AND (eb.j = x.i))
+         ->  Seq Scan on eb
+         ->  Hash
+               ->  Seq Scan on ea x
+(6 rows)
+
+SELECT count(*) FROM ea x WHERE NOT EXISTS (SELECT FROM eb WHERE eb.i = x.i AND eb.j = x.i);
+ count 
+-------
+   951
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ea LEFT JOIN eb ON ea.i = eb.i AND ea.i = eb.j;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Aggregate
+   ->  Hash Left Join
+         Hash Cond: ((ea.i = eb.i) AND (ea.i = eb.j))
+         ->  Seq Scan on ea
+         ->  Hash
+               ->  Seq Scan on eb
+(6 rows)
+
+SELECT count(*) FROM ea LEFT JOIN eb ON ea.i = eb.i AND ea.i = eb.j;
+ count 
+-------
+  1000
+(1 row)
+
