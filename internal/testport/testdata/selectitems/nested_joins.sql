@@ -23,3 +23,9 @@ select a.x, b.y, c.z from a, lateral (select a.id v) l join (b left join c on b.
 select a.x, sum(c.z) from a left join (b join c on b.id=c.id) on a.id=b.id group by a.x having count(b.id)=0 order by 1;
 select a.x, b.y from a join (b join c on b.id=c.id) on a.id=b.id for update of b;
 select a.x from a left join (b join c on b.id=c.id) on a.id=b.id for update;
+-- A LATERAL item below a full join.
+create temp table njl_a (id int, k int); insert into njl_a select i, i % 4 from generate_series(1, 6) i;
+create temp table njl_d (k int, n int); insert into njl_d values (1, 1), (null, 2), (3, 4), (1, 1);
+select t1.k, t2.* from njl_d t1 cross join lateral (select t3.id as k, t1.k is not null as p from njl_a t3 group by t3.id, t1.k is not null) t2 full join njl_a t5 on t1.k = t5.id order by 1, 2, 3;
+select t1.k, t5.id, p from njl_d t1 cross join lateral (select max(t3.id) as k, t1.k is not null as p from njl_a t3 where id = t1.k) t2 full join njl_a t5 on t1.k = t5.id order by 1, 2;
+select t1.k, t5.id, p from njl_a t5 full join (njl_d t1 left join lateral (select t3.id as k, t1.k as p from njl_a t3 offset 0) t2 on t1.n = t2.k) on t1.k = t5.id order by 1, 2, 3;

@@ -93,7 +93,7 @@ func TestPort_RowSecurityAndClusterSurviveRestart(t *testing.T) {
 	}
 	check("before")
 	for _, want := range []string{
-		`USING ((id IN (1, 2, 3))) WITH CHECK ((owner LIKE 'a''%'))`,
+		`USING ((id = ANY (ARRAY[1, 2, 3]))) WITH CHECK ((owner ~~ 'a''%'::text))`,
 		`USING ((EXISTS (SELECT 1 FROM public.r AS r(id, owner, n) WHERE r.owner = o.owner) OR owner IN (SELECT owner FROM public.r AS r(id, owner, n) WHERE n::numeric(5,1) > 1)))`,
 	} {
 		if !strings.Contains(before["postgres"], want) {

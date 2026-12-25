@@ -431,6 +431,8 @@ func boundaryWalkChildren(n Node) []Node {
 		return []Node{x.Child}
 	case *Sort:
 		return []Node{x.Child}
+	case *IncrementalSort:
+		return []Node{x.Child}
 	case *Limit:
 		return []Node{x.Child}
 	case *Distinct:

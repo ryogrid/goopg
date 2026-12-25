@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -196,14 +195,24 @@ type subqueryOutputs struct {
 	exprs     []Expr
 }
 
-// markForeignLeavesOf notes for the foreign scans below p, the select list of a
-// simple subquery, how the query around it names their columns.
-func markForeignLeavesOf(p *Project, sourceIdx int16, name string, schema Schema) {
-	if sourceIdx == 0 || len(schema) != len(p.Targets) {
+// firstInFrom is the first item of the FROM list, which copies of s share.
+func firstInFrom(s *parser.SelectStmt) *parser.RangeVar {
+	if len(s.From) == 0 {
+		return nil
+	}
+	return &s.From[0]
+}
+
+// markForeignLeavesOf notes for the foreign scans of the simple subquery s, whose
+// select list is p, how the query around it names their columns. The scans of
+// subqueries below s have their own level: a column of theirs can have the name
+// and the number of one of s.
+func markForeignLeavesOf(p *Project, s *parser.SelectStmt, sourceIdx int16, name string, schema Schema) {
+	if from := firstInFrom(s); sourceIdx == 0 || len(schema) != len(p.Targets) || from == nil {
 		return
 	}
 	for _, l := range foreignLeavesOf(p.Child) {
-		if l.need != nil && l.Operation == ForeignSelect {
+		if l.need != nil && l.need.from == firstInFrom(s) && l.Operation == ForeignSelect {
 			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: p.Targets}
 		}
 	}
@@ -211,7 +220,7 @@ func markForeignLeavesOf(p *Project, sourceIdx int16, name string, schema Schema
 
 // narrow applies outer, the need of the query around the subquery of n. The search
 // of the subquery has planned the scan already when that is known.
-func (n *ForeignScan) narrow(outer *foreignNeed, cat catalog.Catalog) error {
+func (n *ForeignScan) narrow(outer *foreignNeed) error {
 	c := n.ctx
 	if n.Planned && (c == nil || c.Join != nil || c.Upper != nil || n.limited || n.path == nil || n.path.RequiredOuter != 0) {
 		return nil
@@ -227,21 +236,38 @@ func (n *ForeignScan) narrow(outer *foreignNeed, cat catalog.Catalog) error {
 	}
 	scan := *c.Scan
 	scan.need, scan.outputs = need, nil
-	rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
-	rel.NCols, rel.baseLeaf = len(scan.schema), c.Rel.baseLeaf
-	again := newFdwRelContext(cat, rel, &scan, c.Restrict)
+	rel := newRelOptInfo(c.Rel.Relids, float64(scan.EstRelRows), tupleWidth(scan.schema))
+	rel.NCols, rel.baseLeaf, rel.baseOffset = len(scan.schema), c.Rel.baseLeaf, c.Rel.baseOffset
+	again := newFdwRelContext(c.Env.Cat, rel, &scan, c.Restrict)
+	again.search, again.Offset, again.QueryPathkeys, again.joined = c.search, c.Offset, c.QueryPathkeys, c.joined
+	again.setNeeded(c.Restrict)
+	rel.foreign = again
 	if err := again.setForeignSize(); err != nil {
 		return err
 	}
 	if err := again.setForeignPathlist(); err != nil {
 		return err
 	}
+	// The plan of the subquery can rely on the order of the first path.
+	var path *Path
+	for _, p := range rel.Pathlist {
+		if p.RequiredOuter == 0 && pathkeysContainedIn(p.Pathkeys, n.path.Pathkeys) && (path == nil || p.Cost.Total < path.Cost.Total) {
+			path = p
+		}
+	}
+	if path == nil {
+		return nil
+	}
 	// The conditions checked here are those of the first plan, in the filter above.
-	planned, _, err := again.plan(rel.CheapestTotal)
+	planned, _, err := again.plan(path)
 	if err != nil {
 		return err
 	}
-	stampPlanCost(planned, rel.CheapestTotal)
+	stampPlanCost(planned, path)
+	planned.searchedTree = n.searchedTree
+	if planned.searchRel == c.Rel {
+		planned.searchRel = rel // the joins above take their estimates from it
+	}
 	*n = *planned
 	return nil
 }
