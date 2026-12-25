@@ -153,9 +153,13 @@ func withCTEOrigins(w *parser.WithClause, cat catalog.Catalog, ctes map[string][
 	for k, v := range ctes {
 		next[k] = v
 	}
-	for _, c := range w.CTEs {
+	items, err := w.Items()
+	if err != nil {
+		return ctes
+	}
+	for _, c := range items {
 		var cols []colOrigin
-		if c.Query != nil && !w.Recursive {
+		if c.Query != nil && !c.Recursive {
 			cols = targetOrigins(c.Query, cat, next)
 		}
 		cols = renameOrigins(cols, c.Columns)

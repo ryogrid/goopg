@@ -67,3 +67,11 @@ INSERT INTO loc SELECT a, 9 FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x
 SELECT * FROM remote('SELECT count(*) FROM (SELECT a, random() FROM f1 WHERE a < 3) x');
 SELECT * FROM remote('SELECT a FROM (SELECT a, random() FROM f1) x ORDER BY a LIMIT 2');
 SELECT a, count(*) FROM (SELECT a, note(b) FROM f1 WHERE a < 3) x GROUP BY a ORDER BY a;
+-- The outputs of a grouping by partitions are not columns of the scans below it.
+SET enable_partitionwise_aggregate = on;
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a) x');
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a LIMIT 1000) x');
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a UNION ALL SELECT a, b FROM f1) x');
+SELECT * FROM remote('SELECT x.s, loc.b FROM loc LEFT JOIN (SELECT a, b % 7 AS m, max(c) AS s FROM pt WHERE odd(a) GROUP BY a, b % 7) x ON x.a = loc.a ORDER BY 2');
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT DISTINCT ON (a) a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a) x');
+RESET enable_partitionwise_aggregate;

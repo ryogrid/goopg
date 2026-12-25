@@ -333,6 +333,13 @@ func typedCastText(ctx *Context, typ catalog.Type, d Datum) (string, bool) {
 
 // elemType is the element type of an array type.
 func elemType(t catalog.Type) catalog.Type {
+	switch {
+	case t.IsArray:
+	case t.Name == "int2vector":
+		return catalog.Type{Name: "int2"}
+	case t.Name == "oidvector":
+		return catalog.Type{Name: "oid"}
+	}
 	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
 }
 

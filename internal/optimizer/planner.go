@@ -8427,7 +8427,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		castType := u.castType
 		if castType == "" {
-			castType = unnestElementCastType(typeNameWithArray(exprType(arrResolved)))
+			castType = unnestElementCastType(unnestedArrayType(arrResolved))
 		}
 		// M0148-0001i3: a cast the SQL wrote over the unnest that changes the
 		// element type is an expression over the SRF, which PG evaluates in a
@@ -8497,7 +8497,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			if strings.EqualFold(sl.srfNode.Name, "unnest") {
 				arr := sl.srfNode.Args[0]
-				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(typeNameWithArray(exprType(arr))), Wrapped: true})
+				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(unnestedArrayType(arr)), Wrapped: true})
 				continue
 			}
 			sc := newGenerateSeriesCol(sl.slotIdx, sl.srfNode.Args)
@@ -8537,9 +8537,20 @@ func arrayFuncType(x *FuncCall) catalog.Type {
 	return catalog.Type{Name: "text"}
 }
 
+func unnestedArrayType(arr Expr) string {
+	t := typeNameWithArray(exprType(arr))
+	switch t { // pg_type.typelem
+	case "int2vector":
+		return "int2[]"
+	case "oidvector":
+		return "oid[]"
+	}
+	return t
+}
+
 // unnestElemType is the type of the elements of an array, whatever its dimensions.
 func unnestElemType(arr Expr) catalog.Type {
-	at := typeNameWithArray(exprType(arr))
+	at := unnestedArrayType(arr)
 	base := at
 	for strings.HasSuffix(base, "[]") {
 		base = base[:len(base)-2]
@@ -17838,6 +17849,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	ps.KeepAppendRelsWhole = true
 	// A leading WITH (M0146-0085): its CTEs are visible to the USING source,
 	// ON and WHEN clauses; data-modifying ones run first, as for DELETE.
+	if s.With != nil && s.With.Recursive {
+		return nil, &PlanError{Pos: -1, Code: "0A000", Message: "WITH RECURSIVE is not supported for MERGE statement"}
+	}
 	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
@@ -20709,7 +20723,7 @@ func checkAnyAllArrayOperand(x *parser.InExpr, list []Expr) error {
 	if _, resolvable := ExprResultType(list[0]); !resolvable {
 		return nil
 	}
-	if exprIsArrayTyped(list[0]) {
+	if exprIsArrayTyped(list[0]) || unnestedArrayType(list[0]) != typeNameWithArray(exprType(list[0])) {
 		return nil
 	}
 	return &PlanError{Pos: x.Pos(), Code: "42809", Message: "op ANY/ALL (array) requires array on right side"}

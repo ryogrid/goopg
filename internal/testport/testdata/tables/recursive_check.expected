@@ -1,0 +1,425 @@
+-- what a query that refers to itself may look like, and the order of WITH RECURSIVE items
+create table c(id int); insert into c values (1); create table t(id int,k int); insert into t values (1,0),(2,1);
+CREATE TABLE
+INSERT 0 1
+CREATE TABLE
+INSERT 0 2
+with recursive c(id) as (select id from t where id in (select id from c) union select t.id from t join c on t.k=c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: ... as (select id from t where id in (select id from c) union s...
+                                                             ^
+with recursive c(id) as (select id from c union select t.id from t join c on t.k=c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within its non-recursive term
+LINE 1: with recursive c(id) as (select id from c union select t.id ...
+                                                ^
+with recursive c(id) as (select (select max(id) from c) union select t.id from t join c on t.k=c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: ...h recursive c(id) as (select (select max(id) from c) union s...
+                                                             ^
+with recursive c(id) as (select id from t where exists (select from c) union all select t.id from t join c on t.k=c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: ...d) as (select id from t where exists (select from c) union a...
+                                                             ^
+with recursive c(id) as (select id from (select id from c) x union all select t.id from t join c on t.k=c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within its non-recursive term
+LINE 1: ...ecursive c(id) as (select id from (select id from c) x union...
+                                                             ^
+with recursive c(id) as (select 1 union all select t.id from t where t.k in (select id from c)) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: ...l select t.id from t where t.k in (select id from c)) select...
+                                                             ^
+with recursive c(id) as (select 1 union all select t.id from t left join c on t.k = c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within an outer join
+LINE 1: ... (select 1 union all select t.id from t left join c on t.k =...
+                                                             ^
+with recursive c(id) as (select 1 union all select t.id from c left join t on t.k = c.id where t.id is not null) select * from c;
+ id 
+----
+  1
+  2
+(2 rows)
+
+with recursive c(id) as (select 1 union all select c.id from c, c d) select * from c;
+ERROR:  recursive reference to query "c" must not appear more than once
+LINE 1: ... c(id) as (select 1 union all select c.id from c, c d) selec...
+                                                             ^
+with recursive c(id) as (select 1 union all select max(id) from c) select * from c;
+ERROR:  aggregate functions are not allowed in a recursive query's recursive term
+LINE 1: ...ith recursive c(id) as (select 1 union all select max(id) fr...
+                                                             ^
+with recursive c(id) as (select 1 union all (select id+1 from c where id<3 order by 1)) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(id) as (select 1 union all (select id+1 from c where id<3 limit 1)) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(id) as (select 1 intersect select id from c) select * from c;
+ERROR:  recursive query "c" does not have the form non-recursive-term UNION [ALL] recursive-term
+LINE 1: with recursive c(id) as (select 1 intersect select id from c...
+                       ^
+with recursive c(id) as (select id from c) select * from c;
+ERROR:  recursive query "c" does not have the form non-recursive-term UNION [ALL] recursive-term
+LINE 1: with recursive c(id) as (select id from c) select * from c;
+                       ^
+with recursive c(id) as (select 1 union all (select id from c union all select id from c)) select * from c;
+ERROR:  recursive reference to query "c" must not appear more than once
+LINE 1: ...on all (select id from c union all select id from c)) select...
+                                                             ^
+with recursive c(id) as (select 1 union all (select id from t except select id from c)) select * from c;
+ERROR:  recursive reference to query "c" must not appear within EXCEPT
+LINE 1: ...union all (select id from t except select id from c)) select...
+                                                             ^
+with recursive c(id) as (with d as (select * from c) select id from d union all select 1) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: with recursive c(id) as (with d as (select * from c) select ...
+                                                          ^
+with recursive c(id) as (with d as (select 1 as id) select id from d union all select id+1 from c where id<3) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(id) as (with c as (select 7 as id) select id from c union all select id+1 from c where id<3) select * from c;
+ id 
+----
+  7
+(1 row)
+
+with recursive c(id) as (select 1 union all select id+1 from (with c as (select 1 as id) select * from c) x where id<0) select * from c;
+ id 
+----
+  1
+(1 row)
+
+with recursive a(id) as (select 1 union all select id from b), b(id) as (select 1 union all select id from a) select * from a;
+ERROR:  mutual recursion between WITH items is not implemented
+LINE 1: with recursive a(id) as (select 1 union all select id from b...
+                       ^
+with recursive c(id) as (select id from t where id in (select id from public.c) union select t.id from t join c on t.k=c.id) select * from c;
+ id 
+----
+  1
+  2
+(2 rows)
+
+with recursive c(id) as (select 1 union all select id+1 from c where id<3 for update) select * from c;
+ERROR:  FOR UPDATE/SHARE in a recursive query is not implemented
+with recursive c(id) as (select 1 order by (select max(id) from c)) select * from c;
+ERROR:  recursive query "c" does not have the form non-recursive-term UNION [ALL] recursive-term
+LINE 1: with recursive c(id) as (select 1 order by (select max(id) f...
+                       ^
+with recursive c(id) as (select 1 union all select id+1 from c where id<3 limit 2) select * from c;
+ERROR:  LIMIT in a recursive query is not implemented
+LINE 1: ...t 1 union all select id+1 from c where id<3 limit 2) select ...
+                                                             ^
+with recursive c(id) as (select 1 union all select id+1 from c where id<3 limit (select count(*) from c)) select * from c;
+ERROR:  LIMIT in a recursive query is not implemented
+LINE 1: ...t 1 union all select id+1 from c where id<3 limit (select co...
+                                                             ^
+with recursive c(id) as (values ((select max(id) from c)) union all select 1) select * from c;
+ERROR:  recursive reference to query "c" must not appear within a subquery
+LINE 1: ... recursive c(id) as (values ((select max(id) from c)) union ...
+                                                             ^
+with recursive c(id) as (delete from t where id in (select id from c) returning id) select * from c;
+ERROR:  recursive query "c" must not contain data-modifying statements
+LINE 1: with recursive c(id) as (delete from t where id in (select i...
+                       ^
+with recursive c(id) as (select 1 union all select t.id from t full join c on t.k = c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within an outer join
+LINE 1: ... (select 1 union all select t.id from t full join c on t.k =...
+                                                             ^
+with recursive c(id) as (select 1 union all select t.id from c right join t on t.k = c.id) select * from c;
+ERROR:  recursive reference to query "c" must not appear within an outer join
+LINE 1: ...ive c(id) as (select 1 union all select t.id from c right jo...
+                                                             ^
+with recursive c(id) as (select 1 union all select id+1 from (select * from c) x where id<3) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(id) as (select 1 union all select id+1 from c where id<3 and not exists (select from t where t.id = c.id+5)) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+drop table c, t;
+DROP TABLE
+with recursive c(id) as (select 1 union all select 2 union all select id+10 from c where id<20) select * from c;
+ id 
+----
+  1
+  2
+ 11
+ 12
+ 21
+ 22
+(6 rows)
+
+with recursive c(id) as (select 1 union all select id+10 from c where id<20 union all select 5) select * from c;
+ERROR:  recursive reference to query "c" must not appear within its non-recursive term
+LINE 1: ...ve c(id) as (select 1 union all select id+10 from c where id...
+                                                             ^
+with recursive c(id) as (select 1 union select 1 union all select id+10 from c where id<20) select * from c;
+ id 
+----
+  1
+ 11
+ 21
+(3 rows)
+
+with recursive c(id) as (select 1 union all select id+1 from c where id<4 intersect select 2) select * from c;
+ id 
+----
+  1
+  2
+(2 rows)
+
+with recursive c(id) as (select 1 union all select id+1 from c where id<4 intersect all select 2) select * from c;
+ERROR:  recursive reference to query "c" must not appear within INTERSECT
+LINE 1: ...ive c(id) as (select 1 union all select id+1 from c where id...
+                                                             ^
+with recursive c(id) as (select 1 union all (select id+1 from c where id<4 union all select 100 where false)) select * from c;
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+with recursive c(id) as ((select 1 union all select 2) union all select id+10 from c where id<20) select * from c;
+ id 
+----
+  1
+  2
+ 11
+ 12
+ 21
+ 22
+(6 rows)
+
+with recursive c(id) as (select 1 except select 2 union all select id+10 from c where id<20) select * from c;
+ id 
+----
+  1
+ 11
+ 21
+(3 rows)
+
+with recursive c(id) as (select 1 union all select id+10 from c where id<20 except select 2) select * from c;
+ERROR:  recursive query "c" does not have the form non-recursive-term UNION [ALL] recursive-term
+LINE 1: with recursive c(id) as (select 1 union all select id+10 fro...
+                       ^
+with recursive c(id) as ((select 1 union all select id+1 from c where id<3)) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive b as (select * from a), a as (select 1 as x) select * from b;
+ x 
+---
+ 1
+(1 row)
+
+with recursive c(id) as (select id from a union all select id+1 from c where id<3), a(id) as (select 1) select * from c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(id) as (select id from a union all select id+1 from c where id<3), a as materialized (select 1 as id) select count(*) from c, a, c d;
+ count 
+-------
+     9
+(1 row)
+
+with a as (select * from b), b as (select 1) select * from a;
+ERROR:  relation "b" does not exist
+LINE 1: with a as (select * from b), b as (select 1) select * from a...
+                                 ^
+DETAIL:  There is a WITH item named "b", but it cannot be referenced from this part of the query.
+HINT:  Use WITH RECURSIVE, or re-order the WITH items to remove forward references.
+with recursive a as (select 1), a as (select 2) select * from a;
+ERROR:  WITH query name "a" specified more than once
+LINE 1: with recursive a as (select 1), a as (select 2) select * fro...
+                                        ^
+with a as (select 1), a as (select 2) select * from a;
+ERROR:  WITH query name "a" specified more than once
+LINE 1: with a as (select 1), a as (select 2) select * from a;
+                              ^
+create table w(id int); 
+CREATE TABLE
+with recursive n as (select 5 as x union all select x+1 from n where x<7), i as (insert into w select x from n returning id) select * from i order by 1;
+ id 
+----
+  5
+  6
+  7
+(3 rows)
+
+with recursive i as (insert into w select x from n returning id), n as (select 5 as x union all select x+1 from n where x<7) select sum(id) from i;
+ sum 
+-----
+  18
+(1 row)
+
+select count(*) from w;
+ count 
+-------
+     6
+(1 row)
+
+with recursive i as (insert into w select id from i returning id) select * from i;
+ERROR:  recursive query "i" must not contain data-modifying statements
+LINE 1: with recursive i as (insert into w select id from i returnin...
+                       ^
+with recursive c(a,b) as (select 1 union all select a+1 from c where a<3) select * from c;
+ERROR:  WITH query "c" has 1 columns available but 2 columns specified
+LINE 1: with recursive c(a,b) as (select 1 union all select a+1 from...
+                       ^
+with recursive c(a) as (select 1, 2 union all select a+1, "?column?" from c where a<3) select * from c;
+ a | ?column? 
+---+----------
+ 1 |        2
+ 2 |        2
+ 3 |        2
+(3 rows)
+
+with recursive c(a) as (select 1, 2 as b union all select a+1, b from c where a<3) select * from c;
+ a | b 
+---+---
+ 1 | 2
+ 2 | 2
+ 3 | 2
+(3 rows)
+
+with recursive c as (select 1 as a union all select sum(a) from c) select * from c;
+ERROR:  aggregate functions are not allowed in a recursive query's recursive term
+LINE 1: ...th recursive c as (select 1 as a union all select sum(a) fro...
+                                                             ^
+with recursive c as (select 1 as a union all select 1 + max(a) from c) select * from c;
+ERROR:  aggregate functions are not allowed in a recursive query's recursive term
+LINE 1: ...ecursive c as (select 1 as a union all select 1 + max(a) fro...
+                                                             ^
+with recursive c as (select 1 as a union all select a from c group by a having count(*) > 5) select * from c;
+ERROR:  aggregate functions are not allowed in a recursive query's recursive term
+LINE 1: ... as a union all select a from c group by a having count(*) >...
+                                                             ^
+with recursive c as (select 1 as a union all select (row_number() over ())::int from c where a < 1) select * from c;
+ a 
+---
+ 1
+(1 row)
+
+with recursive c as (select 1 as a union all select distinct a+1 from c where a < 3) select * from c;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+with recursive c as (select 1 as a union all select x from (select a+1 as x from c where a<3) z) select * from c;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+with recursive c as (select 1 as a union all select x from w left join lateral (select a+1 as x from c where a<3) z on true) select * from c;
+ERROR:  recursive reference to query "c" must not appear within an outer join
+LINE 1: ... x from w left join lateral (select a+1 as x from c where a<...
+                                                             ^
+with recursive c as (select 1 as a union all select a+1 from c where a<3 and a in (with c as (select 1 as a) select a from c)) select * from c;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+insert into w with recursive c(id) as (select 1 union all select id+1 from c where id<4) select * from c; select count(*) from w;
+INSERT 0 4
+ count 
+-------
+    10
+(1 row)
+
+create view vw as with recursive b as (select * from a), a as (select 1 as x union all select x+1 from a where x<3) select * from b; select * from vw;
+CREATE VIEW
+ x 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+create view vx as with recursive c(id) as (select 1 union all select 2 union all select id+10 from c where id<20) select * from c; select * from vx;
+CREATE VIEW
+ id 
+----
+  1
+  2
+ 11
+ 12
+ 21
+ 22
+(6 rows)
+
+prepare p(int) as with recursive b as (select * from a), a as (select 1 as x union all select x+1 from a where x<$1) select * from b; execute p(2); execute p(4);
+PREPARE
+ x 
+---
+ 1
+ 2
+(2 rows)
+
+ x 
+---
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+do $$ begin perform 1 from (with recursive b as (select * from a), a as (select 1 as x) select * from b) q; end $$;
+DO
+-- the rows of a recursive UNION are hashed
+with recursive t(n) as (values ('01'::varbit) union select n || '10'::varbit from t where n < '100'::varbit) select n from t;
+ERROR:  could not implement recursive UNION
+DETAIL:  All column datatypes must be hashable.
+with recursive t(n) as (select array['1'::money] union select n from t) select n from t;
+ERROR:  could not implement recursive UNION
+DETAIL:  All column datatypes must be hashable.
+with recursive t(n) as (values ('01'::varbit) union all select n || '1'::varbit from t where length(n) < 5) select n from t;
+   n   
+-------
+ 01
+ 011
+ 0111
+ 01111
+(4 rows)
+
