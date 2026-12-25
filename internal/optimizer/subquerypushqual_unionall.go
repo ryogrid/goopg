@@ -604,6 +604,18 @@ func collectPushableRefs(v reflect.Value, depth int, refs *[]*parser.ColumnRef, 
 // which is safe because nothing downstream mutates the AST in place. It
 // reports false when repl refuses a reference.
 func substituteParserColumns(e parser.Expr, repl func(*parser.ColumnRef) (parser.Expr, bool)) (parser.Expr, bool) {
+	return replaceParserExprs(e, func(x parser.Expr) (parser.Expr, bool, bool) {
+		if cr, isCol := x.(*parser.ColumnRef); isCol {
+			r, ok := repl(cr)
+			return r, true, ok
+		}
+		return nil, false, true
+	})
+}
+
+// replaceParserExprs returns a copy of e with what repl puts in the place of an
+// expression, if its second result is true. It reports false when the third is.
+func replaceParserExprs(e parser.Expr, repl func(parser.Expr) (parser.Expr, bool, bool)) (parser.Expr, bool) {
 	ok := true
 	exprType := reflect.TypeOf((*parser.Expr)(nil)).Elem()
 	var rewrite func(v reflect.Value, depth int) reflect.Value
@@ -616,13 +628,15 @@ func substituteParserColumns(e parser.Expr, repl func(*parser.ColumnRef) (parser
 			if v.IsNil() {
 				return v
 			}
-			if cr, isCol := v.Interface().(*parser.ColumnRef); isCol && v.Type() == exprType {
-				r, rok := repl(cr)
+			if v.Type() == exprType {
+				r, done, rok := repl(v.Interface().(parser.Expr))
 				if !rok {
 					ok = false
 					return v
 				}
-				return reflect.ValueOf(&r).Elem()
+				if done {
+					return reflect.ValueOf(&r).Elem()
+				}
 			}
 			inner := rewrite(v.Elem(), depth+1)
 			out := reflect.New(v.Type()).Elem()
@@ -673,9 +687,6 @@ func substituteParserColumns(e parser.Expr, repl func(*parser.ColumnRef) (parser
 			return cp
 		}
 		return v
-	}
-	if cr, isCol := e.(*parser.ColumnRef); isCol {
-		return repl(cr)
 	}
 	out := rewrite(reflect.ValueOf(&e).Elem(), 0)
 	if !ok {

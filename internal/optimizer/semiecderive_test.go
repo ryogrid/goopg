@@ -72,6 +72,21 @@ func TestSemiJoinEqualityJoinsEquivalenceClass(t *testing.T) {
 		t.Error("{a b} | {r}: the semijoin qual already equates r to the class")
 	}
 
+	// r joined to something else before a: only the unique-ified r can be there, and
+	// b.y = r.k is not checked elsewhere if b comes before a.
+	const relOther = RelSet(8)
+	for _, ri := range l.all {
+		if ri.clause == Expr(d) {
+			ri.semiLeft = relA
+		}
+	}
+	if !has(l.clausesFor(relOther|relR, relB)) {
+		t.Error("{other r} | {b}: the derived clause is lost")
+	}
+	if has(l.clausesFor(relA|relR, relB)) || has(l.clausesFor(relA|relR|relOther, relB)) {
+		t.Error("the derived clause reads r above the semijoin")
+	}
+
 	// pathKeepsRels: a semijoin over r loses r; a unique-ified r keeps it.
 	scan := func(r RelSet) *Path { return &Path{Kind: PathSeqScan, Rel: &RelOptInfo{Relids: r}} }
 	semiPath := &Path{Kind: PathHashJoin, Jointype: parser.JoinSemi, Children: []*Path{scan(relA), scan(relR)}}

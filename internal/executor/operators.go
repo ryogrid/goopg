@@ -644,7 +644,7 @@ func (o *resultOp) Open(ctx *Context) error {
 		// no input row). A NULL/false result short-circuits the node — no rows,
 		// child never opened (nodeResult.c ExecResult: resconstantqual false →
 		// return NULL).
-		v, err := evalExpr(o.qual, nil, ctx)
+		v, err := evalQual(o.qual, rowSlotView(nil), ctx)
 		if err != nil {
 			return err
 		}
@@ -757,7 +757,7 @@ type filterOp struct {
 func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 	o := &filterOp{child: child, pred: plan.Predicate, predIdx: noExpr}
 	if plan.Predicate != nil {
-		o.predIdx = o.predExprs.buildExpr(plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(plan.Predicate, nil)
 	}
 	return o
 }
@@ -801,7 +801,7 @@ func (o *filterOp) Next() (TupleSlot, error) {
 		if len(o.predExprs) > 0 && o.predIdx != noExpr {
 			v, err = evalFastExpr(o.predExprs, o.predIdx, slot, o.ctx)
 		} else {
-			v, err = evalExprSlot(o.pred, slot, o.ctx)
+			v, err = evalQual(o.pred, slot, o.ctx)
 		}
 		if err != nil {
 			return nil, err

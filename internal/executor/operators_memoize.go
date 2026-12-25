@@ -92,6 +92,7 @@ type memoizeOp struct {
 	mode      int
 	served    []Row
 	serveIdx  int
+	keyBuf    []byte
 	fillKey   string
 	filling   []Row
 	fillBytes int64
@@ -145,30 +146,37 @@ func (o *memoizeOp) keyExprs() []optimizer.Expr {
 	return o.plan.KeyExprs
 }
 
-// probeKey renders the cache key for the currently bound outer row:
+// memoRowBytes is what a cached row counts for, without its overhead.
+func memoRowBytes(row Row) int64 {
+	return 16*int64(len(row)) + estimatedRowBytes(row) - hashsize.DatumBytes*int64(len(row))
+}
+
+// probeKey renders the cache key for the currently bound outer row, in keyBuf:
 // datumKey of each key expression after its length. NULL datums render
 // distinctly inside datumKey, so a NULL parameter is a valid key (the
 // probe legitimately caches its — empty — result).
-func (o *memoizeOp) probeKey() (string, error) {
+func (o *memoizeOp) probeKey() ([]byte, error) {
 	keys := o.keyExprs()
 	if len(keys) == 1 {
 		v, err := evalExprSlot(keys[0], o.outerSlot, o.ctx)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		return datumKey(v), nil
+		o.keyBuf = appendDatumKey(o.keyBuf[:0], v)
+		return o.keyBuf, nil
 	}
-	var b []byte
+	b := o.keyBuf[:0]
 	for _, ke := range keys {
 		v, err := evalExprSlot(ke, o.outerSlot, o.ctx)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		k := datumKey(v)
 		b = strconv.AppendInt(b, int64(len(k)), 10)
 		b = append(append(b, ':'), k...)
 	}
-	return string(b), nil
+	o.keyBuf = b
+	return b, nil
 }
 
 func (o *memoizeOp) Rescan(outerSlot SlotView, outerWidth int) error {
@@ -178,7 +186,7 @@ func (o *memoizeOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	if err != nil {
 		return err
 	}
-	if v, ok := o.cache.Get(key); ok {
+	if v, ok := o.cache.GetBytes(key); ok {
 		o.stats.Hits++
 		o.served = v.([]Row)
 		o.serveIdx = 0
@@ -186,7 +194,7 @@ func (o *memoizeOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		return nil
 	}
 	o.stats.Misses++
-	o.fillKey = key
+	o.fillKey = string(key)
 	o.filling = o.filling[:0]
 	o.fillBytes = 0
 	o.mode = memoizeModeFill
@@ -238,13 +246,11 @@ func (o *memoizeOp) Next() (TupleSlot, error) {
 			// build sides and group keys).
 			src := slotToRow(slot)
 			cp := make(Row, len(src))
-			var bytes int64 = memoEntryRowOverhead
 			for i, d := range src {
 				cp[i] = d.MaterializeArena()
-				bytes += 16 + int64(len(datumKey(cp[i])))
 			}
 			o.filling = append(o.filling, cp)
-			o.fillBytes += bytes
+			o.fillBytes += memoEntryRowOverhead + memoRowBytes(cp)
 			if lim := o.cache.BudgetLimit(); lim > 0 && o.fillBytes > lim {
 				// The entry alone exceeds the whole budget: abandon it
 				// and stream the rest uncached (PG's overflow

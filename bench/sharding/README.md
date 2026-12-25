@@ -77,6 +77,30 @@ are one run, the last three another with an older goopg; compare within a run. T
 Shards on machines of their own have not been measured. Loading 1.2 million rows of `lineitem` through goopg took
 about as long into goopg shards as into PostgreSQL shards (102 s and 106 s, one run each); the indexes took 19 s and 9 s.
 
+## The plan on a shard
+
+`postgres_fdw` reads through a cursor, and a cursor is planned for the first `cursor_tuple_fraction` (0.1) of its rows, by PostgreSQL and by goopg. With
+goopg's default `work_mem` of 512 MB the join of Q18 then becomes a nested loop with Memoize, with PostgreSQL's 4 MB a hash join, which is
+faster for all rows. PostgreSQL with 512 MB chooses the nested loop too.
+
+The coordinator can give the sessions on the shards other settings without touching the shards, by the server option `options` of libpq:
+`SHARD_OPTIONS="-c work_mem=4MB"` for `setup` or `attach`, or `ALTER SERVER ... OPTIONS (ADD options '-c work_mem=4MB')`.
+
+**These settings are for goopg shards only. PostgreSQL shards get slower with `cursor_tuple_fraction=1`, and have 4 MB already.**
+
+Instructions (thousand millions, user mode) of all 3 shards together, scale factor 0.2, PostgreSQL as coordinator. The rows were equal everywhere.
+The machine was too busy for times that could tell the settings apart.
+
+| shards | settings | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
+|---|---|---|---|---|---|
+| goopg | default | 33.5 | 8.9 | 3.3 | 2.4 |
+| goopg | `work_mem=4MB` | 23.5 | 8.9 | 3.3 | 2.4 |
+| goopg | `cursor_tuple_fraction=1` | 19.7 | 5.9 | 3.3 | 3.3 |
+| PostgreSQL | default | 20.5 | 6.7 | 3.7 | 3.5 |
+| PostgreSQL | `cursor_tuple_fraction=1` | 25.6 | 11.1 | 3.7 | 3.7 |
+
+For goopg shards `work_mem=4MB` costs none of the four queries anything; `cursor_tuple_fraction=1` is best for Q18 and worse for Q12 with the CTE.
+
 # All 22 queries of TPC-H
 
 `tpch_all.sh` puts all eight tables over the shards: `orders` and `lineitem` partitioned by the hash or by ranges of the order key, `part` and

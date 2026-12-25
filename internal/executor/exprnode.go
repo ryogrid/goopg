@@ -100,7 +100,8 @@ const noExpr = int32(-1)
 // so it adds no retention.
 type ExprNode struct {
 	Kind    ExprKind
-	_pad    [3]byte
+	qual    bool // an AND of a qual: see buildQual
+	_pad    [2]byte
 	childA  int32        // left/only child index; noExpr if none
 	childB  int32        // right child index; noExpr if none
 	payload [40]byte     // per-Kind inline data (see constants above)
@@ -126,6 +127,38 @@ type exprTreeSlab []ExprNode
 // correctness is always preserved).
 func (s *exprTreeSlab) buildExpr(e optimizer.Expr) int32 {
 	return s.buildExprCtx(e, nil)
+}
+
+// buildQual is ExecInitQual: buildExprCtx for a condition whose reader rejects NULL
+// as it does false. Its evaluation stops at the first conjunct that is one of them.
+func (s *exprTreeSlab) buildQual(e optimizer.Expr, ctx *Context) int32 {
+	idx := s.buildExprCtx(e, ctx)
+	s.markQual(idx)
+	return idx
+}
+
+func (s *exprTreeSlab) markQual(idx int32) {
+	if idx == noExpr {
+		return
+	}
+	if n := &(*s)[idx]; n.Kind == ExprBinaryOp && parser.OpCode(n.payload[0]) == parser.OpAnd {
+		n.qual = true
+		s.markQual(n.childA)
+		s.markQual(n.childB)
+	}
+}
+
+// evalQual is evalExprSlot for such a condition.
+func evalQual(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) {
+	b, ok := e.(*optimizer.BinaryOp)
+	if !ok || b.Op != parser.OpAnd {
+		return evalExprSlot(e, slot, ctx)
+	}
+	v, err := evalQual(b.Left, slot, ctx)
+	if err != nil || v.IsNull() || v.Kind == KindBool && !v.BoolValue() {
+		return v, err
+	}
+	return evalQual(b.Right, slot, ctx)
 }
 
 // buildExprCtx is buildExpr with optional CONSTANT FOLDING.
@@ -659,7 +692,7 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 		// Found by the PS6.2 parity corpus (619 diffs, 2 root causes).
 		switch op {
 		case parser.OpAnd:
-			if left.Kind == KindBool && !left.BoolValue() {
+			if left.Kind == KindBool && !left.BoolValue() || n.qual && left.IsNull() {
 				return left, nil
 			}
 		case parser.OpOr:

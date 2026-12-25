@@ -22,6 +22,9 @@ environment (an address is host:port/database; a host can be a socket directory)
   MAXKEY           orders up to this o_orderkey; 6000000 is scale factor 1 (300000)
   SCHEMA           schema of the tables, everywhere (tpch_shards)
   REMOTE_ESTIMATE  use_remote_estimate of the servers (true)
+  SHARD_OPTIONS    settings for the sessions on the shards, the server option "options",
+                   for example "-c work_mem=4MB"; for goopg shards only, see
+                   README.md; setup and attach (none)
   PGUSER           the user everywhere (postgres)
   SOURCE_USER      the user of SOURCE (PGUSER)
 Passwords come from ~/.pgpass or the environment, never from an argument.

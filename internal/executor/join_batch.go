@@ -56,7 +56,9 @@ import (
 	"io"
 	"log/slog"
 	"math/bits"
+	"strconv"
 	"sync"
+	"unsafe"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -1683,17 +1685,12 @@ func (bs *hashBatchState) routeProbeRow(o *joinOp, h uint32, probe TupleSlot) (r
 
 // joinBatchHash is the batch-routing hash of a join key.
 //
-// It hashes the key's CANONICAL form — the same bytes datumKey produces — and
-// that is the whole correctness argument. The executor has two key lanes (a
-// map[int64] fast lane and a map[string] general lane) and can move from the
-// first to the second mid-build (demoteIntHash), while a value that is
-// int64-representable in one datum kind may arrive in another kind that is
-// not. Hashing the canonical bytes makes every representation of one value
-// route to one batch; hashing "the int if it is an int, the string otherwise"
-// would not, and the symptom would be a lost match, not an error.
-//
-// The int64 path formats into a stack buffer, so the fast lane pays no
-// allocation for its routing.
+// Equal keys must route to one batch in whatever form they arrive, or a match is
+// lost without an error. The executor has two key lanes (map[int64] and map[string])
+// and can move from the first to the second in the middle of a build (demoteIntHash).
+// So a value that is an int64 is hashed as that number, whether it is an integer, a
+// numeric of any scale (datumToInt64Key knows them all) or the key that datumKey made
+// of either, and any other by the bytes of datumKey.
 func joinBatchHash(d Datum) uint32 {
 	if ik, ok := datumToInt64Key(d); ok {
 		return joinBatchHashInt64(ik)
@@ -1702,15 +1699,19 @@ func joinBatchHash(d Datum) uint32 {
 }
 
 func joinBatchHashInt64(v int64) uint32 {
-	var buf [32]byte
-	return hashKeyBytes(appendCanonicalNumericKey(buf[:0], v, 0))
+	h := uint64(v) * 0x9e3779b97f4a7c15
+	return mix32(uint32(h ^ h>>32))
 }
 
-// hashKeyString / hashKeyBytes are FNV-1a 32 plus an avalanche finaliser.
-// The finaliser matters here in a way it would not for a bucket hash: batch
-// selection reads the HIGH bits (`h >> bucketBits`), and raw FNV-1a's high
-// bits are the least mixed part of its state.
+// hashKeyString and hashKeyBytes are joinBatchHash for a key that datumKey made.
+// Other keys take FNV-1a 32 and a finaliser: batch selection reads the high bits
+// (`h >> bucketBits`), which FNV-1a mixes least.
 func hashKeyString(s string) uint32 {
+	if n := len(s); n > 4 && s[:2] == "m:" && s[n-2:] == ":0" { // canonicalNumericKey
+		if v, err := strconv.ParseInt(s[2:n-2], 10, 64); err == nil {
+			return joinBatchHashInt64(v)
+		}
+	}
 	h := uint32(2166136261)
 	for i := 0; i < len(s); i++ {
 		h ^= uint32(s[i])
@@ -1720,12 +1721,7 @@ func hashKeyString(s string) uint32 {
 }
 
 func hashKeyBytes(b []byte) uint32 {
-	h := uint32(2166136261)
-	for _, c := range b {
-		h ^= uint32(c)
-		h *= 16777619
-	}
-	return mix32(h)
+	return hashKeyString(unsafe.String(unsafe.SliceData(b), len(b)))
 }
 
 func mix32(h uint32) uint32 {

@@ -924,7 +924,7 @@ func (s *BasicSession) triggerPendingOn(oid uint32) bool {
 		if c.ref != nil {
 			return c.ref.row.OID == oid
 		}
-		return c.ChildOID == oid
+		return c.row.stored.OID == oid // the partition, not the owner of the key
 	}) || slices.ContainsFunc(s.deferredTrigEvents, func(e DeferredTriggerEvent) bool { return e.TableOID == oid })
 }
 

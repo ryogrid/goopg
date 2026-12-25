@@ -157,8 +157,8 @@ func runFdwSharding(t *testing.T, bin, coordinator, shards string, steps []fdwUp
 	return answers
 }
 
-// hidePorts replaces the ports, which come before their names in the list. A port
-// can be a part of a number in the answer.
+// hidePorts replaces the ports, which come before their names in the list, after the
+// word "port": a value in the answer can be the same number.
 func hidePorts(ports []string) func(string) string {
 	name := map[string]string{}
 	var any []string
@@ -166,9 +166,12 @@ func hidePorts(ports []string) func(string) string {
 		name[ports[i]] = ports[i+1]
 		any = append(any, ports[i])
 	}
-	re := regexp.MustCompile(`\b(` + strings.Join(any, "|") + `)\b`)
+	re := regexp.MustCompile(`\bport\W{1,3}(` + strings.Join(any, "|") + `)\b`)
 	return func(s string) string {
-		return re.ReplaceAllStringFunc(s, func(port string) string { return name[port] })
+		return re.ReplaceAllStringFunc(s, func(found string) string {
+			at := strings.LastIndexFunc(found, func(r rune) bool { return r < '0' || r > '9' }) + 1
+			return found[:at] + name[found[at:]]
+		})
 	}
 }
 

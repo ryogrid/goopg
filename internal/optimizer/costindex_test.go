@@ -570,38 +570,25 @@ func TestLocalQualOpCountMirrorsSeqRivalCount(t *testing.T) {
 	}
 }
 
-// TestParamIndexQualOpCountAddsPopulations (R1, plan-parity-fix-take2) pins
-// the parameterised site's rule. The first draft SUBTRACTED the index-qual
-// count from the LOCAL conjunct count — two disjoint populations (local
-// restrictions vs movable join clauses), so a rel with no local filter and
-// one probe clause priced at -1 conjunct, CREDITING the index path with the
-// very asymmetry R1 removes. The rule is: local conjuncts + (movable join
-// clauses - those bound as index quals), added, floored at zero.
-func TestParamIndexQualOpCountAddsPopulations(t *testing.T) {
-	mkAnd := func(l, r Expr) Expr { return &BinaryOp{Op: parser.OpAnd, Left: l, Right: r} }
-	// One operator per local conjunct under cost_qual_eval (M0146-0005ba).
-	col := func(i int) Expr {
-		return &BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Index: i}, Right: &IntegerConst{Value: 1}}
-	}
-	scan := &SeqScan{}
-	twoLocal := &Filter{Child: scan, Predicate: mkAnd(col(0), col(1))}
-
-	// No local filter, one movable clause fully bound as an index qual:
-	// nothing is rechecked on the heap.
-	if got := paramIndexQualOpCount(scan, 1, 1); got != 0 {
-		t.Fatalf("fully-bound filter-less rel counts %v, want 0", got)
-	}
-	// The pre-fix arithmetic would have yielded -1 here.
-	if got := paramIndexQualOpCount(scan, 0, 1); got != 0 {
-		t.Fatalf("count went negative: %v (a negative CREDITS the index path)", got)
-	}
-	// Two local conjuncts + three movable clauses of which one is an index
-	// qual = 2 + 2 = 4 heap-side conjuncts.
-	if got := paramIndexQualOpCount(twoLocal, 3, 1); got != 4 {
-		t.Fatalf("2 local + (3 bound - 1 index qual) counts %v, want 4", got)
-	}
-	// Local conjuncts are never cancelled by index quals (disjoint sets).
-	if got := paramIndexQualOpCount(twoLocal, 2, 2); got != 2 {
-		t.Fatalf("local conjuncts cancelled by index quals: %v, want 2", got)
+// The filter of a parameterised scan has the conditions of the relation and the
+// movable join clauses that the index does not enforce, one of each class.
+func TestParamQualOps(t *testing.T) {
+	eq := func(l, r int) Expr { return &BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Index: l}, Right: &ColumnRef{Index: r}} }
+	const a, b, c = RelSet(1), RelSet(2), RelSet(4)
+	key := &restrictInfo{clause: eq(0, 1), relids: a | b, isEquijoin: true, ecID: 7}
+	same := &restrictInfo{clause: eq(0, 2), relids: a | b, isEquijoin: true, ecID: 7}
+	other := &restrictInfo{clause: eq(3, 4), relids: a | b, isEquijoin: true, ecID: 8}
+	far := &restrictInfo{clause: eq(5, 6), relids: a | c, isEquijoin: true, ecID: 9}
+	s := &searchCtx{clauses: &restrictInfoList{all: []*restrictInfo{key, same, other, far}}}
+	local := &BinaryOp{Op: parser.OpAnd, Left: eq(1, 1), Right: eq(2, 2)}
+	rel := &RelOptInfo{Relids: b}
+	rel.baseLeaf = &Filter{Child: &SeqScan{}, Predicate: local}
+	for _, x := range []struct {
+		index []indexPathClause
+		want  float64
+	}{{nil, 4}, {[]indexPathClause{{ri: key}}, 3}, {[]indexPathClause{{ri: key}, {ri: other}}, 2}} {
+		if got := s.paramQualOps(rel, a, x.index); got != x.want {
+			t.Errorf("%d index clauses: %v operators, want %v", len(x.index), got, x.want)
+		}
 	}
 }

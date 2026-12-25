@@ -45,6 +45,14 @@ func computeIndexReadSets(root optimizer.Node) indexReadSets {
 	return w.sets
 }
 
+// UseIndexReadSets gives the scans of root, which Build made, their read sets until
+// the function it returns is called. An OpIterator does it itself.
+func UseIndexReadSets(ctx *Context, root optimizer.Node) func() {
+	prev := ctx.indexReadSets
+	ctx.indexReadSets = computeIndexReadSets(root)
+	return func() { ctx.indexReadSets = prev }
+}
+
 type indexReadSetWalk struct {
 	sets indexReadSets
 }
@@ -162,8 +170,11 @@ func (w *indexReadSetWalk) walk(n optimizer.Node, need []bool) {
 		w.walk(p.Left, left)
 		w.walk(p.Right, right)
 	case *optimizer.NestedLoopIndexJoin:
-		// The inner probe is not modelled: it decodes in full.
-		w.walk(p.Outer, nil)
+		outer, inner := nliReadSets(p, need)
+		w.walk(p.Outer, outer)
+		if probe, ok := p.Inner.(*optimizer.IndexScan); ok && inner != nil {
+			w.record(probe, inner)
+		}
 	}
 	// Any other node stops the walk: the IndexScans below it get no entry.
 }

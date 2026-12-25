@@ -923,7 +923,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	return &Path{
 		Kind: PathBitmapHeapScan, Rel: rel,
 		Rows:          paramRows,
-		Cost:          costBitmapHeapScan(s.cp, idxCost, pagesFetched, tuplesFetched, T, relQualOpCount(rel)),
+		Cost:          costBitmapHeapScan(s.cp, idxCost, pagesFetched, tuplesFetched, T, s.paramQualOps(rel, req, nil)),
 		// B-17d: `cost_bitmap_heap_scan`'s own flag (costsize.c:1023), on
 		// top of the index child's count.
 		DisabledNodes: disabledNodesFor(!s.cp.enableBitmapScan, child),

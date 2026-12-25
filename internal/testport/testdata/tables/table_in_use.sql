@@ -65,3 +65,21 @@ create table r (a int unique deferrable initially deferred); create constraint t
 begin; insert into r values (1); alter table r add x int; rollback;
 begin; savepoint s; insert into r values (1); rollback to s; alter table r add x int; rollback;
 begin; insert into r values (1); create trigger y before insert on r for each row execute function tf(); rollback;
+-- events of a partition belong to it, also those of a key of the whole table
+create table pr (a int primary key); insert into pr values (1);
+create table pa (a int references pr deferrable initially deferred, v int) partition by list (a); create table pa1 partition of pa for values in (1); create table pa2 partition of pa for values in (2);
+begin; insert into pa values (1, 1); alter table pa alter v type bigint; rollback;
+begin; insert into pa values (1, 1); alter table pa add w int; rollback;
+begin; insert into pa values (1, 1); alter table pa1 set (fillfactor = 50); rollback;
+begin; insert into pa values (1, 1); alter table pa2 set (fillfactor = 50); rollback;
+begin; insert into pa values (1, 1); truncate pa; rollback;
+begin; insert into pa values (1, 1); truncate pa2; rollback;
+begin; insert into pa values (1, 1); drop table pa; rollback;
+begin; insert into pa values (1, 1); drop table pa1; rollback;
+begin; insert into pa values (1, 1); drop table pa2; rollback;
+begin; insert into pa values (1, 1); create table pa3 partition of pa for values in (3); rollback;
+begin; insert into pa values (1, 1); create index on pa (v); rollback;
+begin; insert into pa values (1, 1); alter table pa detach partition pa2; rollback;
+begin; insert into pa values (1, 1); alter table pa detach partition pa1; rollback;
+begin; update pr set a = a; alter table pr alter a type bigint; rollback;
+drop table pa, pr;

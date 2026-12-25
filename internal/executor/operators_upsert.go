@@ -1869,7 +1869,7 @@ func (o *upsertOp) evalUpdate(existing, inserted Row, at storage.ItemPointer) (R
 	merged = append(merged, inserted...)
 	slot := returningSlot(merged, at, true)
 	if pred := o.plan.OnConflict.UpdateWhere; pred != nil {
-		v, err := evalExprSlot(pred, slot, o.ctx)
+		v, err := evalQual(pred, slot, o.ctx)
 		if err != nil {
 			return nil, false, err
 		}

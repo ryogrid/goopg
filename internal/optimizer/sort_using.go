@@ -111,12 +111,16 @@ func checkOwnEquality(sb parser.SortBy, k SortKey) error {
 	return nil
 }
 
-// checkRangeOffsets refuses RANGE with an offset if the operator family of the
-// ORDER BY item has no in_range function (transformFrameOffset). goopg stores no
-// in_range function in a family of a user.
-func checkRangeOffsets(cat catalog.Catalog, f *parser.WindowFrame, order []SortKey) error {
-	if f == nil || f.Mode != parser.FrameModeRange || len(order) != 1 {
+// checkRangeOffsets refuses RANGE with an offset if there is not one ORDER BY item,
+// or its operator family has no in_range function (transformWindowDefinitions,
+// transformFrameOffset). goopg stores no in_range function in a family of a user.
+func checkRangeOffsets(cat catalog.Catalog, w *parser.WindowDef, order []SortKey) error {
+	f := w.Frame
+	if f == nil || f.Mode != parser.FrameModeRange || f.StartOffset == nil && f.EndOffset == nil {
 		return nil
+	}
+	if len(order) != 1 {
+		return &PlanError{Pos: w.Pos(), Code: "42P20", Message: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"}
 	}
 	u, ok := order[0].Expr.(*SortUsing)
 	if !ok {

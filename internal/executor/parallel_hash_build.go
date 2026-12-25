@@ -360,6 +360,7 @@ func collectShareableJoins(op Operator, out *[]*joinOp) {
 // EXACT same buildLoopRight/buildLoopLeft code the serial build uses — the
 // only difference is the row source (channel vs. child operator tree).
 type channelSource struct {
+	ctx    *Context
 	ch     <-chan coopBatch
 	schema optimizer.Schema
 	batch  []Row
@@ -383,13 +384,10 @@ type coopBatch struct {
 	cells []Datum
 }
 
-func (s *channelSource) Open(_ *Context) error { return nil }
-func (s *channelSource) Close() error {
-	// Drain remaining batches so producers don't block on send.
-	for range s.ch {
-	}
-	return nil
-}
+func (s *channelSource) Open(ctx *Context) error { s.ctx = ctx; return nil }
+
+// Close leaves the producers to the group's Shutdown.
+func (s *channelSource) Close() error { return nil }
 func (s *channelSource) Schema() optimizer.Schema { return s.schema }
 
 func (s *channelSource) Next() (TupleSlot, error) {
@@ -401,7 +399,10 @@ func (s *channelSource) Next() (TupleSlot, error) {
 			}
 		}
 		s.cells = nil
-		b, ok := <-s.ch
+		b, ok, err := receiveRow(s.ctx, s.ch)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, EOF
 		}
@@ -504,7 +505,11 @@ func coopDrivingScan(node optimizer.Node) *optimizer.SeqScan {
 		case *optimizer.Project:
 			node = n.Child
 		case *optimizer.Join:
-			if n.Algo != optimizer.JoinAlgoHash || n.Lateral {
+			// No producer knows what the others matched: a join that emits the
+			// rows of its hashed side by themselves (RIGHT, FULL, right semi and
+			// anti, LEFT with the left side hashed) would return them once for
+			// each producer.
+			if n.ParallelHash || !optimizer.HashJoinIsPartialCapable(n) {
 				return nil
 			}
 			if probeSideIsLeft(n) {
@@ -918,24 +923,14 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		probeIsLeft = true
 	}
 
-	// Cleanup: same discipline as gatherOp.Close — cancel before draining
-	// so no producer is stuck on send, then drain, then join.
-	//
-	// In the normal path (loopErr == nil) the channel is already closed by
-	// the closer goroutine, so the drain is instant. In the error path the
-	// channel may still be open; Cancel unblocks producers, they exit, the
-	// closer closes the channel, and the drain completes.
-	group.Cancel()
-	for range ch {
-	}
 	// A producer that fails mid-stream must fail the build, not truncate
 	// it: the channelSource sees a closed channel either way, so without
 	// this the hash table is built from a partial row set and the join
 	// silently drops matches — the exact wrong-results signature TPC-H Q20
 	// showed (85-99 of 101 suppliers, plan stable, worker-count dependent).
 	// On the loopErr path a producer error is a CONSEQUENCE of the build's
-	// own failure (Cancel unblocks senders), so the first error wins.
-	if werr := group.Wait(); werr != nil && loopErr == nil {
+	// own failure (Shutdown unblocks senders), so the first error wins.
+	if werr := group.Shutdown(); werr != nil && loopErr == nil {
 		loopErr = werr
 	}
 

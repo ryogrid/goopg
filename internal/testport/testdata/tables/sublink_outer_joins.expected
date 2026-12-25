@@ -1,0 +1,196 @@
+-- The WHERE clause and the comparison of IN reduce the outer joins in the body of a
+-- sublink before it becomes a semi or anti join.
+create table sja (i int, j int);
+CREATE TABLE
+create table sjb (i int, j int, k int);
+CREATE TABLE
+create table sjc (i int, j int);
+CREATE TABLE
+insert into sja select nullif(g % 20, 3), g % 7 from generate_series(1, 60) g;
+INSERT 0 60
+insert into sjb select g % 25, nullif(g % 6, 2), g from generate_series(1, 80) g;
+INSERT 0 80
+insert into sjc select nullif(g % 30, 4), nullif(g % 5, 1) from generate_series(1, 50) g;
+INSERT 0 50
+analyze sja, sjb, sjc;
+ANALYZE
+explain (costs off) select * from sja a where a.i in (select c.j from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Hash Cond: ((a.j = b.j) AND (a.i = c.j))
+   ->  Seq Scan on sja a
+   ->  Hash
+         ->  HashAggregate
+               Group Key: b.j, c.j
+               ->  Hash Join
+                     Hash Cond: (b.i = c.i)
+                     ->  Seq Scan on sjb b
+                     ->  Hash
+                           ->  Seq Scan on sjc c
+(11 rows)
+
+explain (costs off) select * from sja a where exists (select from sjb b left join sjc c on b.i = c.i where c.j = a.j and b.k > 3);
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Hash Cond: (a.j = c.j)
+   ->  Seq Scan on sja a
+   ->  Hash
+         ->  HashAggregate
+               Group Key: c.j
+               ->  Hash Join
+                     Hash Cond: (b.i = c.i)
+                     ->  Seq Scan on sjb b
+                           Filter: (k > 3)
+                     ->  Hash
+                           ->  Seq Scan on sjc c
+(12 rows)
+
+explain (costs off) select * from sja a where not exists (select from sjb b full join sjc c on b.i = c.i where c.j = a.j and b.k = a.i);
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Right Anti Join
+   Hash Cond: ((c.j = a.j) AND (b.k = a.i))
+   ->  Hash Join
+         Hash Cond: (b.i = c.i)
+         ->  Seq Scan on sjb b
+         ->  Hash
+               ->  Seq Scan on sjc c
+   ->  Hash
+         ->  Seq Scan on sja a
+(9 rows)
+
+select count(*), sum(i) from sja a where a.i in (select c.j from sjb b left join sjc c on b.i = c.i where c.i = a.j);
+ count | sum 
+-------+-----
+     2 |   2
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select c.j from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+ count | sum 
+-------+-----
+     6 |  12
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select coalesce(c.j, 1) from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+ count | sum 
+-------+-----
+     8 |  14
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select b.j from sjb b left join sjc c on b.i = c.i where c.i is null and b.j = a.j);
+ count | sum 
+-------+-----
+     3 |  10
+(1 row)
+
+select count(*), sum(i) from sja a where a.i <> all (select c.j from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+ count | sum 
+-------+-----
+    17 | 151
+(1 row)
+
+select count(*), sum(i) from sja a where a.i not in (select c.j from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+ count | sum 
+-------+-----
+    17 | 151
+(1 row)
+
+select count(*), sum(i) from sja a where a.i <> any (select c.j from sjb b left join sjc c on b.i = c.i where b.j = a.j);
+ count | sum 
+-------+-----
+    41 | 410
+(1 row)
+
+select count(*), sum(i) from sja a where exists (select from sjb b left join sjc c on b.i = c.i where c.j = a.j and b.k > 3);
+ count | sum 
+-------+-----
+    35 | 343
+(1 row)
+
+select count(*), sum(i) from sja a where not exists (select from sjb b full join sjc c on b.i = c.i where c.j = a.j and b.k = a.i);
+ count | sum 
+-------+-----
+    55 | 490
+(1 row)
+
+select count(*), sum(i) from sja a where not exists (select from sjb b right join sjc c on b.i = c.i where c.j = a.j and b.k is null);
+ count | sum 
+-------+-----
+    25 | 218
+(1 row)
+
+select count(*), sum(i) from sja a where (a.i, a.j) in (select b.j, c.j from sjb b full join sjc c on b.i = c.i where c.i < 20 or b.k = a.i);
+ count | sum 
+-------+-----
+     6 |  23
+(1 row)
+
+-- What is left of an outer join is one input of the semi join, planned once.
+explain (costs off) select * from sja a where a.i in (select coalesce(c.j, b.k) from sjb b full join sjc c on b.i = c.i where coalesce(b.j, c.i) = a.j);
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Hash Right Semi Join
+   Hash Cond: ((COALESCE(b.j, c.i) = a.j) AND (COALESCE(c.j, b.k) = a.i))
+   ->  Hash Full Join
+         Hash Cond: (b.i = c.i)
+         ->  Seq Scan on sjb b
+         ->  Hash
+               ->  Seq Scan on sjc c
+   ->  Hash
+         ->  Seq Scan on sja a
+(9 rows)
+
+select count(*), sum(i) from sja a where a.i in (select b.i from sjb b left join sjc c on b.i = c.i where b.j = a.j and c.j is null);
+ count | sum 
+-------+-----
+     3 |  21
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select coalesce(c.j, b.k) from sjb b full join sjc c on b.i = c.i where coalesce(b.j, c.i) = a.j);
+ count | sum 
+-------+-----
+     8 |  15
+(1 row)
+
+select count(*), sum(i) from sja a where (a.i, 1) in (select coalesce(c.j, b.k), 1 from sjb b full join sjc c on b.i = c.i where coalesce(b.j, c.i) > a.j);
+ count | sum 
+-------+-----
+    16 | 100
+(1 row)
+
+select count(*), sum(i) from sja a where a.i > any (select c.j + b.k from sjb b left join sjc c on b.i = c.i where b.j is not distinct from a.j);
+ count | sum 
+-------+-----
+    23 | 320
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select b.i from sjb b left join sjc c on b.i = c.i and c.j = a.j where c.j is null);
+ count | sum 
+-------+-----
+    52 | 490
+(1 row)
+
+select count(*), sum(i) from sja a where a.i in (select x from (select b.j, coalesce(c.j, 3) as x from sjb b left join sjc c on b.i = c.i) s where s.j = a.j);
+ count | sum 
+-------+-----
+     6 |  12
+(1 row)
+
+-- The condition above the outer join does not reduce the rows of the index scan in it.
+create index on sjc (i);
+CREATE INDEX
+explain (costs off) select b.i from sjb b left join sjc c on b.i = c.i where c.j is null;
+          QUERY PLAN           
+-------------------------------
+ Hash Left Join
+   Hash Cond: (b.i = c.i)
+   Filter: (c.j IS NULL)
+   ->  Seq Scan on sjb b
+   ->  Hash
+         ->  Seq Scan on sjc c
+(6 rows)
+
+drop table sja, sjb, sjc;
+DROP TABLE

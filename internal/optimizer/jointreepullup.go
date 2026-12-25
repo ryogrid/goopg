@@ -647,6 +647,7 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 	if negated {
 		jointype = parser.JoinAnti
 	}
+	sub = reduceBodyJoins(sub, nil, cat)
 	why := "body-not-flat"
 	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
 		var pb *jtPulledBody
@@ -659,7 +660,7 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 			return nil, why, false
 		}
 	}
-	pb, why2, ok := pullUpDerivedExistsBody(sub, parent, cat, ps, depth)
+	pb, _, why2, ok := pullUpDerivedLinks(sub, nil, parent, cat, ps, depth)
 	if !ok {
 		return nil, why + "/" + why2, false
 	}
@@ -775,14 +776,46 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 	}, "", true
 }
 
-// pullUpDerivedExistsBody makes a simplified EXISTS body one leaf: the subquery
+// reduceBodyJoins makes inner joins of the outer joins in the FROM clause of a sublink's
+// body whose rows without a partner its WHERE clause refuses, or the comparison of in,
+// the IN that has the body, since a NULL is equal to nothing.
+func reduceBodyJoins(sub *parser.SelectStmt, in *InExpr, cat catalog.Catalog) *parser.SelectStmt {
+	conds := splitParserConjuncts(sub.Where, nil)
+	if in != nil && !in.NotEqualAny && !in.AllOp && (in.AnyOp == parser.OpUnknown || in.AnyOp == parser.OpEq) && isStrictOp(parser.OpEq, nil, nil, nil, cat) {
+		for _, t := range sub.Targets {
+			if t.Expr != nil {
+				conds = append(slices.Clip(conds), parser.NewIsNullExpr(t.Expr.Pos(), t.Expr, true))
+			}
+		}
+	}
+	from, changed := slices.Clone(sub.FromExprs), false
+	for i, item := range from {
+		if len(item.Joins) == 0 || len(conds) == 0 {
+			continue
+		}
+		// An anti join needs its IS NULL test no more; the plan of the body sees to that.
+		if r, anti := reduceOuterJoins(item, andParserConjuncts(conds), cat); len(anti) == 0 {
+			from[i], changed = r, true
+		}
+	}
+	if !changed {
+		return sub
+	}
+	out := *sub
+	out.FromExprs = from
+	return &out
+}
+
+// pullUpDerivedLinks makes a sublink's body, a simple SELECT, one leaf: the subquery
 // of its FROM clause and of the conditions that do not read the parent, with the
-// columns that the others need. These become the join clauses. PostgreSQL has the
+// columns that the others and targets need. The conditions that read it become the join
+// clauses; the targets are returned over the columns of the leaf. PostgreSQL has the
 // FROM clause itself in the join; a body with an outer join, a merged column or a
 // LATERAL item has no flat list of relations here.
-func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+func pullUpDerivedLinks(sub *parser.SelectStmt, targets []parser.ResTarget, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, []Expr, string, bool) {
+	fail := func(why string) (*jtPulledBody, []Expr, string, bool) { return nil, nil, why, false }
 	if sub.Where == nil {
-		return nil, "no-level1-correlation", false
+		return fail("no-level1-correlation")
 	}
 	if parent.rtScope != nil {
 		parent.rtScope.ctidPulled = true
@@ -793,34 +826,20 @@ func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat
 	from.Where = nil
 	node, bodyCtx, err := planPulledFrom(&from, false, parent, cat, ps)
 	if err != nil {
-		return nil, "from-clause-not-plannable", false
+		return fail("from-clause-not-plannable")
 	}
 	if refs := escapingRefs(node); !refs.ok || refs.own || refs.above {
-		return nil, "from-clause-parent-ref", false
+		return fail("from-clause-parent-ref")
 	}
 	var local, link []parser.Expr
 	var quals []Expr
 	leaf := *sub
 	leaf.Targets, leaf.Where = nil, nil
 	at := map[int]int{}
-	for _, c := range splitParserAnd(sub.Where) {
-		q, err := resolveExpr(c, bodyCtx)
-		if err != nil {
-			return nil, "where-not-resolvable", false
-		}
-		if exprListHasVolatileBuiltin([]Expr{q}, cat) {
-			return nil, "volatile-qual", false
-		}
-		if !exprReadsLevel(q, 1) {
-			local = append(local, c)
-			continue
-		}
-		link = append(link, c)
-		if exprHasSublinkPlan(q) {
-			return nil, "derived-link-sublink", false
-		}
+	// overLeaf writes e over the columns of the leaf, which gets those that e reads.
+	overLeaf := func(e Expr, pos0 int) (Expr, bool) {
 		bad := false
-		q, ok := cloneExprRefs(q, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
+		out, ok := cloneExprRefs(e, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
 			switch r := x.(type) {
 			case *ColumnRef:
 				pos, seen := at[r.Index]
@@ -840,7 +859,7 @@ func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat
 					}
 					pos = len(leaf.Targets)
 					at[r.Index] = pos
-					leaf.Targets = append(leaf.Targets, parser.ResTarget{Expr: parser.NewColumnRef(c.Pos(), col), Alias: col[len(col)-1]})
+					leaf.Targets = append(leaf.Targets, parser.ResTarget{Expr: parser.NewColumnRef(pos0, col), Alias: col[len(col)-1]})
 				}
 				cp := *r
 				cp.Index, cp.SourceTableIdx = pos, 0
@@ -850,13 +869,46 @@ func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat
 			}
 			return x
 		}})
-		if !ok || bad {
-			return nil, "derived-link-shape", false
+		return out, ok && !bad
+	}
+	for _, c := range splitParserAnd(sub.Where) {
+		q, err := resolveExpr(c, bodyCtx)
+		if err != nil {
+			return fail("where-not-resolvable")
+		}
+		if exprListHasVolatileBuiltin([]Expr{q}, cat) {
+			return fail("volatile-qual")
+		}
+		if !exprReadsLevel(q, 1) {
+			local = append(local, c)
+			continue
+		}
+		link = append(link, c)
+		if exprHasSublinkPlan(q) {
+			return fail("derived-link-sublink")
+		}
+		q, ok := overLeaf(q, c.Pos())
+		if !ok {
+			return fail("derived-link-shape")
 		}
 		quals = append(quals, q)
 	}
 	if len(link) == 0 {
-		return nil, "no-level1-correlation", false
+		return fail("no-level1-correlation")
+	}
+	outs := make([]Expr, len(targets))
+	for i, t := range targets {
+		if t.Expr == nil {
+			return fail("derived-target")
+		}
+		e, err := resolveExpr(t.Expr, bodyCtx)
+		if err != nil || exprListHasVolatileBuiltin([]Expr{e}, cat) || exprHasSublinkPlan(e) || exprReadsLevel(e, 1) {
+			return fail("derived-target")
+		}
+		var ok bool
+		if outs[i], ok = overLeaf(e, t.Expr.Pos()); !ok {
+			return fail("derived-target")
+		}
 	}
 	if len(leaf.Targets) == 0 {
 		leaf.Targets = []parser.ResTarget{{Expr: parser.NewIntegerConst(sub.Pos(), 1)}}
@@ -870,23 +922,25 @@ func pullUpDerivedExistsBody(sub *parser.SelectStmt, parent *resolveContext, cat
 	}
 	pb, why, ok := planDerivedBody(&leaf, "", parent, cat, ps, depth)
 	if !ok {
-		return nil, why, false
+		return fail(why)
 	}
 	if pb.lateral || len(pb.leafScans[0].Output()) != len(leaf.Targets) {
-		return nil, "derived-leaf-shape", false
+		return fail("derived-leaf-shape")
 	}
 	// The columns of the leaf are known now.
 	out := pb.leafScans[0].Output()
-	for i, q := range quals {
-		quals[i], _ = cloneExprRefs(q, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
-			if r, isCol := x.(*ColumnRef); isCol {
-				r.SourceTableIdx = out[r.Index].SourceTableIdx
-			}
-			return x
-		}})
+	for _, list := range [][]Expr{quals, outs} {
+		for i, q := range list {
+			list[i], _ = cloneExprRefs(q, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
+				if r, isCol := x.(*ColumnRef); isCol {
+					r.SourceTableIdx = out[r.Index].SourceTableIdx
+				}
+				return x
+			}})
+		}
 	}
 	pb.quals = quals
-	return pb, "", true
+	return pb, outs, "", true
 }
 
 // planPulledFrom plans the FROM clause of a sublink's body with the parent's
@@ -1032,7 +1086,7 @@ func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
 // pushBodyQuals moves conditions of a body that is pulled up into the views and
 // subqueries of its FROM clause, as planSelect does for a body that is not.
 func pushBodyQuals(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog) *parser.SelectStmt {
-	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.rtScope)
+	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.settings, parent.rtScope)
 }
 
 // bindPulledBodyScope builds the provisional resolve scope for a pulled
@@ -2128,16 +2182,25 @@ func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps P
 	// only pull_up_subqueries later decides whether to flatten it. A body
 	// goopg cannot flatten therefore enters the search as that subquery RTE:
 	// one derived leaf.
-	if mode == pullupFlat && sublinkBodyIsSimpleIn(in.Subquery, cat) {
-		if pb, _, ok := pullUpFlatAnyBody(in, parent, cat, ps, depth); ok {
+	sub := reduceBodyJoins(in.Subquery, in, cat)
+	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
+		if pb, _, ok := pullUpFlatAnyBody(in, sub, parent, cat, ps, depth); ok {
 			return pb, "", true
+		}
+	}
+	if sublinkBodyIsPlain(sub, cat) {
+		if pb, targets, _, ok := pullUpDerivedLinks(sub, sub.Targets, parent, cat, ps, depth); ok {
+			if links, _, ok := anyLinkQuals(in, targets); ok {
+				pb.expr, pb.subquery, pb.jointype, pb.quals = in, in.Subquery, parser.JoinSemi, append(pb.quals, links...)
+				return pb, "", true
+			}
 		}
 	}
 	return pullUpAnyDerivedBody(in, parent, cat, ps, depth)
 }
 
-func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	sub := pushBodyQuals(in.Subquery, parent, cat)
+func pullUpFlatAnyBody(in *InExpr, sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	sub = pushBodyQuals(sub, parent, cat)
 	bodyCtx, leafScans, leafWidths, onQuals, why, ok := bindPulledBodyScope(sub, parent, cat, ps)
 	if !ok {
 		return nil, "any-" + why, false
@@ -2200,7 +2263,7 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 		leafWidths:   leafWidths,
 		opaque:       opaqueLeaves(leafScans),
 		bodyBindings: bodyCtx.bindings,
-		quals:        append(links, quals...),
+		quals:        append(quals, links...),
 		children:     children,
 		largChildren: largChildren,
 	}, "", true

@@ -15,6 +15,8 @@ package executor
 // because nothing spilled proves nothing).
 
 import (
+	"math"
+	"math/big"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -552,6 +554,7 @@ func TestJoinBatchHashFollowsTheCanonicalKey(t *testing.T) {
 		{"int", NewIntDatum(1230)},
 		{"numeric scale 0", NewNumericInt64Datum(1230, 0)},
 		{"numeric trailing zeros", NewNumericInt64Datum(123000, 2)},
+		{"numeric past int64", newNumeric(new(big.Int).Mul(big.NewInt(1230), new(big.Int).Exp(big.NewInt(10), big.NewInt(25), nil)), 25)},
 	}
 	want := joinBatchHash(cases[0].d)
 	for _, c := range cases {
@@ -562,6 +565,13 @@ func TestJoinBatchHashFollowsTheCanonicalKey(t *testing.T) {
 		if got := hashKeyString(datumKey(c.d)); got != want {
 			t.Errorf("%s: hashing the canonical key gives %#x, joinBatchHash gives %#x",
 				c.name, got, want)
+		}
+	}
+	past, _ := new(big.Int).SetString("9223372036854775808", 10)
+	for _, d := range []Datum{NewIntDatum(0), NewIntDatum(-7), NewIntDatum(math.MinInt64), NewIntDatum(math.MaxInt64),
+		NewNumericInt64Datum(15, 1), newNumeric(past, 0), NewStringDatum("m:1230:0"), NewStringDatum("7")} {
+		if got, want := hashKeyBytes([]byte(datumKey(d))), joinBatchHash(d); got != want {
+			t.Errorf("%s: %#x by its key, %#x by its value", d.Format(), got, want)
 		}
 	}
 	if joinBatchHash(NewStringDatum("1230")) == want {

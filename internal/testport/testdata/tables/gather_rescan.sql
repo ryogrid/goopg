@@ -1,0 +1,11 @@
+create table ga (id int, k int);
+insert into ga select g, g % 20 from generate_series(1, 400) g; analyze ga;
+set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+set enable_material = off; set enable_memoize = off;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga order by k, id offset 0) x where x.k = o.k) s where o.id < 30) z;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+select o.id, s.id from ga o, lateral (select k, id from (select k, id from ga order by k, id offset 0) x where x.k = o.k limit 2) s where o.id < 4 order by 1, 2;
+set enable_hashagg = off;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+drop table ga;

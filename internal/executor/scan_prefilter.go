@@ -102,7 +102,7 @@ func (o *seqScanOp) evalQual(slot SlotView) (bool, error) {
 	if o.pfIdx != noExpr {
 		v, err = evalFastExpr(o.pfSlab, o.pfIdx, slot, o.ctx)
 	} else {
-		v, err = evalExprSlot(o.qual, slot, o.ctx)
+		v, err = evalQual(o.qual, slot, o.ctx)
 	}
 	if err != nil {
 		return false, err

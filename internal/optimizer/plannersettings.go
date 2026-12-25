@@ -33,10 +33,12 @@ import (
 type PlannerSettings struct {
 	ctx context.Context // of the statement, see WithContext
 
-	// FirstRows is set for the query of DECLARE CURSOR, which may not be read
-	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
-	// placeTargets looks at it, the costs do not.
-	FirstRows bool
+	// TupleFraction is the part of the rows that the statement will read, as the
+	// tuple_fraction of standard_planner: 0 for all. Only a cursor has another
+	// value, see ForCursor. The query levels below do not inherit it.
+	TupleFraction float64
+	// CursorTupleFraction is the GUC cursor_tuple_fraction.
+	CursorTupleFraction float64
 	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.
 	Verbose bool
 
@@ -294,6 +296,22 @@ type PlannerSettings struct {
 	existsSublinkBody bool
 }
 
+// ForCursor returns the settings for the query of DECLARE CURSOR: a plan that is fast
+// for the first rows (CURSOR_OPT_FAST_PLAN) and has no workers, since a portal can be
+// suspended between two FETCH.
+func (ps PlannerSettings) ForCursor() PlannerSettings {
+	ps.MaxParallelWorkersPerGather = 0
+	switch f := ps.CursorTupleFraction; {
+	case f >= 1:
+		ps.TupleFraction = 0
+	case f <= 0:
+		ps.TupleFraction = 1e-10
+	default:
+		ps.TupleFraction = f
+	}
+	return ps
+}
+
 // DefaultPlannerSettings returns the settings a statement plans under when no
 // session supplies any.
 //
@@ -304,6 +322,7 @@ func DefaultPlannerSettings() PlannerSettings {
 	cp := defaultCostParams()
 	return PlannerSettings{
 		TimeZone:  "UTC",      // TimeZone BootVal (internal/utils/misc/defaults.go)
+		CursorTupleFraction: 0.1,
 		DateStyle: "ISO, MDY", // DateStyle BootVal
 		TimezoneAbbreviations: "Default", // timezone_abbreviations BootVal
 		EnableHashJoin:  true,

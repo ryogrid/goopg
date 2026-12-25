@@ -1454,6 +1454,11 @@ func joinProbeSideIsLeft(p *Join) bool {
 	return !buildLeft
 }
 
+// HashJoinIsPartialCapable is hashJoinIsPartialCapable for the executor: the
+// producers of a cooperative hash build (coopDrivingScan) share the probe side of
+// the joins below in the same way.
+func HashJoinIsPartialCapable(p *Join) bool { return hashJoinIsPartialCapable(p) }
+
 // hashJoinIsPartialCapable states which hash joins may run with a partial
 // probe side.
 //
@@ -1621,12 +1626,29 @@ func lateralProbeIsPartialProbe(n Node) bool {
 		return paramAppendIsPartialProbe(x)
 	case *Memoize:
 		// Each worker has its own cache.
-		if b, isBitmap := x.Child.(*BitmapHeapScan); isBitmap {
+		probe := memoizedProbe(x)
+		if b, isBitmap := probe.(*BitmapHeapScan); isBitmap {
 			return nliBitmapProbeIsPartialProbe(b)
 		}
-		return lateralProbeIsPartialProbe(x.Child)
+		return lateralProbeIsPartialProbe(probe)
 	}
 	return false
+}
+
+// memoizedProbe returns what m keeps the rows of, without the Project that
+// drops the columns nothing above reads and the Filter of the scan.
+func memoizedProbe(m *Memoize) Node {
+	n := m.Child
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		default:
+			return n
+		}
+	}
 }
 
 // paramAppendIsPartialProbe reports whether n is a UNION ALL tree whose
@@ -1656,14 +1678,22 @@ func paramAppendIsPartialProbe(so *SetOp) bool {
 }
 
 // LateralParamAppendProbe reports whether j is an admitted partial lateral
-// nested loop whose inner is a parameterised Append. Its inner may hold
-// bitmap probes: they are worker-private (no claim, no shared bitmap), so the
-// executor's claim walks admit them for this shape (M0146-0049e).
+// nested loop whose inner is a parameterised Append, or a Memoize over one or
+// over a bitmap probe. Its inner may hold bitmap probes: they are
+// worker-private (no claim, no shared bitmap), so the executor's claim walks
+// admit them for this shape (M0146-0049e).
 func LateralParamAppendProbe(j *Join) bool {
 	if !lateralProbeJoinIsPartialCapable(j) {
 		return false
 	}
-	_, ok := j.Right.(*SetOp)
+	right := j.Right
+	if m, ok := right.(*Memoize); ok {
+		right = memoizedProbe(m)
+		if _, isBitmap := right.(*BitmapHeapScan); isBitmap {
+			return true
+		}
+	}
+	_, ok := right.(*SetOp)
 	return ok
 }
 

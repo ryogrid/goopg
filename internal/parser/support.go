@@ -4355,9 +4355,8 @@ func topLevelSelect(st Stmt) Stmt {
 	return st
 }
 
-// windowAt stamps an inline window specification with the OVER keyword's
-// offset, which is where select.go anchors it. opt_window_spec reduces before
-// OVER is on the stack, so the position has to be applied by the caller.
+// windowAt stamps a window specification with the offset of its parenthesis, which
+// opt_window_spec does not see.
 func windowAt(v any, pos int) *WindowDef {
 	wd, _ := v.(*WindowDef)
 	if wd != nil {

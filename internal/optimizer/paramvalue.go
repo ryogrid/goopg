@@ -13,6 +13,9 @@ import (
 // value. It has the type from the start, so operators are chosen as for the
 // parameter and not as for a literal of unknown type.
 func newParam(x *parser.ParamRef, cat catalog.Catalog) Expr {
+	if x.Number < 0 {
+		return planStateOf(cat).values[-x.Number-1]
+	}
 	typ := paramType(cat, x.Number)
 	if v := paramValue(cat, x.Number); v != nil && typ.Name != "" && typ.Name != UnknownTypeName {
 		return typedConst(x.Pos(), internalTypeName(typ), v)
