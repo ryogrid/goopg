@@ -378,7 +378,11 @@ func (c *Catalog) ColumnVar(rtindex int, tbl *catalog.Table, i int, source optim
 	if !ok || c.Type(typ) == nil {
 		parsefunc.Fail("type of column " + col.Name)
 	}
-	return &Var{Base: Base{TypeOID: typ, TypeMod: typmod, Collation: coll}, RTIndex: rtindex, AttNo: col.Ordinal + 1, Source: source}
+	attno := col.Ordinal + 1
+	if tbl.OID == 0 {
+		attno = i + 1 // of a subquery, whose columns have no Ordinal
+	}
+	return &Var{Base: Base{TypeOID: typ, TypeMod: typmod, Collation: coll}, RTIndex: rtindex, AttNo: attno, Source: source}
 }
 
 func (r *resolver) param(x *optimizer.ParamRef) Node {

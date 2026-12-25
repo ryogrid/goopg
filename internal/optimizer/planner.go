@@ -10313,30 +10313,6 @@ func collectWindowCalls(s *parser.SelectStmt) ([]*parser.FuncCall, error) {
 	return out, nil
 }
 
-// inferExprType returns the catalog type of a resolved planner Expr.
-// Used to derive the return type of lag/lead from their first argument.
-func inferExprType(e Expr) catalog.Type {
-	switch x := e.(type) {
-	case *ColumnRef:
-		return x.Type
-	case *OuterColumnRef:
-		return x.Type
-	case *IntegerConst:
-		return catalog.Type{Name: "int8"}
-	case *NumericConst:
-		return catalog.Type{Name: "numeric"}
-	case *StringConst:
-		if x.BitString {
-			return catalog.Type{Name: "bit"} // M0149-0001h1a1
-		}
-		return catalog.Type{Name: "text"}
-	case *BooleanConst:
-		return catalog.Type{Name: "bool"}
-	default:
-		return catalog.Type{Name: "text"}
-	}
-}
-
 // resolveWindowFrame resolves a parser.WindowFrame's offset
 // expressions into planner Exprs, the same way buildWindowStage
 // resolves PARTITION BY/ORDER BY/FILTER expressions for the window's
@@ -10397,8 +10373,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			}
 			args = append(args, resolved)
 		}
-		retType := inferExprType(args[0])
-		return WindowFunc{pos: fc.Pos(), Name: name, Type: retType, Args: args}, nil
+		return valueWindowFunc(inputCtx.cat, fc.Pos(), name, args)
 	case "sum", "count", "avg", "min", "max":
 		// DISTINCT / ORDER BY within the argument list mirror real
 		// PostgreSQL restrictions on aggregate window functions (see
@@ -10460,7 +10435,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
-		return WindowFunc{pos: fc.Pos(), Name: name, Type: inferExprType(argResolved), Args: []Expr{argResolved}}, nil
+		return valueWindowFunc(inputCtx.cat, fc.Pos(), name, []Expr{argResolved})
 	case "nth_value":
 		if fc.Star || fc.Distinct || len(fc.Args) != 2 {
 			return WindowFunc{}, &PlanError{Pos: fc.Pos(), Code: "42601", Message: "window function nth_value() requires exactly two arguments"}
@@ -10473,7 +10448,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			}
 			args = append(args, resolved)
 		}
-		return WindowFunc{pos: fc.Pos(), Name: name, Type: inferExprType(args[0]), Args: args}, nil
+		return valueWindowFunc(inputCtx.cat, fc.Pos(), name, args)
 	case "cume_dist", "percent_rank":
 		if fc.Star || fc.Distinct || len(fc.Args) != 0 {
 			return WindowFunc{}, &PlanError{Pos: fc.Pos(), Code: "42601", Message: fmt.Sprintf("window function %s() does not accept arguments, DISTINCT, or * in v0", name)}
@@ -12278,6 +12253,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		if x.Operator != nil {
 			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
+		}
+		if x.Name.String() == "pg_typeof" && len(args) == 1 {
+			return foldPgTypeof(x.Pos(), args[0]), nil
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		rangeBoundCall(fc, win.input.cat)

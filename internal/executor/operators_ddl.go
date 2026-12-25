@@ -9939,10 +9939,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// the target table (M0149-0001h1a30): unqualified, the bare
 			// lookup missed a table created in a search_path schema and
 			// ATTACH silently did nothing.
-			childTbl, ok := lookupTableOnSearchPath(o.ctx, poc.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
-				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", poc.Parent.Name)}
+			childTbl, err := o.partitionByName(poc.Parent)
+			if err != nil {
+				return err
 			}
 			kind := "table"
 			if childTbl.ForeignServerName != "" {
@@ -10145,9 +10144,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
 					Detail:  relkindNotSupportedDetail(tbl)}
 			}
-			childTbl, ok := o.lookupTableWithSearch(act.DetachPartitionChild)
-			if !ok {
-				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", act.DetachPartitionChild.String())}
+			childTbl, err := o.partitionByName(act.DetachPartitionChild)
+			if err != nil {
+				return err
 			}
 			if childTbl.PartitionParentOID != tbl.OID {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
@@ -26644,4 +26643,16 @@ func isBuiltinTypeName(name string) bool {
 		return true
 	}
 	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
+}
+
+// partitionByName finds the table of ATTACH or DETACH PARTITION.
+func (o *ddlOp) partitionByName(name parser.ObjectName) (*catalog.Table, error) {
+	if err := o.requireSchema(name.Schema, 0); err != nil {
+		return nil, err
+	}
+	tbl, ok := o.lookupTableWithSearch(name)
+	if !ok {
+		return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", name)}
+	}
+	return tbl, nil
 }
