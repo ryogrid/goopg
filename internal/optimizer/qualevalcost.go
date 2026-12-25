@@ -109,7 +109,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				perTuple++
 				return true
 			}
-			length := len(n.List)
+			length := len(estimatedElements(n))
 			if length == 0 || runtimeArrayOperand(n) {
 				length = defaultArrayLength
 			}
