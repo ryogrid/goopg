@@ -1562,7 +1562,7 @@ func sameSetOpType(l, r catalog.Type) bool {
 // setOpTypeName is the name of a type as in a cast, with [] for an array.
 func setOpTypeName(t catalog.Type) string {
 	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
-		return t.Name + "[]"
+		return arrayNameOf(t)
 	}
 	return t.Name
 }
@@ -8477,7 +8477,7 @@ func arrayFuncType(x *FuncCall) catalog.Type {
 		}
 		if strings.HasSuffix(strings.ToLower(x.Name), "array_fill") {
 			if t := exprType(a); t.Name != "" && t.Name != UnknownTypeName {
-				return catalog.Type{Name: t.Name + "[]"}
+				return catalog.Type{Name: arrayNameOf(t)}
 			}
 		}
 	}
@@ -13467,7 +13467,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				// — one dimension deeper, same type. M0146-0033.
 				outType = et
 			} else if et.Name != "" && et.Name != "unknown" {
-				outType = catalog.Type{Name: et.Name + "[]"}
+				outType = catalog.Type{Name: arrayNameOf(et)}
 			} else {
 				outType = catalog.Type{Name: "text[]"}
 			}
@@ -19801,7 +19801,7 @@ func exprType(e Expr) catalog.Type {
 					return et
 				}
 				if et.Name != "" && et.Name != "unknown" {
-					return catalog.Type{Name: et.Name + "[]"}
+					return catalog.Type{Name: arrayNameOf(et)}
 				}
 			}
 			return catalog.Type{Name: "text[]"}
