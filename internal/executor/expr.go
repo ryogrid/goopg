@@ -16311,13 +16311,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 
 	// array_position(anyarray, anyelement [, int]) / array_positions
-	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	// (arrayfuncs.c). See array_sort.go. M0095-0004i3.
 	case "array_position":
-		return evalArrayPosition(x, slot, ctx)
+		if len(x.Args) == 2 || len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3277], x, slot, ctx)
+		}
 	case "array_positions":
-		return evalArrayPositions(x, slot, ctx)
-	case "array_remove", "array_replace":
-		return evalArrayReplace(x, slot, ctx)
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3279], x, slot, ctx)
+		}
+	case "array_remove":
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3167], x, slot, ctx)
+		}
+	case "array_replace":
+		if len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3168], x, slot, ctx)
+		}
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:

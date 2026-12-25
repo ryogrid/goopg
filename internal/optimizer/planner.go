@@ -18771,6 +18771,9 @@ func castTargetLabel(t string) string {
 	return t
 }
 
+// TypeofName is the name of the type for a message.
+func TypeofName(t catalog.Type) string { return pgTypeofDisplayName(t) }
+
 // pgTypeofDisplayName maps a planner type name to the display name pg_typeof returns.
 // Mirrors PostgreSQL's format_type_be for common types. M0097-0035.
 func pgTypeofDisplayName(t catalog.Type) string {

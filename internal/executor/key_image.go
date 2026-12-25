@@ -278,8 +278,9 @@ func exprsKeyForms(exprs []optimizer.Expr) keyForms {
 }
 
 type keyEncoderName struct {
-	name  string
-	array bool
+	name   string
+	array  bool
+	member bool // of a container: memberKeyEncoder
 }
 
 // keyEncoderCache keeps the encoders that a statement has looked up. Its workers
@@ -290,11 +291,25 @@ func (ctx *Context) keyEncoderOf(t catalog.Type) keyEncoder {
 	if ctx.keyEncoders == nil {
 		ctx.keyEncoders = &keyEncoderCache{}
 	}
-	name := keyEncoderName{t.Name, t.IsArray}
+	name := keyEncoderName{name: t.Name, array: t.IsArray}
 	if v, ok := ctx.keyEncoders.m.Load(name); ok {
 		return v.(keyEncoder)
 	}
 	enc := newKeyEncoder(ctx, t)
+	ctx.keyEncoders.m.Store(name, enc)
+	return enc
+}
+
+// memberKeyEncoderOf is memberKeyEncoder, found once in a statement.
+func (ctx *Context) memberKeyEncoderOf(t catalog.Type) keyEncoder {
+	if ctx.keyEncoders == nil {
+		ctx.keyEncoders = &keyEncoderCache{}
+	}
+	name := keyEncoderName{name: t.Name, member: true}
+	if v, ok := ctx.keyEncoders.m.Load(name); ok {
+		return v.(keyEncoder)
+	}
+	enc := memberKeyEncoder(ctx, t)
 	ctx.keyEncoders.m.Store(name, enc)
 	return enc
 }
