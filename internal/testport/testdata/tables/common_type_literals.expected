@@ -1,0 +1,176 @@
+create type mood as enum ('sad','ok'); create type cc as (a int, b text); create domain dd as int check (value > 0);
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+create table t(id int, u uuid, j jsonb, i inet, r int4range, a int[], e mood, c cc, m macaddr, b bit(4), p point, y money, v varbit, js json, d dd, o oid, l pg_lsn, ta text[]);
+CREATE TABLE
+insert into t(id) values (1);
+INSERT 0 1
+select coalesce(u,'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') from t;
+               coalesce               
+--------------------------------------
+ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+(1 row)
+
+select coalesce(j,'{"b":1, "a":2}') from t;
+     coalesce     
+------------------
+ {"a": 2, "b": 1}
+(1 row)
+
+select coalesce(i,'10.1.2.3/32') from t;
+ coalesce 
+----------
+ 10.1.2.3
+(1 row)
+
+select coalesce(r,'[1,5]') from t;
+ coalesce 
+----------
+ [1,6)
+(1 row)
+
+select coalesce(a,'{ 1, 2}') from t;
+ coalesce 
+----------
+ {1,2}
+(1 row)
+
+select coalesce(e,'ok') from t;
+ coalesce 
+----------
+ ok
+(1 row)
+
+select coalesce(e,'nope') from t;
+ERROR:  invalid input value for enum mood: "nope"
+LINE 1: select coalesce(e,'nope') from t;
+                          ^
+select coalesce(c,'( 1,"x")') from t;
+ coalesce 
+----------
+ (1,x)
+(1 row)
+
+select coalesce(m,'08002b010203') from t;
+     coalesce      
+-------------------
+ 08:00:2b:01:02:03
+(1 row)
+
+select coalesce(b,'101') from t;
+ coalesce 
+----------
+ 101
+(1 row)
+
+select coalesce(p,'1, 2') from t;
+ coalesce 
+----------
+ (1,2)
+(1 row)
+
+select coalesce(y,'12.3') from t;
+ coalesce 
+----------
+   $12.30
+(1 row)
+
+select coalesce(js,'{"b":1, "a":2}') from t;
+    coalesce    
+----------------
+ {"b":1, "a":2}
+(1 row)
+
+select coalesce(d,'5') from t;
+ coalesce 
+----------
+        5
+(1 row)
+
+select coalesce(o,'5') from t;
+ coalesce 
+----------
+        5
+(1 row)
+
+select coalesce(l,'0/0000A') from t;
+ coalesce 
+----------
+ 0/A
+(1 row)
+
+select coalesce(ta,'{ a, "b"}') from t;
+ coalesce 
+----------
+ {a,b}
+(1 row)
+
+select case when id=1 then '{ 1, 2}' else a end, case when id=2 then a else '{ 1, 2}' end from t;
+   a   | case  
+-------+-------
+ {1,2} | {1,2}
+(1 row)
+
+select case when id=1 then '[1,5]' else r end, case when id=1 then '10.1.2.3/32' else i end from t;
+   r   |    i     
+-------+----------
+ [1,6) | 10.1.2.3
+(1 row)
+
+select case when id=1 then '{"b":1, "a":2}' else j end->'a' from t;
+ ?column? 
+----------
+ 2
+(1 row)
+
+select case when id=1 then '08002b010203' else m end, case id when 1 then 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' else u end  from t;
+         m         |                  u                   
+-------------------+--------------------------------------
+ 08:00:2b:01:02:03 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+(1 row)
+
+select greatest(u,'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), greatest(i,'10.1.2.3/32'), least(a,'{ 1, 2}') from t;
+               greatest               | greatest | least 
+--------------------------------------+----------+-------
+ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | 10.1.2.3 | {1,2}
+(1 row)
+
+select coalesce(a,'{x}') from t;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select coalesce(a,'{x}') from t;
+                          ^
+select coalesce(u,'x') from t;
+ERROR:  invalid input syntax for type uuid: "x"
+LINE 1: select coalesce(u,'x') from t;
+                          ^
+select coalesce(null, r, '[1,5]') = '[1,6)' from t;
+ ?column? 
+----------
+ t
+(1 row)
+
+select array[r,'[1,5]'], array[i,'10.1.2.3/32'] from t;
+     array      |      array      
+----------------+-----------------
+ {NULL,"[1,6)"} | {NULL,10.1.2.3}
+(1 row)
+
+select upper(coalesce(r,'[1,5]')) from t;
+ upper 
+-------
+     6
+(1 row)
+
+select (coalesce(a,'{ 1, 2}'))[2] from t;
+ coalesce 
+----------
+        2
+(1 row)
+
+select coalesce(interval '1 day', '1 mon -1 day 2:0'), coalesce(null::interval, '1 mon -1 day 2:0');
+ coalesce |        coalesce         
+----------+-------------------------
+ 1 day    | 1 mon -1 days +02:00:00
+(1 row)
+
