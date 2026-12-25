@@ -315,6 +315,7 @@ type userType struct {
 	name                     string
 	domain                   *catalog.Domain
 	base                     *catalog.BaseType
+	subtypeDiff              uint32 // the function of a range type
 }
 
 func (d *foreignDDL) userTypes() (out []userType) {
@@ -330,7 +331,7 @@ func (d *foreignDDL) userTypes() (out []userType) {
 	}
 	for _, r := range d.im.ListRangeTypes() {
 		if have, ok := d.im.LookupRangeType(r.Name, d.dbOid); ok && have == r {
-			out = append(out, userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name})
+			out = append(out, userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name, subtypeDiff: r.SubtypeDiffOID})
 		}
 	}
 	for _, m := range d.im.AllDomains() {

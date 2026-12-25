@@ -339,18 +339,25 @@ func (c *Catalog) FunctionSignature(oid uint32, name string) string {
 // LookupFuncName is LookupFuncName for a function with these argument types,
 // given by goopg's names.
 func (c *Catalog) LookupFuncName(name parser.ObjectName, args ...string) (uint32, error) {
-	if name.Schema != "" && c.cat != nil && !c.cat.SchemaExists(name.Schema, c.db) {
-		return 0, &Error{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name.Schema)}
-	}
 	types := make([]uint32, len(args))
 	for i, a := range args {
 		types[i] = c.paramType(catalog.Type{Name: a}, nil, 0, nil)
 	}
+	oid, _, err := c.LookupFuncOIDs(name, types)
+	return oid, err
+}
+
+// LookupFuncOIDs is LookupFuncName with the types' OIDs. It returns the signature too.
+func (c *Catalog) LookupFuncOIDs(name parser.ObjectName, types []uint32) (uint32, string, error) {
+	signature := c.signature(FuncName{Schema: name.Schema, Name: name.Name}, types)
+	if name.Schema != "" && c.cat != nil && !c.cat.SchemaExists(name.Schema, c.db) {
+		return 0, signature, &Error{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name.Schema)}
+	}
 	oid, _, _ := c.lookupFuncName("function", name, types, false)
 	if oid == 0 {
-		return 0, &Error{Code: "42883", Message: fmt.Sprintf("function %s does not exist", c.signature(FuncName{Schema: name.Schema, Name: name.Name}, types))}
+		return 0, signature, &Error{Code: "42883", Message: fmt.Sprintf("function %s does not exist", signature)}
 	}
-	return oid, nil
+	return oid, signature, nil
 }
 
 // FunctionArgs makes the argument list of a statement of the names of types.

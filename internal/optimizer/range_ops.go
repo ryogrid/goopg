@@ -112,20 +112,52 @@ var builtinRangeSubtypes = map[string]string{
 	"daterange": "date", "tsrange": "timestamp", "tstzrange": "timestamptz",
 }
 
-// rangeBoundCall resolves lower(range) and upper(range) to range_lower and
-// range_upper, whose result has the subtype of the range.
-func rangeBoundCall(fc *FuncCall, cat catalog.Catalog) {
+// rangeFunctionCall resolves the functions of ranges that goopg evaluates by the type
+// of the range: lower and upper are range_lower and range_upper, whose result has the
+// subtype.
+func rangeFunctionCall(fc *FuncCall, cat catalog.Catalog) {
 	name := strings.ToLower(strings.TrimPrefix(fc.Name, "pg_catalog."))
-	if len(fc.Args) != 1 || name != "lower" && name != "upper" {
+	want := 1
+	switch name {
+	case "lower", "upper", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf":
+	case "range_merge":
+		want = 2
+	default:
 		return
 	}
-	t := exprType(fc.Args[0])
-	if t.IsArray {
+	if len(fc.Args) != want {
 		return
 	}
-	if rng, subtype := rangeAndSubtype(cat, t.Name); subtype != "" {
-		fc.Name, fc.SQLName, fc.ReturnType = "range_"+name+RangeOpTypeSep+rng, name, subtype
+	rng, subtype, literal := "", "", -1
+	for i, a := range fc.Args {
+		if sc, ok := a.(*StringConst); ok && sc.IsUntyped() {
+			literal = i
+			continue
+		}
+		t := exprType(a)
+		if t.IsArray {
+			return
+		}
+		r, s := rangeAndSubtype(cat, t.Name)
+		if s == "" || rng != "" && r != rng {
+			return
+		}
+		rng, subtype = r, s
 	}
+	if rng == "" {
+		return
+	}
+	if literal >= 0 {
+		fc.Args[literal] = &CastExpr{pos: fc.Args[literal].Pos(), Operand: fc.Args[literal], TargetType: rng, SourceType: "unknown", Explicit: true}
+	}
+	fc.SQLName, fc.ReturnType = name, "bool"
+	switch name {
+	case "lower", "upper":
+		name, fc.ReturnType = "range_"+name, subtype
+	case "range_merge":
+		fc.ReturnType = rng
+	}
+	fc.Name = name + RangeOpTypeSep + rng
 }
 
 // RangeOpTypeSep separates a range operator function's name from the range

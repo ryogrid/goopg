@@ -751,6 +751,9 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 // in PG (pg_proc.proisstrict), so NULL args → NULL result here.
 func dispatchInternalFunction(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	name := strings.ToLower(r.Body)
+	if strings.HasPrefix(name, catalog.RangeConstructor) {
+		return evalRangeConstructor(r.ReturnType.Name, args, pos, ctx)
+	}
 	for _, a := range args {
 		if a.Kind == KindNull {
 			return NullDatum, nil // strict

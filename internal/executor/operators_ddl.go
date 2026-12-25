@@ -24234,6 +24234,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				return err
 			}
 			syncRangeTypeToCatalogHeap(o.ctx, rt)
+			if err := o.makeRangeConstructors(rt, schema); err != nil {
+				return err
+			}
 			// B2.1c: no bespoke WAL record — the pg_type + pg_range heap
 			// inserts (syncRangeTypeToCatalogHeap above) ARE the journal
 			// (kind 81 retired); reload = reloadUserRangeTypesFromHeap.

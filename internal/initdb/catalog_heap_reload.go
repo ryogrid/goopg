@@ -2751,7 +2751,7 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid, nsDBOid uint32) error {
 	rangeCols := executor.PGRangeColumnsPG18()
 	type rangeRow struct {
-		typid, subtype, multitypid, collation, subopc uint32
+		typid, subtype, multitypid, collation, subopc, subdiff uint32
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3541, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_range",
@@ -2770,6 +2770,7 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 				multitypid: uint32(decoded[2].Int),
 				collation:  uint32(decoded[3].Int),
 				subopc:     uint32(decoded[4].Int),
+				subdiff:    uint32(decoded[6].Int),
 			}, false, nil
 		})
 	if err != nil || len(rows) == 0 {
@@ -2832,6 +2833,7 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			SubtypeOID:         rr.subtype,
 			Align:              cmp.Or(rangeT.align, "i")[0],
 			OpclassOID:         rr.subopc,
+			SubtypeDiffOID:     rr.subdiff,
 			CollationOID:       rr.collation,
 			MultirangeOID:      rr.multitypid,
 			MultirangeArrayOID: multiT.arrayOID,

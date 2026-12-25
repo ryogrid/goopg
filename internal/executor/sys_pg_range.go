@@ -47,7 +47,7 @@ func buildPGRangeRow(rt *catalog.RangeType) Row {
 		NewIntDatum(int64(rt.CollationOID)),  // 4 rngcollation
 		NewIntDatum(int64(rt.OpclassOID)),    // 5 rngsubopc
 		NewIntDatum(0),                       // 6 rngcanonical
-		NewIntDatum(0),                       // 7 rngsubdiff
+		NewIntDatum(int64(rt.SubtypeDiffOID)), // 7 rngsubdiff
 	}
 }
 

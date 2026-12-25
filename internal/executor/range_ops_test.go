@@ -43,7 +43,7 @@ func TestRangeOperators(t *testing.T) {
 		got  func() (Datum, error)
 		want string
 	}{
-		{func() (Datum, error) { return rangeUnion(r("[1,5)"), r("[4,8)"), 0, nil) }, "[1,8)"},
+		{func() (Datum, error) { return rangeUnion(r("[1,5)"), r("[4,8)"), 0, true, nil) }, "[1,8)"},
 		{func() (Datum, error) { return rangeIntersect(r("[1,5)"), r("[4,8)"), 0, nil) }, "[4,5)"},
 		{func() (Datum, error) { return rangeIntersect(r("[1,5)"), r("[20,30)"), 0, nil) }, "empty"},
 		{func() (Datum, error) { return rangeMinus(r("[1,10)"), r("[1,5)"), 0, nil) }, "[5,10)"},
@@ -58,7 +58,7 @@ func TestRangeOperators(t *testing.T) {
 	if _, err := rangeMinus(r("[1,9)"), r("[4,6)"), 0, nil); err == nil {
 		t.Error("a split difference must raise")
 	}
-	if _, err := rangeUnion(r("[1,5)"), r("[7,8)"), 0, nil); err == nil {
+	if _, err := rangeUnion(r("[1,5)"), r("[7,8)"), 0, true, nil); err == nil {
 		t.Error("a gap in a union must raise")
 	}
 }

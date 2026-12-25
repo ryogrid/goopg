@@ -4169,6 +4169,7 @@ type RangeType struct {
 	SubtypeName        string // subtype name as declared (e.g. "int4", "timestamp with time zone")
 	SubtypeOID         uint32 // pg_range.rngsubtype
 	Align              byte   // pg_type.typalign, 0 to take it from a built-in subtype
+	SubtypeDiffOID     uint32 // pg_range.rngsubdiff
 	OpclassOID         uint32 // btree opclass OID for the subtype, explicit `subtype_opclass` or resolved default (pg_range.rngsubopc)
 	CollationOID       uint32 // collation OID for the subtype, explicit `collation` or the subtype's own typcollation; 0 (InvalidOid) if the subtype is not collatable (pg_range.rngcollation)
 	MultirangeOID      uint32 // pg_type.oid of the auto-generated multirange type
@@ -13029,8 +13030,7 @@ func (c *InMemory) registerSystemTables() {
 	}
 	// Surface user-created range types (CREATE TYPE ... AS RANGE) so
 	// pg_dump's dumpRangeType join finds a row. rngcanonical/rngsubdiff are
-	// always "-" (unsupported `canonical`/`subtype_diff` options — DU-002
-	// deferral); rngcollation is RegisterRangeType's resolved
+	// OIDs, 0 without the option; rngcollation is RegisterRangeType's resolved
 	// RangeType.CollationOID (0/InvalidOid for a non-collatable subtype, the
 	// subtype's own default, or an explicit `collation` option override), so
 	// dumpRangeType's `CASE WHEN rngcollation = st.typcollation THEN 0 ...`
@@ -13050,8 +13050,8 @@ func (c *InMemory) registerSystemTables() {
 				strconv.FormatUint(uint64(rt.MultirangeOID), 10), // rngmultitypid
 				strconv.FormatUint(uint64(rt.CollationOID), 10),  // rngcollation
 				strconv.FormatUint(uint64(rt.OpclassOID), 10),    // rngsubopc
-				"-", // rngcanonical
-				"-", // rngsubdiff
+				"0", // rngcanonical
+				strconv.FormatUint(uint64(rt.SubtypeDiffOID), 10), // rngsubdiff
 			})
 		}
 		return out
@@ -24200,7 +24200,7 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 	}
 	rt.NamespaceOID = nsOID
 	rt.SubtypeName, rt.SubtypeOID, rt.Align = def.SubtypeName, def.SubtypeOID, def.Align
-	rt.OpclassOID = def.OpclassOID
+	rt.OpclassOID, rt.SubtypeDiffOID = def.OpclassOID, def.SubtypeDiffOID
 	rt.CollationOID = def.CollationOID
 	rt.MultirangeName = mrName
 	return rt

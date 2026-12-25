@@ -280,7 +280,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r),
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r), auto: r.IsRangeConstructor(),
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
@@ -330,6 +330,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			rs := routineRegistry(d.ctx)
 			if rs == nil || rs.DropRoutine(r) != nil {
 				return concurrentUpdate()
+			}
+			if r.IsRangeConstructor() {
+				if err := deleteDependRows(d.ctx, catalog.ObjectAddress{Class: depClassProc, OID: r.OID}, false); err != nil {
+					return err
+				}
 			}
 			return o.walLogDropRoutine(r.OID)
 		}}

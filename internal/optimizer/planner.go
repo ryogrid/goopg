@@ -12099,7 +12099,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
-		rangeBoundCall(fc, agg.cat)
+		rangeFunctionCall(fc, agg.cat)
 		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
 			return nil, err
 		}
@@ -12389,7 +12389,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return foldPgTypeof(x.Pos(), args[0]), nil
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
-		rangeBoundCall(fc, win.input.cat)
+		rangeFunctionCall(fc, win.input.cat)
 		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
 			return nil, err
 		}
@@ -21519,7 +21519,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
-		rangeBoundCall(fc, ctx.cat)
+		rangeFunctionCall(fc, ctx.cat)
 		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
 			return nil, err
 		}

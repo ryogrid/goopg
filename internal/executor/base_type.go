@@ -608,6 +608,9 @@ func (o *ddlOp) alterBaseType(im *catalog.InMemory, ct *catalog.CompositeType, s
 func (d *foreignDDL) baseTypesUsing(o *ddlOp, fn uint32) (out []*dropObject) {
 	for _, t := range d.userTypes() {
 		if t.base == nil {
+			if t.subtypeDiff == fn {
+				out = append(out, d.dropTypeObject(o, t))
+			}
 			continue
 		}
 		for _, f := range typeFunctions {

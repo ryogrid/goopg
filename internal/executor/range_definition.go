@@ -49,6 +49,14 @@ func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStm
 		}
 		def.CollationOID = oid
 	}
+	if s.RangeCanonical != "" {
+		return def, checkRangeCanonical(im, s.Name, ctx.CurrentDatabaseOid)
+	}
+	if s.RangeSubtypeDiff != "" {
+		if def.SubtypeDiffOID, err = rangeSubtypeDiff(types, s.RangeSubtypeDiff, sub); err != nil {
+			return def, err
+		}
+	}
 	if typeAlign(ctx, types.GoopgTypeName(types.GetBaseType(sub))) == "d" {
 		def.Align = 'd'
 	}

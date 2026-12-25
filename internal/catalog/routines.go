@@ -1550,3 +1550,12 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 	}
 	return []Column{{Name: colName, Type: Type{Name: retTypeName}, Ordinal: 0}}
 }
+
+// RangeConstructor begins the C names of the functions that make a range. A type of a
+// user has them too.
+const RangeConstructor = "range_constructor"
+
+// IsRangeConstructor reports a function that belongs to its result type.
+func (r *Routine) IsRangeConstructor() bool {
+	return r.Language == "internal" && strings.HasPrefix(r.Body, RangeConstructor) && r.ReturnTypeOID >= FirstUserOID
+}

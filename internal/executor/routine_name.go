@@ -182,6 +182,10 @@ func (o *ddlOp) dropRoutines(kind string, items []parser.DropFunctionItem, ifExi
 				o.functionSignature(f.oid, it.Name.Name))}
 		case f.agg != nil:
 			roots = append(roots, d.dropAggregateObject(o, f.agg))
+		case f.r.IsRangeConstructor():
+			typ := formatTypeWithTypmod(o.ctx, f.r.ReturnTypeOID, -1)
+			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop function %s because type %s requires it", d.visibleRoutine(f.r), typ),
+				Hint: fmt.Sprintf("You can drop type %s instead.", typ)}
 		default:
 			roots = append(roots, d.dropFunctionObject(o, f.r))
 		}

@@ -242,6 +242,28 @@ func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotV
 		}
 		return rangeBoundValue(name == "range_lower", rangeType, v, x.Pos(), ctx)
 	}
+	if len(x.Args) == 1 {
+		v, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || v.IsNull() {
+			return v, err
+		}
+		r, err := rangeDeserialize(rangeType, v.StringValue(), x.Pos(), ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		switch name {
+		case "isempty":
+			return NewBoolDatum(r.empty), nil
+		case "lower_inc":
+			return NewBoolDatum(!r.empty && r.lower.inclusive), nil
+		case "upper_inc":
+			return NewBoolDatum(!r.empty && r.upper.inclusive), nil
+		case "lower_inf":
+			return NewBoolDatum(!r.empty && r.lower.infinite), nil
+		case "upper_inf":
+			return NewBoolDatum(!r.empty && r.upper.infinite), nil
+		}
+	}
 	if len(x.Args) != 2 {
 		return NullDatum, nil
 	}
@@ -343,7 +365,9 @@ func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotV
 	case "range_ge":
 		return cmp(func(c int) bool { return c >= 0 })
 	case "range_union":
-		return rangeUnion(r1, r2, pos, ctx)
+		return rangeUnion(r1, r2, pos, true, ctx)
+	case "range_merge":
+		return rangeUnion(r1, r2, pos, false, ctx)
 	case "range_intersect":
 		return rangeIntersect(r1, r2, pos, ctx)
 	case "range_minus":
@@ -352,8 +376,8 @@ func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotV
 	return NullDatum, nil
 }
 
-// rangeUnion is range_union_internal with strict = true.
-func rangeUnion(r1, r2 rangeValue, pos int, ctx *Context) (Datum, error) {
+// rangeUnion is range_union_internal.
+func rangeUnion(r1, r2 rangeValue, pos int, strict bool, ctx *Context) (Datum, error) {
 	if r1.empty {
 		return NewStringDatum(rangeText(r2, pos, ctx)), nil
 	}
@@ -364,7 +388,7 @@ func rangeUnion(r1, r2 rangeValue, pos int, ctx *Context) (Datum, error) {
 	if err != nil {
 		return Datum{}, err
 	}
-	if !ov {
+	if strict && !ov {
 		adj, err := boundsAdjacent(r1, r1.upper, r2.lower, pos, ctx)
 		if err != nil {
 			return Datum{}, err
