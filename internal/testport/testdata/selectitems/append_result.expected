@@ -1,0 +1,571 @@
+-- The Result above an Append, which cannot compute, and what is in its place for partitions.
+create table rsa (a int, b int, c text); create table rsa1 (d int) inherits (rsa); create table rso (x int, y int); create index on rsa (a); create index on rsa1 (a);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+insert into rsa select i, i % 7, i from generate_series(1, 300) i; insert into rsa1 select i, i % 7, i, i from generate_series(1, 300) i; insert into rso select i, i % 5 from generate_series(1, 50) i;
+INSERT 0 300
+INSERT 0 300
+INSERT 0 50
+create table rsp (a int, b int) partition by range (a); create table rsp1 partition of rsp for values from (0) to (100); create table rsp2 partition of rsp for values from (100) to (400); insert into rsp select a, b from rsa;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 600
+create function rsf(int) returns int language plpgsql volatile as 'begin return $1; end';
+CREATE FUNCTION
+vacuum analyze rsa, rsa1, rso, rsp; set max_parallel_workers_per_gather = 0;
+VACUUM
+SET
+explain (verbose, costs off) select a + 1 from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: (rsa.a + 1)
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+(7 rows)
+
+explain (verbose, costs off) select a, b from rsa;
+             QUERY PLAN              
+-------------------------------------
+ Append
+   ->  Seq Scan on public.rsa rsa_1
+         Output: rsa_1.a, rsa_1.b
+   ->  Seq Scan on public.rsa1 rsa_2
+         Output: rsa_2.a, rsa_2.b
+(5 rows)
+
+explain (verbose, costs off) select b, a from rsa where c > '2';
+              QUERY PLAN               
+---------------------------------------
+ Append
+   ->  Seq Scan on public.rsa rsa_1
+         Output: rsa_1.b, rsa_1.a
+         Filter: (rsa_1.c > '2'::text)
+   ->  Seq Scan on public.rsa1 rsa_2
+         Output: rsa_2.b, rsa_2.a
+         Filter: (rsa_2.c > '2'::text)
+(7 rows)
+
+explain (verbose, costs off) select a, a from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: rsa.a, rsa.a
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+(7 rows)
+
+explain (verbose, costs off) select 1 from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: 1
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+         ->  Seq Scan on public.rsa1 rsa_2
+(5 rows)
+
+explain (costs off) select 1 from rsa;
+             QUERY PLAN             
+------------------------------------
+ Result
+   ->  Append
+         ->  Seq Scan on rsa rsa_1
+         ->  Seq Scan on rsa1 rsa_2
+(4 rows)
+
+explain (verbose, costs off) select a, random() > 2 from rsa where b = 3;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Result
+   Output: rsa.a, (random() > '2'::double precision)
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+               Filter: (rsa_1.b = 3)
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+               Filter: (rsa_2.b = 3)
+(9 rows)
+
+explain (verbose, costs off) select sum(a + 1) from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Aggregate
+   Output: sum((rsa.a + 1))
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+(7 rows)
+
+explain (verbose, costs off) select count(*) from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Aggregate
+   Output: count(*)
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+         ->  Seq Scan on public.rsa1 rsa_2
+(5 rows)
+
+explain (verbose, costs off) select b + 1, sum(a) from rsa group by b + 1;
+                   QUERY PLAN                    
+-------------------------------------------------
+ HashAggregate
+   Output: ((rsa.b + 1)), sum(rsa.a)
+   Group Key: (rsa.b + 1)
+   ->  Result
+         Output: (rsa.b + 1), rsa.a
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.b, rsa_1.a
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.b, rsa_2.a
+(10 rows)
+
+explain (verbose, costs off) select a from rsa order by b + 1;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Output: rsa.a, ((rsa.b + 1))
+   Sort Key: ((rsa.b + 1))
+   ->  Result
+         Output: rsa.a, (rsa.b + 1)
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a, rsa_1.b
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a, rsa_2.b
+(10 rows)
+
+explain (verbose, costs off) select a, b from rsa order by b;
+                QUERY PLAN                 
+-------------------------------------------
+ Sort
+   Output: rsa.a, rsa.b
+   Sort Key: rsa.b
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a, rsa_1.b
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a, rsa_2.b
+(8 rows)
+
+explain (verbose, costs off) select b from rsa order by a;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Merge Append
+   Sort Key: rsa.a
+   ->  Index Scan using rsa_a_idx on public.rsa rsa_1
+         Output: rsa_1.b, rsa_1.a
+   ->  Index Scan using rsa1_a_idx on public.rsa1 rsa_2
+         Output: rsa_2.b, rsa_2.a
+(6 rows)
+
+explain (verbose, costs off) select a from rsa order by a limit 5;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Limit
+   Output: rsa.a
+   ->  Merge Append
+         Sort Key: rsa.a
+         ->  Index Only Scan using rsa_a_idx on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Index Only Scan using rsa1_a_idx on public.rsa1 rsa_2
+               Output: rsa_2.a
+(8 rows)
+
+explain (verbose, costs off) select b + 1 from rsa order by a limit 5;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Limit
+   Output: ((rsa.b + 1)), rsa.a
+   ->  Result
+         Output: (rsa.b + 1), rsa.a
+         ->  Merge Append
+               Sort Key: rsa.a
+               ->  Index Scan using rsa_a_idx on public.rsa rsa_1
+                     Output: rsa_1.b, rsa_1.a
+               ->  Index Scan using rsa1_a_idx on public.rsa1 rsa_2
+                     Output: rsa_2.b, rsa_2.a
+(10 rows)
+
+explain (verbose, costs off) select r from rsa r;
+            QUERY PLAN             
+-----------------------------------
+ Append
+   ->  Seq Scan on public.rsa r_1
+         Output: r_1.*
+   ->  Seq Scan on public.rsa1 r_2
+         Output: r_2.*
+(5 rows)
+
+explain (verbose, costs off) select r, r.a from rsa r order by r::text;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Sort
+   Output: r.*, r.a, ((r.*)::text)
+   Sort Key: ((r.*)::text)
+   ->  Result
+         Output: r.*, r.a, (r.*)::text
+         ->  Append
+               ->  Seq Scan on public.rsa r_1
+                     Output: r_1.*, r_1.a
+               ->  Seq Scan on public.rsa1 r_2
+                     Output: r_2.*, r_2.a
+(10 rows)
+
+explain (verbose, costs off) select x, a + 1 from rso join rsa on x = a;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Merge Join
+   Output: rso.x, (rsa.a + 1)
+   Merge Cond: (rsa.a = rso.x)
+   ->  Merge Append
+         Sort Key: rsa.a
+         ->  Index Only Scan using rsa_a_idx on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Index Only Scan using rsa1_a_idx on public.rsa1 rsa_2
+               Output: rsa_2.a
+   ->  Sort
+         Output: rso.x
+         Sort Key: rso.x
+         ->  Seq Scan on public.rso
+               Output: rso.x
+(14 rows)
+
+explain (verbose, costs off) select a, (select y from rso where x = a) from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: rsa.a, (SubPlan 1)
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+   SubPlan 1
+     ->  Seq Scan on public.rso
+           Output: rso.y
+           Filter: (rso.x = rsa.a)
+(11 rows)
+
+explain (verbose, costs off) select a, (select max(y) from rso) from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: rsa.a, (InitPlan 1).col1
+   InitPlan 1
+     ->  Aggregate
+           Output: max(rso.y)
+           ->  Seq Scan on public.rso
+                 Output: rso.x, rso.y
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+(12 rows)
+
+explain (verbose, costs off) with w as materialized (select y from rso) select a + 1, (select count(*) from w) from rsa;
+                QUERY PLAN                 
+-------------------------------------------
+ Result
+   Output: (rsa.a + 1), (InitPlan 2).col1
+   CTE w
+     ->  Seq Scan on public.rso
+           Output: rso.y
+   InitPlan 2
+     ->  Aggregate
+           Output: count(*)
+           ->  CTE Scan on w
+                 Output: w.y
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.a
+(15 rows)
+
+explain (verbose, costs off) select v + 1 from (select a v from rsa where b = 1 union all select x from rso) s;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Result
+   Output: (rsa.a + 1)
+   ->  Append
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a
+                     Filter: (rsa_1.b = 1)
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a
+                     Filter: (rsa_2.b = 1)
+         ->  Seq Scan on public.rso
+               Output: rso.x
+(12 rows)
+
+explain (verbose, costs off) select v from (select a + 1 v from rsa where b = 1 union all select x from rso) s;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Append
+   ->  Result
+         Output: (rsa.a + 1)
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a
+                     Filter: (rsa_1.b = 1)
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a
+                     Filter: (rsa_2.b = 1)
+   ->  Seq Scan on public.rso
+         Output: rso.x
+(12 rows)
+
+explain (verbose, costs off) select v, 1 from (select x v from rso union all select y from rso) s;
+                QUERY PLAN                
+------------------------------------------
+ Result
+   Output: rso.x, 1
+   ->  Append
+         ->  Seq Scan on public.rso
+               Output: rso.x
+         ->  Seq Scan on public.rso rso_1
+               Output: rso_1.y
+(7 rows)
+
+explain (verbose, costs off) select v from (select x v, y from rso union all select y, x from rso) s order by y + v;
+                   QUERY PLAN                   
+------------------------------------------------
+ Sort
+   Output: rso.x, ((rso.y + rso.x))
+   Sort Key: ((rso.y + rso.x))
+   ->  Result
+         Output: rso.x, (rso.y + rso.x)
+         ->  Append
+               ->  Seq Scan on public.rso
+                     Output: rso.x, rso.y
+               ->  Seq Scan on public.rso rso_1
+                     Output: rso_1.y, rso_1.x
+(10 rows)
+
+explain (verbose, costs off) select distinct a % 3 from rsa;
+                   QUERY PLAN                    
+-------------------------------------------------
+ HashAggregate
+   Output: ((rsa.a % 3))
+   Group Key: (rsa.a % 3)
+   ->  Result
+         Output: (rsa.a % 3)
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a
+(10 rows)
+
+explain (verbose, costs off) select a, sum(b) over (partition by b % 2) from rsa;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ WindowAgg
+   Output: rsa.a, sum(rsa.b) OVER w1, ((rsa.b % 2))
+   Window: w1 AS (PARTITION BY ((rsa.b % 2)))
+   ->  Sort
+         Output: ((rsa.b % 2)), rsa.a, rsa.b
+         Sort Key: ((rsa.b % 2))
+         ->  Result
+               Output: (rsa.b % 2), rsa.a, rsa.b
+               ->  Append
+                     ->  Seq Scan on public.rsa rsa_1
+                           Output: rsa_1.a, rsa_1.b
+                     ->  Seq Scan on public.rsa1 rsa_2
+                           Output: rsa_2.a, rsa_2.b
+(13 rows)
+
+explain (verbose, costs off) select a + rsf(1) from rsa limit 3;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Limit
+   Output: ((rsa.a + rsf(1)))
+   ->  Result
+         Output: (rsa.a + rsf(1))
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a
+(9 rows)
+
+explain (verbose, costs off) select tableoid::regclass, a from rsa;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Result
+   Output: (rsa.tableoid)::regclass, rsa.a
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.tableoid, rsa_1.a
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.tableoid, rsa_2.a
+(7 rows)
+
+explain (verbose, costs off) update rsa set a = b + 1 where b = 9;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Update on public.rsa
+   Update on public.rsa rsa_1
+   Update on public.rsa1 rsa_2
+   ->  Result
+         Output: (rsa.b + 1), rsa.tableoid, rsa.ctid
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.b, rsa_1.tableoid, rsa_1.ctid
+                     Filter: (rsa_1.b = 9)
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.b, rsa_2.tableoid, rsa_2.ctid
+                     Filter: (rsa_2.b = 9)
+(12 rows)
+
+explain (verbose, costs off) delete from rsa where b = 9;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Delete on public.rsa
+   Delete on public.rsa rsa_1
+   Delete on public.rsa1 rsa_2
+   ->  Append
+         ->  Seq Scan on public.rsa rsa_1
+               Output: rsa_1.tableoid, rsa_1.ctid
+               Filter: (rsa_1.b = 9)
+         ->  Seq Scan on public.rsa1 rsa_2
+               Output: rsa_2.tableoid, rsa_2.ctid
+               Filter: (rsa_2.b = 9)
+(10 rows)
+
+explain (analyze, timing off, summary off, buffers off, costs off) select a + 1 from rsa where b = 2;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Result (actual rows=86.00 loops=1)
+   ->  Append (actual rows=86.00 loops=1)
+         ->  Seq Scan on rsa rsa_1 (actual rows=43.00 loops=1)
+               Filter: (b = 2)
+               Rows Removed by Filter: 257
+         ->  Seq Scan on rsa1 rsa_2 (actual rows=43.00 loops=1)
+               Filter: (b = 2)
+               Rows Removed by Filter: 257
+(8 rows)
+
+explain (verbose, costs off) insert into rso select a, b + 1 from rsa;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Insert on public.rso
+   ->  Result
+         Output: rsa.a, (rsa.b + 1)
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a, rsa_1.b
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a, rsa_2.b
+(8 rows)
+
+explain (verbose, costs off) select a, b from rsa union select x, y from rso;
+                   QUERY PLAN                    
+-------------------------------------------------
+ HashAggregate
+   Output: rsa.a, rsa.b
+   Group Key: rsa.a, rsa.b
+   ->  Append
+         ->  Append
+               ->  Seq Scan on public.rsa rsa_1
+                     Output: rsa_1.a, rsa_1.b
+               ->  Seq Scan on public.rsa1 rsa_2
+                     Output: rsa_2.a, rsa_2.b
+         ->  Seq Scan on public.rso
+               Output: rso.x, rso.y
+(11 rows)
+
+explain (verbose, costs off) select a + 1, b from rsa union all select x, y from rso;
+               QUERY PLAN               
+----------------------------------------
+ Append
+   ->  Seq Scan on public.rsa
+         Output: (rsa.a + 1), rsa.b
+   ->  Seq Scan on public.rsa1 rsa_1
+         Output: (rsa_1.a + 1), rsa_1.b
+   ->  Seq Scan on public.rso
+         Output: rso.x, rso.y
+(7 rows)
+
+explain (verbose, costs off) select a + 1 from rsp;
+             QUERY PLAN              
+-------------------------------------
+ Append
+   ->  Seq Scan on public.rsp1 rsp_1
+         Output: (rsp_1.a + 1)
+   ->  Seq Scan on public.rsp2 rsp_2
+         Output: (rsp_2.a + 1)
+(5 rows)
+
+explain (verbose, costs off) select b from rsp order by a + 1;
+                  QUERY PLAN                  
+----------------------------------------------
+ Sort
+   Output: rsp.b, ((rsp.a + 1))
+   Sort Key: ((rsp.a + 1))
+   ->  Append
+         ->  Seq Scan on public.rsp1 rsp_1
+               Output: rsp_1.b, (rsp_1.a + 1)
+         ->  Seq Scan on public.rsp2 rsp_2
+               Output: rsp_2.b, (rsp_2.a + 1)
+(8 rows)
+
+explain (verbose, costs off) select b + 1, count(*) from rsp group by b + 1;
+                QUERY PLAN                 
+-------------------------------------------
+ HashAggregate
+   Output: ((rsp.b + 1)), count(*)
+   Group Key: ((rsp.b + 1))
+   ->  Append
+         ->  Seq Scan on public.rsp1 rsp_1
+               Output: (rsp_1.b + 1)
+         ->  Seq Scan on public.rsp2 rsp_2
+               Output: (rsp_2.b + 1)
+(8 rows)
+
+explain (verbose, costs off) select v from (select a + 1 v from rsp where b = 1 union all select x from rso) s;
+                QUERY PLAN                 
+-------------------------------------------
+ Append
+   ->  Append
+         ->  Seq Scan on public.rsp1 rsp_1
+               Output: (rsp_1.a + 1)
+               Filter: (rsp_1.b = 1)
+         ->  Seq Scan on public.rsp2 rsp_2
+               Output: (rsp_2.a + 1)
+               Filter: (rsp_2.b = 1)
+   ->  Seq Scan on public.rso
+         Output: rso.x
+(10 rows)
+
+select sum(q) from (select a + 1 q from rsa) s; select a + 1 from rsa order by a + 1 limit 3;
+  sum  
+-------
+ 90900
+(1 row)
+
+ ?column? 
+----------
+        2
+        2
+        3
+(3 rows)
+

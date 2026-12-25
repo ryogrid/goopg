@@ -258,6 +258,8 @@ The core keeps the reltarget (`FdwRelContext.Target`), and `build_tlist_to_depar
 - A subquery or view in a JOIN is planned by itself, before the need of the query around it is known. `ForeignScan.narrow` then
   translates that need through the select list (`foreignNeed.readBy`) and plans the scan again.
 - The members of an equivalence class with a relation outside a join are needed above it (`classColumnsAbove`, `ec_relids`).
+- The order of the members is that in which deconstruct_distribute finds the conditions: a FROM item, also a pulled-up subquery, before what is around it
+  (`qualPlaces`). It decides which member a join clause names.
 - GROUP BY goes to the wrapper as written (`Aggregate.Written`, `FdwUpper.Clause`): in its order, with the keys that a constant makes redundant and
   with repeated ones. The aggregation here groups by each key once (`processed_groupClause`).
 
@@ -360,6 +362,10 @@ Lists the walk must build from the node instead of the schema:
   `"*VALUES*".column1`. `Insert.omitted` has the defaults that the executor computes itself, only under VERBOSE. A SELECT that PostgreSQL would not
   pull up stays below a `Subquery Scan on "*SELECT*"` (`insert_source.go`), which the executor passes through. Not done: the `Result`
   above the Append of a UNION ALL (P18-10), and InitPlans, which hang at the ModifyTable in PostgreSQL and at the input here.
+- The `Result` above an Append is no node of the plan (`ResultAbove` in `PlanTargets`, `belowResult`): EXPLAIN prints it where the list to return is not
+  that of the relation (create_projection_plan). The partitions of a partitioned table compute the list themselves (apply_scanjoin_target_to_paths).
+  Not done: the JSON format, and its cost, which is shown as that of the Append.
+- The row of a partition is converted above its scan (`((t1.*)::parent)`, `PartitionedRows`).
 - A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs). Its aggregates that no output, condition or key reads are not computed (`dropUnusedAggregates`): that is decided when the grouping is planned, so a foreign scan does not fetch them.
 - UPDATE/DELETE: assigned expressions, then row identity (`(x + 1), ctid`); wholerow for foreign rows with triggers.
 - `UPDATE ... FROM`, `DELETE ... USING` and trees have a planned join below them (P16-11). Their lists come from the same walk; the marks of the other relations stand where `preprocess_targetlist` adds them. Not done: a column that RETURNING reads and SET casts implicitly is listed twice.

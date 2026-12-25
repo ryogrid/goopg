@@ -17,9 +17,7 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if reg.names() == nil || reg.root == nil {
 		return nil, false
 	}
-	if reg.targets == nil {
-		reg.targets = optimizer.PlanTargets(reg.root)
-	}
+	reg.findTargets()
 	if _, ok := reg.targets[n]; !ok {
 		return nil, false
 	}
@@ -594,4 +592,68 @@ func (reg *subPlanReg) computedInJoin(join optimizer.Node, i int) (string, bool)
 		return "", false
 	}
 	return reg.entryText(e, theHash, true), true
+}
+
+func (reg *subPlanReg) findTargets() {
+	if reg.targets == nil {
+		reg.targets = optimizer.PlanTargets(reg.root)
+	}
+}
+
+// appendResult prints the Result that PostgreSQL has above the Append n and
+// returns the node line's indent for n and what is to be done after n. subtrees
+// prints the subplans of the Result.
+func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, s *nodeStats, subtrees func(indent, detail int)) (int, func()) {
+	so, ok := n.(*optimizer.SetOp)
+	if !ok || reg.names() == nil || reg.root == nil || reg.resultShown[so] {
+		return indent, func() {}
+	}
+	reg.findTargets()
+	list, ok := reg.targets[optimizer.ResultAbove{SetOp: so}]
+	if !ok {
+		return indent, func() {}
+	}
+	reg.noteResult(so)
+	line, detail := "Result", 1
+	showCosts := !opts.Set.Costs || opts.Costs
+	if indent > 0 {
+		detail = emitHashNodeLine(rows, line, indent, n, showCosts, s)
+	} else {
+		var first []Row
+		emitHashNodeLine(&first, line, 0, n, showCosts, s)
+		*rows = append(*rows, Row{NewStringDatum(strings.TrimPrefix(first[0][0].StringValue(), "->  "))})
+	}
+	if opts.Verbose && len(list) > 0 {
+		*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", detail*2) + "Output: " + strings.Join(reg.listText(list, n, reg.names().qualifyTlist()), ", "))})
+	}
+	reg.takePassed(n)
+	leave := reg.enterSublinks(n)
+	deferred := reg.deferSubPlans()
+	subtrees(indent, detail)
+	leave()
+	return detail, func() {
+		if len(deferred) > 0 {
+			defer reg.enterSublinks(n)()
+			reg.requeueSubPlans(deferred)
+			subtrees(indent, detail)
+		}
+	}
+}
+
+// hasResult says that n is an Append with a Result above it, which is not in the plan.
+func (reg *subPlanReg) hasResult(n optimizer.Node) bool {
+	so, ok := optimizer.PrintedNode(n).(*optimizer.SetOp)
+	if !ok || reg.names() == nil || reg.root == nil {
+		return false
+	}
+	reg.findTargets()
+	_, ok = reg.targets[optimizer.ResultAbove{SetOp: so}]
+	return ok
+}
+
+func (reg *subPlanReg) noteResult(so *optimizer.SetOp) {
+	if reg.resultShown == nil {
+		reg.resultShown = map[*optimizer.SetOp]bool{}
+	}
+	reg.resultShown[so] = true
 }

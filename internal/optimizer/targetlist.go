@@ -1173,8 +1173,8 @@ func markEntry(c RelOutput) OutputEntry {
 // attr is the key of e in targetLevel.attrs: a row that a UNION ALL returns is a
 // column too.
 func (e OutputEntry) attr() RelOutput {
-	if u, ok := e.Home.(*SetOp); ok && e.Expr != nil {
-		return RelOutput{Rel: u, Column: "*"}
+	if _, row := e.Expr.(*RowExpr); row && simpleUnionAll(e.Home) {
+		return RelOutput{Rel: e.Home, Column: "*"}
 	}
 	return e.Column
 }
@@ -1409,6 +1409,7 @@ func returns(n Node, e OutputEntry) bool {
 	found := false
 	forEachPlanNode(n, func(at Node) bool {
 		if so, ok := at.(*SetOp); ok {
+			found = found || e.Home == at
 			if isMemberAppend(so) {
 				for _, p := range appendParents(so) {
 					found = found || p.RTID != 0 && p.RTID == e.Column.RTID
@@ -1917,12 +1918,18 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	} else {
 		out = w.ordered(need, nil, mine)
 	}
-	out = w.sortKeys(out, x.MergeKeys, x)
+	below, result := w.belowResult(x, out, target)
+	if result {
+		w.level.lists[ResultAbove{x}] = out
+	} else {
+		below = w.sortKeys(out, x.MergeKeys, x)
+		out = below
+	}
 	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
 	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	for _, m := range AppendMembers(x) {
 		var list []OutputEntry
-		for _, e := range out {
+		for _, e := range below {
 			if e.Home == Node(x) { // computed by each member
 				list = append(list, OutputEntry{Expr: e.Expr, Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
 				continue
@@ -1957,4 +1964,31 @@ func appendMemberRTIDs(x *SetOp) map[int32]int32 {
 		})
 	}
 	return out
+}
+
+// ResultAbove stands in PlanTargets for the Result above an Append.
+type ResultAbove struct{ *SetOp }
+
+// belowResult is the target list of x if a Result above it computes the list
+// target: an Append does not project (create_projection_plan). For a partitioned
+// table apply_scanjoin_target_to_paths gives target to the partitions.
+func (w *targetWalker) belowResult(x *SetOp, list []OutputEntry, target bool) ([]OutputEntry, bool) {
+	parents := appendParents(x)
+	if !target || !isMemberAppend(x) && !x.IsUnionAllAppendRel() || len(parents) > 1 || x.SubpartitionMerge || parents[0].partitionsTable() {
+		return nil, false
+	}
+	below := w.inputsOf(list, x)
+	if slices.ContainsFunc(list, func(e OutputEntry) bool { return e.Home == Node(x) && e.Expr != nil }) {
+		if w.level.attrs == nil {
+			w.level.attrs = w.attrs(x, list, nil)
+		}
+		below = w.ordered(below, nil, func(OutputEntry) bool { return true })
+	}
+	below = w.sortKeys(below, x.MergeKeys, x)
+	return below, !slices.EqualFunc(below, list, sameEntry)
+}
+
+// partitionsTable says that x has the partitions of a table, not its children.
+func (x *SetOp) partitionsTable() bool {
+	return x.partitioned != nil && len(x.partitioned.root.PartitionKey) > 0
 }

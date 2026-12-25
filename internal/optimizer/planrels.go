@@ -117,7 +117,7 @@ func PartitionedRows(root Node) map[int32]uint32 {
 	forEachPlanNodeDeep(root, func(n Node) {
 		if s, ok := n.(*SetOp); ok && isMemberAppend(s) {
 			for _, p := range appendParents(s) {
-				if p.RTID != 0 && p.partitioned != nil && len(p.partitioned.root.PartitionKey) > 0 {
+				if p.RTID != 0 && p.partitionsTable() {
 					out[p.RTID] = p.partitioned.root.OID
 				}
 			}

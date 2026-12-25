@@ -609,6 +609,17 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		return
 	}
 
+	indent, afterResult := reg.appendResult(n, indent, rows, opts, nil, func(at, detail int) {
+		emitCTESections(rows, at, detail, reg, func(body optimizer.Node, bodyIndent int) {
+			walkPlanFiltered(body, bodyIndent, rows, opts, nil, nil, reg)
+		})
+		reg.claimLevelInitPlans(n, attachedFilterNode)
+		emitSubPlanSubtrees(rows, strings.Repeat(" ", detail*2), opts, reg, nil, func(sub optimizer.Node, subIndent int) {
+			walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
+		})
+	})
+	defer afterResult()
+
 	// PG-faithful cumulative indent (postgres/src/backend/commands/explain.c
 	// ExplainNode, ~1616-1635): `indent` here is `es->indent` as seen on
 	// entry. A node at nonzero incoming indent prints "->  " at `indent*2`
@@ -2212,7 +2223,7 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 		keyExpr = ch
 	}
 	s := formatKeyExprQual(keyExpr, reg, qualify)
-	if keyChildPassesThrough(p.Child) {
+	if keyChildPassesThrough(p.Child) && !reg.hasResult(p.Child) {
 		s = reg.keyParen(keyExpr, s)
 	}
 	return s
@@ -4950,6 +4961,8 @@ type subPlanReg struct {
 	targets map[optimizer.Node][]optimizer.OutputEntry
 	// rowNames are the texts of references to whole rows.
 	rowNames map[*optimizer.RowExpr]string
+	// resultShown has the Appends whose Result is printed.
+	resultShown map[*optimizer.SetOp]bool
 	// partitionedRows is optimizer.PartitionedRows of the root.
 	partitionedRows map[int32]uint32
 	// passed are sublinks in the Output line of a node that only passes them on
@@ -8474,6 +8487,17 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		walkPlanAnalyzeFiltered(cs.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 		return
 	}
+
+	indent, afterResult := reg.appendResult(n, indent, rows, opts, hashInputStats(n, stats), func(at, detail int) {
+		emitCTESections(rows, at, detail, reg, func(body optimizer.Node, bodyIndent int) {
+			walkPlanAnalyzeFiltered(body, bodyIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		})
+		reg.claimLevelInitPlans(n, attachedFilterNode)
+		emitSubPlanSubtrees(rows, strings.Repeat(" ", detail*2), opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
+			walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		})
+	})
+	defer afterResult()
 
 	// PG-faithful cumulative indent — see walkPlanFiltered's twin comment
 	// (postgres/src/backend/commands/explain.c:1616-1635, ExplainNode) for
