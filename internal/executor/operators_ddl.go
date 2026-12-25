@@ -13985,6 +13985,42 @@ func (o *ddlOp) exclusionProps(tbl *catalog.Table, where parser.Expr) (*btreeInd
 	return props, nil
 }
 
+// checkPartitionedKey is the check of DefineIndex that equal keys of a
+// partitioned table are in one partition, as each has an index of its own.
+func checkPartitionedKey(tbl *catalog.Table, constraint string, columns, collations []string, op string) error {
+	unsupported := func(message, detail string) error {
+		return &ExecError{Code: "0A000", Message: message, Detail: detail}
+	}
+	for i, name := range tbl.PartitionKey {
+		if i < len(tbl.PartitionKeyExprs) && tbl.PartitionKeyExprs[i] != nil {
+			return unsupported(fmt.Sprintf("unsupported %s constraint with partition key definition", constraint),
+				constraint+" constraints cannot be used when partition keys include expressions.")
+		}
+		own := ""
+		if col := findColumnByName(tbl, name); col != nil {
+			own = col.Collation
+		}
+		collation := func(list []string, i int) string {
+			if i < len(list) && list[i] != "" {
+				return strings.Trim(list[i], `"`)
+			}
+			return own
+		}
+		found := false
+		for j, c := range columns {
+			found = found || c == name && collation(collations, j) == collation(tbl.PartitionKeyCollations, i)
+		}
+		switch {
+		case !found:
+			return unsupported("unique constraint on partitioned table must include all partitioning columns",
+				fmt.Sprintf("%s constraint on table \"%s\" lacks column \"%s\" which is part of the partition key.", constraint, tbl.Name, name))
+		case op != "=":
+			return unsupported(fmt.Sprintf("cannot match partition key to index on column \"%s\" using non-equal operator \"%s\"", name, op), "")
+		}
+	}
+	return nil
+}
+
 // createExclusionIndexStub registers an EXCLUDE USING constraint in the catalog
 // without B-tree building (exclusion semantics beyond "=" and "&&" are not
 // enforced in v0; the stub exists so pg_constraint and pg_index queries return
@@ -14018,6 +14054,9 @@ func (o *ddlOp) createExclusionIndexStub(pos int, idxName parser.ObjectName, tbl
 					col.Type.Name, method),
 			}
 		}
+	}
+	if err := checkPartitionedKey(tbl, "EXCLUDE", ec.Columns, nil, ec.ExclusionOp); err != nil {
+		return err
 	}
 	idx, err := im.CreateIndex(idxName, tbl, ec.Columns, false, "btree", false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
@@ -14181,6 +14220,24 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			}
 		}
 		cols[i] = col
+	}
+	constraint, op := "", "="
+	switch {
+	case primary:
+		constraint = "PRIMARY KEY"
+	case unique:
+		constraint = "UNIQUE"
+	case xp != nil && xp.IsExclusion:
+		constraint, op = "EXCLUDE", xp.ExclusionOp
+	}
+	if constraint != "" {
+		var collations []string
+		if xp != nil {
+			collations = xp.ColCollations
+		}
+		if err := checkPartitionedKey(tbl, constraint, columns, collations, op); err != nil {
+			return err
+		}
 	}
 	idx, err := o.ctx.Catalog.CreateIndex(idxName, tbl, columns, unique, "btree", primary, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
