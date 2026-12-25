@@ -89,7 +89,7 @@ func compareDatumTyped(a, b Datum, pos int, e optimizer.Expr) (int, error) {
 
 // compareValues is compareDatumTyped for the values themselves.
 func compareValues(ctx *Context, a, b Datum, pos int, e optimizer.Expr) (int, error) {
-	if a.Kind == KindString && b.Kind == KindString && !isTextColumn(e) {
+	if needImages(a, b) && !isTextColumn(e) {
 		if t, ok := keyImageType(e, nil); ok {
 			a, b = keyImage(ctx, t, a), keyImage(ctx, t, b)
 		}
