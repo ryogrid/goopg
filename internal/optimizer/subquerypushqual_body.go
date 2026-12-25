@@ -295,16 +295,20 @@ func columnIsValue(c parser.Expr) (*parser.ColumnRef, parser.Expr, bool) {
 // qualItemsOf lists the relations of the FROM clause of s.
 func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catalog) ([]*qualItem, bool) {
 	var items []*qualItem
-	pullsUp := parentFromAdmitsDerivedPullup(s)
+	pullsUp, pullsUpChain := parentFromAdmitsDerivedPullup(s), admitsChainPullup(s, cat)
 	for ci, f := range from {
 		first := len(items)
 		pulled := pullsUp
 		if pulled && len(f.Joins) > 0 {
 			_, _, pulled = splitInnerJoinChainForPullup(s.FromExprs[ci], cat)
 		}
-		items = append(items, newQualItem(f.Base, ci, 0, pulled, cat))
+		var inChain []int
+		if !pulled && pullsUpChain {
+			_, _, inChain = pullUpChain(f, s, nil, nil, cat, 0)
+		}
+		items = append(items, newQualItem(f.Base, ci, 0, pulled || slices.Contains(inChain, 0), cat))
 		for k, j := range f.Joins {
-			x := newQualItem(j.Right, ci, k+1, pulled, cat)
+			x := newQualItem(j.Right, ci, k+1, pulled || slices.Contains(inChain, k+1), cat)
 			switch j.Type {
 			case parser.JoinInner, parser.JoinCross:
 			case parser.JoinLeft, parser.JoinAnti:

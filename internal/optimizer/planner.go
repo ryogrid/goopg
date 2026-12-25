@@ -4887,6 +4887,10 @@ type rtableScope struct {
 	order map[int32]rtPlace
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
+	// chain has the relations of pulled bodies by their names in join chains, and
+	// chainNames is the number of those names.
+	chain      map[string]*chainLeaf
+	chainNames int
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
@@ -5062,15 +5066,20 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 	// search (derivedpullup.go). A pull-up attempt that fails to resolve
 	// leaves no trace — the scope's RTID counter and derived-subtree registry
 	// are restored — and the FROM clause is planned exactly as before.
-	if items, cands, onQuals := expandDerivedPullups(s, derivedPullupOn, cat); cands != nil {
+	items, cands, onQuals := expandDerivedPullups(s, derivedPullupOn, cat)
+	for _, inChain := range []bool{true, false} {
+		if inChain && !mayPullUpChain(s, items, scope, cat) || !inChain && cands == nil {
+			continue
+		}
 		var next int32
 		var nDerived int
 		if scope != nil {
 			next, nDerived = scope.next, len(scope.derivedSubtrees)
 		}
-		node, rctx, ok, err := planFromClauseItems(s, items, cands, onQuals, cat, ps, scope)
+		pulled := &fromPullups{cands: slices.Clip(cands), onQuals: onQuals, inChain: inChain}
+		node, rctx, ok, err := planFromClauseItems(s, items, pulled, cat, ps, scope)
 		if err == nil && ok {
-			for _, c := range cands {
+			for _, c := range pulled.cands {
 				takeBackPulledBodyRefs(c.cte)
 			}
 			return node, rctx, nil
@@ -5080,15 +5089,24 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 			scope.derivedSubtrees = scope.derivedSubtrees[:nDerived]
 		}
 	}
-	node, rctx, _, err := planFromClauseItems(s, s.FromExprs, nil, nil, cat, ps, scope)
+	node, rctx, _, err := planFromClauseItems(s, s.FromExprs, &fromPullups{}, cat, ps, scope)
 	return node, rctx, err
+}
+
+// fromPullups are the subqueries of FROM that are pulled up.
+type fromPullups struct {
+	cands   []*derivedPullupCandidate
+	onQuals []parser.Expr
+	// inChain asks for the operands of join chains, too. They are added to cands.
+	inChain bool
 }
 
 // planFromClauseItems is planFromClause's FROM walk over `items` — the
 // statement's FROM list, or its expansion with pulled-up subquery bodies
 // (M0146-0028) described by `cands`. ok=false reports a pull-up that did not
 // resolve; the caller then re-plans without it.
-func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []*derivedPullupCandidate, onQuals []parser.Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, bool, error) {
+func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *fromPullups, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, bool, error) {
+	cands, onQuals := pulled.cands, pulled.onQuals
 	var root Node
 	var bindings []rangeBinding
 	// M0145-0005 slice 3: the accumulated leaf/link table — each item's
@@ -5106,7 +5124,8 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// derived" sentinel for SchemaColumn.SourceTableIdx.
 	nextSourceIdx := int16(1)
 	ownWhere := antiJoinWhere(s, s.Where, cat)
-	reduced := make([]parser.FromExpr, len(items))
+	reduced := make([]parser.FromExpr, len(items)) // as the joins are planned
+	var written []parser.FromExpr                  // those of the statement, before pullUpChain
 	for itemIdx, rawItem := range items {
 		// M0146-0028d: an item of a pulled-up body is demoted against the
 		// BODY's WHERE — the quals that stood above its outer joins before
@@ -5117,6 +5136,20 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			demoteWhere = antiJoinWhere(owner.body, owner.body.Where, cat)
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		if owner == nil {
+			written = append(written, item)
+		}
+		var chain *chainPullup
+		if pulled.inChain {
+			query := s
+			if owner != nil {
+				query = owner.body
+			}
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+				scope.addChain(chain)
+				cands = append(cands, chain.cands...)
+			}
+		}
 		reduced[itemIdx] = item
 		if owner != nil && len(itemAntiCols) > 0 {
 			// A LEFT->ANTI demotion drops the nullable side's columns from
@@ -5165,6 +5198,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			tagViewOwnerScans(itemNode, owner.view.Owner)
 		}
 		jtTab.appendTable(itemScope)
+		if chain != nil {
+			chain.bindChain(itemBindings, len(bindings))
+		}
 		// M0146-0028: a pulled-up body's leaves are this scope's leaves but
 		// not nameable from it; record where each body's bindings land.
 		for _, c := range cands {
@@ -5212,6 +5248,8 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	if root == nil {
 		return nil, nil, false, &PlanError{Pos: s.Pos(), Code: "42601", Message: "SELECT FROM requires at least one relation"}
 	}
+	pulled.cands = cands
+	markNeverNull(bindings, reduced)
 	rctx := newResolveContext(bindings, root.Output(), ps)
 	// A-01(ii) cut 2: carry the statement scope (see lateralCtx above).
 	rctx.rtScope = scope
@@ -5244,18 +5282,14 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// walk that numbered these bindings is still the current walk (collapse.go).
 	// Inert until P5.9 — nothing reads `joinlist` yet.
 	items = reduced
-	rctx.reducedFrom = items
-	markNeverNull(rctx.bindings, items)
-	if len(cands) > 0 {
-		// A pulled derived item stood in the written list as a join-free
-		// Base, so the statement's own items are what an inner-only test
-		// over the written list would have seen reduced.
+	for i := range rctx.bindings {
+		scope.writtenAlias(&rctx.bindings[i])
+	}
+	// A pulled derived item stood in the written list as a join-free Base, so
+	// the statement's own items are what an inner-only test over the written
+	// list would have seen reduced.
+	if rctx.reducedFrom = written; written == nil {
 		rctx.reducedFrom = []parser.FromExpr{}
-		for i, it := range items {
-			if pulledCandidateOwning(cands, i) == nil {
-				rctx.reducedFrom = append(rctx.reducedFrom, it)
-			}
-		}
 	}
 	if lock := mustPlanState(cat).lock; lock.inherited.strength != 0 || len(lock.clauses) > 0 {
 		for i, it := range items {
@@ -5425,7 +5459,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		scope.nullable = nullable || nullableFrom > 0
 	}
 	onParent := withoutSiblings(lateralCtx, cat)
-	leftNode, leftBinding, err := planScanRangeVar(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
+	leftNode, leftBinding, err := planFromLeaf(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -5483,7 +5517,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			rightNode, rightBindings, rightTab, err = planFromItem(inner, cat, nextSourceIdx, joinLateralCtx, ps, scope)
 		} else {
 			rightBindings = make([]rangeBinding, 1)
-			rightNode, rightBindings[0], err = planScanRangeVar(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
+			rightNode, rightBindings[0], err = planFromLeaf(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
 			*nextSourceIdx++
 		}
 		if err != nil {
