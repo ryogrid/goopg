@@ -178,7 +178,7 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 // with the column's typmod for every element (arrayfuncs.c ReadArrayStr →
 // InputFunctionCallSafe(..., typmod)): varchar(n) and char(n) check the length
 // (trailing spaces trimmed first) and char(n) pads; numeric(p,s) rounds and
-// checks the precision (apply_typmod). The scalar arms are the same code the
+// checks the precision (apply_typmod); the types of time round theirs. The scalar arms are the same code the
 // column paths use. M0149-0001h1a46.
 func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 	switch t.Name {
@@ -202,7 +202,25 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 		}
 		return e, nil
 	}
-	return e, nil
+	name, datetime := datetimeElemName(t.Name)
+	if !datetime || len(t.Args) == 0 {
+		return e, nil
+	}
+	d, err := evalCast(NewStringDatum(e), name, 0, nil)
+	if err != nil {
+		return "", err
+	}
+	switch name {
+	case "time", "timetz":
+		d = roundTimeDatumToPrecision(d, t.Args[0])
+	case "timestamp", "timestamptz":
+		d = roundTimestampDatumToPrecision(d, t.Args[0])
+	case "interval":
+		if d, err = roundIntervalDatumToTypmod(d, intervalColumnTypmod(t)); err != nil {
+			return "", err
+		}
+	}
+	return outputTextStyled(nil, catalog.Type{Name: name}, d, &CanonicalOutputStyle), nil
 }
 
 // coerceArrayTextTypmod applies an array column's element typmod to an array literal
