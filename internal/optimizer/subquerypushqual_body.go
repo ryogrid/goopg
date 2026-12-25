@@ -20,7 +20,7 @@ import (
 // relations and the grouping of this query need it as well: the condition stays,
 // and subqueryChecks tells the join search that the subquery has checked it.
 //
-// Only plain columns of the subquery are replaced.
+// A condition on an aggregate goes into HAVING.
 
 // qualItem is one relation of the FROM clause.
 type qualItem struct {
@@ -44,6 +44,7 @@ type qualArm struct {
 	targets []parser.ResTarget
 	cat     catalog.Catalog
 	windows []*parser.WindowDef
+	oneRow  bool // aggregates without GROUP BY: a row that WHERE removes still counts
 }
 
 type pushedQual struct {
@@ -110,14 +111,15 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 	for _, c := range where {
 		note(c, parser.JoinInner, -1)
 	}
-	// The conditions of inner joins restrict like those of WHERE.
+	// The conditions of inner joins restrict like those of WHERE, and those of a
+	// left join its right side.
 	type condition struct {
-		expr    parser.Expr
-		inWhere bool
+		expr  parser.Expr
+		right int // of the left join, or -1
 	}
 	var conds []condition
 	for _, c := range where {
-		conds = append(conds, condition{c, true})
+		conds = append(conds, condition{c, -1})
 	}
 	at := 0
 	for _, f := range from {
@@ -127,7 +129,9 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			for _, c := range splitParserConjuncts(j.On, nil) {
 				note(c, j.Type, at)
 				if j.Type == parser.JoinInner && !items[at].nullable {
-					conds = append(conds, condition{c, false})
+					conds = append(conds, condition{c, -1})
+				} else if j.Type == parser.JoinLeft || j.Type == parser.JoinAnti {
+					conds = append(conds, condition{c, at})
 				}
 			}
 			for _, name := range j.Using {
@@ -144,7 +148,7 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 
 	moved := map[parser.Expr]bool{}
 	for _, c := range conds {
-		if col, value, ok := columnIsValue(c.expr); ok {
+		if col, value, ok := columnIsValue(c.expr); ok && c.right < 0 {
 			start, ok := resolveQualColumn(col, items)
 			if !ok || items[start.item].nullable {
 				continue
@@ -181,9 +185,6 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			}
 			continue
 		}
-		if !c.inWhere {
-			continue
-		}
 		var refs []*parser.ColumnRef
 		ok := true
 		collectPushableRefs(reflect.ValueOf(c.expr), 0, &refs, &ok, cat)
@@ -191,7 +192,12 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			continue
 		}
 		target, columns := -1, []int(nil)
+		var outer []string
 		for _, r := range refs {
+			if ofOuterQuery(r, items) {
+				outer = append(outer, r.Table)
+				continue
+			}
 			m, found := resolveQualColumn(r, items)
 			if !found || target >= 0 && m.item != target {
 				target = -1
@@ -199,8 +205,8 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			}
 			target, columns = m.item, append(columns, m.column)
 		}
-		if target >= 0 && !items[target].nullable {
-			moved[c.expr] = items[target].push(pushedQual{cond: c.expr, column: -1}, columns)
+		if target >= 0 && (c.right == target || c.right < 0 && !items[target].nullable) {
+			moved[c.expr] = !items[target].hides(outer) && items[target].push(pushedQual{cond: c.expr, column: -1}, columns)
 		}
 	}
 
@@ -217,6 +223,13 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			}
 			if to := &out.FromExprs[i].Joins[k]; t != to.Type {
 				to.Reduce(t)
+			}
+			if on := splitParserConjuncts(f.Joins[k].On, nil); slices.ContainsFunc(on, func(c parser.Expr) bool { return moved[c] }) {
+				to, pos := &out.FromExprs[i].Joins[k], on[0].Pos()
+				to.On = andParserConjuncts(slices.DeleteFunc(on, func(c parser.Expr) bool { return moved[c] }))
+				if to.On == nil {
+					to.On = parser.NewBooleanConst(pos, true)
+				}
 			}
 		}
 	}
@@ -441,6 +454,7 @@ func (x *qualItem) collectArms(s *parser.SelectStmt, cat catalog.Catalog) bool {
 			return false
 		}
 		a := &qualArm{stmt: s, targets: targets, cat: cat}
+		a.oneRow = len(s.GroupBy) == 0 && mayNeedAggregateStage(s, cat)
 		if s.With != nil && len(x.arms) == 0 && s.SetOp != nil {
 			return false // its names are visible in the other arms
 		}
@@ -504,6 +518,39 @@ func (a *qualArm) column(i int) (*parser.ColumnRef, bool) {
 	return col, true
 }
 
+// output is what output column i shows, if a condition on it can move into the
+// arm. aggregate says that it has to go into HAVING.
+func (a *qualArm) output(i int) (e parser.Expr, aggregate, ok bool) {
+	if col, ok := a.column(i); ok {
+		return col, a.oneRow, true
+	}
+	if len(a.windows) > 0 || len(a.stmt.DistinctOn) > 0 {
+		return nil, false, false
+	}
+	e, aggregate = a.targets[i].Expr, a.oneRow
+	reads := false
+	bad := parserExprHasNode(reflect.ValueOf(e), 0, func(n any) bool {
+		switch x := n.(type) {
+		case *parser.SelectStmt:
+			return true
+		case *parser.ColumnRef:
+			reads = true
+			return x.Column == "" || x.Column == "*"
+		case *parser.FuncCall:
+			if isAggregateFunc(x) {
+				aggregate = true
+				return false
+			}
+			return !pullupSafeTargetCall(x, a.cat)
+		}
+		return false
+	})
+	if bad || !aggregate && !reads {
+		return nil, false, false
+	}
+	return e, aggregate, true
+}
+
 func (a *qualArm) typeOf(i int) string {
 	ctes := plannedCTEsOf(a.cat)
 	for _, rv := range a.stmt.From {
@@ -533,7 +580,7 @@ func (x *qualItem) push(q pushedQual, columns []int) bool {
 	for _, i := range columns {
 		sig := ""
 		for k, a := range x.arms {
-			if _, ok := a.column(i); !ok {
+			if _, _, ok := a.output(i); !ok {
 				return false
 			}
 			if len(x.arms) == 1 {
@@ -564,18 +611,29 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 		} else {
 			a := x.arms[next]
 			next++
-			conds := splitParserConjuncts(s.Where, nil)
+			conds, having := splitParserConjuncts(s.Where, nil), splitParserConjuncts(s.Having, nil)
 			for _, q := range x.pushed {
+				late := false
 				c, done := substituteParserColumns(q.cond, func(r *parser.ColumnRef) (parser.Expr, bool) {
+					if r.Table != "" && r.Table != x.alias {
+						return r, true // of an outer query
+					}
 					at := slices.Index(x.names, r.Column)
 					if at < 0 {
 						return nil, false
 					}
-					return a.column(at)
+					e, aggregate, ok := a.output(at)
+					late = late || aggregate
+					return e, ok
 				})
 				ok = ok && done
-				conds = append(conds, c)
+				if late {
+					having = append(having, c)
+				} else {
+					conds = append(conds, c)
+				}
 			}
+			out.Having = andParserConjuncts(having)
 			out.Where = andParserConjuncts(conds)
 			if appendrel {
 				scope.recordAppendMemberOrigWhere(&out, s.Where)
@@ -610,6 +668,22 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 		rv.Subquery = body
 	}
 	return rv, true
+}
+
+// ofOuterQuery says that r names a relation that items does not have.
+func ofOuterQuery(r *parser.ColumnRef, items []*qualItem) bool {
+	return r.Table != "" && r.Schema == "" && !slices.ContainsFunc(items, func(x *qualItem) bool {
+		return x.alias == "" || x.alias == r.Table || x.rv.InParentheses()
+	})
+}
+
+// hides says that a name of an outer query means something else in the body of x.
+func (x *qualItem) hides(outer []string) bool {
+	return len(outer) > 0 && slices.ContainsFunc(x.arms, func(a *qualArm) bool {
+		return x.view != nil || x.cte != nil || slices.ContainsFunc(groupedFromItems(a.stmt.From), func(rv parser.RangeVar) bool {
+			return rv.InParentheses() || slices.Contains(outer, rv.Alias) || rv.Alias == "" && slices.Contains(outer, rv.Name)
+		})
+	})
 }
 
 // resolveQualColumn finds the relation and the column that r names.

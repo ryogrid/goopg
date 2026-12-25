@@ -272,16 +272,12 @@ func generic(ctx *Context) bool {
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx)
-	// The other settings of the session do not get here yet.
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
-			ps.EnablePartitionwiseJoin = v == "on"
-		}
-		if v, ok := ctx.GetSetting("enable_partitionwise_aggregate"); ok {
-			ps.EnablePartitionwiseAggregate = v == "on"
-		}
+	ps := optimizer.NestedPlannerSettings(cat)
+	if ctx.PlannerSettings != nil {
+		ps = ctx.PlannerSettings()
+		ps.ParallelStatementOK = false
 	}
+	ps = ps.WithContext(ctx.Ctx)
 	node, err := optimizer.PlanWithSettings(stmt, cat, ps)
 	if err != nil {
 		if canceled := checkInterrupts(ctx); canceled != nil {

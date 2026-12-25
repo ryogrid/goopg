@@ -2852,6 +2852,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// the SRF arm each replace `ctx` with one over their own output schema,
 	// and the ORDER BY sites below would read a zero off any of those.
 	orderTupleFraction := ctx.tupleFraction
+	fromCtx := ctx
 	// C-13b: `cost_tuplesort`'s `limit_tuples` as the ORDERED upper rel will
 	// see it, read HERE beside the fraction for the same reason — resolved
 	// against the FROM-clause context, before the aggregate/window/SRF
@@ -2859,11 +2860,15 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// LIMIT (+ optional constant OFFSET) without WITH TIES; the SRF
 	// post-sort arm always passes -1 (`have_postponed_srfs`, planner.c:1856).
 	orderLimitTuples := limitTuplesForOrderedSort(s, cat)
-	if rewritten, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
+	var minmax Node // to be compared with the aggregation
+	if rewritten, byCost, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
 		return nil, err
 	} else if ok {
 		if wrapped, wrapOK := wrapMinMaxOrderByDistinct(s, rewritten, cat, plannerSet, upper, orderTupleFraction); wrapOK {
-			return wrapped, nil
+			if !byCost {
+				return wrapped, nil
+			}
+			minmax = wrapped
 		}
 	}
 
@@ -3115,7 +3120,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			expr := sb.Expr
 			// M0146-0005ak: an item a WHERE constant pins sorts nothing
 			// (PG's redundant sort pathkey, groupkeyconst.go).
-			if orderItemPinnedByWhere(expr, s) {
+			if orderItemPinnedByWhere(expr, s, fromCtx) {
 				continue
 			}
 			e, err := resolveKey(expr, ctx, agg, win)
@@ -3609,7 +3614,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctOrder = append(distinctOrder, j)
 		}
 	}
-	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s) {
+	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s, fromCtx) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
 		// (create_final_distinct_paths).
@@ -3651,6 +3656,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctTies = append(distinctTies, k.Expr)
 		}
 		spec := &Distinct{pos: s.Pos(), Child: child, schema: child.Output(), SortKeys: clauseKeys}
+		if agg == nil && win == nil && selectSrfPending == nil && len(targets) == len(spec.schema) {
+			if gone := redundantDistinctColumns(s, targets, spec.Keys(), fromCtx); len(gone) > 0 {
+				drop := func(k SortKey) bool { return gone[k.Expr.(*ColumnRef).Index] }
+				spec.SortKeys = slices.DeleteFunc(slices.Clone(spec.Keys()), drop)
+				spec.Redundant = len(gone)
+				outerKeys = slices.DeleteFunc(outerKeys, drop)
+			}
+		}
 		// The registry is this scope's function-local `upper` (C-11), as
 		// the ORDER BY and aggregate sites read it.
 		dnode, derr := createDistinctPaths(upper, spec, cat, plannerSet, orderTupleFraction)
@@ -3684,6 +3697,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// ordered-index-only promotion) simply re-stamps keys-only-or-unknown.
 	if orderSort != nil {
 		stampSortInputTarget(orderSort, out)
+	}
+	if agg != nil {
+		noteGrouping(out, agg.node)
+	}
+	if minmax != nil && legacyDisplayCostOf(minmax).TotalCost <= legacyDisplayCostOf(out).TotalCost {
+		out = minmax
 	}
 	return wrapDMLCTEPrefix(out, dmlPlans), nil
 }
@@ -14126,7 +14145,7 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 // ("when unsure, do NOT rewrite", brief invariant) — leaving the ordinary
 // Aggregate path byte-identical. Only min() (ASC sortop) is rewritten; max()
 // (the DESC/Backward half) is Slice 2 and explicitly rejected.
-func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (Node, bool, error) {
+func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (node Node, byCost, ok bool, err error) {
 	// Gating, mirroring planagg.c:87-137. Also reject LIMIT / OFFSET because
 	// planSelect applies those ABOVE the point this hook early-returns; a
 	// rewritten Result would silently skip them. ORDER BY and SELECT DISTINCT
@@ -14139,7 +14158,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	if s.With != nil || len(s.GroupBy) > 0 || s.GroupingSets != nil ||
 		s.Having != nil || len(s.WindowClause) > 0 ||
 		s.Limit != nil || s.Offset != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// M0148-0001c slices (b)/(c): the tlist length is NOT a planagg.c gate. It
 	// loops the min/max aggs of root->agginfos (planagg.c:160-183, one InitPlan
@@ -14158,16 +14177,16 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	for i, t := range s.Targets {
 		if mm, isMM := strictMinMaxTarget(t.Expr); isMM {
 			if own, err := ownAggCall(mm, ctx, cat); err != nil || own != parser.Expr(mm) {
-				return nil, false, err // an outer query's aggregate
+				return nil, false, false, err // an outer query's aggregate
 			}
 			aggIdx = append(aggIdx, i)
 		} else if fc, isCall := t.Expr.(*parser.FuncCall); isCall &&
 			(strings.EqualFold(fc.Name.Name, "min") || strings.EqualFold(fc.Name.Name, "max")) {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 	}
 	if len(aggIdx) == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// planagg.c:121-137: the jointree must collapse to ONE RTE_RELATION. The
 	// FROM must therefore be a single plain relation — NOT a subquery, table
@@ -14177,17 +14196,17 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	// `catalog.Table{Name: rv.Alias}`) would be mislabelled as a heap relation
 	// and scanned as an empty/incorrect table.
 	if len(s.From) != 1 || s.From[0].Subquery != nil || s.From[0].TableFunc != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	rv := s.From[0]
 	if rv.Schema == "" {
 		if ce := lookupPlannedCTE(cat, rv.Name); ce != nil {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok || tbl.View != nil || tbl.IsMatView {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// Partitioned parents store no rows (planIndexScanFromWhere:8316), so
 	// the rule arms' fresh scans over tbl would be wrong. The subquery
@@ -14207,10 +14226,9 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	}
 	// The rewrite's own scans read local storage.
 	for _, m := range append([]*catalog.Table{tbl}, members...) {
-		if m.ForeignServerName != "" {
-			return nil, false, nil
-		}
+		searchOnly = searchOnly || m.ForeignServerName != ""
 	}
+	byCost = searchOnly
 	refname := rv.Alias
 	if refname == "" {
 		refname = tbl.Name
@@ -14235,7 +14253,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		e, ok := minmaxTListSurvivor(t.Expr, ctx)
 		if !ok {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		survivors[i] = e
 	}
@@ -14253,14 +14271,14 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		t := s.Targets[ai]
 		fc, isCall := t.Expr.(*parser.FuncCall)
 		if !isCall {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		init, sc, ok, berr := buildMinMaxInitPlan(s, cat, ctx, tbl, members, refname, fc, &t, searchOnly)
 		if berr != nil {
-			return nil, false, berr
+			return nil, false, false, berr
 		}
 		if !ok {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
@@ -14271,7 +14289,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		res := &Result{pos: pos, Targets: []Expr{initExprs[0]},
 			schema: Schema{{Name: aggCols[0].Name, Type: aggCols[0].Type}}}
 		chargeMinMaxResult(res, initExprs)
-		return res, true, nil
+		return res, byCost, true, nil
 	}
 	resTargets := make([]Expr, 0, len(s.Targets))
 	resSchema := make(Schema, 0, len(s.Targets))
@@ -14324,10 +14342,10 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		// Const-only extras: the childless Result emits them in its one row.
 		// PG adds the ProjectSet only when the tlist holds a set-returning
 		// expr (createplan.c's tlist SRF split), so no ProjectSet here.
-		return res, true, nil
+		return res, byCost, true, nil
 	}
 	return &ProjectSet{pos: pos, Child: res, SrfCols: srfCols,
-		OtherExprs: other, schema: psSchema}, true, nil
+		OtherExprs: other, schema: psSchema}, byCost, true, nil
 }
 
 // buildMinMaxInitPlan implements build_minmax_path (planagg.c:316-448) for ONE
@@ -14433,9 +14451,9 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	}
 
 	if searchOnly {
-		// A partitioned parent (M0148-0001c3a5 (a)): only the subquery the
+		// A partitioned parent (M0148-0001c3a5 (a)) or a foreign table: only the subquery the
 		// path search plans over the appendrel, presorted, or no rewrite.
-		if !isColumn || correlated {
+		if !isColumn {
 			return nil, SchemaColumn{}, false, nil
 		}
 		colType = argCR.Type
@@ -14443,6 +14461,13 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 			colType = col.Type
 		}
 		planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
+		if ok && !presorted && ctx.settings.EnableSort {
+			// build_minmax_path takes the cheapest presorted path, also where a sort
+			// is cheaper, and add_path compares it with the aggregation.
+			unsorted := *ctx
+			unsorted.settings.EnableSort = false
+			planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, fc.Args[0], isMax)
+		}
 		if !ok || !presorted {
 			return nil, SchemaColumn{}, false, nil
 		}

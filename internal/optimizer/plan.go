@@ -4060,6 +4060,7 @@ type SetOp struct {
 	// pulledUp says of each side that it is a member of the appendrel without a
 	// query level of its own.
 	pulledUp [2]bool
+	grouping *Aggregate // see noteGrouping
 	// ordered says that the rows of the members one after the other are in an
 	// order that the plan relies on, so that no member can run ahead.
 	ordered bool
@@ -4302,6 +4303,9 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
+	// Redundant is the number of output columns that SortKeys leaves out
+	// (redundantDistinctColumns).
+	Redundant int
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`

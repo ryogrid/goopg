@@ -140,6 +140,18 @@ func loneKeyPositions(body Node, width int) map[int]bool {
 		// Lone groupClause: the single GroupExpr output position (0) is
 		// unique over the body's rows.
 		return mappedTo(0)
+	case *SetOp:
+		if g := x.grouping; g != nil && g.GroupingSets == nil && len(g.GroupExprs) == 1 {
+			return mappedTo(0)
+		}
+	case *ForeignScan:
+		if u, g := x.Grouping(); g != nil && g.GroupingSets == nil && len(g.GroupExprs) == 1 {
+			for i, c := range u.Out {
+				if cr, ok := c.Expr.(*ColumnRef); ok && cr.Index == 0 {
+					return mappedTo(i)
+				}
+			}
+		}
 	case *Distinct:
 		if x == nil {
 			return nil
@@ -156,6 +168,27 @@ func loneKeyPositions(body Node, width int) map[int]bool {
 		return mappedTo(x.KeyCols[0])
 	}
 	return nil
+}
+
+// noteGrouping keeps agg with the Append below n of the groups that the partitions
+// have, whose rows are then as unique as those of agg.
+func noteGrouping(n Node, agg *Aggregate) {
+	for {
+		if f, ok := n.(*Filter); ok {
+			n = f.Child
+		} else if p, ok := n.(*Project); ok {
+			n = p.Child
+		} else if s, ok := n.(*Sort); ok {
+			n = s.Child
+		} else if l, ok := n.(*Limit); ok {
+			n = l.Child
+		} else {
+			break
+		}
+	}
+	if so, ok := n.(*SetOp); ok {
+		so.grouping = agg
+	}
 }
 
 // synthAggregateOutputs fills group-key / agg-output records when the body
