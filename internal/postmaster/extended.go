@@ -205,7 +205,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	}()
 	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: make([]string, nparams), DeclaredTypes: a.types,
 		ParamOIDs: paramTypeOIDs(declaredOIDs, a.oids, nparams), NoResult: a.noResult, Plans: planSource{tree: a.tree, paramRows: a.paramRows}}
-	for n, t := range bindParamTypes(query, declaredOIDs) {
+	for n, t := range bindParamTypes(query, declaredOIDs, a.casts) {
 		if n >= 1 && n <= nparams {
 			stmt.ParamTypes[n-1] = t
 		}
@@ -301,6 +301,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	if len(stmts) != 1 {
 		return a, nil
 	}
+	a.casts = castParamTypes(stmts[0], query)
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid)
 	query1 := analyzableStmt(stmts[0])
 	if query1 == nil {

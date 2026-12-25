@@ -432,6 +432,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-79 (done; TPC-H over goopg shards) Work of a shard: dates of histograms were parsed with `time.Parse` for each plan; a semijoin whose right side is made unique got the selectivity of the inner join (HashAggregate instead of a semi join, Q4); a nested loop reuses the rows of an inner foreign scan; columns that only a sublink's arguments read are named exactly.
 - [ ] P17-80 `EXPLAIN (GENERIC_PLAN)` of a statement with `$1::numeric` prints "generic plan is not available for this statement" and shows a plan without index conditions. A SubPlan's foreign scans are ended and begun again for each outer row where PostgreSQL rescans them (about 45000 instead of 12000 instructions for each statement).
 - [x] P17-81 (done) An EXISTS under OR on a partitioned table takes the hashed plan where it is cheaper: the choice of S-18 also for sublinks that are lowered for the members.
+- [x] P17-85 (done) A statement of a remote cursor was parsed four times on the shard; a plain SELECT copied each scanned row
+- [x] P17-86 (done) A hash join in a correlated subplan built its table for each outer row, with a remote statement each time
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server
