@@ -186,6 +186,8 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
 	case "bpchar", "char", "character":
 		return coerceTextLikeDatum(catalog.Type{Name: "bpchar", Args: t.Args}, NewStringDatum(e))
+	case "bit", "varbit", "bit varying":
+		return coerceTextLikeDatum(t, NewStringDatum(e))
 	case "numeric", "decimal":
 		prec, scale, ok := numericColumnTypmod(t)
 		if !ok {
