@@ -123,8 +123,17 @@ func lateralProbeJoinPartial(p *optimizer.Join, right Operator) bool {
 	if iw, ok := inner.(*instrumentedOp); ok {
 		inner = iw.inner
 	}
+	if m, ok := inner.(*memoizeScanOp); ok {
+		// The planner twin takes a Memoize over each of the probes: every
+		// worker has its own cache.
+		inner = memoizedProbeOp(m)
+	}
 	switch inner.(type) {
 	case *indexScanOp, *indexOnlyScanOp:
+	case *bitmapHeapScanOp:
+		if !optimizer.LateralParamAppendProbe(p) {
+			return false
+		}
 	case *setOp:
 		// M0146-0049e: the parameterised Append (planner twin
 		// paramAppendIsPartialProbe). Every member re-opens per
@@ -141,6 +150,23 @@ func lateralProbeJoinPartial(p *optimizer.Join, right Operator) bool {
 		return false
 	}
 	return true
+}
+
+// memoizedProbeOp is the built-tree twin of the planner's memoizedProbe.
+func memoizedProbeOp(m *memoizeScanOp) Operator {
+	op := m.child
+	for {
+		switch x := op.(type) {
+		case *instrumentedOp:
+			op = x.inner
+		case *projectOp:
+			op = x.child
+		case *filterOp:
+			op = x.child
+		default:
+			return op
+		}
+	}
 }
 
 // paramAppendOpsArePartialProbes is the built-tree half of the
