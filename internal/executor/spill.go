@@ -55,7 +55,7 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx.registerSpillFile(w.path)
+	ctx.registerSpillFile(w.path, w.f)
 	return w, nil
 }
 

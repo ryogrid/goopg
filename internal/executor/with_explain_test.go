@@ -140,6 +140,7 @@ func TestExplainCTEDMLPrefixAnalyzeReportsActualRows(t *testing.T) {
 	lines := runExplainRows(t, ctx, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) WITH ins AS (INSERT INTO t VALUES (1),(2) RETURNING id) SELECT * FROM ins")
 	want := []string{
 		"CTE Scan on ins (actual rows=2.00 loops=1)",
+		"  Storage: Memory  Maximum Storage: 17kB",
 		"  CTE ins",
 		"    ->  Insert on t (actual rows=2.00 loops=1)",
 	}

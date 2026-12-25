@@ -99,9 +99,9 @@ type lateralJoinStream struct {
 	// and vice versa. Cleared when a new outer tuple arrives — that clearing is
 	// the whole point (a CTE whose body reads the outer row must recompute).
 	// A body that reads no outer value is not cached here at all: it lives in
-	// ctx.CTEStableCache, which this swap leaves alone (M0146-0049d2).
-	innerCTE map[string][]Row
-	savedCTE map[string][]Row
+	// ctx.startedCTEs, which this swap leaves alone (M0146-0049d2).
+	innerCTE cteCache
+	savedCTE cteCache
 
 	steps int
 }
@@ -240,6 +240,7 @@ func (m *lateralJoinStream) stepOuter() (Row, bool, error) {
 	m.outerMatched = false
 	// Per-outer-tuple CTE cache: a LATERAL CTE whose body reads the outer row
 	// must be re-materialised, not served from the previous tuple's result.
+	m.innerCTE.close(nil)
 	m.innerCTE = nil
 
 	m.bindOuter()

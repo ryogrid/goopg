@@ -331,6 +331,9 @@ type Context struct {
 	// SortWorkerStats below. EX0-03c.
 	SortStats map[*optimizer.Sort]SortStat
 
+	// CTEStorage is the size of the tuplestores of WITH queries, for EXPLAIN ANALYZE.
+	CTEStorage map[string]*storageStat
+
 	// StorageStats is the size of the tuplestores of a node, for EXPLAIN ANALYZE;
 	// only a recursive union has two.
 	StorageStats map[optimizer.Node]*[2]storageStat
@@ -579,9 +582,6 @@ type Context struct {
 
 	// workTables are those of the recursive queries whose recursive term is running.
 	workTables map[*optimizer.WorkTable]*workTable
-	// recursiveCTEs are the recursive WITH queries that the statement has started, by
-	// DeclKey. CloseSubPlans closes them.
-	recursiveCTEs map[string]*recursiveCTE
 
 	// WorkMem is the per-operator memory budget in bytes for
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
@@ -968,27 +968,13 @@ type Context struct {
 	// or a non-empty refusal (promotion triggered). M0149-0013.
 	RecoveryPause func(action string) (state string, promoteTriggered bool)
 
-	// CTERowCache holds rows materialized from regular (SELECT) CTEs when the same
-	// CTE is referenced more than once in a query. The first CTEScan for a given
-	// declaration buffers all rows here; subsequent scans replay from the buffer.
-	//
-	// Key is planner.CTEScan.DeclKey — the DECLARATION (declaring
-	// CommonTableExpr's source offset plus its name), not the name alone. It
-	// was the bare name until M0125-0050, which made two unrelated `WITH x`
-	// declarations in disjoint scopes share one buffer so the second replayed
-	// the first's rows (goopg answered 1,1 where PG answers 1,2). Value is the
-	// materialized row set (nil = not yet filled).
-	CTERowCache map[string][]Row
-
-	// CTEStableCache is CTERowCache for a CTE whose body reads no outer
-	// value (optimizer.PlanHasOuterRef false). A LATERAL join swaps
-	// CTERowCache per outer tuple, so that a body reading the outer row is
-	// re-materialised; a body that reads none would be recomputed for
-	// nothing. PG clears a CTE's tuplestore on rescan only when its plan
-	// has changed parameters (ExecReScanCteScan, nodeCtescan.c), so an
-	// uncorrelated body is materialised once per statement, wherever it is
-	// scanned. M0146-0049d2.
-	CTEStableCache map[string][]Row
+	// CTERowCache are the WITH queries that read outer values, for the present ones: a
+	// LATERAL join and a correlated sublink have their own. startedCTEs are the
+	// others, which run once in the statement, whichever scan of them is first: PG
+	// starts a CTE again only when its parameters change (ExecReScanCteScan).
+	// M0146-0049d2.
+	CTERowCache cteCache
+	startedCTEs cteCache
 
 	// afterTrigQuery is the current query level's AFTER trigger queue
 	// (after_trigger.go, M0146-0076); nil when no statement root opened one.

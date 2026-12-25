@@ -8,11 +8,21 @@ import (
 
 // workTable is a round's input of a recursive term.
 type workTable struct {
-	rows []Row
-	// ctes are the rows of the WITH queries that read it.
-	ctes map[string][]Row
+	rows *tupleStore
+	// ctes are the WITH queries that read it.
+	ctes cteCache
 	// depth counts the recursive queries around.
 	depth int
+}
+
+// innermostWorkTable is that of the recursive term that runs, if there is one.
+func (c *Context) innermostWorkTable() (t *workTable) {
+	for _, x := range c.workTables {
+		if t == nil || x.depth > t.depth {
+			t = x
+		}
+	}
+	return t
 }
 
 // recursiveUnionOp is nodeRecursiveunion.c: a row goes to the caller as soon as either
@@ -22,7 +32,8 @@ type recursiveUnionOp struct {
 	anchor    Operator
 	recursive Operator
 	work      *workTable
-	next      []Row // the intermediate table
+	next      *tupleStore // the intermediate table
+	tables    [2]tupleStore
 	recursing bool
 	open      bool // the recursive term is
 	// seen tracks rows already in output for UNION (non-ALL) dedup.
@@ -44,7 +55,13 @@ func (o *recursiveUnionOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *recursiveUnionOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	o.work, o.next, o.recursing, o.seen = &workTable{}, nil, false, nil
+	for i := range o.tables {
+		stat := ctx.storageStat(o.plan, i)
+		o.tables[i].reset(ctx, stat)
+		stat.add(0, false)
+	}
+	o.work, o.next, o.recursing, o.seen = &workTable{rows: &o.tables[0]}, &o.tables[1], false, nil
+	o.slot.schema = o.plan.Output()
 	if !o.plan.UnionAll {
 		o.seen = make(map[string]bool)
 		if o.forms == nil {
@@ -55,8 +72,13 @@ func (o *recursiveUnionOp) Open(ctx *Context) error {
 }
 
 func (o *recursiveUnionOp) Close() error {
-	o.work, o.next, o.seen, o.ctx = nil, nil, nil, nil
 	err := o.closeTerm()
+	if o.work != nil {
+		o.work.ctes.close(nil)
+	}
+	o.tables[0].close()
+	o.tables[1].close()
+	o.work, o.next, o.seen, o.ctx = nil, nil, nil, nil
 	return errors.Join(err, o.anchor.Close())
 }
 
@@ -66,6 +88,13 @@ func (o *recursiveUnionOp) closeTerm() error {
 	}
 	o.open = false
 	return o.recursive.Close()
+}
+
+// nextRound makes the intermediate table the working table.
+func (o *recursiveUnionOp) nextRound() {
+	o.work.ctes.close(nil)
+	o.work.rows.clear()
+	o.work, o.next = &workTable{rows: o.next}, o.work.rows
 }
 
 // inTerm runs f, a call into the recursive term, which finds the working table.
@@ -87,14 +116,14 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 		slot, err := o.anchor.Next()
 		if err == EOF {
 			o.recursing = true
-			o.work.rows, o.next = o.next, nil
+			o.nextRound()
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		if out := o.keep(slot); out != nil {
-			return out, nil
+		if out, err := o.keep(slot); out != nil || err != nil {
+			return out, err
 		}
 	}
 	for {
@@ -102,7 +131,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 			return nil, statementCanceled(err)
 		}
 		if !o.open {
-			if len(o.work.rows) == 0 {
+			if o.work.rows.count == 0 {
 				return nil, EOF
 			}
 			if err := o.inTerm(func() error { return o.recursive.Open(o.ctx) }); err != nil {
@@ -116,32 +145,34 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 			if err := o.closeTerm(); err != nil {
 				return nil, err
 			}
-			o.work, o.next = &workTable{rows: o.next}, nil
+			o.nextRound()
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if out := o.keep(slot); out != nil {
-			return out, nil
+		if out, err := o.keep(slot); out != nil || err != nil {
+			return out, err
 		}
 	}
 }
 
 // keep stores a row for the next round, and is nil for one that UNION has had already.
-func (o *recursiveUnionOp) keep(slot TupleSlot) TupleSlot {
+func (o *recursiveUnionOp) keep(slot TupleSlot) (TupleSlot, error) {
 	row := slotRow(slot)
 	if o.seen != nil {
 		key := rowKeyTrimmed(o.ctx, row, nil, o.forms)
 		if o.seen[key] {
-			return nil
+			return nil, nil
 		}
 		o.seen[key] = true
 	}
 	r := cloneRowOwned(row)
-	o.next = append(o.next, r)
-	o.slot = MaterializedSlot{schema: o.plan.Output(), row: r}
-	return &o.slot
+	if err := o.next.append(r); err != nil {
+		return nil, err
+	}
+	o.slot.row = r
+	return &o.slot, nil
 }
 
 // rowKey builds a string key for row deduplication. M0097-0006.
@@ -208,8 +239,9 @@ func itoa(n int) string {
 // workTableScanOp reads the working table of the RecursiveUnion around it.
 type workTableScanOp struct {
 	plan *optimizer.WorkTableScan
-	rows []Row
+	from *tupleStore
 	idx  int
+	rows tupleReader
 	// slot is reused across emissions (review/260831 EO2-24).
 	slot MaterializedSlot
 }
@@ -225,20 +257,25 @@ func (o *workTableScanOp) Open(ctx *Context) error {
 	if t == nil {
 		return &ExecError{Code: "XX000", Message: "could not find the working table of the recursive query \"" + o.plan.Table.Name + "\""}
 	}
-	o.rows, o.idx = t.rows, 0
+	o.from, o.idx = t.rows, 0
+	o.slot.schema = o.plan.Output()
 	return nil
 }
 
 func (o *workTableScanOp) Close() error {
-	o.rows = nil
+	o.from = nil
 	return nil
 }
 
 func (o *workTableScanOp) Next() (TupleSlot, error) {
-	if o.idx >= len(o.rows) {
+	if o.idx >= o.from.count {
 		return nil, EOF
 	}
-	o.slot = MaterializedSlot{schema: o.plan.Output(), row: o.rows[o.idx]}
+	row, err := o.from.at(&o.rows, o.idx)
+	if err != nil {
+		return nil, err
+	}
+	o.slot.row = row
 	o.idx++
 	return &o.slot, nil
 }

@@ -32,7 +32,6 @@ type tupleStore struct {
 	first int     // the number of the first row in the file
 	index []int64 // where each storeIndexStep'th row of the file starts
 	dirty bool    // rows were written since the last Flush
-	fill  int     // tells readers that the store was reset
 }
 
 type storedRow struct {
@@ -84,6 +83,19 @@ func (c *Context) storageStat(n optimizer.Node, which int) *storageStat {
 		c.StorageStats[n] = st
 	}
 	return &st[which]
+}
+
+// cteStorage is storageStat for the WITH query with the given key.
+func (c *Context) cteStorage(key string) *storageStat {
+	if c.CTEStorage == nil {
+		c.CTEStorage = make(map[string]*storageStat)
+	}
+	st := c.CTEStorage[key]
+	if st == nil {
+		st = &storageStat{}
+		c.CTEStorage[key] = st
+	}
+	return st
 }
 
 // reset empties the store for ctx, reporting to stat if that is not nil.
@@ -170,14 +182,12 @@ func (s *tupleStore) close() {
 		s.w = nil
 	}
 	s.dirty = false
-	s.fill++
 }
 
 // tupleReader is a place in a tupleStore. Reading on from it is cheap, also after a
 // row was read again; a jump costs at most storeIndexStep rows. The zero value is a
 // reader of any store.
 type tupleReader struct {
-	fill int
 	next int // the number of the row that r reads next
 	last int // the number of row
 	row  Row
@@ -220,11 +230,9 @@ func (s *tupleStore) fromFile(r *tupleReader, i int) (Row, error) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			r.r.reg, r.r.procNum, r.r.hasReg = reg, procNum, true
 		}
-		r.fill = s.fill - 1
 	}
-	if r.fill != s.fill {
-		r.fill, r.next, r.last, r.row = s.fill, -1, -1, nil
-		r.from.f = s.w.f
+	if r.from.f != s.w.f { // another store, or it was filled again
+		r.from.f, r.next, r.last, r.row = s.w.f, -1, -1, nil
 	}
 	if r.last == i {
 		return r.row, nil
