@@ -1,0 +1,124 @@
+create table p (a int primary key, b text) partition by range (a); create table p1 partition of p for values from (0) to (100); create table p2 partition of p for values from (100) to (200);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table q (a int primary key, b text) partition by range (a); create table q1 partition of q for values from (0) to (100); create table q2 partition of q for values from (100) to (200);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table u (x int, y text);
+CREATE TABLE
+insert into p select i, i from generate_series(0, 199) i; insert into q select i, i from generate_series(0, 199) i; insert into u select i, i from generate_series(0, 199) i; vacuum analyze p, q, u;
+INSERT 0 200
+INSERT 0 200
+INSERT 0 200
+VACUUM
+explain (verbose, costs off) update p set b = 'x' where a = 3 returning old.b, new.b, p;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Update on public.p
+   Output: old.b, new.b, p_1.*
+   Update on public.p1 p_1
+   ->  Seq Scan on public.p1 p_1
+         Output: 'x'::text, p_1.tableoid, p_1.ctid
+         Filter: (p_1.a = 3)
+(6 rows)
+
+explain (verbose, costs off) delete from p using u where u.x = p.a returning p, u;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Delete on public.p
+   Output: p_1.*, u.*
+   Delete on public.p1 p_1
+   Delete on public.p2 p_2
+   ->  Hash Join
+         Output: u.ctid, u.*, p.tableoid, p.ctid
+         Inner Unique: true
+         Hash Cond: (u.x = p.a)
+         ->  Seq Scan on public.u
+               Output: u.ctid, u.*, u.x
+         ->  Hash
+               Output: p.a, p.tableoid, p.ctid
+               ->  Append
+                     ->  Seq Scan on public.p1 p_1
+                           Output: p_1.a, p_1.tableoid, p_1.ctid
+                     ->  Seq Scan on public.p2 p_2
+                           Output: p_2.a, p_2.tableoid, p_2.ctid
+(17 rows)
+
+explain (verbose, costs off) delete from u using p where u.x = p.a returning p, u;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Delete on public.u
+   Output: ((p.*)::p), u.*
+   ->  Hash Join
+         Output: u.ctid, p.ctid, ((p.*)::p), p.tableoid
+         Inner Unique: true
+         Hash Cond: (u.x = p.a)
+         ->  Seq Scan on public.u
+               Output: u.ctid, u.x
+         ->  Hash
+               Output: p.ctid, ((p.*)::p), p.a, p.tableoid
+               ->  Append
+                     ->  Seq Scan on public.p1 p_1
+                           Output: p_1.ctid, p_1.*, p_1.a, p_1.tableoid
+                     ->  Seq Scan on public.p2 p_2
+                           Output: p_2.ctid, p_2.*, p_2.a, p_2.tableoid
+(15 rows)
+
+explain (verbose, costs off) update u set y = p.b from p where u.x = p.a returning p, u, p is null;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Update on public.u
+   Output: ((p.*)::p), u.*, (((p.*)::p) IS NULL)
+   ->  Hash Join
+         Output: p.b, u.ctid, p.ctid, ((p.*)::p), p.tableoid
+         Inner Unique: true
+         Hash Cond: (u.x = p.a)
+         ->  Seq Scan on public.u
+               Output: u.ctid, u.x
+         ->  Hash
+               Output: p.b, p.ctid, ((p.*)::p), p.a, p.tableoid
+               ->  Append
+                     ->  Seq Scan on public.p1 p_1
+                           Output: p_1.b, p_1.ctid, p_1.*, p_1.a, p_1.tableoid
+                     ->  Seq Scan on public.p2 p_2
+                           Output: p_2.b, p_2.ctid, p_2.*, p_2.a, p_2.tableoid
+(15 rows)
+
+explain (verbose, costs off) update p set b = q.b from q where q.a = p.a returning p, q;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Update on public.p
+   Output: p_1.*, ((q.*)::q)
+   Update on public.p1 p_1
+   Update on public.p2 p_2
+   ->  Hash Join
+         Output: q.b, q.ctid, ((q.*)::q), p.tableoid, p.ctid, q.tableoid
+         Inner Unique: true
+         Hash Cond: (p.a = q.a)
+         ->  Append
+               ->  Seq Scan on public.p1 p_1
+                     Output: p_1.a, p_1.tableoid, p_1.ctid
+               ->  Seq Scan on public.p2 p_2
+                     Output: p_2.a, p_2.tableoid, p_2.ctid
+         ->  Hash
+               Output: q.b, q.ctid, ((q.*)::q), q.a, q.tableoid
+               ->  Append
+                     ->  Seq Scan on public.q1 q_1
+                           Output: q_1.b, q_1.ctid, q_1.*, q_1.a, q_1.tableoid
+                     ->  Seq Scan on public.q2 q_2
+                           Output: q_2.b, q_2.ctid, q_2.*, q_2.a, q_2.tableoid
+(20 rows)
+
+explain (verbose, costs off) update p set b = 'x' where a = 3 returning p is null, (p).b, old, new;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Update on public.p
+   Output: ((p_1.*)::p IS NULL), p_1.b, old.*, new.*
+   Update on public.p1 p_1
+   ->  Seq Scan on public.p1 p_1
+         Output: 'x'::text, p_1.tableoid, p_1.ctid
+         Filter: (p_1.a = 3)
+(6 rows)
+

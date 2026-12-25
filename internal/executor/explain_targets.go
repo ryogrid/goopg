@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -86,7 +87,11 @@ func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node,
 	if !known {
 		return "", false
 	}
-	return forceParen(reg.exprText(key, input, theHash, qualify)), true
+	at := optimizer.Node(theHash)
+	if so, ok := optimizer.PrintedNode(input).(*optimizer.SetOp); ok {
+		at = so // its members compute it
+	}
+	return forceParen(reg.exprText(key, input, at, qualify)), true
 }
 
 func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {
@@ -119,6 +124,7 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
+			return reg.rowText(e.Column, text, at)
 		}
 		return text
 	}
@@ -329,6 +335,78 @@ func (reg *subPlanReg) columnText(c optimizer.RelOutput, qualify bool) string {
 	return name
 }
 
+// rowText is text, the row c of a relation, in the list of the node at: above its
+// scan the row of a partition is converted to the type of the partitioned table.
+func (reg *subPlanReg) rowText(c optimizer.RelOutput, text string, at optimizer.Node) string {
+	rel, ok := strings.CutSuffix(text, ".*")
+	if !ok || c.Row != "" || ownsRow(at, c.RTID) {
+		return text
+	}
+	return reg.convertedRow(rel)
+}
+
+// ownsRow says that the row of the relation rtid is no reference to a node below
+// at: it is the relation that at scans or, in RETURNING, changes.
+func ownsRow(at optimizer.Node, rtid int32) bool {
+	if _, isScan := explainNodeRTID(at); isScan {
+		return true
+	}
+	if so, ok := at.(*optimizer.SetOp); ok && setOpRendersAsAppend(so) {
+		return true // its members compute it
+	}
+	t := treeOf(at)
+	return t != nil && t.Changes(optimizer.RelOutput{RTID: rtid, Column: "*"})
+}
+
+// convertedRow is the row of the relation that the plan names rel, above its scan.
+func (reg *subPlanReg) convertedRow(rel string) string {
+	if _, parent := reg.rowParent(rel); parent != "" {
+		return "((" + rel + ".*)::" + parent + ")"
+	}
+	return rel + ".*"
+}
+
+// rowParent is the partitioned table that the relation with the name rel is a
+// partition of, or "", and the relation's number.
+func (reg *subPlanReg) rowParent(rel string) (int32, string) {
+	if reg.root == nil || reg.regText == nil {
+		return 0, ""
+	}
+	if reg.partitionedRows == nil {
+		reg.partitionedRows = optimizer.PartitionedRows(reg.root)
+	}
+	for id, oid := range reg.partitionedRows {
+		if name := reg.names().bySource[id]; name != "" && explainIdent(name) == rel {
+			return id, reg.regText("regclass", strconv.FormatUint(uint64(oid), 10))
+		}
+	}
+	return 0, ""
+}
+
+// wholeRowText is the text of r in a condition or key, if it is the row of a
+// relation.
+func (reg *subPlanReg) wholeRowText(r *optimizer.RowExpr) (string, bool) {
+	if reg == nil || reg.names() == nil || r.Constructor || r.Pulled || r.RowTypeOID == 0 || len(r.Elems) == 0 {
+		return "", false
+	}
+	rel := ""
+	for i, el := range r.Elems {
+		c, ok := el.(*optimizer.ColumnRef)
+		if !ok {
+			return "", false
+		}
+		at, _, ok := strings.Cut(formatExprQual(c, reg, true), ".")
+		if !ok || i > 0 && at != rel || strings.ContainsAny(at, "( ") && at[0] != '"' {
+			return "", false
+		}
+		rel = at
+	}
+	if id, _ := reg.rowParent(rel); ownsRow(reg.currentNode(), id) {
+		return rel + ".*", true
+	}
+	return reg.convertedRow(rel), true
+}
+
 // computedText deparses what is computed at the node at, or elsewhere as a whole
 // if at is nil.
 func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, qualify bool) string {
@@ -401,7 +479,7 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 				if reg.rowNames == nil {
 					reg.rowNames = map[*optimizer.RowExpr]string{}
 				}
-				reg.rowNames[r] = reg.columnText(c, qualify)
+				reg.rowNames[r] = reg.rowText(c, reg.columnText(c, qualify), at)
 			}
 			return
 		}
@@ -409,7 +487,7 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 			if reg.targetText == nil {
 				reg.targetText = map[optimizer.Expr]string{}
 			}
-			reg.targetText[sub] = reg.columnText(c, qualify)
+			reg.targetText[sub] = reg.rowText(c, reg.columnText(c, qualify), at)
 			return
 		}
 		c, ok := sub.(*optimizer.ColumnRef)

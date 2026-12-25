@@ -1,0 +1,381 @@
+create table a (id int primary key, v int, w text); insert into a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table b (id int primary key, v int, w text); insert into b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze a,b;set max_parallel_workers_per_gather = 0;
+CREATE TABLE
+INSERT 0 1000
+VACUUM
+SET
+explain (verbose, costs off) select (select count(*) filter (where a.v = 6) from b where b.id = 6) from a;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Aggregate
+   Output: (SubPlan 1)
+   ->  Seq Scan on public.a
+         Output: a.id, a.v, a.w
+   SubPlan 1
+     ->  Index Only Scan using b_pkey on public.b
+           Output: count(*) FILTER (WHERE (a.v = 6))
+           Index Cond: (b.id = 6)
+(8 rows)
+
+select (select count(*) filter (where a.v = 6) from b where b.id = 6) from a;
+ count 
+-------
+   100
+(1 row)
+
+explain (verbose, costs off) select distinct (select count(*) filter (where a.v = 6 and a.id < 10) from b where b.id = 6) from a where a.v % 6 = 0 order by 1;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Unique
+   Output: ((SubPlan 1))
+   ->  Sort
+         Output: ((SubPlan 1))
+         Sort Key: ((SubPlan 1))
+         ->  Aggregate
+               Output: (SubPlan 1)
+               ->  Seq Scan on public.a
+                     Output: a.id, a.v, a.w
+                     Filter: ((a.v % 6) = 0)
+               SubPlan 1
+                 ->  Index Only Scan using b_pkey on public.b
+                       Output: count(*) FILTER (WHERE ((a.v = 6) AND (a.id < 10)))
+                       Index Cond: (b.id = 6)
+(14 rows)
+
+explain (verbose, costs off) select v, (select sum(a.id) from b where b.id = 6) from a group by v;
+                    QUERY PLAN                    
+--------------------------------------------------
+ HashAggregate
+   Output: a.v, (SubPlan 1)
+   Group Key: a.v
+   ->  Seq Scan on public.a
+         Output: a.id, a.v, a.w
+   SubPlan 1
+     ->  Index Only Scan using b_pkey on public.b
+           Output: sum(a.id)
+           Index Cond: (b.id = 6)
+(9 rows)
+
+explain (verbose, costs off) select v, sum(id), (select sum(a.id) from b where b.id = 6) from a group by v order by 2;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Sort
+   Output: a.v, (sum(a.id)), ((SubPlan 1))
+   Sort Key: (sum(a.id))
+   ->  HashAggregate
+         Output: a.v, sum(a.id), (SubPlan 1)
+         Group Key: a.v
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+         SubPlan 1
+           ->  Index Only Scan using b_pkey on public.b
+                 Output: sum(a.id)
+                 Index Cond: (b.id = 6)
+(12 rows)
+
+explain (verbose, costs off) select v, (select b.id + a.v from b where b.id = a.v) from a order by id;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Index Scan using a_pkey on public.a
+   Output: a.v, (SubPlan 1), a.id
+   SubPlan 1
+     ->  Index Only Scan using b_pkey on public.b
+           Output: (b.id + a.v)
+           Index Cond: (b.id = a.v)
+(6 rows)
+
+explain (verbose, costs off) select v from a group by v having (select sum(a.id) > 5 from b where b.id = 6);
+                    QUERY PLAN                    
+--------------------------------------------------
+ HashAggregate
+   Output: a.v
+   Group Key: a.v
+   Filter: (SubPlan 1)
+   ->  Seq Scan on public.a
+         Output: a.id, a.v, a.w
+   SubPlan 1
+     ->  Index Only Scan using b_pkey on public.b
+           Output: (sum(a.id) > 5)
+           Index Cond: (b.id = 6)
+(10 rows)
+
+explain (costs off) select v, (select b.v from b where b.id = a.v) x from a order by x;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: ((SubPlan 1))
+   ->  Seq Scan on a
+         SubPlan 1
+           ->  Index Scan using b_pkey on b
+                 Index Cond: (id = a.v)
+(6 rows)
+
+explain (costs off, verbose) select v, (select b.v from b where b.id = a.v) x from a order by x;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Output: a.v, ((SubPlan 1))
+   Sort Key: ((SubPlan 1))
+   ->  Seq Scan on public.a
+         Output: a.v, (SubPlan 1)
+         SubPlan 1
+           ->  Index Scan using b_pkey on public.b
+                 Output: b.v
+                 Index Cond: (b.id = a.v)
+(9 rows)
+
+explain (costs off, verbose) select v, (select b.v from b where b.id = a.v) x from a order by x limit 2;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Limit
+   Output: a.v, ((SubPlan 1))
+   ->  Sort
+         Output: a.v, ((SubPlan 1))
+         Sort Key: ((SubPlan 1))
+         ->  Seq Scan on public.a
+               Output: a.v, (SubPlan 1)
+               SubPlan 1
+                 ->  Index Scan using b_pkey on public.b
+                       Output: b.v
+                       Index Cond: (b.id = a.v)
+(11 rows)
+
+explain (costs off, verbose) select v, (select b.v from b where b.id = a.v) x from a order by v, x limit 2;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Limit
+   Output: a.v, ((SubPlan 1))
+   ->  Sort
+         Output: a.v, ((SubPlan 1))
+         Sort Key: a.v, ((SubPlan 1))
+         ->  Seq Scan on public.a
+               Output: a.v, (SubPlan 1)
+               SubPlan 1
+                 ->  Index Scan using b_pkey on public.b
+                       Output: b.v
+                       Index Cond: (b.id = a.v)
+(11 rows)
+
+explain (costs off) select v, (select b.v from b where b.id = a.v) x from a where id < 10 order by id, x for update;
+                    QUERY PLAN                    
+--------------------------------------------------
+ LockRows
+   ->  Incremental Sort
+         Sort Key: a.id, ((SubPlan 1))
+         Presorted Key: a.id
+         ->  Index Scan using a_pkey on a
+               Index Cond: (id < 10)
+               SubPlan 1
+                 ->  Index Scan using b_pkey on b
+                       Index Cond: (id = a.v)
+(9 rows)
+
+explain (costs off, verbose) select v, (select b.v from b where b.id = a.v) x from a where id < 10 order by x for update;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ LockRows
+   Output: a.v, ((SubPlan 1)), a.ctid
+   ->  Sort
+         Output: a.v, ((SubPlan 1)), a.ctid
+         Sort Key: ((SubPlan 1))
+         ->  Index Scan using a_pkey on public.a
+               Output: a.v, (SubPlan 1), a.ctid
+               Index Cond: (a.id < 10)
+               SubPlan 1
+                 ->  Index Scan using b_pkey on public.b
+                       Output: b.v
+                       Index Cond: (b.id = a.v)
+(12 rows)
+
+explain (costs off) select distinct (select b.v from b where b.id = a.v) x from a order by x;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: ((SubPlan 1))
+         ->  Seq Scan on a
+               SubPlan 1
+                 ->  Index Scan using b_pkey on b
+                       Index Cond: (id = a.v)
+(7 rows)
+
+explain (costs off, verbose) select distinct on (x) (select b.v from b where b.id = a.v) x, v from a order by x, v;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Unique
+   Output: ((SubPlan 1)), a.v
+   ->  Sort
+         Output: ((SubPlan 1)), a.v
+         Sort Key: ((SubPlan 1)), a.v
+         ->  Seq Scan on public.a
+               Output: (SubPlan 1), a.v
+               SubPlan 1
+                 ->  Index Scan using b_pkey on public.b
+                       Output: b.v
+                       Index Cond: (b.id = a.v)
+(11 rows)
+
+explain (costs off, verbose) select v, (select b.v from b where b.id = a.v) x from a group by v order by x;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Output: a.v, ((SubPlan 1))
+   Sort Key: ((SubPlan 1))
+   ->  HashAggregate
+         Output: a.v, (SubPlan 1)
+         Group Key: a.v
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+         SubPlan 1
+           ->  Index Scan using b_pkey on public.b
+                 Output: b.v
+                 Index Cond: (b.id = a.v)
+(12 rows)
+
+explain (costs off, verbose) select v from a order by (select b.v from b where b.id = a.v);
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Output: a.v, ((SubPlan 1))
+   Sort Key: ((SubPlan 1))
+   ->  Seq Scan on public.a
+         Output: a.v, (SubPlan 1)
+         SubPlan 1
+           ->  Index Scan using b_pkey on public.b
+                 Output: b.v
+                 Index Cond: (b.id = a.v)
+(9 rows)
+
+explain (costs off, verbose) select v, rank() over (order by (select b.v from b where b.id = a.v)) from a;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ WindowAgg
+   Output: a.v, rank() OVER w1, ((SubPlan 1))
+   Window: w1 AS (ORDER BY ((SubPlan 1)) ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Output: ((SubPlan 1)), a.v
+         Sort Key: ((SubPlan 1))
+         ->  Seq Scan on public.a
+               Output: (SubPlan 1), a.v
+               SubPlan 1
+                 ->  Index Scan using b_pkey on public.b
+                       Output: b.v
+                       Index Cond: (b.id = a.v)
+(12 rows)
+
+explain (costs off, verbose) select v from a order by (select max(b.v) from b);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on public.a
+   Output: a.v, (InitPlan 1).col1
+   InitPlan 1
+     ->  Aggregate
+           Output: max(b.v)
+           ->  Seq Scan on public.b
+                 Output: b.id, b.v, b.w
+(7 rows)
+
+explain (costs off, verbose) select distinct v + 1 from a group by v;
+               QUERY PLAN               
+----------------------------------------
+ Unique
+   Output: ((v + 1)), v
+   ->  Sort
+         Output: ((v + 1)), v
+         Sort Key: ((a.v + 1))
+         ->  HashAggregate
+               Output: (v + 1), v
+               Group Key: a.v
+               ->  Seq Scan on public.a
+                     Output: id, v, w
+(10 rows)
+
+explain (costs off, verbose) select distinct sum(id) + random() from a group by v;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Unique
+   Output: (((sum(id))::double precision + random())), v
+   ->  Sort
+         Output: (((sum(id))::double precision + random())), v
+         Sort Key: (((sum(a.id))::double precision + random()))
+         ->  HashAggregate
+               Output: ((sum(id))::double precision + random()), v
+               Group Key: a.v
+               ->  Seq Scan on public.a
+                     Output: id, v, w
+(10 rows)
+
+explain (costs off, verbose) select distinct sum(id) + 1 from a group by v;
+               QUERY PLAN               
+----------------------------------------
+ Unique
+   Output: ((sum(id) + 1)), v
+   ->  Sort
+         Output: ((sum(id) + 1)), v
+         Sort Key: ((sum(a.id) + 1))
+         ->  HashAggregate
+               Output: (sum(id) + 1), v
+               Group Key: a.v
+               ->  Seq Scan on public.a
+                     Output: id, v, w
+(10 rows)
+
+explain (costs off, verbose) select distinct v, sum(id) + 1 from a group by v;
+                QUERY PLAN                
+------------------------------------------
+ Unique
+   Output: v, ((sum(id) + 1))
+   ->  Sort
+         Output: v, ((sum(id) + 1))
+         Sort Key: a.v, ((sum(a.id) + 1))
+         ->  HashAggregate
+               Output: v, (sum(id) + 1)
+               Group Key: a.v
+               ->  Seq Scan on public.a
+                     Output: id, v, w
+(10 rows)
+
+explain (costs off, verbose) select distinct sum(id) + 1, v + 1 from a group by v having count(*) > 1;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Unique
+   Output: ((sum(id) + 1)), ((v + 1)), v
+   ->  Sort
+         Output: ((sum(id) + 1)), ((v + 1)), v
+         Sort Key: ((sum(a.id) + 1)), ((a.v + 1))
+         ->  HashAggregate
+               Output: (sum(id) + 1), (v + 1), v
+               Group Key: a.v
+               Filter: (count(*) > 1)
+               ->  Seq Scan on public.a
+                     Output: id, v, w
+(11 rows)
+
+explain (costs off, verbose) select distinct v + 1 from a;
+         QUERY PLAN         
+----------------------------
+ HashAggregate
+   Output: ((v + 1))
+   Group Key: (a.v + 1)
+   ->  Seq Scan on public.a
+         Output: (v + 1)
+(5 rows)
+
+explain (costs off, verbose) select distinct sum(id) over (partition by v) from a;
+                QUERY PLAN                
+------------------------------------------
+ HashAggregate
+   Output: (sum(id) OVER w1), v
+   Group Key: sum(a.id) OVER w1
+   ->  WindowAgg
+         Output: sum(id) OVER w1, v
+         Window: w1 AS (PARTITION BY a.v)
+         ->  Sort
+               Output: v, id
+               Sort Key: a.v
+               ->  Seq Scan on public.a
+                     Output: v, id
+(11 rows)
+

@@ -40,7 +40,7 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		nested := len(w.scopes) > 0
 		if x.Column == "*" {
 			if !nested || w.level(x) == len(w.scopes) {
-				r.addStar(x.Table)
+				r.addStar(c.starOf(x.Table))
 			}
 			return
 		}
@@ -79,6 +79,16 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		return r.collect(v, false)
 	}
 	return sublink
+}
+
+// starOf is the qualifier of the row of the relation called name. One in a
+// pulled-up subquery can have the same name.
+func (c *needCollector) starOf(name string) string {
+	hidden := slices.ContainsFunc(c.ctx.bindings, func(b rangeBinding) bool { return b.pulledHidden && markedName(b.alias, b.table) == name })
+	if b, ok := findBindingByName(c.ctx.bindings, name); ok && hidden && b.sourceIdx != 0 {
+		return relationKey(b.sourceIdx)
+	}
+	return name
 }
 
 // column adds a reference that is not one of a subquery's own.

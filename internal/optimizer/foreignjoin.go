@@ -692,7 +692,7 @@ func (n *foreignNeed) readsRow(scan *ForeignScan) bool {
 	alias := scan.nameInQuery()
 	reads := func(refs *foreignRefs) bool {
 		return slices.ContainsFunc(refs.seq, func(r foreignRef) bool {
-			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias) ||
+			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias || r.qual == scan.needKey) ||
 				r.qual == "" && r.col == alias && !schemaHasColumn(scan.schema, alias)
 		})
 	}

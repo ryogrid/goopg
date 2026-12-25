@@ -233,29 +233,6 @@
 +                                       Output: ft2.*, ft2.c2, ft2.c1
 +                                       Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
 +(28 rows)
-#### 914 output,names
-# explain (verbose, costs off)
-# select distinct (select count(*) filter (where t2.c2 = 6 and t2.c1 < 10) from ft1 t1 where t1.c1 = 6) from ft2 t2 where t2.c2 % 6 = 0 order by 1;
-                                                           QUERY PLAN                                                          
- ------------------------------------------------------------------------------------------------------------------------------
-  Unique
--   Output: ((SubPlan 1))
-+   Output: (count(*) FILTER (WHERE ((t2.c2 = 6) AND (t2.c1 < 10)))), ((SubPlan 1))
-    ->  Sort
--         Output: ((SubPlan 1))
-+         Output: (count(*) FILTER (WHERE ((t2.c2 = 6) AND (t2.c1 < 10)))), ((SubPlan 1))
-          Sort Key: ((SubPlan 1))
-          ->  Foreign Scan
--               Output: (SubPlan 1)
-+               Output: (count(*) FILTER (WHERE ((t2.c2 = 6) AND (t2.c1 < 10)))), (SubPlan 1)
-                Relations: Aggregate on (public.ft2 t2)
-                Remote SQL: SELECT count(*) FILTER (WHERE ((c2 = 6) AND ("C 1" < 10))) FROM "S 1"."T 1" WHERE (((c2 % 6) = 0))
-                SubPlan 1
-                  ->  Foreign Scan on public.ft1 t1
--                       Output: (count(*) FILTER (WHERE ((t2.c2 = 6) AND (t2.c1 < 10))))
-+                       Output: $0
-                        Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 6))
- (13 rows)
 #### 1094 join,output
 # explain (verbose, costs off)
 # select c2, sum from "S 1"."T 1" t1, lateral (select sum(t2.c1 + t1."C 1") sum from ft2 t2 group by t2.c1) qry where t1.c2 * 2 = qry.sum and t1.c2 < 3 and t1."C 1" < 100 order by 1;
@@ -401,28 +378,6 @@
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r6.c1 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
 +   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r1.c2 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
-#### 1449 join,rtindex,columns
-# EXPLAIN (verbose, costs off)
-# 	SELECT ft2.*, ft4.* FROM ft2 INNER JOIN
-# 	(SELECT * FROM ft4 WHERE EXISTS (
-# 		SELECT 1 FROM ft2 WHERE ft2.c2 = ft4.c2)) ft4
-# 	ON ft2.c2 = ft4.c1
-# 	INNER JOIN
-# 	(SELECT * FROM ft2 WHERE EXISTS (
-# 		SELECT 1 FROM ft4 WHERE ft2.c2 = ft4.c2)) ft21
-# 	ON ft2.c2 = ft21.c2
-# 	WHERE ft2.c1 > 900
-# 	ORDER BY ft2.c1 LIMIT 10;
--                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                     
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                                                                   
-+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan
-    Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
-    Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)) INNER JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
--   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r7 WHERE ((r7.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r8."C 1", r8.c2, r8.c3, r8.c4, r8.c5, r8.c6, r8.c7, r8.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r7 WHERE ((r7.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
- (4 rows)
 #### 1557 epq,output
 #   EXPLAIN (verbose, costs off)
 #   UPDATE ft2 SET c3 = 'bar'
@@ -475,26 +430,6 @@
 #     FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)
 #     WHERE ft2.c1 > 1200 AND ft2.c2 = ft4.c1
 #     RETURNING old, new, ft2, ft2.*, ft4, ft4.*;
-#### 3294 join
-# EXPLAIN (COSTS OFF)
-# SELECT t1.wr, t2.wr FROM (SELECT t1 wr, a FROM fprt1 t1 WHERE t1.a % 25 = 0) t1 FULL JOIN (SELECT t2 wr, b FROM fprt2 t2 WHERE t2.b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY 1,2;
--                       QUERY PLAN                       
----------------------------------------------------------
-+                          QUERY PLAN                          
-+--------------------------------------------------------------
-  Sort
--   Sort Key: ((t1.*)::fprt1), ((t2.*)::fprt2)
-+   Sort Key: (ROW(t1.a, t1.b, t1.c)), (ROW(t2.a, t2.b, t2.c))
-    ->  Hash Full Join
-          Hash Cond: (t1.a = t2.b)
-          ->  Append
-                ->  Foreign Scan on ftprt1_p1 t1_1
-                ->  Foreign Scan on ftprt1_p2 t1_2
-          ->  Hash
-                ->  Append
-                      ->  Foreign Scan on ftprt2_p1 t2_1
-                      ->  Foreign Scan on ftprt2_p2 t2_2
- (11 rows)
 #### 3304 join
 # EXPLAIN (COSTS OFF)
 # SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
@@ -521,38 +456,6 @@
                       ->  Foreign Scan on ftprt2_p2 fprt2_2
 -(13 rows)
 +(11 rows)
-#### 3354 partitionwise,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT a, count(t1) FROM pagg_tab t1 GROUP BY a HAVING avg(b) < 22 ORDER BY 1;
-                                          QUERY PLAN                                         
- --------------------------------------------------------------------------------------------
-  Merge Append
-    Sort Key: t1.a
-    ->  GroupAggregate
--         Output: t1.a, count(((t1.*)::pagg_tab))
-+         Output: t1.a, count(t1.*)
-          Group Key: t1.a
-          Filter: (avg(t1.b) < '22'::numeric)
-          ->  Foreign Scan on public.fpagg_tab_p1 t1
-                Output: t1.a, t1.*, t1.b
-                Remote SQL: SELECT a, b, c FROM public.pagg_tab_p1 ORDER BY a ASC NULLS LAST
-    ->  GroupAggregate
--         Output: t1_1.a, count(((t1_1.*)::pagg_tab))
-+         Output: t1_1.a, count(t1_1.*)
-          Group Key: t1_1.a
-          Filter: (avg(t1_1.b) < '22'::numeric)
-          ->  Foreign Scan on public.fpagg_tab_p2 t1_1
-                Output: t1_1.a, t1_1.*, t1_1.b
-                Remote SQL: SELECT a, b, c FROM public.pagg_tab_p2 ORDER BY a ASC NULLS LAST
-    ->  GroupAggregate
--         Output: t1_2.a, count(((t1_2.*)::pagg_tab))
-+         Output: t1_2.a, count(t1_2.*)
-          Group Key: t1_2.a
-          Filter: (avg(t1_2.b) < '22'::numeric)
-          ->  Foreign Scan on public.fpagg_tab_p3 t1_2
-                Output: t1_2.a, t1_2.*, t1_2.b
-                Remote SQL: SELECT a, b, c FROM public.pagg_tab_p3 ORDER BY a ASC NULLS LAST
- (23 rows)
 #### 4205 result,output,columns
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl);

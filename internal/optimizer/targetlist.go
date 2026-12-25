@@ -733,6 +733,8 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		return e, ok
 	case *Aggregate:
 		switch g := len(x.GroupExprs); {
+		case i < g && x.Mode == AggModeFinal && finalOverPartitions(x):
+			return EntryOf(x.Child, i) // GroupExprs are over the rows of a partition
 		case i < g:
 			return exprEntry(x.GroupExprs[i], x.Child, projector(x.Child))
 		case i < x.GroupingMaskColOffset()+len(x.GroupingMasks):
@@ -1071,7 +1073,15 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *Distinct:
 		w.level.labels = w.all(n)
 		out = addEntries(w.all(n), need...)
-		w.walk(x.Child, out, extra, listLabel, true)
+		below := w.walk(x.Child, out, extra, listLabel, true)
+		switch c := PrintedNode(x.Child).(type) {
+		case *WindowAgg:
+			out = addEntries(out, below...) // the target of the input is that of DISTINCT
+		case *ForeignScan:
+			if up, _ := c.Grouping(); up != nil {
+				out = addEntries(out, below...)
+			}
+		}
 		// A sort-group reference makes a Var also of a constant, only here
 		// (set_upper_references).
 		own := slices.Clone(out)
@@ -1924,12 +1934,27 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 			}
 			// A column that is not in the row.
 			for _, leaf := range RecheckLeaves(m) {
-				if len(x.PartitionwiseParents) == 0 || w.members[leafRTID(leaf)] == e.Column.RTID {
+				if len(x.PartitionwiseParents) < 2 || appendMemberRTIDs(x)[leafRTID(leaf)] == e.Column.RTID {
 					list = addEntries(list, OutputEntry{Column: leafOutput(leaf, e.Column.Column)})
 				}
 			}
 		}
 		w.walk(m, list, nil, listExact, true)
+	}
+	return out
+}
+
+// appendMemberRTIDs has the RTIDs of the partitioned tables of x for those of the
+// scans of their partitions.
+func appendMemberRTIDs(x *SetOp) map[int32]int32 {
+	out := map[int32]int32{}
+	for _, p := range appendParents(x) {
+		forEachPlanNode(p, func(n Node) bool {
+			if isTargetLeaf(n) {
+				out[leafRTID(n)] = p.RTID
+			}
+			return true
+		})
 	}
 	return out
 }

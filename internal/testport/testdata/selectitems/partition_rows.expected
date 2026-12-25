@@ -1,0 +1,567 @@
+create table p (a int, b int, c text) partition by range (a);
+CREATE TABLE
+create table p1 partition of p for values from (0) to (100);
+CREATE TABLE
+create table p2 (c text, b int, a int); alter table p attach partition p2 for values from (100) to (200);
+CREATE TABLE
+ALTER TABLE
+create table q (a int, b int, c text) partition by range (a);
+CREATE TABLE
+create table q1 partition of q for values from (0) to (100); create table q2 partition of q for values from (100) to (200);
+CREATE TABLE
+CREATE TABLE
+create table i (a int, b int); create table i1 (d text) inherits (i);
+CREATE TABLE
+CREATE TABLE
+insert into i values (1, 1); insert into i1 values (2, 2, 'x');
+INSERT 0 1
+INSERT 0 1
+insert into p select i, i % 20, i from generate_series(0, 199) i; insert into q select i, i % 20, i from generate_series(0, 199) i;
+INSERT 0 200
+INSERT 0 200
+vacuum analyze p, q, i, i1; set max_parallel_workers_per_gather = 0;
+VACUUM
+SET
+explain (verbose, costs off) select t1 from p t1;
+            QUERY PLAN            
+----------------------------------
+ Append
+   ->  Seq Scan on public.p1 t1_1
+         Output: t1_1.*
+   ->  Seq Scan on public.p2 t1_2
+         Output: t1_2.*
+(5 rows)
+
+explain (verbose, costs off) select t1 from p t1 where a < 50;
+        QUERY PLAN        
+--------------------------
+ Seq Scan on public.p1 t1
+   Output: t1.*
+   Filter: (t1.a < 50)
+(3 rows)
+
+explain (verbose, costs off) select t1, a from i t1;
+            QUERY PLAN            
+----------------------------------
+ Append
+   ->  Seq Scan on public.i t1_1
+         Output: t1_1.*, t1_1.a
+   ->  Seq Scan on public.i1 t1_2
+         Output: t1_2.*, t1_2.a
+(5 rows)
+
+explain (verbose, costs off) select count(t1) from i t1;
+               QUERY PLAN               
+----------------------------------------
+ Aggregate
+   Output: count(t1.*)
+   ->  Append
+         ->  Seq Scan on public.i t1_1
+               Output: t1_1.*
+         ->  Seq Scan on public.i1 t1_2
+               Output: t1_2.*
+(7 rows)
+
+explain (verbose, costs off) select t1 from p t1 order by a;
+               QUERY PLAN               
+----------------------------------------
+ Sort
+   Output: ((t1.*)::p), t1.a
+   Sort Key: t1.a
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.*, t1_1.a
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.*, t1_2.a
+(8 rows)
+
+explain (verbose, costs off) select t1 from p t1 order by t1;
+               QUERY PLAN               
+----------------------------------------
+ Sort
+   Output: ((t1.*)::p)
+   Sort Key: ((t1.*)::p)
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.*
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.*
+(8 rows)
+
+explain (verbose, costs off) select t1, q1 from p t1 join q q1 on t1.a = q1.a;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Join
+   Output: ((t1.*)::p), ((q1.*)::q)
+   Hash Cond: (t1.a = q1.a)
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.*, t1_1.a
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.*, t1_2.a
+   ->  Hash
+         Output: ((q1.*)::q), q1.a
+         ->  Append
+               ->  Seq Scan on public.q1 q1_1
+                     Output: q1_1.*, q1_1.a
+               ->  Seq Scan on public.q2 q1_2
+                     Output: q1_2.*, q1_2.a
+(15 rows)
+
+set enable_partitionwise_aggregate = on; set enable_partitionwise_join = on;
+SET
+SET
+explain (verbose, costs off) select a, count(t1) from p t1 group by a having avg(b) < 22 order by 1;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Output: t1.a, (count(((t1.*)::p)))
+   Sort Key: t1.a
+   ->  Append
+         ->  HashAggregate
+               Output: t1.a, count(((t1.*)::p))
+               Group Key: t1.a
+               Filter: (avg(t1.b) < '22'::numeric)
+               ->  Seq Scan on public.p1 t1
+                     Output: t1.a, t1.*, t1.b
+         ->  HashAggregate
+               Output: t1_1.a, count(((t1_1.*)::p))
+               Group Key: t1_1.a
+               Filter: (avg(t1_1.b) < '22'::numeric)
+               ->  Seq Scan on public.p2 t1_1
+                     Output: t1_1.a, t1_1.*, t1_1.b
+(16 rows)
+
+explain (verbose, costs off) select a, count(t1), max(t1::text) from p t1 group by a;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Append
+   ->  HashAggregate
+         Output: t1.a, count(((t1.*)::p)), max((((t1.*)::p))::text)
+         Group Key: t1.a
+         ->  Seq Scan on public.p1 t1
+               Output: t1.a, t1.*
+   ->  HashAggregate
+         Output: t1_1.a, count(((t1_1.*)::p)), max((((t1_1.*)::p))::text)
+         Group Key: t1_1.a
+         ->  Seq Scan on public.p2 t1_1
+               Output: t1_1.a, t1_1.*
+(11 rows)
+
+explain (verbose, costs off) select b, count(t1) from p t1 group by b;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Finalize HashAggregate
+   Output: t1.b, count(((t1.*)::p))
+   Group Key: t1.b
+   ->  Append
+         ->  Partial HashAggregate
+               Output: t1.b, PARTIAL count(((t1.*)::p))
+               Group Key: t1.b
+               ->  Seq Scan on public.p1 t1
+                     Output: t1.b, t1.*
+         ->  Partial HashAggregate
+               Output: t1_1.b, PARTIAL count(((t1_1.*)::p))
+               Group Key: t1_1.b
+               ->  Seq Scan on public.p2 t1_1
+                     Output: t1_1.b, t1_1.*
+(14 rows)
+
+explain (verbose, costs off) select t1, q1 from p t1 join q q1 on t1.a = q1.a;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Join
+   Output: ((t1.*)::p), ((q1.*)::q)
+   Hash Cond: (t1.a = q1.a)
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.*, t1_1.a
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.*, t1_2.a
+   ->  Hash
+         Output: ((q1.*)::q), q1.a
+         ->  Append
+               ->  Seq Scan on public.q1 q1_1
+                     Output: q1_1.*, q1_1.a
+               ->  Seq Scan on public.q2 q1_2
+                     Output: q1_2.*, q1_2.a
+(15 rows)
+
+explain (verbose, costs off) select t1.a, t1, q1 from p t1 left join q q1 on t1.a = q1.a order by 1;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Sort
+   Output: t1.a, ((t1.*)::p), ((q1.*)::q)
+   Sort Key: t1.a
+   ->  Hash Left Join
+         Output: t1.a, ((t1.*)::p), ((q1.*)::q)
+         Hash Cond: (t1.a = q1.a)
+         ->  Append
+               ->  Seq Scan on public.p1 t1_1
+                     Output: t1_1.a, t1_1.*
+               ->  Seq Scan on public.p2 t1_2
+                     Output: t1_2.a, t1_2.*
+         ->  Hash
+               Output: ((q1.*)::q), q1.a
+               ->  Append
+                     ->  Seq Scan on public.q1 q1_1
+                           Output: q1_1.*, q1_1.a
+                     ->  Seq Scan on public.q2 q1_2
+                           Output: q1_2.*, q1_2.a
+(18 rows)
+
+explain (verbose, costs off) select t1.a, count(q1) from p t1 left join q q1 on t1.a = q1.a group by 1;
+                     QUERY PLAN                     
+----------------------------------------------------
+ HashAggregate
+   Output: t1.a, count(((q1.*)::q))
+   Group Key: t1.a
+   ->  Hash Left Join
+         Output: t1.a, ((q1.*)::q)
+         Hash Cond: (t1.a = q1.a)
+         ->  Append
+               ->  Seq Scan on public.p1 t1_1
+                     Output: t1_1.a
+               ->  Seq Scan on public.p2 t1_2
+                     Output: t1_2.a
+         ->  Hash
+               Output: ((q1.*)::q), q1.a
+               ->  Append
+                     ->  Seq Scan on public.q1 q1_1
+                           Output: q1_1.*, q1_1.a
+                     ->  Seq Scan on public.q2 q1_2
+                           Output: q1_2.*, q1_2.a
+(18 rows)
+
+explain (verbose, costs off) select a from p t1 where t1 is not null;
+                QUERY PLAN                 
+-------------------------------------------
+ Append
+   ->  Seq Scan on public.p1 t1_1
+         Output: t1_1.a
+         Filter: ((t1_1.*)::p IS NOT NULL)
+   ->  Seq Scan on public.p2 t1_2
+         Output: t1_2.a
+         Filter: ((t1_2.*)::p IS NOT NULL)
+(7 rows)
+
+explain (verbose, costs off) select a from p t1 where t1::text > 'x' order by t1::text;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Sort
+   Output: t1.a, ((t1.*)::text)
+   Sort Key: ((t1.*)::text)
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.a, (t1_1.*)::text
+               Filter: ((t1_1.*)::text > 'x'::text)
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.a, (t1_2.*)::text
+               Filter: ((t1_2.*)::text > 'x'::text)
+(10 rows)
+
+create table pp (a int, b int, c text) partition by range (a);
+CREATE TABLE
+create table pp1 partition of pp for values from (0) to (100);
+CREATE TABLE
+create table pp2 (c text, b int, a int); alter table pp attach partition pp2 for values from (100) to (200);
+CREATE TABLE
+ALTER TABLE
+create table s (a int, b int);insert into s select i,i from generate_series(1,100) i;
+CREATE TABLE
+INSERT 0 100
+insert into pp select i, i % 20, i from generate_series(0, 199) i; 
+INSERT 0 200
+vacuum analyze pp, s; set max_parallel_workers_per_gather = 0;
+VACUUM
+SET
+explain (costs off) select a from s where s is not null;
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on s
+   Filter: (s.* IS NOT NULL)
+(2 rows)
+
+explain (verbose, costs off) select a from s where s is not null;
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on public.s
+   Output: a
+   Filter: (s.* IS NOT NULL)
+(3 rows)
+
+explain (verbose, costs off) select a from s where s::text > 'x';
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on public.s
+   Output: a
+   Filter: ((s.*)::text > 'x'::text)
+(3 rows)
+
+explain (verbose, costs off) select x.a from s x left join s y on x.a = y.a where y is null;
+             QUERY PLAN             
+------------------------------------
+ Hash Left Join
+   Output: x.a
+   Hash Cond: (x.a = y.a)
+   Filter: (y.* IS NULL)
+   ->  Seq Scan on public.s x
+         Output: x.a, x.b
+   ->  Hash
+         Output: y.*, y.a
+         ->  Seq Scan on public.s y
+               Output: y.*, y.a
+(10 rows)
+
+explain (verbose, costs off) select x.a from s x left join s y on x.a = y.a and y::text > x::text;
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Left Join
+   Output: x.a
+   Hash Cond: (x.a = y.a)
+   Join Filter: ((y.*)::text > (x.*)::text)
+   ->  Seq Scan on public.s x
+         Output: x.a, x.*
+   ->  Hash
+         Output: y.a, y.*
+         ->  Seq Scan on public.s y
+               Output: y.a, y.*
+(10 rows)
+
+explain (costs off) select a from s order by s;
+     QUERY PLAN      
+---------------------
+ Sort
+   Sort Key: s.*
+   ->  Seq Scan on s
+(3 rows)
+
+explain (costs off) select a from pp p order by p;
+           QUERY PLAN            
+---------------------------------
+ Sort
+   Sort Key: ((p.*)::pp)
+   ->  Append
+         ->  Seq Scan on pp1 p_1
+         ->  Seq Scan on pp2 p_2
+(5 rows)
+
+explain (costs off) select x.a from s x join s y on x.a = y.a order by x, y;
+            QUERY PLAN             
+-----------------------------------
+ Sort
+   Sort Key: x.*, y.*
+   ->  Hash Join
+         Hash Cond: (x.a = y.a)
+         ->  Seq Scan on s x
+         ->  Hash
+               ->  Seq Scan on s y
+(7 rows)
+
+explain (costs off) select x.a from pp x join s y on x.a = y.a order by x, y;
+              QUERY PLAN               
+---------------------------------------
+ Sort
+   Sort Key: ((x.*)::pp), y.*
+   ->  Hash Join
+         Hash Cond: (x.a = y.a)
+         ->  Append
+               ->  Seq Scan on pp1 x_1
+               ->  Seq Scan on pp2 x_2
+         ->  Hash
+               ->  Seq Scan on s y
+(9 rows)
+
+explain (costs off) select w from (select x w, a from pp x) x join s y on x.a = y.a order by w;
+              QUERY PLAN               
+---------------------------------------
+ Sort
+   Sort Key: ((x.*)::pp)
+   ->  Hash Join
+         Hash Cond: (x.a = y.a)
+         ->  Append
+               ->  Seq Scan on pp1 x_1
+               ->  Seq Scan on pp2 x_2
+         ->  Hash
+               ->  Seq Scan on s y
+(9 rows)
+
+explain (costs off) select w from (select x w, a from s x) x join s y on x.a = y.a order by w;
+            QUERY PLAN             
+-----------------------------------
+ Sort
+   Sort Key: x.*
+   ->  Hash Join
+         Hash Cond: (x.a = y.a)
+         ->  Seq Scan on s x
+         ->  Hash
+               ->  Seq Scan on s y
+(7 rows)
+
+explain (costs off) select w from (select x w, a from s x) x full join s y on x.a = y.a order by w;
+            QUERY PLAN             
+-----------------------------------
+ Sort
+   Sort Key: x.*
+   ->  Hash Full Join
+         Hash Cond: (x.a = y.a)
+         ->  Seq Scan on s x
+         ->  Hash
+               ->  Seq Scan on s y
+(7 rows)
+
+explain (costs off) select s, count(*) from s group by s;
+     QUERY PLAN      
+---------------------
+ HashAggregate
+   Group Key: s.*
+   ->  Seq Scan on s
+(3 rows)
+
+explain (costs off) select p, count(*) from pp p group by p;
+           QUERY PLAN            
+---------------------------------
+ HashAggregate
+   Group Key: ((p.*)::pp)
+   ->  Append
+         ->  Seq Scan on pp1 p_1
+         ->  Seq Scan on pp2 p_2
+(5 rows)
+
+set enable_partitionwise_aggregate = on;
+SET
+explain (verbose, costs off) select b, count(a) from pp p group by b;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Finalize HashAggregate
+   Output: p.b, count(p.a)
+   Group Key: p.b
+   ->  Append
+         ->  Partial HashAggregate
+               Output: p.b, PARTIAL count(p.a)
+               Group Key: p.b
+               ->  Seq Scan on public.pp1 p
+                     Output: p.b, p.a
+         ->  Partial HashAggregate
+               Output: p_1.b, PARTIAL count(p_1.a)
+               Group Key: p_1.b
+               ->  Seq Scan on public.pp2 p_1
+                     Output: p_1.b, p_1.a
+(14 rows)
+
+explain (verbose, costs off) select b, count(a), b + 1 from pp p group by b;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Finalize HashAggregate
+   Output: p.b, count(p.a), (p.b + 1)
+   Group Key: p.b
+   ->  Append
+         ->  Partial HashAggregate
+               Output: p.b, PARTIAL count(p.a)
+               Group Key: p.b
+               ->  Seq Scan on public.pp1 p
+                     Output: p.b, p.a
+         ->  Partial HashAggregate
+               Output: p_1.b, PARTIAL count(p_1.a)
+               Group Key: p_1.b
+               ->  Seq Scan on public.pp2 p_1
+                     Output: p_1.b, p_1.a
+(14 rows)
+
+explain (verbose, costs off) select count(a), b from pp t1 group by b;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Finalize HashAggregate
+   Output: count(t1.a), t1.b
+   Group Key: t1.b
+   ->  Append
+         ->  Partial HashAggregate
+               Output: t1.b, PARTIAL count(t1.a)
+               Group Key: t1.b
+               ->  Seq Scan on public.pp1 t1
+                     Output: t1.b, t1.a
+         ->  Partial HashAggregate
+               Output: t1_1.b, PARTIAL count(t1_1.a)
+               Group Key: t1_1.b
+               ->  Seq Scan on public.pp2 t1_1
+                     Output: t1_1.b, t1_1.a
+(14 rows)
+
+explain (verbose, costs off) select b, count(p) from pp p group by b order by b;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: p.b, (count(((p.*)::pp)))
+   Sort Key: p.b
+   ->  Finalize HashAggregate
+         Output: p.b, count(((p.*)::pp))
+         Group Key: p.b
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: p.b, PARTIAL count(((p.*)::pp))
+                     Group Key: p.b
+                     ->  Seq Scan on public.pp1 p
+                           Output: p.b, p.*
+               ->  Partial HashAggregate
+                     Output: p_1.b, PARTIAL count(((p_1.*)::pp))
+                     Group Key: p_1.b
+                     ->  Seq Scan on public.pp2 p_1
+                           Output: p_1.b, p_1.*
+(17 rows)
+
+explain (verbose, costs off) select b, count(p) from pp p group by b having count(p) > 1;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Finalize HashAggregate
+   Output: p.b, count(((p.*)::pp))
+   Group Key: p.b
+   Filter: (count(((p.*)::pp)) > 1)
+   ->  Append
+         ->  Partial HashAggregate
+               Output: p.b, PARTIAL count(((p.*)::pp))
+               Group Key: p.b
+               ->  Seq Scan on public.pp1 p
+                     Output: p.b, p.*
+         ->  Partial HashAggregate
+               Output: p_1.b, PARTIAL count(((p_1.*)::pp))
+               Group Key: p_1.b
+               ->  Seq Scan on public.pp2 p_1
+                     Output: p_1.b, p_1.*
+(15 rows)
+
+explain (verbose, costs off) select a from p t1 order by t1::text, t1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Sort
+   Output: t1.a, ((t1.*)::text), ((t1.*)::p)
+   Sort Key: ((t1.*)::text), ((t1.*)::p)
+   ->  Append
+         ->  Seq Scan on public.p1 t1_1
+               Output: t1_1.a, (t1_1.*)::text, t1_1.*
+         ->  Seq Scan on public.p2 t1_2
+               Output: t1_2.a, (t1_2.*)::text, t1_2.*
+(8 rows)
+
+explain (verbose, costs off) select x.a, y from p x full join p y on x.a = y.a order by x::text, x;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: x.a, ((y.*)::p), ((((x.*)::p))::text), ((x.*)::p)
+   Sort Key: ((((x.*)::p))::text), ((x.*)::p)
+   ->  Hash Full Join
+         Output: x.a, ((y.*)::p), (((x.*)::p))::text, ((x.*)::p)
+         Hash Cond: (x.a = y.a)
+         ->  Append
+               ->  Seq Scan on public.p1 x_1
+                     Output: x_1.a, x_1.*
+               ->  Seq Scan on public.p2 x_2
+                     Output: x_2.a, x_2.*
+         ->  Hash
+               Output: ((y.*)::p), y.a
+               ->  Append
+                     ->  Seq Scan on public.p1 y_1
+                           Output: y_1.*, y_1.a
+                     ->  Seq Scan on public.p2 y_2
+                           Output: y_2.*, y_2.a
+(18 rows)
+
