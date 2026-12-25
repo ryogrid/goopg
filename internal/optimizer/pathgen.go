@@ -75,7 +75,7 @@ func generateScanPaths(rel *RelOptInfo, cp costParams, relPages int64, numQualOp
 //
 // Child convention: Children[0] is the probe (outer) side, Children[1] is the
 // build (inner) side. createPlan reads it to set the executor Join's BuildLeft.
-func addHashJoinPath(joinRel, probe, build *RelOptInfo, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, innerBucketSize float64, final hashJoinFinalCostInput, uniq uniqueSide, sjinfo *SpecialJoinInfo) {
+func addHashJoinPath(joinRel, probe, build *RelOptInfo, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, innerBuckets hashKeyBuckets, final hashJoinFinalCostInput, uniq uniqueSide, sjinfo *SpecialJoinInfo) {
 	p, b := probe.CheapestTotal, build.CheapestTotal
 	// M0142-0008c-3c: `hash_inner_and_outer`'s own unique-ify substitution
 	// (joinpath.c:2301-2341) — JOIN_UNIQUE_OUTER replaces the probe with its
@@ -110,25 +110,25 @@ func addHashJoinPath(joinRel, probe, build *RelOptInfo, cp costParams, jt parser
 	startupOuter := probe.CheapestStartup
 	switch uniq {
 	case uniqueSideOuter:
-		addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBucketSize, final, sjinfo)
+		addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBuckets, final, sjinfo)
 	case uniqueSideInner:
-		addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBucketSize, final, sjinfo)
+		addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBuckets, final, sjinfo)
 		if startupOuter != nil && startupOuter != p {
-			addHashJoinPathPair(joinRel, probe, build, startupOuter, b, cp, jt, keys, residual, innerBucketSize, final, sjinfo)
+			addHashJoinPathPair(joinRel, probe, build, startupOuter, b, cp, jt, keys, residual, innerBuckets, final, sjinfo)
 		}
 	default:
 		if startupOuter != nil {
-			addHashJoinPathPair(joinRel, probe, build, startupOuter, b, cp, jt, keys, residual, innerBucketSize, final, sjinfo)
+			addHashJoinPathPair(joinRel, probe, build, startupOuter, b, cp, jt, keys, residual, innerBuckets, final, sjinfo)
 		}
 		if startupOuter != p {
-			addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBucketSize, final, sjinfo)
+			addHashJoinPathPair(joinRel, probe, build, p, b, cp, jt, keys, residual, innerBuckets, final, sjinfo)
 		}
 	}
 }
 
 // addHashJoinPathPair prices and files one hash join over the probe path p and
 // the build path b — try_hashjoin_path's body.
-func addHashJoinPathPair(joinRel, probe, build *RelOptInfo, p, b *Path, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, innerBucketSize float64, final hashJoinFinalCostInput, sjinfo *SpecialJoinInfo) {
+func addHashJoinPathPair(joinRel, probe, build *RelOptInfo, p, b *Path, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, innerBuckets hashKeyBuckets, final hashJoinFinalCostInput, sjinfo *SpecialJoinInfo) {
 	// Row counts come from the CHILD PATHS, not their RelOptInfos: for a
 	// parameterised path the two differ, and the path's own count is the
 	// per-parameterisation one (PG's ppi_rows; cost_hashjoin reads
@@ -141,7 +141,7 @@ func addHashJoinPathPair(joinRel, probe, build *RelOptInfo, p, b *Path, cp costP
 		outputRows:      joinRel.Rows,
 		numHashClauses:  len(keys),
 		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBucketSize: innerBucketSize,
+		innerBuckets:    innerBuckets,
 		final:           final,
 		outerWidth:      pathWidth(p),
 		innerWidth:      pathWidth(b),
@@ -350,15 +350,15 @@ func addNestLoopPathFor(joinRel, outer, inner *RelOptInfo, o, i *Path, cp costPa
 // The key set is orientation-independent — PG's `clause_sides_match_join`
 // (joinpath.c:2205) accepts an equality whose operands land on the two sides in
 // either order — so both calls pass the same `keys`/`residual`.
-// take2 P2-11: `bucketFor` reports the inner-bucket fraction for whichever side
+// take2 P2-11: `bucketFor` reports the inner-bucket statistics for whichever side
 // is being HASHED, so the two orientations get their own figure — they build
 // different relations, and that is the whole point of costing them separately.
 // A nil closure means "no statistics available" and suppresses the term, which
 // is what keeps this function usable from tests that build bare RelOptInfos.
-func generateHashJoinPaths(joinRel, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, bucketFor func(RelSet) float64) {
-	bucket := func(build *RelOptInfo) float64 {
+func generateHashJoinPaths(joinRel, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, keys, residual []*restrictInfo, bucketFor func(RelSet) hashKeyBuckets) {
+	bucket := func(build *RelOptInfo) hashKeyBuckets {
 		if bucketFor == nil || build == nil {
-			return 0
+			return nil
 		}
 		return bucketFor(build.Relids)
 	}

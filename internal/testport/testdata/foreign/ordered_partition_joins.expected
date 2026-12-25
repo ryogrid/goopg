@@ -1,0 +1,98 @@
+-- The shards sort the join of two partitions by o_c, which is equal to c_id of the ORDER BY.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server opj foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+DO
+create user mapping for current_user server opj options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table opj_o0 (o_id int primary key, o_c int); create table opj_o1 (o_id int primary key, o_c int);
+CREATE TABLE
+CREATE TABLE
+create table opj_l0 (l_id int, qty int); create table opj_l1 (l_id int, qty int);
+CREATE TABLE
+CREATE TABLE
+create table opj_c (c_id int primary key, name text);
+CREATE TABLE
+insert into opj_o0 select i, i % 100 from generate_series(0, 2999) i; insert into opj_o1 select i, i % 100 from generate_series(3000, 5999) i;
+INSERT 0 3000
+INSERT 0 3000
+insert into opj_l0 select i % 3000, i % 7 from generate_series(0, 8999) i; insert into opj_l1 select i % 3000 + 3000, i % 7 from generate_series(0, 8999) i;
+INSERT 0 9000
+INSERT 0 9000
+insert into opj_c select i, 'name ' || i from generate_series(0, 99) i;
+INSERT 0 100
+create table opj_o (o_id int, o_c int) partition by range (o_id);
+CREATE TABLE
+create foreign table opj_of0 partition of opj_o for values from (0) to (3000) server opj options (table_name 'opj_o0');
+CREATE FOREIGN TABLE
+create foreign table opj_of1 partition of opj_o for values from (3000) to (6000) server opj options (table_name 'opj_o1');
+CREATE FOREIGN TABLE
+create table opj_l (l_id int, qty int) partition by range (l_id);
+CREATE TABLE
+create foreign table opj_lf0 partition of opj_l for values from (0) to (3000) server opj options (table_name 'opj_l0');
+CREATE FOREIGN TABLE
+create foreign table opj_lf1 partition of opj_l for values from (3000) to (6000) server opj options (table_name 'opj_l1');
+CREATE FOREIGN TABLE
+analyze opj_o0, opj_o1, opj_l0, opj_l1, opj_c, opj_o, opj_l;
+ANALYZE
+set enable_partitionwise_join = on; set enable_hashjoin = off; set enable_mergejoin = off; set max_parallel_workers_per_gather = 0;
+SET
+SET
+SET
+SET
+explain (costs off) select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id, o_id, qty limit 5;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Limit
+   ->  Nested Loop
+         ->  Merge Append
+               Sort Key: opj_o.o_c, opj_o.o_id, opj_l.qty
+               ->  Foreign Scan
+                     Relations: (opj_of0 opj_o_1) INNER JOIN (opj_lf0 opj_l_1)
+               ->  Foreign Scan
+                     Relations: (opj_of1 opj_o_2) INNER JOIN (opj_lf1 opj_l_2)
+         ->  Memoize
+               Cache Key: opj_o.o_c
+               Cache Mode: logical
+               ->  Index Scan using opj_c_pkey on opj_c
+                     Index Cond: (c_id = opj_o.o_c)
+(13 rows)
+
+select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id, o_id, qty limit 5;
+ c_id |  name  | o_id | qty 
+------+--------+------+-----
+    0 | name 0 |    0 |   0
+    0 | name 0 |    0 |   1
+    0 | name 0 |    0 |   4
+    0 | name 0 |  100 |   2
+    0 | name 0 |  100 |   3
+(5 rows)
+
+explain (costs off) select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id desc, o_id, qty limit 5;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Limit
+   ->  Nested Loop
+         ->  Merge Append
+               Sort Key: opj_o.o_c DESC, opj_o.o_id, opj_l.qty
+               ->  Foreign Scan
+                     Relations: (opj_of0 opj_o_1) INNER JOIN (opj_lf0 opj_l_1)
+               ->  Foreign Scan
+                     Relations: (opj_of1 opj_o_2) INNER JOIN (opj_lf1 opj_l_2)
+         ->  Memoize
+               Cache Key: opj_o.o_c
+               Cache Mode: logical
+               ->  Index Scan using opj_c_pkey on opj_c
+                     Index Cond: (c_id = opj_o.o_c)
+(13 rows)
+
+select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id desc, o_id, qty limit 5;
+ c_id |  name   | o_id | qty 
+------+---------+------+-----
+   99 | name 99 |   99 |   1
+   99 | name 99 |   99 |   2
+   99 | name 99 |   99 |   5
+   99 | name 99 |  199 |   0
+   99 | name 99 |  199 |   3
+(5 rows)
+

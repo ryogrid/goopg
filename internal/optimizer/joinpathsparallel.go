@@ -82,7 +82,7 @@ import (
 )
 
 func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
-	jt parser.JoinType, keys, residual []*restrictInfo, bucket float64, final hashJoinFinalCostInput,
+	jt parser.JoinType, keys, residual []*restrictInfo, bucket hashKeyBuckets, final hashJoinFinalCostInput,
 	uniq uniqueSide, sjinfo *SpecialJoinInfo) {
 
 	// M0142-0008c-3c: PG's own `save_jointype != JOIN_UNIQUE_OUTER` gate
@@ -241,7 +241,7 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 		outputRows:      rows,
 		numHashClauses:  len(keys),
 		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBucketSize: bucket,
+		innerBuckets:    bucket,
 		final:           final,
 		outerWidth:      pathWidth(o),
 		innerWidth:      pathWidth(i),
@@ -586,7 +586,7 @@ func cheapestParallelSafeTotalInner(paths []*Path) *Path {
 // (PH4), is gone (M0146-0096): the executor batches a spilled share for
 // every join type (M0146-0090, M0146-0095).
 func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o, i *Path, cp costParams,
-	jt parser.JoinType, keys, residual []*restrictInfo, bucket float64, final hashJoinFinalCostInput) {
+	jt parser.JoinType, keys, residual []*restrictInfo, bucket hashKeyBuckets, final hashJoinFinalCostInput) {
 	veto := func(code string) {
 		tracePVetoCtx(s, "hash", traceRelids(joinrel), traceRelids(outer), traceRelids(inner), code, "phash jt="+traceJoinTypeName(jt))
 	}
@@ -619,7 +619,7 @@ func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o,
 		outputRows:      rows,
 		numHashClauses:  len(keys),
 		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBucketSize: bucket,
+		innerBuckets:    bucket,
 		final:           final,
 		outerWidth:      pathWidth(o),
 		innerWidth:      pathWidth(i),

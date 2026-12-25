@@ -1186,7 +1186,7 @@ func groupingSetsHashTooBig(cp costParams, a *Aggregate, seed *Path, numGroups f
 	if _, ok := rollupSortKeys(a); !ok {
 		return false
 	}
-	size := hashAggEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
+	size := aggClauseCosts(cp, a, aggSplitSimple).hashEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
 	return size > float64(cp.workMem)
 }
 

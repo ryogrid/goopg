@@ -439,7 +439,7 @@ func jsBucketClause(t *testing.T, stats catalog.ColumnStats, baseRows, filteredR
 func TestEstimateHashBucketSizeSkewInflates(t *testing.T) {
 	stats := catalog.ColumnStats{NDistinct: 10, MCV: []catalog.MCVEntry{{Value: "1", Frequency: 0.5}}}
 	s, clauses := jsBucketClause(t, stats, 1000, 1000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); math.Abs(got-0.5) > 1e-12 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); math.Abs(got-0.5) > 1e-12 {
 		t.Fatalf("bucket=%v; want 0.5 (a 0.5-hot value on 10 distinct values)", got)
 	}
 }
@@ -450,7 +450,7 @@ func TestEstimateHashBucketSizeSkewInflates(t *testing.T) {
 func TestEstimateHashBucketSizeUniformIsNoOp(t *testing.T) {
 	stats := catalog.ColumnStats{NDistinct: 10, MCV: []catalog.MCVEntry{{Value: "1", Frequency: 0.05}}}
 	s, clauses := jsBucketClause(t, stats, 1000, 1000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); math.Abs(got-0.1) > 1e-12 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); math.Abs(got-0.1) > 1e-12 {
 		t.Fatalf("bucket=%v; want 0.1 (1/nd, unscaled)", got)
 	}
 }
@@ -459,7 +459,7 @@ func TestEstimateHashBucketSizeUniformIsNoOp(t *testing.T) {
 // mcv_freq=0, which can never exceed avgfreq, so the answer is 1/ndistinct.
 func TestEstimateHashBucketSizeEmptyMCVIsNoOp(t *testing.T) {
 	s, clauses := jsBucketClause(t, catalog.ColumnStats{NDistinct: 10}, 1000, 1000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); math.Abs(got-0.1) > 1e-12 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); math.Abs(got-0.1) > 1e-12 {
 		t.Fatalf("bucket=%v; want 0.1 (1/nd, unscaled)", got)
 	}
 }
@@ -471,13 +471,13 @@ func TestEstimateHashBucketSizeClampBounds(t *testing.T) {
 	// avgfreq=(1-0.5)/10=0.05; 0.1 × (0.8/0.05) = 1.6 → clamped to 1.
 	hot := catalog.ColumnStats{NDistinct: 10, NullFrac: 0.5, MCV: []catalog.MCVEntry{{Value: "1", Frequency: 0.8}}}
 	s, clauses := jsBucketClause(t, hot, 1000, 1000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); got != 1 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); got != 1 {
 		t.Fatalf("bucket=%v; want 1 (clamped)", got)
 	}
 	// 1/2e7 = 5e-8 → floored to 1e-6.
 	flat := catalog.ColumnStats{NDistinct: 20000000}
 	s, clauses = jsBucketClause(t, flat, 20000000, 20000000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); got != 1e-6 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); got != 1e-6 {
 		t.Fatalf("bucket=%v; want 1e-6 (floored)", got)
 	}
 }
@@ -498,7 +498,7 @@ func TestEstimateHashBucketSizeDefaultArm(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, clauses := jsBucketClause(t, tc.stats, 6000000, 6000000)
-			if got := s.estimateHashBucketSize(clauses, relsetOf(1)); math.Abs(got-tc.want) > 1e-12 {
+			if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); math.Abs(got-tc.want) > 1e-12 {
 				t.Fatalf("bucket=%v; want %v", got, tc.want)
 			}
 		})
@@ -511,7 +511,7 @@ func TestEstimateHashBucketSizeDefaultArm(t *testing.T) {
 // 1,000 surviving price as 10 surviving values: a 0.1 bucket, not 0.01.
 func TestEstimateHashBucketSizeScalesWithFilteredRows(t *testing.T) {
 	s, clauses := jsBucketClause(t, catalog.ColumnStats{NDistinct: 100}, 10000, 1000)
-	if got := s.estimateHashBucketSize(clauses, relsetOf(1)); math.Abs(got-0.1) > 1e-12 {
+	if got := s.hashKeyBucketsOf(clauses, relsetOf(1)).fraction(math.Inf(1)); math.Abs(got-0.1) > 1e-12 {
 		t.Fatalf("bucket=%v; want 0.1 (nd 100 → 10 under a 10× filter)", got)
 	}
 }
@@ -521,7 +521,7 @@ func TestEstimateHashBucketSizeScalesWithFilteredRows(t *testing.T) {
 // still answers 0, and `hashJoinCost` still skips the walk term on it.
 func TestEstimateHashBucketSizeUnresolvedIsZero(t *testing.T) {
 	s := jsCtx(t)
-	if got := s.estimateHashBucketSize(nil, relsetOf(1)); got != 0 {
+	if got := s.hashKeyBucketsOf(nil, relsetOf(1)).fraction(math.Inf(1)); got != 0 {
 		t.Fatalf("bucket=%v; want 0 (no clauses, no information)", got)
 	}
 }

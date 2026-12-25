@@ -269,3 +269,41 @@ func TestPort_FunctionSettings(t *testing.T) {
 func TestPort_LateralPlans(t *testing.T) {
 	comparePlans(t, "lateral_plans")
 }
+
+// TestPort_HashCosts: what the costs of hash joins and hashed aggregates depend on,
+// such as widths, the number of buckets and the memory.
+func TestPort_HashCosts(t *testing.T) {
+	comparePlans(t, "hash_costs")
+}
+
+// TestPort_InheritedStatsImport: pg_restore_attribute_stats keeps the statistics of
+// an inheritance tree beside those of the parent's own rows. They are there after a
+// restart.
+func TestPort_InheritedStatsImport(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, "inhstats", "--encoding=UTF8", "--locale=C")
+	n.Start()
+	defer n.Stop("fast")
+	restore := func(inherited, distinct string) string {
+		return `SELECT pg_restore_attribute_stats('schemaname', 'public', 'relname', 'p', 'attname', 'a',
+			'inherited', ` + inherited + `, 'null_frac', 0::real, 'avg_width', 4, 'n_distinct', ` + distinct + `::real);`
+	}
+	n.SafePSQL("postgres", "CREATE TABLE p (a int); CREATE TABLE c () INHERITS (p); INSERT INTO c SELECT generate_series(1, 5000);"+
+		restore("true", "7")+restore("false", "3"))
+	const query = `SELECT inherited, n_distinct FROM pg_stats WHERE tablename = 'p' ORDER BY 1;
+		EXPLAIN SELECT a FROM p GROUP BY a`
+	check := func(when string) {
+		t.Helper()
+		got := n.SafePSQL("postgres", query)
+		if !strings.HasPrefix(got, "f|3\nt|7\n") || !strings.Contains(strings.SplitN(got, "\n", 4)[2], "rows=7 ") {
+			t.Errorf("%s:\n%s", when, got)
+		}
+	}
+	check("imported")
+	n.Restart()
+	check("after a restart")
+}

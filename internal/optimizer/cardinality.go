@@ -2547,8 +2547,7 @@ func groupVarSourceNode(idx int, child Node, depth int) Node {
 		if x.Left == nil || x.Right == nil {
 			return nil
 		}
-		lw := len(x.Left.Output())
-		if idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return groupVarSourceNode(idx-lw, x.Right, depth+1)
 		}
 		return groupVarSourceNode(idx, x.Left, depth+1)

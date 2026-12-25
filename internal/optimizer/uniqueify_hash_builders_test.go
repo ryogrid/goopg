@@ -39,7 +39,7 @@ func TestAddHashJoinPath_UniqueSideOuterSubstitutesProbe(t *testing.T) {
 	buildRel := scanRel(relsetOf(1), 10000, 100)
 	joinRel := newRelOptInfo(probeRel.Relids|buildRel.Relids, 5000, 64)
 
-	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, 0, hashJoinFinalCostInput{}, uniqueSideOuter, sjinfo)
+	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, nil, hashJoinFinalCostInput{}, uniqueSideOuter, sjinfo)
 
 	if len(joinRel.Pathlist) != 1 {
 		t.Fatalf("got %d paths, want 1", len(joinRel.Pathlist))
@@ -75,7 +75,7 @@ func TestAddHashJoinPath_UniqueSideInnerSubstitutesBuild(t *testing.T) {
 
 	joinRel := newRelOptInfo(probeRel.Relids|buildRel.Relids, 5000, 64)
 
-	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, 0, hashJoinFinalCostInput{}, uniqueSideInner, sjinfo)
+	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, nil, hashJoinFinalCostInput{}, uniqueSideInner, sjinfo)
 
 	if len(joinRel.Pathlist) != 1 {
 		t.Fatalf("got %d paths, want 1", len(joinRel.Pathlist))
@@ -121,7 +121,7 @@ func TestAddHashJoinPath_UniqueSideDeclinesWhenUnUniqueIfiable(t *testing.T) {
 		}
 
 		joinRel := newRelOptInfo(p1.Relids|p2.Relids, 5000, 64)
-		addHashJoinPath(joinRel, p1, p2, cp, parser.JoinInner, nil, nil, 0, hashJoinFinalCostInput{}, uniq, sjinfo)
+		addHashJoinPath(joinRel, p1, p2, cp, parser.JoinInner, nil, nil, nil, hashJoinFinalCostInput{}, uniq, sjinfo)
 
 		if len(joinRel.Pathlist) != 0 {
 			t.Fatalf("uniq=%v: got %d paths, want 0 (createUniquePath declined)", uniq, len(joinRel.Pathlist))
@@ -150,7 +150,7 @@ func TestAddPartialHashJoinPath_UniqueSideOuterAlwaysDeclines(t *testing.T) {
 	joinRel := newRelOptInfo(outerRel.Relids|innerRel.Relids, 5000, 64)
 	joinRel.ConsiderParallel = true
 
-	addPartialHashJoinPath(s, joinRel, outerRel, innerRel, cp, parser.JoinInner, nil, nil, 0, hashJoinFinalCostInput{}, uniqueSideOuter, sjinfo)
+	addPartialHashJoinPath(s, joinRel, outerRel, innerRel, cp, parser.JoinInner, nil, nil, nil, hashJoinFinalCostInput{}, uniqueSideOuter, sjinfo)
 
 	if len(joinRel.PartialPathlist) != 0 {
 		t.Fatalf("got %d partial paths, want 0 (JOIN_UNIQUE_OUTER must decline outright)", len(joinRel.PartialPathlist))
@@ -185,7 +185,7 @@ func TestAddPartialHashJoinPath_UniqueSideInnerDeclinesNonParallelSafe(t *testin
 	// "no-keys" veto) — its contents are never dereferenced before this
 	// arm's own decline.
 	dummyKeys := []*restrictInfo{{}}
-	addPartialHashJoinPath(s, joinRel, outerRel, innerRel, cp, parser.JoinInner, dummyKeys, nil, 0, hashJoinFinalCostInput{}, uniqueSideInner, sjinfo)
+	addPartialHashJoinPath(s, joinRel, outerRel, innerRel, cp, parser.JoinInner, dummyKeys, nil, nil, hashJoinFinalCostInput{}, uniqueSideInner, sjinfo)
 
 	if len(joinRel.PartialPathlist) != 0 {
 		t.Fatalf("got %d partial paths, want 0 (createUniquePath's result is never ParallelSafe)", len(joinRel.PartialPathlist))

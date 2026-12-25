@@ -112,6 +112,8 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 		rel.NCols = len(member.Output())
 		s.addChildIndexPaths(rel, tbl)
 	}
+	// The reltarget of the parent is that of the child (set_append_rel_size).
+	s.baseRelNarrowedWidths(parent).applyToPathsOf(rel)
 	setCheapest(rel)
 	return rel, fill
 }
@@ -1090,6 +1092,9 @@ func newPartitionwiseAppendPath(joinrel *RelOptInfo, children []*Path, cp costPa
 		p.Cost.Total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
 	}
 	p.DisabledNodes = disabled
+	if joinrel != nil {
+		joinrel.joinNarrow.applyTo(p)
+	}
 	return p
 }
 

@@ -433,7 +433,7 @@ func persistInhStats(ctx *Context, tbl *catalog.Table, stats *catalog.TableStats
 
 // persistColumnStats writes one column's pg_statistic row to the connection's
 // database. It is pg_restore_attribute_stats' persistence step.
-func persistColumnStats(ctx *Context, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats) error {
+func persistColumnStats(ctx *Context, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats, inh bool) error {
 	if ctx == nil || ctx.Pool == nil || tbl == nil {
 		return nil
 	}
@@ -443,12 +443,12 @@ func persistColumnStats(ctx *Context, tbl *catalog.Table, col catalog.Column, cs
 		Fork:   storage.MainFork,
 	}
 	err := removeStatisticsRows(ctx, tbl.OID, func(attnum int16, inherited bool) bool {
-		return !inherited && attnum == int16(col.Ordinal+1)
+		return inherited == inh && attnum == int16(col.Ordinal+1)
 	})
 	if err != nil {
 		return err
 	}
-	return writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs, false)
+	return writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs, inh)
 }
 
 // pgStatisticMaxBoundBytes caps one histogram/MCV bound's width in the B-02

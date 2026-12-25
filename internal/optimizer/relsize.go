@@ -289,6 +289,24 @@ func tupleWidth(cols []SchemaColumn) int {
 	return w
 }
 
+// columnsWidth is set_rel_width: tupleWidth with the average widths of the
+// statistics, by column name, where there are any. The scan of a partitioned
+// table always has tableoid; a statement that reads it is narrowed to its columns.
+func columnsWidth(cols []SchemaColumn, avg map[string]float64) int {
+	w := 0
+	for _, c := range cols {
+		if c.Name == "tableoid" {
+			continue
+		}
+		if a := int(avg[c.Name]); a > 0 {
+			w += a
+		} else {
+			w += typeWidth(c.Type)
+		}
+	}
+	return max(w, 1)
+}
+
 // relSizeInputs is the argument set of PostgreSQL's
 // table_block_relation_estimate_size, named for the upstream fields it stands
 // in for so the translation can be checked line by line.
