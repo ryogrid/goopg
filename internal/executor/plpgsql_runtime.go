@@ -182,6 +182,8 @@ type plpgsqlTrigCtx struct {
 	TGLevel string // "row" or "statement"
 	TGRel   *catalog.Table
 	TGArgs  []string // trigger function arguments (TG_ARGV)
+	// changed says that a field of NEW was assigned, maybe with the value it had.
+	changed bool
 }
 
 func newPLpgSQLFrame() *plpgsqlFrame {

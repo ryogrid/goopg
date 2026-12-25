@@ -143,6 +143,7 @@ func newChangeMaker(c *choices) *changeMaker {
 	add(`create function w.change() returns trigger language plpgsql as $$ begin
   if new.v = 4 then return null; end if;
   new.v := new.v + 100; return new; end $$`)
+	add("create view w.tv as select id, k, v, s, n + 1 as m from w.t where v is distinct from 3" + []string{"", " with check option"}[c.n(2)])
 	add("set timezone = " + []string{"'UTC'", "'Asia/Tokyo'"}[c.n(2)])
 	add("set datestyle = " + []string{"'ISO, MDY'", "'SQL, DMY'"}[c.n(2)])
 	m.fill(add)
@@ -249,6 +250,15 @@ func (m *changeMaker) fill(add func(string)) {
 func (m *changeMaker) trigger(i int, add func(string)) {
 	on := m.table()
 	event := []string{"insert or update or delete", "insert", "update", "delete", "insert or update"}[m.n(5)]
+	if m.rare(20) {
+		when := []string{"insert", "update", "delete"}[m.n(3)]
+		cond := map[string]string{"insert": "new.v > 2", "update": "old.v is distinct from new.v", "delete": "old.k = 2"}[when]
+		if when == "update" && m.n(2) == 1 {
+			when = "update of k, s"
+		}
+		add(fmt.Sprintf("create trigger tr%d %s %s on w.%s for each row when (%s) execute function w.note()", i, []string{"before", "after"}[m.n(2)], when, on, cond))
+		return
+	}
 	switch when := m.n(5); when {
 	case 0, 1:
 		add(fmt.Sprintf("create trigger tr%d after %s on w.%s for each row execute function w.note()", i, event, on))
@@ -298,14 +308,20 @@ func (m *changeMaker) xValue() string {
 // step is a statement.
 func (m *changeMaker) step(c *choices) string {
 	m.choices = c
-	kind := c.n(100)
+	kind := c.n(112)
 	switch {
+	case kind >= 108:
+		return m.with()
+	case kind >= 103:
+		return m.view()
+	case kind >= 100:
+		return m.merge()
 	case kind < 14:
 		if m.open {
 			return m.transaction()
 		}
 		m.open, m.saved = true, nil
-		return "begin"
+		return "begin" + []string{"", "", " isolation level repeatable read", " isolation level serializable"}[m.n(4)]
 	case kind < 22 && m.open:
 		return m.transaction()
 	case kind < 38:
@@ -363,9 +379,11 @@ func (m *changeMaker) maker() *queryMaker {
 // returning asks for tableoid if the target is alone: in a join that a shard
 // updates, PostgreSQL gives 0.
 func (m *changeMaker) returning(name string, alone bool) string {
-	switch m.n(5) {
+	switch m.n(6) {
 	case 0:
 		return ""
+	case 5:
+		return " returning with (old as was, new as now) was.id, was.k, was.v, now.v, now.s, now.v - was.v, (now.n > was.n)"
 	case 1:
 		return " returning " + m.maker().expr(sqlInt, m.scope(name), 1) + ", " + name + ".id"
 	case 2:
@@ -563,7 +581,52 @@ func (m *changeMaker) merge() string {
 	if on == "t" && m.n(2) == 1 || !strings.Contains(sql, " when ") {
 		sql += " when not matched then insert (id, k, v) values (o.id, o.k, 1)"
 	}
-	return sql
+	switch m.n(5) {
+	case 0:
+		sql += " when not matched by source and x.k = " + strconv.Itoa(m.n(5)) + " then delete"
+	case 1:
+		sql += " when not matched by source and x.id < 1000 then update set v = -1"
+	}
+	switch m.n(4) {
+	case 0:
+		return sql
+	case 1:
+		return sql + " returning merge_action(), old.v, new.v, x.id"
+	}
+	return sql + " returning merge_action(), x.*"
+}
+
+// view changes w.tv, a view of w.t.
+func (m *changeMaker) view() string {
+	s := &sqlScope{rels: []sqlRel{{"x", []sqlColumn{{"id", sqlInt}, {"k", sqlInt}, {"v", sqlInt}, {"s", sqlText}}}}}
+	q := m.maker()
+	where := []string{"x.k = " + strconv.Itoa(m.n(5)), q.pred(s, 1)}[m.n(2)]
+	returning := []string{"", " returning x.*", " returning x.id, x.m, old.v, new.v"}[m.n(3)]
+	switch m.n(5) {
+	case 0:
+		return "select x.*, " + q.expr(sqlInt, s, 1) + " from tv x where " + where
+	case 1:
+		return "delete from tv x where " + where + returning
+	case 2:
+		return "insert into tv as x (id, k, v, s) values (" + strings.Join([]string{m.id(), m.keyValue(), strconv.Itoa(m.n(6)), m.textValue()}, ", ") + ")" + returning
+	case 3:
+		return "update tv x set k = " + m.keyValue() + " where " + where + returning
+	}
+	return "update tv x set v = " + q.expr(sqlInt, s, 1) + " where " + where + returning
+}
+
+// with joins the rows that a change returns, or copies out what a query reads.
+func (m *changeMaker) with() string {
+	q, s := m.maker(), m.scope("x")
+	switch m.n(4) {
+	case 0:
+		return "\\copy (select id, k, v, s, n, x from t x" + m.where(q, s, "x", "") + ") to stdout with (format csv, header)"
+	case 1:
+		return "with c as (update t x set v = v + 1" + m.where(q, s, "x", "") + " returning x.id, x.v, old.v as was) select c.*, o.k from c left join " + baseRels[m.n(3)].alias + " o on o.id = c.id"
+	case 2:
+		return "with c as (insert into t (id, k, v) values (" + m.id() + ", " + m.keyValue() + ", 1), (" + m.id() + ", " + m.keyValue() + ", 2) returning id, k, v) select k, count(*), sum(v) from c group by k"
+	}
+	return "with recursive c(id, n) as (select x.id, 0 from t x" + m.where(q, s, "x", "") + " union select x.id, c.n + 1 from t x join c on x.k = c.id where c.n < 3) select id, max(n) from c group by id"
 }
 
 func (m *changeMaker) partition() string {
