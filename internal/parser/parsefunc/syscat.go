@@ -87,7 +87,7 @@ type OperInfo struct {
 	Negator    uint32
 	Code       uint32
 	CanMerge   bool
-	Restrict   uint32 // oprrest, of a user operator only
+	Restrict   uint32 // oprrest
 }
 
 type castInfo struct {
@@ -197,6 +197,11 @@ func loadSyscat() *syscat {
 			s.collByName[f[2]] = oid(1)
 		case "B":
 			s.btree[oid(1)] = btreeOps{lt: oid(2), eq: oid(3), gt: oid(4)}
+		}
+	}
+	for _, e := range catalog.PGOperatorAllEntries() {
+		if o := s.opers[e.OID]; o != nil {
+			o.Restrict = e.Restrict
 		}
 	}
 	return s
@@ -862,6 +867,15 @@ func (c *Catalog) Category(oid uint32) (cat byte, preferred bool) {
 func (c *Catalog) isPreferred(category byte, oid uint32) bool {
 	cat, pref := c.Category(oid)
 	return pref && (category == cat || category == 0)
+}
+
+// RangeSubtype is the type of the bounds of a range or multirange type, or 0.
+func (c *Catalog) RangeSubtype(oid uint32) uint32 {
+	if r, ok := c.rangeByOID(oid); ok {
+		return r.sub
+	}
+	r, _ := c.rangeByMultirange(oid)
+	return r.sub
 }
 
 func (c *Catalog) rangeByOID(oid uint32) (rangeInfo, bool) {

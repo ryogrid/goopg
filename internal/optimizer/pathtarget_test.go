@@ -1595,13 +1595,13 @@ func TestSlice3FilterColumnSurvivesNarrowing(t *testing.T) {
 	checkResidual(plan, true)
 }
 
-// TestSlice3LateralDeclinesDerivation is regression test (c): LATERAL
-// derived tables decline. The outer statement's needed set is unknown (a
-// lateral rangevar declines the collector), so no outer build narrows; the
-// correlated body is corrAbove-marked (its WHERE reads the outer level), so
-// it narrows by the Slice-2 arms only — the orders build keeps the filter
-// column o_orderpriority (3 cols) that parent-aware keeps would drop (2).
-func TestSlice3LateralDeclinesDerivation(t *testing.T) {
+// TestSlice3LateralKeepsWhatTheBodyReads is regression test (c): the search takes a
+// LATERAL derived table with the other items, and the columns that its body reads
+// of them stay in their rows. The correlated body is corrAbove-marked (its WHERE
+// reads the outer level), so it narrows by the Slice-2 arms only — the orders build
+// keeps the filter column o_orderpriority (3 cols) that parent-aware keeps would
+// drop (2).
+func TestSlice3LateralKeepsWhatTheBodyReads(t *testing.T) {
 	c := catalog.NewInMemory()
 	mk := func(name string, rows int64, cols ...string) {
 		t.Helper()
@@ -1630,8 +1630,9 @@ func TestSlice3LateralDeclinesDerivation(t *testing.T) {
 	// the Lateral join under test survives.
 	sql := `select s_name, n_name, dt.o, dt.od from supplier s, nation n, lateral (select l_orderkey as o, o_orderdate as od from lineitem l, orders o where l_orderkey = o_orderkey and l_suppkey = s.s_suppkey and o_orderpriority = '1-URGENT' offset 0) dt where s_nationkey = n_nationkey`
 	stmt := parseOne(t, sql)
-	if nc, known := neededColumnNames(stmt.(*parser.SelectStmt)); known || nc != nil {
-		t.Errorf("outer needed = (%v, %v); a lateral rangevar must decline the set", nc, known)
+	nc, known := neededColumnNames(stmt.(*parser.SelectStmt))
+	if !known || !nc["s_suppkey"] {
+		t.Errorf("outer needed = (%v, %v); it must have the column that the LATERAL body reads", nc, known)
 	}
 	plan, err := Plan(stmt, c)
 	if err != nil {
@@ -1644,15 +1645,22 @@ func TestSlice3LateralDeclinesDerivation(t *testing.T) {
 	if out := plan.Output(); len(out) != 4 || out[0].Name != "s_name" || out[1].Name != "n_name" || out[2].Name != "o" || out[3].Name != "od" {
 		t.Errorf("outer output = %v, want [s_name n_name o od]", out)
 	}
-	// The outer statement is never searched (seam lateral decline)…
-	if slice3HasSearchedTreeExcept(plan, lat.Right) {
-		t.Error("searched subtree outside the lateral body; the outer search must decline on lateral")
+	if !slice3HasSearchedTreeExcept(plan, lat.Right) {
+		t.Error("no searched subtree outside the lateral body")
 	}
-	// …so no outer build narrows (the needed set is unknown there)…
+	supplier := false
 	for _, b := range slice3BuildProjectsExcept(plan, lat.Right) {
-		t.Errorf("outer narrow build %v; lateral statements narrow nothing outside the body", slice3ProjectNames(b))
+		if names := slice3NameSet(b); names["s_name"] {
+			supplier = true
+			if !slice3SetEqual(names, "s_suppkey", "s_name", "s_nationkey") {
+				t.Errorf("the row of supplier has %v", slice3ProjectNames(b))
+			}
+		}
 	}
-	// …while the correlated body IS searched (order selection still runs)…
+	if !supplier {
+		t.Error("the row of supplier is not narrowed")
+	}
+	// The correlated body is searched…
 	if !slice3HasSearchedTree(lat.Right) {
 		t.Error("no searched subtree in the lateral body; the body search must still run")
 	}

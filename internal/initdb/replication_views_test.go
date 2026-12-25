@@ -56,7 +56,8 @@ func TestStatReplicationRendersRegisteredSenders(t *testing.T) {
 	}{
 		{0, "pid", "4242"},
 		{3, "application_name", "standby01"},
-		{4, "client_addr", "10.0.0.5:5432"},
+		{4, "client_addr", "10.0.0.5"},
+		{6, "client_port", "5432"},
 		{9, "state", "streaming"},
 		{10, "sent_lsn", "0/100"},
 		{11, "write_lsn", "0/F0"},

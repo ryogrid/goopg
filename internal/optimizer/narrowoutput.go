@@ -447,9 +447,8 @@ func collectJoinQualNames(p *Path) (map[string]bool, bool) {
 // above-root residual (the seam's residual-hits-pad fallback), upper consumers
 // (the out seed, which over-states on any doubt), late pushdown duplicates
 // (positional name validation, declining on a dropped column), and the
-// translateToLayout plan-time panic as the final tripwire. LATERAL leaves
-// never reach this walk: the seam declines lateral chains before any search
-// runs, and a lateral rangevar declines the needed set the narrowing requires.
+// translateToLayout plan-time panic as the final tripwire. What a
+// LATERAL leaf reads is in both sets (collectRangeVarColumnNames).
 // Correlated (outer-ref-reading) statements never reach it either: the seam
 // marks them corrAbove, declining parent-aware narrowing there, because the
 // unnest machinery reads body-local columns above the body tree (group keys,

@@ -30,7 +30,7 @@ var fdwModifyDiffers = differs(map[string][]string{
 	},
 	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 	"notices have no context, for local tables too": {
-		"\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull", "\\copy trg FROM STDIN | 21\tcopy | -1\tnull | 22\tx",
+		"\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull",
 	},
 })
 

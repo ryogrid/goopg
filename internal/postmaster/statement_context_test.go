@@ -134,7 +134,7 @@ func TestNoticesBothProtocols(t *testing.T) {
 		if d := time.Since(start); d > 900*time.Millisecond {
 			t.Errorf("the warning took %v", d)
 		}
-		if got, want := string(f.Payload), "SWARNING\x00VWARNING\x00C08006\x00Mw\x00Ddt\x00Hhn\x00\x00"; got != want {
+		if got, want := string(f.Payload), "SWARNING\x00VWARNING\x00C08006\x00Mw\x00Ddt\x00Hhn\x00WPL/pgSQL function inline_code_block line 2 at RAISE\x00\x00"; got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
 		break

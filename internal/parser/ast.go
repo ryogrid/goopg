@@ -2810,7 +2810,7 @@ type CompatNoopStmt struct {
 	TSDictOptions  []TSDictOption
 	// TSConfigParser carries a CREATE TEXT SEARCH CONFIGURATION statement's
 	// `( PARSER = parsername )` clause. goopg resolves only the one real
-	// built-in parser (catalog.BuiltinTSParserOID — "default"); CREATE TEXT
+	// built-in parser (catalog.DefaultTSParserOID — "default"); CREATE TEXT
 	// SEARCH PARSER is unimplemented (a C-function-loading feature with no
 	// analog here), so no user-defined parser can ever be named. Zero value
 	// when the statement is not a CREATE TEXT SEARCH CONFIGURATION. DU-002
@@ -3023,13 +3023,12 @@ type TSDictOption struct {
 //     dictionary's existing dictinitoption, per-key remove-then-maybe-add
 //     (catalog.InMemory.AlterTSDictOptions).
 //
-// OWNER TO stays an unimplemented compat no-op (pg_dump reads dictowner from
-// the catalog row set at CREATE time), matching the ALTER TEXT SEARCH
-// CONFIGURATION precedent.
+//   - "owner": OWNER TO newowner
 type AlterTSDictStmt struct {
 	pos       int
 	DictName  ObjectName
 	Action    string
+	NewOwner  string
 	NewName   string
 	NewSchema string
 	Options   []TSDictOption // for Action == "options"
@@ -3064,10 +3063,8 @@ func (s *AlterTSDictStmt) stmtNode() {}
 //     type) or REPLACE's single-OID substitution. Reuses the Dictionaries
 //     field, same shape as "addmapping".
 //
-// OWNER TO stays an unimplemented parsed-and-discarded compat no-op — it
-// needs no dedicated parse path since pg_dump always derives it from the
-// config's cfgowner catalog column (set at CREATE time), never from a
-// separate ALTER OWNER TO statement having been replayed.
+//   - "owner": OWNER TO newowner.
+//
 // DU-002 slice 446 (M0119-0004); rename/setschema/dropmapping added as a
 // slice 446 follow-up; replacedict added as a further follow-up; altermapping
 // added as a further follow-up still.
@@ -3078,6 +3075,7 @@ type AlterTSConfigStmt struct {
 	TokenTypes   []string
 	Dictionaries []ObjectName // for Action == "addmapping" | "altermapping"
 	IfExists     bool         // for Action == "dropmapping"
+	NewOwner     string       // for Action == "owner"
 	NewName      string       // for Action == "rename"
 	NewSchema    string       // for Action == "setschema"
 	OldDict      ObjectName   // for Action == "replacedict"

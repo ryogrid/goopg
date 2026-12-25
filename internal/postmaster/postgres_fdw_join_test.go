@@ -15,27 +15,17 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"a hashed subquery is planned before the columns of the outer query are known, and its scan starts later": {
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},
-	"another order of the conditions, the columns or the relations' numbers; subqueries under an outer join keep their parentheses": {
-		`SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT y.a, y.c FROM t2 y LEFT JOIN t3 z ON z.id = y.id) s ON x.id = s.a`,
+	"another order of the conditions, the columns or the relations' numbers": {
 		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM t2 r LEFT JOIN t3 s ON r.a = s.id WHERE r.id = x.id AND s.a = 1)`,
-	},
-	"all columns of a subquery are fetched": {
-		`\plan SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id`,
-		`SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id`,
 	},
 	"another order of a subquery's columns, or other numbers of the relations": {
 		`\plan SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id`,
 		`SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id`,
-		`SELECT s.w, x.id FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id AND s.a > 0 WHERE s.c IS NULL OR s.c < 'c1'`,
-	},
-	"a column of a subquery that only a condition above the outer join reads is fetched": {
-		`SELECT x.id FROM t1 x LEFT JOIN (SELECT id, w FROM t2) s ON x.id = s.id WHERE odd(s.w) OR s.w IS NULL`,
 	},
 	"another plan": {
 		`SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2`,
 		`SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5`,
 		`SELECT x.id, s FROM t1 x LEFT JOIN (SELECT y.a, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a WHERE x.id < 4`,
-		`SELECT r.id, s.id FROM (SELECT y.id FROM t2 y JOIN t3 z ON z.id = y.id WHERE y.a > 0) r FULL JOIN (SELECT y.id FROM t2 y LEFT JOIN t3 z ON z.id = y.a WHERE z.d IS NOT NULL) s ON r.id = s.id`,
 		`SELECT x.id, y.v FROM t1 x LEFT JOIN t2 z ON x.id = z.id LEFT JOIN (SELECT a, min(v) AS v FROM t1 GROUP BY a) y ON y.a = z.a WHERE x.b <> 'b2'`,
 	},
 	"the columns of a row are fetched, not the row": {
@@ -44,9 +34,15 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"the tableoid of a table that no outer join misses is a constant here, not a column of the remote query": {
 		`SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 	},
+	"the scans start or end in another order": {
+		`SELECT x.id, s.c FROM t1 x, LATERAL (SELECT c FROM t2 y WHERE y.id = x.id OFFSET 0) s WHERE x.a = 1`,
+		`SELECT x.id, s.n, z.d FROM t1 x LEFT JOIN LATERAL (SELECT count(*) AS n FROM t2 y WHERE y.a = x.id) s ON s.n > 0 JOIN t3 z ON z.id = x.id WHERE x.id < 9`,
+		`SELECT x.id, s.c FROM t1 x JOIN t3 z ON z.id = x.id, LATERAL (SELECT y.c FROM t2 y WHERE y.a = z.a ORDER BY y.id DESC LIMIT 1) s WHERE x.id < 9`,
+		`SELECT x.id, g.k, y.c FROM t1 x, LATERAL generate_series(1, x.a) g(k), t2 y WHERE y.id = g.k AND x.id < 9`,
+		`SELECT x.id, y.id FROM t1 x FULL JOIN (t2 y CROSS JOIN LATERAL (SELECT y.a + 1 AS k OFFSET 0) s) ON x.id = s.k WHERE x.id < 5 OR y.id < 5`,
+	},
 	"goopg checks the condition on the outer row above the subquery": {
 		`SELECT l.a FROM loc l WHERE l.a = 9 OR NOT EXISTS (SELECT 1 FROM t1 x LEFT JOIN t2 y ON x.id <> y.a AND y.w > (SELECT min(a) FROM loc) WHERE l.a + x.id < 0)`,
-		`SELECT l.a, s.n FROM loc l CROSS JOIN LATERAL (SELECT x.id AS n FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = l.a OFFSET 0) s`,
 	},
 	"an output that nobody reads is planned like the others": {
 		`SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id`,

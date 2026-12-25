@@ -1205,3 +1205,13 @@ func DecodeTimezone(s string) (int, error) {
 func AbbrevOffsetAt(abbr string, loc *time.Location, t int64) (int, bool) {
 	return abbrevOffsetAt(abbr, loc, t)
 }
+
+// AbbrevInZone is TimeZoneAbbrevIsKnown: the offset east of UTC of the abbreviation in
+// loc; fixed is false if it has had several.
+func AbbrevInZone(abbr string, loc *time.Location) (east int, fixed, ok bool) {
+	east, _, fixed, ok = abbrevInZone(abbr, loc)
+	return east, fixed, ok
+}
+
+// J2Date is j2date.
+func J2Date(jday int) (year, month, day int) { return j2date(int64(jday)) }

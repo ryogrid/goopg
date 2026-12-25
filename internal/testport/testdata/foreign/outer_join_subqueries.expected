@@ -1,0 +1,291 @@
+-- a subquery or view below an outer join is part of the join, which goes to the shards
+set client_min_messages=warning;
+SET
+create extension postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, fdw_startup_cost ''1000'')', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table s1a(k int, v int); create table s1b(k int, v int); insert into s1a select i, i%7 from generate_series(1,49) i; insert into s1b select i, i%7 from generate_series(50,99) i;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 49
+INSERT 0 50
+create table s2a(k int, w int); create table s2b(k int, w int); insert into s2a select i, i%5 from generate_series(1,49,2) i; insert into s2b select i, nullif(i%5,3) from generate_series(50,99,3) i;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 25
+INSERT 0 17
+create table a(k int, v int) partition by range (k); create table b(k int, w int) partition by range (k);
+CREATE TABLE
+CREATE TABLE
+create foreign table a1 partition of a for values from (0) to (50) server lb options (table_name 's1a');
+CREATE FOREIGN TABLE
+create foreign table a2 partition of a for values from (50) to (100) server lb options (table_name 's1b');
+CREATE FOREIGN TABLE
+create foreign table b1 partition of b for values from (0) to (50) server lb options (table_name 's2a');
+CREATE FOREIGN TABLE
+create foreign table b2 partition of b for values from (50) to (100) server lb options (table_name 's2b');
+CREATE FOREIGN TABLE
+analyze a; analyze b; analyze a1; analyze a2; analyze b1; analyze b2;
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+create view va as select k, v from a where v < 5; create view vb as select k, w from b where w > 1;
+CREATE VIEW
+CREATE VIEW
+set enable_partitionwise_join = on;
+SET
+explain (verbose, costs off) select a.k, a.v, x.w from a left join (select k, w from b) x on a.k = x.k;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r5.k, r5.v, r7.w FROM (public.s1a r5 LEFT JOIN public.s2a r7 ON (((r5.k = r7.k))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r6.k, r6.v, r8.w FROM (public.s1b r6 LEFT JOIN public.s2b r8 ON (((r6.k = r8.k))))
+(9 rows)
+
+explain (verbose, costs off) select a.k, a.v, x.w from a left join (select k, w from b where w > 1) x on a.k = x.k;
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r5.k, r5.v, r7.w FROM (public.s1a r5 LEFT JOIN public.s2a r7 ON (((r5.k = r7.k)) AND ((r7.w > 1))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r6.k, r6.v, r8.w FROM (public.s1b r6 LEFT JOIN public.s2b r8 ON (((r6.k = r8.k)) AND ((r8.w > 1))))
+(9 rows)
+
+explain (verbose, costs off) select a.k, a.v, vb.w from a left join vb on a.k = vb.k;
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r5.k, r5.v, r7.w FROM (public.s1a r5 LEFT JOIN public.s2a r7 ON (((r5.k = r7.k)) AND ((r7.w > 1))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r6.k, r6.v, r8.w FROM (public.s1b r6 LEFT JOIN public.s2b r8 ON (((r6.k = r8.k)) AND ((r8.w > 1))))
+(9 rows)
+
+explain (verbose, costs off) select va.k, va.v, b.w from va left join b on va.k = b.k;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r7.k, r7.v, r5.w FROM (public.s1a r7 LEFT JOIN public.s2a r5 ON (((r7.k = r5.k)))) WHERE ((r7.v < 5))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r8.k, r8.v, r6.w FROM (public.s1b r8 LEFT JOIN public.s2b r6 ON (((r8.k = r6.k)))) WHERE ((r8.v < 5))
+(9 rows)
+
+explain (verbose, costs off) select va.k, va.v, vb.w from va left join vb on va.k = vb.k;
+                                                                    QUERY PLAN                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r6.k, r6.v, r8.w FROM (public.s1a r6 LEFT JOIN public.s2a r8 ON (((r6.k = r8.k)) AND ((r8.w > 1)))) WHERE ((r6.v < 5))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r7.k, r7.v, r9.w FROM (public.s1b r7 LEFT JOIN public.s2b r9 ON (((r7.k = r9.k)) AND ((r9.w > 1)))) WHERE ((r7.v < 5))
+(9 rows)
+
+explain (verbose, costs off) select vb.k, vb.w, a.v from vb right join a on a.k = vb.k;
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: b_1.k, b_1.w, a_1.v
+         Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+         Remote SQL: SELECT r7.k, r7.w, r5.v FROM (public.s1a r5 LEFT JOIN public.s2a r7 ON (((r5.k = r7.k)) AND ((r7.w > 1))))
+   ->  Foreign Scan
+         Output: b_2.k, b_2.w, a_2.v
+         Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+         Remote SQL: SELECT r8.k, r8.w, r6.v FROM (public.s1b r6 LEFT JOIN public.s2b r8 ON (((r6.k = r8.k)) AND ((r8.w > 1))))
+(9 rows)
+
+explain (verbose, costs off) select va.k, va.v, vb.w from va full join (select k, w from b) vb on va.k = vb.k;
+                                                                         QUERY PLAN                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) FULL JOIN (public.b1 b_1)
+         Remote SQL: SELECT s6.c1, s6.c2, r8.w FROM ((SELECT k, v FROM public.s1a WHERE ((v < 5))) s6(c1, c2) FULL JOIN public.s2a r8 ON (((s6.c1 = r8.k))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) FULL JOIN (public.b2 b_2)
+         Remote SQL: SELECT s7.c1, s7.c2, r9.w FROM ((SELECT k, v FROM public.s1b WHERE ((v < 5))) s7(c1, c2) FULL JOIN public.s2b r9 ON (((s7.c1 = r9.k))))
+(9 rows)
+
+explain (verbose, costs off) select va.k, va.v, vb.w from va left join vb on va.k = vb.k where vb.w = 2;
+                                                                            QUERY PLAN                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.w
+         Relations: (public.a1 a_1) INNER JOIN (public.b1 b_1)
+         Remote SQL: SELECT r6.k, r6.v, r8.w FROM (public.s1a r6 INNER JOIN public.s2a r8 ON (((r6.k = r8.k)) AND ((r8.w > 1)) AND ((r8.w = 2)) AND ((r6.v < 5))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.w
+         Relations: (public.a2 a_2) INNER JOIN (public.b2 b_2)
+         Remote SQL: SELECT r7.k, r7.v, r9.w FROM (public.s1b r7 INNER JOIN public.s2b r9 ON (((r7.k = r9.k)) AND ((r9.w > 1)) AND ((r9.w = 2)) AND ((r7.v < 5))))
+(9 rows)
+
+explain (verbose, costs off) select va.v, count(vb.w) from va left join vb on va.k = vb.k group by va.v;
+                                                                                     QUERY PLAN                                                                                     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: a.v, count(b.w)
+   Group Key: a.v
+   ->  Merge Append
+         Sort Key: a.v
+         ->  Foreign Scan
+               Output: a_1.v, b_1.w
+               Relations: (public.a1 a_1) LEFT JOIN (public.b1 b_1)
+               Remote SQL: SELECT r7.v, r9.w FROM (public.s1a r7 LEFT JOIN public.s2a r9 ON (((r7.k = r9.k)) AND ((r9.w > 1)))) WHERE ((r7.v < 5)) ORDER BY r7.v ASC NULLS LAST
+         ->  Foreign Scan
+               Output: a_2.v, b_2.w
+               Relations: (public.a2 a_2) LEFT JOIN (public.b2 b_2)
+               Remote SQL: SELECT r8.v, r10.w FROM (public.s1b r8 LEFT JOIN public.s2b r10 ON (((r8.k = r10.k)) AND ((r10.w > 1)))) WHERE ((r8.v < 5)) ORDER BY r8.v ASC NULLS LAST
+(13 rows)
+
+explain (verbose, costs off) select a.k, x.w, y.v from a left join (select k, w from b) x on a.k = x.k left join va y on y.k = x.k;
+                                                                                      QUERY PLAN                                                                                       
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_2.k, b_1.w, a_4.v
+         Relations: ((public.a1 a_2) LEFT JOIN (public.b1 b_1)) LEFT JOIN (public.a1 a_4)
+         Remote SQL: SELECT r8.k, r10.w, r12.v FROM ((public.s1a r8 LEFT JOIN public.s2a r10 ON (((r8.k = r10.k)))) LEFT JOIN public.s1a r12 ON (((r12.k = r10.k)) AND ((r12.v < 5))))
+   ->  Foreign Scan
+         Output: a_3.k, b_2.w, a_5.v
+         Relations: ((public.a2 a_3) LEFT JOIN (public.b2 b_2)) LEFT JOIN (public.a2 a_5)
+         Remote SQL: SELECT r9.k, r11.w, r13.v FROM ((public.s1b r9 LEFT JOIN public.s2b r11 ON (((r9.k = r11.k)))) LEFT JOIN public.s1b r13 ON (((r13.k = r11.k)) AND ((r13.v < 5))))
+(9 rows)
+
+explain (verbose, costs off) select a.k, x.w from a left join (select b.k, b.w from b join a on a.k = b.k) x on a.k = x.k;
+                                                                          QUERY PLAN                                                                           
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_2.k, b_1.w
+         Relations: (public.a1 a_2) LEFT JOIN ((public.b1 b_1) INNER JOIN (public.a1 a_4))
+         Remote SQL: SELECT r7.k, r9.w FROM (public.s1a r7 LEFT JOIN (public.s2a r9 INNER JOIN public.s1a r11 ON (((r9.k = r11.k)))) ON (((r7.k = r9.k))))
+   ->  Foreign Scan
+         Output: a_3.k, b_2.w
+         Relations: (public.a2 a_3) LEFT JOIN ((public.b2 b_2) INNER JOIN (public.a2 a_5))
+         Remote SQL: SELECT r8.k, r10.w FROM (public.s1b r8 LEFT JOIN (public.s2b r10 INNER JOIN public.s1b r12 ON (((r10.k = r12.k)))) ON (((r8.k = r10.k))))
+(9 rows)
+
+select a.k, a.v, vb.w from a left join vb on a.k = vb.k order by 1 limit 12;
+ k  | v | w 
+----+---+---
+  1 | 1 |  
+  2 | 2 |  
+  3 | 3 | 3
+  4 | 4 |  
+  5 | 5 |  
+  6 | 6 |  
+  7 | 0 | 2
+  8 | 1 |  
+  9 | 2 | 4
+ 10 | 3 |  
+ 11 | 4 |  
+ 12 | 5 |  
+(12 rows)
+
+select count(*), sum(va.k), sum(vb.w) from va left join vb on va.k = vb.k;
+ count | sum  | sum 
+-------+------+-----
+    71 | 3522 |  43
+(1 row)
+
+select count(*), sum(va.k), sum(vb.w) from va full join (select k, w from b) vb on va.k = vb.k;
+ count | sum  | sum 
+-------+------+-----
+    82 | 3522 |  71
+(1 row)
+
+select count(*) from va left join vb on va.k = vb.k where vb.k is null;
+ count 
+-------
+    57
+(1 row)
+
+-- the conditions above reduce the outer joins of a body
+explain (verbose, costs off) select * from a left join (select b.k, c.v as x from b left join a c on b.k = c.k) s on a.k = s.x;
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Hash Right Join
+   Output: a.k, a.v, b.k, c.v
+   Hash Cond: (c.v = a.k)
+   ->  Append
+         ->  Foreign Scan
+               Output: b_1.k, c_1.v
+               Relations: (public.b1 b_1) INNER JOIN (public.a1 c_1)
+               Remote SQL: SELECT r9.k, r11.v FROM (public.s2a r9 INNER JOIN public.s1a r11 ON (((r9.k = r11.k))))
+         ->  Foreign Scan
+               Output: b_2.k, c_2.v
+               Relations: (public.b2 b_2) INNER JOIN (public.a2 c_2)
+               Remote SQL: SELECT r10.k, r12.v FROM (public.s2b r10 INNER JOIN public.s1b r12 ON (((r10.k = r12.k))))
+   ->  Hash
+         Output: a.k, a.v
+         ->  Append
+               ->  Foreign Scan on public.a1 a_1
+                     Output: a_1.k, a_1.v
+                     Remote SQL: SELECT k, v FROM public.s1a
+               ->  Foreign Scan on public.a2 a_2
+                     Output: a_2.k, a_2.v
+                     Remote SQL: SELECT k, v FROM public.s1b
+(21 rows)
+
+explain (verbose, costs off) select * from a left join (select b.k, c.v as x from b left join a c on b.k = c.k) s on a.k = s.k where s.x = 3;
+                                                                                          QUERY PLAN                                                                                           
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.k, c_1.v
+         Relations: ((public.a1 a_1) INNER JOIN (public.b1 b_1)) INNER JOIN (public.a1 c_1)
+         Remote SQL: SELECT r7.k, r7.v, r9.k, r11.v FROM ((public.s1a r7 INNER JOIN public.s2a r9 ON (((r7.k = r9.k)))) INNER JOIN public.s1a r11 ON (((r9.k = r11.k)) AND ((r11.v = 3))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.k, c_2.v
+         Relations: ((public.a2 a_2) INNER JOIN (public.b2 b_2)) INNER JOIN (public.a2 c_2)
+         Remote SQL: SELECT r8.k, r8.v, r10.k, r12.v FROM ((public.s1b r8 INNER JOIN public.s2b r10 ON (((r8.k = r10.k)))) INNER JOIN public.s1b r12 ON (((r10.k = r12.k)) AND ((r12.v = 3))))
+(9 rows)
+
+explain (verbose, costs off) select * from a left join (select b.k, c.v as x from b left join a c on b.k = c.k) s on a.k = s.k where s.x is not null;
+                                                                                              QUERY PLAN                                                                                               
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: a_1.k, a_1.v, b_1.k, c_1.v
+         Relations: ((public.a1 a_1) INNER JOIN (public.b1 b_1)) INNER JOIN (public.a1 c_1)
+         Remote SQL: SELECT r7.k, r7.v, r9.k, r11.v FROM ((public.s1a r7 INNER JOIN public.s2a r9 ON (((r7.k = r9.k)))) INNER JOIN public.s1a r11 ON (((r9.k = r11.k)) AND ((r11.v IS NOT NULL))))
+   ->  Foreign Scan
+         Output: a_2.k, a_2.v, b_2.k, c_2.v
+         Relations: ((public.a2 a_2) INNER JOIN (public.b2 b_2)) INNER JOIN (public.a2 c_2)
+         Remote SQL: SELECT r8.k, r8.v, r10.k, r12.v FROM ((public.s1b r8 INNER JOIN public.s2b r10 ON (((r8.k = r10.k)))) INNER JOIN public.s1b r12 ON (((r10.k = r12.k)) AND ((r12.v IS NOT NULL))))
+(9 rows)
+

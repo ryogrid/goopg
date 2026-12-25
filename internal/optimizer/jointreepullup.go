@@ -863,7 +863,7 @@ func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, c
 	if pull || len(sub.FromExprs) == 0 {
 		node, bodyCtx, err = planFromClause(sub, cat, ps, parent.rtScope)
 	} else {
-		node, bodyCtx, _, err = planFromClauseItems(sub, sub.FromExprs, nil, nil, cat, ps, parent.rtScope)
+		node, bodyCtx, _, err = planFromClauseItems(sub, sub.FromExprs, &fromPullups{}, cat, ps, parent.rtScope)
 	}
 	if err == nil && bodyCtx == nil {
 		err = errNotPulled

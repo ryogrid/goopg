@@ -8,9 +8,6 @@ import (
 
 // fdwPartitionwiseDiffers is like fdwScanDiffers.
 var fdwPartitionwiseDiffers = differs(map[string][]string{
-	"a subquery is not pulled up below an outer join, so that its partitions are not seen": {
-		`CREATE TEMP TABLE f AS SELECT count(*), sum(a.id) AS a, sum(b.id) AS b FROM (SELECT * FROM o WHERE cust < 3) a FULL JOIN (SELECT * FROM i WHERE qty < 3) b ON a.id = b.id`,
-	},
 	"tableoid is not asked of the server, so the join that can make it null stays here": {
 		`CREATE TEMP TABLE w AS SELECT o.tableoid::regclass AS o, i.tableoid::regclass AS i FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.cust = 4`,
 	},

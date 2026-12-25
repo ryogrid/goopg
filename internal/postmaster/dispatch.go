@@ -270,13 +270,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
 		}
-		ectx.SetSetting = func(name, value string, isLocal bool) error {
-			return sess.Set(name, value, isLocal)
-		}
+		ectx.SetSetting = sessionSetSetting(ectx, sess)
 		ectx.PushFunctionConfig = sessionPushFunctionConfig(sess)
 		ectx.PushSessionRole = func(role string) func() {
 			sess.PushRole(role)
@@ -455,6 +454,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// them after <waiting ...> instead of before the step header.
 	// M0100-0005 (eval-plan-qual / eval-plan-qual-trigger).
 	wireNotices(ectx, w)
+	ectx.QueryText = sql
 
 	// Wire pg_prepared_statements session rows into the executor context.
 	if prepStmts != nil {
@@ -3082,6 +3082,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 		ectx.PgTSConfigRows = func() [][]string {
 			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
+		ectx.PgTSConfigMapRows = func() [][]string {
+			return ptc.PGTSConfigMapRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+		}
 	}
 	// pg_publication must likewise reflect the connecting database's own
 	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
@@ -3222,6 +3225,7 @@ type pgTSDictRowLister interface {
 // M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
 type pgTSConfigRowLister interface {
 	PGTSConfigRowsForDBOid(dbOid uint32) [][]string
+	PGTSConfigMapRowsForDBOid(dbOid uint32) [][]string
 }
 
 // publicationRowsForDBOid builds the pg_publication VirtualRows for dbOid
@@ -3956,4 +3960,18 @@ func subOriginText(origin string) string {
 		return "any"
 	}
 	return origin
+}
+
+// sessionSetSetting sets a parameter of the session. A check that needs the catalog, which
+// the session does not know, comes first.
+func sessionSetSetting(ectx *executor.Context, sess *misc.SessionRegistry) func(name, value string, isLocal bool) error {
+	return func(name, value string, isLocal bool) error {
+		if strings.EqualFold(name, "default_text_search_config") {
+			var err error
+			if value, err = executor.CheckTextSearchConfig(ectx, value); err != nil {
+				return err
+			}
+		}
+		return sess.Set(name, value, isLocal)
+	}
 }

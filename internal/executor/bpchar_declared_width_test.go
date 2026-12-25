@@ -1,11 +1,14 @@
 package executor
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // bpcharWidthCase is driven through BOTH COPY renderers from one table, so the
@@ -419,8 +422,13 @@ func TestOctetBitLengthRespectBpcharDeclaredWidth(t *testing.T) {
 		`select bit_length(5)`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			if ee := byteaExprErr(t, ctx, sql); ee.Code != "42883" {
-				t.Errorf("%q: code = %q, want 42883", sql, ee.Code)
+			stmts, err := parser.Parse(sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pe *optimizer.PlanError
+			if _, err := optimizer.Plan(stmts[0], ctx.Catalog); !errors.As(err, &pe) || pe.Code != "42883" {
+				t.Errorf("%q: %v, want 42883", sql, err)
 			}
 		})
 	}

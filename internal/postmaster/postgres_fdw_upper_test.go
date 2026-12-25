@@ -29,7 +29,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 	},
 	"the scans start or end in another order": {
 		`SELECT count(x), count(y.*) FROM t1 x LEFT JOIN t2 y ON x.id = y.a`,
-		`SELECT l.a, s.id FROM loc l, LATERAL (SELECT id FROM t1 WHERE t1.a = l.a ORDER BY id LIMIT 1) s ORDER BY l.a`,
 		`SELECT count(*) FROM t1 x JOIN o1 y ON x.id = y.id`,
 	},
 })

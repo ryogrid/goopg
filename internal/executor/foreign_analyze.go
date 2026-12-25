@@ -212,7 +212,7 @@ func sampleRowsWanted(tbl *catalog.Table, target int) int {
 
 func analyzeInfo(ctx *Context, verbose bool, format string, args ...any) {
 	if verbose && ctx.SendNotice != nil {
-		ctx.SendNotice("INFO", "00000", fmt.Sprintf(format, args...), "", "", "")
+		ctx.SendNotice("INFO", "00000", fmt.Sprintf(format, args...), "", "", ctx.noticeContext(""))
 	}
 }
 

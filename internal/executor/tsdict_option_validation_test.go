@@ -24,7 +24,7 @@ func TestCreateTSDictOptionValidation(t *testing.T) {
 		{"simple/accept ok", `CREATE TEXT SEARCH DICTIONARY ts_val_simple2 (TEMPLATE = simple, ACCEPT = false)`, false, ""},
 		{"simple/bogus rejected", `CREATE TEXT SEARCH DICTIONARY ts_val_simple3 (TEMPLATE = simple, BOGUS = english)`, true, `unrecognized simple dictionary parameter: "bogus"`},
 		{"synonym/synonyms ok", `CREATE TEXT SEARCH DICTIONARY ts_val_syn1 (TEMPLATE = synonym, SYNONYMS = mysyns)`, false, ""},
-		{"synonym/casesensitive ok", `CREATE TEXT SEARCH DICTIONARY ts_val_syn2 (TEMPLATE = synonym, CASESENSITIVE = true)`, false, ""},
+		{"synonym/casesensitive ok", `CREATE TEXT SEARCH DICTIONARY ts_val_syn2 (TEMPLATE = synonym, SYNONYMS = mysyns, CASESENSITIVE = true)`, false, ""},
 		{"synonym/bogus rejected", `CREATE TEXT SEARCH DICTIONARY ts_val_syn3 (TEMPLATE = synonym, STOPWORDS = english)`, true, `unrecognized synonym parameter: "stopwords"`},
 		{"ispell/dictfile+afffile+stopwords ok", `CREATE TEXT SEARCH DICTIONARY ts_val_ispell1 (TEMPLATE = ispell, DICTFILE = en, AFFFILE = en, STOPWORDS = english)`, false, ""},
 		{"ispell/bogus rejected", `CREATE TEXT SEARCH DICTIONARY ts_val_ispell2 (TEMPLATE = ispell, ACCEPT = false)`, true, `unrecognized Ispell parameter: "accept"`},

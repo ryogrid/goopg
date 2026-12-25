@@ -2400,7 +2400,7 @@ qualified_name:
 				   whether or not a lookahead was taken. */
 				$$ = qname{parts: []string{$1}, pos: $<p>1}
 			}
-	| qualified_name '.' ColId
+	| qualified_name '.' attr_name
 			{
 				$$ = qname{parts: append($1.parts, $3), pos: $1.pos}
 			}
@@ -2608,6 +2608,11 @@ a_expr:
 	| a_expr AT LOCAL %prec AT
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{$1})
+			}
+	/* gram.y: row OVERLAPS row. A row is a c_expr here. */
+	| c_expr OVERLAPS c_expr
+			{
+				$$ = overlapsCall(yylex, $<p>2, $1, $3)
 			}
 	| a_expr Op a_expr
 			{

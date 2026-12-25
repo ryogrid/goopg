@@ -163,6 +163,10 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 
 	// ── settings: a copy, as RestoreGUCState gives a worker ──────────────
 	w.GetSetting = workerSettings(leader)
+	if leader.PlannerSettings != nil {
+		ps := leader.PlannerSettings()
+		w.PlannerSettings = func() optimizer.PlannerSettings { return ps }
+	}
 
 	// ── forbidden: connection callbacks stay nil ─────────────────────────
 	// NewContext() leaves every other func field nil, so this is also a no-op by

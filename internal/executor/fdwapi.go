@@ -24,6 +24,12 @@ type FdwExecRoutine interface {
 	ExplainForeignScan(scan *optimizer.ForeignScan, es *ForeignExplain) error
 }
 
+// ForeignScanContinuer is a state that can take over from the ended one of the
+// same scan what a rescan in PostgreSQL keeps.
+type ForeignScanContinuer interface {
+	Continue(ended ForeignScanState)
+}
+
 // ForeignScanState is a running foreign scan.
 type ForeignScanState interface {
 	// Next is IterateForeignScan: the next row, or EOF. The row has a value for
@@ -323,6 +329,10 @@ type foreignScanOp struct {
 	areq *AsyncRequest
 	// vanished is set for an inheritance child dropped before it was locked.
 	vanished bool
+	// ended is the last state in the statement endedIn. A subplan and the inner
+	// side of a LATERAL join end their scans before they run them again.
+	ended   ForeignScanState
+	endedIn *Context
 }
 
 func newForeignScanOp(p *optimizer.ForeignScan) *foreignScanOp {
@@ -382,6 +392,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		state, err := routine.BeginForeignScan(ctx, o.plan)
 		if err != nil {
 			return err
+		}
+		if s, ok := state.(ForeignScanContinuer); ok && o.ended != nil && o.endedIn == ctx {
+			s.Continue(o.ended)
 		}
 		o.state = state
 		if o.areq != nil {
@@ -500,7 +513,7 @@ func (o *foreignScanOp) end() error {
 		return nil
 	}
 	err := o.state.End()
-	o.state = nil
+	o.ended, o.endedIn, o.state = o.state, o.ctx, nil
 	if o.areq != nil {
 		o.areq.state = nil
 	}

@@ -109,6 +109,9 @@ func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Dat
 		}
 		return "", false
 	}
+	if typ.Name == "tsquery" && v.Kind == KindString && v.StringValue() == "" {
+		return nil // reading an empty query gives a NOTICE
+	}
 	out := optimizer.NewTypedConst(pos, name, OutputText(&iso, typ, v), false)
 	for _, c := range []*Context{ctx, {CmdID: storage.InvalidCommandId, Catalog: ctx.Catalog, PlanCatalog: cat, CurrentDatabaseOid: ctx.CurrentDatabaseOid}} {
 		again, err := evalExprSlot(out, nil, c)

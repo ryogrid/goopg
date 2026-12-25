@@ -22,6 +22,9 @@ port = os.environ.get("GEN_PORT", "5547")
 # pg_proc, pg_operator, pg_conversion, pg_type, pg_am, pg_collation,
 # pg_namespace, pg_language: catalogs whose bki rows goopg bootstraps.
 classes = "1255, 2617, 2607, 1247, 2601, 3456, 2615, 2612"
+# pg_ts_parser, pg_ts_template, pg_ts_dict, pg_ts_config: initdb makes most of their rows,
+# with the functions of the snowball template.
+text_search = "3601, 3764, 3600, 3602"
 tmp = tempfile.mkdtemp()
 data = os.path.join(tmp, "data")
 try:
@@ -38,7 +41,9 @@ try:
     local = q("select coalesce(json_agg(json_build_array(objoid::int8, classoid::int8, objsubid, description) "
               "order by objoid, classoid, objsubid), '[]') from pg_description "
               "where (objoid < 10000 and classoid in (%s)) "
-              "or (objoid < 16384 and classoid in ('pg_language'::regclass, 'pg_extension'::regclass, 'pg_collation'::regclass))" % classes)
+              "or (objoid < 16384 and classoid in (%s, 'pg_language'::regclass, 'pg_extension'::regclass, 'pg_collation'::regclass)) "
+              "or classoid = 'pg_proc'::regclass and objoid in (select unnest(array[tmplinit, tmpllexize]) from pg_ts_template where oid >= 10000)"
+              % (classes, text_search))
     shared = q("select coalesce(json_agg(json_build_array(objoid::int8, classoid::int8, description) "
                "order by objoid, classoid), '[]') from pg_shdescription")
 finally:

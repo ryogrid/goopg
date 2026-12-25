@@ -417,6 +417,15 @@ SELECT g, o.cust FROM generate_series(1, 3) g LEFT JOIN orders o ON o.oid = g OR
 RESET enable_hashjoin;
 RESET enable_mergejoin;
 
+-- LATERAL: one parameterised query per outer row, to the shard of its key
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM ref1 r, LATERAL (SELECT count(*) n, max(amount) m FROM orders o WHERE o.oid = r.id) s WHERE r.id < 4 ORDER BY 1;
+SELECT r.id, s.* FROM ref1 r, LATERAL (SELECT count(*) n, max(amount) m FROM orders o WHERE o.oid = r.id) s WHERE r.id < 4 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT g.region, s.* FROM regions g LEFT JOIN LATERAL (SELECT oid, amount FROM orders o WHERE o.region = g.region ORDER BY amount DESC, oid LIMIT 2) s ON true ORDER BY 1, 3 DESC, 2;
+SELECT g.region, s.* FROM regions g LEFT JOIN LATERAL (SELECT oid, amount FROM orders o WHERE o.region = g.region ORDER BY amount DESC, oid LIMIT 2) s ON true ORDER BY 1, 3 DESC, 2;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM ref1 r, LATERAL (SELECT i.line, sum(i.qty * o.cust) FROM orders o JOIN items i ON i.oid = o.oid WHERE o.oid = r.id GROUP BY i.line ORDER BY 2 DESC LIMIT 1) s WHERE r.id < 6 ORDER BY 1;
+SELECT r.id, s.* FROM ref1 r, LATERAL (SELECT i.line, sum(i.qty * o.cust) FROM orders o JOIN items i ON i.oid = o.oid WHERE o.oid = r.id GROUP BY i.line ORDER BY 2 DESC LIMIT 1) s WHERE r.id < 6 ORDER BY 1;
+SELECT r.id, (SELECT max(o.oid) FROM orders o WHERE o.cust = r.id) FROM ref1 r ORDER BY 1;
+
 -- UPDATE and DELETE
 EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
 ALTER SERVER s1 OPTIONS (SET async_capable 'false');

@@ -84,6 +84,9 @@ type joinRelBuilder interface {
 // M0128-P1.2: LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1095-1102).
 func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
+	if s.lateralBetween(rel1.Relids, rel2.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -147,6 +150,9 @@ func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
 // LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1195-1202).
 func (s *searchCtx) hasJoinRestriction(rel *RelOptInfo) bool {
+	if s.hasLateralPartner(rel.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -702,7 +708,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	// An error here means the pair is illegal; the search continues with
 	// other pairs (03 §4.2).
 	sjinfo, reversed, err := s.joinIsLegal(rel1, rel2)
-	if err != nil {
+	if err != nil || s.needsLateral(rel1.Relids|rel2.Relids) {
 		s.trace.decline(s.tracePhase, rel1.Relids, rel2.Relids, "illegal")
 		return nil, nil
 	}

@@ -579,7 +579,8 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	if unrestricted && !isList {
 		return
 	}
-	backward := !qk[0].SortAsc
+	// Without partition pathkeys every order fits the forward one.
+	backward := !qk[0].SortAsc && slices.ContainsFunc(ps.keyPos, func(k int) bool { return !pinned[ps.parent.Columns[k].Name] })
 	ordered, presorted := make([]*Path, len(childRels)), 0
 	limit := -1.0
 	if s.nrels == 1 && s.tupleFraction >= 1 {
@@ -701,7 +702,7 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 			continue
 		}
 		cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
-		if ok && cr.Name != "" && isConstExpr(val) {
+		if ok && cr.Name != "" && isLevelConstant(val) && !castColumn(bin.Left, bin.Right) {
 			out[cr.Name] = true
 		}
 	}
