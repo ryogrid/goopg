@@ -346,7 +346,10 @@ func TestPort_PostgresFdwRandomChanges(t *testing.T) {
 			}
 		}
 		if slices.ContainsFunc(out[len(out)-1], func(a changeAnswer) bool {
-			return a.code == "gone" || a.code == "XX000" || strings.HasPrefix(a.message, "moving row to another partition")
+			// ExecInitModifyTable of 18.3 takes the SQL of another partition if the
+			// executor has pruned one before it: relation "w.t2" does not exist.
+			return a.code == "gone" || a.code == "XX000" || strings.HasPrefix(a.message, "moving row to another partition") ||
+				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`)
 		}) {
 			return nil
 		}
