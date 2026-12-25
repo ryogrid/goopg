@@ -115,30 +115,61 @@ func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
 	return false
 }
 
-// concatOperands replaces such operands: anytextcat and textanycat are
+// concatOp is what the types of the operands of a `||` decide.
+type concatOp struct {
+	mode                    concatMode
+	left, right             catalog.Type
+	leftKnown, rightKnown   bool
+	leftAsText, rightAsText bool // in a concatText, the other one is a character string
+}
+
+func newConcatOp(x *optimizer.BinaryOp) *concatOp {
+	op := &concatOp{mode: concatModeOf(x.Left, x.Right)}
+	op.left, op.leftKnown = optimizer.ExprResultType(x.Left)
+	op.right, op.rightKnown = optimizer.ExprResultType(x.Right)
+	if op.leftKnown && op.rightKnown {
+		ls, rs := isCharacterStringType(op.left), isCharacterStringType(op.right)
+		op.leftAsText, op.rightAsText = rs && !ls, ls && !rs
+	}
+	return op
+}
+
+// concatOpOf is newConcatOp, found once and not for each row.
+func (ctx *Context) concatOpOf(x *optimizer.BinaryOp) *concatOp {
+	if ctx == nil {
+		return newConcatOp(x)
+	}
+	op := ctx.concatOps[x]
+	if op == nil {
+		op = newConcatOp(x)
+		if len(ctx.concatOps) >= 256 {
+			return op // expressions made anew at each evaluation
+		}
+		if ctx.concatOps == nil {
+			ctx.concatOps = make(map[*optimizer.BinaryOp]*concatOp)
+		}
+		ctx.concatOps[x] = op
+	}
+	return op
+}
+
+// operands replaces such operands: anytextcat and textanycat are
 // `$1::text || $2`, and an array holds the text of its elements.
-func concatOperands(ctx *Context, x *optimizer.BinaryOp, mode concatMode, left, right Datum) (Datum, Datum) {
-	switch mode {
+func (op *concatOp) operands(ctx *Context, x *optimizer.BinaryOp, left, right Datum) (Datum, Datum) {
+	switch op.mode {
 	case concatText:
-		lt, lok := optimizer.ExprResultType(x.Left)
-		rt, rok := optimizer.ExprResultType(x.Right)
-		if !lok || !rok {
-			break
+		if op.leftAsText && !left.IsNull() && left.Kind != KindBytes {
+			left = NewStringDatum(castText(ctx, op.left, left))
 		}
-		ls, rs := isCharacterStringType(lt), isCharacterStringType(rt)
-		if rs && !ls && !left.IsNull() && left.Kind != KindBytes {
-			left = NewStringDatum(castText(ctx, lt, left))
-		}
-		if ls && !rs && !right.IsNull() && right.Kind != KindBytes {
-			right = NewStringDatum(castText(ctx, rt, right))
+		if op.rightAsText && !right.IsNull() && right.Kind != KindBytes {
+			right = NewStringDatum(castText(ctx, op.right, right))
 		}
 	case concatArrayAppend:
 		right = concatElement(ctx, x.Left, x.Right, right)
 	case concatArrayPrepend:
 		left = concatElement(ctx, x.Right, x.Left, left)
 	case concatGuess:
-		text := func(e optimizer.Expr, d Datum) Datum {
-			t, ok := optimizer.ExprResultType(e)
+		text := func(t catalog.Type, ok bool, d Datum) Datum {
 			if !ok || t.IsArray || d.IsNull() || d.Kind == KindBytes {
 				return d
 			}
@@ -148,7 +179,7 @@ func concatOperands(ctx *Context, x *optimizer.BinaryOp, mode concatMode, left, 
 			return d
 		}
 		if left.Kind == KindString || right.Kind == KindString {
-			return text(x.Left, left), text(x.Right, right)
+			return text(op.left, op.leftKnown, left), text(op.right, op.rightKnown, right)
 		}
 	}
 	return left, right
@@ -165,7 +196,7 @@ func concatOfUserType(x *optimizer.BinaryOp) bool {
 	return false
 }
 
-// concatOperandNodes is concatOperands for compiled operands of a concatText.
+// concatOperandNodes is concatOp.operands for compiled operands of a concatText.
 func (s *exprTreeSlab) concatOperandNodes(ctx *Context, x *optimizer.BinaryOp, left, right int32) (int32, int32) {
 	if concatModeOf(x.Left, x.Right) != concatText {
 		return left, right

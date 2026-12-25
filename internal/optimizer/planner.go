@@ -10769,7 +10769,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 				return WindowFunc{}, err
 			}
 			if name == "string_agg" {
-				resolved = paddedAsText(resolved)
+				resolved = unpadded(resolved)
 			}
 			args = append(args, resolved)
 		}
@@ -13554,6 +13554,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "string_agg":
 		// string_agg(expr, delimiter) returns the same type as its first arg
 		// (text for text input, bytea for bytea input). M0097-0115.
+		argExpr, argExpr2 = unpadded(argExpr), unpadded(argExpr2)
 		outType = typeWithoutTypmod(exprType(argExpr))
 		if outType.Name == "" || outType.Name == "unknown" {
 			outType = catalog.Type{Name: "text"}

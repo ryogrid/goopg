@@ -539,24 +539,9 @@ func castArguments(cat catalog.Catalog, c *parsefunc.Catalog, pos int, name pars
 	return out, nil
 }
 
-// paddedAsText is the implicit cast of char(n) to text, which removes the padding.
-func paddedAsText(e Expr) Expr {
-	if t := exprType(e); isBlankPaddedType(t) {
-		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "text", SourceType: t.Name}
-	}
-	return e
-}
-
 // castAggregateArgs is castBuiltinCall for the arguments of an aggregate or a window
 // function; nil arguments follow the others.
 func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, args ...*Expr) error {
-	if name.Name == "string_agg" {
-		for _, a := range args {
-			if *a != nil {
-				*a = paddedAsText(*a)
-			}
-		}
-	}
 	var in []Expr
 	for _, a := range args {
 		if *a != nil {

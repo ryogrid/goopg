@@ -240,21 +240,39 @@ func decodeSpillRowKey(data []byte) (spillRowKey, int, error) {
 // appendRowPayload encodes one Row (column count + datums) onto buf.
 func appendRowPayload(buf []byte, row Row) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(row)))
-	for _, d := range row {
-		buf = encodeDatum(d, buf)
+	for i := 0; i < len(row); {
+		n := i
+		for n < len(row) && row[n].Kind == KindNull {
+			n++
+		}
+		if n > i {
+			// A joined row has a cell for each column of its tables, and most are not read.
+			buf = binary.AppendUvarint(append(buf, spillNulls), uint64(n-i))
+			i = n
+			continue
+		}
+		buf = encodeDatum(row[i], buf)
+		i++
 	}
 	return buf
 }
 
+// These follow the kinds of Datum as the first byte of a value.
+const (
+	spillNulls        = 0xff // and their number
+	spillSmallNumeric = 0xfe // the mantissa in 8 bytes, the scale in 2
+)
+
 // writeFrame emits w.buf prefixed by its little-endian 4-byte length.
 func (w *spillWriter) writeFrame() error {
 	binary.LittleEndian.PutUint32(w.lenBuf[:], uint32(len(w.buf)))
-	if w.hasReg {
+	waits := w.hasReg && w.bw.Available() < len(w.lenBuf)+len(w.buf)
+	if waits {
 		w.reg.WaitEventStart(w.procNum, activity.WaitTypeIO, activity.WaitBuffileWrite)
 	}
 	_, err1 := w.bw.Write(w.lenBuf[:])
 	_, err2 := w.bw.Write(w.buf)
-	if w.hasReg {
+	if waits {
 		w.reg.WaitEventEnd(w.procNum)
 	}
 	if err1 != nil {
@@ -367,11 +385,12 @@ func (r *spillReader) ReadRowHashedInto(dst Row) (uint32, Row, error) {
 // The returned slice is only valid until the next readFrame call.
 func (r *spillReader) readFrame() ([]byte, error) {
 	var lenBuf [4]byte
-	if r.hasReg {
+	waits := r.hasReg && r.br.Buffered() < len(lenBuf)
+	if waits {
 		r.reg.WaitEventStart(r.procNum, activity.WaitTypeIO, activity.WaitBuffileRead)
 	}
 	_, errLen := io.ReadFull(r.br, lenBuf[:])
-	if r.hasReg {
+	if waits {
 		r.reg.WaitEventEnd(r.procNum)
 	}
 	if errLen != nil {
@@ -386,11 +405,12 @@ func (r *spillReader) readFrame() ([]byte, error) {
 		r.dataBuf = r.dataBuf[:dataLen]
 	}
 	data := r.dataBuf
-	if r.hasReg {
+	waits = r.hasReg && r.br.Buffered() < len(data)
+	if waits {
 		r.reg.WaitEventStart(r.procNum, activity.WaitTypeIO, activity.WaitBuffileRead)
 	}
 	_, errData := io.ReadFull(r.br, data)
-	if r.hasReg {
+	if waits {
 		r.reg.WaitEventEnd(r.procNum)
 	}
 	if errData != nil {
@@ -418,6 +438,16 @@ func decodeRowPayload(data []byte, dst Row) (Row, error) {
 	}
 	pos := n
 	for i := uint64(0); i < nCols; i++ {
+		if pos < len(data) && data[pos] == spillNulls {
+			nulls, n2 := binary.Uvarint(data[pos+1:])
+			if n2 <= 0 || nulls == 0 || nulls > nCols-i {
+				return nil, fmt.Errorf("spillReader: invalid number of nulls at col %d", i)
+			}
+			clear(row[i : i+nulls])
+			pos += 1 + n2
+			i += nulls - 1
+			continue
+		}
 		d, n2, err := decodeDatum(data[pos:])
 		if err != nil {
 			return nil, fmt.Errorf("spillReader: decode col %d: %w", i, err)
@@ -459,6 +489,10 @@ func (r *spillReader) closeKeepFile() error { return r.f.Close() }
 
 // encodeDatum serialises one Datum into buf, returning the extended slice.
 func encodeDatum(d Datum, buf []byte) []byte {
+	if d.Kind == KindNumeric && d.Flags == 0 {
+		buf = binary.LittleEndian.AppendUint64(append(buf, spillSmallNumeric), uint64(d.Int))
+		return binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
+	}
 	// Kind byte.
 	buf = append(buf, byte(d.Kind))
 	switch d.Kind {
@@ -562,6 +596,12 @@ func decodeDatum(data []byte) (Datum, int, error) {
 	kind := DatumKind(data[0])
 	pos := 1
 	switch kind {
+	case spillSmallNumeric:
+		if len(data) < 11 {
+			return Datum{}, 0, fmt.Errorf("truncated numeric at %d", pos)
+		}
+		return Datum{Kind: KindNumeric, Int: int64(binary.LittleEndian.Uint64(data[1:])),
+			Scale: int16(binary.LittleEndian.Uint16(data[9:]))}, 11, nil
 	case KindNull:
 		return NullDatum, pos, nil
 	case KindBool:

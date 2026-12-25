@@ -59,7 +59,7 @@ type setOp struct {
 
 	// M0141-S2b-4c: ordered merge (plan.MergeKeys). Each side's front row
 	// and its evaluated keys, and whether the side is exhausted.
-	mergeCur  [2]Row
+	mergeCur [2]Row
 	// mergeTID is each front row's input-slot tid: the emitted row carries
 	// it, as a Merge Append's child tuple keeps its t_self, so a `ctid`
 	// read above the merge is the row's own (M0148-0001c3a10: the
@@ -76,6 +76,13 @@ type setOp struct {
 	// mergeKeySlot presents a transferred row and its input slot's tid to
 	// the merge-key evaluation (M0146-0052); scratch, reused per row.
 	mergeKeySlot MaterializedSlot
+	// mergeBorrow is how nextMerge may hold the front rows. By default they are
+	// copies. Otherwise they are the children's own, which stay until the child is asked
+	// again: the side of the row that was returned (mergeDue) advances in the next call,
+	// as in ExecMergeAppend.
+	mergeBorrow mergeBorrow
+	mergeDue    int // -1 for none
+	mergeOut    MaterializedSlot
 	ctx          *Context
 
 	// sorted is the SETOP_SORTED form of INTERSECT / EXCEPT (M0146-0005q):
@@ -89,6 +96,16 @@ type setOp struct {
 	// the type of the arm, or else of the result. M0146.
 	lForms, rForms keyForms
 }
+
+type mergeBorrow uint8
+
+const (
+	mergeCopies       mergeBorrow = iota
+	mergeBorrowsRows              // the consumer keeps no row, but values
+	mergeBorrowsCells             // it keeps neither
+)
+
+func (o *setOp) mergesAll() bool { return o.streaming && len(o.plan.MergeKeys) > 0 }
 
 func newSetOp(p *optimizer.SetOp, left, right Operator) *setOp {
 	return &setOp{
@@ -108,7 +125,7 @@ func (o *setOp) Open(ctx *Context) error {
 	// recursive member of WITH RECURSIVE that is opened every iteration).
 	o.rows = nil
 	o.idx = 0
-	o.mergeInit, o.mergeErr = false, nil
+	o.mergeInit, o.mergeErr, o.mergeDue = false, nil, -1
 	if o.plan.Prune != nil && o.pruning != nil {
 		o.pruning.start(ctx)
 	}
@@ -159,7 +176,7 @@ func (o *setOp) Close() error {
 }
 
 func (o *setOp) Next() (TupleSlot, error) {
-	if o.streaming && len(o.plan.MergeKeys) > 0 {
+	if o.mergesAll() {
 		return o.nextMerge()
 	}
 	if o.streaming {
@@ -200,6 +217,13 @@ func (o *setOp) nextMerge() (TupleSlot, error) {
 			}
 		}
 	}
+	if o.mergeDue >= 0 {
+		side := o.mergeDue
+		o.mergeDue = -1
+		if err := o.mergeAdvance(side); err != nil {
+			return nil, err
+		}
+	}
 	pick := -1
 	switch {
 	case o.mergeLive[0] && o.mergeLive[1]:
@@ -218,6 +242,15 @@ func (o *setOp) nextMerge() (TupleSlot, error) {
 		return nil, EOF
 	}
 	row, tid := o.mergeCur[pick], o.mergeTID[pick]
+	if o.mergeBorrow != mergeCopies {
+		o.mergeDue = pick
+		if o.mergeOut.schema == nil {
+			o.mergeOut.schema = o.plan.Output()
+		}
+		o.mergeOut.row = row
+		tid.stamp(&o.mergeOut)
+		return &o.mergeOut, nil
+	}
 	if err := o.mergeAdvance(pick); err != nil {
 		return nil, err
 	}
@@ -228,7 +261,7 @@ func (o *setOp) nextMerge() (TupleSlot, error) {
 
 // mergeAdvance pulls side's next row, copying it out of the child's reused
 // slot (it must survive until it is emitted, possibly several Next calls
-// later) and evaluating its merge keys once.
+// later) unless mergeBorrow allows to keep it, and evaluating its merge keys once.
 func (o *setOp) mergeAdvance(side int) error {
 	in := o.left
 	if side == 1 {
@@ -245,13 +278,15 @@ func (o *setOp) mergeAdvance(side int) error {
 	}
 	// A row of a merge below is a copy that nobody else keeps.
 	var row Row
-	if below, ok := in.(*setOp); ok && below.streaming && len(below.plan.MergeKeys) > 0 {
+	if below, ok := in.(*setOp); ok && below.mergesAll() || o.mergeBorrow != mergeCopies {
 		row = slotRow(slot)
 	} else {
 		row = transferRowForQueue(slot)
 	}
-	// The keys are evaluated on the transferred (owned) row — they are
-	// retained across the input's next Next — presented with the input
+	if o.mergeBorrow == mergeBorrowsRows && rowHasArena(row) {
+		row = transferRowForQueue(slot)
+	}
+	// The keys are evaluated on the row that is kept, and live as long — presented with the input
 	// slot's carried tid, so a `ctid` key does not read NULL (M0146-0052).
 	keyView := &o.mergeKeySlot
 	keyView.row = row
@@ -340,7 +375,7 @@ func closeDrained(op Operator) error {
 	if rescansItself(op) {
 		return nil
 	}
-	if s, ok := belowFilters(op).(*setOp); ok && s.streaming && len(s.plan.MergeKeys) == 0 {
+	if s, ok := belowFilters(op).(*setOp); ok && s.streaming && !s.mergesAll() {
 		return nil
 	}
 	return op.Close()
