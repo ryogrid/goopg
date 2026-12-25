@@ -664,6 +664,8 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		return e, ok
 	case *Aggregate:
 		switch g := len(x.GroupExprs); {
+		case i < g && x.Mode == AggModeFinal && x.PartialSource != nil:
+			return EntryOf(x.Child, i) // GroupExprs are over the input of the partial one
 		case i < g:
 			return exprEntry(x.GroupExprs[i], x.Child, projector(x.Child))
 		case i < x.GroupingMaskColOffset()+len(x.GroupingMasks):
@@ -1352,7 +1354,7 @@ func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []Outp
 	}
 	var input []OutputEntry
 	if x.Mode == AggModeFinal && x.PartialSource != nil {
-		input = w.all(x.PartialSource)
+		input = w.all(x.Child)
 	} else {
 		// make_group_input_target: first the keys, in the order of the select
 		// list, then what the rest is computed from.
