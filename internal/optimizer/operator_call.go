@@ -637,7 +637,7 @@ func operatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r Expr) E
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
 		return e
 	}
-	if e, ok := rangeOpCall(cat, pos, code, l, r); ok {
+	if e, ok := rangeOperatorCall(cat, pos, code, l, r); ok {
 		return e
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}

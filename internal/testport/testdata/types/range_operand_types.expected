@@ -1,0 +1,133 @@
+-- Operators of ranges take a range and its subtype, nothing is converted.
+create domain d1 as int; create type rd as range(subtype=d1);
+CREATE DOMAIN
+CREATE TYPE
+select int4range(1,3) @> 2::d1;
+ERROR:  operator does not exist: int4range @> d1
+LINE 1: select int4range(1,3) @> 2::d1;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select rd '[1,3)' @> 2::d1;
+ ?column? 
+----------
+ t
+(1 row)
+
+select rd '[1,3)' @> 2;
+ERROR:  operator does not exist: rd @> integer
+LINE 1: select rd '[1,3)' @> 2;
+                          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1,3) @> 2::int2;
+ERROR:  operator does not exist: int4range @> smallint
+LINE 1: select int4range(1,3) @> 2::int2;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select numrange(1,3) @> 2;
+ERROR:  operator does not exist: numrange @> integer
+LINE 1: select numrange(1,3) @> 2;
+                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select numrange(1,3) @> 2.0;
+ ?column? 
+----------
+ t
+(1 row)
+
+select int4range(1,3) @> '2';
+ERROR:  malformed range literal: "2"
+LINE 1: select int4range(1,3) @> '2';
+                                 ^
+DETAIL:  Missing left parenthesis or bracket.
+select int4range(1,3) @> null;
+ ?column? 
+----------
+ 
+(1 row)
+
+select int4range(1,3) && int8range(1,3);
+ERROR:  operator does not exist: int4range && int8range
+LINE 1: select int4range(1,3) && int8range(1,3);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1,3) @> int8range(1,3);
+ERROR:  operator does not exist: int4range @> int8range
+LINE 1: select int4range(1,3) @> int8range(1,3);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1,3) + int8range(1,3);
+ERROR:  operator does not exist: int4range + int8range
+LINE 1: select int4range(1,3) + int8range(1,3);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1,3) = int8range(1,3);
+ERROR:  operator does not exist: int4range = int8range
+LINE 1: select int4range(1,3) = int8range(1,3);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1,3) < int8range(1,3);
+ERROR:  operator does not exist: int4range < int8range
+LINE 1: select int4range(1,3) < int8range(1,3);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 2::int8 <@ int4range(1,3);
+ERROR:  operator does not exist: bigint <@ int4range
+LINE 1: select 2::int8 <@ int4range(1,3);
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select daterange('2020-01-01','2020-02-01') @> '2020-01-03'::timestamp;
+ERROR:  operator does not exist: daterange @> timestamp without time zone
+LINE 1: select daterange('2020-01-01','2020-02-01') @> '2020-01-03':...
+                                                    ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select tsrange('2020-01-01','2020-02-01') @> '2020-01-03'::date;
+ERROR:  operator does not exist: tsrange @> date
+LINE 1: select tsrange('2020-01-01','2020-02-01') @> '2020-01-03'::d...
+                                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select daterange('2020-01-01','2020-02-01') @> current_date;
+ ?column? 
+----------
+ f
+(1 row)
+
+create table rr(a int, b int8, r int4range, n numrange);
+CREATE TABLE
+select * from rr where r @> b;
+ERROR:  operator does not exist: int4range @> bigint
+LINE 1: select * from rr where r @> b;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from rr where n @> a;
+ERROR:  operator does not exist: numrange @> integer
+LINE 1: select * from rr where n @> a;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from rr where r @> a or r @> 5 or n @> 1.5;
+ a | b | r | n 
+---+---+---+---
+(0 rows)
+
+prepare p1 as select int4range(1,3) @> $1;
+PREPARE
+execute p1(2);
+ERROR:  parameter $1 of type integer cannot be coerced to the expected type int4range
+LINE 1: execute p1(2);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+prepare p2(int8) as select int4range(1,3) @> $1;
+ERROR:  operator does not exist: int4range @> bigint
+LINE 1: prepare p2(int8) as select int4range(1,3) @> $1;
+                                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '{1,2}'::int[] @> int4range(1,2);
+ERROR:  operator does not exist: integer[] @> int4range
+LINE 1: select '{1,2}'::int[] @> int4range(1,2);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select textr from (values (1)) v(textr) where int4range(1,3) @> textr;
+ textr 
+-------
+     1
+(1 row)
+

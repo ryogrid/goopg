@@ -34,7 +34,49 @@ func rangeAndSubtype(cat catalog.Catalog, name string) (rng, subtype string) {
 // function (rangetypes.c), by static type as oper() does. An untyped literal
 // beside a range takes the range's type, which is how PG resolves
 // `r && '[1,5)'`.
-func rangeOpCall(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
+func rangeOpCall(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) (Expr, bool, error) {
+	if err := checkRangeOperator(cat, pos, op, l, r); err != nil {
+		return nil, false, err
+	}
+	e, ok := rangeOperatorCall(cat, pos, op, l, r)
+	return e, ok, nil
+}
+
+// checkRangeOperator refuses operands of different types: the functions of ranges are
+// polymorphic, and so nothing is converted.
+func checkRangeOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) error {
+	if cat == nil {
+		return nil
+	}
+	for _, e := range []*Expr{&l, &r} { // what overBaseType did
+		if c, ok := (*e).(*CastExpr); ok && !c.Explicit && c.SourceType != "" {
+			if _, ok := cat.LookupDomain(c.SourceType); ok {
+				*e = c.Operand
+			}
+		}
+	}
+	for i, e := range []Expr{l, r} {
+		rng, subtype := rangeAndSubtype(cat, exprType(e).Name)
+		if rng == "" || exprType(e).IsArray {
+			continue
+		}
+		other := []Expr{r, l}[i]
+		if d, ok := cat.LookupDomain(subtype); ok {
+			// A column of a subquery has lost the domain that it is of.
+			if c, ok := other.(*ColumnRef); ok && c.DomainTypeOID == 0 && c.Type.Name == d.Base.Name {
+				return nil
+			}
+		}
+		_, err := ResolveOperator(cat, pos, parser.OperatorName{Name: op.String()}, []Expr{l, r})
+		if pe, ok := err.(*PlanError); ok && pe.Code == "0A000" {
+			return nil // a type of goopg's that says nothing
+		}
+		return err
+	}
+	return nil
+}
+
+func rangeOperatorCall(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
 	lt, rt := RangeOperandType(cat, l), RangeOperandType(cat, r)
 	if lt == "" && rt == "" {
 		return nil, false

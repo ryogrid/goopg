@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"strconv"
 	"strings"
 
@@ -434,6 +435,9 @@ func (l *lexerState) next() lexResult {
 		return l.pushedR
 	}
 	cur := l.raw()
+	if l.columnTypeRef(cur) {
+		cur.term = termIDENT
+	}
 
 	// Typed-literal normalization: IDENT(type-name) + SCONST → TYPEDLIT
 	// (synthetic terminal; type rides in str). Mirrors legacy TypedStringLit.
@@ -520,6 +524,19 @@ func (l *lexerState) checkFollowsWith() bool {
 	p := l.toks[l.i-2]
 	return (p.Kind == TokenKeyword || p.Kind == TokenIdent) &&
 		strings.EqualFold(p.Value, "with")
+}
+
+// columnTypeRef reports a table of `table.column%TYPE` named by an unreserved keyword,
+// which the grammar would take for an attribute of the function.
+func (l *lexerState) columnTypeRef(cur lexResult) bool {
+	if cur.term <= 0 || cur.term == termIDENT || l.i >= len(l.toks) || l.toks[l.i].Value != "." || sqlkeywords.IsReservedForQuoting(cur.str) {
+		return false
+	}
+	i := l.i
+	for i+1 < len(l.toks) && l.toks[i].Kind == TokenSymbol && l.toks[i].Value == "." {
+		i += 2
+	}
+	return i+1 < len(l.toks) && l.toks[i].Value == "%" && l.toks[i].Kind != TokenStringLit && strings.EqualFold(l.toks[i+1].Value, "type")
 }
 
 // castLitTypes are type names that make a typed literal beyond knownTypeNames.
