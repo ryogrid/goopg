@@ -1026,7 +1026,8 @@ func (s *Server) shuttingDown() bool {
 //   - a fast stop: the statement's cancellation becomes die()'s FATAL 57P01
 //     "terminating connection due to administrator command" —
 //     ProcessInterrupts checks ProcDiePending before QueryCancelPending, so
-//     the client never sees "canceling statement due to user request".
+//     the client never sees "canceling statement due to user request";
+//   - pg_terminate_backend: the same.
 //
 // It returns errShutdownSent when it wrote the message (the caller closes
 // the connection without writing anything else), nil otherwise.
@@ -1037,6 +1038,9 @@ func (s *Server) shutdownEndsStatement(w *libpq.FrameWriter, code errcodes.Code)
 	}
 	if code == errcodes.QueryCanceled && s.shuttingDown() {
 		s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+		return errShutdownSent
+	}
+	if code == errcodes.QueryCanceled && w.Terminated != nil && w.Terminated() {
 		return errShutdownSent
 	}
 	return nil
@@ -2337,7 +2341,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// are unlinked, instead of being drained by the rollback. Deferred after
 	// the rollback, so it runs first. M0149-0031d.
 	defer connTx.cursorsDrop("", true)
-	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
+	prepStmts := newPreparedStatements(extended.statements) // per-connection prepared statements (M0096-0006)
+	extended.prepared = prepStmts
 	var copyIn *copyInState
 	// reportTermination tells the client why a read was cut short, when a
 	// shutdown or pg_terminate_backend did it.
@@ -2351,6 +2356,13 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		} else {
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
+	}
+	w.Terminated = func() bool {
+		if ctx.Err() == nil {
+			return false
+		}
+		s.writeTerminationFatal(w, logger, entry, dbName)
+		return true
 	}
 	ready := true
 	for {
