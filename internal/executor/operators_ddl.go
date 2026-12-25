@@ -8779,6 +8779,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 		flagInval = true
 		droppedOIDs = append(droppedOIDs, dropOID)
+		if err := dropIndexStatistics(o.ctx, idx, dropOID); err != nil {
+			return err
+		}
 		if err := dropRelationStorage(o.ctx, rel, false); err != nil {
 			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 				ee.Pos = s.Pos()

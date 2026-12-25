@@ -2233,13 +2233,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_db_role_setting reload: %w", err)
 	}
 
-	// M0112: restore per-column planner statistics from pg_statistic.
-	// Non-fatal: if absent or malformed, the planner uses defaults until
-	// the next ANALYZE run.
-	if err := loadStatisticsFromHeap(mgr, cat, clog); err != nil {
-		slog.Warn("loadStatisticsFromHeap failed", "err", err)
-	}
-
 	// M0113 / B5 Slice A: recover user indexes from the pg_index heap (2610) +
 	// pg_class (relkind='i'), the PG18-canonical path — reconstructs the full
 	// in-memory index (indkey/unique/primary/indrelid/opclass/collation/
@@ -2251,6 +2244,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// already registered.
 	if err := loadUserIndexesFromHeap(mgr, cat, clog); err != nil {
 		slog.Warn("loadUserIndexesFromHeap failed", "err", err)
+	}
+
+	// M0112: restore per-column planner statistics from pg_statistic.
+	// Non-fatal: if absent or malformed, the planner uses defaults until
+	// the next ANALYZE run. After the indexes, whose expressions have
+	// statistics too.
+	if err := loadStatisticsFromHeap(mgr, cat, clog); err != nil {
+		slog.Warn("loadStatisticsFromHeap failed", "err", err)
 	}
 
 	// Sequence / SERIAL restart persistence: re-register sequences from
@@ -5618,6 +5619,13 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	for relid, rows := range byRelid {
 		tbl, ok := cat.LookupTableByOID(relid, nsDBOid)
 		if !ok {
+			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
+				columns := make(map[int]catalog.ColumnStats, len(rows))
+				for _, sr := range rows {
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(sr)
+				}
+				executor.RestoreIndexKeyRelation(cat, idx, columns)
+			}
 			continue
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].StaAttNum < rows[j].StaAttNum })
@@ -5630,39 +5638,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			// PG's sign convention: a negative stadistinct is a fraction of the
-			// relation's rows, a positive one a count. The fraction stays a
-			// fraction (ledger pq-P6); the conversion is shared with
-			// pg_restore_attribute_stats.
-			distinctVal, distinctFrac := catalog.ColumnStatsDistinct(float64(sr.StaDistinct))
-			cs := catalog.ColumnStats{
-				NDistinct:     distinctVal,
-				NDistinctFrac: distinctFrac,
-				NullFrac:      float64(sr.StaNullFrac),
-				AvgWidth:      float64(sr.StaWidth),
-				// Restored from stakind3/stanumbers3. Without it every index
-				// scan on a restarted server was priced at `max_IO_cost` —
-				// `cost_index` interpolates its two I/O bounds by correlation
-				// squared, so zero means "assume every heap page is a random
-				// seek". ANALYZE has always computed this; it simply had no
-				// persisted slot.
-				Correlation: float64(sr.Correlation),
-			}
-			// MCV
-			if len(sr.MCVFreqs) > 0 && len(sr.MCVValues) > 0 {
-				n := len(sr.MCVFreqs)
-				if len(sr.MCVValues) < n {
-					n = len(sr.MCVValues)
-				}
-				cs.MCV = make([]catalog.MCVEntry, n)
-				for i := 0; i < n; i++ {
-					cs.MCV[i] = catalog.MCVEntry{Value: sr.MCVValues[i], Frequency: float64(sr.MCVFreqs[i])}
-				}
-			}
-			// Histogram
-			if len(sr.HistBounds) > 0 {
-				cs.Histogram = append([]string(nil), sr.HistBounds...)
-			}
+			cs := columnStatsOf(sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5703,6 +5679,44 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		cat.SetTableStats(tbl, stats)
 	}
 	return nil
+}
+
+// columnStatsOf is a row of pg_statistic as the planner's statistics.
+func columnStatsOf(sr catalog.PGStatisticRow) catalog.ColumnStats {
+	// PG's sign convention: a negative stadistinct is a fraction of the
+	// relation's rows, a positive one a count. The fraction stays a
+	// fraction (ledger pq-P6); the conversion is shared with
+	// pg_restore_attribute_stats.
+	distinctVal, distinctFrac := catalog.ColumnStatsDistinct(float64(sr.StaDistinct))
+	cs := catalog.ColumnStats{
+		NDistinct:     distinctVal,
+		NDistinctFrac: distinctFrac,
+		NullFrac:      float64(sr.StaNullFrac),
+		AvgWidth:      float64(sr.StaWidth),
+		// Restored from stakind3/stanumbers3. Without it every index
+		// scan on a restarted server was priced at `max_IO_cost` —
+		// `cost_index` interpolates its two I/O bounds by correlation
+		// squared, so zero means "assume every heap page is a random
+		// seek". ANALYZE has always computed this; it simply had no
+		// persisted slot.
+		Correlation: float64(sr.Correlation),
+	}
+	// MCV
+	if len(sr.MCVFreqs) > 0 && len(sr.MCVValues) > 0 {
+		n := len(sr.MCVFreqs)
+		if len(sr.MCVValues) < n {
+			n = len(sr.MCVValues)
+		}
+		cs.MCV = make([]catalog.MCVEntry, n)
+		for i := 0; i < n; i++ {
+			cs.MCV[i] = catalog.MCVEntry{Value: sr.MCVValues[i], Frequency: float64(sr.MCVFreqs[i])}
+		}
+	}
+	// Histogram
+	if len(sr.HistBounds) > 0 {
+		cs.Histogram = append([]string(nil), sr.HistBounds...)
+	}
+	return cs
 }
 
 // pgStatWalState is the WAL kind of the cumulative statistics: the counters
