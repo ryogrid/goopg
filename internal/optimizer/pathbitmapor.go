@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // flattenExprOr flattens a planner Expr's top-level OR tree into its arms, as
@@ -355,11 +356,11 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 	if !isStr || !isArrayLiteralString(sc.Value) {
 		return list, true
 	}
-	body := strings.TrimSpace(sc.Value[1 : len(sc.Value)-1])
-	if strings.ContainsAny(body, "{}\"\\") {
+	v, perr := array.Parse(sc.Value, ',')
+	if perr != nil {
 		return nil, false
 	}
-	if body == "" {
+	if len(v.Elems) == 0 {
 		// An empty array matches nothing. The primary-array producers keep
 		// it a Filter (a zero-element probe has no shape here); a column
 		// qual or the selectivity estimator takes it as is.
@@ -371,21 +372,18 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 		intCol = !typ.IsArray
 	}
 	var out []Expr
-	for _, tok := range strings.Split(body, ",") {
-		tok = strings.TrimSpace(tok)
+	for _, e := range v.Elems {
 		switch {
-		case strings.EqualFold(tok, "NULL"):
+		case e.Null:
 			out = append(out, &NullConst{pos: sc.pos})
-		case tok == "":
-			return nil, false
 		case intCol:
-			v, err := strconv.ParseInt(tok, 10, 64)
+			v, err := strconv.ParseInt(strings.TrimSpace(e.Text), 10, 64)
 			if err != nil {
 				return nil, false
 			}
 			out = append(out, &IntegerConst{pos: sc.pos, Value: v})
 		default:
-			out = append(out, &StringConst{pos: sc.pos, Value: tok})
+			out = append(out, &StringConst{pos: sc.pos, Value: e.Text})
 		}
 	}
 	return out, true
@@ -493,7 +491,7 @@ func castIsColumnArrayType(target string, typ catalog.Type) bool {
 	}
 	elem := strings.TrimSpace(strings.TrimSuffix(t, "[]"))
 	canon := map[string]string{"int": "int4", "integer": "int4", "int4": "int4", "smallint": "int2", "int2": "int2",
-		"bigint": "int8", "int8": "int8", "text": "text"}
+		"bigint": "int8", "int8": "int8", "text": "text", "varchar": "text", "character varying": "text"}
 	ce, ok1 := canon[elem]
 	cc, ok2 := canon[typ.Name]
 	return ok1 && ok2 && ce == cc

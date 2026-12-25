@@ -16,14 +16,10 @@ const fdwModifyFile = "testdata/postgres_fdw_modify.txt"
 
 // fdwModifyDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwModifyDiffers = differs(map[string][]string{
-	"a view's table has another number, and the join condition is sent although constants imply it": {
-		`UPDATE v SET vb = t2.b || 'x' FROM t2 WHERE v.va = t2.a AND t2.a = 300 RETURNING t2.a, v.va, vb, t2.b`,
-		`DELETE FROM v USING t2 WHERE v.va = t2.a AND t2.a = 301 RETURNING v.*, t2.b`,
-	},
 	"the columns of a row are fetched, not the row": {
 		`UPDATE other.t2 SET c = o.c + localf(1) FROM public.t2 o WHERE t2.a = 300 AND o.a = t2.a RETURNING t2.c`,
 	},
-	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
+	"refused before the scan starts": {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 })
 
 // TestPostgresFdwModify runs testdata/postgres_fdw_modify.sql; see

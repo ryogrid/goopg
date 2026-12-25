@@ -812,11 +812,15 @@ func (v numericVar) varlena() []byte {
 		binary.LittleEndian.PutUint16(out[4:], v.special)
 		return out
 	}
-	n := len(v.digits)
+	out := v.appendBody(make([]byte, 4, 8+2*len(v.digits)))
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(out))<<2)
+	return out
+}
+
+// appendBody appends the NumericData of a finite value, without a length header.
+func (v numericVar) appendBody(out []byte) []byte {
 	short := v.dscale <= numericShortDscaleMax &&
 		v.weight <= numericShortWeightMax && v.weight >= numericShortWeightMin
-
-	var body []byte
 	if short {
 		h := uint16(numericShort)
 		if v.negative {
@@ -827,29 +831,19 @@ func (v numericVar) varlena() []byte {
 			h |= numericShortWeightSignMask
 		}
 		h |= uint16(v.weight) & numericShortWeightMask
-		body = make([]byte, 2+2*n)
-		binary.LittleEndian.PutUint16(body[0:], h)
-		for i, d := range v.digits {
-			binary.LittleEndian.PutUint16(body[2+2*i:], uint16(d))
-		}
+		out = binary.LittleEndian.AppendUint16(out, h)
 	} else {
 		signDscale := uint16(numericPos)
 		if v.negative {
 			signDscale = numericNeg
 		}
 		signDscale |= uint16(v.dscale) & numericDscaleMask
-		body = make([]byte, 4+2*n)
-		binary.LittleEndian.PutUint16(body[0:], signDscale)
-		binary.LittleEndian.PutUint16(body[2:], uint16(int16(v.weight)))
-		for i, d := range v.digits {
-			binary.LittleEndian.PutUint16(body[4+2*i:], uint16(d))
-		}
+		out = binary.LittleEndian.AppendUint16(out, signDscale)
+		out = binary.LittleEndian.AppendUint16(out, uint16(int16(v.weight)))
 	}
-
-	total := 4 + len(body)
-	out := make([]byte, total)
-	binary.LittleEndian.PutUint32(out[0:4], uint32(total)<<2)
-	copy(out[4:], body)
+	for _, d := range v.digits {
+		out = binary.LittleEndian.AppendUint16(out, uint16(d))
+	}
 	return out
 }
 

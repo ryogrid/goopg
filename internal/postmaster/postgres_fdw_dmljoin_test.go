@@ -17,18 +17,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
 		`DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
 	},
-	"a view's table has another number, and columns of the table that the view does not have are returned, of local tables too": {
-		`\plan UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w`,
-		`UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w`,
-		`\plan DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v1`,
-		`DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v1`,
-	},
-	"a view's table has another number": {
-		`\plan UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4`,
-		`UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4`,
-		`\plan UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id`,
-		`UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id`,
-	},
 	"tableoid and ctid of the target are those of the row; the original returns 0 and an invalid ctid from a join": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,

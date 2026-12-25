@@ -102,7 +102,7 @@
 +                     Output: ref_3.c3
 +                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
 +(17 rows)
-#### 1557 epq,output
+#### 1557 epq,decided,output
 #   EXPLAIN (verbose, costs off)
 #   UPDATE ft2 SET c3 = 'bar'
 #     FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)

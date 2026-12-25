@@ -29,6 +29,7 @@ func wireSequences(ectx *executor.Context, connTx *connTxState) (save func()) {
 	ectx.LastSeqSet = connTx.SeqLastSet
 	ectx.LastSeqName = connTx.SeqLastName
 	ectx.Cursor, ectx.CursorRows = connTx.cursorPosition, connTx.cursorRows
+	ectx.CursorUses = connTx.cursorUses
 	return func() {
 		connTx.SeqCurrVals = ectx.CurrSeqVals
 		connTx.SeqLastVal = ectx.LastSeqVal

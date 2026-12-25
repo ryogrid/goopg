@@ -86,7 +86,7 @@ func TestSimpleQuery(t *testing.T) {
 		t.Errorf("result %+v", r)
 	}
 	if string(r.Value(0, 1)) != "x" || r.Value(1, 0) != nil || r.Value(1, 1) == nil || len(r.Value(1, 1)) != 0 || len(r.Row(1)) != 2 {
-		t.Errorf("cells %q: NULL is nil, the empty string is not", r.cells)
+		t.Errorf("cells %q: NULL is nil, the empty string is not", r.rows)
 	}
 	if r := get(t, c); r.Status != CommandOK || r.RowsAffected() != 7 {
 		t.Errorf("second result %+v", r)
