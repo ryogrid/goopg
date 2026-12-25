@@ -1,0 +1,477 @@
+-- min and max of a column are the first row of an ordered scan.
+set client_min_messages = warning;
+SET
+create table a (id int primary key, v int, w text, n numeric not null); insert into a select i, nullif(i % 100, 7), i, i from generate_series(1, 3000) i; create index on a(v desc); create index on a(w, v); create index on a(n) where n > 10; create index on a((id % 7));
+CREATE TABLE
+INSERT 0 3000
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+create table p(a int, b int); create table p1() inherits (p); create table p2() inherits (p); insert into p select i, i from generate_series(1, 2000) i; insert into p1 select i+5000, i from generate_series(1, 2000) i; insert into p2 select -i, i from generate_series(1, 2000) i;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+create index on p(a); create index on p1(a desc); create index on p2(a);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+create table pt(a int, b int) partition by range(a); create table pt1 partition of pt for values from (0) to (1000); create table pt2 partition of pt for values from (1000) to (3000); insert into pt select i, i from generate_series(1, 2000) i; create index on pt(a);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2000
+CREATE INDEX
+create table un(a int primary key, b int); create table e(a int primary key);
+CREATE TABLE
+CREATE TABLE
+vacuum analyze a, p, p1, p2, pt, e;
+VACUUM
+explain (verbose, costs off) select max(id), min(id) from a;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+   InitPlan 2
+     ->  Limit
+           Output: a_1.id
+           ->  Index Only Scan using a_pkey on public.a a_1
+                 Output: a_1.id
+(12 rows)
+
+explain (verbose, costs off) select max(v), min(v), max(w) from a;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1, (InitPlan 3).col1
+   InitPlan 1
+     ->  Limit
+           Output: a.v
+           ->  Index Only Scan using a_v_idx on public.a
+                 Output: a.v
+                 Index Cond: (a.v IS NOT NULL)
+   InitPlan 2
+     ->  Limit
+           Output: a_1.v
+           ->  Index Only Scan Backward using a_v_idx on public.a a_1
+                 Output: a_1.v
+                 Index Cond: (a_1.v IS NOT NULL)
+   InitPlan 3
+     ->  Limit
+           Output: a_2.w
+           ->  Index Only Scan Backward using a_w_v_idx on public.a a_2
+                 Output: a_2.w
+                 Index Cond: (a_2.w IS NOT NULL)
+(20 rows)
+
+select max(v), min(v), max(w) from a;
+ max | min | max 
+-----+-----+-----
+  99 |   0 | 999
+(1 row)
+
+explain (verbose, costs off) select max(v) from a where w = '5';
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1
+   InitPlan 1
+     ->  Limit
+           Output: a.v
+           ->  Index Only Scan Backward using a_w_v_idx on public.a
+                 Output: a.v
+                 Index Cond: ((a.w = '5'::text) AND (a.v IS NOT NULL))
+(8 rows)
+
+explain (verbose, costs off) select min(n) from a;
+         QUERY PLAN          
+-----------------------------
+ Aggregate
+   Output: min(n)
+   ->  Seq Scan on public.a
+         Output: id, v, w, n
+(4 rows)
+
+explain (verbose, costs off) select min(id + 1) from a;
+         QUERY PLAN          
+-----------------------------
+ Aggregate
+   Output: min((id + 1))
+   ->  Seq Scan on public.a
+         Output: id, v, w, n
+(4 rows)
+
+explain (verbose, costs off) select max(id) as m from a order by 1;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: ((InitPlan 1).col1)
+   Sort Key: ((InitPlan 1).col1)
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+   ->  Result
+         Output: (InitPlan 1).col1
+(10 rows)
+
+explain (verbose, costs off) select distinct max(id) as m from a order by m desc;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Unique
+   Output: ((InitPlan 1).col1)
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+   ->  Sort
+         Output: ((InitPlan 1).col1)
+         Sort Key: ((InitPlan 1).col1) DESC
+         ->  Result
+               Output: (InitPlan 1).col1
+(12 rows)
+
+explain (verbose, costs off) select max(id), 5, 'x' from a;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, 5, 'x'::text
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+(7 rows)
+
+explain (verbose, costs off) select max(id), generate_series(1, 2) g from a order by g desc;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: ((InitPlan 1).col1), (generate_series(1, 2))
+   Sort Key: (generate_series(1, 2)) DESC
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+   ->  ProjectSet
+         Output: ((InitPlan 1).col1), generate_series(1, 2)
+         ->  Result
+               Output: (InitPlan 1).col1
+(12 rows)
+
+explain (verbose, costs off) select max(a), min(a) from p;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1
+   InitPlan 1
+     ->  Limit
+           Output: p.a
+           ->  Merge Append
+                 Sort Key: p.a DESC
+                 ->  Index Only Scan Backward using p_a_idx on public.p p_1
+                       Output: p_1.a
+                       Index Cond: (p_1.a IS NOT NULL)
+                 ->  Index Only Scan using p1_a_idx on public.p1 p_2
+                       Output: p_2.a
+                       Index Cond: (p_2.a IS NOT NULL)
+                 ->  Index Only Scan Backward using p2_a_idx on public.p2 p_3
+                       Output: p_3.a
+                       Index Cond: (p_3.a IS NOT NULL)
+   InitPlan 2
+     ->  Limit
+           Output: p_4.a
+           ->  Merge Append
+                 Sort Key: p_4.a
+                 ->  Index Only Scan using p_a_idx on public.p p_5
+                       Output: p_5.a
+                       Index Cond: (p_5.a IS NOT NULL)
+                 ->  Index Only Scan Backward using p1_a_idx on public.p1 p_6
+                       Output: p_6.a
+                       Index Cond: (p_6.a IS NOT NULL)
+                 ->  Index Only Scan using p2_a_idx on public.p2 p_7
+                       Output: p_7.a
+                       Index Cond: (p_7.a IS NOT NULL)
+(30 rows)
+
+select max(a), min(a) from p;
+ max  |  min  
+------+-------
+ 7000 | -2000
+(1 row)
+
+explain (verbose, costs off) select max(a), min(a) from p where a < 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1
+   InitPlan 1
+     ->  Limit
+           Output: p.a
+           ->  Merge Append
+                 Sort Key: p.a DESC
+                 ->  Index Only Scan Backward using p_a_idx on public.p p_1
+                       Output: p_1.a
+                       Index Cond: ((p_1.a IS NOT NULL) AND (p_1.a < 5))
+                 ->  Index Only Scan using p1_a_idx on public.p1 p_2
+                       Output: p_2.a
+                       Index Cond: ((p_2.a IS NOT NULL) AND (p_2.a < 5))
+                 ->  Index Only Scan Backward using p2_a_idx on public.p2 p_3
+                       Output: p_3.a
+                       Index Cond: ((p_3.a IS NOT NULL) AND (p_3.a < 5))
+   InitPlan 2
+     ->  Limit
+           Output: p_4.a
+           ->  Merge Append
+                 Sort Key: p_4.a
+                 ->  Index Only Scan using p_a_idx on public.p p_5
+                       Output: p_5.a
+                       Index Cond: ((p_5.a IS NOT NULL) AND (p_5.a < 5))
+                 ->  Index Only Scan Backward using p1_a_idx on public.p1 p_6
+                       Output: p_6.a
+                       Index Cond: ((p_6.a IS NOT NULL) AND (p_6.a < 5))
+                 ->  Index Only Scan using p2_a_idx on public.p2 p_7
+                       Output: p_7.a
+                       Index Cond: ((p_7.a IS NOT NULL) AND (p_7.a < 5))
+(30 rows)
+
+select max(a), min(a) from p where a < 5;
+ max |  min  
+-----+-------
+   4 | -2000
+(1 row)
+
+explain (verbose, costs off) select max(a), min(a) from only p;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1
+   InitPlan 1
+     ->  Limit
+           Output: p.a
+           ->  Index Only Scan Backward using p_a_idx on public.p
+                 Output: p.a
+                 Index Cond: (p.a IS NOT NULL)
+   InitPlan 2
+     ->  Limit
+           Output: p_1.a
+           ->  Index Only Scan using p_a_idx on public.p p_1
+                 Output: p_1.a
+                 Index Cond: (p_1.a IS NOT NULL)
+(14 rows)
+
+explain (verbose, costs off) select max(a), min(a) from pt;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1, (InitPlan 2).col1
+   InitPlan 1
+     ->  Limit
+           Output: pt.a
+           ->  Append
+                 ->  Index Only Scan Backward using pt2_a_idx on public.pt2 pt_2
+                       Output: pt_2.a
+                       Index Cond: (pt_2.a IS NOT NULL)
+                 ->  Index Only Scan Backward using pt1_a_idx on public.pt1 pt_1
+                       Output: pt_1.a
+                       Index Cond: (pt_1.a IS NOT NULL)
+   InitPlan 2
+     ->  Limit
+           Output: pt_3.a
+           ->  Append
+                 ->  Index Only Scan using pt1_a_idx on public.pt1 pt_4
+                       Output: pt_4.a
+                       Index Cond: (pt_4.a IS NOT NULL)
+                 ->  Index Only Scan using pt2_a_idx on public.pt2 pt_5
+                       Output: pt_5.a
+                       Index Cond: (pt_5.a IS NOT NULL)
+(22 rows)
+
+explain (verbose, costs off) select max(a) from pt where a < 500;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1
+   InitPlan 1
+     ->  Limit
+           Output: pt.a
+           ->  Index Only Scan Backward using pt1_a_idx on public.pt1 pt
+                 Output: pt.a
+                 Index Cond: ((pt.a IS NOT NULL) AND (pt.a < 500))
+(8 rows)
+
+explain (verbose, costs off) select max(a) from un;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1
+   InitPlan 1
+     ->  Limit
+           Output: un.a
+           ->  Index Only Scan Backward using un_pkey on public.un
+                 Output: un.a
+(7 rows)
+
+explain (verbose, costs off) select max(a) from e;
+         QUERY PLAN         
+----------------------------
+ Aggregate
+   Output: max(a)
+   ->  Seq Scan on public.e
+         Output: a
+(4 rows)
+
+select max(a) from e;
+ max 
+-----
+    
+(1 row)
+
+explain (verbose, costs off) select * from p where a = (select max(id) from a);
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Append
+   InitPlan 2
+     ->  Result
+           Output: (InitPlan 1).col1
+           InitPlan 1
+             ->  Limit
+                   Output: a.id
+                   ->  Index Only Scan Backward using a_pkey on public.a
+                         Output: a.id
+   ->  Index Scan using p_a_idx on public.p p_1
+         Output: p_1.a, p_1.b
+         Index Cond: (p_1.a = (InitPlan 2).col1)
+   ->  Index Scan using p1_a_idx on public.p1 p_2
+         Output: p_2.a, p_2.b
+         Index Cond: (p_2.a = (InitPlan 2).col1)
+   ->  Index Scan using p2_a_idx on public.p2 p_3
+         Output: p_3.a, p_3.b
+         Index Cond: (p_3.a = (InitPlan 2).col1)
+(18 rows)
+
+explain (verbose, costs off) update a set v = (select max(a) from p1 where p1.b < a.id) where id = 5;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Update on public.a
+   ->  Index Scan using a_pkey on public.a
+         Output: (SubPlan 2), a.ctid
+         Index Cond: (a.id = 5)
+         SubPlan 2
+           ->  Result
+                 Output: (InitPlan 1).col1
+                 InitPlan 1
+                   ->  Limit
+                         Output: p1.a
+                         ->  Index Scan using p1_a_idx on public.p1
+                               Output: p1.a
+                               Index Cond: (p1.a IS NOT NULL)
+                               Filter: (p1.b < a.id)
+(14 rows)
+
+prepare q(int) as select max(id) from a where id < $1; explain (verbose, costs off) execute q(50); execute q(50);
+PREPARE
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Result
+   Output: (InitPlan 1).col1
+   InitPlan 1
+     ->  Limit
+           Output: a.id
+           ->  Index Only Scan Backward using a_pkey on public.a
+                 Output: a.id
+                 Index Cond: (a.id < 50)
+(8 rows)
+
+ max 
+-----
+  49
+(1 row)
+
+explain (verbose, costs off) select v, (select max(b.a) from p1 b where b.a < a.v) from a where id < 5;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using a_pkey on public.a
+   Output: a.v, (SubPlan 2)
+   Index Cond: (a.id < 5)
+   SubPlan 2
+     ->  Result
+           Output: (InitPlan 1).col1
+           InitPlan 1
+             ->  Limit
+                   Output: b.a
+                   ->  Index Only Scan using p1_a_idx on public.p1 b
+                         Output: b.a
+                         Index Cond: ((b.a IS NOT NULL) AND (b.a < a.v))
+(12 rows)
+
+select v, (select max(b.id) from a b where b.id < a.v) from a where id < 9 order by id;
+ v | max 
+---+-----
+ 1 |    
+ 2 |   1
+ 3 |   2
+ 4 |   3
+ 5 |   4
+ 6 |   5
+   |    
+ 8 |   7
+(8 rows)
+
+select v, (select min(b.v) from a b where b.v > a.v) from a where id between 95 and 105 order by id;
+ v  | min 
+----+-----
+ 95 |  96
+ 96 |  97
+ 97 |  98
+ 98 |  99
+ 99 |    
+  0 |   1
+  1 |   2
+  2 |   3
+  3 |   4
+  4 |   5
+  5 |   6
+(11 rows)
+
+select max(v), min(v) from a where v is null;
+ max | min 
+-----+-----
+     |    
+(1 row)
+
+select max(id % 7), min(id % 7), min(id + 1) from a;
+ max | min | min 
+-----+-----+-----
+   6 |   0 |   2
+(1 row)
+
+select max(v) from a where id = 7;
+ max 
+-----
+    
+(1 row)
+
+select max(100), min(5) from un;
+ max | min 
+-----+-----
+     |    
+(1 row)
+
+select max(a) from only p where a > 1990;
+ max  
+------
+ 2000
+(1 row)
+
