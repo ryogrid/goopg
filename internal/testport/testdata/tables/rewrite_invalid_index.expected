@@ -1,0 +1,116 @@
+-- a rewrite that keeps the rows does not check them for duplicates again: a
+-- unique index that a failed concurrent build left invalid stays so
+CREATE TABLE r (a int, b text, c int);
+CREATE TABLE
+CREATE INDEX r_a ON r (a);
+CREATE INDEX
+INSERT INTO r VALUES (2, 'x'), (1, 'x'), (3, 'y'), (4, 'z');
+INSERT 0 4
+CREATE UNIQUE INDEX CONCURRENTLY r_b ON r (b);
+ERROR:  could not create unique index "r_b"
+DETAIL:  Key (b)=(x) is duplicated.
+CREATE UNIQUE INDEX CONCURRENTLY r_n ON r (c) NULLS NOT DISTINCT;
+ERROR:  could not create unique index "r_n"
+DETAIL:  Key (c)=(null) is duplicated.
+VACUUM FULL r;
+VACUUM
+CLUSTER r USING r_a;
+CLUSTER
+SELECT indexrelid::regclass, indisvalid, indisready FROM pg_index WHERE indrelid = 'r'::regclass ORDER BY 1;
+ indexrelid | indisvalid | indisready 
+------------+------------+------------
+ r_a        | t          | t
+ r_b        | f          | f
+ r_n        | f          | f
+(3 rows)
+
+SELECT * FROM r;
+ a | b | c 
+---+---+---
+ 1 | x |  
+ 2 | x |  
+ 3 | y |  
+ 4 | z |  
+(4 rows)
+
+REINDEX TABLE r;
+ERROR:  could not create unique index "r_b"
+DETAIL:  Key (b)=(x) is duplicated.
+-- one that makes new values does
+ALTER TABLE r ALTER a TYPE bigint;
+ERROR:  could not create unique index "r_b"
+DETAIL:  Key (b)=(x) is duplicated.
+INSERT INTO r VALUES (5, 'y'); -- no entry, no check: it is not ready
+INSERT 0 1
+UPDATE r SET b = 'z' WHERE a = 5;
+UPDATE 1
+INSERT INTO r VALUES (6, 'z') ON CONFLICT DO NOTHING;
+INSERT 0 1
+SELECT a, b FROM r ORDER BY a;
+ a | b 
+---+---
+ 1 | x
+ 2 | x
+ 3 | y
+ 4 | z
+ 5 | z
+ 6 | z
+(6 rows)
+
+DELETE FROM r WHERE a NOT IN (1, 3);
+DELETE 4
+VACUUM FULL r;
+VACUUM
+SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indrelid = 'r'::regclass ORDER BY 1;
+ indexrelid | indisvalid 
+------------+------------
+ r_a        | t
+ r_b        | f
+ r_n        | f
+(3 rows)
+
+TRUNCATE r;
+TRUNCATE TABLE
+SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indrelid = 'r'::regclass ORDER BY 1;
+ indexrelid | indisvalid 
+------------+------------
+ r_a        | t
+ r_b        | f
+ r_n        | f
+(3 rows)
+
+INSERT INTO r VALUES (1, 'x');
+INSERT 0 1
+INSERT INTO r VALUES (2, 'x');
+INSERT 0 1
+REINDEX TABLE r;
+ERROR:  could not create unique index "r_b"
+DETAIL:  Key (b)=(x) is duplicated.
+DELETE FROM r WHERE a = 2;
+DELETE 1
+REINDEX TABLE r;
+REINDEX
+-- a valid one stays valid and unique
+VACUUM FULL r;
+VACUUM
+INSERT INTO r VALUES (2, 'x');
+ERROR:  duplicate key value violates unique constraint "r_b"
+DETAIL:  Key (b)=(x) already exists.
+INSERT INTO r VALUES (2, 'y', 1);
+INSERT 0 1
+SET enable_seqscan = off;
+SET
+SELECT a FROM r WHERE b = 'x';
+ a 
+---
+ 1
+(1 row)
+
+SELECT indexrelid::regclass, indisvalid, indisready FROM pg_index WHERE indrelid = 'r'::regclass ORDER BY 1;
+ indexrelid | indisvalid | indisready 
+------------+------------+------------
+ r_a        | t          | t
+ r_b        | t          | t
+ r_n        | t          | t
+(3 rows)
+

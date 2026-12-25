@@ -2039,6 +2039,9 @@ type Aggregate struct {
 	Aggs        []AggregateCall
 	Passthrough []Expr
 	schema      Schema
+	// read are the columns that are read above the grouping (columnsAboveGrouping);
+	// nil: all.
+	read []int
 
 	// Mode splits an aggregate across a parallel boundary (P9). The zero
 	// value is AggModeSimple, so every existing construction site keeps
@@ -2918,6 +2921,21 @@ type Values struct {
 	// Alias and RTID are of the range table entry of a VirtualSource.
 	Alias string
 	RTID  int32
+}
+
+// plain reports rows without anything below a cast, as those of a bulk INSERT.
+func (n *Values) plain() bool {
+	for _, row := range n.Rows {
+		for _, e := range row {
+			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+				e = c.Operand
+			}
+			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a

@@ -88,7 +88,7 @@ func newOrdersMaker(c *choices) scriptMaker {
 	add(fmt.Sprintf("insert into w.kinds values ('%s', '%s')", m.okey, m.lkey))
 
 	kind := m.pick("hash", "list", "range")
-	n := 1 + c.n(9)
+	n := min(1+c.n(13), 9)
 	m.oparts = m.bounds(kind, n, m.okey)
 	if m.rare(20) { // lineitem has its own partitions
 		m.lparts = m.bounds(m.pick("hash", "list", "range"), 1+c.n(9), m.lkey)
@@ -282,9 +282,9 @@ func (m *ordersMaker) fill(add func(string), seed, lines int) {
 			rows = append(rows, orderRow(r, keyText(m.okey, v, scale()), len(rows)+1))
 		}
 	}
-	unique := r.Intn(3) > 0
+	unique := r.Intn(2) > 0
 	for range m.keys / 6 {
-		if v := r.Intn(m.keys+1) - 1; v < 0 || !unique {
+		if v := r.Intn(m.keys+5) - 5; v < 0 || !unique {
 			rows = append(rows, orderRow(r, keyText(m.okey, v, scale()), len(rows)+1))
 		}
 	}
@@ -292,8 +292,11 @@ func (m *ordersMaker) fill(add func(string), seed, lines int) {
 	rows = nil
 	for i := range lines {
 		v := r.Intn(m.keys+3) - 1
-		if r.Intn(4) == 0 { // some orders have many
+		switch r.Intn(12) {
+		case 0, 1, 2: // some orders have many
 			v = r.Intn(3)
+		case 3:
+			v = -1
 		}
 		rows = append(rows, lineRow(r, keyText(m.lkey, v, scale()), i%7+1, i+1))
 	}

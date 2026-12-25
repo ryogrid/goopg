@@ -17,9 +17,10 @@ type tupleCounter struct {
 // transaction may still see but new ones do not. The row of a running INSERT is
 // neither, that of a running DELETE is live.
 func (c tupleCounter) page(p storage.Page) (live, dead int, err error) {
+	inserter := storage.InvalidTransactionID // the last one found to have committed
 	err = storage.EachNormalTuple(p, func(_ uint16, _ int, tup []byte) error {
 		h := readHeader(tup)
-		if !h.xminFrozen() && h.infomask&storage.HeapXminCommitted == 0 {
+		if h.xmin != inserter && !h.xminFrozen() && h.infomask&storage.HeapXminCommitted == 0 {
 			if c.running(h.xmin) {
 				return nil
 			}
@@ -27,6 +28,7 @@ func (c tupleCounter) page(p storage.Page) (live, dead int, err error) {
 				dead++
 				return nil
 			}
+			inserter = h.xmin
 		}
 		if x := c.deleter(h); x == storage.InvalidTransactionID || c.running(x) || !c.didCommit(x) {
 			live++

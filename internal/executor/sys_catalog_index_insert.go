@@ -608,7 +608,7 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 		}
 	}
 
-	if _, err := storage.PageInsertItemRawAt(page, insertSlot, indexTuple); err != nil {
+	if err := insertSysTupleAt(page, 1, insertSlot, indexTuple, cmp); err != nil {
 		if errors.Is(err, storage.ErrNoSpaceInPage) {
 			// Bootstrap leaf-root is packed near full (notably 2663). Split
 			// the leaf-root into two leaves + a new internal root in place.

@@ -295,6 +295,7 @@ type foreignScanOp struct {
 	// side of a LATERAL join end their scans before they run them again.
 	ended   ForeignScanState
 	endedIn *Context
+
 	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
 	// with a row before it asks for the next one.
 	borrowRows bool

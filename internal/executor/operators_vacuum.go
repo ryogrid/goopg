@@ -92,6 +92,10 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 	}
 
+	if vs.Full && vs.NoProcessToast {
+		return nil, &ExecError{Code: "0A000", Message: "PROCESS_TOAST required with VACUUM FULL"}
+	}
+
 	o.ctx.VacuumDelay = commandDelay(o.ctx)
 
 	// SKIP_LOCKED governs the per-relation lock taken to begin vacuuming.
@@ -176,6 +180,26 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 		if tbl.PartitionMethod != "" {
 			// It has no storage. ANALYZE takes the statistics of the tree.
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
+			continue
+		}
+		// The catalogs that goopg reads are not rewritten: they get a VACUUM. So does
+		// a table whose TOAST relation alone is to be written: its file has a
+		// number that follows from the table's.
+		if vs.Full && !vs.NoProcessMain && vt.heapRel == nil && tbl.OID >= firstNormalObjectOID {
+			if err := o.ctx.lockForRewrite(tbl); err != nil {
+				return nil, err
+			}
+			if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
+				continue
+			}
+			if err := clusterRel(o.ctx, tbl, nil, vs.Verbose); err != nil {
+				return nil, err
+			}
 			if vs.Analyze {
 				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
 					return nil, analyzeError(err, vs.Pos())

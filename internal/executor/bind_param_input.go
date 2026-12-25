@@ -3,7 +3,7 @@ package executor
 import "strings"
 
 // bindParamInputTypes are the built-in types whose input function
-// ValidateBindParamInput runs at Bind. They need no catalog lookup and no
+// BindParamInput runs at Bind. They need no catalog lookup and no
 // session setting, so the check is safe without a session Context; the
 // date/time types (DateStyle, TimeZone, IntervalStyle) are left to Execute.
 // M0095-0004i4d.
@@ -25,20 +25,21 @@ func BindParamInputType(name string) string {
 	return bindParamInputTypes[strings.TrimSpace(name)]
 }
 
-// ValidateBindParamInput is exec_bind_message's OidInputFunctionCall for a
+// BindParamInput is exec_bind_message's OidInputFunctionCall for a
 // text-format parameter: it runs typeName's input conversion on v and
-// returns the input function's error (for example 22P02 "invalid input
-// syntax for type smallint: \"1a\""), with no error position. typeName must
-// come from BindParamInputType. M0095-0004i4d.
-func ValidateBindParamInput(v, typeName string) (err error) {
+// returns its value, or the input function's error (for example 22P02 "invalid
+// input syntax for type smallint: \"1a\""), with no error position. typeName must
+// come from BindParamInputType. The value is NULL if it is left to Execute.
+// M0095-0004i4d.
+func BindParamInput(ctx *Context, v, typeName string) (d Datum, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = nil // the Execute-time cast still reports any problem
+			d, err = NullDatum, nil // the Execute-time cast still reports any problem
 		}
 	}()
-	_, err = evalCast(NewStringDatum(v), typeName, 0, &Context{})
+	d, err = evalCast(NewStringDatum(v), typeName, 0, ctx)
 	if ee, ok := err.(*ExecError); ok {
 		ee.Pos = 0
 	}
-	return err
+	return d, err
 }

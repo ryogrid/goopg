@@ -165,7 +165,7 @@ func extendedPlanFingerprint(sess *misc.SessionRegistry, declared []catalog.Type
 	b.WriteString(fp)
 	b.WriteString("\x01")
 	for _, t := range declared {
-		b.WriteString(strconv.Quote(t.Name))
+		b.WriteString(strconv.Itoa(len(t.Name)) + ":" + t.Name)
 		if t.IsArray {
 			b.WriteString("[]")
 		}

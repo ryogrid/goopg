@@ -318,13 +318,6 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 	if len(s.attrs) > 0 && len(cells) != want {
 		return nil, tid, internalError("remote query result does not match the foreign table")
 	}
-	if s.row != nil {
-		for _, m := range s.priv.rowMarks {
-			for _, i := range m.cols {
-				row[i] = executor.NullDatum // not the absent row of the call before
-			}
-		}
-	}
 	copies := 0
 	for j, i := range s.attrs {
 		var err error
