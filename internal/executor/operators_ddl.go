@@ -17158,8 +17158,11 @@ func checkFunctionBodies(ctx *Context) bool {
 // checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too. What
 // only goopg's parser cannot read stays an error of the call.
 func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
-	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
+	if lang != "plpgsql" {
 		return nil
+	}
+	if err := checkPLpgSQLSignature(o.ctx, r); err != nil || !checkFunctionBodies(o.ctx) {
+		return err
 	}
 	r.Body = body
 	b, err := parsePLpgSQLBody(r)

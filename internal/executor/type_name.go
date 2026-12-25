@@ -241,8 +241,48 @@ func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, r *catalog.Routine) erro
 		if err != nil {
 			return errorInBody(ctx, r.Body, err)
 		}
+		if err := pseudoTypeVariable(ctx, d, catalogTypeFromColumnType(d.Type)); d.TypeOf == nil && err != nil {
+			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
 		if err := checkDeclaredCollation(ctx, d, r); err != nil {
 			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
+	}
+	return nil
+}
+
+// pseudoTypeVariable is the error of plpgsql_build_variable for a pseudo-type.
+func pseudoTypeVariable(ctx *Context, d *plpgsql.Declaration, t catalog.Type) *plpgsql.SyntaxError {
+	c := functionCatalog(ctx)
+	oid := c.TypeOID(t)
+	if ti := c.Type(oid); ti == nil || ti.TypType != 'p' || oid == parsefunc.RecordOID {
+		return nil
+	}
+	return &plpgsql.SyntaxError{Code: "0A000", Message: fmt.Sprintf("variable \"%s\" has pseudo-type %s", d.Name, c.FormatTypeBE(oid)), NoPos: true, Near: d.Pos()}
+}
+
+// checkPLpgSQLSignature is the check of plpgsql_validator for the types of the arguments and
+// of the result.
+func checkPLpgSQLSignature(ctx *Context, r *catalog.Routine) error {
+	c := functionCatalog(ctx)
+	pseudo := func(t catalog.Type) (uint32, bool) {
+		oid := c.TypeOID(t)
+		ti := c.Type(oid)
+		return oid, ti != nil && ti.TypType == 'p' && oid != parsefunc.RecordOID && !parsefunc.IsPolymorphic(oid)
+	}
+	if oid, ok := pseudo(r.ReturnType); ok && !r.IsProcedure {
+		switch r.ReturnType.Name {
+		case "void", "trigger", "event_trigger":
+		default:
+			return &ExecError{Code: "0A000", Message: "PL/pgSQL functions cannot return type " + c.FormatTypeBE(oid)}
+		}
+	}
+	for i, t := range r.ArgTypes {
+		if i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t") {
+			continue
+		}
+		if oid, ok := pseudo(t); ok {
+			return &ExecError{Code: "0A000", Message: "PL/pgSQL functions cannot accept type " + c.FormatTypeBE(oid)}
 		}
 	}
 	return nil
@@ -311,6 +351,9 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 		elem := t
 		if t.IsArray = true; functionCatalog(ctx).TypeOID(t) == 0 {
 			return fail("42704", "could not find array type for data type %s", functionCatalog(ctx).FormatTypeBE(functionCatalog(ctx).TypeOID(elem)))
+		}
+		if err := pseudoTypeVariable(ctx, d, t); err != nil && elem.Name == "record" {
+			return t, err
 		}
 	}
 	return t, nil

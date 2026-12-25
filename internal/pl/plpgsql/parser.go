@@ -1696,8 +1696,17 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 	targetsEndByte := -1
 	var targets []string
 	strict := false
+	routine, blocks := p.createsRoutine(), 0 // only there do BEGIN and END count
 	for p.cur().Kind != parser.TokenEOF {
 		t := p.cur()
+		if routine && depth == 0 {
+			switch {
+			case isWord(t, "begin"), isWord(t, "case"):
+				blocks++
+			case isWord(t, "end") && blocks > 0:
+				blocks--
+			}
+		}
 		if t.Kind == parser.TokenSymbol && t.Value == "(" {
 			depth++
 		} else if t.Kind == parser.TokenSymbol && t.Value == ")" {
@@ -1723,8 +1732,11 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 				return nil, err
 			}
 			targetsEndByte = p.cur().Pos
+			if t := p.cur(); isWord(t, "into") {
+				return nil, p.yyerror(t, "INTO specified more than once")
+			}
 			continue // re-enter loop without the trailing advance below
-		} else if t.Kind == parser.TokenSymbol && t.Value == ";" && depth == 0 {
+		} else if t.Kind == parser.TokenSymbol && t.Value == ";" && depth == 0 && blocks == 0 {
 			endPos := t.Pos
 			p.advance() // consume `;`
 			if intoByteStart >= 0 && len(targets) > 0 {
@@ -1742,6 +1754,16 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 		p.advance()
 	}
 	return nil, p.yyerror(p.cur(), "unexpected end of function definition")
+}
+
+// createsRoutine reports CREATE [OR REPLACE] {FUNCTION | PROCEDURE}.
+func (p *bodyParser) createsRoutine() bool {
+	at := func(i int, word string) bool { return p.idx+i < len(p.tokens) && isWord(p.tokens[p.idx+i], word) }
+	i := 1
+	if at(1, "or") && at(2, "replace") {
+		i = 3
+	}
+	return at(0, "create") && (at(i, "function") || at(i, "procedure"))
 }
 
 // parseExecute parses stmt_dynexecute: INTO and USING come in either order.
@@ -1906,7 +1928,10 @@ var raiseOptionNames = map[string]bool{
 // typeOf reads `name%TYPE` or `name%ROWTYPE`, if that is what follows.
 func (p *bodyParser) typeOf() (names []string, row bool) {
 	n := 0
-	for ; isLabel(p.peek(n)); n += 2 {
+	if t := p.cur(); t.Kind == parser.TokenParam {
+		names, n = []string{"$" + strings.TrimPrefix(t.Value, "$")}, 1
+	}
+	for ; n%2 == 0 && isLabel(p.peek(n)); n += 2 {
 		names = append(names, p.peek(n).Value)
 		if t := p.peek(n + 1); t.Kind != parser.TokenSymbol || t.Value != "." {
 			n++
@@ -1973,6 +1998,9 @@ func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
 	src := strings.TrimSpace(p.src[first.Pos:p.cur().Pos])
 	if src == "" {
 		return fail(p.yyerror(p.cur(), "missing data type declaration"))
+	}
+	if strings.EqualFold(src, "trigger") { // the grammar has it only as a result
+		return parser.ColumnType{Name: "trigger"}, nil
 	}
 	const prefix = "CREATE TABLE _t (_c "
 	stmts, err := parser.Parse(prefix + src + ")")

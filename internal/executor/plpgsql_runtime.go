@@ -268,6 +268,9 @@ func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
 func (f *plpgsqlFrame) resolveTypes(ctx *Context, block *plpgsql.Block) error {
 	for _, d := range block.Declared {
 		if d.TypeOf == nil {
+			if err := f.checkTypeExists(ctx, d); err != nil {
+				return err
+			}
 			continue
 		}
 		t, err := referencedType(ctx, d, func(name string) (catalog.Type, bool) {
@@ -291,6 +294,36 @@ func (f *plpgsqlFrame) resolveTypes(ctx *Context, block *plpgsql.Block) error {
 		f.referenced[d] = t
 	}
 	return nil
+}
+
+// checkTypeExists is the error for a type that was dropped after CREATE FUNCTION, or that
+// check_function_bodies = off let pass.
+func (f *plpgsqlFrame) checkTypeExists(ctx *Context, d *plpgsql.Declaration) error {
+	name := strings.ToLower(d.Type.Name)
+	switch oid := catalog.TypeNameToOID(name); {
+	case name == "text" || name == "record":
+		if !d.Type.IsArray || name == "text" {
+			return nil
+		}
+	case oid != catalog.OIDText && oid != parsefunc.UnknownOID && (oid < parsefunc.RecordOID || oid > 2283) && !strings.HasPrefix(name, "any"): // no pseudo-type
+		return nil
+	}
+	caller := *ctx
+	caller.errContexts = ctx.errContexts.outer
+	err := typenameType(ctx, d.Type, d.TypePos())
+	if err == nil {
+		if err := pseudoTypeVariable(ctx, d, catalogTypeFromColumnType(d.Type)); err != nil {
+			return caller.withErrContext(compileError(err, f.routine.Name, f.routine.Body))
+		}
+		return nil
+	}
+	if ee, ok := err.(*ExecError); ok {
+		out := *ee
+		out.InternalQuery, out.InternalPos, out.Pos, out.AtStart = f.routine.Body, ee.Pos, 0, ee.Pos == 0
+		out.Context = compileError(&plpgsql.SyntaxError{Near: d.TypePos()}, f.routine.Name, f.routine.Body).Context
+		err = &out
+	}
+	return caller.withErrContext(err)
 }
 
 func (f *plpgsqlFrame) describe(ctx *Context, r *catalog.Routine, block *plpgsql.Block) {
