@@ -219,6 +219,13 @@ func TestPort_InterruptedLockWait(t *testing.T) {
 			}
 		}
 	}
+	// EXECUTE locks the tables of its plan before the statement itself starts.
+	for _, how := range []string{"lock_timeout", "statement_timeout", "cancel"} {
+		cases = append(cases, interruptedWait{
+			name: "execute/" + how, holder: "LOCK TABLE {T}", how: how, begin: "PREPARE p_{T} AS SELECT * FROM {T}; BEGIN",
+			stmt: "EXECUTE p_{T}", want: "1a",
+		})
+	}
 	runInterruptedWaits(t, cases)
 }
 
