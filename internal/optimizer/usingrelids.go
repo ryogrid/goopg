@@ -95,7 +95,7 @@ func (sc *sjiScope) joinColumns(item parser.FromExpr, n, firstRel int) (map[stri
 				if len(l) != 1 || len(r) != 1 {
 					return nil, 0, false
 				}
-				switch j.Type {
+				switch j.WrittenType() {
 				case parser.JoinFull:
 					merged[name] = []sjiColumn{{rels: l[0].rels | r[0].rels, merged: true}}
 				case parser.JoinRight:
