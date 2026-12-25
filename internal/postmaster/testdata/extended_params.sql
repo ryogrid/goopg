@@ -51,6 +51,8 @@ SELECT concat($1::text, 'x') | 02001
 SELECT coalesce($1, 'z') | 02001
 SELECT coalesce($1, 0) | 02001
 SELECT CASE WHEN id = 1 THEN $1 ELSE 'q' END FROM t WHERE id < 3 ORDER BY id | 02001
+SELECT CASE WHEN id = 1 THEN $1 ELSE 2.5 END FROM t WHERE id < 3 ORDER BY id | 7
+SELECT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN $1 END FROM t WHERE id < 3 ORDER BY id | 7
 SELECT CASE $1 WHEN '02001' THEN 'y' ELSE 'n' END | 02001
 SELECT nullif($1, '2001') | 02001
 SELECT greatest(vc, $1) FROM t WHERE id = 1 | 03

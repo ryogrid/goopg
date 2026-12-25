@@ -196,6 +196,16 @@ SELECT CASE WHEN id = 1 THEN $1 ELSE 'q' END FROM t WHERE id < 3 ORDER BY id | 0
   = 02001
   = q
   SELECT 2
+SELECT CASE WHEN id = 1 THEN $1 ELSE 2.5 END FROM t WHERE id < 3 ORDER BY id | 7
+  types 1700
+  = 7
+  = 2.5
+  SELECT 2
+SELECT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN $1 END FROM t WHERE id < 3 ORDER BY id | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
 SELECT CASE $1 WHEN '02001' THEN 'y' ELSE 'n' END | 02001
   types 25
   = y
