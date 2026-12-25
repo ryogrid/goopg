@@ -530,6 +530,7 @@ func (s *searchCtx) freshEvalCtx() *searchCtx {
 		problemItems:       s.problemItems,
 		semiDerivedRHS:     s.semiDerivedRHS,
 		orClauseSelDivisor: s.orClauseSelDivisor,
+		holders:            s.holders,
 	}
 	// Re-register the base rels (level 1), sharing the same *RelOptInfo
 	// pointers. gimmeTree reads them by index; makeJoinRel may ADD paths to a

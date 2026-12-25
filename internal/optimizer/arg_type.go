@@ -113,6 +113,9 @@ func (a argTyper) expr(e Expr) uint32 {
 			return a.operator(name, a.typeOf(x.Left), a.typeOf(x.Right))
 		}
 	case *CaseExpr:
+		if x.PlaceHolder {
+			return a.typeOf(x.Whens[0].Then)
+		}
 		rest := make([]Expr, 0, len(x.Whens)+1)
 		if x.Else != nil {
 			rest = append(rest, x.Else)

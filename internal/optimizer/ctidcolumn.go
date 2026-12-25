@@ -312,6 +312,9 @@ func (s *rtableScope) ctidWants(alias, name string, header bool) bool {
 // tableoidWants reports whether the statement reads tableoid of a table with
 // this alias or name.
 func (s *rtableScope) tableoidWants(alias, name string) bool {
+	if s != nil && s.marks {
+		return true
+	}
 	if s == nil || s.ctidStmt == nil {
 		return false
 	}

@@ -1,0 +1,82 @@
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using ei_lt on ei
+                Index Cond: ((lower(t) IS NOT NULL) AND (b = 3))
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using ei_a2 on ei
+                Index Cond: (((a * 2) IS NOT NULL) AND ((a * 2) > 7))
+  InitPlan 2
+    ->  Limit
+          ->  Index Scan Backward using ei_a2 on ei ei_1
+                Index Cond: (((a * 2) IS NOT NULL) AND ((a * 2) > 7))
+Aggregate
+  ->  Seq Scan on ei
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using nt_d on nt
+                Index Cond: ((d + 1) IS NOT NULL)
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Scan Backward using ei_a2 on ei
+                        Index Cond: (((a * 2) IS NOT NULL) AND ((a * 2) < ej.x))
+8|9998|5
+40000
+n1093|n993
+4
+
+14|12
+28|26
+42|40
+56|54
+70|68
+Limit
+  ->  Merge Append
+        Sort Key: ((ep.a * 2))
+        ->  Index Scan using ep1_expr_lower_idx on ep1 ep_1
+        ->  Index Scan using ep2_expr_lower_idx on ep2 ep_2
+Limit
+  ->  Merge Append
+        Sort Key: (lower(ep.t)) DESC
+        ->  Index Scan Backward using ep1_lower_idx on ep1 ep_1
+        ->  Index Scan Backward using ep2_lower_idx on ep2 ep_2
+20000|1
+19999|2
+19998|1
+19997|2
+19996|1
+N9999
+N9998
+N9997
+N9996
+N9995
+Limit
+  ->  Merge Append
+        Sort Key: ((ei.a * 2))
+        ->  Index Scan using ei_a2 on ei
+        ->  Index Scan using ep1_expr_lower_idx on ep1
+0
+0
+0
+0
+2
+Limit
+  ->  Merge Append
+        Sort Key: ei.id DESC
+        ->  Index Scan Backward using ei_pkey on ei
+        ->  Index Scan Backward using ei_pkey on ei ei_1
+20000|0
+20000|0
+19999|99
+19999|2081
+19998|98
+60000|650020000
+20000|200010000
+400|39400
+1053610

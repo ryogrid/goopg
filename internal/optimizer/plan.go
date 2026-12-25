@@ -593,6 +593,10 @@ type CaseExpr struct {
 	Operand Expr // nil for searched form
 	Whens   []CaseWhen
 	Else    Expr // nil if absent
+	// PlaceHolder marks the value of an output E of a pulled-up subquery above an
+	// outer join that can replace it by NULL, a PlaceHolderVar. The one WHEN tells
+	// whether the row of the subquery is there; THEN is E.
+	PlaceHolder bool
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
