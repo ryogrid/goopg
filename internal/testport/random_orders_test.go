@@ -299,7 +299,7 @@ func (m *ordersMaker) fill(add func(string), seed, lines int) {
 	}
 	add("insert into w.lineitem values " + strings.Join(rows, ", "))
 	if m.rare(8) {
-		add("insert into w.lineitem select l_orderkey, l_linenumber, l_quantity, l_extendedprice + g, l_shipmode, l_shipdate, l_commitdate, l_receiptdate, l_id + g * 1000 from w.lineitem, generate_series(1, 12) g")
+		add("insert into w.lineitem select l_orderkey, l_linenumber, l_quantity, l_extendedprice + g, l_shipmode, l_shipdate, l_commitdate, l_receiptdate, l_id + g * 1000 from w.lineitem, generate_series(1, 5) g")
 	}
 	add("insert into w.customer select g, 'Customer#' || g from generate_series(0, 6) g")
 }

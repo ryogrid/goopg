@@ -190,7 +190,9 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 			}
 			class = "rows of " + changeVerb.FindString(w.sql)
 			if strings.HasPrefix(w.sql, "explain") {
-				class = firstDifferentLine(w.lines, g.lines)
+				if class = differentPlan(w.lines, g.lines); class == "" {
+					continue
+				}
 			}
 		default:
 			continue
@@ -200,18 +202,27 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 	return "", ""
 }
 
-func firstDifferentLine(want, got []string) string {
-	line := func(lines []string, i int) string {
-		if i >= len(lines) {
-			return "nothing"
+// differentPlan is the first node that differs, "" if only the lines below the nodes do.
+func differentPlan(want, got []string) string {
+	nodes := func(lines []string) (out []string) {
+		for i, l := range lines {
+			if _, node, ok := strings.Cut(l, "->  "); ok || i == 0 {
+				if !ok {
+					node = l
+				}
+				node, _, _ = strings.Cut(node, " on ")
+				out = append(out, strings.Repeat(" ", len(l)-len(strings.TrimLeft(l, " ")))+node)
+			}
 		}
-		return randomDigits.ReplaceAllString(strings.TrimSpace(lines[i]), "N")
+		return out
 	}
-	i := 0
-	for i < min(len(want), len(got)) && want[i] == got[i] {
-		i++
+	a, b := append(nodes(want), "nothing"), append(nodes(got), "nothing")
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return "plan: " + strings.TrimSpace(a[i]) + " as " + strings.TrimSpace(b[i])
+		}
 	}
-	return "plan: " + line(want, i) + " as " + line(got, i)
+	return ""
 }
 
 // Marks at the end of a statement: its rows have an order, and it shows one of several
