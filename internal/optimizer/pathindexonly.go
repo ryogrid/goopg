@@ -79,7 +79,7 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 		// M0146-0188: the full-index shape needs them too, for its ordering.
 		var colExprs map[string]Expr
 		if s.hasUsefulPathkeys(rel) {
-			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 			addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
 			addConstEquatedColumns(colExprs, rel)
 		}

@@ -94,7 +94,7 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 	if len(bodyKeys) == 0 {
 		return nil
 	}
-	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 	if relIdx < len(s.relInfos) {
 		addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[relIdx].sourceIdx)
 	}

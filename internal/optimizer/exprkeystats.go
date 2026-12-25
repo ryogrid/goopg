@@ -13,6 +13,7 @@ import (
 // exprKey is an expression that is a key of an index of a relation.
 type exprKey struct {
 	id     string // exprIdentityKey over the relation's own columns
+	expr   Expr   // over the relation's own columns; not to be changed
 	name   string
 	typ    catalog.Type
 	stats  *catalog.ColumnStats // of a non-partial index, nil without ANALYZE
@@ -46,7 +47,7 @@ func exprKeysOf(cat catalog.Catalog, tbl *catalog.Table) []exprKey {
 			at := exprKeyByID(keys, id)
 			if at < 0 {
 				at = len(keys)
-				keys = append(keys, exprKey{id: id, name: indexExprColumnKey(idx, i), typ: t})
+				keys = append(keys, exprKey{id: id, expr: withoutRelabel(e), name: indexExprColumnKey(idx, i), typ: t})
 			}
 			// "We only consider stats for non-partial indexes, since partial
 			// indexes probably don't reflect whole-relation statistics."

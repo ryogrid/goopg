@@ -809,7 +809,7 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 		if _, _, ok := absorbableLeafCond(rel.baseLeaf); !ok {
 			continue
 		}
-		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all)
+		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all, leafExprKeyOf(rel.baseLeaf))
 		if len(cands) == 0 {
 			continue
 		}
@@ -827,13 +827,14 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
 		added := false
+		seenTbl, idxs := probeIndexes(cat, tbl, rel.baseLeaf, cands)
 		for _, req := range consideredParameterizations(cands) {
-			for _, idx := range plannerIndexes(cat, tbl) {
+			for _, idx := range idxs {
 				// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
-				if !idx.HasStorage() {
+				if !idx.of.HasStorage() {
 					continue
 				}
-				if pth := s.buildOneParameterizedBitmapPath(rel, tbl, idx, cands, req,
+				if pth := s.buildOneParameterizedBitmapPath(rel, seenTbl, idx.seen, idx.of, cands, req,
 					relPages, relTuples, T, totalPages, maxEntries); pth != nil {
 					addPath(rel, pth, "bitmap.or")
 					added = true
@@ -847,7 +848,7 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 }
 
 func (s *searchCtx) buildOneParameterizedBitmapPath(
-	rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	rel *RelOptInfo, tbl *catalog.Table, idx, of *catalog.Index,
 	cands []paramIndexClause, req RelSet,
 	relPages int64, relTuples, T, totalPages float64, maxEntries int,
 ) *Path {
@@ -886,6 +887,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	if len(clauses) == 0 {
 		return nil
 	}
+	nameExprKeys(clauses, idx, rel.baseLeaf)
 	// Same NULL-key rule as the unparameterised bitmap and index producers.
 	if !indexUnboundKeysNotNull(tbl, idx, len(clauses)) {
 		return nil
@@ -896,21 +898,25 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	// The probe's path rows are its parameterised row count (ppi_rows) —
 	// cost_bitmap_tree_node's per-row charge (costBitmapIndexScan).
 	paramRows := clampRowEst(parameterizedBaserelRows(rel, nil, sel, false) * s.movableNonEquiJoinSelectivity(rel, req))
+	// `get_loop_count` (indxpath.c:2328): the smallest row count among the
+	// relations supplying the parameter. The repeated scans share pages of the
+	// index (btcostestimate) as well as of the heap.
+	loopCount := s.loopCountForKeys(rel, req, boundOuterKeys(bound))
 	idxCost, amTotal := costBitmapIndexScan(s.cp, indexScanInputs{
 		relPages: relPages, relTuples: relTuples, indexPages: indexPages,
 		indexTuples: indexTuples, treeHeight: treeHeight, selectivity: sel,
 		correlation: indexCorrelationFor(idx, leadingKeyStats(idx, tbl)), totalTablePages: totalPages,
 		numIndexQuals: float64(len(clauses)),
+		loopCount:     loopCount,
 	}, paramRows)
-	// `get_loop_count` (indxpath.c:2328): the smallest row count among the
-	// relations supplying the parameter. The path cost stays per-execution — PG
+	// The path cost stays per-execution — PG
 	// pro-rates inside `compute_bitmap_pages` — so the join above still
 	// multiplies by the outer row count without double-counting.
 	pagesFetched, tuplesFetched := computeBitmapPagesLooped(tuplesFetched, relTuples, T, indexPages, totalPages,
-		s.cp.effectiveCacheSize, maxEntries, s.loopCountForKeys(rel, req, boundOuterKeys(bound)))
+		s.cp.effectiveCacheSize, maxEntries, loopCount)
 	child := &Path{
 		Kind: PathBitmapIndexScan, Rel: rel, Rows: tuplesFetched, Cost: idxCost, BitmapIndexAMTotal: amTotal,
-		BitmapSelectivity: sel, IndexInfo: idx, IndexScanDir: NoMovementScanDirection,
+		BitmapSelectivity: sel, IndexInfo: of, IndexScanDir: NoMovementScanDirection,
 		IndexClauses: clauses, RequiredOuter: req,
 		ParallelSafe: rel.ParallelSafeForPath(),
 	}

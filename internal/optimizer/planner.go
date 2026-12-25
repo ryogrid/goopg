@@ -14406,6 +14406,10 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
+		// Without an index for the order the aggregation is usually cheaper.
+		if sq, isSub := init.(*SubqueryExpr); isSub && !minmaxPlanPresorted(sq.Plan) {
+			byCost = true
+		}
 	}
 	// ---- gate tail: assemble the rewritten top node (createplan.c:2546-2612
 	// create_minmaxagg_plan) ----

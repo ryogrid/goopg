@@ -69,7 +69,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 		relPages := baseRelPages(tbl, relTuples)
 		var colExprs map[string]Expr
 		if s.hasUsefulPathkeys(rel) {
-			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 			addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
 			addConstEquatedColumns(colExprs, rel)
 		}

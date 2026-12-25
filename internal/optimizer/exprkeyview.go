@@ -208,3 +208,91 @@ func exprKeyByID(keys []exprKey, id string) int {
 	}
 	return -1
 }
+
+// probeIndex is an index of the catalog, and the same as the producers of
+// parameterized paths see it: with the names of exprKeyTable for its expressions.
+type probeIndex struct{ seen, of *catalog.Index }
+
+// probeIndexes lists the indexes of tbl, which leaf scans, for clauses that name
+// expression keys as columns (indexableJoinClausesFor), and tbl with these columns.
+func probeIndexes(cat catalog.Catalog, tbl *catalog.Table, leaf Node, bound []paramIndexClause) (*catalog.Table, []probeIndex) {
+	idxs := plannerIndexes(cat, tbl)
+	out := make([]probeIndex, len(idxs))
+	for i, idx := range idxs {
+		out[i] = probeIndex{idx, idx}
+	}
+	if !slices.ContainsFunc(bound, func(c paramIndexClause) bool { return isExprKeyColumn(c.innerCol) }) {
+		return tbl, out
+	}
+	keys := scanExprKeys(belowFilters(leaf))
+	for i, idx := range idxs {
+		// As in newExprKeyView.
+		if !slices.Contains(idx.Columns, "") || !catalog.IndexHasNullKeyedEntries(idx) {
+			continue
+		}
+		seen := *idx
+		seen.Columns = exprKeyNames(cat, idx, tbl, keys)
+		out[i].seen = &seen
+	}
+	return exprKeyTable(tbl, keys), out
+}
+
+// exprKeyNames is the columns of idx with the names of its expressions.
+func exprKeyNames(cat catalog.Catalog, idx *catalog.Index, tbl *catalog.Table, keys []exprKey) []string {
+	names := slices.Clone(idx.Columns)
+	for i, name := range names {
+		if name != "" {
+			continue
+		}
+		id, _ := indexExprID(cat, idx, i, tbl)
+		if k := exprKeyByID(keys, id); k >= 0 {
+			names[i] = keys[k].name
+		}
+	}
+	return names
+}
+
+// leafExprKeyOf finds the key of an index of the relation that leaf scans which an
+// operand of a clause over the relation is.
+func leafExprKeyOf(leaf Node) func(Expr) *exprKey {
+	scan := belowFilters(leaf)
+	keys := scanExprKeys(scan)
+	if len(keys) == 0 {
+		return nil
+	}
+	return func(e Expr) *exprKey {
+		return findExprKey(keys, withoutRelabel(BelowComparedCast(e)), scanTable(scan), func(cr *ColumnRef) string { return cr.Name })
+	}
+}
+
+// nameExprKeys notes in the clauses of idx, an index of probeIndexes, the
+// expressions that they compare.
+func nameExprKeys(clauses []indexPathClause, idx *catalog.Index, leaf Node) {
+	for i := range clauses {
+		name := idx.Columns[clauses[i].indexCol]
+		if !isExprKeyColumn(name) {
+			continue
+		}
+		for _, k := range scanExprKeys(belowFilters(leaf)) {
+			if k.name == name {
+				clauses[i].exprKey = k.expr
+			}
+		}
+	}
+}
+
+// overScanOutput is e, over the columns of a table, over the output of its scan.
+func overScanOutput(e Expr, out Schema) Expr {
+	own, ok := CloneExprReplacingColumnRefs(e, func(cr *ColumnRef) Expr {
+		c := *cr
+		c.Index = outputNamed(out, cr.Name)
+		if c.Index < 0 {
+			panic("createPlan: column " + cr.Name + " of an index expression is not in the scan")
+		}
+		return &c
+	})
+	if !ok {
+		panic("createPlan: index expression cannot be copied")
+	}
+	return own
+}

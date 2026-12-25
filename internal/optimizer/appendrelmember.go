@@ -230,7 +230,7 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 		}
 	}
 	if s.nrels > 1 {
-		merge := mergeableColumnExprsFor(parent.Relids, s.clausesAll())
+		merge := mergeableColumnExprsFor(parent.Relids, s.clausesAll(), nil)
 		for _, name := range slices.Sorted(maps.Keys(merge)) {
 			useful(merge[name])
 		}

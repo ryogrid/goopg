@@ -167,6 +167,10 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 	for _, ri := range keys {
 		pair, ok := s.uniqueKeyPairOf(ri, outer.Relids, inner.Relids)
 		if !ok {
+			if name := s.uniqueExprKeyOf(ri, outer.Relids, inner); name != "" {
+				equated[name] = true
+				continue
+			}
 			if skipNonKeys {
 				continue
 			}
@@ -186,7 +190,11 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 	}
 	// `inner.key = constant` counts as well (relation_has_unique_index_for adds
 	// the restrictions of the relation).
+	exprKeys := scanExprKeys(belowFilters(inner.baseLeaf))
 	for _, c := range extractFilterConjuncts(inner.baseLeaf) {
+		if len(exprKeys) > 0 {
+			c, _ = replaceExprKeys(c, exprKeys, len(info.table.Columns), func(int) bool { return true })
+		}
 		if cr, value, ok := isColumnRefConstEquality(c); ok && sameBtreeFamily(exprType(cr), exprType(value)) {
 			equated[cr.Name] = true
 		}
@@ -196,8 +204,37 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 			return true
 		}
 	}
+	if len(exprKeys) > 0 {
+		for _, idx := range plannerIndexes(s.cat, info.table) {
+			if slices.Contains(idx.Columns, "") && provesUniqueExprs(idx, info.inhParent) &&
+				columnsSubset(exprKeyNames(s.cat, idx, info.table, exprKeys), equated) {
+				return true
+			}
+		}
+	}
 	return setOpLeafDistinctFor(inner.baseLeaf, innerRel, pairs) ||
 		groupedLeafDistinctFor(inner.baseLeaf, innerRel, pairs)
+}
+
+// uniqueExprKeyOf is the name of the expression key of inner that the clause equates
+// with something of outer.
+func (s *searchCtx) uniqueExprKeyOf(ri *restrictInfo, outer RelSet, inner *RelOptInfo) string {
+	exprKeyOf := leafExprKeyOf(inner.baseLeaf)
+	if exprKeyOf == nil || ri == nil || !ri.isEquijoin {
+		return ""
+	}
+	own, other, rels := ri.leftKey, ri.rightKey, ri.rightRelids
+	if ri.leftRelids != inner.Relids {
+		own, other, rels = ri.rightKey, ri.leftKey, ri.leftRelids
+		if ri.rightRelids != inner.Relids {
+			return ""
+		}
+	}
+	k := exprKeyOf(own)
+	if k == nil || !relsSubset(rels, outer) || !sameBtreeFamily(k.typ, exprType(own)) || !sameBtreeFamily(k.typ, exprType(other)) {
+		return ""
+	}
+	return k.name
 }
 
 // uniqueKeyPairOf is joinKeyPairOf whose outer operand may be any expression, as
