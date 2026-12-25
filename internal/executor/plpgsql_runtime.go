@@ -3599,6 +3599,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if x.Subquery != nil {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "IN (subquery) is not supported in PL/pgSQL expressions in v0"})
 		}
+		if x.AllOp || x.NotEqualAny || x.AnyOp != 0 && x.AnyOp != parser.OpEq {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "ANY and ALL are not supported in PL/pgSQL expressions in v0"})
+		}
 		op, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
 			return nil, err
@@ -3911,7 +3914,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return &optimizer.RowExpr{Elems: elems, Constructor: true}, nil
 	default:
-		return nil, &ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)}
+		return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)})
 	}
 }
 
