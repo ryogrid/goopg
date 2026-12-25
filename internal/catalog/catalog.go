@@ -19739,6 +19739,16 @@ func (c *InMemory) AlterUserOperatorFamily(f *UserOperatorFamily, name, schema s
 	})
 }
 
+// AlterUserOperator is AlterUserOperatorFamily for an operator, which keeps its name.
+func (c *InMemory) AlterUserOperator(op *UserOperator, schema string, owner uint32) *UserOperator {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return alterOpObject(c.userOperators, op, func(n *UserOperator) string {
+		n.NamespaceOID, n.Owner = c.movedNamespaceLocked(n.NamespaceOIDOrDefault(), schema, n.DBOid), cmp.Or(owner, n.Owner)
+		return userOperatorKey(n.DBOid, c.schemaNameForOIDLocked(n.NamespaceOID), n.Name, n.LeftType, n.RightType)
+	})
+}
+
 // AlterUserOperatorClass is AlterUserOperatorFamily for a class.
 func (c *InMemory) AlterUserOperatorClass(oc *UserOperatorClass, name, schema string, owner uint32) *UserOperatorClass {
 	c.mu.Lock()

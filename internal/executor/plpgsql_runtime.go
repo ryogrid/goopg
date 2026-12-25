@@ -785,6 +785,9 @@ func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, 
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
+	if r.Language == "c" {
+		defer ctx.setCallArgs(x.Args)()
+	}
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -3930,6 +3933,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					args = append(args, bound)
 				}
 			}
+			if isHstoreTypeName(optimizer.ExprType(base).Name) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore allows only one subscript"})
+			}
 			return &optimizer.FuncCall{Name: "array_slice", Args: args}, nil
 		}
 		baseExpr, indexes := optimizer.SubscriptChain(x)
@@ -3940,6 +3946,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, err
 			}
 			args = append(args, arg)
+		}
+		if isHstoreTypeName(optimizer.ExprType(args[0]).Name) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore subscript"})
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name

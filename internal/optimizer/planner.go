@@ -18648,7 +18648,7 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 		// indirection list) and recurses into the base expression's own
 		// name — e.g. `(array_agg(x))[1:2]` labels as "array_agg", not a
 		// name derived from the slice itself. M0134-0079.
-		if (fc.Name == "array_subscript" || fc.Name == "array_slice") && len(fc.Args) > 0 {
+		if (fc.Name == "array_subscript" || fc.Name == "array_slice" || fc.Name == HstoreFetchFunc) && len(fc.Args) > 0 {
 			name, _ := targetMeta(fc.Args[0], t)
 			return name, exprType(e)
 		}

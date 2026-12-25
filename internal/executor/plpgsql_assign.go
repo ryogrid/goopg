@@ -187,11 +187,11 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		frame.parts[s] = part
 	}
 	row := Row{old, NullDatum}
-	for _, e := range part.Subscripts {
-		int4 := catalog.Type{Name: "int4"}
-		v, err := evalPLpgSQLAssigned(e, int4, frame, ctx, false)
+	for i, e := range part.Subscripts {
+		typ := part.SubscriptTypes[i]
+		v, err := evalPLpgSQLAssigned(e, typ, frame, ctx, false)
 		if err == nil {
-			v, err = plpgsqlAssignCoerce(v, int4, 0, "array subscript", ctx)
+			v, err = plpgsqlAssignCoerce(v, typ, 0, "array subscript", ctx)
 		}
 		if err != nil {
 			return NullDatum, frame.assignError(ctx, e, err)

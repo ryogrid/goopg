@@ -665,6 +665,7 @@ type Context struct {
 	LoadedModules    func() []string
 	CheckSettingName func(name string) error
 	plpgsqlLoaded    bool
+	callArgs         []optimizer.Expr // see setCallArgs
 
 	// ReloadConfig re-reads the configuration files into the running server
 	// (pg_reload_conf(); upstream SIGHUPs the postmaster). Wired by the

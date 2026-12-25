@@ -467,8 +467,16 @@ func recordCurrentExtension(ctx *Context, class, oid uint32) error {
 	return addExtensionMember(ctx, im, catalog.ObjectAddress{Class: class, OID: oid}, ctx.CurrentExtension)
 }
 
-// routineToReplace finds the routine that creating r in an extension script
-// will replace.
+// recordNewMember is recordCurrentExtension for an object that may be a member already: an
+// operator that was named before it was made.
+func recordNewMember(ctx *Context, im *catalog.InMemory, class, oid uint32) error {
+	if ctx.CurrentExtension == 0 || im.ExtensionOf(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), catalog.ObjectAddress{Class: class, OID: oid}) != 0 {
+		return nil
+	}
+	return recordCurrentExtension(ctx, class, oid)
+}
+
+// recordRoutineMembership makes r a member unless it replaced one.
 func (o *ddlOp) recordRoutineMembership(r, replaced *catalog.Routine) error {
 	if o.ctx.CurrentExtension == 0 {
 		return nil
@@ -569,7 +577,7 @@ func (o *ddlOp) execAlterExtensionSchema(s *parser.AlterExtensionSchemaStmt) err
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("extension \"%s\" does not support SET SCHEMA", e.Name),
 				Detail: fmt.Sprintf("%s is not in the extension's schema \"%s\"", m.desc, oldSchema)}
 		}
-		if err := o.moveMember(m, s.Schema); err != nil {
+		if err := o.moveMember(d, m, s.Schema); err != nil {
 			return err
 		}
 	}

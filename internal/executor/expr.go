@@ -12513,6 +12513,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "array_assign_subscript", "array_assign_slice":
 		return evalArrayAssign(x, slot, ctx)
+	case optimizer.HstoreFetchFunc:
+		return evalHstoreFetch(x, slot, ctx)
+	case optimizer.HstoreAssignFunc:
+		return evalHstoreAssign(x, slot, ctx)
 	case "field_store":
 		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":
@@ -12869,25 +12873,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// xmlValidate (xmltypes.go).
 				return NewBoolDatum(xmlValidate(v, xmlOptionFromCtx(ctx)) == nil), nil
 			default:
-				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
-				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
-					return NewBoolDatum(valid), nil
-				}
-				if fields, ok := compositeCastTarget(ctx, t); ok {
-					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
-					return NewBoolDatum(err == nil), nil
-				}
-				// Check if it's a registered enum type. M0097-0071.
-				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-					if et, isEnum := im.LookupEnum(t); isEnum {
-						for _, ev := range et.Values {
-							if ev.Label == v {
-								return NewBoolDatum(true), nil
-							}
-						}
-						return NewBoolDatum(false), nil
-					}
-				}
+				bad, err := inputError(ctx, val.StringValue(), typName.StringValue())
+				return NewBoolDatum(bad == nil), err
 			}
 		}
 		return NewBoolDatum(true), nil
@@ -19035,37 +19022,6 @@ func subqueryCacheKey(row Row) string {
 // partitioned table, have the same plan: it is one InitPlan, which runs once.
 func nonCorrelatedCacheKey(x optimizer.Expr, plan optimizer.Node) string {
 	return fmt.Sprintf("\x00nc:%T:%p", x, plan)
-}
-
-// isValidBoolInput reports whether v is a valid PostgreSQL boolean literal.
-// Used by pg_input_is_valid('...', 'bool'). Mirrors evalTypedStringLit bool case.
-// pgInputIsValidTypedLen checks validity for varchar(N)/char(N)/character varying(N)
-// type strings as used in pg_input_is_valid. Returns (valid, handled). M0097-0003.
-func pgInputIsValidTypedLen(v, typStr string) (bool, bool) {
-	// Match "varchar(N)", "character varying(N)", "char(N)" etc.
-	var base string
-	var n int
-	for _, pfx := range []string{"character varying(", "varchar(", "character(", "char(", "bpchar("} {
-		if strings.HasPrefix(typStr, pfx) && strings.HasSuffix(typStr, ")") {
-			mid := typStr[len(pfx) : len(typStr)-1]
-			if parsed, err := strconv.Atoi(mid); err == nil && parsed > 0 {
-				base = pfx[:len(pfx)-1]
-				n = parsed
-				break
-			}
-		}
-	}
-	if n == 0 {
-		return false, false
-	}
-	// PostgreSQL's input functions check raw length (NO trailing space stripping).
-	if strings.Contains(base, "char") && !strings.Contains(base, "varying") {
-		// char(N): fixed-width; check stripped length
-		stripped := bcTrimRight(v)
-		return len(stripped) <= n, true
-	}
-	// varchar(N): raw length check (varcharin does not strip trailing spaces).
-	return len(v) <= n, true
 }
 
 // parseIdentString parses a qualified SQL identifier string (like "schema.table")

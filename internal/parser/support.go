@@ -825,10 +825,16 @@ func rejectTypeName(l yyLexer, schema, name string, args []int64, pos int) {
 	raiseErr(l, &SyntaxError{Pos: pos, Message: fmt.Sprintf("type modifier is not allowed for type %q", shown), Raw: true})
 }
 
-// checkNumericTypmod is numerictypmodin.
 func checkNumericTypmod(l yyLexer, name string, args []int64, pos int) {
+	if err := numericTypmodError(name, args, pos); err != nil {
+		raiseErr(l, err)
+	}
+}
+
+// numericTypmodError is numerictypmodin.
+func numericTypmodError(name string, args []int64, pos int) *SyntaxError {
 	if elem, _ := trimArrayTail(name); elem != "numeric" && elem != "decimal" || len(args) == 0 {
-		return
+		return nil
 	}
 	var msg string
 	switch {
@@ -839,9 +845,9 @@ func checkNumericTypmod(l yyLexer, name string, args []int64, pos int) {
 	case len(args) == 2 && (args[1] < -1000 || args[1] > 1000):
 		msg = fmt.Sprintf("NUMERIC scale %d must be between -1000 and 1000", args[1])
 	default:
-		return
+		return nil
 	}
-	raiseErr(l, &SyntaxError{Code: "22023", Pos: pos, Message: msg, Raw: true})
+	return &SyntaxError{Code: "22023", Pos: pos, Message: msg, Raw: true}
 }
 
 // rejectSetofArgument is interpret_function_parameter_list's error; the

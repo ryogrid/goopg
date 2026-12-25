@@ -17148,11 +17148,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	// type-check and execution errors). So we omit the Context field here.
 	stmts, parseErr := parser.Parse(body)
 	if parseErr != nil {
-		return &ExecError{
-			Code:    "42601",
-			Pos:     s.Pos(),
-			Message: parseErr.Error(),
-		}
+		return errorInBody(o.ctx, body, syntaxError(parseErr))
 	}
 
 	// Empty parse result for a non-void function.
@@ -22047,10 +22043,18 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			if err := upsertOperatorCatalogRow(o.ctx, op); err != nil {
 				return fmt.Errorf("pg_operator journal: %w", err)
 			}
+			if err := recordNewMember(o.ctx, im, pgOperatorRelOID, op.OID); err != nil {
+				return err
+			}
 			if hasCommutator && !selfCommutator {
 				if other := im.LookupUserOperatorByOID(commutatorOID); other != nil {
 					if err := upsertOperatorCatalogRow(o.ctx, other); err != nil {
 						return fmt.Errorf("pg_operator journal (commutator): %w", err)
+					}
+					if other.FuncOID == 0 {
+						if err := recordNewMember(o.ctx, im, pgOperatorRelOID, other.OID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -22058,6 +22062,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if other := im.LookupUserOperatorByOID(negatorOID); other != nil {
 					if err := upsertOperatorCatalogRow(o.ctx, other); err != nil {
 						return fmt.Errorf("pg_operator journal (negator): %w", err)
+					}
+					if other.FuncOID == 0 {
+						if err := recordNewMember(o.ctx, im, pgOperatorRelOID, other.OID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -22090,6 +22099,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// pg_opfamily heap row + 2754/2755 entries (kind 85 retired).
 		if err := writeOpFamilyCatalogRow(o.ctx, fam); err != nil {
 			return fmt.Errorf("pg_opfamily journal: %w", err)
+		}
+		if err := recordNewMember(o.ctx, im, pgOpfamilyRelOID, fam.OID); err != nil {
+			return err
 		}
 	case "cast":
 		// Register the user-defined cast (CREATE CAST (source AS target) …) so it
@@ -22156,6 +22168,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 					return fmt.Errorf("pg_cast: %w", err)
 				}
 				mirrorCastCatalogFiles(o.ctx)
+			}
+			if err := recordNewMember(o.ctx, im, pgCastRelOID, cs.OID); err != nil {
+				return err
 			}
 		}
 	case "schema":
@@ -23348,12 +23363,12 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
-	inTypeOID := catalog.TypeNameToOID(s.ForType)
+	inTypeOID := operandTypeOID(o.ctx, s.ForType)
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 
 	var famOID uint32
 	if s.FamilyName != "" {
-		fam, found := im.LookupOperatorFamily(s.FamilySchema, s.FamilyName, methodOID, dbOid)
+		fam, found := o.findOperatorFamily(im, s.FamilySchema, s.FamilyName, methodOID)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.FamilyName, s.Method)}
@@ -23372,11 +23387,14 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 		if err := writeOpFamilyCatalogRow(o.ctx, fam); err != nil {
 			return fmt.Errorf("pg_opfamily journal: %w", err)
 		}
+		if err := recordNewMember(o.ctx, im, pgOpfamilyRelOID, fam.OID); err != nil {
+			return err
+		}
 	}
 
 	var keyTypeOID uint32
 	if s.StorageType != "" {
-		keyTypeOID = catalog.TypeNameToOID(s.StorageType)
+		keyTypeOID = operandTypeOID(o.ctx, s.StorageType)
 		// A STORAGE clause matching the class's own FOR TYPE is redundant —
 		// PG resets it to InvalidOid (opclasscmds.c DefineOpClass:
 		// "if (storageoid == typeoid) storageoid = InvalidOid"), which
@@ -23396,7 +23414,24 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	if err := writeOpClassCatalogRow(o.ctx, oc); err != nil {
 		return fmt.Errorf("pg_opclass journal: %w", err)
 	}
+	if err := recordNewMember(o.ctx, im, pgOpclassRelOID, oc.OID); err != nil {
+		return err
+	}
 	return o.registerOpClassMembers(im, s.Members, schema, famOID, oc.OID, methodOID, s.Method, s.Pos(), false, "")
+}
+
+// findOperatorFamily is get_opfamily_oid.
+func (o *ddlOp) findOperatorFamily(im *catalog.InMemory, schema, name string, method uint32) (*catalog.UserOperatorFamily, bool) {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if schema != "" {
+		return im.LookupOperatorFamily(schema, name, method, dbOid)
+	}
+	for _, sc := range append([]string{"pg_catalog"}, searchPathSchemas(o.ctx)...) {
+		if f, ok := im.LookupOperatorFamily(sc, name, method, dbOid); ok {
+			return f, true
+		}
+	}
+	return nil, false
 }
 
 // execAlterOpFamilyAdd implements ALTER OPERATOR FAMILY name USING method
@@ -23425,14 +23460,14 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := o.findOperatorFamily(im, s.Schema, s.Name, methodOID)
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
 	}
 	schema := s.Schema
 	if schema == "" || schema == "pg_catalog" {
-		schema = "public"
+		schema = cmp.Or(currentWritableSchema(o.ctx), "public")
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -23459,7 +23494,7 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := o.findOperatorFamily(im, s.Schema, s.Name, methodOID)
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
@@ -23578,7 +23613,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 		var sortFamilyOID uint32
 		if m.SortFamilyName != "" {
 			btreeOID := catalog.AccessMethodOIDByName("btree")
-			fam, found := im.LookupOperatorFamily(m.SortFamilySchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			fam, found := o.findOperatorFamily(im, m.SortFamilySchema, m.SortFamilyName, btreeOID)
 			if !found {
 				return &ExecError{Code: "42704", Pos: pos,
 					Message: fmt.Sprintf("operator family %q does not exist for access method \"btree\"", m.SortFamilyName)}
