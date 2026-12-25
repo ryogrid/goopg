@@ -276,7 +276,22 @@ func (o *gatherOp) prebuildHashJoins(ctx *Context) error {
 	return nil
 }
 
+// reset takes back what the last run left, for a Gather that is opened again
+// (ExecReScanGather): the inner side of a nested loop runs once for each outer
+// row. Without it the new channel had no closer and the statement hung.
+func (o *gatherOp) reset() {
+	if o.group == nil {
+		return
+	}
+	_ = o.Close()
+	o.group, o.ch, o.parallelClaimSet = nil, nil, nil
+	o.cur, o.curTIDs, o.curIdx = nil, nil, 0
+	o.closed, o.closerStarted, o.selfCancelled, o.leaderRuns = false, false, false, false
+	o.drainErr, o.workerTables = nil, nil
+}
+
 func (o *gatherOp) Open(ctx *Context) error {
+	o.reset()
 	o.ctx = ctx
 	o.slot = MaterializedSlot{schema: o.schema}
 

@@ -180,7 +180,22 @@ func (o *gatherMergeOp) Schema() optimizer.Schema { return o.schema }
 // WorkersLaunched reports the worker count for EXPLAIN ANALYZE.
 func (o *gatherMergeOp) WorkersLaunched() int { return o.launched }
 
+// reset takes back what the last run left, for a Gather Merge that is opened
+// again (ExecReScanGatherMerge, see gatherOp.reset): the workers of the second
+// run closed the channels of the first.
+func (o *gatherMergeOp) reset() {
+	if o.group == nil {
+		return
+	}
+	_ = o.Close()
+	o.group, o.chans, o.parallelClaimSet = nil, nil, nil
+	o.sources, o.h = nil, nil
+	o.closed, o.selfCancelled = false, false
+	o.sortErr, o.workerTables = nil, nil
+}
+
 func (o *gatherMergeOp) Open(ctx *Context) error {
+	o.reset()
 	o.ctx = ctx
 	o.slot = MaterializedSlot{schema: o.schema}
 	o.keySlot = MaterializedSlot{schema: o.schema}
