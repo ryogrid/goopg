@@ -53,6 +53,7 @@ type bitmapIndexScanOp struct {
 	// case, where the planner guarantees those reduce to constants.
 	outerSlot  SlotView
 	outerWidth int
+	probeForm  indexProbeForm // as in indexScanOp
 
 	// rangeLoExcl / rangeHiExcl: the INDEX-ORDER exclusivity of a range
 	// probe's bounds (M0146-0061), set by lookupBounds as indexRangeBounds
@@ -334,7 +335,7 @@ func (o *bitmapIndexScanOp) lookupBounds() (loBytes, hiBytes []byte, nullKey boo
 		p.LeadingNullTest == optimizer.IndexNullTestNone && p.Index.Columns[0] == "" {
 		return nil, nil, false, nil // a partial index read for its predicate; its key is an expression
 	}
-	col, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[0])
+	col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !found {
 		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
 	}
@@ -405,7 +406,7 @@ func (o *bitmapIndexScanOp) lookupKey(col *catalog.Column) (lo, hi []byte, nullK
 	if val.IsNull() {
 		return nil, nil, true, nil // empty probe
 	}
-	key, encErr := o.ctx.indexProbeKey(o.plan.Index, []indexProbeKeyPart{{col: col, val: val, pos: o.plan.Pos()}})
+	key, encErr := o.probeForm.form(o.ctx, o.plan.Index, []indexProbeKeyPart{{col: col, val: val, pos: o.plan.Pos()}})
 	if encErr != nil {
 		return nil, nil, false, encErr
 	}
@@ -422,7 +423,7 @@ func (o *bitmapIndexScanOp) lookupKeys(firstCol *catalog.Column) (lo, hi []byte,
 	// Encode each leading column in order.
 	parts := make([]indexProbeKeyPart, 0, len(o.plan.Keys))
 	for i, keyExpr := range o.plan.Keys {
-		keyCol, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[i])
+		keyCol, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, i)
 		if !found {
 			return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
 		}
@@ -435,7 +436,7 @@ func (o *bitmapIndexScanOp) lookupKeys(firstCol *catalog.Column) (lo, hi []byte,
 		}
 		parts = append(parts, indexProbeKeyPart{col: keyCol, val: val, pos: o.plan.Pos()})
 	}
-	keyBytes, encErr := o.ctx.indexProbeKey(o.plan.Index, parts)
+	keyBytes, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
 	if encErr != nil {
 		return nil, nil, false, encErr
 	}

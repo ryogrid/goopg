@@ -17,13 +17,13 @@ func TestBindParamTypes(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("bindParamTypes = %v, want %v", got, want)
 	}
-	err := executor.ValidateBindParamInput("1a", "int2")
+	_, err := executor.BindParamInput(&executor.Context{}, "1a", "int2")
 	ee, ok := err.(*executor.ExecError)
 	if !ok || ee.Message != `invalid input syntax for type smallint: "1a"` || ee.Code != "22P02" {
 		t.Errorf("smallint '1a': %v", err)
 	}
-	if err := executor.ValidateBindParamInput("42", "int2"); err != nil {
-		t.Errorf("smallint '42': %v", err)
+	if d, err := executor.BindParamInput(&executor.Context{}, "42", "int2"); err != nil || d.Int != 42 {
+		t.Errorf("smallint '42': %v %v", d, err)
 	}
 	if got := bindParamContext("", 2, "1a", -1); got != "unnamed portal parameter $2 = '1a'" {
 		t.Errorf("context: %q", got)

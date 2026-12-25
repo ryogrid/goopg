@@ -83,7 +83,7 @@ func resolveMathCall(fc *FuncCall, x *parser.FuncCall, cat catalog.Catalog) (err
 	}
 	numbers := []uint32{parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.NumericOID, parsefunc.Float4OID, parsefunc.Float8OID}
 	if fn.ProcInfo == nil || fn.OID >= parsefunc.FirstGenbkiObjectID || slices.ContainsFunc(fn.Declared, func(o uint32) bool { return !slices.Contains(numbers, o) }) {
-		return nil // trunc(macaddr), width_bucket(anycompatible, anycompatiblearray)
+		return checkBuiltinCall(fc, called, false, cat) // trunc(macaddr), width_bucket(anycompatible, anycompatiblearray)
 	}
 	fc.Args = slices.Clone(fc.Args)
 	if len(given) == 1 && (called.Name == "round" || called.Name == "trunc") && fn.Declared[0] == parsefunc.NumericOID {
@@ -182,6 +182,15 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 			fc.ResultType = c.GoopgTypeName(fn.Result)
 		}
 		return nil
+	}
+	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+		actual := make([]uint32, len(given))
+		for i, g := range given {
+			actual[i] = g.Type
+		}
+		if err := c.Enforce(fn, actual); err != nil {
+			return analysisError(0, err)
+		}
 	}
 	defaults, err := parseDefaults(fn, false)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // reduceOuterJoins is reduce_outer_joins (prepjointree.c) for one FROM item: an
@@ -434,7 +435,7 @@ func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
 // isStrictOp reports whether a binary operator is strict — that is, it returns
 // NULL (not TRUE or FALSE) when any operand is NULL.
 //
-// Comparison operators (=, <>, <, <=, >, >=) are always strict in PG (every
+// PG's comparison operators (=, <>, <, <=, >, >=) are always strict (every
 // btree operator class member must be strict). For these we take the fast path
 // without consulting the catalog.
 //
@@ -443,6 +444,16 @@ func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
 // proisstrict flag via catalog.IsStrictProc. When operand types can't be
 // resolved, we return false (conservative).
 func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) bool {
+	if name, ok := parsefunc.BinaryOpNames[op]; ok && catalog.NonStrictUserOperatorNamed(cat, name) {
+		// The operands could be of that operator, unless PostgreSQL's fits exactly.
+		if tableMap == nil {
+			return false
+		}
+		l, r := operandTypes(left, right, tableMap, cat)
+		if _, ok := catalog.LookupOperatorForNode(name, l, r); !ok || l == 0 || r == 0 {
+			return false
+		}
+	}
 	// Fast path: comparison operators are always strict.
 	if isStrictCompareOp(op) {
 		return true
@@ -460,8 +471,7 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 		return false
 	}
 
-	leftType := resolveExprType(left, tableMap, cat)
-	rightType := resolveExprType(right, tableMap, cat)
+	leftType, rightType := operandTypes(left, right, tableMap, cat)
 	if leftType == 0 || rightType == 0 {
 		return false // can't resolve types; conservative
 	}
@@ -480,10 +490,29 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 	return catalog.IsStrictProc(opEntry.Code)
 }
 
+// operandTypes are the types of the operands of an operator, 0 if not known. A literal
+// takes that of the other side.
+func operandTypes(left, right parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) (l, r uint32) {
+	l, r = resolveExprType(left, tableMap, cat), resolveExprType(right, tableMap, cat)
+	if _, ok := left.(*parser.StringConst); ok && l == 0 {
+		l = r
+	}
+	if _, ok := right.(*parser.StringConst); ok && r == 0 {
+		r = l
+	}
+	return l, r
+}
+
 // resolveExprType tries to determine the OID type of a parser expression by
 // looking up the column's type in tableMap. Returns 0 if the type can't be
 // resolved.
 func resolveExprType(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) uint32 {
+	if x, ok := e.(*parser.CastExpr); ok {
+		return catalog.TypeNameToOID(x.Type.Name)
+	}
+	if x, ok := e.(*parser.IntegerConst); ok && x.Value == int64(int32(x.Value)) {
+		return catalog.TypeNameToOID("int4")
+	}
 	colRef, ok := e.(*parser.ColumnRef)
 	if !ok {
 		return 0

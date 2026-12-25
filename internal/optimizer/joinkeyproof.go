@@ -34,6 +34,7 @@ package optimizer
 // pairs and substitute `1/ref_tuples`.
 
 import (
+	"slices"
 	"math"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -88,13 +89,14 @@ func uniqueKeyColumnSets(cat catalog.Catalog, tbl *catalog.Table) [][]string {
 // (sameBtreeFamily). An operator class other than the type's default may
 // define another equality; the pattern classes do not.
 func provesUnique(idx *catalog.Index, inhParent bool) bool {
+	return provesUniqueExprs(idx, inhParent) && !slices.Contains(idx.Columns, "")
+}
+
+// provesUniqueExprs is provesUnique for a caller that matches the expressions of
+// the index too.
+func provesUniqueExprs(idx *catalog.Index, inhParent bool) bool {
 	if idx == nil || inhParent || !idx.Unique || !idx.IsImmediate() || idx.HasPredicate || len(idx.Columns) == 0 {
 		return false
-	}
-	for _, c := range idx.Columns {
-		if c == "" {
-			return false
-		}
 	}
 	for _, opc := range idx.ColOpClasses {
 		switch opc {

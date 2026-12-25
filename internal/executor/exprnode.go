@@ -234,7 +234,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// Float-typed arithmetic must use evalExprSlot's float64 path; the
 		// fast path's exact arithmetic diverges from PostgreSQL float8 output.
 		// The containment operators of jsonb and ^ are found by their operands' types.
-		if isFloatResultType(t.ResultType) || isJSONBContains(t) || isNumericPower(t) {
+		if isFloatResultType(t.ResultType) || isJSONBContains(t) || comparesArrayElems(t) || isNumericPower(t) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx

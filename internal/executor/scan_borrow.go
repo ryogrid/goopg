@@ -77,13 +77,21 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 	return true
 }
 
-// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself.
+// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
+// does the same for a foreign scan, which can have a projection.
 func markGatherMergeBorrow(op Operator) {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
 	}
-	if gm, ok := op.(*gatherMergeOp); ok {
-		gm.borrowOut = true
+	switch o := op.(type) {
+	case *gatherMergeOp:
+		o.borrowOut = true
+	case *foreignScanOp: // its values are its own, too
+		o.borrowRows = true
+	case *projectOp:
+		if scansForeign(o.child) {
+			markGatherMergeBorrow(o.child)
+		}
 	}
 }
 
@@ -95,6 +103,14 @@ func BorrowRows(op Operator) {
 		op = it.tree.borrowBelow(it.rootIdx)
 	}
 	markScanBorrowChain(op)
+}
+
+func scansForeign(op Operator) bool {
+	if io, ok := op.(*instrumentedOp); ok {
+		op = io.inner
+	}
+	_, ok := op.(*foreignScanOp)
+	return ok
 }
 
 // markScanBorrowChain hands the seq scan at the bottom of op the borrow
@@ -144,6 +160,10 @@ func markScanBorrowChain(op Operator) {
 			// a later Next(). TPC-H Q17's SubPlan, Aggregate(avg) over a
 			// Bitmap Heap Scan on lineitem, cloned every fetched row
 			// (M0122-0012 C21).
+			o.borrowRows = true
+			return
+		case *foreignScanOp:
+			// Only the row is reused, its values are memory of their own.
 			o.borrowRows = true
 			return
 		case *projectOp:
@@ -210,9 +230,7 @@ func markScanBorrowChain(op Operator) {
 			return
 		case *asyncAppendOp:
 			for _, m := range o.members {
-				if m.areq == nil {
-					markScanBorrowChain(m.op)
-				}
+				markScanBorrowChain(m.op) // a member is asked again only when its row is used up
 			}
 			return
 		default:

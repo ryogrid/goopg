@@ -539,6 +539,23 @@ func (t HeapTuple) MarshalBinary() ([]byte, error) {
 		return nil, fmt.Errorf("null bitmap of %d bytes does not fit under t_hoff=%d", len(t.Bitmap), hoff)
 	}
 	out := make([]byte, hoff+len(t.Data))
+	t.putHeader(out, hoff)
+	copy(out[hoff:], t.Data)
+	return out, nil
+}
+
+// MarshalInto is MarshalBinary for a buffer that has t.Data in its place already.
+func (t *HeapTuple) MarshalInto(out []byte) error {
+	hoff := int(t.Header.Hoff)
+	if len(out) != hoff+len(t.Data) || hoff < maxAlign8(SizeOfHeapTupleHeaderData+len(t.Bitmap)) {
+		return fmt.Errorf("t_hoff %d with a bitmap of %d bytes, data of %d and a buffer of %d", hoff, len(t.Bitmap), len(t.Data), len(out))
+	}
+	t.putHeader(out, hoff)
+	return nil
+}
+
+// putHeader writes what is before the data of the tuple. The rest of out is zero.
+func (t *HeapTuple) putHeader(out []byte, hoff int) {
 	binary.LittleEndian.PutUint32(out[0:4], uint32(t.Header.Xmin))
 	binary.LittleEndian.PutUint32(out[4:8], uint32(t.Header.Xmax))
 	binary.LittleEndian.PutUint32(out[8:12], uint32(t.Header.Xvac))
@@ -549,8 +566,6 @@ func (t HeapTuple) MarshalBinary() ([]byte, error) {
 	if len(t.Bitmap) > 0 {
 		copy(out[SizeOfHeapTupleHeaderData:SizeOfHeapTupleHeaderData+len(t.Bitmap)], t.Bitmap)
 	}
-	copy(out[hoff:], t.Data)
-	return out, nil
 }
 
 // ParseHeapTuple decodes one on-page tuple payload, copying the
@@ -783,11 +798,16 @@ func HeapInsertTargetFreeSpace(tupleLen, fillfactor int) int {
 // PageAddHeapTuple appends a tuple to the page and returns the 1-based
 // line-pointer slot number.
 func PageAddHeapTuple(p Page, t HeapTuple) (uint16, error) {
-	h, err := Header(p)
+	raw, err := t.MarshalBinary()
 	if err != nil {
 		return 0, err
 	}
-	raw, err := t.MarshalBinary()
+	return PageAddMarshaledTuple(p, raw)
+}
+
+// PageAddMarshaledTuple is PageAddHeapTuple for the bytes of a tuple.
+func PageAddMarshaledTuple(p Page, raw []byte) (uint16, error) {
+	h, err := Header(p)
 	if err != nil {
 		return 0, err
 	}

@@ -254,7 +254,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 		colExprs = maps.Clone(rel.memberKeys)
 		addConstEquatedColumns(colExprs, rel)
 	} else if s.hasUsefulPathkeys(rel) {
-		colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+		colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 		if i, ok := s.baseRelIndex2(rel.Relids); ok {
 			addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
 		}
@@ -262,7 +262,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 	}
 	var cands []paramIndexClause
 	if s.clauses != nil && rel.memberKeys == nil {
-		cands = indexableJoinClausesFor(rel.Relids, s.clauses.all)
+		cands = indexableJoinClausesFor(rel.Relids, s.clauses.all, leafExprKeyOf(rel.baseLeaf))
 	}
 	// The index-only arm (check_index_only on the child): the parent's
 	// needed columns, read under the member's alias, against the child
@@ -281,7 +281,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 			continue
 		}
 		if len(conjuncts) > 0 {
-			s.addOneRestrictionIndexPath(s.cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages)
+			s.addRestrictionPathsOf(s.cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages)
 		}
 		if colExprs != nil && rel.memberKeys == nil {
 			// The child's expression index columns name the query's
@@ -360,7 +360,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		// paths undercut the appendrel's seq scans on goopg's cost model
 		// where PG keeps them (regress aggregates' p_t1).
 		unrestricted := f == nil || f.Predicate == nil
-		ordered := len(s.queryPathkeys) > 0 || !single && len(mergeableColumnExprsFor(rel.Relids, s.clausesAll())) > 0
+		ordered := len(s.queryPathkeys) > 0 || !single && len(mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))) > 0
 		if unrestricted && !foreign && (!ordered || ps != nil && membersCarryFilters(so)) {
 			// Members whose scans already carry the WHERE quals (pushed
 			// down before the search) are a restricted appendrel without

@@ -290,9 +290,6 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		}
 		return err
 	}
-	if in.SplicedArray && len(in.SplicedCasts) > 0 {
-		return nil
-	}
 	// The constants are one array of their common type.
 	var constants []Expr
 	if !in.SplicedArray {
@@ -437,7 +434,7 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 	for i := range c.Whens {
 		results = append(results, &c.Whens[i].Then)
 	}
-	if cat == nil {
+	if cat == nil || c.PlaceHolder {
 		return nil
 	}
 	t := newLiteralTyper(cat)

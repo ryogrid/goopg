@@ -772,6 +772,9 @@ func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64,
 	if ri.ojHeld || ri.delayed && relLevel(ri.reads) == 1 {
 		return s.orConjunctSelectivity(ri.clause)
 	}
+	if d, ok := ri.clause.(*IsDistinctFromExpr); ok {
+		return s.orConjunctSelectivity(d)
+	}
 	bo, ok := ri.clause.(*BinaryOp)
 	if !ok {
 		return defaultUnhandledClauseSel, true
@@ -967,6 +970,12 @@ func (s *searchCtx) orConjunctSelectivity(c Expr) (float64, bool) {
 		return sel, true
 	}
 	bo, isBin := c.(*BinaryOp)
+	if d, ok := c.(*IsDistinctFromExpr); ok { // clause_selectivity: the negation of its operator =
+		bo, isBin = &BinaryOp{Op: parser.OpNe, Left: d.Left, Right: d.Right}, true
+		if d.Negated {
+			bo.Op = parser.OpEq
+		}
+	}
 	if !isBin || bo.Op != parser.OpEq && bo.Op != parser.OpNe {
 		return sel, true
 	}

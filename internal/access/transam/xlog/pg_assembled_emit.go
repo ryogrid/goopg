@@ -168,15 +168,11 @@ func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 		mainData[2] |= xlogHeapInsertAllVisibleCleared
 	}
 
-	body, err := assembleXLogRecord(mainData, []BlockRef{block})
-	if err != nil {
-		return nil, err
-	}
 	info := xlogHeapInsert
 	if initPage {
 		info |= xlogHeapInit
 	}
-	return framePGAssembled(RmgrHeap, info, xid, body), nil
+	return framedAssemble(RmgrHeap, info, xid, mainData, []BlockRef{block})
 }
 
 // logicallyLogged is RelationIsLogicallyLogged for the relation file rel:

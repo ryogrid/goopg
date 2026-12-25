@@ -58,6 +58,10 @@ type indexScanInputs struct {
 	relTuples   float64 // baserel->tuples, pre-restriction
 	indexPages  float64 // index->pages
 	indexTuples float64 // index->tuples
+	// predicateInSelectivity: selectivity counts the predicate of a partial index
+	// (withPartialPredicate), so it is a share of the relation's rows. Otherwise it
+	// is taken as one of the index's.
+	predicateInSelectivity bool
 	treeHeight  int     // index->tree_height
 	// selectivity is `indexSelectivity`: the fraction of the heap the index
 	// quals admit. 1.0 for an ordering-only scan, which is the only kind this
@@ -349,6 +353,9 @@ func btreeIndexAMCostPages(cp costParams, in indexScanInputs) (startup, total, i
 		boundSel = in.selectivity
 	}
 	numIndexTuples := boundSel * in.indexTuples
+	if in.predicateInSelectivity {
+		numIndexTuples = boundSel * in.relTuples
+	}
 	if numIndexTuples < 0 {
 		numIndexTuples = 0
 	}

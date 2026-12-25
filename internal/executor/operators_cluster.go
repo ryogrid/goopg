@@ -88,6 +88,9 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 		}
 		return nil, o.many(o.partitionsToCluster(idx), false)
 	}
+	if err := checkTableNotInUse(o.ctx, tbl, "CLUSTER"); err != nil {
+		return nil, err
+	}
 	if idx != nil {
 		if err := checkClusterable(idx); err != nil {
 			return nil, err

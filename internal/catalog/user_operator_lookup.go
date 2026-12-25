@@ -1,5 +1,7 @@
 package catalog
 
+import "slices"
+
 // OperandOIDs is the operator's oprleft and oprright, 0 for a missing operand.
 func (o *UserOperator) OperandOIDs() (left, right uint32) {
 	left, right = o.LeftOID, o.RightOID
@@ -42,6 +44,29 @@ func (c *InMemory) hasUserOperator(name string, db uint32) bool {
 		}
 	}
 	return false
+}
+
+// NonStrictUserOperatorNamed reports whether CREATE OPERATOR made an operator of this
+// name whose function is called for NULLs too.
+func NonStrictUserOperatorNamed(cat Catalog, name string) bool {
+	if !UserOperatorNamed(cat, name) {
+		return false
+	}
+	im := BaseInMemory(cat)
+	var funcs []uint32
+	im.mu.RLock()
+	for _, op := range im.userOperators {
+		if op.Name == name && op.FuncOID != 0 {
+			funcs = append(funcs, op.FuncOID)
+		}
+	}
+	im.mu.RUnlock()
+	return slices.ContainsFunc(funcs, func(oid uint32) bool {
+		if r := im.routines.LookupByOID(oid); r != nil {
+			return !r.Strict
+		}
+		return !IsStrictProc(oid)
+	})
 }
 
 // BaseInMemory is the catalog under cat's wrappers, or nil.

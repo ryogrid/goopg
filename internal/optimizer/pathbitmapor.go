@@ -61,31 +61,47 @@ func combineOr(arms []Expr) Expr {
 // M0148-0001c3a4 (a)); ok is kept for the callers' contract and is always
 // true. The operand type part of PG's key (opno, inputcollid) is
 // approximated by the key's literal kind (keyTypeTag).
-func groupSimilarOrArgs(tbl *catalog.Table, indexes []*catalog.Index, arms []Expr) ([]Expr, bool) {
+func groupSimilarOrArgs(cat catalog.Catalog, tbl *catalog.Table, indexes []*catalog.Index, leaf Node, arms []Expr) ([]Expr, bool) {
 	type armKey struct {
 		col, typ string
 		op       parser.OpCode
 	}
 	keyCols := map[string]bool{}
+	exprKeys := scanExprKeys(belowFilters(leaf))
+	seen := tbl // with a column for each expression key
+	if len(exprKeys) > 0 {
+		seen = exprKeyTable(tbl, exprKeys)
+	}
 	for _, idx := range indexes {
 		if !idx.HasStorage() || idx.DeclaredHash {
 			continue
 		}
-		for _, c := range idx.Columns {
+		for i, c := range idx.Columns {
+			if c == "" {
+				id, _ := indexExprID(cat, idx, i, tbl)
+				k := exprKeyByID(exprKeys, id)
+				if k < 0 {
+					continue
+				}
+				c = exprKeys[k].name
+			}
 			keyCols[c] = true
 		}
 	}
 	keys := make([]*armKey, len(arms))
 	for i, arm := range arms {
+		if len(exprKeys) > 0 {
+			arm, _ = replaceExprKeys(arm, exprKeys, len(tbl.Columns), func(int) bool { return true })
+		}
 		bin, ok := arm.(*BinaryOp)
 		if !ok {
 			continue
 		}
 		cr, val, colOnRight, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
-		if !ok || cr.Index < 0 || cr.Index >= len(tbl.Columns) {
+		if !ok || cr.Index < 0 || cr.Index >= len(seen.Columns) {
 			continue
 		}
-		name := tbl.Columns[cr.Index].Name
+		name := seen.Columns[cr.Index].Name
 		if !keyCols[name] {
 			continue
 		}
@@ -642,7 +658,7 @@ func (s *searchCtx) bitmapOrPathsFor(
 		if bin, ok := conj.(*BinaryOp); !ok || bin.Op != parser.OpOr || bin.Nested {
 			continue
 		}
-		arms, ok := groupSimilarOrArgs(tbl, indexes, flattenExprOr(conj))
+		arms, ok := groupSimilarOrArgs(s.cat, tbl, indexes, leaf, flattenExprOr(conj))
 		if !ok {
 			continue
 		}
@@ -1048,7 +1064,7 @@ func predicateImpliedBy(clause, predicate Expr) bool {
 			return false
 		default:
 			return exprEqual(clause, predicate) || provePartialIndexPredicate(predicate, clause) ||
-				operatorPredicateProof(clause, predicate)
+				operatorPredicateProof(clause, predicate) || atomImplies(clause, predicate)
 		}
 	}
 }

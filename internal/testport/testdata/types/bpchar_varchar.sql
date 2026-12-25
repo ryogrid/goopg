@@ -1,0 +1,12 @@
+select 'a '::bpchar = 'a'::bpchar, 'a '::bpchar = 'a  '::varchar, 'a '::bpchar = 'a  '::text, 'a'::bpchar = 'a  ', 'a '::bpchar < 'a'::bpchar, 'a '::bpchar in ('a','b'), 'a '::bpchar||'x', 'a '::bpchar::text||'x', length('a '::bpchar), 'a'::char(3) = 'a '::varchar, octet_length('a '::bpchar), 'a '::bpchar is distinct from 'a'::varchar, nullif('a '::bpchar,'a'), case 'a '::bpchar when 'a' then 1 end, greatest('a '::bpchar,'a'::bpchar) ;
+create table b1(c bpchar, d char(3), v varchar, t text); insert into b1 values ('a','a','a ','a'),('a ','a','a','a '),('b','b','b','b');
+select c, count(*) from b1 group by c order by c; select count(distinct c) from b1; select distinct d from b1;
+select x.c||'|', y.v||'|' from b1 x, b1 y where x.c = y.v order by 1,2;select x.d, y.v||'|' from b1 x, b1 y where x.d = y.v order by 1,2;
+set enable_hashjoin=off; select x.d, y.v||'|' from b1 x join b1 y on x.d = y.v order by 1,2; set enable_mergejoin=off;select x.d, y.v||'|' from b1 x join b1 y on x.d = y.v order by 1,2; select x.d, y.t||'|' from b1 x join b1 y on x.d = y.t order by 1,2;
+create index on b1(d); create index on b1(v); create index on b1(c); set enable_seqscan=off; reset enable_hashjoin; 
+select v||'|' from b1 where v = 'a'::bpchar order by 1; select d from b1 where d = 'a '::varchar;select c||'|' from b1 where c = 'a   ' order by 1;
+select d in (select v from b1), v in (select d from b1), d = any(array['a ']::varchar[]) from b1 order by 1,2; select v from b1 union select d from b1 order by 1;
+select v||'|' from b1 where v in (select d from b1) order by 1; select v||'|' from b1 where v not in (select d from b1) order by 1;
+drop table b1;
+create table k(c char(4), e varchar(3), d char(4)[]); insert into k values('a','a ','{a}');
+select c = e, c < 'a   ', c='a   ', c>=e, lower(c)=e, c::bpchar = e, d[1]=e, d[1] = 'a  ', d[1] < 'a   ', d[1]=c, coalesce(c,'x')=e from k; drop table k;
