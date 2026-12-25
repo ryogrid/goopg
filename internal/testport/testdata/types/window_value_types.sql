@@ -1,0 +1,13 @@
+create table lgt(a int, b text, c numeric, d date, r int4range, arr int[]); insert into lgt values (1,'x',1.5,'2020-01-01','[1,3)','{1}'),(null,null,null,null,null,null);
+select pg_typeof(lag(a is null) over ()), pg_typeof(lag(a+1) over ()), pg_typeof(first_value(a is null) over ()), pg_typeof(lag((a is null)::int) over ()) from lgt;
+select a and before from (select a is not null as a, lag(a is null) over () as before from lgt) s;
+select pg_typeof(lag(a) over ()), pg_typeof(lag(c*2) over ()), pg_typeof(lead(d+1) over ()), pg_typeof(lag(b||'y') over ()), pg_typeof(nth_value(c+1,1) over ()), pg_typeof(last_value(arr||1) over ()), pg_typeof(lag(arr||1) over ()), pg_typeof(lag(now()) over ()), pg_typeof(lag(r) over()) from lgt;
+select pg_typeof(lag(a, 1, 1.5) over ()), pg_typeof(lead(a,1,a) over ()), pg_typeof(lag('x') over ()), pg_typeof(lag('x'::text,1,'y') over ()), pg_typeof(lag(null) over ()), pg_typeof(lag(a > 1,1,false) over ()) from lgt;
+select pg_typeof(lag(case when a>1 then 1.5 else a end) over ()), pg_typeof(lag(row(1,2)) over ()), pg_typeof(lag(count(*)) over ()), pg_typeof(lag(sum(a)) over ()), pg_typeof(lag(sum(a)+1) over ()) from lgt;
+select lag(a,1,1.5) over (order by a) + 0.5 from lgt; select lag(a+1) over (order by a) + 1, lag(c+1) over (order by a) || 'x' from lgt;
+create table lc as select lag(a+1) over () x, lead(a>1,1,true) over () z, first_value(c*2) over () w from lgt; select attname, atttypid::regtype from pg_attribute where attrelid='lc'::regclass and attnum>0;
+select a, lag(a, 1, 0.5) over (order by a) + 1 x, lead(b, 1, 'none') over (order by a) y, lag(d, 1, '2000-01-01') over (order by a) + 1 z, nth_value(a > 0, 1) over (order by a) and true w from lgt order by a;
+create table lge(v text collate "C"); create domain pd as int check (value > 0); create type lct as (a int, b text); create table lg3(e pd, k lct, s smallint, v varchar(3)); insert into lg3 values (1, (1,'a'), 3, 'abc');
+select pg_typeof(lag(k) over ()), pg_typeof(lag(s) over ()), pg_typeof(lag(v) over ()), pg_typeof(lag(e,1,2) over ()), pg_typeof(lag(s,1,2) over ()) from lg3;
+select first_value(k) over (), lag(k,0) over () = k, lag(v,0,'abcdef') over () || 'x', lag(s,1,100000) over () from lg3;
+create view lv as select lag(a+1) over () x, lead(d+1) over () y, lag(a is null) over () z from lgt; select attname, atttypid::regtype from pg_attribute where attrelid='lv'::regclass and attnum>0;
