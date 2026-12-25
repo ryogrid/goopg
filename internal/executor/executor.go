@@ -450,6 +450,11 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
+		if p.Hashed {
+			unique := newHashedDistinct(p, p.KeyCols, child)
+			unique.unordered = true
+			return maybeInstrument(p, unique, scope), nil
+		}
 		return maybeInstrument(p, newDistinctOnOp(p, child), scope), nil
 	case *optimizer.SetOp:
 		if p.AsyncAppend {

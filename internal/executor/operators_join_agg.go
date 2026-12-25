@@ -2820,7 +2820,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 
 	if o.hashesOneSet() {
-		o.hashed = newHashAgg(o, ctx)
+		o.hashed = newHashAgg(o, ctx, o.plan)
 		return o.hashed.fill(o.child.Next)
 	}
 

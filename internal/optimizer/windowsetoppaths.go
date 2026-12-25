@@ -884,7 +884,7 @@ func sortedArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node,
 
 // setOpArmSortedAllCols reports whether a set-operation arm's finished plan
 // is sorted on all of its output columns ascending (NULLS LAST): a sort-based
-// DISTINCT (a Unique — goopg's DistinctOn over every column, or Distinct —
+// DISTINCT (a Unique, which is a DistinctOn over every column,
 // over a Sort whose keys are the output columns in order), or a nested
 // sorted INTERSECT / EXCEPT, whose merge emits in that order. Anything else —
 // a hashed DISTINCT, a bare scan — answers false, so the sorted candidate is
@@ -908,8 +908,6 @@ func setOpArmSortedAllCols(n Node) bool {
 				return false
 			}
 		}
-		child = x.Child
-	case *Distinct:
 		child = x.Child
 	default:
 		return false

@@ -10,142 +10,156 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
-// distinctOp filters duplicate rows from its child operator.
-// It buffers all rows in memory and deduplicates using the same string-key
-// approach as the recursive UNION dedup. M0097-0005.
+// distinctOp removes duplicate rows by hashing, as the HashAggregate that PostgreSQL
+// has for DISTINCT, UNION and the unique inner side of a semi join. M0097-0005.
 type distinctOp struct {
-	plan   *optimizer.Distinct
+	plan   optimizer.Node
 	child  Operator
-	ctx    *Context
-	rows   []Row
-	idx    int
 	schema optimizer.Schema
-	// junkPos marks resjunk (rowmark ctid) positions excluded from the
-	// dedup key — a unique ctid datum would otherwise make every row
-	// distinct. M0143-0009.
-	junkPos map[int]bool
-	// forms are those of the columns in dedup keys and in the output-order
-	// comparison: a char(20) 'x' and a char(5) 'x' are one row. M0146.
-	forms keyForms
-	// colText flags character-string columns, whose output-order
-	// comparison is plain text whatever the values look like (M0146-0053).
-	colText []bool
+	agg    *aggregateOp // without aggregates; nil if there is no column to compare
+	// order says where in the keys and then the other columns of a group each column
+	// of the row is; nil if they are in the order of the row.
+	order []int
 	// unordered skips the output sort: the consumer is a hashed aggregate
 	// whose result does not depend on input order (markDistinctUnordered).
 	unordered bool
+	done      bool // of a row without columns
+	slot      MaterializedSlot
 }
 
+// newDistinctOp compares all columns but the resjunk ones: the ctid of a rowmark
+// would make every row distinct. M0143-0009.
 func newDistinctOp(p *optimizer.Distinct, child Operator) *distinctOp {
-	var junk map[int]bool
+	var keys []int
 	for i, c := range p.Output() {
-		if c.Resjunk {
-			if junk == nil {
-				junk = map[int]bool{}
-			}
-			junk[i] = true
+		if !c.Resjunk {
+			keys = append(keys, i)
 		}
 	}
-	return &distinctOp{plan: p, child: child, schema: p.Output(), junkPos: junk,
-		forms: schemaKeyForms(p.Output()), colText: characterStringSchemaCols(p.Output())}
+	return newHashedDistinct(p, keys, child)
+}
+
+func newHashedDistinct(p optimizer.Node, keys []int, child Operator) *distinctOp {
+	o := &distinctOp{plan: p, child: child, schema: p.Output()}
+	if len(keys) == 0 {
+		return o
+	}
+	grouping := optimizer.DistinctAggregate(p, keys)
+	o.agg = newAggregateOp(grouping, child)
+	o.agg.retainOwned = true
+	// A char(20) 'x' and a char(5) 'x' are one row. M0146.
+	o.agg.gkForms = schemaKeyForms(grouping.Output()[:len(keys)])
+	at := make([]int, len(o.schema))
+	for i := range at {
+		at[i] = -1
+	}
+	for i, k := range keys {
+		at[k] = i
+	}
+	next := len(keys)
+	for i := range at {
+		if at[i] < 0 {
+			at[i] = next
+			next++
+		}
+		if at[i] != i {
+			o.order = at
+		}
+	}
+	return o
 }
 
 func (o *distinctOp) Schema() optimizer.Schema { return o.schema }
 
 func (o *distinctOp) Open(ctx *Context) error {
-	o.ctx = ctx
-	// Reset accumulation state so re-Open re-drains from scratch.
-	// Neither Open nor Close cleared these before Stage 9 (S2c): a
-	// SubPlan handle re-running a DISTINCT body accumulated the
-	// previous outer row's rows and kept a stale cursor (found by
-	// matrix row M12). Same unconditionally-correct pattern as the
-	// Stage-7 limitOp reset.
-	o.rows = nil
-	o.idx = 0
-	if err := o.child.Open(ctx); err != nil {
+	o.done = false
+	o.slot.schema = o.schema
+	if o.agg != nil {
+		o.agg.ctx = ctx
+		o.agg.closeHashed()
+	}
+	if err := o.child.Open(ctx); err != nil || o.agg == nil {
 		return err
 	}
-	// Drain all rows and deduplicate.
-	seen := make(map[string]struct{})
-	var keyBuf []byte
-	rowN := 0
-	for {
-		// Cancellation: check ctx.Err() every 1024 rows so a
-		// CancelRequest (or the client-EOF watcher) interrupts a
-		// DISTINCT over a multi-million-row child. Same throttled
-		// pattern as runNestedLoop (M0058-0005 family); this loop was
-		// part of the csq-S6 spin incident's plan (`Unique` over a
-		// 6 M-row lineitem scan).
-		rowN++
-		if rowN&0x3FF == 0 && ctx.Ctx != nil {
-			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return statementCanceled(cerr)
-			}
-		}
-		slot, err := o.child.Next()
-		if err == EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if slot == nil {
-			continue
-		}
-		row := slot.Row()
-		// The key is built in a reused buffer and looked up without
-		// allocating; only a row that starts a new key is cloned (the child
-		// slot is reused) and keeps a key string (M0122-0012 slice 70).
-		keyBuf = appendRowKeyTrimmed(ctx, keyBuf[:0], row, o.junkPos, o.forms)
-		if _, dup := seen[string(keyBuf)]; dup {
-			continue
-		}
-		seen[string(keyBuf)] = struct{}{}
-		o.rows = append(o.rows, cloneRowOwned(row))
+	o.agg.compileAggExprs()
+	h := newHashAgg(o.agg, ctx, o.plan)
+	o.agg.hashed = h
+	if err := h.fill(o.child.Next); err != nil {
+		return err
 	}
-	if o.unordered {
-		return nil
+	if !o.unordered && len(h.pending) == 0 {
+		o.sort(ctx, h.founded)
 	}
-	// Sort rows for deterministic output matching PostgreSQL's sort-based
-	// DISTINCT: NULL values sort last, non-null values by datum order.
-	sort.Slice(o.rows, func(i, j int) bool {
-		ri, rj := o.rows[i], o.rows[j]
-		for col := 0; col < len(ri) && col < len(rj); col++ {
+	return nil
+}
+
+// sort brings the rows in the order that PostgreSQL's sort-based DISTINCT has, with
+// NULLs last. Nobody may rely on it: PostgreSQL returns a hash table as it is, and so
+// does distinctOp when the groups did not fit in memory.
+func (o *distinctOp) sort(ctx *Context, groups []*groupRuntime) {
+	text := characterStringSchemaCols(o.agg.schema)
+	sort.Slice(groups, func(i, j int) bool {
+		ri, rj := groups[i].groupValues, groups[j].groupValues
+		for col := range ri {
 			a, b := ri[col], rj[col]
 			if a.IsNull() && b.IsNull() {
 				continue
 			}
 			if a.IsNull() {
-				return false // NULLs last
+				return false
 			}
 			if b.IsNull() {
 				return true
 			}
-			a, b = o.forms.of(ctx, col, a), o.forms.of(ctx, col, b)
-			cmp, err := compareDatumPlain(a, b, 0, col < len(o.colText) && o.colText[col])
+			a, b = o.agg.gkForms.of(ctx, col, a), o.agg.gkForms.of(ctx, col, b)
+			cmp, err := compareDatumPlain(a, b, 0, col < len(text) && text[col])
 			if err != nil || cmp == 0 {
 				continue
 			}
 			return cmp < 0
 		}
-		return len(ri) < len(rj)
+		return false
 	})
-	return nil
 }
 
 func (o *distinctOp) Next() (TupleSlot, error) {
-	if o.idx >= len(o.rows) {
+	if o.agg == nil {
+		if o.done {
+			return nil, EOF
+		}
+		o.done = true
+		return o.child.Next()
+	}
+	if o.agg.hashed == nil {
 		return nil, EOF
 	}
-	row := o.rows[o.idx]
-	o.idx++
-	if row == nil {
-		// Return an empty slot for zero-column rows (SELECT DISTINCT FROM table).
-		return SlotFromRow(o.schema, Row{}), nil
+	gr, err := o.agg.hashed.nextGroup()
+	if err != nil {
+		return nil, err
 	}
-	return SlotFromRow(o.schema, row), nil
+	row := gr.groupValues
+	if o.order != nil {
+		row = make(Row, len(o.order))
+		for i, at := range o.order {
+			if at < len(gr.groupValues) {
+				row[i] = gr.groupValues[at]
+			} else {
+				row[i] = gr.passthroughVals[at-len(gr.groupValues)]
+			}
+		}
+	} else if len(gr.passthroughVals) > 0 {
+		row = append(row[:len(row):len(row)], gr.passthroughVals...)
+	}
+	o.slot.row = row
+	return &o.slot, nil
 }
 
-func (o *distinctOp) Close() error { return o.child.Close() }
+func (o *distinctOp) Close() error {
+	if o.agg != nil {
+		o.agg.closeHashed()
+	}
+	return o.child.Close()
+}
 
 // distinctOnOp implements SELECT DISTINCT ON (key,...) by reading sorted input
 // and emitting only the first row per distinct key combination.
@@ -160,11 +174,6 @@ type distinctOnOp struct {
 	// forms are those of the DISTINCT ON keys. Equal keys are adjacent
 	// because the child's sort uses the same (evalSortKeyValue).
 	forms keyForms
-	// seen is the hashed mode's key set (plan.Hashed: PG's UNIQUE_PATH_HASH
-	// for a unique-ified semijoin RHS, M0146-0005dk) — the input is
-	// unsorted, so a key is a duplicate when it was ever seen, not only
-	// when it equals the previous row's.
-	seen map[string]struct{}
 	// keyBuf is Next's reused key buffer (appendDistinctOnKey).
 	keyBuf []byte
 }
@@ -210,10 +219,6 @@ func (o *distinctOnOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.started = false
 	o.prevKey = ""
-	o.seen = nil
-	if o.plan.Hashed {
-		o.seen = make(map[string]struct{})
-	}
 	return o.child.Open(ctx)
 }
 
@@ -229,13 +234,6 @@ func (o *distinctOnOp) Next() (TupleSlot, error) {
 		row := slot.Row()
 		// The key of the DISTINCT ON columns, in the reused buffer.
 		o.keyBuf = o.appendDistinctOnKey(o.keyBuf[:0], row)
-		if o.seen != nil {
-			if _, dup := o.seen[string(o.keyBuf)]; dup {
-				continue
-			}
-			o.seen[string(o.keyBuf)] = struct{}{}
-			return SlotFromRow(o.schema, cloneRow(row)), nil
-		}
 		if !o.started || string(o.keyBuf) != o.prevKey {
 			o.started = true
 			o.prevKey = string(o.keyBuf)
@@ -245,10 +243,7 @@ func (o *distinctOnOp) Next() (TupleSlot, error) {
 	}
 }
 
-func (o *distinctOnOp) Close() error {
-	o.seen = nil
-	return o.child.Close()
-}
+func (o *distinctOnOp) Close() error { return o.child.Close() }
 
 // aggregateIgnoresInputOrder reports whether p's result is the same for every
 // order of its input rows: a hashed (or ungrouped) aggregate whose every

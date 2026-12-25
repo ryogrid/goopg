@@ -331,6 +331,9 @@ type Context struct {
 	// SortWorkerStats below. EX0-03c.
 	SortStats map[*optimizer.Sort]SortStat
 
+	// HashAggStats is set by EXPLAIN ANALYZE, for the hashed aggregations and DISTINCTs.
+	HashAggStats map[optimizer.Node]*hashAggStat
+
 	// CTEStorage is the size of the tuplestores of WITH queries, for EXPLAIN ANALYZE.
 	CTEStorage map[string]*storageStat
 

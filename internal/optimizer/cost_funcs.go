@@ -666,8 +666,7 @@ func costAggClause(cp costParams, strategy AggStrategy, inputRows, inputStartup,
 	// `year_total` store arm (2.6M groups) priced a 3 GB hash table, spilled,
 	// and lost to a parallel sort where PG's 213-byte rows fit in 1 GB and
 	// hash. The fix2r guard widening (a fixed-width input prices a real
-	// footprint) stands: any known width fires the arm. inWidth == 0 means
-	// "no width estimate" (`addDistinctPaths`) and still declines.
+	// footprint) stands: any known width fires the arm.
 	//
 	// The arm never changes which rows a plan returns, only its cost.
 	if strategy == AggStrategyHashed && inWidth > 0 {
