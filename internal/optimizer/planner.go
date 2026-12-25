@@ -911,6 +911,8 @@ type resolveContext struct {
 	// — the seam reads it inside tryPGShapedJoinSearch, where the
 	// emitting prefix's real leaf count is known.
 	jtPullup *jtPullup
+	// onSublinks are the sublinks in ON clauses that it can take.
+	onSublinks []onSublink
 
 	// jtScope is the jointree pipeline's leaf/link record table
 	// (M0145-0005 slice 3, jointreescope.go): what planFromItem
@@ -1169,6 +1171,9 @@ type rangeBinding struct {
 	// reachable by name from the parent query. Name resolution skips it;
 	// the derived alias resolves through resolveContext.pulledDerived.
 	pulledHidden bool
+	// chainName is the name of the relation in the ON clauses of a chain that has
+	// taken in a subquery (derivedpullup_chain.go).
+	chainName string
 	// pulledLock is then the lock on the subquery.
 	pulledLock inheritedLock
 }
@@ -2460,6 +2465,22 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	if ctx != nil {
 		pulledQuals = append(takeInnerOnSublinks(node, 0, ctx), pulledQuals...)
+		ctx.onSublinks = nullableOnSublinks(node, 0, false, ctx)
+	}
+	pullUpSublinks := func(from Node, pred Expr) {
+		ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
+		joinlistBefore := ctx.joinlist
+		ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+		numberPulledSublinks(from, s, ctx)
+		ctx.repeatPullup = func() bool {
+			if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
+				return false
+			}
+			ctx.joinlist = joinlistBefore
+			ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+			numberPulledSublinks(from, s, ctx)
+			return true
+		}
 	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// M0127-P5.6-g-iv: PG's `canonicalize_qual` (prepqual.c), which
@@ -2618,25 +2639,15 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// pulled sublink keeps its planned body, and is a SubPlan if the
 		// search declines it.
 		if f, okf := node.(*Filter); okf {
-			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
-			joinlistBefore := ctx.joinlist
-			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-			numberPulledSublinks(f.Child, s, ctx)
-			ctx.repeatPullup = func() bool {
-				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
-					return false
-				}
-				ctx.joinlist = joinlistBefore
-				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-				numberPulledSublinks(f.Child, s, ctx)
-				return true
-			}
+			pullUpSublinks(f.Child, f.Predicate)
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
 			} else if countSublinksInExpr(f.Predicate) > 0 {
 				noteSublinkRoute(spineRouteKept)
 			}
+		} else if len(ctx.onSublinks) > 0 {
+			pullUpSublinks(node, nil)
 		}
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
 		// the entire clause) leaves `node` as the bare join tree, never
@@ -2770,6 +2781,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
+		if len(ctx.onSublinks) > 0 {
+			pullUpSublinks(node, nil)
+		}
 		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
 			return nil, err
 		} else if n != nil {

@@ -289,7 +289,7 @@ func TestJointreePullupRealLeafItems(t *testing.T) {
 		t.Fatalf("pulled span = %v, want cumulative after emitting span %v", spans[1], spans[0])
 	}
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}, nil) {
 		t.Fatalf("classifyPulledQuals declined the pulled body")
 	}
 	// The correlation conjunct joins the conjunct pool directly — the
@@ -349,7 +349,7 @@ func TestJointreePullupRealLeafItemsAnti(t *testing.T) {
 	}
 	spans := buildLeafSpans(widths, semiAnti)
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}, nil) {
 		t.Fatalf("classifyPulledQuals declined the pulled body")
 	}
 	if len(ctx.joinInfoList) != 1 || ctx.joinInfoList[0].Jointype != parser.JoinAnti {
@@ -526,7 +526,7 @@ func TestJointreePullupBodyLocalQual(t *testing.T) {
 	}
 	spans := buildLeafSpans(widths, semiAnti)
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}, nil) {
 		t.Fatalf("classifyPulledQuals refused a body with a single-rel body-local qual — the M0145-0003 root cause has regressed")
 	}
 	// Both conjuncts reach the pool: the spanning correlation (relids
