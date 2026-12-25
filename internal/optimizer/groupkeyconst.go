@@ -154,6 +154,18 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 	return c
 }
 
+// writtenCollation reports a COLLATE in e: the equality can then have another
+// collation than the sort order of the column.
+func writtenCollation(e Expr) bool {
+	found := false
+	walkExprTree(e, func(x Expr) {
+		if _, ok := x.(*CollateExpr); ok {
+			found = true
+		}
+	})
+	return found
+}
+
 // columnEqualities are columns that conditions of a tree of joins make equal to a
 // constant or to each other on every row, by their places in its output.
 type columnEqualities struct {
@@ -172,7 +184,7 @@ func equalitiesOf(n Node, cat catalog.Catalog) columnEqualities {
 		}
 		for _, q := range splitAnd(pred) {
 			b, ok := q.(*BinaryOp)
-			if !ok || b.Op != parser.OpEq || castColumn(b.Left, b.Right) {
+			if !ok || b.Op != parser.OpEq || castColumn(b.Left, b.Right) || writtenCollation(b) {
 				continue
 			}
 			l, lok := b.Left.(*ColumnRef)
