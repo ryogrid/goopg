@@ -18,7 +18,7 @@ func evalArrayAssign(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if err != nil {
 		return NullDatum, err
 	}
-	point := strings.EqualFold(x.ReturnType, "point")
+	point := x.ReturnType == "point"
 	delim := array.ElemDelim(strings.TrimSuffix(x.ReturnType, "[]"))
 	if point {
 		delim = ','

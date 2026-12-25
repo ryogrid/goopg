@@ -174,6 +174,8 @@ type searchCtx struct {
 	// and means "no join qual anywhere", which phase 1's clauseless branch
 	// handles; every predicate on it is nil-safe. Set by `joinSearch`.
 	clauses *restrictInfoList
+	// conjuncts are what clauses is made of, for what comes before that.
+	conjuncts []Expr
 
 	// builder is the sizing-and-costing collaborator `makeJoinRel` calls —
 	// P5.6's calcJoinrelSize and P5.4's add_paths_to_joinrel

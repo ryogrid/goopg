@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -9,7 +8,7 @@ import (
 // isRegTypeName reports whether name is one of the OID alias types whose
 // output function prints an object name.
 func isRegTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "regclass", "regtype", "regproc", "regprocedure", "regoper", "regoperator",
 		"regrole", "regnamespace", "regcollation", "regconfig", "regdictionary":
 		return true

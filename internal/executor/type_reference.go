@@ -24,7 +24,7 @@ func (o *ddlOp) typesOfSchema(im *catalog.InMemory, schema string) *typeReferenc
 }
 
 func (o *ddlOp) typesNamed(im *catalog.InMemory, name string) *typeReferences {
-	return o.typeReferences(im, func(_, n string) bool { return strings.EqualFold(n, name) })
+	return o.typeReferences(im, func(_, n string) bool { return n == name })
 }
 
 func (o *ddlOp) typeReferences(im *catalog.InMemory, changes func(schema, name string) bool) *typeReferences {
@@ -36,7 +36,7 @@ func (o *ddlOp) typeReferences(im *catalog.InMemory, changes func(schema, name s
 		}
 		for _, sp := range []string{name, schema + "." + name} {
 			if oid := t.resolve(sp); oid != 0 {
-				t.was[strings.ToLower(sp)] = oid
+				t.was[sp] = oid
 			}
 		}
 	}
@@ -58,7 +58,7 @@ func (o *ddlOp) typeReferences(im *catalog.InMemory, changes func(schema, name s
 	for _, tbl := range im.UserRelations(t.db) {
 		// The bare name of a row type is the relation's alone if it is unique,
 		// and does not change with the schema.
-		if sp := strings.ToLower(tbl.Schema + "." + tbl.Name); tbl.RowTypeOID != 0 && tbl.Schema != "" && changes(tbl.Schema, tbl.Name) {
+		if sp := tbl.Schema + "." + tbl.Name; tbl.RowTypeOID != 0 && tbl.Schema != "" && changes(tbl.Schema, tbl.Name) {
 			t.was[sp] = tbl.RowTypeOID
 		}
 	}
@@ -75,7 +75,7 @@ func (t *typeReferences) resolve(name string) uint32 {
 		bare = name
 	}
 	in := func(ns uint32) bool {
-		return !qualified || strings.EqualFold(t.im.SchemaNameForOID(typeNamespace(ns)), schema)
+		return !qualified || t.im.SchemaNameForOID(typeNamespace(ns)) == schema
 	}
 	if e, ok := t.im.LookupEnum(bare, t.db); ok && in(e.NamespaceOID) {
 		return e.OID
@@ -95,7 +95,7 @@ func (t *typeReferences) resolve(name string) uint32 {
 // find is the noted type that a spelling with modifiers, brackets or the
 // underscore of an array type means, and the key of its name.
 func (t *typeReferences) find(spelled string) (key string, oid uint32) {
-	key = strings.ToLower(spelled)
+	key = spelled
 	if i := strings.IndexAny(key, "[("); i >= 0 {
 		key = key[:i]
 	}

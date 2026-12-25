@@ -73,6 +73,9 @@ func TestCopyBinaryAppliesDefaultsAndConstraints(t *testing.T) {
 	if _, err := fe.PushBinaryData(stream); err != nil {
 		t.Fatalf("PushBinaryData: %v", err)
 	}
+	if err := fe.Finish(); err != nil {
+		t.Fatal(err)
+	}
 	rows := runQuery(t, ctx, "SELECT a, b, c FROM bc")
 	if len(rows) != 1 {
 		t.Fatalf("got %d rows, want 1", len(rows))

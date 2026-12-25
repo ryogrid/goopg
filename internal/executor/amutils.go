@@ -274,7 +274,7 @@ func indexAMColumnBaseTypeIs(idx *catalog.Index, attno int, typeName string) boo
 	colName := idx.Columns[attno-1]
 	for _, col := range idx.Table.Columns {
 		if col.Name == colName {
-			return strings.EqualFold(col.Type.Name, typeName)
+			return col.Type.Name == typeName
 		}
 	}
 	return false

@@ -2184,7 +2184,9 @@ func pullUpAnyDerivedBody(in *InExpr, parent *resolveContext, cat catalog.Catalo
 // planDerivedBody plans body as a subquery in FROM and makes it the one leaf of a
 // pulled body.
 func planDerivedBody(body *parser.SelectStmt, alias string, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	wrap := &parser.SelectStmt{FromExprs: []parser.FromExpr{{Base: parser.RangeVar{Subquery: body, Alias: alias}}}}
+	wrap := &parser.SelectStmt{FromExprs: []parser.FromExpr{{Base: parser.RangeVar{Subquery: body, Alias: alias}}},
+		// The join reads all columns of the body.
+		Targets: []parser.ResTarget{{Expr: parser.NewStarExpr(body.Pos(), "", "")}}}
 	// M0146-0058: the wrap is planned WITHOUT the FROM-subquery pull-up.
 	// The leaf must be the body's whole plan — PG's subquery RTE. Through
 	// planFromClause, M0146-0028's pull-up flattened a body

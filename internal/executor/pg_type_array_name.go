@@ -365,7 +365,7 @@ func checkRenamedTypeName(ctx *Context, ns uint32, name string) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
-	old, ok := pgTypeByName(ctx, strings.ToLower(name), typeNamespace(ns))
+	old, ok := pgTypeByName(ctx, name, typeNamespace(ns))
 	if !ok {
 		return nil
 	}
@@ -410,11 +410,11 @@ func (o *ddlOp) checkRangeTypeNames(s *parser.CreateTypeStmt) error {
 		}
 		return &ExecError{Code: "42710", Message: fmt.Sprintf("type %q already exists", n)}
 	}
-	name := strings.ToLower(s.Name)
+	name := s.Name
 	if err := takeName(name); err != nil {
 		return err
 	}
-	if mr := strings.ToLower(s.RangeMultirangeName); mr != "" {
+	if mr := s.RangeMultirangeName; mr != "" {
 		return takeName(mr)
 	}
 	mr := name + "_multirange"

@@ -294,6 +294,17 @@ func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
 	return c.target.tree == nil && rv.Only && c.names(rv, tbl)
 }
 
+// computedByScan is s, the subplan of c, with the targets that the scan computes:
+// those of SET. RETURNING reads the changed row, where the ctid is another.
+func (c *foreignChange) computedByScan(s *parser.SelectStmt) *parser.SelectStmt {
+	if c == nil {
+		return s
+	}
+	set := *s
+	set.Targets = s.Targets[:len(c.set)]
+	return &set
+}
+
 // changesTree says that rv, which is tbl, is a table with foreign members that is
 // changed. The changes are made with the columns that each member has.
 func changesTree(cat catalog.Catalog, rv *parser.RangeVar, tbl *catalog.Table) bool {

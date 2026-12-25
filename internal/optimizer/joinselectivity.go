@@ -1005,7 +1005,7 @@ func (s *searchCtx) orEqualitySelectivity(bo *BinaryOp) (float64, bool) {
 		return defaultUnhandledClauseSel, true
 	}
 	stats := columnStatsByName(s.relInfos[i].statistics(), col.Name)
-	sel := eqSelectivityForColumn(stats, val, float64(s.relInfos[i].baseRows), col.Type.Name)
+	sel := eqSelectivityForColumn(stats, val, float64(s.relInfos[i].baseRows), statTypeName(col.Type))
 	if bo.Op == parser.OpNe {
 		// `1 - eq` inherits the equality's flag, as the `OpNe` arm of
 		// `joinClauseSelectivityExtUncached` does for the join form.
@@ -1104,7 +1104,7 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 		}
 		var s2 float64
 		if isEquality {
-			s2 = eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
+			s2 = eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))
 		} else {
 			var measured bool
 			if s2, measured = rangeOpSelectivityStats(e.AnyOp, cr, elem, stats, tuples, s.relProbe(i, cr.Name)); !measured {

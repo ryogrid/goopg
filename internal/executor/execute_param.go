@@ -13,7 +13,7 @@ import (
 // the type target. ok is false if no assignment cast leads from the type of e,
 // which is from, to it (EvaluateParams in prepare.c).
 func EvalExecuteParam(ctx *Context, e parser.Expr, target string) (v Datum, from catalog.Type, ok bool, err error) {
-	target, isArray := strings.CutSuffix(strings.ToLower(strings.TrimSpace(target)), "[]")
+	target, isArray := strings.CutSuffix(strings.TrimSpace(target), "[]")
 	if i := strings.IndexByte(target, '('); i >= 0 {
 		target = strings.TrimSpace(target[:i])
 	}

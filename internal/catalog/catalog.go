@@ -1488,7 +1488,7 @@ func columnTypeIsToastable(col Column) bool {
 	if col.Type.IsArray {
 		return true
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "text", "varchar", "character varying",
 		"char", "character", "bpchar",
 		"bytea", "json", "jsonb", "jsonpath", "xml":
@@ -3952,7 +3952,7 @@ type Domain struct {
 	Default   parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
-	// this replaced the former single CheckExpr/CheckName/CheckInValues fields.
+	// this replaced the former single CheckExpr/CheckName fields.
 	// DU-002 slice 385 (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheck
 	// Owner is the typowner role OID, settable via `ALTER DOMAIN ... OWNER TO`.
@@ -4023,15 +4023,11 @@ func (d *Domain) OwnerOrDefault() uint32 {
 // DomainCheck is one CHECK constraint on a domain. Name is the resolved
 // constraint name (PG's auto-generated `<domain>_check`[N] when unnamed). Expr
 // is the conbin source text rendered by pg_get_constraintdef. OID is the
-// allocated pg_constraint OID. InValues is non-nil for the
-// `CHECK (VALUE IN (...))` form: it drives both the legacy double-paren render
-// (the pre-synthesized ScalarArrayOp deparse in Expr) and the cast-time
-// membership enforcement. DU-002 slice 385.
+// allocated pg_constraint OID. DU-002 slice 385.
 type DomainCheck struct {
-	Name     string
-	Expr     string
-	OID      uint32
-	InValues []string
+	Name string
+	Expr string
+	OID  uint32
 }
 
 // DefaultBin renders the domain's DEFAULT expression in the pre-formatted
@@ -4806,7 +4802,7 @@ func domainKey(dbOid, nsOID uint32, name string) string {
 	if nsOID == 0 {
 		nsOID = PublicNamespaceOID
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strconv.FormatUint(uint64(nsOID), 10) + "\x00" + strings.ToLower(name)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strconv.FormatUint(uint64(nsOID), 10) + "\x00" + name
 }
 
 // domainEntryLocked resolves a domain name in dbOid to its registry key and
@@ -4818,22 +4814,21 @@ func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain
 	if dbOid == 0 {
 		dbOid = DefaultDBOid // as RegisterDomainInNamespace / recovery key it
 	}
-	lname := strings.ToLower(name)
 	if i := strings.LastIndexByte(name, '.'); i > 0 {
 		nsOID, ok := c.schemaOIDLocked(name[:i], []uint32{dbOid})
 		if !ok {
 			return "", nil
 		}
-		k := domainKey(dbOid, nsOID, strings.ToLower(name[i+1:]))
+		k := domainKey(dbOid, nsOID, name[i+1:])
 		return k, c.domains[k]
 	}
 	var best *Domain
 	for _, d := range c.domains {
-		if d.DBOid != dbOid || d.Name != lname || c.foreignTemp(d.TempOwner) {
+		if d.DBOid != dbOid || d.Name != name || c.foreignTemp(d.TempOwner) {
 			continue
 		}
 		if d.TempOwner != "" {
-			if !c.permanentTypeLocked(enumKey(dbOid, lname)) {
+			if !c.permanentTypeLocked(enumKey(dbOid, name)) {
 				best = d
 				break
 			}
@@ -4859,7 +4854,7 @@ func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain
 // same-named enum without colliding. Mirrors domainKey. M0122-0007 4e
 // follow-up.
 func enumKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(name)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + name
 }
 
 // compositeKey builds the c.compositeTypes/compositeTypeNames/
@@ -4867,7 +4862,7 @@ func enumKey(dbOid uint32, name string) string {
 // name so two distinct databases may each register a same-named composite
 // type without colliding. Mirrors domainKey/enumKey. M0122-0007 4e follow-up.
 func compositeKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(name)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + name
 }
 
 // rangeKey builds the c.rangeTypes registry key, folding dbOid into the
@@ -4875,7 +4870,7 @@ func compositeKey(dbOid uint32, name string) string {
 // same-named range type without colliding. Mirrors domainKey/enumKey/
 // compositeKey. M0122-0007 4e follow-up.
 func rangeKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(name)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + name
 }
 
 // accessMethodKey builds the c.accessMethods registry key, folding dbOid into
@@ -7996,7 +7991,7 @@ func (c *InMemory) lookupTableByNameAnySchemaUntracked(name string, dbOid uint32
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
-		if !strings.EqualFold(t.Name, name) {
+		if t.Name != name {
 			continue
 		}
 		if found != nil {
@@ -15529,7 +15524,7 @@ func (c *InMemory) RegisterTransformDuringRecovery(typeName, lang string, oid, f
 	if c.transforms == nil {
 		c.transforms = make(map[string]*Transform)
 	}
-	key := strings.ToLower(typeName) + "\x00" + strings.ToLower(lang)
+	key := typeName + "\x00" + strings.ToLower(lang)
 	c.transforms[key] = &Transform{OID: oid, TypeName: typeName, Lang: lang, FromFuncOID: fromFuncOID, ToFuncOID: toFuncOID}
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
@@ -15544,7 +15539,7 @@ func (c *InMemory) DropTransformDuringRecovery(typeName, lang string) {
 	if c.transforms == nil {
 		return
 	}
-	delete(c.transforms, strings.ToLower(typeName)+"\x00"+strings.ToLower(lang))
+	delete(c.transforms, typeName+"\x00"+strings.ToLower(lang))
 }
 
 // RegisterCastDuringRecovery is the idempotent version of RegisterCast used
@@ -15584,7 +15579,7 @@ func (c *InMemory) CreateCollation(uc *UserCollation, schema string, ifNotExists
 		nsOID = c.schemas["public"]
 	}
 	for _, existing := range c.userCollations {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && strings.EqualFold(existing.Name, uc.Name) {
+		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == uc.Name {
 			if ifNotExists {
 				return existing.OID, nil
 			}
@@ -15616,7 +15611,7 @@ func (c *InMemory) FindCollation(name, schema string, dbOid ...uint32) *UserColl
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userCollations {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			return uc
 		}
 	}
@@ -15632,7 +15627,7 @@ func (c *InMemory) DropCollation(name, schema string, dbOid ...uint32) bool {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userCollations {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			c.userCollations = append(c.userCollations[:i], c.userCollations[i+1:]...)
 			return true
 		}
@@ -15660,10 +15655,10 @@ func (c *InMemory) RenameCollation(name, schema, newName string, dbOid ...uint32
 		if uc.DBOid != oid || uc.NamespaceOID != nsOID {
 			continue
 		}
-		if strings.EqualFold(uc.Name, name) {
+		if uc.Name == name {
 			target = uc
 		}
-		if strings.EqualFold(uc.Name, newName) {
+		if uc.Name == newName {
 			return fmt.Errorf("collation %q already exists: %w", newName, ErrRenameNameConflict)
 		}
 	}
@@ -15687,7 +15682,7 @@ func (c *InMemory) SetCollationOwner(name, schema string, ownerOID uint32, dbOid
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userCollations {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			uc.Owner = ownerOID
 			return true
 		}
@@ -15713,7 +15708,7 @@ func (c *InMemory) SetCollationSchema(name, schema, newSchema string, dbOid ...u
 		newNsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userCollations {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			uc.NamespaceOID = newNsOID
 			return true
 		}
@@ -15813,7 +15808,7 @@ func (c *InMemory) CreateConversion(uc *UserConversion, schema string, dbOid ...
 		nsOID = c.schemas["public"]
 	}
 	for _, existing := range c.userConversions {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && strings.EqualFold(existing.Name, uc.Name) {
+		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == uc.Name {
 			return 0, fmt.Errorf("conversion %q already exists", uc.Name)
 		}
 	}
@@ -15854,7 +15849,7 @@ func (c *InMemory) FindConversion(name, schema string, dbOid ...uint32) *UserCon
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userConversions {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			return uc
 		}
 	}
@@ -15870,7 +15865,7 @@ func (c *InMemory) DropConversion(name, schema string, dbOid ...uint32) bool {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userConversions {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			c.userConversions = append(c.userConversions[:i], c.userConversions[i+1:]...)
 			return true
 		}
@@ -15945,11 +15940,11 @@ func (c *InMemory) RenameConversion(name, schema, newName string, dbOid ...uint3
 		if uc.DBOid != oid || uc.NamespaceOID != nsOID {
 			continue
 		}
-		if strings.EqualFold(uc.Name, name) {
+		if uc.Name == name {
 			target = uc
 			continue
 		}
-		if strings.EqualFold(uc.Name, newName) {
+		if uc.Name == newName {
 			return fmt.Errorf("conversion %q already exists: %w", newName, ErrRenameNameConflict)
 		}
 	}
@@ -15974,7 +15969,7 @@ func (c *InMemory) SetConversionOwner(name, schema string, ownerOID uint32, dbOi
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userConversions {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			uc.Owner = ownerOID
 			return true
 		}
@@ -16001,7 +15996,7 @@ func (c *InMemory) SetConversionSchema(name, schema, newSchema string, dbOid ...
 		newNsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userConversions {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			uc.NamespaceOID = newNsOID
 			return true
 		}
@@ -16163,7 +16158,7 @@ func (c *InMemory) CreateTSDict(ud *UserTSDict, schema string, dbOid ...uint32) 
 		nsOID = c.schemas["public"]
 	}
 	for _, existing := range c.userTSDicts {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && strings.EqualFold(existing.Name, ud.Name) {
+		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == ud.Name {
 			return 0, fmt.Errorf("text search dictionary %q already exists", ud.Name)
 		}
 	}
@@ -16190,7 +16185,7 @@ func (c *InMemory) FindTSDict(name, schema string, dbOid ...uint32) *UserTSDict 
 		nsOID = c.schemas["public"]
 	}
 	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && strings.EqualFold(ud.Name, name) {
+		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
 			return ud
 		}
 	}
@@ -16206,7 +16201,7 @@ func (c *InMemory) DropTSDict(name, schema string, dbOid ...uint32) bool {
 		nsOID = c.schemas["public"]
 	}
 	for i, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && strings.EqualFold(ud.Name, name) {
+		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
 			c.userTSDicts = append(c.userTSDicts[:i], c.userTSDicts[i+1:]...)
 			return true
 		}
@@ -16518,7 +16513,7 @@ func (c *InMemory) AlterTSDictOptions(name, schema string, directives []parser.T
 	}
 	var target *UserTSDict
 	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && strings.EqualFold(ud.Name, name) {
+		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
 			target = ud
 			break
 		}
@@ -16562,7 +16557,7 @@ func (c *InMemory) AlterTSDictOptionsDuringRecovery(name, schema, initOption str
 		nsOID = c.schemas["public"]
 	}
 	for _, ud := range c.userTSDicts {
-		if ud.NamespaceOID == nsOID && strings.EqualFold(ud.Name, name) {
+		if ud.NamespaceOID == nsOID && ud.Name == name {
 			ud.InitOption = initOption
 			return
 		}
@@ -16585,11 +16580,11 @@ func (c *InMemory) RenameTSDict(name, schema, newName string, dbOid ...uint32) e
 		if ud.DBOid != oid || ud.NamespaceOID != nsOID {
 			continue
 		}
-		if strings.EqualFold(ud.Name, name) {
+		if ud.Name == name {
 			target = ud
 			continue
 		}
-		if strings.EqualFold(ud.Name, newName) {
+		if ud.Name == newName {
 			return fmt.Errorf("text search dictionary %q already exists", newName)
 		}
 	}
@@ -16617,7 +16612,7 @@ func (c *InMemory) SetTSDictSchema(name, schema, newSchema string, dbOid ...uint
 		newNsOID = c.schemas["public"]
 	}
 	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && strings.EqualFold(ud.Name, name) {
+		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
 			ud.NamespaceOID = newNsOID
 			return true
 		}
@@ -16655,7 +16650,7 @@ func (c *InMemory) CreateTSConfig(uc *UserTSConfig, schema string, dbOid ...uint
 		nsOID = c.schemas["public"]
 	}
 	for _, existing := range c.userTSConfigs {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && strings.EqualFold(existing.Name, uc.Name) {
+		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == uc.Name {
 			return 0, fmt.Errorf("text search configuration %q already exists", uc.Name)
 		}
 	}
@@ -16682,7 +16677,7 @@ func (c *InMemory) FindTSConfig(name, schema string, dbOid ...uint32) *UserTSCon
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			return uc
 		}
 	}
@@ -16698,7 +16693,7 @@ func (c *InMemory) DropTSConfig(name, schema string, dbOid ...uint32) bool {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			c.userTSConfigs = append(c.userTSConfigs[:i], c.userTSConfigs[i+1:]...)
 			return true
 		}
@@ -16747,7 +16742,7 @@ func (c *InMemory) AddTSConfigMapping(name, schema, tokenType string, dictOIDs [
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			for _, m := range uc.Mappings {
 				if strings.EqualFold(m.TokenType, tokenType) {
 					return uc, true
@@ -16784,7 +16779,7 @@ func (c *InMemory) DropTSConfigMapping(name, schema, tokenType string, dbOid ...
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
 			for i, m := range uc.Mappings {
 				if strings.EqualFold(m.TokenType, tokenType) {
 					uc.Mappings = append(uc.Mappings[:i], uc.Mappings[i+1:]...)
@@ -16809,11 +16804,11 @@ func (c *InMemory) RenameTSConfig(name, schema, newName string) error {
 	}
 	var target *UserTSConfig
 	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.NamespaceOID == nsOID && uc.Name == name {
 			target = uc
 			continue
 		}
-		if uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, newName) {
+		if uc.NamespaceOID == nsOID && uc.Name == newName {
 			return fmt.Errorf("text search configuration %q already exists", newName)
 		}
 	}
@@ -16839,7 +16834,7 @@ func (c *InMemory) SetTSConfigSchema(name, schema, newSchema string) bool {
 		newNsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.NamespaceOID == nsOID && uc.Name == name {
 			uc.NamespaceOID = newNsOID
 			return true
 		}
@@ -16866,7 +16861,7 @@ func (c *InMemory) AlterTSConfigMapping(name, schema, tokenType string, dictOIDs
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && strings.EqualFold(uc.Name, name) {
+		if uc.NamespaceOID == nsOID && uc.Name == name {
 			newDicts := append([]uint32(nil), dictOIDs...)
 			for i, m := range uc.Mappings {
 				if strings.EqualFold(m.TokenType, tokenType) {
@@ -16909,7 +16904,7 @@ func (c *InMemory) ReplaceTSConfigMappingDict(name, schema string, tokenTypes []
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
-		if uc.DBOid != oid || uc.NamespaceOID != nsOID || !strings.EqualFold(uc.Name, name) {
+		if uc.DBOid != oid || uc.NamespaceOID != nsOID || uc.Name != name {
 			continue
 		}
 		for mi := range uc.Mappings {
@@ -17060,15 +17055,14 @@ func (c *InMemory) CollationAttrsByName(name string, dbOid ...uint32) (*UserColl
 	}
 	builtins := map[string]bi{
 		"default":         {'d', -1, "", "", ""},
-		"c":               {'c', -1, "C", "C", ""},
-		"posix":           {'c', -1, "POSIX", "POSIX", ""},
+		"C":               {'c', -1, "C", "C", ""},
+		"POSIX":           {'c', -1, "POSIX", "POSIX", ""},
 		"ucs_basic":       {'b', 6, "", "", "C"},
 		"unicode":         {'i', -1, "", "", "und"},
 		"pg_c_utf8":       {'b', 6, "", "", "C.UTF-8"},
 		"pg_unicode_fast": {'b', 6, "", "", "PG_UNICODE_FAST"},
 	}
-	lc := strings.ToLower(name)
-	if b, ok := builtins[lc]; ok {
+	if b, ok := builtins[name]; ok {
 		return &UserCollation{
 			Name: name, Owner: 10, Provider: b.provider, Encoding: b.encoding,
 			Collate: b.collate, Ctype: b.ctype, Locale: b.locale, Deterministic: true,
@@ -17078,7 +17072,7 @@ func (c *InMemory) CollationAttrsByName(name string, dbOid ...uint32) (*UserColl
 	defer c.mu.RUnlock()
 	oid := resolveDBOid(dbOid)
 	for _, uc := range c.userCollations {
-		if uc.DBOid == oid && strings.EqualFold(uc.Name, name) {
+		if uc.DBOid == oid && uc.Name == name {
 			cp := *uc
 			return &cp, true
 		}
@@ -17099,7 +17093,7 @@ func (c *InMemory) UserCollationOIDByName(name string) uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, uc := range c.userCollations {
-		if strings.EqualFold(uc.Name, name) {
+		if uc.Name == name {
 			return uc.OID
 		}
 	}
@@ -19656,16 +19650,15 @@ func (c *Cast) TypeOIDs() (source, target uint32) {
 // into the same OIDText bucket and let unrelated custom-type casts overwrite
 // each other in the registry. Only "text" itself legitimately resolves to
 // OIDText; anything else landing there is the fallback, so keep the
-// lowercased name verbatim to preserve per-type distinctness.
+// name verbatim to preserve per-type distinctness.
 func castKeyTypeName(name string) string {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	lower = strings.TrimPrefix(strings.TrimPrefix(lower, "public."), "pg_catalog.")
-	if elem, ok := strings.CutSuffix(lower, "[]"); ok {
+	name = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(name), "public."), "pg_catalog.")
+	if elem, ok := strings.CutSuffix(name, "[]"); ok {
 		return castKeyTypeName(elem) + "[]"
 	}
-	oid := TypeNameToOID(lower)
-	if oid == OIDText && lower != "text" {
-		return lower
+	oid := TypeNameToOID(name)
+	if oid == OIDText && name != "text" {
+		return name
 	}
 	return strconv.FormatUint(uint64(oid), 10)
 }
@@ -19785,7 +19778,7 @@ func (c *InMemory) RegisterTransform(typeName, lang string, fromFuncOID, toFuncO
 	if c.transforms == nil {
 		c.transforms = make(map[string]*Transform)
 	}
-	key := strings.ToLower(typeName) + "\x00" + strings.ToLower(lang)
+	key := typeName + "\x00" + strings.ToLower(lang)
 	if tf, ok := c.transforms[key]; ok {
 		tf.FromFuncOID = fromFuncOID
 		tf.ToFuncOID = toFuncOID
@@ -19806,7 +19799,7 @@ func (c *InMemory) TransformExists(typeName, lang string) bool {
 	if c.transforms == nil {
 		return false
 	}
-	_, ok := c.transforms[strings.ToLower(typeName)+"\x00"+strings.ToLower(lang)]
+	_, ok := c.transforms[typeName+"\x00"+strings.ToLower(lang)]
 	return ok
 }
 
@@ -19821,7 +19814,7 @@ func (c *InMemory) LookupTransform(typeName, lang string) *Transform {
 	if c.transforms == nil {
 		return nil
 	}
-	return c.transforms[strings.ToLower(typeName)+"\x00"+strings.ToLower(lang)]
+	return c.transforms[typeName+"\x00"+strings.ToLower(lang)]
 }
 
 func (c *InMemory) DropTransform(typeName, lang string) bool {
@@ -19830,7 +19823,7 @@ func (c *InMemory) DropTransform(typeName, lang string) bool {
 	if c.transforms == nil {
 		return false
 	}
-	key := strings.ToLower(typeName) + "\x00" + strings.ToLower(lang)
+	key := typeName + "\x00" + strings.ToLower(lang)
 	if _, ok := c.transforms[key]; ok {
 		delete(c.transforms, key)
 		return true
@@ -19932,6 +19925,22 @@ func rekey[T any](m map[string]*T, moved func(*T) (string, bool)) {
 	}
 }
 
+// RekeyTypeNames files operators, casts and transforms under the names that their
+// types have now, after a type was renamed.
+func (c *InMemory) RekeyTypeNames() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rekey(c.userOperators, func(op *UserOperator) (string, bool) {
+		schema := "public"
+		if ns := op.NamespaceOIDOrDefault(); ns != PublicNamespaceOID {
+			schema = c.schemaNameForOIDLocked(ns)
+		}
+		return userOperatorKey(op.DBOid, schema, op.Name, op.LeftType, op.RightType), schema != ""
+	})
+	rekey(c.casts, func(cs *Cast) (string, bool) { return castKey(cs.SourceType, cs.TargetType, []uint32{cs.DBOid}), true })
+	rekey(c.transforms, func(t *Transform) (string, bool) { return t.TypeName + "\x00" + strings.ToLower(t.Lang), true })
+}
+
 // NamespaceOIDOrDefault returns NamespaceOID, or PublicNamespaceOID if unset.
 // Mirrors UserAggregate.NamespaceOIDOrDefault. DU-002 (M0119-0004).
 func (o *UserOperator) NamespaceOIDOrDefault() uint32 {
@@ -19950,7 +19959,7 @@ func userOperatorKey(dbOid uint32, schema, name, leftType, rightType string) str
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "(" + strings.ToLower(leftType) + "," + strings.ToLower(rightType) + ")"
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "(" + leftType + "," + rightType + ")"
 }
 
 // RegisterUserOperator records a user-defined operator, allocating a stable
@@ -20174,7 +20183,7 @@ func (c *InMemory) LookupUserOperatorByName(name string, dbOid ...uint32) (*User
 		if op.DBOid != schemaDBOid(dbOid) {
 			continue
 		}
-		if !strings.EqualFold(op.Name, name) {
+		if op.Name != name {
 			continue
 		}
 		if best == nil || op.OID < best.OID {
@@ -20264,7 +20273,7 @@ func userOpFamilyKey(dbOid uint32, schema, name string, method uint32) string {
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "/" + strconv.FormatUint(uint64(method), 10)
 }
 
 // RegisterUserOperatorFamily records a user-defined operator family,
@@ -20539,7 +20548,7 @@ func userOpClassKey(dbOid uint32, schema, name string, method uint32) string {
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "/" + strconv.FormatUint(uint64(method), 10)
 }
 
 // RegisterUserOperatorClass records a user-defined operator class, allocating
@@ -21589,7 +21598,7 @@ func ProcIsFoldable(oid uint32) bool {
 // (regprocedureArglist) shares ONE alias table with the catalog's bare
 // builder — no second alias source to drift (deferral row 1342).
 func ArgTypeDisplayAlias(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4", "int":
 		return "integer"
 	case "int2":
@@ -22120,7 +22129,18 @@ func IndexExprsText(idx *Index) (string, bool) {
 	return strings.Join(parts, ", "), true
 }
 
-func BuildIndexDef(idx *Index) string {
+func BuildIndexDef(idx *Index) string { return IndexDef(idx, nil) }
+
+// IndexTexts are parts of an index definition that the caller has printed.
+type IndexTexts struct {
+	Relation string
+	// Keys has the text of the key columns that are expressions, "" for others.
+	Keys      []string
+	Predicate string
+}
+
+// IndexDef is BuildIndexDef with the texts given; nil stands for the defaults.
+func IndexDef(idx *Index, texts *IndexTexts) string {
 	var sb strings.Builder
 	sb.WriteString("CREATE ")
 	if idx.Unique {
@@ -22132,14 +22152,18 @@ func BuildIndexDef(idx *Index) string {
 	if IndexRelkind(idx) == "I" {
 		sb.WriteString("ONLY ")
 	}
-	schema := idx.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	sb.WriteString(sqlkeywords.QuoteIdentifier(schema))
-	sb.WriteByte('.')
-	if idx.Table != nil {
-		sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Table.Name))
+	if texts != nil {
+		sb.WriteString(texts.Relation)
+	} else {
+		schema := idx.Schema
+		if schema == "" {
+			schema = "public"
+		}
+		sb.WriteString(sqlkeywords.QuoteIdentifier(schema))
+		sb.WriteByte('.')
+		if idx.Table != nil {
+			sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Table.Name))
+		}
 	}
 	method := idx.Method
 	if method == "" {
@@ -22163,7 +22187,9 @@ func BuildIndexDef(idx *Index) string {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		if col == "" {
+		if col == "" && texts != nil && texts.Keys[i] != "" {
+			sb.WriteString(texts.Keys[i])
+		} else if col == "" {
 			// Expression column: use pre-serialized string if available.
 			exprStr := ""
 			if i < len(idx.ColExprStrings) {
@@ -22265,9 +22291,13 @@ func BuildIndexDef(idx *Index) string {
 		}
 		sb.WriteString(")")
 	}
-	if idx.PredicateString != "" {
+	predicate := idx.PredicateString
+	if texts != nil {
+		predicate = texts.Predicate
+	}
+	if predicate != "" {
 		sb.WriteString(" WHERE ")
-		sb.WriteString(idx.PredicateString)
+		sb.WriteString(predicate)
 	}
 	return sb.String()
 }
@@ -22978,7 +23008,7 @@ func (fk *ForeignKey) References(t *Table) bool {
 	if fk.RefOID != 0 {
 		return fk.RefOID == t.OID
 	}
-	return strings.EqualFold(fk.RefTable, t.Name)
+	return fk.RefTable == t.Name
 }
 
 // ReferencedTable is the table that fk refers to, or nil.
@@ -23026,11 +23056,10 @@ func (c *InMemory) FindFKsReferencingTable(parent *Table) []FKRef {
 // RegisterEnum creates a new enum type. Returns an error if the name already
 // exists. M0097-0017.
 func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (*EnumType, error) {
-	k := strings.ToLower(name)
 	oid := resolveDBOid(dbOid)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.enumTypes[enumKey(oid, k)]; exists {
+	if _, exists := c.enumTypes[enumKey(oid, name)]; exists {
 		return nil, fmt.Errorf("type %q already exists", name)
 	}
 	evs := make([]EnumValue, len(values))
@@ -23042,7 +23071,7 @@ func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (
 	// keeps its historic value and the array column has a distinct OID. DU-002
 	// slice 89.
 	et := &EnumType{
-		Name:     k,
+		Name:     name,
 		OID:      c.nextOID,
 		ArrayOID: c.nextOID + 1,
 		Values:   evs,
@@ -23054,7 +23083,7 @@ func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (
 		et.Values[i].OID = c.nextOID
 		c.nextOID++
 	}
-	c.enumTypes[enumKey(oid, k)] = et
+	c.enumTypes[enumKey(oid, name)] = et
 	return et, nil
 }
 
@@ -23073,7 +23102,7 @@ func (c *InMemory) RegisterEnumDuringRecovery(et *EnumType) {
 	if out.DBOid == 0 {
 		out.DBOid = DefaultDBOid
 	}
-	c.enumTypes[enumKey(out.DBOid, strings.ToLower(et.Name))] = &out
+	c.enumTypes[enumKey(out.DBOid, et.Name)] = &out
 	c.advanceNextOIDLocked(et.OID)
 	c.advanceNextOIDLocked(et.ArrayOID)
 	for _, ev := range et.Values {
@@ -23084,16 +23113,15 @@ func (c *InMemory) RegisterEnumDuringRecovery(et *EnumType) {
 // LookupEnum finds an enum type by name (case-insensitive), scoped to dbOid
 // when supplied. M0097-0017.
 func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
-	k := strings.ToLower(name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
 		// pg_temp leads the type search path: the caller's own temp enum
 		// first. M0095-0004i1.
-		if tk := c.callerTempEnumKeyLocked(dbOid[0], k); tk != "" {
+		if tk := c.callerTempEnumKeyLocked(dbOid[0], name); tk != "" {
 			return c.enumTypes[tk], true
 		}
-		et, ok := c.enumTypes[enumKey(dbOid[0], k)]
+		et, ok := c.enumTypes[enumKey(dbOid[0], name)]
 		return et, ok
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
@@ -23101,7 +23129,7 @@ func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 	// ledger row for this loop), falling back to a scan since the registry
 	// key now folds dbOid in. Mirrors LookupDomain's identical fallback.
 	// M0122-0007 4e follow-up.
-	if et := c.lookupEnumByNameLocked(k); et != nil {
+	if et := c.lookupEnumByNameLocked(name); et != nil {
 		return et, true
 	}
 	return nil, false
@@ -23227,13 +23255,13 @@ func (c *InMemory) RenameEnum(oldName, newName string, dbOid ...uint32) error {
 		return fmt.Errorf("type %q does not exist", oldName)
 	}
 	if et.TempOwner != "" {
-		nk = tempEnumKey(oid, et.TempOwner, strings.ToLower(newName))
+		nk = tempEnumKey(oid, et.TempOwner, newName)
 	}
 	if _, exists := c.enumTypes[nk]; exists {
 		return fmt.Errorf("type %q already exists", newName)
 	}
 	delete(c.enumTypes, ok)
-	et.Name = strings.ToLower(newName)
+	et.Name = newName
 	c.enumTypes[nk] = et
 	return nil
 }
@@ -23261,7 +23289,6 @@ func (c *InMemory) SetEnumOwner(name string, ownerOID uint32, dbOid ...uint32) b
 // exist" (42710) instead of renaming it.
 func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	lowerNewName := strings.ToLower(newName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ok := sessionTypeKey(c, c.compositeTypes, compositeKey(oid, oldName))
@@ -23276,7 +23303,7 @@ func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32)
 	delete(c.compositeTypes, ok)
 	delete(c.compositeTypeNames, ok)
 	delete(c.compositeTypeFields, ok)
-	ct.Name = lowerNewName
+	ct.Name = newName
 	c.compositeTypes[nk] = ct
 	c.compositeTypeNames[nk] = true
 	c.compositeTypeFields[nk] = ct.Fields
@@ -23309,7 +23336,6 @@ func (c *InMemory) SetCompositeTypeOwner(name string, ownerOID uint32, dbOid ...
 // real PostgreSQL). M0122-0005 (range-type follow-up).
 func (c *InMemory) RenameRangeType(oldName, newName string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	lowerNewName := strings.ToLower(newName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ok := sessionTypeKey(c, c.rangeTypes, rangeKey(oid, oldName))
@@ -23322,7 +23348,7 @@ func (c *InMemory) RenameRangeType(oldName, newName string, dbOid ...uint32) err
 		return fmt.Errorf("type %q already exists", newName)
 	}
 	delete(c.rangeTypes, ok)
-	rt.Name = lowerNewName
+	rt.Name = newName
 	c.rangeTypes[nk] = rt
 	return nil
 }
@@ -23484,7 +23510,7 @@ func (c *InMemory) DropEnum(name string, cascade bool, dbOid ...uint32) error {
 	defer c.mu.Unlock()
 	// The caller's own temp enum is found first, as LookupEnum does.
 	// M0095-0004i1.
-	if tk := c.callerTempEnumKeyLocked(resolveDBOid(dbOid), strings.ToLower(name)); tk != "" {
+	if tk := c.callerTempEnumKeyLocked(resolveDBOid(dbOid), name); tk != "" {
 		delete(c.enumTypes, tk)
 		c.tempEnumCount--
 		return nil
@@ -23499,10 +23525,9 @@ func (c *InMemory) DropEnum(name string, cascade bool, dbOid ...uint32) error {
 // RegisterBaseTypeIn registers a type without fields in schema nsOID.
 func (c *InMemory) RegisterBaseTypeIn(name string, nsOID uint32, dbOid ...uint32) *CompositeType {
 	oid := resolveDBOid(dbOid)
-	lowerName := strings.ToLower(name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k, owner := c.newTypeKey(compositeKey(oid, lowerName), nsOID)
+	k, owner := c.newTypeKey(compositeKey(oid, name), nsOID)
 	c.compositeTypeNames[k] = true
 	// Also allocate a real OID-bearing entry in compositeTypes (mirroring
 	// RegisterCompositeTypeWithFields, just with a nil field list) so a "base"
@@ -23516,7 +23541,7 @@ func (c *InMemory) RegisterBaseTypeIn(name string, nsOID uint32, dbOid ...uint32
 	// compositeTypeNames saying it exists — the type's own OID never leaked
 	// out anywhere. M0134-0110.
 	if _, ok := c.compositeTypes[k]; !ok {
-		c.compositeTypes[k] = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
+		c.compositeTypes[k] = &CompositeType{Name: name, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
 		c.nextOID += 3
 	}
 	return c.compositeTypes[k]
@@ -23532,10 +23557,9 @@ func (c *InMemory) RegisterCompositeTypeWithFields(name string, fields []Composi
 // schema nsOID.
 func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField, nsOID uint32, dbOid ...uint32) *CompositeType {
 	oid := resolveDBOid(dbOid)
-	lowerName := strings.ToLower(name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k, owner := c.newTypeKey(compositeKey(oid, lowerName), nsOID)
+	k, owner := c.newTypeKey(compositeKey(oid, name), nsOID)
 	c.compositeTypeNames[k] = true
 	c.compositeTypeFields[k] = fields
 	// Allocate three OIDs (the type itself, its auto-generated `_name` array
@@ -23546,7 +23570,7 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 	// pg_attribute. DU-002 slice 242 (type+array), slice 243 (relation).
 	ct, ok := c.compositeTypes[k]
 	if !ok {
-		ct = &CompositeType{Name: lowerName, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
+		ct = &CompositeType{Name: name, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
 		c.nextOID += 3
 		c.compositeTypes[k] = ct
 	}
@@ -23569,7 +23593,6 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 	}
 	for _, ct := range cts {
 		ct.DBOid = dbOid
-		ct.Name = strings.ToLower(ct.Name)
 		k := compositeKey(dbOid, ct.Name)
 		c.compositeTypes[k] = ct
 		c.compositeTypeNames[k] = true
@@ -23596,17 +23619,16 @@ func (c *InMemory) AllCompositeTypes() []*CompositeType {
 // LookupCompositeType returns the OID-bearing metadata for a composite type, or
 // nil if no such type exists. DU-002 slice 242.
 func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeType {
-	lowerName := strings.ToLower(name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		return c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], lowerName))]
+		return c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], name))]
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid, falling back to a
 	// scan since the registry key now folds dbOid in. Mirrors LookupEnum's
 	// identical fallback. M0122-0007 4e follow-up.
-	return c.lookupCompositeTypeByNameLocked(lowerName)
+	return c.lookupCompositeTypeByNameLocked(name)
 }
 
 // lookupCompositeTypeByNameLocked scans c.compositeTypes for the first entry
@@ -24114,7 +24136,7 @@ func (c *InMemory) resolveRangeOpclass(subtypeName string, subtypeOID uint32, op
 		return oc.OID, nil
 	}
 	for _, uoc := range c.ListUserOperatorClasses() {
-		if uoc.Method != btreeAccessMethodOID || !strings.EqualFold(uoc.Name, opclassName) {
+		if uoc.Method != btreeAccessMethodOID || uoc.Name != opclassName {
 			continue
 		}
 		if uoc.InTypeOID != subtypeOID {
@@ -24204,18 +24226,17 @@ func (c *InMemory) RangeCollationOID(name string) (uint32, *RangeTypeOptionError
 // RegisterRange adds a range type whose subtype, operator class and collation are known.
 func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 	oid, nsOID := resolveDBOid(dbOid), def.NamespaceOID
-	k := strings.ToLower(def.Name)
-	mrName := strings.ToLower(def.MultirangeName)
+	name, mrName := def.Name, def.MultirangeName
 	if mrName == "" {
-		mrName = deriveMultirangeTypeName(k)
+		mrName = deriveMultirangeTypeName(name)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key, owner := c.newTypeKey(rangeKey(oid, k), nsOID)
+	key, owner := c.newTypeKey(rangeKey(oid, name), nsOID)
 	rt, exists := c.rangeTypes[key]
 	if !exists {
 		rt = &RangeType{
-			Name:               k,
+			Name:               name,
 			OID:                c.nextOID,
 			ArrayOID:           c.nextOID + 1,
 			MultirangeOID:      c.nextOID + 2,
@@ -24237,18 +24258,17 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 // LookupRangeType finds a user-defined range type by name (case-insensitive),
 // scoped to dbOid when supplied. M0110-0001.
 func (c *InMemory) LookupRangeType(name string, dbOid ...uint32) (*RangeType, bool) {
-	k := strings.ToLower(name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid[0], k))]
+		rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid[0], name))]
 		return rt, ok
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid, falling back to a
 	// scan since the registry key now folds dbOid in. Mirrors LookupEnum's/
 	// LookupDomain's identical fallback. M0122-0007 4e follow-up.
-	if rt := c.lookupRangeTypeByNameLocked(k); rt != nil {
+	if rt := c.lookupRangeTypeByNameLocked(name); rt != nil {
 		return rt, true
 	}
 	return nil, false
@@ -24280,10 +24300,9 @@ func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
 func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	lower := strings.ToLower(name)
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
-		if rt.MultirangeName == lower && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
+		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			if rt.TempOwner == "" {
 				return rt, true
 			}
@@ -24435,16 +24454,15 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 // LookupCompositeTypeFields returns the ordered field list for a composite type,
 // or nil if the type is not known or has no field metadata. M0097-composite.
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
-	lowerName := strings.ToLower(name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], lowerName))]
+		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], name))]
 	}
 	// No dbOid supplied: fall back to the dbOid-agnostic composite lookup so
 	// existing callers keep working unchanged. Mirrors LookupCompositeType's
 	// identical fallback. M0122-0007 4e follow-up.
-	if ct := c.lookupCompositeTypeByNameLocked(lowerName); ct != nil {
+	if ct := c.lookupCompositeTypeByNameLocked(name); ct != nil {
 		return ct.Fields
 	}
 	return nil
@@ -24486,14 +24504,13 @@ func (c *InMemory) RegisterDomain(name string, base Type, notNull bool, dbOid ..
 // the duplicate check is per (database, schema, name), as pg_type's unique
 // index is. M0110-0001e2a.
 func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull bool, nsOID uint32, dbOid ...uint32) (*Domain, error) {
-	k := strings.ToLower(name)
 	oid := resolveDBOid(dbOid)
 	if oid == 0 {
 		oid = DefaultDBOid // one key for the default database (M0110-0001e2b)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.domains[domainKey(oid, nsOID, k)]; exists {
+	if _, exists := c.domains[domainKey(oid, nsOID, name)]; exists {
 		return nil, fmt.Errorf("type %q already exists", name)
 	}
 	// PostgreSQL allocates two OIDs per domain: the domain type itself, then its
@@ -24501,7 +24518,7 @@ func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull boo
 	// ArrayOID) so a `d[]` column joins to a real array pg_type row. DU-002
 	// slice 251 (matches RegisterEnum / RegisterCompositeType).
 	d := &Domain{
-		Name:     k,
+		Name:     name,
 		OID:      c.nextOID,
 		ArrayOID: c.nextOID + 1,
 		Base:     base,
@@ -24510,7 +24527,7 @@ func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull boo
 	}
 	d.NamespaceOID, d.TempOwner = nsOID, c.tempOwnerOfLocked(nsOID)
 	c.nextOID += 2
-	c.domains[domainKey(oid, nsOID, k)] = d
+	c.domains[domainKey(oid, nsOID, name)] = d
 	return d, nil
 }
 
@@ -24559,25 +24576,24 @@ func (c *InMemory) DropDomainDuringRecovery(name string) {
 }
 
 // AddDomainCheck appends a CHECK constraint to a domain and allocates its
-// pg_constraint OID. expr is the conbin source text (the deparsed predicate);
-// inValues is non-nil for the `CHECK (VALUE IN (...))` form. No-op when expr is
+// pg_constraint OID. expr is the conbin source text. No-op when expr is
 // empty. An unnamed check (name == "") gets PG's generated `<domain>_check`,
 // with `<domain>_check1`, `_check2`, … on collision with an already-added check
 // (PG's ChooseConstraintName disambiguation). The OID is drawn from the same
 // running counter as every other user object so it stays stable and distinct.
 // DU-002 slice 96 (single) / slice 385 (multi-CHECK).
-func (c *InMemory) AddDomainCheck(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) AddDomainCheck(d *Domain, name, expr string) {
 	if d == nil || expr == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 }
 
 // addDomainCheckLocked is the shared body of AddDomainCheck/AddDomainConstraint.
 // Caller holds c.mu.
-func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues []string) {
+func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string) {
 	if name == "" {
 		base := d.Name + "_check"
 		name = base
@@ -24586,10 +24602,9 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 		}
 	}
 	d.Checks = append(d.Checks, DomainCheck{
-		Name:     name,
-		Expr:     expr,
-		OID:      c.nextOID,
-		InValues: inValues,
+		Name: name,
+		Expr: expr,
+		OID:  c.nextOID,
 	})
 	c.nextOID++
 }
@@ -24604,7 +24619,7 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 // validation (real PG's `!skip_validation` scan of every table column typed
 // with this domain) is not performed — see deferral ledger. M0122-0005 domain
 // follow-up (ADD CONSTRAINT).
-func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues []string, dbOid ...uint32) error {
+func (c *InMemory) AddDomainConstraint(domainName, name, expr string, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
@@ -24615,7 +24630,7 @@ func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues [
 	if name != "" && c.domainCheckNameTaken(d, name) {
 		return fmt.Errorf("constraint %q for domain %q already exists", name, d.Name)
 	}
-	c.addDomainCheckLocked(d, name, expr, inValues)
+	c.addDomainCheckLocked(d, name, expr)
 	return nil
 }
 
@@ -24677,7 +24692,7 @@ func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 	// now folds dbOid in. Ambiguous only when two databases register the same
 	// domain name, previously impossible since the registry had no isolation
 	// at all. M0122-0007 4e follow-up.
-	if d := c.lookupDomainByNameLocked(strings.ToLower(name)); d != nil {
+	if d := c.lookupDomainByNameLocked(name); d != nil {
 		return d, true
 	}
 	return nil, false
@@ -24740,7 +24755,7 @@ func (c *InMemory) RenameDomain(oldName, newName string, dbOid ...uint32) error 
 		return fmt.Errorf("type %q already exists", newName)
 	}
 	delete(c.domains, ok)
-	d.Name = strings.ToLower(newName)
+	d.Name = newName
 	c.domains[nk] = d
 	return nil
 }
@@ -24903,7 +24918,6 @@ func (c *InMemory) TablesWithColumnOfType(typeName string) []*Table {
 }
 
 func (c *InMemory) tablesWithColumnOfTypeUntracked(typeName string) []*Table {
-	lk := strings.ToLower(typeName)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var out []*Table
@@ -24912,7 +24926,7 @@ func (c *InMemory) tablesWithColumnOfTypeUntracked(typeName string) []*Table {
 			continue
 		}
 		for _, col := range tbl.Columns {
-			if strings.ToLower(col.Type.Name) == lk || strings.ToLower(col.DeclaredTypeName) == lk {
+			if col.Type.Name == typeName || col.DeclaredTypeName == typeName {
 				out = append(out, tbl)
 				break
 			}
@@ -24926,7 +24940,7 @@ func (c *InMemory) tablesWithColumnOfTypeUntracked(typeName string) []*Table {
 // nextval()-default and an owned sequence; pg_dump dumps that default + sequence
 // separately. DU-002 slice 121.
 func IsSerialTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		return true
 	default:
@@ -25273,7 +25287,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 // cascade=false and dependents exist. M0097-0023.
 func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ...uint32) ([]string, error) {
 	oid := resolveDBOid(dbOid)
-	nameKey := strings.ToLower(name)
+	nameKey := name
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	regKey, regDom := c.domainEntryLocked(oid, name)
@@ -25299,10 +25313,10 @@ func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ..
 			// domain of the same name. M0110-0001e2b.
 			declHit := false
 			if col.DeclaredTypeName != "" {
-				_, cd := c.domainEntryLocked(oid, strings.TrimSuffix(strings.ToLower(col.DeclaredTypeName), "[]"))
+				_, cd := c.domainEntryLocked(oid, strings.TrimSuffix(col.DeclaredTypeName, "[]"))
 				declHit = cd == regDom
 			}
-			if (col.DeclaredTypeName == "" && strings.ToLower(col.Type.Name) == nameKey) || declHit {
+			if (col.DeclaredTypeName == "" && col.Type.Name == nameKey) || declHit {
 				dependentTables = append(dependentTables, tbl.Name)
 				break
 			}
@@ -25317,7 +25331,7 @@ func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ..
 	if cascade {
 		for _, tblName := range dependentTables {
 			for tableKey, tbl := range c.ns(oid).tables {
-				if strings.EqualFold(tbl.Name, tblName) {
+				if tbl.Name == tblName {
 					dropped = append(dropped, tblName)
 					tblOID := tbl.OID
 					c.noteTable(c.ns(oid), tableKey)
@@ -25352,11 +25366,10 @@ func (c *InMemory) ColumnsOfDomain(domainName string, dbOid uint32) (columns []D
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	dbOid = NamespaceDBOid(dbOid)
-	domainKeyLower := strings.ToLower(domainName)
-	_, target := c.domainEntryLocked(dbOid, domainKeyLower)
+	_, target := c.domainEntryLocked(dbOid, domainName)
 	overTarget := func(typeName string) bool {
 		for range 64 {
-			_, d := c.domainEntryLocked(dbOid, strings.ToLower(typeName))
+			_, d := c.domainEntryLocked(dbOid, typeName)
 			if d == nil || d.Base.IsArray {
 				return false
 			}
@@ -25381,8 +25394,8 @@ func (c *InMemory) ColumnsOfDomain(domainName string, dbOid uint32) (columns []D
 				}
 				continue
 			}
-			if container == nil && (c.typeUsesDomainLocked(col.Type.Name, domainKeyLower, dbOid, nil, 0) ||
-				c.typeUsesDomainLocked(col.DeclaredTypeName, domainKeyLower, dbOid, nil, 0)) {
+			if container == nil && (c.typeUsesDomainLocked(col.Type.Name, domainName, dbOid, nil, 0) ||
+				c.typeUsesDomainLocked(col.DeclaredTypeName, domainName, dbOid, nil, 0)) {
 				container = &DomainColumn{tbl, i}
 			}
 		}
@@ -25404,25 +25417,24 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 	if depth > 16 {
 		return false
 	}
-	k := strings.ToLower(typeName)
-	if k == "" {
+	if typeName == "" {
 		return false
 	}
-	if k == domainKeyLower {
+	if typeName == domainKeyLower {
 		return true
 	}
 	if visited == nil {
 		visited = make(map[string]bool)
 	}
-	if visited[k] {
+	if visited[typeName] {
 		return false
 	}
-	visited[k] = true
+	visited[typeName] = true
 	// The array-ness suffix ("[]", possibly repeated) doesn't change which
 	// named type is nested (CREATE DOMAIN's parser appends it literally to
 	// BaseType, e.g. "ddtest1[]" — see internal/parser/ddl.go's
 	// parseCreateDomain), so strip it before every registry lookup below.
-	base := strings.TrimSuffix(k, "[]")
+	base := strings.TrimSuffix(typeName, "[]")
 	for strings.HasSuffix(base, "[]") {
 		base = strings.TrimSuffix(base, "[]")
 	}
@@ -25473,7 +25485,6 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 // domains → recursively resolves the base type. Returns the input unchanged if
 // no match is found. M0097-0017.
 func (c *InMemory) ResolveColumnType(typeName string) string {
-	k := strings.ToLower(typeName)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	// Check domain: resolve to base type. No dbOid context is available to
@@ -25482,8 +25493,8 @@ func (c *InMemory) ResolveColumnType(typeName string) string {
 	// this loop), so fall back to a global by-name scan, matching
 	// LookupDomain's own no-dbOid fallback and this function's
 	// pre-cross-database-isolation behavior. M0122-0007 4e follow-up.
-	if d := c.lookupDomainByNameLocked(k); d != nil {
-		baseName := strings.ToLower(d.Base.Name)
+	if d := c.lookupDomainByNameLocked(typeName); d != nil {
+		baseName := d.Base.Name
 		// Recurse (without lock reacquire — use direct map lookup).
 		return c.resolveColumnTypeLocked(baseName)
 	}
@@ -25536,9 +25547,8 @@ func (c *InMemory) IsArrayOfDomain(t Type, d *Domain, dbOid ...uint32) bool {
 
 // resolveColumnTypeLocked is the lock-free recursive helper for ResolveColumnType.
 func (c *InMemory) resolveColumnTypeLocked(typeName string) string {
-	k := strings.ToLower(typeName)
-	if d := c.lookupDomainByNameLocked(k); d != nil {
-		return c.resolveColumnTypeLocked(strings.ToLower(d.Base.Name))
+	if d := c.lookupDomainByNameLocked(typeName); d != nil {
+		return c.resolveColumnTypeLocked(d.Base.Name)
 	}
 	return typeName
 }

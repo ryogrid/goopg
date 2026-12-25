@@ -85,7 +85,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 	case *ColumnRef:
 		// boolvarsel (selfuncs.c): a bare boolean column as a qual
 		// (M0148-0001c3a5 (d)).
-		if !e.Type.IsArray && (strings.EqualFold(e.Type.Name, "bool") || strings.EqualFold(e.Type.Name, "boolean")) {
+		if !e.Type.IsArray && (e.Type.Name == "bool" || e.Type.Name == "boolean") {
 			return boolVarSelectivity(e, child)
 		}
 	case *IsBoolExpr:
@@ -275,7 +275,7 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 		if _, isParam := elem.(*ParamRef); isParam {
 			return varEqNonConstSelectivity(stats, tuples)
 		}
-		return eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
+		return eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))
 	}
 	if e.NotEqualAny {
 		// OR of `<>`: one minus the equality mass per element.
@@ -441,7 +441,7 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 		return defaultEqSelectivity
 	}
 	stats := columnStatsForChild(col.Index, child)
-	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), col.Type.Name)
+	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), statTypeName(col.Type))
 }
 
 // bothOfOneRelation reports an equality with columns of one relation on both
@@ -468,7 +468,7 @@ func bothOfOneRelation(left, right Expr, child Node) bool {
 // `char`, `bpchar`, `character`. The trio is the same one the hash-key
 // admission check names (join_exec_keys.go).
 func isBpcharTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "char", "bpchar", "character":
 		return true
 	}
@@ -498,6 +498,9 @@ func isBpcharTypeName(typeName string) bool {
 // byte compare missed the MCV — TPC-DS Q43's `s_gmt_offset = -5` estimated
 // 1 row of store instead of PG's 12, and the join order followed.
 func statLiteralEqual(stamped, literal, typeName string) bool {
+	if strings.HasSuffix(typeName, "[]") {
+		return stamped == literal || arrayStatCmp(stamped, literal, typeName) == 0
+	}
 	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
 		return a == b
 	}
@@ -518,7 +521,7 @@ func statLiteralEqual(stamped, literal, typeName string) bool {
 // float4/float8. ok is false for any other type, or when either side does not
 // parse (numeric 'NaN', 'Infinity'), and the caller keeps the text compare.
 func statNumericEqual(a, b, typeName string) (eq, ok bool) {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "money":
 		ca, errA := cash.In(a)
 		cb, errB := cash.In(b)
@@ -643,7 +646,7 @@ func rangeOpSelectivityStats(op parser.OpCode, col *ColumnRef, val Expr, stats *
 	if !ok {
 		return 0, false
 	}
-	return scalarIneqSelStats(op, stats, literal, col.Type.Name, tuples, probe)
+	return scalarIneqSelStats(op, stats, literal, statTypeName(col.Type), tuples, probe)
 }
 
 // scalarIneqSelStats is rangeOpSelectivityStats' arithmetic over a bound
@@ -939,6 +942,9 @@ func rangeOpMatches(op parser.OpCode, cmp int) bool {
 // path (same function); anything else falls back to byte-wise
 // compare.
 func histCmp(a, b, typeName string) int {
+	if strings.HasSuffix(typeName, "[]") {
+		return arrayStatCmp(a, b, typeName)
+	}
 	if ia, ib, ok := smallIntegers(a, b, typeName); ok {
 		return cmp.Compare(ia, ib)
 	}
@@ -980,7 +986,7 @@ func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
 	case "int4", "int8", "numeric":
 		return x, y, true
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int", "int2", "int4", "int8", "smallint", "integer", "bigint", "numeric", "decimal", "float4", "float8", "real", "double precision":
 		return x, y, true
 	}
@@ -1020,7 +1026,7 @@ func smallInteger(s string) (int64, bool) {
 // here); bool columns cannot use this path and fall back to
 // byte-wise compare in histCmp.
 func numericValue(s, typeName string) (float64, bool) {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "money":
 		// convert_numeric_to_scalar (selfuncs.c) covers CASHOID: the Cash
 		// count. Stats and literals are cash_out text. M0149-0001k5.
@@ -1136,7 +1142,7 @@ func padISODateLiteral(s string) string {
 // NAMEOID). Network types (INETOID and kin) are EXPLICITLY OUT —
 // deferred with the rest of B-03's network variants.
 func isStringScalarType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "text", "varchar", "char", "bpchar", "character varying", "name":
 		return true
 	}
@@ -1275,12 +1281,12 @@ func convertStringBucketScales(lit, lo, hi string) (litN, loN, hiN float64) {
 // is false when the predicate isn't shaped that way.
 func normalizeColumnConst(l, r Expr) (*ColumnRef, Expr, bool) {
 	if cr, ok := l.(*ColumnRef); ok {
-		if lit := typedLiteralText(r); lit != nil {
+		if lit := literalOperand(r); lit != nil {
 			return cr, lit, true
 		}
 	}
 	if cr, ok := r.(*ColumnRef); ok {
-		if lit := typedLiteralText(l); lit != nil {
+		if lit := literalOperand(l); lit != nil {
 			return cr, lit, true
 		}
 	}
@@ -1353,7 +1359,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 	if !isInt {
 		return nil, false
 	}
-	switch strings.ToLower(c.TargetType) {
+	switch c.TargetType {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
 	default:
 		return nil, false
@@ -1362,7 +1368,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 	if neg {
 		v = -v
 	}
-	wide := strings.EqualFold(c.TargetType, "int8") || strings.EqualFold(c.TargetType, "bigint")
+	wide := c.TargetType == "int8" || c.TargetType == "bigint"
 	return &IntegerConst{pos: ic.pos, Value: v, Wide: wide}, true
 }
 
@@ -1375,7 +1381,7 @@ func integerCastLiteral(e Expr) (*IntegerConst, bool) {
 // M0149-0001j.
 func nameCastLiteral(e Expr) (*StringConst, bool) {
 	c, ok := e.(*CastExpr)
-	if !ok || c.Typmod != 0 || !strings.EqualFold(c.TargetType, "name") {
+	if !ok || c.Typmod != 0 || c.TargetType != "name" {
 		return nil, false
 	}
 	sc, ok := c.Operand.(*StringConst)
@@ -1397,7 +1403,7 @@ func nameCastLiteral(e Expr) (*StringConst, bool) {
 // the form money statistics are stamped in. M0149-0001k5.
 func moneyCastLiteral(e Expr) (*StringConst, bool) {
 	c, ok := e.(*CastExpr)
-	if !ok || !strings.EqualFold(c.TargetType, "money") {
+	if !ok || c.TargetType != "money" {
 		return nil, false
 	}
 	sc, ok := c.Operand.(*StringConst)
@@ -1413,17 +1419,29 @@ func moneyCastLiteral(e Expr) (*StringConst, bool) {
 	return &out, true
 }
 
+// literalOperand is e as the statistics are compared with it, if e is a literal of
+// a type: its text, or the cast itself of an array.
+func literalOperand(e Expr) Expr {
+	if _, isArray := arrayCastLiteral(e); isArray {
+		return e
+	}
+	if lit := typedLiteralText(e); lit != nil {
+		return lit
+	}
+	return nil
+}
+
 // normalizeColumnConstRange is the same shape recogniser as
 // normalizeColumnConst, but it also reports whether the column
 // was on the right (so callers can flip the operator).
 func normalizeColumnConstRange(l, r Expr) (*ColumnRef, Expr, bool, bool) {
 	if cr, ok := l.(*ColumnRef); ok {
-		if lit := typedLiteralText(r); lit != nil {
+		if lit := literalOperand(r); lit != nil {
 			return cr, lit, false, true
 		}
 	}
 	if cr, ok := r.(*ColumnRef); ok {
-		if lit := typedLiteralText(l); lit != nil {
+		if lit := literalOperand(l); lit != nil {
 			return cr, lit, true, true
 		}
 	}
@@ -1512,6 +1530,10 @@ func formatExprConstant(e Expr) (string, bool) {
 		// with what ANALYZE stamps via Datum.Format for those
 		// kinds — both render through Go's time formatting.
 		return x.Value, true
+	case *CastExpr:
+		if s, ok := arrayCastLiteral(x); ok {
+			return s.Value, true
+		}
 	}
 	return "", false
 }
@@ -1722,7 +1744,7 @@ func eqOpSelectivityWithSource(left, right Expr, child Node) selectivityEstimate
 	if stats == nil {
 		return selectivityEstimate{value: defaultEqSelectivity, reliable: false}
 	}
-	return selectivityEstimate{value: eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), col.Type.Name), reliable: true}
+	return selectivityEstimate{value: eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), statTypeName(col.Type)), reliable: true}
 }
 
 // rangeOpSelectivityWithSource is the reliability-tracking twin

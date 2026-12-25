@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/port/gls"
 )
@@ -29,16 +28,15 @@ func tempEnumKey(dbOid uint32, owner, lowerName string) string {
 // namespace (namespaceOID). Two sessions may register the same name; within a
 // session the name must be free ("type %q already exists").
 func (c *InMemory) RegisterTempEnum(name string, values []string, owner string, namespaceOID uint32, dbOid ...uint32) (*EnumType, error) {
-	k := strings.ToLower(name)
 	db := resolveDBOid(dbOid)
-	key := tempEnumKey(db, owner, k)
+	key := tempEnumKey(db, owner, name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.enumTypes[key]; exists {
 		return nil, fmt.Errorf("type %q already exists", name)
 	}
 	et := &EnumType{
-		Name:         k,
+		Name:         name,
 		OID:          c.nextOID,
 		ArrayOID:     c.nextOID + 1,
 		DBOid:        db,
@@ -92,7 +90,7 @@ func (c *InMemory) callerTempEnumKeyLocked(dbOid uint32, lowerName string) strin
 // callerEnumKeyLocked is the registry key of the enum that name means for the
 // calling backend. Caller holds c.mu.
 func (c *InMemory) callerEnumKeyLocked(dbOid uint32, name string) string {
-	if k := c.callerTempEnumKeyLocked(dbOid, strings.ToLower(name)); k != "" {
+	if k := c.callerTempEnumKeyLocked(dbOid, name); k != "" {
 		return k
 	}
 	return enumKey(dbOid, name)
@@ -117,5 +115,5 @@ func (c *InMemory) dropSessionTempEnumsLocked(owner string) {
 func (c *InMemory) HasCallerTempEnum(name string, dbOid ...uint32) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.callerTempEnumKeyLocked(resolveDBOid(dbOid), strings.ToLower(name)) != ""
+	return c.callerTempEnumKeyLocked(resolveDBOid(dbOid), name) != ""
 }

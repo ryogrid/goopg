@@ -203,7 +203,7 @@ func isJSONBType(t catalog.Type) bool {
 // type can carry (IsArray, `text[]` from a cast, `_text`), or a polymorphic
 // pseudo-type whose concrete type is decided per call.
 func isArrayOrPolymorphicType(t catalog.Type) bool {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if t.IsArray || strings.HasSuffix(name, "]") || strings.HasPrefix(name, "_") {
 		return true
 	}
@@ -263,7 +263,7 @@ func parseJSONBText(s string) (jsonbValue, error) {
 // isConcreteArrayType is an array type that is not a polymorphic
 // pseudo-type (anyarray, anycompatiblearray).
 func isConcreteArrayType(t catalog.Type) bool {
-	return isArrayOrPolymorphicType(t) && !strings.HasPrefix(strings.ToLower(t.Name), "any")
+	return isArrayOrPolymorphicType(t) && !strings.HasPrefix(t.Name, "any")
 }
 
 // isBareNullExpr is an untyped NULL literal.

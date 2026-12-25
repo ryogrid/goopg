@@ -49,7 +49,7 @@ import (
 // SubqueryScan boundary. Their relations are a nested walk placed after the
 // level's own entries and before its kept subquery levels — where
 // pull_up_simple_subquery appends a pulled-up view's range table.
-func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder map[int32]int) {
+func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder map[int32]rtPlace) {
 	if root == nil {
 		return
 	}
@@ -167,10 +167,10 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder 
 		} else {
 			walk(top)
 		}
-		if slices.ContainsFunc(own, func(id int32) bool { return rtOrder[id] == 0 }) {
+		if slices.ContainsFunc(own, func(id int32) bool { p := rtOrder[id]; return p.table == nil || p.table != rtOrder[own[0]].table }) {
 			slices.Sort(own)
 		} else {
-			slices.SortStableFunc(own, func(a, b int32) int { return rtOrder[a] - rtOrder[b] })
+			slices.SortStableFunc(own, func(a, b int32) int { return rtOrder[a].index - rtOrder[b].index })
 		}
 		ids = own
 		for _, p := range pulled {
@@ -215,6 +215,9 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder 
 	remap := make(map[int32]int32, len(order))
 	for i, id := range order {
 		remap[id] = int32(i + 1)
+	}
+	if !slices.IsSorted(order) {
+		noteJoinOrder(root)
 	}
 	next := int32(len(order) + 1)
 	parentsDone := map[*SetOp]bool{}
@@ -291,6 +294,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder 
 		f.SetInt(int64(nw))
 	})
 	for _, lr := range locked {
+		for i := range lr.Locks {
+			if nw, ok := remap[lr.Locks[i].RTID]; ok {
+				lr.Locks[i].RTID = nw
+			}
+		}
 		members, rowTypes := map[int32]int32{}, map[int32]string{}
 		for id, parent := range lr.members {
 			nw, ok := remap[id]
@@ -361,6 +369,52 @@ func minRTID(n Node) int32 {
 		}
 	})
 	return m
+}
+
+// joinOrder tells which input of an inner join has the relation that comes first
+// in the FROM list.
+type joinOrder int8
+
+const (
+	joinOrderByRTID joinOrder = iota // the RTIDs have that order
+	joinOrderLeft
+	joinOrderRight
+)
+
+// noteJoinOrder sets joinOrder below root while the RTIDs still have the order of
+// the FROM list. PostgreSQL makes the target list of a join from the inputs in that
+// order (build_join_rel), and in its range table a pulled up subquery comes later.
+func noteJoinOrder(root Node) {
+	order := func(left, right Node) joinOrder {
+		if r := minRTID(right); r != 0 && r < minRTID(left) {
+			return joinOrderRight
+		}
+		return joinOrderLeft
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		switch x := n.(type) {
+		case *Join:
+			x.joinOrder = order(x.Left, x.Right)
+		case *NestedLoopIndexJoin:
+			x.joinOrder = order(x.Outer, x.Inner)
+		}
+	})
+}
+
+// rightFirst reports whether the inner join n has the first relation on its right.
+func rightFirst(n, left, right Node) bool {
+	order := joinOrderByRTID
+	switch x := n.(type) {
+	case *Join:
+		order = x.joinOrder
+	case *NestedLoopIndexJoin:
+		order = x.joinOrder
+	}
+	if order != joinOrderByRTID {
+		return order == joinOrderRight
+	}
+	r := minRTID(right)
+	return r != 0 && r < minRTID(left)
 }
 
 // forEachPlanNodeDeep visits every plan node reachable from root through

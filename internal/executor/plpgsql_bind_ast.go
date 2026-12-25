@@ -3,7 +3,6 @@ package executor
 import (
 	"reflect"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -104,7 +103,7 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 // typedDatumLiteral spells d as a literal of type t — PG's parameter of the
 // variable's declared type.
 func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	untyped := name == "" || name == "unknown"
 	var lit parser.Expr
 	switch {

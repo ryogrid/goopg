@@ -46,7 +46,7 @@ begin; savepoint s; create table n4(b int); alter table n4 rename to n5; rollbac
 begin; savepoint s; create table m4(b int); savepoint s2; alter table m4 rename to m5; rollback to s2; select * from m4; rollback to s; create table m4(c int); create table m5(a int); commit; \d m4
 begin; savepoint s; create view vv as select 1; savepoint s2; drop view vv; rollback to s; create view vv as select 2 as z; commit; select * from vv;
 begin; savepoint s; create sequence q; savepoint s2; drop sequence q; rollback to s; create sequence q start 5; commit; select nextval('q');
-begin; savepoint s; create index ii on a1(a); savepoint s2; drop index ii; rollback to s; create index ii on a1(abs(a)); commit; \d a1
+begin; savepoint s; create index ii on a1(a); savepoint s2; drop index ii; rollback to s; create index ii on a1((a+1)); commit; \d a1
 begin; savepoint s; create type tt as enum('a'); savepoint s2; drop type tt; rollback to s; create type tt as enum('b'); commit; select 'b'::tt;
 begin; savepoint s; create type cc as (a int); savepoint s2; drop type cc; rollback to s; create type cc as (a int); commit;
 begin; savepoint s; create domain dd as int; savepoint s2; drop domain dd; rollback to s; create domain dd as int; commit;

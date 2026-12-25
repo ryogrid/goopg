@@ -201,7 +201,7 @@ func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 		if idx.Columns[pos] == "" {
 			return nil, 0
 		}
-		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || strings.EqualFold(col.Type.Name, "interval") {
+		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || col.Type.Name == "interval" {
 			return nil, 0
 		}
 		if restrictionEqualityOn(cat, tbl, idx, pos, conjuncts) != nil ||
@@ -668,7 +668,7 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if _, isBool := val.(*BooleanConst); isBool {
 		// `b = true` on a boolean column is an index qual
 		// (M0148-0001c3a5 (d)); on any other column it is not.
-		return !col.Type.IsArray && (strings.EqualFold(col.Type.Name, "bool") || strings.EqualFold(col.Type.Name, "boolean"))
+		return !col.Type.IsArray && (col.Type.Name == "bool" || col.Type.Name == "boolean")
 	}
 	// M0146-0061: a numeric literal against an integer column is
 	// `(col)::numeric op const` in PG — btree integer_ops has no numeric
@@ -712,7 +712,7 @@ func comparesBpcharAsText(col catalog.Type, val Expr) bool {
 		return !p.Type.IsArray && (oid == catalog.OIDText || oid == catalog.OIDVarChar)
 	}
 	lit, ok := val.(*TypedStringLit)
-	return ok && (strings.EqualFold(lit.Type, "text") || strings.EqualFold(lit.Type, "varchar"))
+	return ok && (lit.Type == "text" || lit.Type == "varchar")
 }
 
 // partialIndexUsable reports whether idx may be scanned for a relation whose
@@ -742,7 +742,7 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 		return true
 	}
 	builtIn := func(t catalog.Type) bool { // TypeNameToOID takes other types for text
-		return !t.IsArray && (catalog.TypeNameToOID(t.Name) != catalog.OIDText || strings.EqualFold(t.Name, "text"))
+		return !t.IsArray && (catalog.TypeNameToOID(t.Name) != catalog.OIDText || t.Name == "text")
 	}
 	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
 }
@@ -751,7 +751,7 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 // name, with the array flag matching.
 func sameKeyType(a, b catalog.Type) bool {
 	plain := func(t catalog.Type) (string, bool) {
-		n := strings.ToLower(strings.TrimSpace(t.Name))
+		n := strings.TrimSpace(t.Name)
 		elem := strings.TrimSuffix(n, "[]")
 		return elem, t.IsArray || elem != n
 	}
@@ -1376,7 +1376,7 @@ func prefixEqualitySAOP(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 func booleanIndexQual(conj Expr) (string, bool, bool) {
 	boolCol := func(e Expr) (string, bool) {
 		cr, ok := e.(*ColumnRef)
-		if !ok || cr.Name == "" || cr.Type.IsArray || !strings.EqualFold(cr.Type.Name, "bool") && !strings.EqualFold(cr.Type.Name, "boolean") {
+		if !ok || cr.Name == "" || cr.Type.IsArray || cr.Type.Name != "bool" && cr.Type.Name != "boolean" {
 			return "", false
 		}
 		return cr.Name, true

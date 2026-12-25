@@ -214,7 +214,7 @@ func untypeInListTexts(items []Expr) {
 
 func characterTyped(e Expr) bool {
 	t := exprType(e)
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "text", "varchar", "character varying", "bpchar", "char", "character":
 		return !t.IsArray
 	}
@@ -517,7 +517,7 @@ const pgEpochUnix int64 = 946684800
 func tryFoldDateIntegerOp(pos int, op parser.OpCode, l, r Expr) Expr {
 	dateLit := func(e Expr) (time.Time, bool) {
 		tl, ok := e.(*TypedStringLit)
-		if !ok || !strings.EqualFold(strings.TrimSpace(tl.Type), "date") {
+		if !ok || strings.TrimSpace(tl.Type) != "date" {
 			return time.Time{}, false
 		}
 		t, ok := parseTemporalLiteral(tl.Value)
@@ -602,7 +602,7 @@ func tryFoldTemporalBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 	if !ok {
 		return nil
 	}
-	switch strings.ToLower(strings.TrimSpace(base.Type)) {
+	switch strings.TrimSpace(base.Type) {
 	case "date", "timestamp", "timestamp without time zone":
 	default:
 		return nil
@@ -1540,7 +1540,7 @@ func conditionalArgsShareType(args []Expr) bool {
 			want, seen = t, true
 			continue
 		}
-		if !strings.EqualFold(t.Name, want.Name) || t.IsArray != want.IsArray {
+		if t.Name != want.Name || t.IsArray != want.IsArray {
 			return false
 		}
 	}
@@ -1553,7 +1553,7 @@ func exprIsArrayTyped(e Expr) bool {
 	if !ok {
 		return false
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	return t.IsArray || strings.HasSuffix(name, "]") || strings.HasPrefix(name, "_")
 }
 
@@ -1570,7 +1570,7 @@ func simplifyBooleanEquality(pos int, op parser.OpCode, l, r Expr) Expr {
 	}
 	isBoolCol := func(e Expr) bool {
 		cr, ok := e.(*ColumnRef)
-		return ok && !cr.Type.IsArray && (strings.EqualFold(cr.Type.Name, "bool") || strings.EqualFold(cr.Type.Name, "boolean"))
+		return ok && !cr.Type.IsArray && (cr.Type.Name == "bool" || cr.Type.Name == "boolean")
 	}
 	var col Expr
 	var val bool

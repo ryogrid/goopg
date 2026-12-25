@@ -498,3 +498,10 @@ func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid
 	}
 	return types, nil
 }
+
+// analysisErrorCode says that parse analysis raises the error, not the evaluation
+// of constants, which PREPARE does not do: 22P02 and 22007 come from literals, those
+// of VALUES are not marked for optimizer.IsLiteralError.
+func analysisErrorCode(code string) bool {
+	return strings.HasPrefix(code, "42") || code == "22P02" || code == "22007"
+}

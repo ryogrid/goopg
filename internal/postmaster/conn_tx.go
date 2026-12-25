@@ -831,35 +831,6 @@ func (ps *preparedStatements) SetResultSchema(name string, names, types []string
 	ps.mu.Unlock()
 }
 
-// normPrepParamType maps SQL type aliases to PostgreSQL canonical type names
-// as shown in pg_prepared_statements.parameter_types.
-func normPrepParamType(t string) string {
-	if elem, isArray := strings.CutSuffix(t, "[]"); isArray {
-		if name, quoted := strings.CutSuffix(normPrepParamType(elem), `"`); quoted && strings.HasPrefix(name, `"`) {
-			return name + `[]"`
-		} else if !quoted {
-			return name + "[]"
-		}
-		return t
-	}
-	switch strings.ToLower(t) {
-	case "int", "int4", "integer":
-		return "integer"
-	case "int2":
-		return "smallint"
-	case "int8":
-		return "bigint"
-	case "float", "float8", "double precision", "double":
-		return `"double precision"`
-	case "float4":
-		return "real"
-	case "bool":
-		return "boolean"
-	default:
-		return t
-	}
-}
-
 // typeArray is the text of a regtype[].
 func typeArray(names []string) string {
 	out := make([]string, len(names))

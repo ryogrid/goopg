@@ -43,7 +43,7 @@ func analyzeErrorWithHint(pos int, code, msg, hint string) *AnalyzeError {
 // pgTimeName returns the PostgreSQL display name for a time/timestamp type
 // as used in "operator is not unique" error messages. M0097-0004.
 func pgTimeName(typName string) string {
-	switch strings.ToLower(typName) {
+	switch typName {
 	case "time":
 		return "time without time zone"
 	case "timetz":
@@ -1222,6 +1222,19 @@ func exprHasCall(e parser.Expr, match func(*parser.FuncCall) bool) bool {
 	return false
 }
 
+// checkComparable is an error if no built-in operator op compares the types.
+func checkComparable(ctx *scope, pos int, op parser.OpCode, left, right parser.Expr, l, r catalog.Type) error {
+	// The type of an array is exact only in the planner, which looks its
+	// operator up (checkArrayOperator).
+	isArr := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if isArr(l) || isArr(r) || isComparable(l, r) || xidIntEquality(op, l, r) || isRowType(scopeCatalog(ctx), l) && isRowType(scopeCatalog(ctx), r) {
+		return nil
+	}
+	return analyzeErrorWithHint(pos, "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+		operandTypeDisplayName(scopeCatalog(ctx), left, l), op, operandTypeDisplayName(scopeCatalog(ctx), right, r)),
+		"No operator matches the given name and argument types. You might need to add explicit type casts.")
+}
+
 func analyzeStar(star *parser.StarExpr, ctx *scope) error {
 	if ctx == nil {
 		return analyzeError(star.Pos(), "42601", "SELECT * with no FROM clause")
@@ -1379,11 +1392,18 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		return catalog.Type{Name: "bool"}, nil
 	case *parser.IsDistinctFromExpr:
 		// IS [NOT] DISTINCT FROM always returns bool (null-safe equality).
-		if _, err := analyzeExpr(x.Left, ctx); err != nil {
+		leftTyp, err := analyzeExpr(x.Left, ctx)
+		if err != nil {
 			return catalog.Type{}, err
 		}
-		if _, err := analyzeExpr(x.Right, ctx); err != nil {
+		rightTyp, err := analyzeExpr(x.Right, ctx)
+		if err != nil {
 			return catalog.Type{}, err
+		}
+		if !userOperatorNamed(scopeCatalog(ctx), parser.OpEq) && !userCastFrom(scopeCatalog(ctx), leftTyp, rightTyp) {
+			if err := checkComparable(ctx, x.Pos(), parser.OpEq, x.Left, x.Right, leftTyp, rightTyp); err != nil {
+				return catalog.Type{}, err
+			}
 		}
 		return catalog.Type{Name: "bool"}, nil
 	case *parser.NullConst:
@@ -1445,14 +1465,14 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		// the numeric promotion as `unknown + int` (→ int8, which then failed
 		// `d <= '…'::date + 30` as "date and int8"). Other targets keep the
 		// v0 `unknown` (ledgered: general cast typing).
-		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
+		if x.Type.Name == "date" && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "date"}, nil
 		}
 		// M0149-0001h1a37 sibling, M0149-0001h1a43: a cast to interval IS an
 		// interval, so `ts + '1 s'::interval` takes the timestamp ± interval
 		// arm instead of failing the numeric-operand check as
 		// `timestamp + unknown` (PG: timestamp_pl_interval).
-		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
+		if x.Type.Name == "interval" && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "interval"}, nil
 		}
 		return catalog.Type{Name: "unknown"}, nil
@@ -1511,10 +1531,8 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) && !(isRowType(scopeCatalog(ctx), leftTyp) && isRowType(scopeCatalog(ctx), rightTyp)) {
-				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
-					"No operator matches the given name and argument types. You might need to add explicit type casts.")
+			if err := checkComparable(ctx, x.Pos(), x.Op, x.Left, x.Right, leftTyp, rightTyp); err != nil {
+				return catalog.Type{}, err
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -1681,7 +1699,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// an unknown literal beside jsonb resolves to jsonb. A jsonb
 			// beside text instead resolves to anytextcat/textanycat below.
 			// M0146-0074.
-			isJSONB := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "jsonb") }
+			isJSONB := func(t catalog.Type) bool { return !t.IsArray && t.Name == "jsonb" }
 			if (isJSONB(leftTyp) && (isJSONB(rightTyp) || isUnknownType(rightTyp))) ||
 				(isJSONB(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "jsonb"}, nil
@@ -1693,7 +1711,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				if t.IsArray {
 					return false
 				}
-				switch strings.ToLower(t.Name) {
+				switch t.Name {
 				case "bit", "varbit", "bit varying":
 					return true
 				}
@@ -3694,7 +3712,7 @@ func matchesRangeVarRef(ref string, table *catalog.Table, alias string) bool {
 }
 
 func isUnknownType(t catalog.Type) bool {
-	return t.Name == "" || strings.EqualFold(t.Name, "unknown")
+	return t.Name == "" || t.Name == "unknown"
 }
 
 func isBooleanTypeName(name string) bool {
@@ -3734,7 +3752,7 @@ func isIntegerLike(t catalog.Type) bool {
 	if isUnknownType(t) {
 		return true
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	// "int" is how a column declared `int` is spelled in the catalog
 	// (`n int` + `d date` failed `n + d` before M0146-0040).
 	case "int2", "int4", "int8", "int", "integer", "smallint", "bigint":
@@ -3744,7 +3762,7 @@ func isIntegerLike(t catalog.Type) bool {
 }
 
 func isNumericTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int", "int2", "int4", "int8", "integer", "smallint", "bigint", "numeric", "decimal",
 		"float", "float4", "float8", "real", "double", "double precision",
 		// SERIAL family are not real types: PostgreSQL resolves them to
@@ -3775,7 +3793,7 @@ func isTimestampLike(t catalog.Type) bool {
 	if isUnknownType(t) {
 		return true
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "timestamp", "timestamptz", "date", "time", "timetz":
 		return true
 	}
@@ -3787,7 +3805,7 @@ func isTimestampLike(t catalog.Type) bool {
 // "operator is not unique" errors when a string literal participates in
 // arithmetic. M0097-0004.
 func isConcreteTimestampLike(t catalog.Type) bool {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "timestamp", "timestamptz", "date", "time", "timetz":
 		return true
 	}
@@ -3798,7 +3816,7 @@ func isConcreteTimestampLike(t catalog.Type) bool {
 // against each other and against unknown literals. Used by the
 // CASE branch unifier.
 func isStringTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "character varying", "char", "bpchar", "name":
 		return true
 	}
@@ -3821,7 +3839,7 @@ func isByteaOrUnknown(t catalog.Type) bool {
 	if isUnknownType(t) {
 		return true
 	}
-	return strings.ToLower(t.Name) == "bytea"
+	return t.Name == "bytea"
 }
 
 // xidIntEquality reports xid = int4 / xid <> int4 (xideqint4 / xidneqint4 in
@@ -3833,9 +3851,9 @@ func xidIntEquality(op parser.OpCode, left, right catalog.Type) bool {
 	if op != parser.OpEq && op != parser.OpNe {
 		return false
 	}
-	isXid := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "xid") }
+	isXid := func(t catalog.Type) bool { return !t.IsArray && t.Name == "xid" }
 	isInt := func(t catalog.Type) bool {
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "int2", "int4", "int8", "integer", "smallint", "bigint":
 			return !t.IsArray
 		}
@@ -3884,7 +3902,7 @@ func isComparable(left, right catalog.Type) bool {
 	// without an explicit cast — pg_dump's own dumpAgg prepared query relies
 	// on exactly this join. DU-002 slice 405.
 	isOIDFamily := func(t catalog.Type) bool {
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "oid", "regproc", "regprocedure", "regoper", "regoperator", "regclass",
 			"regtype", "regconfig", "regdictionary", "regnamespace", "regrole",
 			"regcollation":
@@ -3896,7 +3914,7 @@ func isComparable(left, right catalog.Type) bool {
 		if isOIDFamily(t) {
 			return true
 		}
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "uuid", "name", "oidvector", "int2vector", "pg_lsn", "tid":
 			return true
 		}
@@ -3989,7 +4007,7 @@ func sameOrCompatible(a, b catalog.Type) bool {
 	if isUnknownType(a) || isUnknownType(b) {
 		return true
 	}
-	if strings.EqualFold(a.Name, b.Name) {
+	if a.Name == b.Name {
 		return true
 	}
 	if isNumericTypeName(a.Name) && isNumericTypeName(b.Name) {
@@ -4004,7 +4022,7 @@ func sameOrCompatible(a, b catalog.Type) bool {
 // isKnownBuiltinType reports whether name is a known built-in scalar type.
 // Used to distinguish user-defined types (enum, domain, composite) from built-ins.
 func isKnownBuiltinType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character varying",
 		"name", "unknown", "citext",
 		"int2", "smallint", "int4", "integer", "int", "int8", "bigint",
@@ -4024,7 +4042,7 @@ func isKnownBuiltinType(name string) bool {
 // isOidOrUUIDTarget reports whether dst is a column type whose codec
 // accepts string values by parsing them at runtime (oid, uuid, pg_lsn).
 func isOidOrUUIDTarget(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "oid", "uuid", "pg_lsn":
 		return true
 	}
@@ -4034,7 +4052,7 @@ func isOidOrUUIDTarget(name string) bool {
 // isDateTimeTarget reports whether dst is a date/time column type that
 // accepts string values (parsed by encodeValue at runtime). M0097-0004.
 func isDateTimeTarget(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "date", "time", "timetz", "timestamp", "timestamptz":
 		return true
 	}
@@ -4045,7 +4063,7 @@ func isDateTimeTarget(name string) bool {
 // or float column type that can accept string literals at runtime.
 // Used by isAssignable. M0097-0003.
 func isNumericOrIntegerTarget(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal",
 		"int2", "smallint", "serial2", "smallserial",
 		"int4", "integer", "int", "serial4", "serial",
@@ -4063,7 +4081,7 @@ func isNumericOrIntegerTarget(name string) bool {
 // without weakening the assignment check for integer columns.
 // Deprecated: use isNumericOrIntegerTarget which covers more types.
 func isExactNumericTextTarget(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return true
 	}
@@ -4158,7 +4176,7 @@ func analyzerColumnEditDistance1(a, b string) bool {
 }
 
 func pgDisplayTypeName(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint":
 		return "smallint"
 	case "int4", "int", "integer":
@@ -4221,13 +4239,13 @@ func timeArithResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.Type, b
 			}
 			return ""
 		}
-		return strings.ToLower(t.Name)
+		return t.Name
 	}
 	// analyzeExpr reports most casts as unknown, but an operand cast to a
 	// date/time type is typed for operator resolution.
 	operand := func(e parser.Expr, t catalog.Type) string {
 		if c, ok := e.(*parser.CastExpr); ok {
-			switch n := strings.ToLower(c.Type.Name); n {
+			switch n := c.Type.Name; n {
 			case "time", "timetz", "timestamp", "timestamptz", "interval":
 				return n
 			}
@@ -4268,7 +4286,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	name := func(e parser.Expr, t catalog.Type) string {
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
-			switch n := strings.ToLower(c.Type.Name); n {
+			switch n := numberTypeName(c.Type.Name); n {
 			case "timestamp", "timestamptz", "interval", "date",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
@@ -4288,7 +4306,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 			}
 			return ""
 		}
-		return strings.ToLower(t.Name)
+		return numberTypeName(t.Name)
 	}
 	kind := func(n string) string {
 		switch n {
@@ -4298,6 +4316,12 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
+		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
+			// The planner knows the type of the operand and looks for the operator.
+			return catalog.Type{Name: "interval"}, true, nil
+		}
+	}
 	result, _, status := parser.ResolveDateTimeLiteralOperator(x.Op, kind(ln), kind(rn))
 	switch status {
 	case parser.TimeOperatorNone:
@@ -4309,6 +4333,26 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	ae := analyzeError(x.Pos(), code, message)
 	ae.Hint = hint
 	return catalog.Type{}, true, ae
+}
+
+// numberTypeName is the name in pg_type of a number type, which a column can have as
+// it was written.
+func numberTypeName(name string) string {
+	switch name {
+	case "smallint", "smallserial", "serial2":
+		return "int2"
+	case "int", "integer", "serial", "serial4":
+		return "int4"
+	case "bigint", "bigserial", "serial8":
+		return "int8"
+	case "decimal":
+		return "numeric"
+	case "real":
+		return "float4"
+	case "double precision", "float":
+		return "float8"
+	}
+	return name
 }
 
 // pgTypeDisplayName is format_type's spelling for the modelled types.
@@ -4330,7 +4374,7 @@ func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) 
 
 // domainBase is getBaseType. The fields of a composite type keep their domain.
 func domainBase(cat catalog.Catalog, t catalog.Type) catalog.Type {
-	if t.IsArray || t.Name == "" || t.Name == "record" || isUnknownType(t) || catalog.TypeNameToOID(t.Name) != catalog.OIDText || strings.EqualFold(t.Name, "text") {
+	if t.IsArray || t.Name == "" || t.Name == "record" || isUnknownType(t) || catalog.TypeNameToOID(t.Name) != catalog.OIDText || t.Name == "text" {
 		return t
 	}
 	return catalog.DomainBase(cat, t)
@@ -4338,7 +4382,7 @@ func domainBase(cat catalog.Catalog, t catalog.Type) catalog.Type {
 
 // isUserType reports whether CREATE TYPE or CREATE DOMAIN made t.
 func isUserType(cat catalog.Catalog, t catalog.Type) bool {
-	name := strings.ToLower(strings.TrimSuffix(t.Name, "[]"))
+	name := strings.TrimSuffix(t.Name, "[]")
 	return cat != nil && name != "" && !isUnknownType(t) && name != "record" && !parsefunc.IsBuiltinType(name) && pgTypeDisplayName(name) == name &&
 		parsefunc.NewCatalog(cat).TypeOID(t) >= parsefunc.FirstGenbkiObjectID
 }
@@ -4354,7 +4398,7 @@ func noUserOperator(cat catalog.Catalog, x *parser.UnaryOp, t catalog.Type) erro
 }
 
 func pgTypeDisplayName(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint":
 		return "smallint"
 	case "int4", "int", "integer":
@@ -4519,7 +4563,7 @@ func arrayConstructorType(elems []catalog.Type) catalog.Type {
 			common = t
 			continue
 		}
-		if strings.EqualFold(common.Name, t.Name) && common.IsArray == t.IsArray {
+		if common.Name == t.Name && common.IsArray == t.IsArray {
 			continue
 		}
 		if isNumericLike(common) && isNumericLike(t) && !common.IsArray && !t.IsArray {
@@ -4536,7 +4580,7 @@ func arrayConstructorType(elems []catalog.Type) catalog.Type {
 	if common.IsArray || strings.HasSuffix(common.Name, "[]") {
 		return common
 	}
-	return catalog.Type{Name: strings.ToLower(common.Name) + "[]"}
+	return catalog.Type{Name: common.Name + "[]"}
 }
 
 // isIntervalType reports an interval (not interval[]) type: sum and avg take
@@ -4618,7 +4662,7 @@ func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column
 
 // isRowType is type_is_rowtype: all such types are compared as records.
 func isRowType(cat catalog.Catalog, t catalog.Type) bool {
-	return !t.IsArray && (strings.EqualFold(t.Name, "record") || cat != nil && catalog.RowTypeColumns(cat, t) != nil)
+	return !t.IsArray && (t.Name == "record" || cat != nil && catalog.RowTypeColumns(cat, t) != nil)
 }
 
 // rangeSetResultType is the result of +, - and * of two ranges of one type, of which one

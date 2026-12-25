@@ -80,6 +80,9 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 	}
 	var eqs []equality
 	equate := func(l, r itemColumn, t parser.JoinType, right int) {
+		if right >= 0 && t != parser.JoinInner && t != parser.JoinCross && (l.item == right) == (r.item == right) {
+			return // not an outer join clause: it says nothing about rows without a match
+		}
 		e := equality{l, r, -1}
 		switch t {
 		case parser.JoinInner, parser.JoinCross:
@@ -206,10 +209,14 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 	out.FromExprs = cloneFromJoins(s.FromExprs)
 	for i, f := range from {
 		for k, j := range f.Joins {
-			// What has moved cannot make an outer join an inner one any more. An
-			// ANTI join needs its IS NULL, which has not moved.
-			if to := &out.FromExprs[i].Joins[k]; j.Type != to.Type && j.Type != parser.JoinAnti {
-				to.Reduce(j.Type)
+			// What has moved cannot make an outer join an inner one any more. The
+			// IS NULL that makes a LEFT join an ANTI join has not moved.
+			t := j.Type
+			if t == parser.JoinAnti {
+				t = parser.JoinLeft // it can have been a FULL join
+			}
+			if to := &out.FromExprs[i].Joins[k]; t != to.Type {
+				to.Reduce(t)
 			}
 		}
 	}
@@ -346,7 +353,7 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 			}
 			once := e.astRefs == 1 && e.inlineEligible &&
 				e.materialized != "materialized" && !e.volatile && !e.isDML
-			if (once || e.inlinesEachReference()) && e.query != nil && len(e.aliasColumns) == 0 &&
+			if (once || e.inlinesEachReference()) && e.query != nil &&
 				len(rv.Columns) == 0 && cteBodyNamesResolveAsDeclared(e, cat) {
 				x.body, x.cte = e.query, e
 			}
@@ -596,7 +603,7 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 	rv := x.rv
 	switch {
 	case x.cte != nil:
-		return parser.RangeVar{Alias: x.alias, Subquery: body}, true
+		return parser.RangeVar{Alias: x.alias, Subquery: body, Columns: x.cte.aliasColumns}, true
 	case x.view != nil:
 		rv.ViewBody = body
 	default:

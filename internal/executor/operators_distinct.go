@@ -268,7 +268,7 @@ func aggregateIgnoresInputOrder(p *optimizer.Aggregate) bool {
 		switch strings.ToLower(a.Name) {
 		case "count", "min", "max":
 		case "sum", "avg":
-			switch strings.ToLower(a.InputType.Name) {
+			switch a.InputType.Name {
 			case "float4", "float8", "real", "double precision", "":
 				return false
 			}

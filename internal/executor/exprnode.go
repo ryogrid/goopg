@@ -41,7 +41,7 @@ const (
 // overflowCodeForType maps a BinaryOp ResultType to its inline overflow code.
 // Mirrors the int2/int4 cases of the overflow switch in evalExprSlot.
 func overflowCodeForType(resultType string) uint8 {
-	switch strings.ToLower(resultType) {
+	switch resultType {
 	case "int2", "smallint":
 		return ovfInt2
 	case "int4", "integer", "int":
@@ -55,7 +55,7 @@ func overflowCodeForType(resultType string) uint8 {
 // path (the fast path's exact integer/decimal arithmetic diverges from
 // PostgreSQL float8 semantics), so such BinaryOps fall back to ExprAdapter.
 func isFloatResultType(resultType string) bool {
-	switch strings.ToLower(resultType) {
+	switch resultType {
 	case "float8", "double precision", "double", "float4", "real", "float":
 		return true
 	}
@@ -1073,7 +1073,7 @@ func negationOverflow(x *optimizer.UnaryOp) uint8 {
 	if ic, ok := x.Operand.(*optimizer.IntegerConst); ok && ic.Value != -1<<31 {
 		return 0 // -(2147483648) is int4, but its operand is int8
 	}
-	switch strings.ToLower(optimizer.ExprType(x.Operand).Name) {
+	switch optimizer.ExprType(x.Operand).Name {
 	case "int2", "smallint":
 		return ovfInt2
 	case "int4", "int", "integer":

@@ -1496,7 +1496,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	} else if nl, ok := n.(*NestedLoopIndexJoin); ok {
 		inner = nl.Type == JoinTypeInner
 	}
-	if r := minRTID(right); inner && r != 0 && r < minRTID(left) {
+	if inner && rightFirst(n, left, right) {
 		first, second = right, left
 	}
 	lists := map[Node][]OutputEntry{

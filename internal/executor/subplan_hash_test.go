@@ -302,7 +302,7 @@ func TestRowHashedAnyProbeFires(t *testing.T) {
 		if !isIn || !in.UnknownEqFalse {
 			continue
 		}
-		v, ok := ctx.subqCacheScoped.Get(nonCorrelatedCacheKey(in) + subPlanRowHashKeySuffix)
+		v, ok := ctx.subqCacheScoped.Get(nonCorrelatedCacheKey(in, in.Plan) + subPlanRowHashKeySuffix)
 		if !ok {
 			continue
 		}

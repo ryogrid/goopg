@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -92,7 +91,7 @@ func uniqueKeyBytesDecide(idx *catalog.Index, cols []catalog.Column) bool {
 		if p < 0 || cols[p].Type.IsArray {
 			return false
 		}
-		switch strings.ToLower(cols[p].Type.Name) {
+		switch cols[p].Type.Name {
 		case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "oid", "bool", "boolean",
 			"date", "timestamp", "timestamptz", "uuid", "bytea":
 		case "text", "varchar", "bpchar", "name":

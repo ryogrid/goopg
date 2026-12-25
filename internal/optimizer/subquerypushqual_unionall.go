@@ -3,7 +3,6 @@ package optimizer
 import (
 	"math/big"
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -480,7 +479,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 
 // normalizePushTypeName folds a type name's SQL spellings onto one name.
 func normalizePushTypeName(n string) string {
-	switch strings.ToLower(n) {
+	switch n {
 	case "int2", "smallint":
 		return "int2"
 	case "int4", "int", "integer":
@@ -790,7 +789,7 @@ func unwrapValuePreservingCast(e parser.Expr) parser.Expr {
 	if !ok || len(c.Typmods) > 0 || c.Type.Schema != "" && c.Type.Schema != "pg_catalog" {
 		return e
 	}
-	switch strings.ToLower(c.Type.Name) {
+	switch c.Type.Name {
 	case "text", "varchar", "character varying":
 		if isStringConst(c.Operand) {
 			return c.Operand
@@ -799,7 +798,7 @@ func unwrapValuePreservingCast(e parser.Expr) parser.Expr {
 		if _, isInt := c.Operand.(*parser.IntegerConst); isInt {
 			return c.Operand
 		}
-		if n, isNum := c.Operand.(*parser.NumericConst); isNum && (strings.ToLower(c.Type.Name) == "numeric" || strings.ToLower(c.Type.Name) == "decimal") {
+		if n, isNum := c.Operand.(*parser.NumericConst); isNum && (c.Type.Name == "numeric" || c.Type.Name == "decimal") {
 			return n
 		}
 	}

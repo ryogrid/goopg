@@ -171,9 +171,11 @@ func (t literalTyper) coerce(e *Expr, typ uint32) error {
 		return err
 	}
 	switch name {
-	case "int2", "int4", "int8":
+	case "int2":
+		return nil // the comparison casts it; an IntegerConst is never an int2
+	case "int4", "int8":
 		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-			*e = &IntegerConst{pos: lit.pos, Value: n}
+			*e = &IntegerConst{pos: lit.pos, Value: n, Wide: name == "int8"}
 			return nil
 		}
 	case "numeric":
@@ -430,7 +432,7 @@ func checkTextOperand(cat catalog.Catalog, pos int, op string, l, r Expr) error 
 // isTextValue says that e is a text and not a literal.
 func isTextValue(e Expr) bool {
 	text := func(t catalog.Type) bool {
-		return !t.IsArray && (strings.EqualFold(t.Name, "text") || strings.EqualFold(t.Name, "varchar"))
+		return !t.IsArray && (t.Name == "text" || t.Name == "varchar")
 	}
 	if x, ok := e.(*CastExpr); ok {
 		return x.Explicit && text(catalog.Type{Name: x.TargetType})

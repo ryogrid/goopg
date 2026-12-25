@@ -35,7 +35,7 @@ func isCharacterStringType(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "text", "varchar", "character varying", "bpchar", "character", "char", "name":
 		return true
 	}

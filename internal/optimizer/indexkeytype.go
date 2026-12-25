@@ -26,7 +26,7 @@ func indexKeyTypeFits(col, val catalog.Type) bool {
 	}
 	c := catalog.TypeNameToOID(strings.TrimSpace(col.Name))
 	v := catalog.TypeNameToOID(strings.TrimSpace(val.Name))
-	if c == v || c == 0 || v == 0 || strings.EqualFold(val.Name, UnknownTypeName) {
+	if c == v || c == 0 || v == 0 || val.Name == UnknownTypeName {
 		return true
 	}
 	switch v {

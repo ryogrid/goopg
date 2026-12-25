@@ -10,7 +10,8 @@ import (
 
 // The join search declines some FROM lists, such as those with a LATERAL item
 // that is not flattened. Their joins stay as written. This pass
-// then offers each of them to the foreign data wrapper, from the bottom up.
+// then offers each of them to the foreign data wrapper, from the bottom up. What
+// the search has planned stays: it can rely on the order of a foreign join.
 
 // foreignTree is a part of such a FROM list: a relation or a join.
 type foreignTree struct {
@@ -26,6 +27,9 @@ type foreignTree struct {
 	need *foreignNeed
 	// inner marks the relations of a subquery, whose plan is node.
 	inner bool
+	// searched says that node is a join of the query itself, which the join search
+	// has planned.
+	searched bool
 	// read are the coordinates that the query reads of a subquery, other than in
 	// the conditions of its joins; nil if that is not known.
 	read map[int]bool
@@ -42,6 +46,9 @@ type foreignTree struct {
 // pushForeignJoinTrees replaces joins of unplanned foreign scans in the FROM
 // list n by foreign joins.
 func pushForeignJoinTrees(n Node, ctx *resolveContext, cat catalog.Catalog) (Node, error) {
+	if len(searchedTreePathkeys(n)) > 0 {
+		return n, nil
+	}
 	b, t, err := foreignTreeOf(n, ctx, cat, false)
 	if t == nil || err != nil {
 		return n, noteFdwError(cat, err)
@@ -205,7 +212,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 		if slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need.sameQuery(b.need) }) {
 			// A join of this query that the join search planned: it has its numbers.
 			b.bodies = bodies
-			t.node, t.inner, b.subqueries = n, true, true
+			t.node, t.inner, t.searched, b.subqueries = n, true, true, true
 			return t
 		}
 		// The scans are copies: node keeps its own.
@@ -424,7 +431,7 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 }
 
 func (b *foreignTreeBuilder) subqueryScan(scan *ForeignScan, quals []Expr) *foreignTree {
-	if scan.need == nil || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
+	if scan.need == nil || scan.need == b.need || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
 		return nil
 	}
 	cp := *scan
@@ -674,6 +681,9 @@ func (t *foreignTree) contains(o *foreignTree) bool {
 func (b *foreignTreeBuilder) finish(t *foreignTree) (Node, error) {
 	if t.join == nil {
 		return t.node, nil
+	}
+	if t.searched || t.inner && len(inputNodePathkeys(t.node)) > 0 {
+		return t.node, nil // with an order that is needed, or with its numbers
 	}
 	if t.cheaper() {
 		return t.pushed()

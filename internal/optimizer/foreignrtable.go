@@ -30,6 +30,12 @@ type foreignRTable struct {
 
 type rtQuery struct{ list, end int }
 
+// rtPlace is the place of a relation in the range table of its query.
+type rtPlace struct {
+	table *foreignRTable
+	index int
+}
+
 type foreignRTSlot struct {
 	name  string
 	index int
@@ -222,7 +228,7 @@ func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, ctx *r
 			scope.rel[rtid] = relPlace{index, t.n}
 		}
 	}
-	return numberMembers(rels, own, t.n, scope), t.kept, rels
+	return numberMembers(rels, own, t.n, t, scope), t.kept, rels
 }
 
 // foreignScansOf lists the unplanned foreign scans of rels and their members below nodes.
@@ -240,8 +246,8 @@ func foreignScansOf(rels []fromRel, scope *rtableScope, nodes ...Node) (own []*F
 
 // numberMembers sets the final RTIndex of scans. The members of a relation come
 // after all entries of the query, n, in the order of their relations
-// (add_other_rels_to_query). It returns the length of the range table.
-func numberMembers(rels []fromRel, scans []*ForeignScan, n int, scope *rtableScope) int {
+// (add_other_rels_to_query). It returns the length of the range table, which is t.
+func numberMembers(rels []fromRel, scans []*ForeignScan, n int, t *foreignRTable, scope *rtableScope) int {
 	member := map[int32]int{}
 	if scope != nil {
 		rels = slices.Clone(rels)
@@ -257,13 +263,13 @@ func numberMembers(rels []fromRel, scans []*ForeignScan, n int, scope *rtableSco
 			}
 		}
 		if scope.order == nil {
-			scope.order = map[int32]int{}
+			scope.order = map[int32]rtPlace{}
 		}
 		for _, r := range rels {
-			scope.order[r.rtid] = scope.rel[r.rtid].index
+			scope.order[r.rtid] = rtPlace{t, scope.rel[r.rtid].index}
 		}
 		for rtid, at := range member {
-			scope.order[rtid] = at
+			scope.order[rtid] = rtPlace{t, at}
 		}
 	}
 	for _, l := range scans {
@@ -287,7 +293,7 @@ func (ctx *resolveContext) renumberMembers(scans []Node) {
 		n = max(n, scope.rel[r.rtid].n)
 	}
 	own := foreignScansOf(ctx.foreignRels, scope, scans...)
-	ctx.foreignRTLen = numberMembers(ctx.foreignRels, own, n, scope)
+	ctx.foreignRTLen = numberMembers(ctx.foreignRels, own, n, ctx.rtable, scope)
 }
 
 // pullsUpInsertSelect reports whether pull_up_subqueries makes the SELECT of an
@@ -444,7 +450,7 @@ func numberPulledSublinks(from Node, s *parser.SelectStmt, ctx *resolveContext) 
 	for _, r := range rels {
 		scope.rel[r.rtid] = relPlace{scope.rel[r.rtid].index, n}
 	}
-	ctx.foreignRTLen, ctx.foreignRels = numberMembers(rels, scans, n, scope), rels
+	ctx.foreignRTLen, ctx.foreignRels = numberMembers(rels, scans, n, ctx.rtable, scope), rels
 }
 
 // unannotatedForeign lists the unplanned foreign scans of a FROM tree.

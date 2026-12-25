@@ -6,7 +6,6 @@ package optimizer
 import (
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -878,7 +877,7 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // expression evaluated at the operand's own type.
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
-	typeName := strings.ToLower(x.Type.Name)
+	typeName := x.Type.Name
 	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
@@ -1389,6 +1388,7 @@ type NestedLoopIndexJoin struct {
 	PlanCost
 	// searchedTree: the parameterised arm of createNestLoopPlan (searchedtree.go).
 	searchedTree
+	joinOrder joinOrder // noteJoinOrder
 	pos       int
 	Type      JoinType
 	Outer     Node
@@ -1846,6 +1846,8 @@ type Join struct {
 	// that is join-METHOD parity work with its own blast radius, not this
 	// round's.
 	FromOuterReduction bool
+	// joinOrder is the order of the inputs in the FROM list (noteJoinOrder).
+	joinOrder joinOrder
 	// AvgVarBytes is the average total variable-width payload of a build-side
 	// row, fed from the build relation's RelOptInfo.AvgVarBytes. Zero means
 	// "unknown" (no ANALYZE stats, or a fixed-width relation) and the geometry
@@ -4162,7 +4164,29 @@ func (n *SetOp) Output() Schema {
 	if n.pinnedSchema != nil {
 		return n.pinnedSchema
 	}
-	return n.Left.Output()
+	if n.Right == nil {
+		return n.Left.Output()
+	}
+	return withCommonTypmods(n.Left.Output(), n.Right.Output())
+}
+
+// withCommonTypmods is select_common_typmod: a column keeps its typmod only if both
+// branches have the same.
+func withCommonTypmods(l, r Schema) Schema {
+	out := l
+	for i := range min(len(l), len(r)) {
+		if len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args) {
+			continue
+		}
+		if &out[0] == &l[0] {
+			out = slices.Clone(l)
+		}
+		out[i].Type.Args = nil
+		if n := out[i].Type.Name; n == "char" || n == "character" {
+			out[i].Type.Name = "bpchar" // without a length these are other types
+		}
+	}
+	return out
 }
 
 // Distinct eliminates duplicate rows from its child, implementing

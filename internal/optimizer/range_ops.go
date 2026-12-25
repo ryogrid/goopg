@@ -22,7 +22,7 @@ func rangeAndSubtype(cat catalog.Catalog, name string) (rng, subtype string) {
 	if n := commonTypeCanonical(name); builtinRangeSubtypes[n] != "" {
 		return n, builtinRangeSubtypes[n]
 	}
-	if cat != nil && catalog.TypeNameToOID(name) == catalog.OIDText && !strings.EqualFold(name, "text") {
+	if cat != nil && catalog.TypeNameToOID(name) == catalog.OIDText && name != "text" {
 		if rt, ok := cat.LookupRangeType(name); ok {
 			return name, rt.SubtypeName
 		}

@@ -248,7 +248,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 			if tbl.RowTypeOID != 0 {
 				typ := userType{oid: tbl.RowTypeOID, arrayOID: tbl.RowTypeOID - 1}
 				if ownsRowType(d.im, tbl, d.dbOid) {
-					typ.name = strings.ToLower(tbl.Name) // what has no OID
+					typ.name = tbl.Name // what has no OID
 				}
 				row := d.typeDependents(o, typ,
 					"type "+d.qualified(tbl.Schema, tbl.Name))

@@ -143,7 +143,7 @@ func evalPartitionBoundValue(ctx *Context, parent *catalog.Table, key *partition
 	_, untyped := e.(*parser.StringConst)
 	if sc, ok := e.(*parser.StringConst); ok && sc.BitString {
 		untyped = false
-		if n := strings.ToLower(typ.Name); typ.IsArray || n != "bit" && n != "varbit" && n != "bit varying" {
+		if n := typ.Name; typ.IsArray || n != "bit" && n != "varbit" && n != "bit varying" {
 			return fail(partitionBoundCastError(key, i, e.Pos()))
 		}
 	} else if src, ok := optimizer.ExprResultType(r); ok && !untyped && !partitionBoundCoercible(ctx, src, typ) {
@@ -180,7 +180,7 @@ func partitionBoundCoercible(ctx *Context, src, dst catalog.Type) bool {
 		src.Name, src.IsArray = n, true
 	}
 	if src.IsArray != dst.IsArray {
-		return !src.IsArray && strings.EqualFold(src.Name, "unknown") || src.IsArray && isTextLikeColumnType(dst.Name)
+		return !src.IsArray && src.Name == "unknown" || src.IsArray && isTextLikeColumnType(dst.Name)
 	}
 	if strings.EqualFold(src.Name, dst.Name) || strings.EqualFold(src.Name, "unknown") {
 		return true
@@ -223,7 +223,7 @@ func partitionConst(ctx *Context, typ catalog.Type, d Datum, pos int) (Datum, er
 	if typ.IsArray {
 		return d, nil
 	}
-	if name := strings.ToLower(typ.Name); isTextLikeColumnType(name) || name == "bit" || name == "varbit" || name == "bit varying" || name == "jsonb" {
+	if name := typ.Name; isTextLikeColumnType(name) || name == "bit" || name == "varbit" || name == "bit varying" || name == "jsonb" {
 		s, err := coerceTextLikeDatum(typ, d)
 		return NewStringDatum(s), err
 	}

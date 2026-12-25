@@ -222,7 +222,7 @@ func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catal
 	opTrim := opBP || (isUnknownOperand(x.Operand) && inBP)
 	// Same enclosing-row extension as the slice it is derived from
 	// (scopedSublinkKey, M0146-0079).
-	key := ctx.scopedSublinkKey(ctx.subPlanStat(x), x.Plan, nonCorrelatedCacheKey(x)) + subPlanHashKeySuffix
+	key := ctx.scopedSublinkKey(ctx.subPlanStat(x), x.Plan, nonCorrelatedCacheKey(x, x.Plan)) + subPlanHashKeySuffix
 	// The hash lives in the SCOPED store alongside the constant-key
 	// value slice it is derived from (see collectInValues: uncorrelated
 	// sublinks always use the scoped store because IsNonCorrelated is
@@ -422,7 +422,7 @@ func materializeSubPlanRowHash(x *optimizer.InExpr, width int, ctx *Context) (*s
 func rowHashFor(x *optimizer.InExpr, width int, ctx *Context) (h *subPlanRowHash, err error, served bool) {
 	// Same enclosing-row extension as the slice it is derived from
 	// (scopedSublinkKey, M0146-0079).
-	key := ctx.scopedSublinkKey(ctx.subPlanStat(x), x.Plan, nonCorrelatedCacheKey(x)) + subPlanRowHashKeySuffix
+	key := ctx.scopedSublinkKey(ctx.subPlanStat(x), x.Plan, nonCorrelatedCacheKey(x, x.Plan)) + subPlanRowHashKeySuffix
 	// Scoped store, matching evalInHashProbe's reasoning: the hash
 	// shadows data whose IsNonCorrelated flag is only trustworthy until
 	// the depth changes, so it shares the scoped store's lifetime guard.

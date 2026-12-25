@@ -202,7 +202,7 @@ func evalArrayFill(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 
 // checkSliceable refuses the types that have subscripts but no slices.
 func checkSliceable(typ string) error {
-	switch strings.ToLower(typ) {
+	switch typ {
 	case "jsonb":
 		return &ExecError{Code: "0A000", Message: "jsonb subscript does not support slices"}
 	case "name", "point", "box", "lseg", "line":
@@ -258,7 +258,7 @@ func evalArrayConstruct(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Dat
 			// An untyped element and one of another date or time type take
 			// the type of the array.
 			arg := x.Args[i]
-			if src := optimizer.ExprType(arg).Name; !strings.EqualFold(src, name) {
+			if src := optimizer.ExprType(arg).Name; src != name {
 				var err error
 				if v, err = evalCastTyped(v, name, src, arg.Pos(), ctx); err != nil {
 					return NullDatum, err
@@ -326,14 +326,14 @@ func evalArrayReplace(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 // convertsElements reports whether a cast between arrays of two built-in types is more
 // than reading the text of each element again.
 func convertsElements(from, to string) bool {
-	if strings.EqualFold(from, to) || isRegIdentifierTypeName(from) || isRegIdentifierTypeName(to) {
+	if from == to || isRegIdentifierTypeName(from) || isRegIdentifierTypeName(to) {
 		return false
 	}
 	return builtinScalarName(from) && builtinScalarName(to)
 }
 
 func builtinScalarName(name string) bool {
-	return strings.EqualFold(name, "text") || catalog.TypeNameToOID(name) != catalog.OIDText
+	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
 }
 
 // castArrayElems converts each element of an array by the built-in cast.

@@ -333,7 +333,11 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		return it, nil, false
 	}
 	out := it
-	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: view.View}
+	query := view.View
+	if rv.ViewBody != nil {
+		query = rv.ViewBody // with conditions that left WHERE
+	}
+	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: query}
 	if out.Base.Alias == "" {
 		out.Base.Alias = view.Name
 	}

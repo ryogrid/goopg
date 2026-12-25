@@ -26,7 +26,7 @@ type textSearchObject struct {
 }
 
 func textSearchObjects(im *catalog.InMemory, typeName string, dbOid uint32) (out []textSearchObject) {
-	if strings.EqualFold(typeName, "regconfig") {
+	if typeName == "regconfig" {
 		for _, c := range im.ListUserTSConfigs(dbOid) {
 			out = append(out, textSearchObject{c.OID, c.NamespaceOID, c.Name})
 		}
@@ -46,7 +46,7 @@ const (
 // builtinTextSearchObject is the OID that initdb of PostgreSQL 18.3 gives this one. The
 // snowball script makes a dictionary and a configuration for each language in turn.
 func builtinTextSearchObject(typeName, name string) (oid uint32, ok bool) {
-	config := strings.EqualFold(typeName, "regconfig")
+	config := typeName == "regconfig"
 	if name == "simple" {
 		if config {
 			return simpleTSConfigOID, true
@@ -78,7 +78,7 @@ var snowballLanguages = sync.OnceValue(func() []string {
 
 // builtinTextSearchName is the reverse of builtinTextSearchObject.
 func builtinTextSearchName(typeName string, oid uint32) (string, bool) {
-	config, langs := strings.EqualFold(typeName, "regconfig"), snowballLanguages()
+	config, langs := typeName == "regconfig", snowballLanguages()
 	switch n := int(oid) - firstSnowballOID; {
 	case config && oid == simpleTSConfigOID, !config && oid == simpleTSDictOID:
 		return "simple", true
@@ -134,7 +134,7 @@ func textSearchIn(ctx *Context, typeName, text string, pos int) (Datum, error) {
 		}
 	}
 	kind := "configuration"
-	if strings.EqualFold(typeName, "regdictionary") {
+	if typeName == "regdictionary" {
 		kind = "dictionary"
 	}
 	return NullDatum, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("text search %s \"%s\" does not exist", kind, full)}
@@ -160,7 +160,7 @@ func textSearchName(im *catalog.InMemory, typeName string, oid uint32, qualify f
 // regCast casts to t, a reg* type. The value keeps the OID; its name appears when it is
 // written.
 func regCast(ctx *Context, x *optimizer.CastExpr, t string, v Datum) (Datum, error) {
-	source := strings.ToLower(x.SourceType)
+	source := x.SourceType
 	if v.Kind == KindInt && t != "regtype[]" {
 		switch source {
 		case "int2", "smallint", "int4", "integer", "int":
