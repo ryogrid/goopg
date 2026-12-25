@@ -118,7 +118,7 @@ func TestChangeRecordImageRestoresTornPages(t *testing.T) {
 			return EncodeHeapLockPG(rel, 1, 1, storage.TupleXmax{Xid: 90, Xmax: 90, Infomask: storage.HeapXmaxLockOnly | storage.HeapXmaxExclLock}, false, a)
 		}},
 		{"btree insert", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
-			return EncodeBtreeInsertPG(rel, 1, 1, []byte("0123456789abcdef"), a)
+			return EncodeBtreeInsertPG(rel, 1, 1, 0, []byte("0123456789abcdef"), a)
 		}},
 		{"btree insert upper", map[storage.BlockNumber]storage.Page{1: a, 2: b}, func() ([]byte, error) {
 			return EncodeBtreeInsertUpperPG(rel, 1, 1, []byte("0123456789abcdef"), 2, a, b)

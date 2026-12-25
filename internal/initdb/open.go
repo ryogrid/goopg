@@ -863,7 +863,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 
 	// Logical btree non-split insert change record.
-	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, images ...storage.Page) (storage.LSN, error) {
+	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum, postingOff uint16, item []byte, images ...storage.Page) (storage.LSN, error) {
 		// A5: emit a PostgreSQL xl_btree_insert (INSERT_LEAF) record with the
 		// IndexTuple as block-0 data instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogBtreeInsert.
@@ -873,7 +873,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// placeholder 0 because goopg replay re-inserted by key. That closes
 		// A5's documented parity gap (a real-PG standby applies at offnum) and
 		// is what lets goopg's own replay stop needing the index's key format.
-		payload, err := xlog.EncodeBtreeInsertPG(rel, blk, offnum, item, images...)
+		payload, err := xlog.EncodeBtreeInsertPG(rel, blk, offnum, postingOff, item, images...)
 		if err != nil {
 			return 0, err
 		}

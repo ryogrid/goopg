@@ -37,6 +37,10 @@ type scanState struct {
 	// copyAt has the index into the row for each attrCopy, or -1.
 	copyAt []int
 
+	reuse bool
+	row   executor.Row // if reuse is set
+	cells [][]byte
+
 	batch     *client.Result
 	next      int
 	fetchCt2  int // Min(# of fetches done, 2)
@@ -291,11 +295,21 @@ func (s *scanState) storeBatch(res *client.Result) error {
 	return nil
 }
 
+// ReuseRow implements executor.RowReusingScan.
+func (s *scanState) ReuseRow() { s.reuse = true }
+
 // makeRow is make_tuple_from_result_row.
 func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.ItemPointer, error) {
 	var tid storage.ItemPointer
-	row := make(executor.Row, len(s.scan.Table.Columns)+len(s.scan.RowCopies())) // all NULL
-	cells := res.Row(n)
+	row := s.row
+	if row == nil {
+		row = make(executor.Row, len(s.scan.Table.Columns)+len(s.scan.RowCopies())) // all NULL
+		if s.reuse {
+			s.row = row // the same cells are set for each row, the others stay NULL
+		}
+	}
+	s.cells = res.AppendRow(s.cells[:0], n)
+	cells := s.cells
 	want := len(s.attrs)
 	for _, m := range s.priv.rowMarks {
 		want = max(want, m.cell+1)
@@ -308,10 +322,12 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 	for j, i := range s.attrs {
 		var err error
 		if i >= 0 {
-			row[i], err = s.input.Value(i, cells[j])
+			err = s.input.Read(&row[i], i, cells[j])
 		} else if i == attrCopy {
-			if at := s.copyAt[copies]; at >= 0 && cells[j] != nil {
-				row[at] = executor.NewStringDatum(string(cells[j]))
+			if at := s.copyAt[copies]; at >= 0 {
+				if row[at] = executor.NullDatum; cells[j] != nil {
+					row[at] = executor.NewStringDatum(string(cells[j]))
+				}
 			}
 			if cols := s.priv.rowColumns[s.priv.rowCopies[copies]]; cols != nil {
 				if err := setFields(s.input, row, cols, cells[j]); err != nil {

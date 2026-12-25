@@ -303,7 +303,17 @@ func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 
 // replaceMemberColumns copies e with other expressions for its columns. What has no
 // columns is not copied, so that an InitPlan stays one.
-func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, bool) {
+func replaceMemberColumns(e Expr, by func(*ColumnRef) (Expr, bool)) (Expr, bool) {
+	// The column of the member keeps the place in the statement (foreignNeed).
+	with := func(c *ColumnRef) (Expr, bool) {
+		out, ok := by(c)
+		if m, isCol := out.(*ColumnRef); ok && isCol && c.pos > 0 {
+			cp := *m
+			cp.pos = c.pos
+			return &cp, true
+		}
+		return out, ok
+	}
 	columns, sublink := false, false
 	if !walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		_, isColumn := n.(*ColumnRef)
@@ -320,13 +330,13 @@ func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, boo
 	case *ColumnRef:
 		return with(x)
 	case *BinaryOp:
-		l, ok1 := replaceMemberColumns(x.Left, with)
-		r, ok2 := replaceMemberColumns(x.Right, with)
+		l, ok1 := replaceMemberColumns(x.Left, by)
+		r, ok2 := replaceMemberColumns(x.Right, by)
 		cp := *x
 		cp.Left, cp.Right = l, r
 		return &cp, ok1 && ok2
 	case *UnaryOp:
-		o, ok := replaceMemberColumns(x.Operand, with)
+		o, ok := replaceMemberColumns(x.Operand, by)
 		cp := *x
 		cp.Operand = o
 		return &cp, ok
@@ -335,11 +345,11 @@ func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, boo
 			break
 		}
 		cp := *x
-		o, fits := replaceMemberColumns(x.Operand, with)
+		o, fits := replaceMemberColumns(x.Operand, by)
 		cp.Operand, cp.List = o, make([]Expr, len(x.List))
 		for i, item := range x.List {
 			var ok bool
-			cp.List[i], ok = replaceMemberColumns(item, with)
+			cp.List[i], ok = replaceMemberColumns(item, by)
 			fits = fits && ok
 		}
 		return &cp, fits

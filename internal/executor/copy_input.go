@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"unsafe"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -70,6 +71,9 @@ type copyInput struct {
 	check  bool          // what goopg finds out when it stores the value
 	maxLen int           // of a string: a shorter one needs no check
 	domain *domainColumn // its constraints
+	plain  bool          // none of these but maxLen
+	limit  int64         // numeric(p,s): values of scale s below it fit
+	scale  int16
 }
 
 // textInputTypes are the types whose value goopg does not keep as the input text.
@@ -130,6 +134,16 @@ func (c *CopyFromExecutor) columnInputs() ([]copyInput, error) {
 				in.domain = &domains[j]
 			}
 		}
+		if args := col.Type.Args; isTypmodNumericColumn(col) && args[0] <= 18 && (len(args) == 1 || args[1] >= 0) {
+			in.limit = 1
+			for range args[0] {
+				in.limit *= 10
+			}
+			if len(args) > 1 {
+				in.scale = int16(args[1])
+			}
+		}
+		in.plain = in.cast == "" && !in.coerce && (!in.check || in.maxLen > 0) && in.domain == nil && !col.Type.IsArray
 		inputs[i] = in
 	}
 	c.inputs = inputs
@@ -137,7 +151,24 @@ func (c *CopyFromExecutor) columnInputs() ([]copyInput, error) {
 }
 
 // input calls the input function of a column. A NULL has only the check of a domain.
-func (c *CopyFromExecutor) input(in *copyInput, f copyField, zone, dateOrder string) (Datum, error) {
+func (c *CopyFromExecutor) input(in *copyInput, f *copyField) (Datum, error) {
+	typ := &c.cols[in.col].Type
+	if in.plain && !f.isNull {
+		switch typ.Name {
+		case "numeric":
+			if v, scale, ok := parseNumericFastScale(unsafe.String(unsafe.SliceData(f.bytes), len(f.bytes)), -1); ok {
+				return Datum{Kind: KindNumeric, Int: v, Scale: scale}, nil
+			}
+		case "text", "varchar", "character varying", "bpchar", "char", "character":
+			if (in.maxLen == 0 || len(f.bytes) <= in.maxLen) && !c.format.csv && !c.binary { // the text is the field's own
+				return NewStringDatum(unsafe.String(unsafe.SliceData(f.bytes), len(f.bytes))), nil
+			}
+		case "timestamp", "date":
+			if v, ok := isoDateTime(typ.Name, f.bytes); ok {
+				return v, nil
+			}
+		}
+	}
 	domain := (*domainChecker)(nil)
 	if in.domain != nil {
 		domain = in.domain.domain
@@ -148,13 +179,17 @@ func (c *CopyFromExecutor) input(in *copyInput, f copyField, zone, dateOrder str
 		}
 		return NullDatum, nil
 	}
-	typ := c.cols[in.col].Type
 	var d Datum
 	var err error
 	if in.cast != "" {
 		d, err = evalCast(NewStringDatum(string(f.bytes)), in.cast, 0, c.ctx)
 	} else {
-		d, err = copyTextToDatum(typ, f.bytes, zone, dateOrder)
+		zone, dateOrder := "", ""
+		switch typ.Name {
+		case "date", "timestamp", "timestamptz", "time", "timetz":
+			zone, dateOrder = timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order
+		}
+		d, err = copyTextToDatum(*typ, f.bytes, zone, dateOrder)
 		if err == nil && typ.Name == "interval" && !typ.IsArray && d.Kind == KindString { // without a type modifier it is not read yet
 			d, err = evalCast(d, "interval", 0, c.ctx)
 		}
@@ -162,7 +197,8 @@ func (c *CopyFromExecutor) input(in *copyInput, f copyField, zone, dateOrder str
 	if err != nil {
 		return d, err
 	}
-	if in.coerce {
+	fits := in.limit > 0 && d.Kind == KindNumeric && !isBigNumeric(d) && d.Scale == in.scale && -in.limit < d.Int && d.Int < in.limit
+	if in.coerce && !fits {
 		row := Row{d}
 		if err := coerceRowForConstraintChecks(c.cols[in.col:in.col+1], row, func(int) bool { return true }, c.ctx, 0); err != nil {
 			return d, err
@@ -170,7 +206,7 @@ func (c *CopyFromExecutor) input(in *copyInput, f copyField, zone, dateOrder str
 		d = row[0]
 	}
 	if in.check && (in.maxLen == 0 || len(f.bytes) > in.maxLen) {
-		if _, err := encodeValuePG(typ, d); err != nil {
+		if _, err := encodeValuePG(*typ, d); err != nil {
 			return d, err
 		}
 		if in.maxLen > 0 { // varchar_input cuts spaces at the end
@@ -219,7 +255,6 @@ func (c *CopyFromExecutor) pushFields(fields []copyField) error {
 			return err
 		}
 	}
-	zone, order := timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order
 	for i := range fields {
 		f := &fields[i]
 		in := &inputs[i]
@@ -241,7 +276,7 @@ func (c *CopyFromExecutor) pushFields(fields []copyField) error {
 			}
 			continue
 		}
-		if row[in.col], err = c.input(in, *f, zone, order); err == nil {
+		if row[in.col], err = c.input(in, f); err == nil {
 			continue
 		}
 		var ee *ExecError
@@ -310,13 +345,20 @@ func (c *CopyFromExecutor) splitRecord(line []byte) ([]copyField, error) {
 	if c.format.hasDefault {
 		def = &c.format.defaultStr
 	}
-	return splitCopyTextFieldsDefault(line, cmp.Or(c.format.delim, '\t'), c.format.nullStr, def)
+	fields, err := splitCopyTextFieldsDefault(c.fields, line, cmp.Or(c.format.delim, '\t'), c.format.nullStr, def)
+	if err == nil {
+		c.fields = fields
+	}
+	return fields, err
 }
 
 // checkDomains checks the domains of the columns that no input function has checked.
 func (c *CopyFromExecutor) checkDomains(row Row) error {
 	if c.hasRowBefore || c.binary {
 		return checkDomainConstraintsForRow(c.ctx, c.cols, row)
+	}
+	if !c.omits {
+		return nil
 	}
 	if c.omitted == nil {
 		c.omitted = map[*catalog.Column]bool{}

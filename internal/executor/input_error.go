@@ -40,7 +40,7 @@ func inputError(ctx *Context, text, typeText string) (*ExecError, error) {
 			cols: []catalog.Column{{Type: typ}}}
 		var inputs []copyInput
 		if inputs, err = c.columnInputs(); err == nil {
-			_, err = c.input(&inputs[0], copyField{bytes: []byte(text)}, timeZoneFromCtx(ctx), dateInputFromCtx(ctx).order)
+			_, err = c.input(&inputs[0], &copyField{bytes: []byte(text)})
 		}
 	}
 	var ee *ExecError

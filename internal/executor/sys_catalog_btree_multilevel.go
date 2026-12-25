@@ -583,7 +583,7 @@ func insertIntoExistingLeaf(ctx *Context, indexOID uint32, rel storage.RelFileNo
 			break
 		}
 	}
-	if _, err := storage.PageInsertItemRawAt(page, insertSlot, indexTuple); err != nil {
+	if err := insertSysTupleAt(page, dataStart, insertSlot, indexTuple, cmp); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return err

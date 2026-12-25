@@ -1,0 +1,456 @@
+-- VACUUM FULL and CLUSTER write the table into a new file.
+SET client_min_messages = warning;
+SET
+CREATE TABLE t (id int, v int, gone text, big text, n int) WITH (autovacuum_enabled = off);
+CREATE TABLE
+ALTER TABLE t ALTER big SET STORAGE EXTERNAL;
+ALTER TABLE
+INSERT INTO t SELECT g, g % 7, repeat('g', 100), CASE WHEN g % 50 = 0 THEN repeat('b' || g, 3000) END, nullif(g % 3, 0) FROM generate_series(1, 1000) g;
+INSERT 0 1000
+CREATE UNIQUE INDEX ti ON t (id);
+CREATE INDEX
+CREATE INDEX tv ON t (v DESC, n NULLS FIRST);
+CREATE INDEX
+CREATE INDEX tp ON t (id) WHERE id < 10;
+CREATE INDEX
+CREATE INDEX th ON t USING hash (id);
+CREATE INDEX
+CREATE INDEX te ON t ((-id));
+CREATE INDEX
+CREATE TABLE files AS SELECT oid, relfilenode FROM pg_class WHERE relname IN ('t', 'ti', 'tv', 'tp', 'te');
+SELECT 5
+CREATE VIEW now AS SELECT c.relname, c.relfilenode <> f.relfilenode AS moved FROM files f JOIN pg_class c USING (oid) ORDER BY 1;
+CREATE VIEW
+UPDATE t SET v = v + 1 WHERE id % 2 = 0;
+UPDATE 500
+DELETE FROM t WHERE id % 10 BETWEEN 1 AND 6;
+DELETE 600
+ALTER TABLE t DROP gone;
+ALTER TABLE
+VACUUM FULL t;
+VACUUM
+SELECT * FROM now;
+ relname | moved 
+---------+-------
+ t       | t
+ te      | t
+ ti      | t
+ tp      | t
+ tv      | t
+(5 rows)
+
+SELECT ctid, id, v, length(big), n FROM t ORDER BY ctid LIMIT 5;
+ ctid  | id | v | length | n 
+-------+----+---+--------+---
+ (0,1) |  7 | 0 |        | 1
+ (0,2) |  9 | 2 |        |  
+ (0,3) | 17 | 3 |        | 2
+ (0,4) | 19 | 5 |        | 1
+ (0,5) | 27 | 6 |        |  
+(5 rows)
+
+SELECT count(*), sum(id), sum(v), sum(length(big)), md5(string_agg(big, ',' ORDER BY id)) FROM t;
+ count |  sum   | sum  |  sum   |               md5                
+-------+--------+------+--------+----------------------------------
+   400 | 201400 | 1400 | 240000 | beabe1f8f37fc94bd5c0b668f083f250
+(1 row)
+
+SELECT pg_relation_size('t') AS bytes, relpages, reltuples FROM pg_class WHERE relname = 't';
+ bytes | relpages | reltuples 
+-------+----------+-----------
+ 24576 |        3 |       400
+(1 row)
+
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('ti', 'tv', 'te') ORDER BY 1;
+ relname | relpages | reltuples 
+---------+----------+-----------
+ te      |        4 |       400
+ ti      |        4 |       400
+ tv      |        2 |       400
+(3 rows)
+
+SELECT count(DISTINCT xmin::text) > 1 AS transactions_stay FROM t;
+ transactions_stay 
+-------------------
+ t
+(1 row)
+
+SET enable_seqscan = off;
+SET
+SELECT id, v FROM t WHERE id = 500;
+ id  | v 
+-----+---
+ 500 | 4
+(1 row)
+
+SELECT count(*) FROM t WHERE -id = -500;
+ count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM t WHERE v = 3;
+ count 
+-------
+    57
+(1 row)
+
+RESET enable_seqscan;
+RESET
+-- The order of an index
+SELECT indexrelid::regclass, indisclustered FROM pg_index WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text;
+ indexrelid | indisclustered 
+------------+----------------
+ te         | f
+ th         | f
+ ti         | f
+ tp         | f
+ tv         | f
+(5 rows)
+
+CLUSTER t USING tv;
+CLUSTER
+SELECT ctid, v, n FROM t ORDER BY ctid LIMIT 6;
+ ctid  | v | n 
+-------+---+---
+ (0,1) | 7 |  
+ (0,2) | 7 |  
+ (0,3) | 7 |  
+ (0,4) | 7 |  
+ (0,5) | 7 |  
+ (0,6) | 7 |  
+(6 rows)
+
+SELECT bool_and(ordered) FROM (SELECT (v, coalesce(n, -1)) IS NOT NULL AND v <= lag(v, 1, 99) OVER (ORDER BY ctid) AS ordered FROM t) s;
+ bool_and 
+----------
+ t
+(1 row)
+
+SELECT indexrelid::regclass, indisclustered FROM pg_index WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text;
+ indexrelid | indisclustered 
+------------+----------------
+ te         | f
+ th         | f
+ ti         | f
+ tp         | f
+ tv         | t
+(5 rows)
+
+UPDATE t SET v = 100 WHERE id = 7;
+UPDATE 1
+CLUSTER t;
+CLUSTER
+SELECT ctid, v FROM t ORDER BY ctid LIMIT 2;
+ ctid  |  v  
+-------+-----
+ (0,1) | 100
+ (0,2) |   7
+(2 rows)
+
+CLUSTER t USING te;
+CLUSTER
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 3;
+ ctid  |  id  
+-------+------
+ (0,1) | 1000
+ (0,2) |  999
+ (0,3) |  998
+(3 rows)
+
+ALTER TABLE t CLUSTER ON ti;
+ALTER TABLE
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 1;
+ ctid  |  id  
+-------+------
+ (0,1) | 1000
+(1 row)
+
+CLUSTER;
+CLUSTER
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 1;
+ ctid  | id 
+-------+----
+ (0,1) |  7
+(1 row)
+
+SELECT count(*), sum(id), sum(v), sum(length(big)), md5(string_agg(big, ',' ORDER BY id)) FROM t;
+ count |  sum   | sum  |  sum   |               md5                
+-------+--------+------+--------+----------------------------------
+   400 | 201400 | 1500 | 240000 | beabe1f8f37fc94bd5c0b668f083f250
+(1 row)
+
+-- In a transaction
+BEGIN;
+BEGIN
+DELETE FROM t WHERE id > 500;
+DELETE 200
+UPDATE t SET v = -1 WHERE id < 20;
+UPDATE 7
+INSERT INTO t VALUES (5000, 5000, NULL, 1);
+INSERT 0 1
+CLUSTER t USING ti;
+CLUSTER
+SELECT count(*), sum(v), max(id) FROM t;
+ count | sum  | max  
+-------+------+------
+   201 | 5666 | 5000
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT count(*), sum(v), max(id) FROM t;
+ count | sum  | max  
+-------+------+------
+   400 | 1500 | 1000
+(1 row)
+
+BEGIN;
+BEGIN
+SAVEPOINT s;
+SAVEPOINT
+CLUSTER t USING tv;
+CLUSTER
+SELECT ctid, v FROM t ORDER BY ctid LIMIT 1;
+ ctid  |  v  
+-------+-----
+ (0,1) | 100
+(1 row)
+
+ROLLBACK TO s;
+ROLLBACK
+SELECT ctid, id, v FROM t ORDER BY ctid LIMIT 1;
+ ctid  | id |  v  
+-------+----+-----
+ (0,1) |  7 | 100
+(1 row)
+
+SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 't'::regclass AND indisclustered;
+ indexrelid 
+------------
+ ti
+(1 row)
+
+COMMIT;
+COMMIT
+BEGIN;
+BEGIN
+VACUUM FULL t;
+ERROR:  VACUUM cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+BEGIN;
+BEGIN
+CLUSTER;
+ERROR:  CLUSTER cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+-- What cannot be clustered on
+CREATE TABLE other (id int);
+CREATE TABLE
+CREATE INDEX oi ON other (id);
+CREATE INDEX
+CLUSTER other;
+ERROR:  there is no previously clustered index for table "other"
+CLUSTER t USING none;
+ERROR:  index "none" for table "t" does not exist
+CLUSTER t USING oi;
+ERROR:  "oi" is not an index for table "t"
+CLUSTER t USING tp;
+ERROR:  cannot cluster on partial index "tp"
+CLUSTER t USING th;
+ERROR:  cannot cluster on index "th" because access method does not support clustering
+CLUSTER none;
+ERROR:  relation "none" does not exist
+CLUSTER now;
+ERROR:  "now" is not a table or materialized view
+ALTER TABLE t CLUSTER ON oi;
+ERROR:  "oi" is not an index for table "t"
+ALTER TABLE t CLUSTER ON tp;
+ERROR:  cannot cluster on partial index "tp"
+ALTER TABLE t CLUSTER ON none;
+ERROR:  index "none" for table "t" does not exist
+ALTER TABLE t SET WITHOUT CLUSTER;
+ALTER TABLE
+CLUSTER t;
+ERROR:  there is no previously clustered index for table "t"
+-- Partitions
+CREATE TABLE p (a int, b int) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200) PARTITION BY LIST (b);
+CREATE TABLE
+CREATE TABLE p21 PARTITION OF p2 DEFAULT;
+CREATE TABLE
+INSERT INTO p SELECT g, g FROM generate_series(199, 0, -1) g;
+INSERT 0 200
+CREATE INDEX pi ON p (a);
+CREATE INDEX
+SELECT ctid, a FROM p1 ORDER BY ctid LIMIT 1;
+ ctid  | a  
+-------+----
+ (0,1) | 99
+(1 row)
+
+BEGIN;
+BEGIN
+CLUSTER p USING pi;
+ERROR:  CLUSTER cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+CLUSTER p;
+ERROR:  there is no previously clustered index for table "p"
+CLUSTER p USING pi;
+CLUSTER
+SELECT ctid, a FROM p1 ORDER BY ctid LIMIT 1;
+ ctid  | a 
+-------+---
+ (0,1) | 0
+(1 row)
+
+SELECT ctid, a FROM p21 ORDER BY ctid LIMIT 1;
+ ctid  |  a  
+-------+-----
+ (0,1) | 100
+(1 row)
+
+SELECT indexrelid::regclass FROM pg_index WHERE indisclustered AND indrelid::regclass::text LIKE 'p%' ORDER BY indexrelid::regclass::text;
+ indexrelid 
+------------
+ p1_a_idx
+ p21_a_idx
+(2 rows)
+
+ALTER TABLE p CLUSTER ON pi;
+ERROR:  cannot mark index clustered in partitioned table
+ALTER TABLE p SET WITHOUT CLUSTER;
+ERROR:  cannot mark index clustered in partitioned table
+DELETE FROM p WHERE a % 2 = 0;
+DELETE 100
+VACUUM FULL p;
+VACUUM
+SELECT count(*), pg_relation_size('p1') AS p1, max(ctid) FROM p1;
+ count |  p1  |  max   
+-------+------+--------
+    50 | 8192 | (0,50)
+(1 row)
+
+-- Other kinds
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM t ORDER BY id DESC;
+SELECT 400
+CREATE INDEX mi ON m (id);
+CREATE INDEX
+CLUSTER m USING mi;
+CLUSTER
+SELECT ctid, id FROM m ORDER BY ctid LIMIT 1;
+ ctid  | id 
+-------+----
+ (0,1) |  7
+(1 row)
+
+CREATE MATERIALIZED VIEW m0 AS SELECT id FROM t WITH NO DATA;
+CREATE MATERIALIZED VIEW
+VACUUM FULL m0;
+VACUUM
+SELECT * FROM m0;
+ERROR:  materialized view "m0" has not been populated
+HINT:  Use the REFRESH MATERIALIZED VIEW command.
+CREATE TEMP TABLE tt (a int);
+CREATE TABLE
+INSERT INTO tt SELECT generate_series(1, 1000);
+INSERT 0 1000
+DELETE FROM tt WHERE a > 10;
+DELETE 990
+VACUUM FULL tt;
+VACUUM
+SELECT count(*), pg_relation_size('tt') FROM tt;
+ count | pg_relation_size 
+-------+------------------
+    10 |             8192
+(1 row)
+
+CREATE UNLOGGED TABLE u (a int);
+CREATE TABLE
+INSERT INTO u SELECT generate_series(1, 1000);
+INSERT 0 1000
+DELETE FROM u WHERE a <= 990;
+DELETE 990
+VACUUM (FULL, ANALYZE) u;
+VACUUM
+SELECT ctid, a FROM u LIMIT 1;
+ ctid  |  a  
+-------+-----
+ (0,1) | 991
+(1 row)
+
+SELECT reltuples, relpages FROM pg_class WHERE relname = 'u';
+ reltuples | relpages 
+-----------+----------
+        10 |        1
+(1 row)
+
+CREATE TABLE f (a int) WITH (fillfactor = 50);
+CREATE TABLE
+INSERT INTO f SELECT generate_series(1, 1000);
+INSERT 0 1000
+VACUUM FULL f;
+VACUUM
+SELECT relpages FROM pg_class WHERE relname = 'f';
+ relpages 
+----------
+        9
+(1 row)
+
+CREATE TABLE added (a int);
+CREATE TABLE
+INSERT INTO added VALUES (1), (2);
+INSERT 0 2
+ALTER TABLE added ADD b int DEFAULT 5;
+ALTER TABLE
+VACUUM FULL added;
+VACUUM
+SELECT * FROM added;
+ a | b 
+---+---
+ 1 | 5
+ 2 | 5
+(2 rows)
+
+CREATE TABLE empty (a int);
+CREATE TABLE
+INSERT INTO empty VALUES (1);
+INSERT 0 1
+DELETE FROM empty;
+DELETE 1
+VACUUM FULL empty;
+VACUUM
+SELECT pg_relation_size('empty'), count(*) FROM empty;
+ pg_relation_size | count 
+------------------+-------
+                0 |     0
+(1 row)
+
+-- the options that leave out the table or its TOAST relation
+CREATE TABLE vt (a int, b text); INSERT INTO vt VALUES (1, 'x');
+CREATE TABLE
+INSERT 0 1
+SELECT relfilenode AS f FROM pg_class WHERE relname = 'vt' \gset
+VACUUM (PROCESS_MAIN FALSE, FULL) vt;
+VACUUM
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';
+ same 
+------
+ t
+(1 row)
+
+VACUUM (PROCESS_TOAST FALSE, FULL) vt;
+ERROR:  PROCESS_TOAST required with VACUUM FULL
+VACUUM (FULL) vt;
+VACUUM
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';
+ same 
+------
+ f
+(1 row)
+

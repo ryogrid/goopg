@@ -1,0 +1,103 @@
+-- The aggregates of a Finalize over partitions print as in the first partition.
+CREATE TABLE o (oid int, region text, cust int) PARTITION BY HASH (oid);
+CREATE TABLE
+CREATE TABLE o_p1 PARTITION OF o FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE
+CREATE TABLE o_p2 PARTITION OF o FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE
+CREATE TABLE o_p3 PARTITION OF o FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE
+CREATE TABLE i (oid int, line int, qty int, price numeric) PARTITION BY HASH (oid);
+CREATE TABLE
+CREATE TABLE i_p1 PARTITION OF i FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE
+CREATE TABLE i_p2 PARTITION OF i FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE
+CREATE TABLE i_p3 PARTITION OF i FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE
+INSERT INTO o SELECT g, 'r' || g % 4, g % 10 FROM generate_series(1, 3000) g;
+INSERT 0 3000
+INSERT INTO i SELECT g, 1, 2, 3 FROM generate_series(1, 3000) g;
+INSERT 0 3000
+ANALYZE o; ANALYZE i;
+ANALYZE
+ANALYZE
+SET enable_partitionwise_join = on; SET enable_partitionwise_aggregate = on; SET max_parallel_workers_per_gather = 0;
+SET
+SET
+SET
+EXPLAIN (VERBOSE, COSTS OFF) SELECT o.region, sum(i.qty * i.price) FROM o JOIN i ON o.oid = i.oid GROUP BY o.region ORDER BY 1;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: o.region, sum(((i.qty)::numeric * i.price))
+   Group Key: o.region
+   ->  Sort
+         Output: o.region, (PARTIAL sum(((i.qty)::numeric * i.price)))
+         Sort Key: o.region
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: o.region, PARTIAL sum(((i.qty)::numeric * i.price))
+                     Group Key: o.region
+                     ->  Hash Join
+                           Output: o.region, i.qty, i.price
+                           Hash Cond: (i.oid = o.oid)
+                           ->  Seq Scan on public.i_p1 i
+                                 Output: i.qty, i.price, i.oid
+                           ->  Hash
+                                 Output: o.region, o.oid
+                                 ->  Seq Scan on public.o_p1 o
+                                       Output: o.region, o.oid
+               ->  Partial HashAggregate
+                     Output: o_1.region, PARTIAL sum(((i_1.qty)::numeric * i_1.price))
+                     Group Key: o_1.region
+                     ->  Hash Join
+                           Output: o_1.region, i_1.qty, i_1.price
+                           Hash Cond: (i_1.oid = o_1.oid)
+                           ->  Seq Scan on public.i_p2 i_1
+                                 Output: i_1.qty, i_1.price, i_1.oid
+                           ->  Hash
+                                 Output: o_1.region, o_1.oid
+                                 ->  Seq Scan on public.o_p2 o_1
+                                       Output: o_1.region, o_1.oid
+               ->  Partial HashAggregate
+                     Output: o_2.region, PARTIAL sum(((i_2.qty)::numeric * i_2.price))
+                     Group Key: o_2.region
+                     ->  Hash Join
+                           Output: o_2.region, i_2.qty, i_2.price
+                           Hash Cond: (i_2.oid = o_2.oid)
+                           ->  Seq Scan on public.i_p3 i_2
+                                 Output: i_2.qty, i_2.price, i_2.oid
+                           ->  Hash
+                                 Output: o_2.region, o_2.oid
+                                 ->  Seq Scan on public.o_p3 o_2
+                                       Output: o_2.region, o_2.oid
+(43 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT region, sum(cust) FROM o GROUP BY region ORDER BY 1;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: o.region, sum(o.cust)
+   Group Key: o.region
+   ->  Sort
+         Output: o.region, (PARTIAL sum(o.cust))
+         Sort Key: o.region
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: o.region, PARTIAL sum(o.cust)
+                     Group Key: o.region
+                     ->  Seq Scan on public.o_p1 o
+                           Output: o.region, o.cust
+               ->  Partial HashAggregate
+                     Output: o_1.region, PARTIAL sum(o_1.cust)
+                     Group Key: o_1.region
+                     ->  Seq Scan on public.o_p2 o_1
+                           Output: o_1.region, o_1.cust
+               ->  Partial HashAggregate
+                     Output: o_2.region, PARTIAL sum(o_2.cust)
+                     Group Key: o_2.region
+                     ->  Seq Scan on public.o_p3 o_2
+                           Output: o_2.region, o_2.cust
+(22 rows)
+

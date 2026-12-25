@@ -166,6 +166,17 @@ type lexResult struct {
 // ParseOneSrc parses one fragment with the ORIGINAL SQL text available for
 // raw-span capture (CHECK constraint bodies etc.).
 func ParseOneSrc(src string, toks []Token) ([]Stmt, error) {
+	if short, rows := cutParamRows(toks); rows != nil {
+		if stmts, err := parseTokens(src, short); err != nil {
+			return nil, err
+		} else if addParamRows(stmts, rows) {
+			return stmts, nil
+		}
+	}
+	return parseTokens(src, toks)
+}
+
+func parseTokens(src string, toks []Token) ([]Stmt, error) {
 	l := &lexerState{toks: toks, src: src}
 	l.lastPos = eofPos(toks)
 	l.fragEnd = fragEndPos(src, toks)

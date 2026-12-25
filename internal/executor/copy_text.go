@@ -173,57 +173,55 @@ type copyField struct {
 // distinct from the literal two-byte string "\N", which would have
 // to be written `\\N` on the wire.
 func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, error) {
-	return splitCopyTextFieldsDefault(line, delim, nullStr, nil)
+	return splitCopyTextFieldsDefault(nil, line, delim, nullStr, nil)
 }
 
 // splitCopyTextFieldsDefault is splitCopyTextFields with COPY FROM's DEFAULT
 // marker: a raw field (before backslash processing, as
 // CopyReadAttributesText compares it) equal to *def is marked isDefault.
-func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
-	// Phase 1: split on delimiters without a backslash before them. The null
-	// and default markers are compared with the raw field, so escapes are
-	// processed in phase 2.
-	var rawFields [][]byte
-	start := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case '\\':
-			i++
-		case delim:
-			rawFields = append(rawFields, line[start:i])
-			start = i + 1
+//
+// The fields go to the memory of out. Their text is a copy that nothing changes later.
+func splitCopyTextFieldsDefault(out []copyField, line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
+	// The markers are compared with the raw field, before the escapes are read.
+	out = out[:0]
+	line = bytes.Clone(line)
+	for start, i := 0, 0; ; i++ {
+		if i < len(line) {
+			if line[i] == '\\' {
+				i++
+				continue
+			}
+			if line[i] != delim {
+				continue
+			}
 		}
-	}
-	rawFields = append(rawFields, line[start:])
-
-	nullBytes := []byte(nullStr)
-	out := make([]copyField, 0, len(rawFields))
-	for _, raw := range rawFields {
-		if bytes.Equal(raw, nullBytes) {
+		raw := line[start:min(i, len(line))]
+		switch {
+		case string(raw) == nullStr:
 			out = append(out, copyField{isNull: true})
-			continue
-		}
-		if def != nil && string(raw) == *def {
+		case def != nil && string(raw) == *def:
 			out = append(out, copyField{isDefault: true})
-			continue
+		default:
+			cf, err := unescapeCopyTextField(raw)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, cf)
 		}
-		cf, err := unescapeCopyTextField(raw)
-		if err != nil {
-			return nil, err
+		if i >= len(line) {
+			return out, nil
 		}
-		out = append(out, cf)
+		start = i + 1
 	}
-	return out, nil
 }
 
 // unescapeCopyTextField processes escape sequences in one COPY TEXT
-// field (no tab separators). Returns the decoded field or an error.
+// field (no tab separators). Returns the decoded field, which can be raw
+// itself, or an error.
 func unescapeCopyTextField(raw []byte) (copyField, error) {
 	// Fast path: no backslash means no escaping needed.
 	if bytes.IndexByte(raw, '\\') < 0 {
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		return copyField{bytes: cp}, nil
+		return copyField{bytes: raw[:len(raw):len(raw)]}, nil
 	}
 
 	field := []byte{}
@@ -395,6 +393,9 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// time in the session TimeZone GUC, matching `COPY ... FROM` on real PG
 		// (DecodeDateTime, datetime.c:1573-1583) — timeZone is this function's
 		// own parameter, already threaded through for the OUTPUT side above.
+		if v, ok := isoDateTime(t.Name, raw); ok {
+			return v, nil
+		}
 		in := dateInput{zone: timeZone}
 		if len(dateOrder) > 0 {
 			in.order = dateOrder[0]
@@ -453,10 +454,8 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		return roundTimeDatumToPrecision(NewTimeTZDatum(ts, offsetSecs), timeColumnPrecision(t)), nil
 	case "numeric", "decimal":
 		text := string(raw)
-		// M0058-0003: int64 fast path for integer-valued NUMERIC. The
-		// HammerDB COPY stream is overwhelmingly small integers since
-		// all integer columns are typed NUMERIC.
-		if v, scale, ok := parseNumericFast(text); ok {
+		// M0058-0003: int64 fast path for NUMERIC of a usual size.
+		if v, scale, ok := parseNumericFastScale(text, -1); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, nil
 		}
 		// Validate the text is a valid numeric literal before

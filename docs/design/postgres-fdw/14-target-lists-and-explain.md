@@ -156,7 +156,7 @@ finding 4, columns fetched for nothing, no index-only scan. Outputs with a subli
 **Done so far (P18-5a):** `removeUnusedOutputs` (`unusedoutput.go`, before P18-5 for sublinks only) replaces computed outputs in the finished plan of the subquery, so they
 cannot fail and cost nothing: below Limit, Sort and DISTINCT ON too, not those that are a key of ORDER BY, GROUP BY or DISTINCT ON, volatile or
 set-returning. Plans do not change. **Open (P18-5b)** is what needs the replacement before planning: plain columns (narrower rows,
-index-only scans, no fetching from a foreign table), an output that only the replaced output of an outer subquery reads, aggregates and window functions nobody
+index-only scans; foreign scans have it, see §6), an output that only the replaced output of an outer subquery reads, aggregates and window functions nobody
 reads, members of UNION ALL (PostgreSQL pulls them up), and use judged by column, not by name.
 
 Change (P18-5b): before `planSelect` of a FROM subquery that stays a subquery, replace the unused outputs in a copy of its target list. This runs
@@ -256,7 +256,10 @@ The core keeps the reltarget (`FdwRelContext.Target`), and `build_tlist_to_depar
 `levelNeeds`; the needs of P18-4 were completed instead:
 
 - A subquery or view in a JOIN is planned by itself, before the need of the query around it is known. `ForeignScan.narrow` then
-  translates that need through the select list (`foreignNeed.readBy`) and plans the scan again.
+  translates that need through the select list (`foreignNeed.readBy`) and plans the scan again. The same holds below ORDER BY, LIMIT and
+  DISTINCT ON and in the members of a simple UNION ALL (`markForeignOutputsOf`, P17-8). Sort keys and volatile outputs keep their columns, and a
+  UNION ALL with its own ORDER BY or LIMIT keeps all of them, as in `remove_unused_subquery_outputs`. A subquery with a volatile output is not pulled
+  up in PostgreSQL, so nothing above it goes to the server.
 - The members of an equivalence class with a relation outside a join are needed above it (`classColumnsAbove`, `ec_relids`).
 - GROUP BY goes to the wrapper as written (`Aggregate.Written`, `FdwUpper.Clause`): in its order, with the keys that a constant makes redundant and
   with repeated ones. The aggregation here groups by each key once (`processed_groupClause`).
@@ -387,7 +390,8 @@ order of the relations, partitioned tables on the way down included, as `add_oth
 entries when the scan is made. Pruning runs later here than in PostgreSQL, so `renumberMembers` does the last step again after it, before there are
 any paths. The relations of an INSERT's SELECT that is pulled up begin at 3. The sharding list went from 127 to 74 entries by this.
 Open: relations are still found by name within `transformFromClause` order; the two causes above; members that a constraint excludes have a number in
-PostgreSQL but not here if the statement is planned a second time (`planPruned`); UPDATE and DELETE count from their own list.
+PostgreSQL but not here if the statement is planned a second time (`planPruned`). In an UPDATE or DELETE of views, `rewriteTargetView` adds one entry for
+each view after FROM; the last one is the table (`foreignRTable.views`).
 
 ## 9. Names, casts and labels
 

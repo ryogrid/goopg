@@ -274,6 +274,7 @@ type foreignChange struct {
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
 	cursor    string // of WHERE CURRENT OF
+	views     int    // see foreignRTable
 
 	bound     bool
 	outExprs  []Expr // of RETURNING
@@ -339,7 +340,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor}
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor, views: len(in.chain)}
 	if ch.alias == "" {
 		ch.alias = t.Table.Name
 		if t.View != nil {
@@ -745,6 +746,20 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
 	p, ok := (*child).(*Project)
 	if !ok {
 		return nil
+	}
+	for { // a subquery that was pulled up leaves one for its columns
+		below, ok := p.Child.(*Project)
+		if !ok {
+			break
+		}
+		over := *p
+		over.Child, over.Targets = below.Child, slices.Clone(p.Targets)
+		for i, e := range p.Targets {
+			if over.Targets[i], ok = replaceColumns(e, below.Targets); !ok {
+				return nil
+			}
+		}
+		p = &over
 	}
 	n := p.Child
 	if f, ok := n.(*Filter); ok {
