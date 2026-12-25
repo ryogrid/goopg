@@ -79,11 +79,12 @@ type Conn struct {
 
 	attempt // the state of the current physical connection
 
-	inbox   *inbox
-	batch   []message // taken from inbox, not yet interpreted from batch[next] on
-	next    int
-	spare   []message
-	readErr error // the stream ended, seen once batch is used up
+	inbox    *inbox
+	batch    []message // taken from inbox, not yet interpreted from batch[next] on
+	next     int
+	spare    []message
+	lastRows int   // of the latest result
+	readErr  error // the stream ended, seen once batch is used up
 
 	// The command in progress (cmd_queue_head).
 	class queryClass
@@ -452,19 +453,29 @@ func (c *Conn) dataRow(r *payloadReader) {
 		c.messageError("unexpected field count in \"D\" message", r)
 		return
 	}
+	row := r.buf
+	p := row
 	for range n {
-		length := int32(r.uint32())
-		var cell []byte
-		if length >= 0 {
-			cell = r.bytes(int(length))
+		if len(p) < 4 {
+			r.bad = true
+		} else if length := int32(binary.BigEndian.Uint32(p)); length < 0 {
+			p = p[4:]
+		} else if int(length) > len(p)-4 {
+			r.bad = true
+		} else {
+			p = p[4+length:]
 		}
 		if r.bad {
 			c.messageError("insufficient data in \"D\" message", r)
 			return
 		}
-		res.cells = append(res.cells, cell)
 	}
-	res.ntups++
+	r.buf = p
+	if res.rows == nil { // the next FETCH of a cursor brings as many rows as the last one
+		res.rows = make([][]byte, 0, min(c.lastRows, 10000))
+	}
+	res.rows = append(res.rows, row)
+	c.lastRows = len(res.rows)
 }
 
 func (c *Conn) copyStart(r *payloadReader, status ResultStatus, async asyncStatus) {
