@@ -2566,7 +2566,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		}
 		resolved := false
 		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
-			if agg := childAggregateThroughFilters(child); agg != nil {
+			if agg := childAggregateThroughFilters(child); agg != nil && agg.FinishesPartitions() && col.Index >= len(agg.GroupExprs) {
+				// keyEntryText: the aggregate has the names of the first partition.
+			} else if agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
 				if e, hit := aggOutputKeyExpr(col, agg, reg, qualify); hit {
 					keyExpr = e
