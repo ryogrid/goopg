@@ -351,6 +351,9 @@ adds up over the shards.
   volatile functions and sublinks (`RepeatsRows`) keeps 10000 rows; sent back further, it runs the plan again under the snapshot of the DECLARE and
   keeps its rows from then on. PostgreSQL scans backwards instead. All other cursors keep every row they have returned.
 - The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.
+- **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
+  scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
+  of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
 - **Conditions on the page** (`pageQual`). A sequential scan evaluates the leading conditions that compare columns of integers, `numeric`, dates,
   timestamps and character strings with constants or each other (also a short IN list, IS NULL) on the bytes in the page, before it decodes the
   row. A value it cannot judge there (out of line, compressed, NaN, a wide `numeric`) leaves the row to the ordinary qual.
