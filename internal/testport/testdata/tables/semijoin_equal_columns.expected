@@ -39,7 +39,7 @@ ANALYZE
 CREATE FUNCTION all_forms() RETURNS SETOF text LANGUAGE plpgsql AS $$
 DECLARE q text; r text;
 BEGIN
-  FOREACH q IN ARRAY ARRAY[
+  FOR q IN SELECT unnest(ARRAY[
     'SELECT i, j FROM t WHERE i + 1 IN (SELECT a FROM k WHERE a = i)',
     'SELECT i, j FROM t WHERE i + 1 IN (SELECT a FROM k WHERE a = j)',
     'SELECT i, j FROM t WHERE EXISTS (SELECT FROM k WHERE a = i AND a = j)',
@@ -52,7 +52,7 @@ BEGIN
     'SELECT t.i, u.i FROM t JOIN u ON t.i = u.i WHERE t.i IN (SELECT a FROM k WHERE a = u.j)',
     'SELECT t.i, u.i FROM t LEFT JOIN u ON t.i = u.i WHERE t.i IN (SELECT a FROM k WHERE a = t.j)',
     'SELECT i, j FROM t WHERE i IN (SELECT a FROM k WHERE a = j GROUP BY a HAVING count(*) > 2)',
-    'SELECT i, j FROM t WHERE i < 60 AND NOT EXISTS (SELECT FROM k WHERE a = i AND a = j)'] LOOP
+    'SELECT i, j FROM t WHERE i < 60 AND NOT EXISTS (SELECT FROM k WHERE a = i AND a = j)']) LOOP
     EXECUTE 'SELECT count(*) || '' '' || coalesce(string_agg(x::text, '' '' ORDER BY x), '''') FROM (' || q || ') x' INTO r;
     RETURN NEXT left(r, 150);
   END LOOP;
