@@ -6,6 +6,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -109,7 +110,8 @@ func ActualVariableEndpointProbe(pool *storage.Pool, txn *transam.Manager, vm *s
 // maximum. That is a btree, with no predicate (a partial index does not cover
 // the relation), whose first key column is the plain column under its own
 // collation and the type's default operator class. A descending index answers
-// from the opposite end. A partitioned parent has no real indexes to read.
+// from the opposite end. column can also name an expression that is a key, as the
+// planner calls it (optimizer.IsExprKeyColumn). A partitioned parent has no real indexes to read.
 func ActualVariableRange(probe func(cat catalog.Catalog, idx *catalog.Index, last bool) (string, bool), cat catalog.Catalog, tbl *catalog.Table, column string, wantMax bool) (string, bool) {
 	if probe == nil || cat == nil || tbl == nil || column == "" || len(tbl.PartitionKey) > 0 {
 		return "", false
@@ -125,6 +127,7 @@ func ActualVariableRange(probe func(cat catalog.Catalog, idx *catalog.Index, las
 	if !found {
 		return "", false
 	}
+	isExpr := optimizer.IsExprKeyColumn(column)
 	var idxs []*catalog.Index
 	if tbl.DBOid != 0 {
 		idxs = cat.IndexesOnTable(tbl, tbl.DBOid)
@@ -135,7 +138,10 @@ func ActualVariableRange(probe func(cat catalog.Catalog, idx *catalog.Index, las
 		if idx == nil || (idx.Method != "" && idx.Method != "btree") || idx.HasPredicate || len(idx.Columns) == 0 {
 			continue
 		}
-		if idx.Columns[0] != column || (len(idx.ColExprs) > 0 && idx.ColExprs[0] != nil) {
+		if isExpr && !optimizer.IsLeadingExprKey(cat, idx, tbl, column) {
+			continue
+		}
+		if !isExpr && (idx.Columns[0] != column || (len(idx.ColExprs) > 0 && idx.ColExprs[0] != nil)) {
 			continue
 		}
 		if len(idx.ColCollations) > 0 && idx.ColCollations[0] != "" && idx.ColCollations[0] != colColl {

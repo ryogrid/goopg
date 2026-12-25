@@ -904,11 +904,7 @@ type RelOptInfo struct {
 	// pathlist, and P5.7-b's fractional selection is precisely the consumer
 	// that makes the difference visible.
 	//
-	// ConsiderParamStartup stays false: PG sets it per base rel in
-	// `set_base_rel_consider_startup` (allpaths.c:247) from the outer-join
-	// `SpecialJoinInfo` list, and 03 §4.4's pin keeps special joins out of the
-	// search entirely, so nothing can set it truthfully yet (ledger row
-	// 2026-08-05).
+	// ConsiderParamStartup is set per base rel by setBaseRelsConsiderStartup.
 	ConsiderStartup      bool
 	ConsiderParamStartup bool
 
