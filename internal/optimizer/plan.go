@@ -2029,6 +2029,9 @@ type Aggregate struct {
 	Aggs        []AggregateCall
 	Passthrough []Expr
 	schema      Schema
+	// read are the columns that are read above the grouping (columnsAboveGrouping);
+	// nil: all.
+	read []int
 
 	// Mode splits an aggregate across a parallel boundary (P9). The zero
 	// value is AggModeSimple, so every existing construction site keeps

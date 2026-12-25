@@ -948,13 +948,27 @@ func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort
 // costs local is better.
 func foreignGrouping(agg *Aggregate, having []Expr, local PlanCost, cat catalog.Catalog) (Node, *FdwRelContext, error) {
 	schema := agg.Output()
-	target := make([]Expr, len(schema))
-	for i, col := range schema {
-		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+	read := agg.read
+	if read == nil {
+		for i := range schema {
+			read = append(read, i)
+		}
 	}
-	n, targets, c, err := foreignGroupingTarget(agg, having, target, local, cat)
+	target := make([]Expr, len(read))
+	for k, i := range read {
+		col := schema[i]
+		target[k] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+	}
+	n, above, c, err := foreignGroupingTarget(agg, having, target, local, cat)
 	if n == nil || err != nil {
 		return nil, nil, err
+	}
+	targets := make([]Expr, len(schema))
+	for i, col := range schema {
+		targets[i] = &NullConst{pos: agg.pos, Type: col.Type}
+	}
+	for k, i := range read {
+		targets[i] = above[k]
 	}
 	return &Project{pos: agg.pos, Child: n, Targets: targets, schema: schema}, c, nil
 }
