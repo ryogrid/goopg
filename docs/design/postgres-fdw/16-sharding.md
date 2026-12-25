@@ -351,3 +351,6 @@ adds up over the shards.
   volatile functions and sublinks (`RepeatsRows`) keeps 10000 rows; sent back further, it runs the plan again under the snapshot of the DECLARE and
   keeps its rows from then on. PostgreSQL scans backwards instead. All other cursors keep every row they have returned.
 - The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.
+- **Conditions on the page** (`pageQual`). A sequential scan evaluates the leading conditions that compare columns of integers, `numeric`, dates,
+  timestamps and character strings with constants or each other (also a short IN list, IS NULL) on the bytes in the page, before it decodes the
+  row. A value it cannot judge there (out of line, compressed, NaN, a wide `numeric`) leaves the row to the ordinary qual.
