@@ -212,9 +212,9 @@ type joinOp struct {
 	// strings: they order as plain text whatever the values look like
 	// (M0146-0053). Filled by compileMergeExprs.
 	mergeKeyText []bool
-	// mergeKeyDesc marks the merge keys compared descending
-	// (JoinExecKeys.Desc, M0148-0001c3a3 slice 4); nil is all ascending.
-	mergeKeyDesc []bool
+	// mergeKeyOrder is the order of the merge keys
+	// (JoinExecKeys.Order); nil is all ascending, nulls last.
+	mergeKeyOrder []optimizer.MergeKeyOrder
 
 	// M0127-P4.1 (07 §2): the streaming merge join. Non-nil for the whole
 	// life of a JoinAlgoMerge Open, and the reason Next has a third arm:
@@ -1641,7 +1641,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
 	if !o.predCompiled {
 		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildExpr(o.plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
 		o.predCompiled = true
 	}
 	o.predSlot.row = row

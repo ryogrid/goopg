@@ -169,8 +169,10 @@ type restrictInfo struct {
 	// onlyBesideRel, when set, is the relation (a SEMI join's RHS) this
 	// clause reads columns of that no semi/anti join above it emits: the
 	// clause applies only at a join one of whose inputs is exactly this
-	// relation (M0146-0127, semiecderive.go).
+	// relation (M0146-0127, semiecderive.go), or one that has it without all
+	// of semiLefthand: such an input has the relation unique-ified, with its columns.
 	onlyBesideRel RelSet
+	semiLefthand  RelSet
 	// flipOf is the clause that this one is written the other way round.
 	flipOf *restrictInfo
 
@@ -600,12 +602,18 @@ func (l *restrictInfoList) clausesForAll(outer, inner RelSet) []*restrictInfo {
 		if !relsOverlap(ri.relids, outer) || !relsOverlap(ri.relids, inner) {
 			continue
 		}
-		if ri.onlyBesideRel != 0 && outer != ri.onlyBesideRel && inner != ri.onlyBesideRel {
+		if ri.onlyBesideRel != 0 && !ri.hasSemiColumns(outer) && !ri.hasSemiColumns(inner) {
 			continue
 		}
 		out = append(out, ri)
 	}
 	return out
+}
+
+// hasSemiColumns reports whether side, an input of a join, emits the columns of
+// onlyBesideRel.
+func (ri *restrictInfo) hasSemiColumns(side RelSet) bool {
+	return side == ri.onlyBesideRel || relsOverlap(side, ri.onlyBesideRel) && !relsSubset(ri.semiLefthand, side)
 }
 
 // dropRedundantSemiDerived keeps a semijoin-derived clause (M0146-0127) only
@@ -899,6 +907,7 @@ func (l *restrictInfoList) flipped(ri *restrictInfo) *restrictInfo {
 		ecID:        ri.ecID,
 		// M0146-0127: the flipped clause reads the same RHS columns.
 		onlyBesideRel: ri.onlyBesideRel,
+		semiLefthand:  ri.semiLefthand,
 		flipOf:        ri,
 	}
 	if l.flips == nil {

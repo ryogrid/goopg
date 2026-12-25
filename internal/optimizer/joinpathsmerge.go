@@ -257,7 +257,7 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		// pathlist non-empty.
 		return
 	}
-	groups = s.selectOuterPathkeys(groups, joinrel, jt)
+	groups = s.selectOuterPathkeys(groups, joinrel)
 	for front := range groups {
 		ordered := rotateToFront(groups, front)
 		matched := make([]mergeOuterMatch, len(ordered))
@@ -268,7 +268,7 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 			mergeClauses = append(mergeClauses, g.clauses...)
 			matched[i] = mergeOuterMatch{group: g, outerKey: g.outerKey}
 		}
-		mergeDesc := mergeDescFor(matched)
+		mergeOrder := mergeOrderFor(matched)
 		// `make_inner_pathkeys_for_merge` rather than one key per group: a
 		// group that serves several clauses with DIFFERENT inner operands owes
 		// the inner an ordering on each of them, or the merge compares on a
@@ -280,14 +280,14 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		// pathkeys makes that a property of the construction instead of a
 		// check — the groups partition `keys`, so the concatenation is a
 		// permutation of it.
-		addMergeJoinPath(s, joinrel, o, i, outer, inner, cp, jt, innerUnique, outerKeys, innerKeys, mergeClauses, mergeDesc, residual, mergeTuplesFor, scanSelFor, paramSrc)
+		addMergeJoinPath(s, joinrel, o, i, outer, inner, cp, jt, innerUnique, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc)
 		// E-20 Cut 3: PG's `sort_inner_and_outer` loop offers a partial
 		// mergejoin per ordering (`cheapest_partial_outer` +
 		// `cheapest_safe_inner`, joinpath.c:1535-1545), beside the serial
 		// offer above. The delivered ordering here IS the loop's ordering
 		// (resultKeys == outerKeys), exactly as the serial call passes.
 		if partialOK {
-			addPartialMergeJoinPath(s, joinrel, outer, inner, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeDesc, residual, mergeTuplesFor, scanSelFor, paramSrc, partialInner)
+			addPartialMergeJoinPath(s, joinrel, outer, inner, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc, partialInner)
 		}
 	}
 }
@@ -295,7 +295,7 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 // selectOuterPathkeys is select_outer_pathkeys_for_merge: first the order of the
 // query, if the keys have all of it or are all in its beginning, then the keys by
 // the number of relations still to be joined on them.
-func (s *searchCtx) selectOuterPathkeys(groups []mergeKeyGroup, joinrel *RelOptInfo, jt parser.JoinType) []mergeKeyGroup {
+func (s *searchCtx) selectOuterPathkeys(groups []mergeKeyGroup, joinrel *RelOptInfo) []mergeKeyGroup {
 	if s == nil || s.clauses == nil {
 		return groups
 	}
@@ -311,7 +311,7 @@ func (s *searchCtx) selectOuterPathkeys(groups []mergeKeyGroup, joinrel *RelOptI
 		at := slices.IndexFunc(groups, func(g mergeKeyGroup) bool {
 			return exprEqual(g.outerKey.Expr, pk.Expr) || u.sameClass(g.outerKey.Expr, pk.Expr)
 		})
-		if at < 0 || used[at] || pk.NullsFirst && !mergeNullsFirstDeliverable(jt) {
+		if at < 0 || used[at] {
 			complete = false
 			break
 		}
@@ -394,7 +394,7 @@ func rotateToFront(groups []mergeKeyGroup, front int) []mergeKeyGroup {
 //     goopg keeps it whole, which can only leave `addPath` distinguishing two
 //     paths PG would have merged — more paths considered, never fewer, and
 //     never a different winner on cost. Ledgered.
-func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, innerUnique bool, outerKeys, innerKeys []PathKey, mergeClauses []*restrictInfo, mergeDesc []bool, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
+func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, innerUnique bool, outerKeys, innerKeys []PathKey, mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
 	if o == nil || i == nil {
 		return
 	}
@@ -405,7 +405,7 @@ func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inne
 	// sort keys ARE the result's pathkeys. The arm that consumes an ordering it
 	// did not choose (P5.4c-ii-c) passes a different pair, which is why
 	// `tryMergeJoinPath` takes the two separately.
-	tryMergeJoinPath(joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeDesc, residual, mergeTuplesFor, scanSelFor, paramSrc)
+	tryMergeJoinPath(joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc)
 }
 
 // buildJoinPathkeys is the ONE rule of `build_join_pathkeys` (pathkeys.c:1295)
@@ -460,7 +460,7 @@ func buildJoinPathkeysRule(jt parser.JoinType, outerKeys []PathKey) []PathKey {
 // `outerSortKeys` / `innerSortKeys` are PG's `outersortkeys` / `innersortkeys`
 // with PG's NIL convention: an empty list means "this side needs no sort". The
 // explicit re-check below (:1091-1097) makes passing them harmless either way.
-func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids RelSet, cp costParams, jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeDesc []bool, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
+func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids RelSet, cp costParams, jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
 	if o == nil || i == nil {
 		return
 	}
@@ -555,7 +555,7 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 		OuterRelids:   outerRelids,
 		InnerRelids:   innerRelids,
 		HashKeys:      mergeClauses,
-		MergeDesc:     mergeDesc,
+		MergeOrder:     mergeOrder,
 		Residual:      residual,
 		RequiredOuter: req,
 			// create_mergejoin_path (pathnode.c:2660). C-19a.

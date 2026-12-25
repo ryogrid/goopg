@@ -742,6 +742,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if rhs, derived := prob.semiRHSOperand[ri.clause]; derived {
 			if r, ok := relidsOfExpr(rhs, itemSpans); ok && r != 0 {
 				ri.onlyBesideRel = r
+				for _, sj := range sjis {
+					if sj.Jointype == parser.JoinSemi && sj.SynRighthand == r {
+						ri.semiLefthand = sj.MinLefthand
+					}
+				}
 				s.semiDerivedRHS |= r
 			}
 		}

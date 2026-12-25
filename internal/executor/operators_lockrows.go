@@ -1661,7 +1661,7 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 	if decErr != nil {
 		return false, unreadableTuple(rel, ptr, decErr)
 	}
-	pv, perr := evalExpr(o.filterPred, row, o.ctx)
+	pv, perr := evalQual(o.filterPred, rowSlotView(row), o.ctx)
 	if perr != nil {
 		return false, perr
 	}

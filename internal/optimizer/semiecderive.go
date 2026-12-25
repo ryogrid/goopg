@@ -29,7 +29,9 @@ import (
 //
 //   - as a join clause, only at a join one of whose inputs IS the RHS
 //     (restrictInfo.onlyBesideRel, clausesFor) — the unique-ified inner
-//     join PG builds, or the semijoin itself. Anywhere else the derived
+//     join PG builds, or the semijoin itself — or has the RHS without all of
+//     the semijoin's left side, which needs the unique-ified RHS too. Where
+//     the left side is complete the derived
 //     equality is implied by the semijoin qual and the WHERE chain it was
 //     derived through, both of which are still applied;
 //   - as a parameterised probe's key, only under an outer path that keeps
