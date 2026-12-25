@@ -39,18 +39,18 @@ func partitionedInput(n Node) *RelOptInfo {
 
 // addPartitionwiseGroupingPaths adds to grouped the paths that group the
 // partitions of the input of agg, and gives the best path then. It is nil if there are
-// no such paths.
-func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (*Path, error) {
+// no such paths. With filtered its groups have been through HAVING.
+func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (best *Path, filtered bool, err error) {
 	if !ps.EnablePartitionwiseAggregate || agg.GroupingSets != nil || len(agg.GroupingMasks) > 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	having, copied := copyColumns(having)
 	if !copied {
-		return nil, nil
+		return nil, false, nil
 	}
 	parent, full, err := groupPartitions(agg, having, grouped, cat, cp, ps, tupleFraction)
 	if parent == nil || err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var without [][2]*Path
 	if full {
@@ -76,11 +76,13 @@ func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having E
 		addFinalGroupingPaths(grouped, parent, agg, cp, ps)
 	}
 	setCheapest(grouped)
-	best := getCheapestFractionalPath(grouped, tupleFraction)
+	best = getCheapestFractionalPath(grouped, tupleFraction)
+	filtered = full
 	for _, p := range without {
+		filtered = filtered && best != p[0]
 		*p[0] = *p[1] // the caller has HAVING above it
 	}
-	return best, nil
+	return best, filtered, nil
 }
 
 // groupPartitions is create_partitionwise_grouping_paths: the appends of the
@@ -322,7 +324,7 @@ func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, 
 	}
 	setCheapest(g.rel)
 	best := g.rel.CheapestTotal
-	n, c, err := foreignGrouping(g.spec, quals, PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows}, cat)
+	n, c, err := foreignGrouping(g.spec, quals, nil, PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows}, cat)
 	if n == nil || err != nil {
 		return err
 	}

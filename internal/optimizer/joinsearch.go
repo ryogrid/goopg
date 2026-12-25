@@ -200,6 +200,13 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	nullsInner   []*SpecialJoinInfo // those with NullsInner
+	// joinRelsBefore is the number of join relations of the other searches of the
+	// query so far.
+	joinRelsBefore int
+	// memberJoins counts the joins of members (build_child_join_rel), which are in
+	// join_rel_list too.
+	memberJoins *int
 	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
 	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
@@ -297,13 +304,32 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	if nrels > maxSearchRels {
 		return nil, fmt.Errorf("join search: %d base relations exceeds the %d-relation relset width", nrels, maxSearchRels)
 	}
-	return &searchCtx{
+	s := &searchCtx{
 		joinrels:     make([][]*RelOptInfo, nrels+1),
+		memberJoins:  new(int),
 		relMap:       make(map[RelSet]*RelOptInfo),
 		nrels:        nrels,
 		cp:           cp,
 		joinInfoList: joinInfoList,
-	}, nil
+	}
+	for _, sj := range joinInfoList {
+		if sj != nil && sj.NullsInner {
+			s.nullsInner = append(s.nullsInner, sj)
+		}
+	}
+	return s, nil
+}
+
+// joinRelCount is the length of join_rel_list.
+func (s *searchCtx) joinRelCount() int {
+	n := 0
+	if s.memberJoins != nil {
+		n = *s.memberJoins
+	}
+	for lev := 2; lev < len(s.joinrels); lev++ {
+		n += len(s.joinrels[lev])
+	}
+	return n
 }
 
 // levelRels returns the rels at the given level, or nil when the level is out
@@ -916,6 +942,9 @@ func costKeptCTEScanLeaf(cp costParams, ri baseRelInfo, leaf Node) (Cost, bool) 
 // which is what the seq-scan fabrication amounted to.
 func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 	chargeDerivedLeafLevel(leaf)
+	if c, ok := filteredSubqueryScanCost(cp, leaf); ok {
+		return c
+	}
 	sub := subplanLeafSubpathCost(leaf)
 	if rows < 0 {
 		rows = 0
@@ -924,6 +953,30 @@ func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 		Startup: sub.StartupCost,
 		Total:   sub.TotalCost + cp.cpuTupleCost*rows,
 	}
+}
+
+// filteredSubqueryScanCost is cost_subqueryscan for a subquery with conditions of
+// its own: they and cpu_tuple_cost are charged for every row of the subpath.
+func filteredSubqueryScanCost(cp costParams, n Node) (Cost, bool) {
+	f, ok := n.(*Filter)
+	if !ok {
+		return Cost{}, false
+	}
+	switch c := f.Child.(type) {
+	case *SubqueryScan:
+	case *CTEScan:
+		if !c.Inlined() {
+			return Cost{}, false
+		}
+	default:
+		return Cost{}, false
+	}
+	sub, rows := subplanLeafSubpathCost(f.Child), float64(EstimateRows(f.Child))
+	startup, perTuple := qualEvalOps(f.Predicate)
+	init := InitPlanChargeOf(f)
+	out := Cost{Startup: sub.StartupCost + startup*cp.cpuOperatorCost + init}
+	out.Total = sub.TotalCost + startup*cp.cpuOperatorCost + init + (cp.cpuTupleCost+perTuple*cp.cpuOperatorCost)*rows
+	return out, true
 }
 
 // costSubproblemLeaf is the cost of a searched sub-problem: make_rel_from_joinlist

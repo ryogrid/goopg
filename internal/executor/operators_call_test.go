@@ -64,7 +64,8 @@ func TestExecCallProcedure(t *testing.T) {
 	if err := runRoutineDDL(t,
 		`CREATE PROCEDURE greet(x int) LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN x + 1;
+			PERFORM x + 1;
+			RETURN;
 		END $$`,
 		cat); err != nil {
 		t.Fatalf("CREATE PROCEDURE: %v", err)

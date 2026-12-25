@@ -111,6 +111,20 @@ type derivedPullupCandidate struct {
 	// turn (M0146-0007i): its items' ranges nest inside the parent's.
 	parent *derivedPullupCandidate
 	depth  int
+	// inChain marks an operand of a join chain (derivedpullup_chain.go): it has no
+	// items of its own. placed says that its WHERE clause is in the chain, and
+	// leaves are the names of its relations there.
+	inChain, placed bool
+	leaves          []string
+	// antiForced are the columns of which reduceOuterJoins has used the IS NULL of
+	// the body's WHERE clause.
+	antiForced map[string]bool
+	usedTests  map[parser.Expr]bool // of the statement (resolveContext)
+}
+
+// where is the WHERE clause of the body without these conditions.
+func (c *derivedPullupCandidate) where(cat catalog.Catalog) parser.Expr {
+	return stripForcingNullQuals(withoutConjuncts(c.body.Where, c.usedTests), c.antiForced, buildTableMap(c.body.FromExprs, cat), cat)
 }
 
 // inView says whether c is a view, or stands in the body of one.
@@ -190,6 +204,11 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 		len(sub.FromExprs) == 0 || len(sub.Targets) == 0 {
 		return nil, false
 	}
+	// The operand of a join may be a simple subquery too (pullUpChain).
+	operand := func(rv parser.RangeVar) bool {
+		_, ok := simpleDerivedPullupBody(parser.FromExpr{Base: rv}, cat)
+		return ok || pullupPlainRelation(rv)
+	}
 	for _, f := range sub.FromExprs {
 		// M0146-0007i: a join-free derived item that is itself simple is
 		// flattened with the body (pull_up_simple_subquery recursing through
@@ -206,7 +225,7 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 				continue
 			}
 		}
-		if !pullupPlainRelation(f.Base) {
+		if !pullupPlainRelation(f.Base) && (len(f.Joins) == 0 || !operand(f.Base)) {
 			return nil, false
 		}
 		// M0146-0028c/d: joins inside the body. PG pulls every join tree up
@@ -223,7 +242,7 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 			default:
 				return nil, false
 			}
-			if j.Natural || len(j.Using) > 0 || !pullupPlainRelation(j.Right) {
+			if j.Natural || len(j.Using) > 0 || !operand(j.Right) {
 				return nil, false
 			}
 			if j.On != nil && (!collectExprColumnNames(j.On, map[string]bool{}) ||
@@ -755,6 +774,9 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 		defer func() { st.uses = uses }()
 	}
 	for _, c := range order {
+		if c.bindLo < 0 {
+			return nil, nil, nil, false
+		}
 		if st != nil {
 			// What the body of a view calls is a use of the view.
 			if st.uses = uses; c.inView() {
@@ -767,6 +789,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if pulledCandidateOwningBinding(cands, bi) == c {
 				b.pulledHidden = false
 			}
+			scope.writtenAlias(&b)
 			bodyBindings = append(bodyBindings, b)
 		}
 		bodyCtx := newResolveContext(bodyBindings, schema, ps)
@@ -836,8 +859,8 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			rel.names = append(rel.names, name)
 			rel.cols = append(rel.cols, e)
 		}
-		if c.body.Where != nil {
-			q, err := resolveExpr(canonicalizeQual(c.body.Where), bodyCtx)
+		if where := c.where(cat); where != nil && !c.placed {
+			q, err := resolveExpr(canonicalizeQual(where), bodyCtx)
 			if err != nil {
 				return nil, nil, nil, false
 			}
@@ -886,7 +909,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 				kids = append(kids, c)
 			}
 		}
-		sort.SliceStable(kids, func(i, j int) bool { return kids[i].itemLo < kids[j].itemLo })
+		sort.SliceStable(kids, func(i, j int) bool { return kids[i].bindLo < kids[j].bindLo })
 		for _, c := range kids {
 			emit(c)
 			if q := qualOf[c]; q != nil {

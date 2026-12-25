@@ -85,15 +85,13 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 
 // bindDomainCheck is bindCheck for a domain. It refuses what cannot be evaluated, as
 // domainAddCheckConstraint does.
-func bindDomainCheck(ctx *Context, im *catalog.InMemory, sql string, base catalog.Type) (string, error) {
-	text, err := bindCheck(ctx, sql, domainValueColumn(base))
+func bindDomainCheck(ctx *Context, sql string, base catalog.Type) (string, error) {
+	value := domainValueColumn(ctx, base)
+	text, err := bindCheck(ctx, sql, "", value)
 	if err != nil || text == "" {
 		return text, err
 	}
-	if below, ok := im.DomainBaseType(base.Name, ctx.CurrentDatabaseOid); ok && !base.IsArray {
-		base = below
-	}
-	e, err := compileDomainCheck(ctx, base, text)
+	e, err := compileDomainCheck(ctx, value[0].Type, text)
 	if err != nil {
 		return "", withoutPosition(err)
 	}
@@ -298,12 +296,13 @@ func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
 func forgetDomains(ctx *Context) {
 	clear(ctx.domainCheckers)
 	clear(ctx.domainColumns)
+	clear(ctx.tableChecks)
 }
 
 // declaredFieldType is the type of a field of a composite type. A domain keeps
 // its schema: several may have the name.
 func declaredFieldType(ctx *Context, f catalog.CompositeField) catalog.Type {
-	_, _, base, isArray := parseCompositeFieldType(f.ColType)
+	base, args, isArray := splitCompositeFieldType(f.ColType)
 	if ctx != nil && strings.Contains(base, ".") {
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
 			if _, ok := im.LookupDomain(base, ctx.CurrentDatabaseOid); ok {
@@ -311,7 +310,7 @@ func declaredFieldType(ctx *Context, f catalog.CompositeField) catalog.Type {
 			}
 		}
 	}
-	return catalog.Type{Name: compositeFieldBaseTypeName(base), IsArray: isArray}
+	return catalog.Type{Name: compositeFieldBaseTypeName(base), Args: args, IsArray: isArray}
 }
 
 // validateDomainCheck is validateDomainCheckConstraint: the rows that exist

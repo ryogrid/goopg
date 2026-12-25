@@ -49,6 +49,8 @@ func (d *foreignDDL) typeAddresses(oids ...uint32) (out []catalog.ObjectAddress)
 	return out
 }
 
+// visibleName adds the schema to a name, which is quoted if it has to be, unless the
+// search path has it.
 func (d *foreignDDL) visibleName(schema, name string) string {
 	if own, _ := d.im.TempVisibility(schema, name); own || RegObjectSchemaVisible(d.ctx, schema) {
 		return name
@@ -136,7 +138,7 @@ func (d *foreignDDL) tableMember(t *catalog.Table) *memberObject {
 	}
 	schema := cmpOrPublic(t.Schema)
 	m := &memberObject{addr: catalog.ObjectAddress{Class: describeClassRelation, OID: t.OID}, name: t.Name, schema: schema, owner: t.OwnerOID(),
-		kind: kind, desc: kind + " " + d.visibleName(schema, t.Name), sql: strings.ToUpper(kind) + " " + quotedName(schema, t.Name), table: t}
+		kind: kind, desc: kind + " " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(t.Name)), sql: strings.ToUpper(kind) + " " + quotedName(schema, t.Name), table: t}
 	if t.RowTypeOID != 0 && !t.IsSequence {
 		m.types = d.typeAddresses(t.RowTypeOID, t.RowTypeOID-1)
 	}
@@ -154,7 +156,7 @@ func (d *foreignDDL) typeMember(kind, name string, namespace, owner uint32, oids
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	addrs := d.typeAddresses(oids...)
 	return &memberObject{addr: addrs[0], types: addrs[1:], name: name, schema: schema, owner: owner,
-		kind: "type", desc: "type " + d.visibleName(schema, name), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+		kind: "type", desc: "type " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(name)), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
 }
 
 func (d *foreignDDL) namedType(name string) *memberObject {
@@ -225,14 +227,26 @@ func (d *foreignDDL) opMember(kind string, class, oid uint32, name string, names
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	am, _ := catalog.AccessMethodNameByOID(method)
 	return &memberObject{addr: catalog.ObjectAddress{Class: class, OID: oid}, name: name, schema: schema, owner: cmp.Or(owner, catalog.BootstrapSuperuserOID),
-		kind: kind, desc: kind + " " + d.visibleName(schema, name) + " for access method " + am,
+		kind: kind, desc: kind + " " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(name)) + " for access method " + am,
 		sql: strings.ToUpper(kind) + " " + quotedName(schema, name) + " USING " + sqlkeywords.QuoteIdentifier(am)}
 }
 
 func (d *foreignDDL) textSearchMember(kind string, class, oid uint32, name string, namespace, owner uint32) *memberObject {
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	return &memberObject{addr: catalog.ObjectAddress{Class: class, OID: oid}, name: name, schema: schema, owner: cmp.Or(owner, catalog.BootstrapSuperuserOID),
-		kind: kind, desc: kind + " " + d.visibleName(schema, name), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+		kind: kind, desc: d.textSearchDescription(kind, schema, name, oid), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+}
+
+// textSearchDescription is getObjectDescription for a configuration or a dictionary.
+func (d *foreignDDL) textSearchDescription(kind, schema, name string, oid uint32) string {
+	regType := "regconfig"
+	if kind == tsDictKind {
+		regType = "regdictionary"
+	}
+	if visible, _ := textSearchVisible(d.ctx, regType, oid); visible {
+		return kind + " " + sqlkeywords.QuoteIdentifier(name)
+	}
+	return kind + " " + quotedName(schema, name)
 }
 
 // matchingMembers returns the user objects of one of these kinds that match

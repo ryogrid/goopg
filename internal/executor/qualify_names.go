@@ -105,6 +105,9 @@ func (o *ddlOp) qualifyName(kind string, name parser.ObjectName) (parser.ObjectN
 		return name, true
 	}
 	path := searchPathSchemas(o.ctx)
+	if kind == tsDictKind || kind == tsConfigKind {
+		path = textSearchPath(o.ctx)
+	}
 	if i := slices.IndexFunc(path, exists); i >= 0 {
 		name.Schema = path[i]
 		if o.addedSchema == nil {

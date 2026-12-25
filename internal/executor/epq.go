@@ -236,6 +236,9 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		if !ok || err != nil || x.Type == optimizer.JoinTypeAnti {
 			return outer, ok && err == nil, err
 		}
+		if x.NoMatch {
+			return concatRows(outer, nullRow(len(x.Inner.Output()))), true, nil
+		}
 		marks := x.InnerMarks()
 		if x.Type == optimizer.JoinTypeSemi && len(marks) == 0 {
 			_, ok, err = r.probe(x, outer)
@@ -500,6 +503,14 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 // predicate. An anti join is not checked again: PostgreSQL takes the inner row
 // that the joined row had, and that is none.
 func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
+	if x.NoMatch {
+		if x.Type == optimizer.JoinTypeRight {
+			right, ok, err := r.row(x.Right)
+			return concatRows(nullRow(len(x.Left.Output())), right), ok, err
+		}
+		left, ok, err := r.row(x.Left)
+		return concatRows(left, nullRow(len(x.Right.Output()))), ok, err
+	}
 	if x.Type.IsRightSemiAnti() {
 		right, ok, err := r.row(x.Right)
 		if !ok || err != nil {

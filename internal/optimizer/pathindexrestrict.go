@@ -640,7 +640,7 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 		return runtimeKeyFits(col.Type, t)
 	}
 	if c, isCast := val.(*CastExpr); isCast {
-		if (isConstantPlanExpr(c) || c.Compared) && (castTargetIsColumnType(c, col) || crossTypeKey(col.Type, catalog.Type{Name: c.TargetType})) {
+		if (isConstantPlanExpr(c) || c.IsOperandCast()) && (castTargetIsColumnType(c, col) || crossTypeKey(col.Type, catalog.Type{Name: c.TargetType})) {
 			return true
 		}
 		// M0148-0001c3a6 (i): `int4col = 3::int8` meets integer_ops'
@@ -1202,7 +1202,7 @@ func isIndexKeyOperand(e Expr) bool {
 	if _, isParam := e.(*ParamRef); isParam {
 		return true
 	}
-	if c, isCast := e.(*CastExpr); isCast && (isConstantPlanExpr(c) || c.Compared && isIndexKeyOperand(c.Operand)) {
+	if c, isCast := e.(*CastExpr); isCast && (isConstantPlanExpr(c) || c.IsOperandCast() && isIndexKeyOperand(c.Operand)) {
 		return true
 	}
 	// `-3::int8` (M0148-0001c3a6 (i)): restrictionKeyUsable decides.
@@ -1246,6 +1246,9 @@ func initPlanKeyType(e Expr) (catalog.Type, bool) {
 // a key unknown at plan time takes PG's `var_eq_non_const` average, which is
 // what `eqsel` computes when the other operand is a Param.
 func indexKeyEqSelectivity(stats *catalog.ColumnStats, key Expr, rawRows float64, typeName string) float64 {
+	if c, ok := key.(*CastExpr); ok && c.IsOperandCast() && !isConstExpr(c.Operand) {
+		key = c.Operand
+	}
 	_, isOuter := runtimeKeyType(key)
 	if _, isParam := key.(*ParamRef); isOuter || isParam {
 		return varEqNonConstSelectivity(stats, rawRows)

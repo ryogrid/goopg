@@ -14,14 +14,6 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// whileLocking is the error of a row lock wait that lock_timeout,
-// statement_timeout or a cancel has ended, with the row's place
-// (XactLockTableWaitErrorCb).
-func (o *lockRowsOp) whileLocking(err *ExecError, what string, ptr storage.ItemPointer) *ExecError {
-	err.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
-	return err
-}
-
 // lockRowsOp is the runtime for `SELECT … FOR UPDATE / FOR SHARE`
 // (M0021-0003 — Stage A). Acquires the upstream-canonical
 // relation-level lock on each LockedRel.Table at Open time and
@@ -1562,8 +1554,8 @@ func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointe
 		return lockSkip, none, noXID, err
 	}
 	for _, xid := range wait {
-		if err := waitForXact(o.ctx, xid); err != nil {
-			return lockSkip, none, noXID, o.whileLocking(err, "tuple (%d,%d)", ptr)
+		if err := waitForXact(o.ctx, xid, &lockWait{waitLock, ptr, rel}); err != nil {
+			return lockSkip, none, noXID, err
 		}
 	}
 	return lockAgain, none, noXID, nil
@@ -2305,8 +2297,8 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 			if needWait {
 				slot.Unlock()
 				o.ctx.Pool.Unpin(slot)
-				if err := waitForXact(o.ctx, waitXID); err != nil {
-					return chainLockOK, o.whileLocking(err, "updated version (%d,%d) of tuple", cur)
+				if err := waitForXact(o.ctx, waitXID, &lockWait{waitLockUpdated, cur, rel}); err != nil {
+					return chainLockOK, err
 				}
 				continue // re-read the same version (cur/px unchanged) — goto l4
 			}

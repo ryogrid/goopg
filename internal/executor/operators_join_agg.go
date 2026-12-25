@@ -1977,6 +1977,12 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			if mi < len(o.lazyMatchedCur) {
 				o.lazyMatchedCur[mi] = true
 			}
+			if o.plan.NoMatch {
+				if !o.buildMatchTracked() {
+					o.lazyMatchIdx = len(o.lazyMatches)
+				}
+				continue
+			}
 			// M0118-0009 (eval-plan-qual): stamp the matched build row's heap
 			// ctid onto the emitted slot so a downstream LockRows can recover
 			// the TID of a locked relation on the build side (whose scan was

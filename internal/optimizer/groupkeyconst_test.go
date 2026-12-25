@@ -1,10 +1,6 @@
 package optimizer
 
-import (
-	"testing"
-
-	"github.com/goopg/goopg/internal/parser"
-)
+import "testing"
 
 // findAggregateGK returns the first Aggregate in the plan (depth-first).
 func findAggregateGK(n Node) *Aggregate {
@@ -105,30 +101,32 @@ func TestRedundantConstGroupKeyIsPruned(t *testing.T) {
 // nothing (PG's redundant sort pathkey), so a query ordered only by pinned
 // items needs no Sort.
 func TestOrderItemPinnedByWhere(t *testing.T) {
-	stmts, err := parser.Parse("SELECT ax FROM a WHERE a.ax = 1 AND ay > 3 ORDER BY ax, ay")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := stmts[0].(*parser.SelectStmt)
-	if !orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, s) {
-		t.Error("unqualified ax is pinned by a.ax = 1")
-	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ay"}, s) {
-		t.Error("ay > 3 is not an equality")
-	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Table: "b", Column: "ax"}, s) {
-		t.Error("a different relation's ax is not pinned")
-	}
-	gs, err := parser.Parse("SELECT ax, ay FROM a WHERE ax = 1 GROUP BY GROUPING SETS (ax, ay) ORDER BY ax, ay")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, gs[0].(*parser.SelectStmt)) {
-		t.Error("grouping sets null out ax above the WHERE; it is not pinned")
-	}
 	cat := scopeTestCatalog(t)
-	if hasSortNode(planSQL(t, cat, "SELECT ax, ay FROM a WHERE ax = 1 ORDER BY ax")) {
-		t.Error("ORDER BY a pinned column alone needs no Sort")
+	for _, c := range []struct {
+		sql  string
+		keys int
+	}{
+		{"SELECT ax, ay FROM a WHERE ax = 1 ORDER BY ax", 0},
+		{"SELECT ax FROM a WHERE a.ax = 1 AND ay > 3 ORDER BY ax, ay", 1},
+		{"SELECT ax FROM a WHERE ax = 1 AND ay = ax ORDER BY ay, ax", 0},
+		{"SELECT ax FROM a WHERE ax = 1.5 ORDER BY ax", 1}, // (ax)::numeric = 1.5
+		{"SELECT a1.ax FROM a a1, a a2 WHERE a1.ax = 1 ORDER BY a2.ax", 1},
+		{"SELECT a1.ax FROM a a1 JOIN a a2 ON a1.ax = a2.ax AND a2.ax = 1 ORDER BY a1.ax", 0},
+		{"SELECT a1.ax FROM a a1 LEFT JOIN a a2 ON a2.ax = 1 ORDER BY a2.ax", 1},
+		{"SELECT ax, 5 AS y FROM a ORDER BY y, current_date, ax", 1},
+		{"SELECT ax FROM a ORDER BY random()", 1},
+		{"SELECT ax, ay FROM a WHERE ax = 1 GROUP BY GROUPING SETS (ax, ay) ORDER BY ax, ay", 2},
+	} {
+		keys := 0
+		forEachPlanNode(planSQL(t, cat, c.sql), func(n Node) bool {
+			if s, ok := n.(*Sort); ok {
+				keys = len(s.Keys)
+			}
+			return keys == 0
+		})
+		if keys != c.keys {
+			t.Errorf("%s: %d sort keys, want %d", c.sql, keys, c.keys)
+		}
 	}
 }
 

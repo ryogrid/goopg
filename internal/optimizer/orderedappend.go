@@ -12,10 +12,10 @@ import (
 // APPEND_CPU_COST_MULTIPLIER per tuple for the Merge Append's own overhead.
 // PG treats a single stream as two ("N = (n_streams < 2) ? 2.0 : n_streams").
 func mergeAppendCost(cp costParams, streams int, rows, inputStartup, inputTotal float64) Cost {
-	n := float64(streams)
-	if n < 2 {
-		n = 2
+	if streams == 1 { // create_merge_append_path: nothing to merge
+		return Cost{Startup: inputStartup, Total: inputTotal}
 	}
+	n := max(float64(streams), 2)
 	logN := math.Log2(n)
 	comparison := 2.0 * cp.cpuOperatorCost
 	startup := comparison * n * logN

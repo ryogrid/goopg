@@ -657,6 +657,8 @@ type CastExpr struct {
 	// is dumped omitempty so the other casts' goldens are unchanged.
 	// M0149-0001h1a85, M0149-0001h1a85a.
 	typedLiteral bool `dump:"omitempty"`
+	// Assignment is set by PL/pgSQL for a value that is assigned to a variable.
+	Assignment bool `dump:"omitempty"`
 	typePos      int
 }
 

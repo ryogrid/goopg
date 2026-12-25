@@ -292,6 +292,11 @@ func (m *lateralJoinStream) stepInner() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.outerMatched = true
+	if m.o.plan.NoMatch {
+		m.closeRight()
+		m.phase = latPhaseOuter
+		return nil, false, nil
+	}
 	if m.emitOuter {
 		// Emit-once: a qualifying inner tuple ends this outer row's scan
 		// either way — SEMI emits the outer row, ANTI drops it. The

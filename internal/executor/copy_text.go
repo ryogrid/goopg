@@ -79,24 +79,6 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 }
 
-// decodeCopyTextRowDefaults is DecodeCopyTextRowDelim with COPY FROM's
-// DEFAULT marker def; it also reports which fields matched it.
-func decodeCopyTextRowDefaults(line []byte, cols []catalog.Column, delim byte, nullStr, def string, timeZone string, dateOrder ...string) (Row, []bool, error) {
-	if len(cols) == 0 {
-		row, err := decodeZeroColumnCopyRow(trimCopyLineCR(line))
-		return row, nil, err
-	}
-	fields, err := splitCopyTextFieldsDefault(line, delim, nullStr, &def)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := checkCopyFieldCount(fields, cols); err != nil {
-		return nil, nil, err
-	}
-	row, err := datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
-	return row, copyDefaultMask(fields), err
-}
-
 // copyDefaultMask reports which fields matched the DEFAULT marker; nil when
 // none did.
 func copyDefaultMask(fields []copyField) []bool {

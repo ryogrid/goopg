@@ -491,6 +491,14 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.outerMatched = true
+	if m.o.plan.NoMatch {
+		if m.fillInner {
+			m.markInner(j)
+		} else {
+			m.phase = nlPhaseOuter
+		}
+		return nil, false, nil
+	}
 	if !m.semiAnti {
 		// C38: the pair is used beyond the predicate.
 		if err := m.finishOuterRow(); err != nil {

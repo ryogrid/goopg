@@ -4487,8 +4487,7 @@ func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 // generic heap-scan replacement for the retired replayTSDictDDLRecords
 // scanner (RecordKinds 104/105/114/115/116). All six pg_ts_dict columns map
 // 1:1 onto UserTSDict (dicttemplate is already an OID, dictinitoption the
-// serialized text), so the reload is fully physical; only dictnamespace
-// reverses to a schema name for CreateTSDictDuringRecovery. Seeds the TID
+// serialized text), so the reload is fully physical. Seeds the TID
 // cache so a post-restart ALTER updates the row in place.
 func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
 	cols := executor.PGTSDictColumnsPG18()
@@ -4524,12 +4523,8 @@ func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	}
 	for _, raw := range rows {
 		dr := raw.(dictRow)
-		schema := cat.SchemaNameForOID(dr.ud.NamespaceOID)
-		if schema == "" {
-			schema = "public"
-		}
 		dr.ud.DBOid = catalog.NamespaceDBOid(heapDBOid)
-		cat.CreateTSDictDuringRecovery(&dr.ud, schema)
+		cat.LoadTSDict(&dr.ud)
 		cat.SetTSDictHeapTID(dr.ud.OID, catalog.SchemaHeapTID{Block: uint32(dr.tid.Block), Offset: dr.tid.Offset})
 	}
 	return nil
@@ -4541,7 +4536,7 @@ func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // the mapping rows from pg_ts_config_map (grouped by mapcfg → the config OID,
 // token type reversed via TSTokenTypeAlias, dictionaries in mapseqno order),
 // assembles each UserTSConfig with its inline Mappings, and registers it via
-// CreateTSConfigDuringRecovery. Runs after the pg_ts_dict reload so a
+// LoadTSConfig. Runs after the pg_ts_dict reload so a
 // mapping's mapdict OID is a dictionary the registry already knows (though
 // mapdict stays an OID in the mapping regardless). Seeds the base-row TID
 // cache for post-restart ALTER RENAME / SET SCHEMA.
@@ -4610,11 +4605,7 @@ func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	}
 	for _, raw := range rows {
 		cr := raw.(cfgRow)
-		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID)
-		if schema == "" {
-			schema = "public"
-		}
-		cat.CreateTSConfigDuringRecovery(&cr.uc, schema)
+		cat.LoadTSConfig(&cr.uc)
 		cat.SetTSConfigHeapTID(cr.uc.OID, catalog.SchemaHeapTID{Block: uint32(cr.tid.Block), Offset: cr.tid.Offset})
 	}
 	return nil

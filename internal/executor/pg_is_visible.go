@@ -49,6 +49,19 @@ func pgObjectIsVisible(fn string, arg Datum, ctx *Context) (result Datum, handle
 		return functionIsVisible(oid, ctx), true
 	case "pg_statistics_obj_is_visible":
 		return statisticsObjIsVisible(oid, ctx), true
+	case "pg_ts_config_is_visible", "pg_ts_dict_is_visible":
+		kind := "regconfig"
+		if fn == "pg_ts_dict_is_visible" {
+			kind = "regdictionary"
+		}
+		visible, exists := textSearchVisible(ctx, kind, oid)
+		return trueIfExists(visible, exists), true
+	case "pg_ts_parser_is_visible":
+		_, ok := catalog.TSParserByOID(oid)
+		return trueIfExists(true, ok), true
+	case "pg_ts_template_is_visible":
+		_, ok := catalog.TSTemplateByOID(oid)
+		return trueIfExists(true, ok), true
 	case "pg_operator_is_visible":
 		// Only a temporary operator is known to be hidden.
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
@@ -58,6 +71,13 @@ func pgObjectIsVisible(fn string, arg Datum, ctx *Context) (result Datum, handle
 		}
 	}
 	return NullDatum, false
+}
+
+func trueIfExists(visible, exists bool) Datum {
+	if !exists {
+		return NullDatum
+	}
+	return NewBoolDatum(visible)
 }
 
 func visibleOIDArg(d Datum) (uint32, bool) {
@@ -331,26 +351,6 @@ func regtypeQuotedBuiltin(name string) (uint32, bool) {
 		return 0, false
 	}
 	return catalog.BuiltinTypeOIDByFormatName(n)
-}
-
-// regArgText renders a reg*-typed argument of an "any"-taking text function
-// (concat, concat_ws, format) through its output function, as PG does
-// (concat_internal / text_format call the argument type's typoutput):
-// 'pt'::regclass contributes "pt", not its OID. Other values pass through.
-// M0149-0001h1a33.
-func regArgText(e optimizer.Expr, d Datum, ctx *Context) Datum {
-	if d.Kind != KindInt {
-		return d
-	}
-	t, ok := optimizer.ExprResultType(e)
-	if !ok || t.IsArray || !isRegIdentifierTypeName(t.Name) {
-		return d
-	}
-	out, err := evalCastTyped(d, "text", t.Name, 0, ctx)
-	if err != nil || out.Kind != KindString {
-		return d
-	}
-	return out
 }
 
 // isRegTypedExpr reports a statically reg*-typed scalar expression.

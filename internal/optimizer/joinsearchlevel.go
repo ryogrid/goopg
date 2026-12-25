@@ -84,6 +84,9 @@ type joinRelBuilder interface {
 // M0128-P1.2: LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1095-1102).
 func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
+	if s.lateralBetween(rel1.Relids, rel2.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -147,6 +150,9 @@ func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
 // LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1195-1202).
 func (s *searchCtx) hasJoinRestriction(rel *RelOptInfo) bool {
+	if s.hasLateralPartner(rel.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -605,15 +611,10 @@ func (s *searchCtx) joinSearchOneLevel(lev int) error {
 				return err
 			}
 		}
-		// PG errors only when `join_info_list == NIL && !hasLateralRTEs`
-		// (:252-255), because with special joins an empty level can be legal
-		// and recoverable one level up. In v1 special joins never enter the
-		// search (03 §4.4), so PG's guard condition is unconditionally true
-		// here and a still-empty level is a planner bug. It is returned as an
-		// error rather than raised: 03 §4.2 requires the caller to fall back
-		// to the syntactic shape for the whole search problem, never to fail
-		// the statement.
-		if len(s.levelRels(lev)) == 0 {
+		// With special joins an empty level can be legal (joinrels.c:252): the
+		// next levels still have the pairs of larger relations. An error makes the
+		// caller take the order of the statement.
+		if len(s.levelRels(lev)) == 0 && len(s.joinInfoList) == 0 {
 			return fmt.Errorf("join search: failed to build any %d-way joins", lev)
 		}
 	}
@@ -702,7 +703,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	// An error here means the pair is illegal; the search continues with
 	// other pairs (03 §4.2).
 	sjinfo, reversed, err := s.joinIsLegal(rel1, rel2)
-	if err != nil {
+	if err != nil || s.needsLateral(rel1.Relids|rel2.Relids) {
 		s.trace.decline(s.tracePhase, rel1.Relids, rel2.Relids, "illegal")
 		return nil, nil
 	}
@@ -739,6 +740,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 		}
 		joinrel = newRelOptInfo(joinrelids, rows, width)
 		joinrel.usefulKeys = s.pathkeyUsefulnessFor(joinrelids)
+		joinrel.nullsInner = s.nullsInner
 		// M0146-0185: canonical pathkeys, only where no special join can
 		// null-extend a class member (the same gate as ecReduce).
 		if s.clauses != nil && s.clauses.ecReduce && joinrel.usefulKeys != nil {

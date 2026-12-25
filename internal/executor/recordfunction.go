@@ -270,6 +270,7 @@ func (f *plpgsqlFrame) elementTypes(elems []parser.Expr) []catalog.Column {
 		if err != nil {
 			return nil
 		}
+		cols[i].Name = fmt.Sprintf("f%d", i+1)
 		if cols[i].Type = optimizer.ExprType(le); cols[i].Type.Name == "" {
 			return nil
 		}

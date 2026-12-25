@@ -161,7 +161,11 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 		lOID, lresolved := exactTypeOID(lt)
 		rOID, rresolved := exactTypeOID(rt)
 		if lresolved && rresolved {
-			if entry, ok := catalog.LookupOperatorForNode(x.Op.String(), lOID, rOID); ok {
+			entry, ok := catalog.LookupOperatorForNode(x.Op.String(), lOID, rOID)
+			if !ok {
+				entry, ok = catalog.LookupOperatorForNode(x.Op.String(), textForVarchar(lOID), textForVarchar(rOID))
+			}
+			if ok {
 				if name := catalog.OIDToTypeName(entry.ResultType); name != "" {
 					return catalog.Type{Name: name}, true
 				}
@@ -179,6 +183,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 // node already (FuncCall.ReturnType), which takes precedence — it is not in the
 // built-in seed.
 func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if strings.EqualFold(x.Name, "pg_typeof") {
+		return catalog.Type{Name: "regtype"}, true
+	}
 	if x.ReturnType != "" {
 		return catalog.Type{Name: x.ReturnType}, true
 	}
@@ -267,7 +274,12 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	}
 	funcid, ok := catalog.LookupProcForNode(strings.ToLower(x.Name), argOIDs)
 	if !ok {
-		return catalog.Type{}, false
+		for i := range argOIDs {
+			argOIDs[i] = textForVarchar(argOIDs[i])
+		}
+		if funcid, ok = catalog.LookupProcForNode(strings.ToLower(x.Name), argOIDs); !ok {
+			return catalog.Type{}, false
+		}
 	}
 	retOID, ok := catalog.ProcResultType(funcid)
 	if !ok {
@@ -278,6 +290,15 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		return catalog.Type{}, false
 	}
 	return catalog.Type{Name: name}, true
+}
+
+// textForVarchar is the type that a function or operator without a variant for
+// varchar or char takes it as.
+func textForVarchar(oid uint32) uint32 {
+	if oid == catalog.OIDVarChar || oid == catalog.OIDBpChar {
+		return catalog.OIDText
+	}
+	return oid
 }
 
 // exactTypeOID maps a type name to its OID, accepting only an EXACT

@@ -167,6 +167,9 @@ func (f *folder) fold(e Expr) Expr {
 		// int4/int8 dispatch) that a clone must preserve. M0134-0070.
 		folded := x.withArgs(foldedArgs)
 		if folded.Op != nil {
+			if v := f.simplify(folded); v != nil {
+				return v
+			}
 			return f.inlineOrKeep(folded)
 		}
 		if out := simplifyConditionalCall(folded); out != nil {
@@ -287,6 +290,15 @@ func foldQualConstants(e Expr, cat catalog.Catalog) (Expr, error) {
 	return reduceQualConstArms(out), nil
 }
 
+// FoldConstantsIn is eval_const_expressions with the functions of cat.
+func FoldConstantsIn(cat catalog.Catalog, e Expr) (Expr, error) { return foldValue(e, cat) }
+
+// IsConst tells whether e is a constant for the planner.
+func IsConst(e Expr) bool {
+	_, ok := isConstForm(e)
+	return ok
+}
+
 // foldValue is foldQualConstants for an expression that is no condition.
 func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 	defer func() {
@@ -378,6 +390,9 @@ func (f *folder) foldPlan(node Node) {
 		}
 		f.foldPlan(n.Child)
 	case *Project:
+		for i := range n.orderBy {
+			n.orderBy[i].Expr = f.fold(n.orderBy[i].Expr)
+		}
 		for i, t := range n.Targets {
 			n.Targets[i] = f.fold(t)
 		}
@@ -400,6 +415,9 @@ func (f *folder) foldPlan(node Node) {
 		// it will be folded when foldPlanConstantsInner visits that Filter node.
 		for i, g := range n.GroupExprs {
 			n.GroupExprs[i] = f.fold(g)
+		}
+		for i := range n.Written {
+			n.Written[i].Expr = f.fold(n.Written[i].Expr)
 		}
 		for i, a := range n.Aggs {
 			if a.Arg != nil {

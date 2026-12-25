@@ -1,0 +1,405 @@
+\set SHOW_CONTEXT always
+\set VERBOSITY verbose
+create table a(i int, j text);
+CREATE TABLE
+create function t1() returns trigger language plpgsql as $$begin end$$;
+CREATE FUNCTION
+create trigger t before insert on a for each row execute function t1(); insert into a values (1,'1'); drop trigger t on a;
+CREATE TRIGGER
+ERROR:  2F005: control reached end of trigger procedure without RETURN
+CONTEXT:  PL/pgSQL function t1()
+DROP TRIGGER
+create function t2() returns trigger language plpgsql as $$ declare r a; begin r := row(5, 'mod'); return r; end$$;
+CREATE FUNCTION
+create trigger t before insert on a for each row execute function t2(); insert into a values (1,'1') returning *; drop trigger t on a;
+CREATE TRIGGER
+ i |  j  
+---+-----
+ 5 | mod
+(1 row)
+
+INSERT 0 1
+DROP TRIGGER
+create function t3() returns trigger language plpgsql as $$ begin return 5; end$$;
+CREATE FUNCTION
+create trigger t before insert on a for each row execute function t3(); insert into a values (1,'1') returning *; drop trigger t on a;
+CREATE TRIGGER
+ERROR:  42804: cannot return non-composite value from function returning composite type
+CONTEXT:  PL/pgSQL function t3() line 1 at RETURN
+DROP TRIGGER
+do $$ declare x int; begin execute 'select $1 + nosuch, $2' into x using 12345, 'abc'; end $$;
+ERROR:  42703: column "nosuch" does not exist
+LINE 1: select $1 + nosuch, $2
+                    ^
+QUERY:  select $1 + nosuch, $2
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare x int; begin execute 'select $1 / 0' into x using 12345; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  SQL statement "select $1 / 0"
+PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare x int; begin execute 'begin'; end $$;
+ERROR:  0A000: EXECUTE of transaction commands is not implemented
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare x int; begin execute null; end $$;
+ERROR:  22004: query string argument of EXECUTE is null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare x int; begin execute ''; x := 'a' || 1; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "a1"
+CONTEXT:  PL/pgSQL assignment "x := 'a' || 1"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; r record; begin r := row(1,2); x := r.nosuch; end $$;
+ERROR:  42703: record "r" has no field "nosuch"
+CONTEXT:  PL/pgSQL assignment "x := r.nosuch"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; r record; begin x := r.nosuch; end $$;
+ERROR:  55000: record "r" is not assigned yet
+DETAIL:  The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT:  PL/pgSQL assignment "x := r.nosuch"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; r a; begin r.i := 'x'; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "x"
+LINE 1: r.i := 'x'
+               ^
+QUERY:  r.i := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; r a; begin r.i := 'x'::text; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL assignment "r.i := 'x'::text"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; r a; begin r.nosuch := 1; end $$;
+ERROR:  42703: record "r" has no field "nosuch"
+CONTEXT:  PL/pgSQL assignment "r.nosuch := 1"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; t text := 'x'; begin x := t; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; t text := 'x'; begin x := t::int; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int[]; begin x[1] := 'q'; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "q"
+LINE 1: x[1] := 'q'
+                ^
+QUERY:  x[1] := 'q'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int[]; begin x['q'] := 1; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "q"
+LINE 1: x['q'] := 1
+          ^
+QUERY:  x['q'] := 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int not null := null; begin end $$;
+ERROR:  22004: null value cannot be assigned to variable "x" declared NOT NULL
+CONTEXT:  PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+do $$ declare x int not null := 1; begin x := null; end $$;
+ERROR:  22004: null value cannot be assigned to variable "x" declared NOT NULL
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x numeric(3,1); begin x := 12345; end $$;
+ERROR:  22003: numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+CONTEXT:  PL/pgSQL assignment "x := 12345"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x numeric(3,1) := 12345; begin  end $$;
+ERROR:  22003: numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+do $$ begin raise exception 'x %', 1/0; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ begin raise exception 'x' using hint = 1/0; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ begin raise exception 'x' using errcode = 'nosuch'; end $$;
+ERROR:  42704: unrecognized exception condition "nosuch"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ begin if 'x' then end if; end $$;
+ERROR:  22P02: invalid input syntax for type boolean: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ begin if 5 then end if; end $$;
+ERROR:  22P02: invalid input syntax for type boolean: "5"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ begin if null::text then end if; end $$;
+DO
+do $$ declare t text = 'q'; begin if t then end if; end $$;
+ERROR:  22P02: invalid input syntax for type boolean: "q"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ begin commit; perform 1/0; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  SQL statement "SELECT 1/0"
+PL/pgSQL function inline_code_block line 1 at PERFORM
+begin; do $$ begin commit; end $$; rollback;
+BEGIN
+ERROR:  2D000: invalid transaction termination
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at COMMIT
+ROLLBACK
+do $$ begin perform nosuch(); end $$;
+ERROR:  42883: function nosuch() does not exist
+LINE 1: SELECT nosuch()
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  SELECT nosuch()
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at PERFORM
+do $$ begin perform length(5); end $$;
+ERROR:  42883: function length(integer) does not exist
+LINE 1: SELECT length(5)
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  SELECT length(5)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at PERFORM
+do $$ declare x int; begin x := nosuch(5); end $$;
+ERROR:  42883: function nosuch(integer) does not exist
+LINE 1: x := nosuch(5)
+             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  x := nosuch(5)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := length(5); end $$;
+ERROR:  42883: function length(integer) does not exist
+LINE 1: x := length(5)
+             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  x := length(5)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := 1 + nosuch.x; end $$;
+ERROR:  42P01: missing FROM-clause entry for table "nosuch"
+LINE 1: x := 1 + nosuch.x
+                 ^
+QUERY:  x := 1 + nosuch.x
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := (select i from a where nosuch = 1); end $$;
+ERROR:  42703: column "nosuch" does not exist
+LINE 1: x := (select i from a where nosuch = 1)
+                                    ^
+QUERY:  x := (select i from a where nosuch = 1)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := exists (select i / 0 from a) and nosuch; end $$;
+ERROR:  42703: column "nosuch" does not exist
+LINE 1: x := exists (select i / 0 from a) and nosuch
+                                              ^
+QUERY:  x := exists (select i / 0 from a) and nosuch
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := (select 1 from generate_series(1, 2)); end $$;
+ERROR:  21000: more than one row returned by a subquery used as an expression
+CONTEXT:  PL/pgSQL assignment "x := (select 1 from generate_series(1, 2))"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := 1 from generate_series(1, 2); end $$;
+ERROR:  21000: query returned more than one row
+CONTEXT:  query: x := 1 from generate_series(1, 2)
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := 1, 2; end $$;
+ERROR:  42601: assignment source returned 2 columns
+CONTEXT:  PL/pgSQL assignment "x := 1, 2"
+PL/pgSQL function inline_code_block line 1 at assignment
+create table n (x int not null); do $$ begin insert into n values (null); end $$;
+CREATE TABLE
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL statement "insert into n values (null)"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+do $$ begin insert into n values (1, 2); end $$;
+ERROR:  42601: INSERT has more expressions than target columns
+LINE 1: insert into n values (1, 2)
+                                 ^
+QUERY:  insert into n values (1, 2)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin insert into nosuch values (1, 2); end $$;
+ERROR:  42P01: relation "nosuch" does not exist
+LINE 1: insert into nosuch values (1, 2)
+                    ^
+QUERY:  insert into nosuch values (1, 2)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin create table n (); end $$;
+ERROR:  42P07: relation "n" already exists
+CONTEXT:  SQL statement "create table n ()"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin create table if not exists n (); end $$;
+NOTICE:  42P07: relation "n" already exists, skipping
+CONTEXT:  SQL statement "create table if not exists n ()"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+DO
+do $$ begin drop table nosuch; end $$;
+ERROR:  42P01: table "nosuch" does not exist
+CONTEXT:  SQL statement "drop table nosuch"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin drop table if exists nosuch; end $$;
+NOTICE:  00000: table "nosuch" does not exist, skipping
+CONTEXT:  SQL statement "drop table if exists nosuch"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+DO
+create function f(int) returns int language sql as $$ select $1 / 0 $$; select f(1); 
+CREATE FUNCTION
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f" during inlining
+create function f2(int) returns int language sql volatile as $$ select 1; select $1 / 0 $$; select f2(1); select * from f2(1);
+CREATE FUNCTION
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f2" statement 2
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f2" statement 2
+create function f3(int) returns int language plpgsql as $$ begin return f($1); end $$;
+CREATE FUNCTION
+create function f4(int) returns int language plpgsql as $$ begin return f2($1); end $$; select f4(1);
+CREATE FUNCTION
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f2" statement 2
+PL/pgSQL function f4(integer) line 1 at RETURN
+create function f5(x int) returns int language sql as $$ insert into n values (null) returning 1 $$; select f5(1);
+CREATE FUNCTION
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL function "f5" statement 1
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+create function f6(x int) returns setof int language sql as $$ insert into n values (null); select 1/x from a $$; select f6(1);
+CREATE FUNCTION
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL function "f6" statement 1
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+create procedure p(x int) language sql as $$ insert into n values (null); select 1/x from a $$; call p(1);
+CREATE PROCEDURE
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL function "p" statement 1
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+create procedure p1(x int) language plpgsql as $$ begin call p(1); end $$; call p1(1);
+CREATE PROCEDURE
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL function "p" statement 1
+SQL statement "call p(1)"
+PL/pgSQL function p1(integer) line 1 at CALL
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+create function v() returns void language sql as $$ insert into n values (null) $$; select v();
+CREATE FUNCTION
+ERROR:  23502: null value in column "x" of relation "n" violates not-null constraint
+DETAIL:  Failing row contains (null).
+CONTEXT:  SQL function "v" statement 1
+SCHEMA NAME:  public
+TABLE NAME:  n
+COLUMN NAME:  x
+create function r1(out a int, out b int) language plpgsql as $$ begin a := 1; b := a / 0; end $$; select * from r1();
+CREATE FUNCTION
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL function r1() line 1 at assignment
+create function r2() returns setof record language plpgsql as $$ begin return query select 1, 'x'::text; end $$; select * from r2() as (a int, b int);
+CREATE FUNCTION
+ERROR:  42804: structure of query does not match function result type
+DETAIL:  Returned type text does not match expected type integer in column "b" (position 2).
+CONTEXT:  SQL statement "select 1, 'x'::text"
+PL/pgSQL function r2() line 1 at RETURN QUERY
+create function r3() returns table (a int, b int) language plpgsql as $$ begin return query select 1, 'x'::text; end $$; select * from r3() ;
+CREATE FUNCTION
+ERROR:  42804: structure of query does not match function result type
+DETAIL:  Returned type text does not match expected type integer in column "b" (position 2).
+CONTEXT:  SQL statement "select 1, 'x'::text"
+PL/pgSQL function r3() line 1 at RETURN QUERY
+create function r4() returns table (a int, b int) language plpgsql as $$ begin return query select 1; end $$; select * from r4() ;
+CREATE FUNCTION
+ERROR:  42804: structure of query does not match function result type
+DETAIL:  Number of returned columns (1) does not match expected column count (2).
+CONTEXT:  SQL statement "select 1"
+PL/pgSQL function r4() line 1 at RETURN QUERY
+create function r5() returns table (a int, b int) language plpgsql as $$ begin return query execute 'insert into n values (1)'; end $$; select * from r5() ;
+CREATE FUNCTION
+ERROR:  42601: INSERT query does not return tuples
+CONTEXT:  SQL statement "insert into n values (1)"
+PL/pgSQL function r5() line 1 at RETURN QUERY
+create function r6() returns record language plpgsql as $$ begin return row(1,2); end $$; select * from r6() as (a int, b int, c int);
+CREATE FUNCTION
+ERROR:  42804: returned record type does not match expected record type
+DETAIL:  Number of returned columns (2) does not match expected column count (3).
+CONTEXT:  PL/pgSQL function r6() while casting return value to function's return type
+create function r7() returns setof int language plpgsql as $$ begin return next 'x'; end $$; select * from r7();
+CREATE FUNCTION
+ERROR:  22P02: invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function r7() line 1 at RETURN NEXT
+create function r8() returns int language plpgsql as $$ declare x text = 'q'; begin return x; end $$; select r8();
+CREATE FUNCTION
+ERROR:  22P02: invalid input syntax for type integer: "q"
+CONTEXT:  PL/pgSQL function r8() while casting return value to function's return type
+create function r9() returns varchar(2) language plpgsql as $$ begin return 'abcd'; end $$; select r9();
+CREATE FUNCTION
+  r9  
+------
+ abcd
+(1 row)
+
+create schema s; create function s.g(x a, a, b s.a default null) returns int language plpgsql as $$ begin return 1/0; end $$; create function s.g(x a, y a[]) returns int language plpgsql as $$ begin return 1/0; end $$; select s.g(null, null::a[]);
+CREATE SCHEMA
+ERROR:  42704: type s.a does not exist
+LINE 1: create function s.g(x a, a, b s.a default null) returns int ...
+                                      ^
+CREATE FUNCTION
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function s.g(a,a[]) line 1 at RETURN
+do $$ begin begin raise exception 'inner'; exception when others then raise exception 'outer %', sqlerrm; end; end $$;
+ERROR:  P0001: outer inner
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare a text; begin begin perform f4(1); exception when others then get stacked diagnostics a = pg_exception_context; raise notice '%', a; end; raise notice 'after'; end $$;
+NOTICE:  00000: SQL function "f2" statement 2
+PL/pgSQL function f4(integer) line 1 at RETURN
+SQL statement "SELECT f4(1)"
+PL/pgSQL function inline_code_block line 1 at PERFORM
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE:  00000: after
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+DO
+create function chk(int) returns bool language plpgsql as $$ begin raise notice 'c'; return 1/$1 = 1; end $$; create table ck (a int check (chk(a))); insert into ck values (0); do $$ begin insert into ck values (0); end $$;
+CREATE FUNCTION
+CREATE TABLE
+NOTICE:  00000: c
+CONTEXT:  PL/pgSQL function chk(integer) line 1 at RAISE
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL function chk(integer) line 1 at RETURN
+NOTICE:  00000: c
+CONTEXT:  PL/pgSQL function chk(integer) line 1 at RAISE
+SQL statement "insert into ck values (0)"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL function chk(integer) line 1 at RETURN
+SQL statement "insert into ck values (0)"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+create view vw as select f4(i) from (values (1)) x(i); select * from vw; copy (select f4(1)) to stdout;
+CREATE VIEW
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f2" statement 2
+PL/pgSQL function f4(integer) line 1 at RETURN
+ERROR:  22012: division by zero
+CONTEXT:  SQL function "f2" statement 2
+PL/pgSQL function f4(integer) line 1 at RETURN
+do $$ begin for i in 1 .. null loop end loop; end $$;
+ERROR:  22004: upper bound of FOR loop cannot be null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR with integer loop variable
+do $$ begin for i in 1 .. 'q' loop end loop; end $$;
+ERROR:  22P02: invalid input syntax for type integer: "q"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR with integer loop variable
+do $$ begin for i in 1 .. 2 by 0 loop end loop; end $$;
+ERROR:  22023: BY value of FOR loop must be greater than zero
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR with integer loop variable
+do $$ declare r record; begin for r in select nosuch loop end loop; end $$;
+ERROR:  42703: column "nosuch" does not exist
+LINE 1: select nosuch
+               ^
+QUERY:  select nosuch
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+do $$ declare r record; begin for r in execute 'select 1/$1' using 0 loop end loop; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  SQL statement "select 1/$1"
+PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+do $$ declare r record; begin for r in select 1/i from generate_series(0, 1) i loop end loop; end $$;
+ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows

@@ -51,14 +51,14 @@ func TestAlterTSConfigAlterMapping(t *testing.T) {
 	}
 
 	got := mappingDictOIDs(im, "ts_alter_cfg", "asciiword")
-	want := []uint32{userDictOID, catalog.BuiltinTSDictOID["simple"]}
+	want := []uint32{userDictOID, simpleTSDictOID}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("asciiword mapping DictOIDs = %v, want %v (wholesale override)", got, want)
 	}
 	// The untouched "word" mapping must keep its original single-entry list.
 	got = mappingDictOIDs(im, "ts_alter_cfg", "word")
-	if len(got) != 1 || got[0] != catalog.BuiltinTSDictOID["simple"] {
-		t.Errorf("word mapping DictOIDs = %v, want [%d] (untouched)", got, catalog.BuiltinTSDictOID["simple"])
+	if len(got) != 1 || got[0] != simpleTSDictOID {
+		t.Errorf("word mapping DictOIDs = %v, want [%d] (untouched)", got, simpleTSDictOID)
 	}
 
 	// A token type with no prior mapping is simply created (same effect as
@@ -67,8 +67,8 @@ func TestAlterTSConfigAlterMapping(t *testing.T) {
 		t.Fatalf("ALTER MAPPING FOR (new token type): %v", err)
 	}
 	got = mappingDictOIDs(im, "ts_alter_cfg", "numword")
-	if len(got) != 1 || got[0] != catalog.BuiltinTSDictOID["simple"] {
-		t.Errorf("numword mapping DictOIDs = %v, want [%d] (newly created)", got, catalog.BuiltinTSDictOID["simple"])
+	if len(got) != 1 || got[0] != simpleTSDictOID {
+		t.Errorf("numword mapping DictOIDs = %v, want [%d] (newly created)", got, simpleTSDictOID)
 	}
 
 	// Unknown configuration raises 42704.

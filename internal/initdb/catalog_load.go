@@ -311,13 +311,6 @@ func (l *catalogLoader) loadRelations() error {
 		return fmt.Errorf("goopg: pg_db_role_setting reload: %w", err)
 	}
 
-	// M0112: restore per-column planner statistics from pg_statistic.
-	// Non-fatal: if absent or malformed, the planner uses defaults until
-	// the next ANALYZE run.
-	if err := loadStatisticsFromHeap(mgr, cat, clog); err != nil {
-		slog.Warn("loadStatisticsFromHeap failed", "err", err)
-	}
-
 	// M0113 / B5 Slice A: recover user indexes from the pg_index heap (2610) +
 	// pg_class (relkind='i'), the PG18-canonical path — reconstructs the full
 	// in-memory index (indkey/unique/primary/indrelid/opclass/collation/
@@ -329,6 +322,14 @@ func (l *catalogLoader) loadRelations() error {
 	// already registered.
 	if err := loadUserIndexesFromHeap(mgr, cat, clog); err != nil {
 		slog.Warn("loadUserIndexesFromHeap failed", "err", err)
+	}
+
+	// M0112: restore per-column planner statistics from pg_statistic.
+	// Non-fatal: if absent or malformed, the planner uses defaults until
+	// the next ANALYZE run. After the indexes, whose expressions have
+	// statistics too.
+	if err := loadStatisticsFromHeap(mgr, cat, clog); err != nil {
+		slog.Warn("loadStatisticsFromHeap failed", "err", err)
 	}
 
 	// Sequence / SERIAL restart persistence: re-register sequences from

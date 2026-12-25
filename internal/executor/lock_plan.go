@@ -272,23 +272,40 @@ func generic(ctx *Context) bool {
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx)
-	// The other settings of the session do not get here yet.
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
-			ps.EnablePartitionwiseJoin = v == "on"
-		}
-		if v, ok := ctx.GetSetting("enable_partitionwise_aggregate"); ok {
-			ps.EnablePartitionwiseAggregate = v == "on"
-		}
+	ps := optimizer.DefaultPlannerSettings()
+	if ctx.PlannerSettings != nil {
+		ps = ctx.PlannerSettings()
+		cat = withScanToggles(ctx, cat, ps)
 	}
-	node, err := optimizer.PlanWithSettings(stmt, cat, ps)
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.NestedPlannerSettings(cat, ps).WithContext(ctx.Ctx))
 	if err != nil {
 		if canceled := checkInterrupts(ctx); canceled != nil {
 			return nil, canceled
 		}
 	}
 	return node, err
+}
+
+// withScanToggles gives cat the scan settings of now: a function can have changed them
+// since the statement of the client started.
+func withScanToggles(ctx *Context, cat catalog.Catalog, ps optimizer.PlannerSettings) catalog.Catalog {
+	sp, ok := cat.(*catalog.SearchPathCatalog)
+	if !ok {
+		return cat
+	}
+	indexOnly := true
+	if ctx.GetSetting != nil {
+		v, _ := ctx.GetSetting("enable_indexonlyscan")
+		indexOnly = v != "off"
+	}
+	if sp.DisableSeqScan == !ps.EnableSeqScan && sp.DisableIndexScan == !ps.EnableIndexScan &&
+		sp.DisableBitmapScan == !ps.EnableBitmapScan && sp.DisableIndexOnlyScan == !indexOnly {
+		return cat
+	}
+	cp := *sp
+	cp.DisableSeqScan, cp.DisableIndexScan = !ps.EnableSeqScan, !ps.EnableIndexScan
+	cp.DisableBitmapScan, cp.DisableIndexOnlyScan = !ps.EnableBitmapScan, !indexOnly
+	return &cp
 }
 
 // planLocked makes a plan and locks its relations.

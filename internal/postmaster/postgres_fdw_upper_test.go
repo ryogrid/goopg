@@ -20,7 +20,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3`,
 		`\plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,
 		`SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,
-		`SELECT max(n) FROM bad`,
 		`EXECUTE p(1, 2)`,
 	},
 	"the columns that only ORDER BY needs are fetched differently": {
@@ -29,7 +28,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 	},
 	"the scans start or end in another order": {
 		`SELECT count(x), count(y.*) FROM t1 x LEFT JOIN t2 y ON x.id = y.a`,
-		`SELECT l.a, s.id FROM loc l, LATERAL (SELECT id FROM t1 WHERE t1.a = l.a ORDER BY id LIMIT 1) s ORDER BY l.a`,
 		`SELECT count(*) FROM t1 x JOIN o1 y ON x.id = y.id`,
 	},
 })

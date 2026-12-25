@@ -45,7 +45,7 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	// is a GROUP BY expression, and descending into it would add
 	// `i_item_desc` (determined by the item primary key) for nothing.
 	isGroupKey := func(e parser.Expr) bool {
-		_, ok := agg.groupByBound[boundGroupKey(e, agg.input)]
+		_, ok := agg.groupSlot(e)
 		return ok
 	}
 	for _, t := range s.Targets {
@@ -143,4 +143,17 @@ func walkParserColumnRefs(v reflect.Value, visit func(*parser.ColumnRef), stop f
 			walkParserColumnRefs(v.Index(i), visit, stop, depth+1)
 		}
 	}
+}
+
+func hasParserSublink(e parser.Expr) (found bool) {
+	walkParserColumnRefs(reflect.ValueOf(e), func(*parser.ColumnRef) {}, func(e parser.Expr) bool {
+		switch x := e.(type) {
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			found = true
+		case *parser.InExpr:
+			found = found || x.Subquery != nil
+		}
+		return found
+	}, 0)
+	return found
 }

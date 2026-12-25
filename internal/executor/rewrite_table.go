@@ -613,6 +613,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	if err := removeColumnStatistics(ctx, tbl.OID, int16(col+1)); err != nil {
 		return err
 	}
+	if err := forgetIndexStatistics(ctx, tbl, col); err != nil {
+		return err
+	}
 	if err := o.rebuildAfterRewrite(tbl, rows); err != nil {
 		return err
 	}
