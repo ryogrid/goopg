@@ -248,9 +248,21 @@ func tableScope(construct, name string, cols []catalog.Column) exprScope {
 	return exprScope{construct: construct, tables: []*catalog.Table{{OID: 1, Name: name, Columns: cols}}, aliases: []string{""}}
 }
 
+// setsRefused has the name of what an expression is for (ParseExprKindName).
+var setsRefused = map[string]string{
+	"this constraint":         "check constraints",
+	"a default expression":    "DEFAULT expressions",
+	"a generation expression": "column generation expressions",
+	"this trigger":            "trigger WHEN conditions",
+	"this policy":             "policy expressions",
+	"a partition key":         "partition key expressions",
+	"an index expression":     "index expressions",
+	"an index predicate":      "index predicates",
+}
+
 // bindExprOperators qualifies the user-defined operators of an expression, and
 // returns them.
-func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Expr, map[int]uint32, error) {
+func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope, what string) (parser.Expr, map[int]uint32, error) {
 	if err := checkCastTypes(ctx, e); err != nil {
 		return nil, nil, err
 	}
@@ -275,6 +287,9 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 			return e, nil, nil // of the value, or goopg cannot plan it
 		}
 		return nil, nil, err
+	}
+	if set := optimizer.SetCall(resolved, cat); set != nil && setsRefused[what] != "" {
+		return nil, nil, &ExecError{Code: "0A000", Pos: set.Pos(), Message: "set-returning functions are not allowed in " + setsRefused[what]}
 	}
 	if len(found) == 0 {
 		return e, nil, nil
@@ -322,7 +337,7 @@ func bindTextOperators(ctx *Context, sql string, scope exprScope, what string) (
 	if err != nil {
 		return sql, nil
 	}
-	bound, found, err := bindExprOperators(ctx, e, scope)
+	bound, found, err := bindExprOperators(ctx, e, scope, what)
 	var pe *optimizer.PlanError
 	var ee *ExecError
 	if errors.As(err, &ee) {
@@ -358,7 +373,7 @@ func domainValueColumn(ctx *Context, base catalog.Type) []catalog.Column {
 // bindTreeOperators is bindExprOperators for an expression kept as a parse tree
 // and written to the catalogs by defaultExprToSQL.
 func bindTreeOperators(ctx *Context, e parser.Expr, scope exprScope, what string) (parser.Expr, error) {
-	bound, found, err := bindExprOperators(ctx, e, scope)
+	bound, found, err := bindExprOperators(ctx, e, scope, what)
 	if err != nil || len(found) == 0 {
 		return e, err
 	}

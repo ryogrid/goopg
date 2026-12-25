@@ -60,11 +60,10 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		}
 		// Check catalog for user-defined SRFs.
 		if rs := routineRegistry(ctx); rs != nil {
-			for _, r := range rs.LookupByName(v.Name) {
-				if r.ReturnsSet {
-					return &ExecError{Code: "0A000", Pos: v.Pos(),
-						Message: "set-returning functions are not allowed in DEFAULT expressions"}
-				}
+			// bindDefault refuses the others.
+			if rs := rs.LookupByName(v.Name); len(rs) > 0 && !slices.ContainsFunc(rs, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
+				return &ExecError{Code: "0A000", Pos: v.Pos(),
+					Message: "set-returning functions are not allowed in DEFAULT expressions"}
 			}
 		}
 	case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
@@ -376,11 +375,10 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		var routines []*catalog.Routine
 		if rs := routineRegistry(ctx); rs != nil {
 			routines = rs.LookupByName(v.Name)
-			for _, r := range routines {
-				if r.ReturnsSet {
-					return &ExecError{Code: "0A000", Pos: pos,
-						Message: "set-returning functions are not allowed in partition key expressions"}
-				}
+			// bindPartitionKey refuses the others.
+			if len(routines) > 0 && !slices.ContainsFunc(routines, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
+				return &ExecError{Code: "0A000", Pos: pos,
+					Message: "set-returning functions are not allowed in partition key expressions"}
 			}
 		}
 		// The volatility test itself is ComputePartitionAttrs' half of the same

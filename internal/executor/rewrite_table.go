@@ -515,6 +515,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		if using, err = optimizer.ResolveExprOver(c.using, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""}); err != nil {
 			return err
 		}
+		if set := optimizer.SetCall(using, o.planCatalog()); set != nil {
+			return &ExecError{Code: "0A000", Pos: set.Pos(), Message: "set-returning functions are not allowed in transform expressions"}
+		}
 		if err = checkColumnCoercion(o.planCatalog(), c.column, optimizer.ExprType(using), c.newType, true); err != nil {
 			return err
 		}
