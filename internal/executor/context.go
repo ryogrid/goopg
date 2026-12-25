@@ -51,10 +51,11 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
-	// Now is the wall-clock value `current_timestamp` and friends
-	// resolve to. Captured once at statement start so retries see
-	// consistent values, matching upstream.
+	// Now is the start of the transaction, the value of `current_timestamp` and
+	// friends. A transaction starts at the time of the message that begins it.
 	Now time.Time
+	// StatementNow is when the client's message came.
+	StatementNow time.Time
 	// MaxRows caps the number of rows the executor produces. Zero
 	// means unlimited. The extended-query protocol's Execute message
 	// passes through here.
@@ -2540,7 +2541,8 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	c := &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	now := time.Now()
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
 	c.comboCIDs = &c.comboCIDStore
 	// Child contexts are copies; the pointer makes the counter one for the
 	// statement and the functions it calls, as currentCommandId is.

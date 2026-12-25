@@ -79,6 +79,7 @@ type cursorEntry struct {
 // connTxState is the per-connection explicit-transaction holder.
 // Zero value means "no explicit transaction active" (auto-commit mode).
 type connTxState struct {
+	started time.Time // the start of the open block, for now()
 	mu     sync.Mutex
 	active bool
 	failed bool // 25P02: in_failed_sql_transaction

@@ -201,6 +201,8 @@ func (x *ownXact) chain(ctx *executor.Context, rollback, keepModes bool) error {
 		bs.EndExplicitTransaction()
 	}
 	x.sess.BeginImplicitTransaction(false)
+	ctx.Now = time.Now()
+	x.ectx.Now = ctx.Now
 	if !keepModes {
 		return x.beginNext(ctx, sessionDefaultIsolation(x.sess))
 	}

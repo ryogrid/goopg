@@ -1010,6 +1010,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
+			ectx.Now = ectx.StatementNow
 			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}

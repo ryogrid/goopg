@@ -44,6 +44,7 @@ func (c *Context) CalledFrom(stmt *Context) {
 	c.errContexts = nil
 	if stmt != nil {
 		c.errContexts = stmt.errContexts
+		c.StatementNow = stmt.StatementNow
 	}
 }
 

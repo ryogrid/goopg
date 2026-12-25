@@ -11808,8 +11808,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalBtIndexCheck(x, slot, ctx, false)
 	case "bt_index_parent_check":
 		return evalBtIndexCheck(x, slot, ctx, true)
-	case "current_timestamp", "now", "transaction_timestamp", "statement_timestamp":
-		// All four are declared `timestamp with time zone` upstream
+	case "statement_timestamp":
+		if !ctx.StatementNow.IsZero() { // else a context for an estimate
+			return NewTimestampTZDatum(ctx.StatementNow), nil
+		}
+		return NewTimestampTZDatum(ctx.Now), nil
+	case "current_timestamp", "now", "transaction_timestamp":
+		// All are declared `timestamp with time zone` upstream
 		// (pg_proc.dat: now/statement_timestamp/transaction_timestamp prorettype
 		// 1184), so they render through timestamptz_out. `localtimestamp` below
 		// is the plain-`timestamp` sibling and deliberately keeps NewTimeDatum.
@@ -17645,7 +17650,7 @@ case "pg_char_to_encoding":
 		// timestamps have microsecond resolution.
 		return NewTimestampTZDatum(time.Now().Truncate(time.Microsecond)), nil
 	case "timeofday":
-		return NewStringDatum(ctx.Now.Format("Mon Jan 02 15:04:05.000000 2006 UTC")), nil
+		return NewStringDatum(time.Now().In(sessionTimeZoneLocation(timeZoneFromCtx(ctx))).Format("Mon Jan 02 15:04:05.000000 2006 MST")), nil
 	case "localtime":
 		// Returns time-of-day anchored at epoch (same storage convention as current_time).
 		// Accepts optional precision arg: localtime(N) rounds the fractional

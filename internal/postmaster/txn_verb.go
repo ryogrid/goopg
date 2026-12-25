@@ -289,6 +289,8 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	}
 	connTx.XactCallbacks.Begin()
 	connTx.Begin(tx)
+	ctx.Now = ctx.StatementNow
+	connTx.started = ctx.Now
 	ctx.Tx, ctx.Snap, ctx.Session = tx, s.cfg.TxnMgr.FreshSnapshot(), connTx.Session()
 	ctx.UseCommandIDs(connTx.Session())
 	ctx.SetXactModes(modes)
@@ -365,6 +367,7 @@ func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *o
 			connTx.setAbortXact(nil)
 			commandIDs := ctx.CommandIDs()
 			connTx.Begin(ctx.Tx)
+			connTx.started = ctx.Now
 			// connTx.Begin lazily creates the BasicSession; when BEGIN is the
 			// first statement of a multi-statement simple-query message the
 			// session did not exist at dispatch entry (ectx.Session was wired
