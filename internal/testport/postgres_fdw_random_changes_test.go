@@ -189,12 +189,29 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 				continue
 			}
 			class = "rows of " + changeVerb.FindString(w.sql)
+			if strings.HasPrefix(w.sql, "explain") {
+				class = firstDifferentLine(w.lines, g.lines)
+			}
 		default:
 			continue
 		}
 		return class, fmt.Sprintf("%s\ngoopg: %s\nPostgreSQL: %s", w.sql, g, w)
 	}
 	return "", ""
+}
+
+func firstDifferentLine(want, got []string) string {
+	line := func(lines []string, i int) string {
+		if i >= len(lines) {
+			return "nothing"
+		}
+		return randomDigits.ReplaceAllString(strings.TrimSpace(lines[i]), "N")
+	}
+	i := 0
+	for i < min(len(want), len(got)) && want[i] == got[i] {
+		i++
+	}
+	return "plan: " + line(want, i) + " as " + line(got, i)
 }
 
 // Marks at the end of a statement: its rows have an order, and it shows one of several

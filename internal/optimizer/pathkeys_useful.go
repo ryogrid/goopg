@@ -669,6 +669,26 @@ func (u *pathkeyUsefulness) equivalentWithin(a, b Expr) bool {
 	return ida >= 0 && ida == idb
 }
 
+// readAbove writes keys with the members of their equivalence classes by which the
+// query sorts or groups: its output has these, while a join need not return another
+// member that only its own condition reads.
+func (u *pathkeyUsefulness) readAbove(keys []PathKey) []PathKey {
+	if u == nil {
+		return keys
+	}
+	out := slices.Clone(keys)
+	for i := range out {
+		for _, list := range [][]PathKey{u.queryPathkeys, u.groupPathkeys, u.distinctPathkeys} {
+			at := slices.IndexFunc(list, func(q PathKey) bool { return u.equivalentWithin(out[i].Expr, q.Expr) })
+			if at >= 0 {
+				out[i].Expr = list[at].Expr
+				break
+			}
+		}
+	}
+	return out
+}
+
 // dropRedundant is make_pathkeys_for_sortclauses' use of pathkey_is_redundant for
 // equivalence classes: a key that equals an earlier one on every row of the rel
 // orders nothing.
