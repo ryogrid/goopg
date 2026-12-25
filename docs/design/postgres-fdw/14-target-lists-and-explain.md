@@ -364,7 +364,7 @@ Lists the walk must build from the node instead of the schema:
   above the Append of a UNION ALL (P18-10), and InitPlans, which hang at the ModifyTable in PostgreSQL and at the input here.
 - The `Result` above an Append is no node of the plan (`ResultAbove` in `PlanTargets`, `belowResult`): EXPLAIN prints it where the list to return is not
   that of the relation (create_projection_plan). The partitions of a partitioned table compute the list themselves (apply_scanjoin_target_to_paths).
-  Not done: the JSON format, and its cost, which is shown as that of the Append.
+  Not done: its cost, which is shown as that of the Append.
 - The row of a partition is converted above its scan (`((t1.*)::parent)`, `PartitionedRows`).
 - A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs). Its aggregates that no output, condition or key reads are not computed (`dropUnusedAggregates`): that is decided when the grouping is planned, so a foreign scan does not fetch them.
 - UPDATE/DELETE: assigned expressions, then row identity (`(x + 1), ctid`); wholerow for foreign rows with triggers.

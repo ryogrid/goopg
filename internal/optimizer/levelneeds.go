@@ -124,6 +124,7 @@ func (c *needCollector) column(r *foreignRefs, x *parser.ColumnRef) {
 				return
 			}
 		}
+		r = r.of(e)
 		for _, cr := range cols {
 			r.add(relationKey(cr.SourceTableIdx), cr.Name)
 			r.at = append(r.at, foreignRefPos{cr.Name, cr.Pos()})

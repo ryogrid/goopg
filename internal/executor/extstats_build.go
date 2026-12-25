@@ -140,12 +140,12 @@ func buildAndStoreExtStatistics(ctx *Context, tbl *catalog.Table, target int, re
 		// describe the wrong attribute set. Skip point; warn like the
 		// oracle's uncomputable-object WARNING.
 		if obj.HasExpr {
-			ctx.AddWarning(fmt.Sprintf("statistics object %q could not be computed for relation %q: expression statistics are not yet built", obj.Name, tbl.Name))
+			ctx.AddWarningWithHint("42P17", fmt.Sprintf("statistics object %q could not be computed for relation %q: expression statistics are not yet built", obj.Name, tbl.Name), "")
 			continue
 		}
 		colIdxs, attnums, ok := resolveExtStatsColumns(obj, tbl)
 		if !ok || len(colIdxs) == 0 {
-			ctx.AddWarning(fmt.Sprintf("statistics object %q could not be computed for relation %q", obj.Name, tbl.Name))
+			ctx.AddWarningWithHint("42P17", fmt.Sprintf("statistics object %q could not be computed for relation %q", obj.Name, tbl.Name), "")
 			continue
 		}
 		// Don't rebuild objects with statistics target 0 — leave whatever

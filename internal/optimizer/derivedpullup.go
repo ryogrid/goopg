@@ -3,6 +3,7 @@ package optimizer
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -115,7 +116,9 @@ type derivedPullupCandidate struct {
 	// items of its own. placed says that its WHERE clause is in the chain, and
 	// leaves are the names of its relations there.
 	inChain, placed bool
-	leaves          []string
+	// holders tells about the outputs of one in a chain.
+	holders []outputHolder
+	leaves  []string
 	// antiForced are the columns of which reduceOuterJoins has used the IS NULL of
 	// the body's WHERE clause.
 	antiForced map[string]bool
@@ -179,7 +182,10 @@ func parentFromAdmitsDerivedPullup(s *parser.SelectStmt) bool {
 			return false
 		}
 		for _, j := range it.Joins {
-			if j.Right.Lateral || j.Right.TableFunc != nil {
+			// Only pullUpChain takes a LATERAL one. If it does not, a name of another
+			// pulled-up subquery in it cannot be resolved, and planFromClause tries
+			// again without them.
+			if j.Right.TableFunc != nil || j.Right.Lateral && j.Right.Subquery == nil {
 				return false
 			}
 		}
@@ -242,7 +248,11 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 			default:
 				return nil, false
 			}
-			if j.Natural || len(j.Using) > 0 || !operand(j.Right) {
+			right := j.Right
+			if j.Type != parser.JoinRight && j.Type != parser.JoinFull && right.Subquery != nil {
+				right.Lateral = false
+			}
+			if j.Natural || len(j.Using) > 0 || !operand(right) {
 				return nil, false
 			}
 			if j.On != nil && (!collectExprColumnNames(j.On, map[string]bool{}) ||
@@ -535,6 +545,10 @@ func pullupSafeTargetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		return false
 	}
 	name := strings.ToLower(fc.Name.Name)
+	switch name {
+	case "coalesce", "nullif", "greatest", "least":
+		return fc.Name.Schema == "" // an expression, no function
+	}
 	known := catalog.IsBuiltinProcName(name)
 	if catalog.BuiltinProcReturnsSet(name) || catalog.FuncNameIsVolatile(name) {
 		return false
@@ -844,7 +858,14 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if !lok {
 				return nil, nil, nil, false
 			}
-			e = lowered
+			if e = lowered; c.holders != nil && c.holders[ti].marker != "" && c.holders[ti].read {
+				b := slices.IndexFunc(bindings, func(b rangeBinding) bool { return b.alias == c.holders[ti].marker })
+				if b < 0 {
+					return nil, nil, nil, false
+				}
+				e = &CaseExpr{pos: e.Pos(), PlaceHolder: true, Whens: []CaseWhen{{
+					When: &IsNullExpr{pos: e.Pos(), Operand: resolveTableoidForBinding(bindings[b], 0, e.Pos()), Negated: true}, Then: e}}}
+			}
 			name, _ := targetMeta(e, t)
 			if ti < len(c.columns) {
 				// The alias list renames the output, as the RTE's eref
@@ -940,6 +961,17 @@ func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level 
 	return out
 }
 
+// pulledOutputName is the name of the output of a pulled-up subquery of this level
+// that x refers to.
+func pulledOutputName(x *parser.ColumnRef, ctx *resolveContext) (string, bool) {
+	for _, r := range ctx.pulledDerived {
+		if (x.Table == "" || r.named(x.Table, x.Schema)) && slices.Contains(r.names, x.Column) {
+			return r.alias + "." + x.Column, true
+		}
+	}
+	return "", false
+}
+
 func (r *pulledDerivedRel) named(table, schema string) bool {
 	return table == r.alias && (schema == "" || schema == r.schema)
 }
@@ -1031,6 +1063,9 @@ func pulledDerivedTable(r *pulledDerivedRel) *catalog.Table {
 // body's relations are the parent's leaves, and their index-only paths must
 // cover what the body reads. Over-stating is the safe direction there.
 func addPulledBodyColumnNames(ctx *resolveContext) {
+	if ctx.neededColsKnown && ctx.rtScope.hasPlaceHolders() {
+		ctx.neededCols["tableoid"] = true
+	}
 	for _, r := range ctx.pulledDerived {
 		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols) {
 			ctx.neededColsKnown = false

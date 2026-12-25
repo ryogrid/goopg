@@ -733,8 +733,8 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		return e, ok
 	case *Aggregate:
 		switch g := len(x.GroupExprs); {
-		case i < g && x.Mode == AggModeFinal && finalOverPartitions(x):
-			return EntryOf(x.Child, i) // GroupExprs are over the rows of a partition
+		case i < g && x.Mode == AggModeFinal && x.PartialSource != nil:
+			return EntryOf(x.Child, i) // the keys are written for the input of the partial groups
 		case i < g:
 			return exprEntry(x.GroupExprs[i], x.Child, projector(x.Child))
 		case i < x.GroupingMaskColOffset()+len(x.GroupingMasks):
@@ -917,6 +917,11 @@ func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, column func(int) Ou
 	return list
 }
 
+// FinishesPartitions says that the partial groups below are those of partitions.
+func (n *Aggregate) FinishesPartitions() bool {
+	return n.Mode == AggModeFinal && finalOverPartitions(n)
+}
+
 // Input is the node that the arguments of the aggregates are written for.
 func (n *Aggregate) Input() Node {
 	if n.Mode == AggModeFinal && n.PartialSource != nil {
@@ -1008,7 +1013,7 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 				}
 			}
 			for _, e := range need {
-				if e.Home == n || returns(n, e) {
+				if e.Home == n || (agg == nil || !agg.FinishesPartitions()) && returns(n, e) {
 					own = addEntries(own, e)
 				}
 			}
@@ -1492,7 +1497,9 @@ func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []Outp
 	}
 	var input []OutputEntry
 	if x.Mode == AggModeFinal && x.PartialSource != nil {
-		input = w.all(x.PartialSource)
+		if input = w.all(x.PartialSource); finalOverPartitions(x) {
+			input = w.all(x.Child)
+		}
 	} else {
 		// make_group_input_target: first the keys, in the order of the select
 		// list, then what the rest is computed from.
@@ -1904,7 +1911,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 			return hasEntry(columns, e)
 		}
 		if !member {
-			return returns(x, e)
+			return returns(x, e) || hasEntry(columns, e)
 		}
 		return slices.ContainsFunc(appendParents(x), func(p *SetOp) bool { return p.RTID == e.Column.RTID && p.RTID != 0 })
 	}

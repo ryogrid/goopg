@@ -40,6 +40,11 @@ func dropPartialIndexImpliedQuals(cat catalog.Catalog, root Node) Node {
 		if f, ok := n.(*Filter); ok {
 			if kept, changed := partialIndexFilterResidue(cat, f); changed {
 				if kept == nil {
+					if cost, ok := f.PlanCostInfo(); ok {
+						if scan, ok := f.Child.(planCostSetter); ok {
+							scan.setPlanCost(cost)
+						}
+					}
 					return f.Child
 				}
 				f.Predicate = kept

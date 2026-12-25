@@ -148,7 +148,7 @@ func treeResultOutput(n, child optimizer.Node, reg *subPlanReg) ([]string, bool)
 		return nil, false
 	}
 	if so, ok := optimizer.PrintedNode(proj).(*optimizer.SetOp); ok {
-		reg.noteResult(so)
+		reg.noteAppendResult(so)
 	}
 	if _, ok := reg.targetList(proj, true); ok {
 		return reg.listText(reg.targets[proj], first, true), true

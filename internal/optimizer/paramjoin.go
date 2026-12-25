@@ -417,6 +417,10 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 			panic(fmt.Sprintf("createPlan: %s bitmap clause names no index column", what))
 		}
 		name := idxPath.IndexInfo.Columns[c.indexCol]
+		if c.exprKey != nil {
+			conds = append(conds, &BinaryOp{Op: parser.OpEq, Left: overScanOutput(c.exprKey, out), Right: keys[k]})
+			continue
+		}
 		col := -1
 		for j, sc := range out {
 			if sc.Name == name {

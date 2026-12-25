@@ -149,7 +149,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				// skipped silently (vacuum.c get_all_vacuum_rels / expand_vacuum_rel
 				// passes a log-skip flag only for explicitly listed relations).
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}
@@ -166,7 +166,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// for an expanded partition child). M0118-0008 (vacuum-concurrent-drop).
 		if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
 			if vt.explicit {
-				o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name))
+				o.ctx.AddWarningWithHint("42P01", fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name), "")
 			}
 			continue
 		}
@@ -197,7 +197,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				return nil, err
 			} else if !ok {
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}

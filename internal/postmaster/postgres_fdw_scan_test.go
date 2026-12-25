@@ -51,8 +51,6 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 var fdwScanDiffers = differs(map[string][]string{
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
-		`\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
 	"another join method, and the column b of both": {
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
@@ -78,12 +76,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
 	"a cursor's plan is closed at its end": {
 		`FETCH ALL FROM a`, `CLOSE a`, `COMMIT`,
-	},
-})
-
-var fdwQualsDiffer = differs(map[string][]string{
-	"the literal of a reg* type is read when the statement runs, not when it is planned": {
-		`\where f_regoper_ext('!~~*', c1)`,
 	},
 })
 
@@ -482,7 +474,7 @@ func TestPostgresFdwQuals(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, file, fdwQualsDiffer)
+	compareFdwSteps(t, steps, file, nil)
 }
 
 func TestPostgresFdwScan(t *testing.T) {

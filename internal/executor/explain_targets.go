@@ -89,7 +89,11 @@ func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node,
 	if so, ok := optimizer.PrintedNode(input).(*optimizer.SetOp); ok {
 		at = so // its members compute it
 	}
-	return forceParen(reg.exprText(key, input, at, qualify)), true
+	text := reg.exprText(key, input, at, qualify)
+	if isPlaceHolder(key) {
+		return text, true
+	}
+	return forceParen(text), true
 }
 
 func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {
@@ -422,7 +426,13 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 			}
 			return expr(call, e.Agg.Child)
 		}
-		call := &e.Agg.Aggs[i]
+		call, input := &e.Agg.Aggs[i], e.Agg.Input()
+		if e.Agg.FinishesPartitions() {
+			// Its arguments are those of the first partition's call.
+			if first := partialAggregateBelow(e.Agg.Child); first != nil && i < len(first.Aggs) {
+				call, input = &first.Aggs[i], first.Child
+			}
+		}
 		if t, ok := optimizer.ExprResultType(call.Arg); ok && t.Name == "bytea" && strings.EqualFold(call.Name, "string_agg") && reg.constant != nil {
 			// The delimiter is of the type of the values.
 			if text, ok := reg.constant(call.Arg2, t); ok {
@@ -445,7 +455,7 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 			folded.Filter = optimizer.FoldConstants(call.Filter)
 			call = &folded
 		}
-		return partialAggPrefix(e.Agg, e.Index) + reg.aggregateText(call, e.Agg.Input(), expr)
+		return partialAggPrefix(e.Agg, e.Index) + reg.aggregateText(call, input, expr)
 	case e.Window != nil:
 		f := &e.Window.Funcs[e.Index]
 		args := reg.argTexts(strings.ToLower(f.Name), f.Args, nil, func(a optimizer.Expr) string { return expr(a, e.Window.Child) })
@@ -613,7 +623,7 @@ func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, o
 	if !ok {
 		return indent, func() {}
 	}
-	reg.noteResult(so)
+	reg.noteAppendResult(so)
 	line, detail := "Result", 1
 	showCosts := !opts.Set.Costs || opts.Costs
 	if indent > 0 {
@@ -651,7 +661,7 @@ func (reg *subPlanReg) hasResult(n optimizer.Node) bool {
 	return ok
 }
 
-func (reg *subPlanReg) noteResult(so *optimizer.SetOp) {
+func (reg *subPlanReg) noteAppendResult(so *optimizer.SetOp) {
 	if reg.resultShown == nil {
 		reg.resultShown = map[*optimizer.SetOp]bool{}
 	}

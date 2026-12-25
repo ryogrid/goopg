@@ -226,19 +226,19 @@ func statsRequireArg(a statsArgs, spec []statsArg, i int, pos int) error {
 func statsFloat4Array(d Datum, argName string, ctx *Context) ([]float64, bool) {
 	s := strings.TrimSpace(d.Format())
 	if strings.HasPrefix(s, "{{") {
-		ctx.AddWarning(fmt.Sprintf("argument \"%s\" must not be a multidimensional array", argName))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" must not be a multidimensional array", argName), "")
 		return nil, false
 	}
 	elems := parseTextArrayElems(s)
 	out := make([]float64, 0, len(elems))
 	for _, e := range elems {
 		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
-			ctx.AddWarning(fmt.Sprintf("argument \"%s\" array must not contain null values", argName))
+			ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" array must not contain null values", argName), "")
 			return nil, false
 		}
 		f, err := strconv.ParseFloat(strings.TrimSpace(e.Text), 32)
 		if err != nil {
-			ctx.AddWarning(fmt.Sprintf("invalid input syntax for type real: \"%s\"", e.Text))
+			ctx.AddWarningWithHint("22P02", fmt.Sprintf("invalid input syntax for type real: \"%s\"", e.Text), "")
 			return nil, false
 		}
 		out = append(out, float64(float32(f)))
@@ -266,16 +266,16 @@ func statsColumnValues(d Datum, staname string, col catalog.Column, ctx *Context
 	out := make([]string, 0, len(elems))
 	for _, e := range elems {
 		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
-			ctx.AddWarning(fmt.Sprintf("\"%s\" array must not contain null values", staname))
+			ctx.AddWarningWithHint("22023", fmt.Sprintf("\"%s\" array must not contain null values", staname), "")
 			return nil, false
 		}
 		v, err := statsColumnValueText(e.Text, col, ctx)
 		if err != nil {
-			msg := err.Error()
+			code, msg := "", err.Error()
 			if ee, isExec := err.(*ExecError); isExec {
-				msg = ee.Message
+				code, msg = ee.Code, ee.Message
 			}
-			ctx.AddWarning(msg)
+			ctx.AddWarningWithHint(code, msg, "")
 			return nil, false
 		}
 		out = append(out, v)
@@ -459,8 +459,8 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		if a.has(i) {
 			nullArg, otherArg = j, i
 		}
-		ctx.AddWarning(fmt.Sprintf("argument \"%s\" must be specified when argument \"%s\" is specified",
-			attStatsArgs[nullArg].name, attStatsArgs[otherArg].name))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" must be specified when argument \"%s\" is specified",
+			attStatsArgs[nullArg].name, attStatsArgs[otherArg].name), "")
 		return false
 	}
 	if !checkPair(attMCVals, attMCFreqs) {
@@ -477,11 +477,11 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		doMCElem, doDecHist, result = false, false, false
 	}
 	if (doHistogram || doCorrelation) && !statsTypeHasLessThan(col.Type) {
-		ctx.AddWarning(fmt.Sprintf("could not determine less-than operator for column \"%s\"", attname))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("could not determine less-than operator for column \"%s\"", attname), "")
 		doHistogram, doCorrelation, result = false, false, false
 	}
 	if (doRangeLength || doBoundsHist) && !statsTypeIsRange(col.Type) {
-		ctx.AddWarning(fmt.Sprintf("column \"%s\" is not a range type", attname))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("column \"%s\" is not a range type", attname), "")
 		doRangeLength, doBoundsHist, result = false, false, false
 	}
 
@@ -583,7 +583,7 @@ func evalPgRestoreRelationStats(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if a.has(relTuples) {
 		tuples = statsFloat4(a.vals[relTuples])
 		if tuples < -1.0 {
-			ctx.AddWarning("argument \"reltuples\" must not be less than -1.0")
+			ctx.AddWarningWithHint("22023", "argument \"reltuples\" must not be less than -1.0", "")
 			result = false
 		} else {
 			updTuples = true

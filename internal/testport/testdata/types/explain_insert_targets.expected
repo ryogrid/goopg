@@ -1,0 +1,240 @@
+create table tp(id int, b varchar(10), a int default 7, n numeric(8,2), t text, x varchar);
+CREATE TABLE
+explain insert into tp(id) values (1);
+                    QUERY PLAN                    
+--------------------------------------------------
+ Insert on tp  (cost=0.00..0.01 rows=0 width=0)
+   ->  Result  (cost=0.00..0.01 rows=1 width=124)
+(2 rows)
+
+explain insert into tp(id) values (1),(2);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Insert on tp  (cost=0.00..0.03 rows=0 width=0)
+   ->  Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=124)
+(2 rows)
+
+explain insert into tp(b,id) values ('x',1),('y',2);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Insert on tp  (cost=0.00..0.03 rows=0 width=0)
+   ->  Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=124)
+(2 rows)
+
+explain insert into tp(t,id) select x, id from tp;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Insert on tp  (cost=0.00..15.30 rows=0 width=0)
+   ->  Seq Scan on tp tp_1  (cost=0.00..15.30 rows=530 width=124)
+(2 rows)
+
+explain insert into tp select * from tp;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Insert on tp  (cost=0.00..15.30 rows=0 width=0)
+   ->  Seq Scan on tp tp_1  (cost=0.00..15.30 rows=530 width=124)
+(2 rows)
+
+explain (costs off, verbose) insert into tp(t,id) select x, id from tp;
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Insert on public.tp
+   ->  Seq Scan on public.tp tp_1
+         Output: tp_1.id, NULL::character varying(10), 7, NULL::numeric(8,2), tp_1.x, NULL::character varying
+(3 rows)
+
+explain (costs off) select b collate "C", count(*) from tp group by 1 order by 1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Sort
+   Sort Key: ((b)::character varying(10)) COLLATE "C"
+   ->  HashAggregate
+         Group Key: (b)::character varying(10)
+         ->  Seq Scan on tp
+(5 rows)
+
+explain (costs off) select b collate "C", x collate "C" from tp order by 1,2;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: ((b)::character varying(10)) COLLATE "C", ((x)::character varying) COLLATE "C"
+   ->  Seq Scan on tp
+(3 rows)
+
+explain (costs off) select t collate "C", count(*) from tp where t collate "C" < 'a' group by 1 order by 1;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Sort
+   Sort Key: ((t)::text) COLLATE "C"
+   ->  HashAggregate
+         Group Key: (t)::text
+         ->  Seq Scan on tp
+               Filter: ((t)::text < 'a'::text)
+(6 rows)
+
+explain (costs off) select x collate "C", count(*) from tp where x collate "C" < 'a' group by 1 order by 1;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Sort
+   Sort Key: ((x)::character varying) COLLATE "C"
+   ->  HashAggregate
+         Group Key: (x)::character varying
+         ->  Seq Scan on tp
+               Filter: ((x)::text < 'a'::text)
+(6 rows)
+
+explain (costs off, verbose) select min(b collate "C"), x collate "C" || 'a' from tp where b collate "C" > 'a' group by 2;
+                      QUERY PLAN                      
+------------------------------------------------------
+ HashAggregate
+   Output: min((b)::text), (((x)::text || 'a'::text))
+   Group Key: ((tp.x)::text || 'a'::text)
+   ->  Seq Scan on public.tp
+         Output: ((x)::text || 'a'::text), b
+         Filter: ((tp.b)::text > 'a'::text)
+(6 rows)
+
+explain (costs off) select distinct b collate "C" from tp;
+               QUERY PLAN                
+-----------------------------------------
+ HashAggregate
+   Group Key: (b)::character varying(10)
+   ->  Seq Scan on tp
+(3 rows)
+
+explain (costs off) select distinct a+1, b||'x' from tp;
+                   QUERY PLAN                   
+------------------------------------------------
+ HashAggregate
+   Group Key: (a + 1), ((b)::text || 'x'::text)
+   ->  Seq Scan on tp
+(3 rows)
+
+explain (costs off, verbose) select distinct on (a+1) a+1, count(*), sum(a)+1 as f from tp group by a order by a+1, 2;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Unique
+   Output: ((a + 1)), (count(*)), ((sum(a) + 1)), a
+   ->  Sort
+         Output: ((a + 1)), (count(*)), ((sum(a) + 1)), a
+         Sort Key: ((tp.a + 1)), (count(*))
+         ->  HashAggregate
+               Output: (a + 1), count(*), (sum(a) + 1), a
+               Group Key: tp.a
+               ->  Seq Scan on public.tp
+                     Output: id, b, a, n, t, x
+(10 rows)
+
+explain (costs off, verbose) select distinct a+1, (select 5) from tp;
+                  QUERY PLAN                   
+-----------------------------------------------
+ HashAggregate
+   Output: ((tp.a + 1)), ((InitPlan 1).col1)
+   Group Key: (tp.a + 1)
+   InitPlan 1
+     ->  Result
+           Output: 5
+   ->  Seq Scan on public.tp
+         Output: (tp.a + 1), (InitPlan 1).col1
+(8 rows)
+
+drop table tp;
+DROP TABLE
+create table ti(id int generated always as identity, b bigint generated by default as identity, s serial, v text);
+CREATE TABLE
+explain (verbose, costs off) insert into ti(v) values ('x');
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Insert on public.ti
+   ->  Result
+         Output: nextval('ti_id_seq'), nextval('ti_b_seq'), nextval('ti_s_seq'::regclass), 'x'::text
+(3 rows)
+
+explain (verbose, costs off) insert into ti(v) values ('x'),('y');
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Insert on public.ti
+   ->  Values Scan on "*VALUES*"
+         Output: nextval('ti_id_seq'), nextval('ti_b_seq'), nextval('ti_s_seq'::regclass), "*VALUES*".column1
+(3 rows)
+
+explain (verbose, costs off) insert into ti(v) select v from ti;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Insert on public.ti
+   ->  Seq Scan on public.ti ti_1
+         Output: nextval('ti_id_seq'), nextval('ti_b_seq'), nextval('ti_s_seq'::regclass), ti_1.v
+(3 rows)
+
+insert into ti(v) values ('x'),('y'); select * from ti;
+INSERT 0 2
+ id | b | s | v 
+----+---+---+---
+  1 | 1 | 1 | x
+  2 | 2 | 2 | y
+(2 rows)
+
+create type pp as (a int, b text);
+CREATE TYPE
+create table td(a int, p pp default row(1,'x'), r pp default row(1,'x')::pp check (p = row(1,'x')::pp));
+CREATE TABLE
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid='td'::regclass;
+      pg_get_expr      
+-----------------------
+ ROW(1, 'x'::text)
+ ROW(1, 'x'::text)::pp
+(2 rows)
+
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='td'::regclass;
+        pg_get_constraintdef         
+-------------------------------------
+ CHECK ((p = ROW(1, 'x'::text)::pp))
+(1 row)
+
+drop table ti, td; drop type pp;
+DROP TABLE
+DROP TYPE
+create table ts(id serial, b bigserial, s smallserial, t text default 'a'||'b', d timestamptz default now(), n int default random()*5);
+CREATE TABLE
+explain select * from ts;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Seq Scan on ts  (cost=0.00..19.40 rows=940 width=58)
+(1 row)
+
+drop table ts;
+DROP TABLE
+explain values (1),(2);
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=4)
+(1 row)
+
+create table t0(a int, b int); explain insert into t0 values (1,2),(3,4); explain insert into t0 values (1,2); explain insert into t0(b) values (1),(3);
+CREATE TABLE
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Insert on t0  (cost=0.00..0.03 rows=0 width=0)
+   ->  Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=8)
+(2 rows)
+
+                   QUERY PLAN                   
+------------------------------------------------
+ Insert on t0  (cost=0.00..0.01 rows=0 width=0)
+   ->  Result  (cost=0.00..0.01 rows=1 width=8)
+(2 rows)
+
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Insert on t0  (cost=0.00..0.03 rows=0 width=0)
+   ->  Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=8)
+(2 rows)
+
+explain insert into t0 values (1,2),(3,4),(5,6); drop table t0;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Insert on t0  (cost=0.00..0.04 rows=0 width=0)
+   ->  Values Scan on "*VALUES*"  (cost=0.00..0.04 rows=3 width=8)
+(2 rows)
+
+DROP TABLE

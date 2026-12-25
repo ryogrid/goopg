@@ -47,7 +47,7 @@ func (o *ddlOp) checkDefaultPartitionContents(parent *catalog.Table, d *partitio
 	def := d.Parts[i]
 	return o.forEachPartitionKey(parent, def, d.Key, func(leaf *catalog.Table) {
 		if !attach {
-			o.ctx.AddWarning(fmt.Sprintf("skipped scanning foreign table \"%s\" which is a partition of default partition \"%s\"", leaf.Name, def.Name))
+			o.ctx.AddWarningWithHint("23514", fmt.Sprintf("skipped scanning foreign table \"%s\" which is a partition of default partition \"%s\"", leaf.Name, def.Name), "")
 		}
 	}, func(leaf *catalog.Table, vals []partition.Value) error {
 		in, err := d.Key.Contains(o.ctx, b, vals)

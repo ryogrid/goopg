@@ -1,0 +1,185 @@
+Nested Loop
+  Output: nt.g, nt.d, nt.e, nu.id, nu.k
+  Inner Unique: true
+  ->  Seq Scan on public.nt
+        Output: nt.g, nt.d, nt.e
+        Filter: (nt.d < 30)
+  ->  Memoize
+        Output: nu.id, nu.k
+        Cache Key: nt.e
+        Cache Mode: logical
+        ->  Index Scan using nu_k on public.nu
+              Output: nu.id, nu.k
+              Index Cond: (lower(nu.k) = nt.e)
+Hash Join
+  Hash Cond: (nt.e = (lower(nu.k)))
+  ->  Seq Scan on nt
+  ->  Hash
+        ->  HashAggregate
+              Group Key: lower(nu.k)
+              ->  Seq Scan on nu
+Merge Join
+  Merge Cond: ((ei.a * 2) = ej.x)
+  ->  Index Scan using ei_a2 on ei
+  ->  Sort
+        Sort Key: ej.x
+        ->  Seq Scan on ej
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Index Scan using ei_lt on ei
+        Index Cond: (lower(t) = ej.y)
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Index Scan using ei_lt on ei
+        Index Cond: ((lower(t) = ej.y) AND (b = ej.z))
+Merge Right Join
+  Merge Cond: ((ei.a * 2) = ej.x)
+  ->  Index Scan using ei_a2 on ei
+        Filter: (b < 50)
+  ->  Sort
+        Sort Key: ej.x
+        ->  Seq Scan on ej
+Nested Loop Semi Join
+  ->  Seq Scan on ej
+  ->  Index Scan using ei_a2 on ei
+        Index Cond: ((a * 2) = ej.x)
+Hash Join
+  Hash Cond: (lower(nu.k) = ej.y)
+  ->  Seq Scan on nu
+  ->  Hash
+        ->  Seq Scan on ej
+Nested Loop
+  ->  Seq Scan on nt
+        Filter: (d < 300)
+  ->  Memoize
+        Cache Key: nt.e
+        Cache Mode: logical
+        ->  Index Scan using nu_k on nu
+              Index Cond: (lower(k) = nt.e)
+Nested Loop
+  ->  Seq Scan on nt
+  ->  Memoize
+        Cache Key: nt.e
+        Cache Mode: logical
+        ->  Index Scan using nu_k on nu
+              Index Cond: (lower(k) = nt.e)
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Limit
+        ->  Sort
+              Sort Key: ei.id
+              ->  Bitmap Heap Scan on ei
+                    Recheck Cond: ((a * 2) = ej.x)
+                    ->  Bitmap Index Scan on ei_a2
+                          Index Cond: ((a * 2) = ej.x)
+Seq Scan on ej
+  SubPlan 1
+    ->  Aggregate
+          ->  Bitmap Heap Scan on ei
+                Recheck Cond: ((a * 2) = ej.x)
+                ->  Bitmap Index Scan on ei_a2
+                      Index Cond: ((a * 2) = ej.x)
+Merge Join
+  Merge Cond: ((ei.a * 2) = ej.g)
+  Join Filter: ((ei.a + ei.b) = ej.x)
+  ->  Index Scan using ei_a2 on ei
+  ->  Sort
+        Sort Key: ej.g
+        ->  Seq Scan on ej
+Merge Join
+  Merge Cond: (ei.id = ej.z)
+  Join Filter: ((ei.a + ei.b) = ej.x)
+  ->  Index Scan using ei_pkey on ei
+  ->  Sort
+        Sort Key: ej.z
+        ->  Seq Scan on ej
+Hash Join
+  Hash Cond: (ej.x = (ei.a + ei.b))
+  ->  Seq Scan on ej
+  ->  Hash
+        ->  Index Scan using ei_pkey on ei
+              Index Cond: (id = 7)
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Append
+        ->  Index Scan using ep1_expr_lower_idx on ep1 ep_1
+              Index Cond: ((a * 2) = ej.x)
+        ->  Index Scan using ep2_expr_lower_idx on ep2 ep_2
+              Index Cond: ((a * 2) = ej.x)
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Append
+        ->  Index Scan using ep1_expr_lower_idx on ep1 ep_1
+              Index Cond: (((a * 2) = ej.x) AND (lower(t) = ej.y))
+        ->  Index Scan using ep2_expr_lower_idx on ep2 ep_2
+              Index Cond: (((a * 2) = ej.x) AND (lower(t) = ej.y))
+Nested Loop Left Join
+  ->  Seq Scan on ej
+        Filter: (z = 3)
+  ->  Append
+        ->  Index Scan using ep1_expr_lower_idx on ep1 ep_1
+              Index Cond: ((a * 2) = ej.x)
+        ->  Index Scan using ep2_expr_lower_idx on ep2 ep_2
+              Index Cond: ((a * 2) = ej.x)
+Nested Loop
+  ->  Seq Scan on ej
+  ->  Append
+        ->  Bitmap Heap Scan on ei
+              Recheck Cond: ((a * 2) = ej.x)
+              ->  Bitmap Index Scan on ei_a2
+                    Index Cond: ((a * 2) = ej.x)
+        ->  Index Scan using ep1_expr_lower_idx on ep1
+              Index Cond: ((a * 2) = ej.x)
+Nested Loop
+  ->  Merge Join
+        Merge Cond: ((ei.a * 2) = ej.x)
+        ->  Index Scan using ei_a2 on ei
+        ->  Sort
+              Sort Key: ej.x
+              ->  Seq Scan on ej
+  ->  Index Scan using nu_k on nu
+        Index Cond: (lower(k) = lower(ei.t))
+Update on ei
+  ->  Merge Join
+        Merge Cond: ((ei.a * 2) = ej.x)
+        ->  Index Scan using ei_a2 on ei
+        ->  Sort
+              Sort Key: ej.x
+              ->  Seq Scan on ej
+                    Filter: (z = 3)
+Delete on ei
+  ->  Nested Loop
+        ->  Seq Scan on ej
+              Filter: (z = 3)
+        ->  Bitmap Heap Scan on ei
+              Recheck Cond: (lower(t) = ej.y)
+              ->  Bitmap Index Scan on ei_lt
+                    Index Cond: (lower(t) = ej.y)
+LockRows
+  ->  Merge Join
+        Merge Cond: ((ei.a * 2) = ej.x)
+        ->  Index Scan using ei_a2 on ei
+        ->  Sort
+              Sort Key: ej.x
+              ->  Seq Scan on ej
+                    Filter: (z = 3)
+120|1140580
+0|
+0|
+30|3255
+0|
+30|1395
+4|378
+135|1142260
+0|
+30|1395
+120|1140580
+0|
+72|72|336
+1259|59|42
+2530|30|140
+3801|1|238
+5072|72|336
+989368|200010000
+989062|199886694
+984198|199735998

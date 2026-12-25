@@ -189,7 +189,9 @@ func checkConstant(cat catalog.Catalog, e Expr, typ string) error {
 	if sp != nil && sp.Resolved {
 		return nil
 	}
-	refs := parser.ConstantSchemaRefs(typ, lit.Value, lit.pos)
+	refs := slices.DeleteFunc(parser.ConstantSchemaRefs(typ, lit.Value, lit.pos), func(n parser.ObjectName) bool {
+		return catalog.IsStoredName(n.Schema)
+	})
 	if st := planStateOf(cat); st != nil && !st.inView {
 		st.schemas = append(st.schemas, refs...)
 	}

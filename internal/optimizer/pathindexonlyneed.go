@@ -1017,7 +1017,7 @@ func existsBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
 
 // neededBareStarOnlyKey marks a needed-column set published while
 // neededColsKnown is false: the statement's set is untrustworthy only because
-// of bare `*` targets, and the map holds every OTHER column name it reads
+// of its `*` and `t.*` targets, and the map holds every OTHER column name it reads
 // (system columns included). A consumer that can stand in for the star with
 // a relation's own full column list — a partition child rel's bare scan
 // (childNeededColumns, M0148-0001c3a10 slice 7) — may use it; every other
@@ -1025,14 +1025,15 @@ func existsBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
 const neededBareStarOnlyKey = "\x00barestaronly"
 
 // addBareStarOnlyNeededColumns publishes the bare-star-only set: when the
-// needed set is unknown, the walk is retried with the statement's bare `*`
-// targets dropped (scalarBodyForColumns) and over every pulled-up body; only
+// needed set is unknown, the walk is retried with the statement's `*` and `t.*`
+// targets dropped and over every pulled-up body; only
 // when all of that walks is the set published, under neededBareStarOnlyKey.
 func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 	if ctx == nil || ctx.neededColsKnown || s == nil {
 		return
 	}
-	stripped := scalarBodyForColumns(s)
+	// `t.*` has no other columns than `*`; one of an outer query reads none here.
+	stripped := withoutStarTargets(s, true)
 	if stripped == s {
 		return
 	}
@@ -1044,6 +1045,9 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 		if !collectPulledColumnNames(r, m) {
 			return
 		}
+	}
+	if ctx.rtScope.hasPlaceHolders() {
+		m["tableoid"] = true
 	}
 	m[neededBareStarOnlyKey] = true
 	ctx.neededCols = m
@@ -1061,12 +1065,17 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 // qualified star (`t.*`) may name an outer relation and is still walked —
 // which declines.
 func scalarBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
+	return withoutStarTargets(sub, false)
+}
+
+// withoutStarTargets is sub without its `*` targets, and without `t.*` if qualified.
+func withoutStarTargets(sub *parser.SelectStmt, qualified bool) *parser.SelectStmt {
 	if sub == nil || len(sub.Targets) == 0 {
 		return sub
 	}
 	keep := make([]parser.ResTarget, 0, len(sub.Targets))
 	for _, t := range sub.Targets {
-		if st, ok := t.Expr.(*parser.StarExpr); ok && st.Schema == "" && st.Table == "" {
+		if st, ok := t.Expr.(*parser.StarExpr); ok && (qualified || st.Schema == "" && st.Table == "") {
 			continue
 		}
 		keep = append(keep, t)

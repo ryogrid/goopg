@@ -1348,6 +1348,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// M0146-0005 slice 4: PG's norm_selec compensation for the join OR
 		// clauses extractRestrictionOrClauses derived restrictions from.
 		orClauseSelDivisor: orClauseSelDivisor,
+		holderCols:         ctx.rtScope.holderCols(bindings),
 		// P0-H11: the problem carries the leaf spans THEMSELVES, not a
 		// cumulative boundary array — a synthetic leaf's out-of-band span
 		// survives the hand-off (a cumulative boundary array flattened it
