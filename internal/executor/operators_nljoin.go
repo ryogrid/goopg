@@ -310,7 +310,7 @@ func (o *nestedLoopIndexJoinOp) Next() (TupleSlot, error) {
 			// M0063-0004: Anti's qualifying inner match means
 			// the outer row will NOT be emitted. Fast-forward
 			// past remaining inner rows.
-			if o.plan.Type == optimizer.JoinTypeAnti {
+			if o.plan.Type == optimizer.JoinTypeAnti || o.plan.NoMatch {
 				o.innerExhausted = true
 				continue
 			}

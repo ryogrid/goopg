@@ -435,16 +435,9 @@ func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
 }
 
 func (r *resolver) interval(x *optimizer.IntervalLit) Node {
-	if x.HasPrec {
-		parsefunc.Fail("interval literal with a precision")
-	}
 	if x.Qualified {
-		typmod, ok := parsefunc.IntervalFieldsTypmod(x.Unit)
-		if !ok {
-			parsefunc.Fail("interval literal with fields")
-		}
-		text := r.eval("interval "+literalSQL(x.Value)+" "+x.Unit, parsefunc.IntervalOID)
-		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.checked(parsefunc.IntervalOID, text)}
+		typmod := int32(x.Typmod)
+		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.input(parsefunc.IntervalOID, typmod, x.Value)}
 	}
 	text := ""
 	if x.PreComputed {
@@ -518,7 +511,7 @@ func castTypmod(typ uint32, m int64) int32 {
 	switch typ {
 	case parsefunc.NumericOID, parsefunc.VarcharOID, parsefunc.BpcharOID:
 		return int32(m) + 4
-	case parsefunc.BitOID, parsefunc.VarbitOID:
+	case parsefunc.BitOID, parsefunc.VarbitOID, parsefunc.IntervalOID:
 		return int32(m)
 	}
 	parsefunc.Fail("type modifier of a cast")
@@ -526,6 +519,14 @@ func castTypmod(typ uint32, m int64) int32 {
 }
 
 func (r *resolver) cast(x *optimizer.CastExpr) Node {
+	if x.IsArrayLength() {
+		c := *x
+		c.Elem = nil
+		if in, ok := x.Operand.(*optimizer.CastExpr); ok && !in.Explicit && in.TargetType == x.TargetType {
+			c.Operand = in.Operand
+		}
+		x = &c
+	}
 	if x.Elem != nil {
 		parsefunc.Fail("array cast that calls a user's function")
 	}
@@ -695,10 +696,8 @@ func (r *resolver) in(x *optimizer.InExpr) Node {
 	if quantified {
 		var right Node
 		switch {
-		case x.SplicedArray && len(x.SplicedCasts) == 0:
-			right = r.arrayExpr(x.List, 0, 0, -1)
 		case x.SplicedArray:
-			right = r.splicedCast(x)
+			right = r.arrayExpr(x.List, 0, 0, -1)
 		case len(x.List) == 1:
 			right = r.expr(x.List[0])
 		default:
@@ -776,21 +775,6 @@ func containsVar(n Node) bool {
 	return found
 }
 
-// splicedCast rebuilds ARRAY[...]::type under ANY, whose cast the parser took
-// off when it spliced the elements into the list.
-func (r *resolver) splicedCast(x *optimizer.InExpr) Node {
-	if len(x.SplicedCasts) != 1 || strings.Contains(x.SplicedCasts[0], "(") {
-		parsefunc.Fail("ANY over a cast array")
-	}
-	name := x.SplicedCasts[0]
-	typ := r.typeOf(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")})
-	elem := r.c.GetElementType(typ)
-	if elem == 0 {
-		parsefunc.Fail("ANY over a cast array")
-	}
-	return r.arrayExpr(x.List, typ, elem, -1)
-}
-
 // arrayExpr is transformArrayExpr; array is 0 without a target type.
 func (r *resolver) arrayExpr(items []optimizer.Expr, array, elem uint32, typmod int32) Node {
 	var elems []Node
@@ -861,6 +845,10 @@ func commonTypmod(typ uint32, ns []Node) int32 {
 }
 
 func (r *resolver) caseExpr(x *optimizer.CaseExpr) Node {
+	if x.PlaceHolder {
+		n := r.expr(x.Whens[0].Then)
+		return &Other{Base: Base{TypeOID: n.Type(), TypeMod: n.Typmod()}, Kind: "PlaceHolderVar", Args: []Node{n}}
+	}
 	c := &CaseExpr{}
 	if x.Operand != nil {
 		arg := r.expr(x.Operand)
@@ -1047,7 +1035,7 @@ func (r *resolver) funcCall(schema, name string, args []Node, form CoercionForm)
 			return r.coerceType(args[0], t.OID, -1, parsefunc.CoerceExplicit, ExplicitCall)
 		}
 	}
-	cd, p := r.c.FuncCandidate(schema, name, types)
+	cd, p := r.c.FuncCandidate(schema, name, types, false)
 	if cd == nil || p.Kind != 'f' {
 		parsefunc.Fail("function " + name)
 	}
@@ -1107,7 +1095,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	if i := strings.IndexByte(name, '.'); i >= 0 {
 		schema, name = name[:i], name[i+1:]
 	}
-	cd, p := r.c.FuncCandidate(schema, name, types)
+	cd, p := r.c.FuncCandidate(schema, name, types, x.ExplicitArray)
 	if cd == nil || p.Kind != 'a' {
 		parsefunc.Fail("aggregate " + name)
 	}
@@ -1138,7 +1126,9 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	}
 	a := &Aggref{Func: p.OID, Kind: info.Kind, Star: x.Star}
 	a.TypeOID, a.TypeMod = r.functionArguments(args, cd.Args[:len(args)], p.RetType), -1
-	args, a.Variadic = r.collectVariadic(args, cd, p)
+	if a.Variadic = x.ExplicitArray; !a.Variadic {
+		args, a.Variadic = r.collectVariadic(args, cd, p)
+	}
 
 	if x.WithinGroup {
 		a.DirectArgs, args = args[:direct], args[direct:]

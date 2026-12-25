@@ -322,7 +322,7 @@ func (w *indexReadSetWalk) record(p *optimizer.IndexScan, need []bool) {
 	width := len(p.Table.Columns)
 	set := readSetAdd(need, p.Cond)
 	if set != nil && p.Index != nil {
-		for _, kc := range p.Index.Columns {
+		for _, kc := range append(indexExpressionColumns(p.Index, p.Table), p.Index.Columns...) {
 			for j, tc := range p.Table.Columns {
 				if tc.Name == kc {
 					set = readSetUnion(set, readSetMark(j))

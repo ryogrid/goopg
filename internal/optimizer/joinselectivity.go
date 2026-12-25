@@ -166,6 +166,30 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 		// the operand rather than on the statistics.
 		v.isBool = cr.Type.Name == "bool"
 	}
+	if s != nil && cr == nil {
+		if j, k := s.joinExprKey(key, relids); k != nil {
+			info := &s.relInfos[j]
+			v.tuples, v.rows = float64(info.baseRows), float64(info.filteredRows)
+			v.typeName, v.isBool, v.isUnique = k.typ.Name, k.typ.Name == "bool", k.unique
+			if !info.inhParent {
+				v.stats = k.stats
+			}
+			return v
+		}
+	}
+	if s != nil && cr == nil && relids != 0 && relids&(relids-1) == 0 {
+		// An expression over one relation has no statistics unless it is the
+		// key of an index, but examine_variable knows the relation and so its size.
+		if j := bits.TrailingZeros32(uint32(relids)); j < len(s.relInfos) {
+			info := &s.relInfos[j]
+			v.tuples, v.rows = float64(info.baseRows), float64(info.filteredRows)
+			if info.leafTuples > 0 {
+				v.tuples, v.rows = info.leafTuples, info.leafRows
+			}
+		}
+		v.isBool = exprType(key).Name == "bool"
+		return v
+	}
 	if !ok {
 		// M0145-0008ab: `examine_simple_variable`'s RTE_SUBQUERY arm. A
 		// derived leaf has no catalog table to read statistics from, but PG
@@ -748,6 +772,9 @@ func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64,
 	if ri.ojHeld || ri.delayed && relLevel(ri.reads) == 1 {
 		return s.orConjunctSelectivity(ri.clause)
 	}
+	if d, ok := ri.clause.(*IsDistinctFromExpr); ok {
+		return s.orConjunctSelectivity(d)
+	}
 	bo, ok := ri.clause.(*BinaryOp)
 	if !ok {
 		return defaultUnhandledClauseSel, true
@@ -943,6 +970,12 @@ func (s *searchCtx) orConjunctSelectivity(c Expr) (float64, bool) {
 		return sel, true
 	}
 	bo, isBin := c.(*BinaryOp)
+	if d, ok := c.(*IsDistinctFromExpr); ok { // clause_selectivity: the negation of its operator =
+		bo, isBin = &BinaryOp{Op: parser.OpNe, Left: d.Left, Right: d.Right}, true
+		if d.Negated {
+			bo.Op = parser.OpEq
+		}
+	}
 	if !isBin || bo.Op != parser.OpEq && bo.Op != parser.OpNe {
 		return sel, true
 	}
@@ -1005,7 +1038,7 @@ func (s *searchCtx) orEqualitySelectivity(bo *BinaryOp) (float64, bool) {
 		return defaultUnhandledClauseSel, true
 	}
 	stats := columnStatsByName(s.relInfos[i].statistics(), col.Name)
-	sel := eqSelectivityForColumn(stats, val, float64(s.relInfos[i].baseRows), col.Type.Name)
+	sel := eqSelectivityForColumn(stats, val, float64(s.relInfos[i].baseRows), statTypeName(col.Type))
 	if bo.Op == parser.OpNe {
 		// `1 - eq` inherits the equality's flag, as the `OpNe` arm of
 		// `joinClauseSelectivityExtUncached` does for the join form.
@@ -1104,7 +1137,7 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 		}
 		var s2 float64
 		if isEquality {
-			s2 = eqSelectivityForColumn(stats, elem, tuples, cr.Type.Name)
+			s2 = eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))
 		} else {
 			var measured bool
 			if s2, measured = rangeOpSelectivityStats(e.AnyOp, cr, elem, stats, tuples, s.relProbe(i, cr.Name)); !measured {

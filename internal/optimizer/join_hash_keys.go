@@ -3,6 +3,7 @@ package optimizer
 import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // JoinKeyPair is one equi-join clause of a hash or merge join, already
@@ -38,6 +39,8 @@ import (
 type JoinKeyPair struct {
 	Left  Expr
 	Right Expr
+	// Enum says that both sides are of one enum type.
+	Enum bool
 }
 
 // forEachEqualityForHash calls fn for every AND-conjunct of pred that is
@@ -236,6 +239,13 @@ func fillOneJoinHashKeys(j *Join, cat catalog.Catalog) {
 	// `pairs`, and every later equality is joinqual.
 	if j.Algo == JoinAlgoMerge && j.MergeKeyCount > 0 && len(pairs) > j.MergeKeyCount {
 		pairs = pairs[:j.MergeKeyCount]
+	}
+	for i := range pairs {
+		lt, lok := j.keyExprType(pairs[i].Left)
+		rt, rok := j.keyExprType(pairs[i].Right)
+		if cat != nil && lok && rok && !lt.IsArray && !rt.IsArray && lt.Name == rt.Name && !parsefunc.IsBuiltinType(lt.Name) {
+			_, pairs[i].Enum = cat.LookupEnum(lt.Name)
+		}
 	}
 	j.HashKeys = pairs
 }

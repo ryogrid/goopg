@@ -27,7 +27,7 @@ const (
 	ruleTest     // NullTest, BooleanTest, DistinctExpr
 	ruleAny      // ScalarArrayOpExpr
 	ruleFunc     // FuncExpr, called by its name
-	ruleSyntax   // FuncExpr with SQL syntax, name holds all but the arguments
+	ruleSyntax   // FuncExpr with SQL syntax
 	ruleKeyword  // CoalesceExpr, MinMaxExpr, NullIfExpr, SQLValueFunction
 	ruleCastFunc // FuncExpr that is a cast
 	ruleRelabel  // RelabelType, CoerceViaIO, ArrayCoerceExpr, CoerceToDomain
@@ -46,6 +46,7 @@ type ruleNode struct {
 	name   string // variable, function, operator, value of a constant, or keyword
 	args   []*ruleNode
 	null   bool // a constant
+	pos    int  // of a constant in the text
 	// implicit is COERCE_IMPLICIT_CAST.
 	implicit bool
 	names    []string // of the arguments
@@ -53,6 +54,14 @@ type ruleNode struct {
 	all      bool // ALL instead of ANY
 	operand  bool // CASE has an operand, the first of args
 	slices   []bool
+	syntax   []syntaxPart
+}
+
+// syntaxPart is a text and the argument after it, none if arg is negative.
+type syntaxPart struct {
+	text    string
+	arg     int
+	operand bool // in parentheses unless it is simple
 }
 
 // exprPrinter prints the expressions of one relation.
@@ -63,6 +72,8 @@ type exprPrinter struct {
 	column func(*parser.ColumnRef) (typ uint32, typmod int32, name string, ok bool)
 	pretty bool // PRETTYFLAG_PAREN
 	flat   bool // not PRETTYFLAG_INDENT
+	// literal is told the type that a literal gets.
+	literal func(pos int, typ uint32, value string)
 
 	buf    []byte
 	indent int
@@ -178,28 +189,30 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 		}
 		return constNode(catalog.OIDInt8, strconv.FormatInt(x.Value, 10)), nil
 	case *parser.NumericConst:
-		return p.input(x.Value, catalog.OIDNumeric)
+		return p.input(x.Value, catalog.OIDNumeric, -1)
 	case *parser.StringConst:
 		if x.BitString {
 			return constNode(catalog.OIDBit, x.Value), nil
 		}
-		return constNode(parsefunc.UnknownOID, x.Value), nil
+		n := constNode(parsefunc.UnknownOID, x.Value)
+		n.pos = x.Pos()
+		return n, nil
 	case *parser.NullConst:
 		return &ruleNode{kind: ruleConst, typ: parsefunc.UnknownOID, typmod: -1, null: true}, nil
 	case *parser.BooleanConst:
 		return constNode(catalog.OIDBool, strconv.FormatBool(x.Value)), nil
 	case *parser.TypedStringLit:
-		return p.input(x.Value, p.funcs.TypeOID(catalog.Type{Name: x.Type}))
+		return p.input(x.Value, p.funcs.TypeOID(catalog.Type{Name: x.Type}), -1)
 	case *parser.IntervalLit:
-		if x.Qualified || x.PreComputed || x.HasPrec {
-			return nil, errNotPrintable
+		if x.Qualified && x.Typmod != 0 {
+			return p.input(x.Value, catalog.OIDInterval, int32(x.Typmod))
 		}
 		v, err := parser.ParseExpr(catalog.IntervalSQL(x))
 		if err != nil {
 			return nil, errNotPrintable
 		}
 		if l, ok := v.(*parser.IntervalLit); ok {
-			return p.input(l.Value+" "+l.Unit, catalog.OIDInterval)
+			return p.input(l.Value+" "+l.Unit, catalog.OIDInterval, -1)
 		}
 		return nil, errNotPrintable
 	case *parser.UnaryOp:
@@ -342,7 +355,8 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 		if arg, err = p.coerce(arg, fn.Declared[1], -1, true); err != nil {
 			return nil, err
 		}
-		return &ruleNode{kind: ruleSyntax, typ: fn.Result, typmod: -1, name: "EXTRACT(" + strings.ToLower(x.Field) + " FROM ", args: []*ruleNode{arg}}, nil
+		return &ruleNode{kind: ruleSyntax, typ: fn.Result, typmod: -1, args: []*ruleNode{arg},
+			syntax: []syntaxPart{{text: "EXTRACT(" + strings.ToLower(x.Field) + " FROM "}, {text: ")", arg: -1}}}, nil
 	case *parser.FuncCall:
 		return p.call(x)
 	}
@@ -405,11 +419,23 @@ func (p *exprPrinter) operator(op parser.OperatorName, args ...*ruleNode) (*rule
 }
 
 // input is the constant that the input function of typ makes of text.
-func (p *exprPrinter) input(text string, typ uint32) (*ruleNode, error) {
+func (p *exprPrinter) input(text string, typ uint32, typmod int32) (*ruleNode, error) {
 	if typ == 0 {
 		return nil, errNotPrintable
 	}
 	switch base := p.funcs.GetBaseType(typ); base {
+	case catalog.OIDInterval:
+		// interval_in alone gets the typmod: it says what '3' means.
+		d, err := NullDatum, error(nil)
+		if typmod >= 0 {
+			d, err = applyIntervalCastTypmod(p.ctx, NewStringDatum(text), int64(typmod), 0)
+		} else {
+			d, err = evalCast(NewStringDatum(text), "interval", 0, p.ctx)
+		}
+		if err != nil || d.IsNull() {
+			return nil, errNotPrintable
+		}
+		return &ruleNode{kind: ruleConst, typ: typ, typmod: typmod, name: OutputText(p.ctx, catalog.Type{Name: "interval"}, d)}, nil
 	case catalog.OIDText, catalog.OIDVarChar, catalog.OIDBpChar, catalog.OIDName:
 		return constNode(typ, text), nil
 	default:
@@ -445,8 +471,11 @@ func (p *exprPrinter) coerce(n *ruleNode, typ uint32, typmod int32, implicit boo
 		case n.typ == parsefunc.UnknownOID && n.kind == ruleConst:
 			c := &ruleNode{kind: ruleConst, typ: base, typmod: -1, null: true}
 			if !n.null {
+				if p.literal != nil {
+					p.literal(n.pos, base, n.name)
+				}
 				var err error
-				if c, err = p.input(n.name, base); err != nil {
+				if c, err = p.input(n.name, base, typmod); err != nil {
 					return nil, err
 				}
 			}
@@ -480,6 +509,9 @@ func (p *exprPrinter) coerce(n *ruleNode, typ uint32, typmod int32, implicit boo
 		return n, nil
 	}
 	if typmod < 0 { // only to lose the modifier
+		if n.kind == ruleConst {
+			return &ruleNode{kind: ruleConst, typ: typ, typmod: -1, name: n.name, null: n.null}, nil
+		}
 		return &ruleNode{kind: ruleRelabel, typ: typ, typmod: -1, args: []*ruleNode{n}}, nil
 	}
 	// The length is another function around the cast, whose text is one cast.
@@ -576,7 +608,7 @@ func (p *exprPrinter) array(x *parser.ArrayConstructorExpr, typ uint32, typmod i
 
 // in is transformAExprIn, and transformAExprOpAny for ANY and ALL.
 func (p *exprPrinter) in(x *parser.InExpr) (*ruleNode, error) {
-	if x.Subquery != nil || len(x.SplicedCasts) > 0 {
+	if x.Subquery != nil {
 		return nil, errNotPrintable
 	}
 	args, err := p.nodes(append([]parser.Expr{x.Operand}, x.List...))
@@ -874,7 +906,70 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 		}
 		n.args = append(n.args, a)
 	}
+	if x.SQLSyntax {
+		if n.syntax = sqlSyntax(name, n.args); n.syntax != nil {
+			n.kind = ruleSyntax
+		} else {
+			n.name = pgQuoteIdent(name)
+		}
+	}
 	return n, nil
+}
+
+// sqlSyntax is get_func_sql_syntax.
+func sqlSyntax(name string, args []*ruleNode) []syntaxPart {
+	list := func(texts ...string) (parts []syntaxPart) {
+		for i := range args {
+			parts = append(parts, syntaxPart{text: texts[i], arg: i})
+		}
+		return append(parts, syntaxPart{text: ")", arg: -1})
+	}
+	// constant is an argument that is a keyword.
+	constant := func() string {
+		if len(args) == 2 {
+			return args[1].name
+		}
+		return ""
+	}
+	switch name {
+	case "timezone":
+		if len(args) == 1 {
+			return []syntaxPart{{"(", 0, true}, {" AT LOCAL)", -1, false}}
+		}
+		return []syntaxPart{{"(", 1, true}, {" AT TIME ZONE ", 0, true}, {")", -1, false}}
+	case "is_normalized":
+		form := constant()
+		if form != "" {
+			form = " " + form
+		}
+		return []syntaxPart{{"(", 0, true}, {" IS" + form + " NORMALIZED)", -1, false}}
+	case "normalize":
+		form := constant()
+		if form != "" {
+			form = ", " + form
+		}
+		return []syntaxPart{{"NORMALIZE(", 0, false}, {form + ")", -1, false}}
+	case "pg_collation_for":
+		return list("COLLATION FOR (")
+	case "overlay":
+		return list("OVERLAY(", " PLACING ", " FROM ", " FOR ")
+	case "position":
+		return []syntaxPart{{"POSITION((", 1, false}, {") IN (", 0, false}, {"))", -1, false}}
+	case "substring":
+		if args[1].typ == catalog.OIDInt4 {
+			return list("SUBSTRING(", " FROM ", " FOR ")
+		}
+		if len(args) == 3 {
+			return list("SUBSTRING(", " SIMILAR ", " ESCAPE ")
+		}
+	case "btrim", "ltrim", "rtrim":
+		side := map[string]string{"btrim": "BOTH", "ltrim": "LEADING", "rtrim": "TRAILING"}[name]
+		if len(args) == 1 {
+			return []syntaxPart{{"TRIM(" + side + " FROM ", 0, false}, {")", -1, false}}
+		}
+		return []syntaxPart{{"TRIM(" + side + " ", 1, false}, {" FROM ", 0, false}, {")", -1, false}}
+	}
+	return nil
 }
 
 func (p *exprPrinter) add(s string) { p.buf = append(p.buf, s...) }
@@ -972,9 +1067,16 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 		}
 		p.add(")")
 	case ruleSyntax:
-		p.add(n.name)
-		p.expr(n.args[0], false)
-		p.add(")")
+		for _, part := range n.syntax {
+			p.add(part.text)
+			switch {
+			case part.arg < 0:
+			case part.operand:
+				p.operand(n.args[part.arg], false, n)
+			default:
+				p.expr(n.args[part.arg], false)
+			}
+		}
 	case ruleKeyword:
 		p.add(n.name)
 		if len(n.args) > 0 {
@@ -1112,7 +1214,7 @@ func (p *exprPrinter) constant(n *ruleNode, label bool) {
 	}
 	p.add(quoteLiteral(n.name))
 	if label && n.typ != parsefunc.UnknownOID {
-		p.add("::" + p.typeName(n.typ, -1))
+		p.add("::" + p.typeName(n.typ, n.typmod))
 	}
 }
 

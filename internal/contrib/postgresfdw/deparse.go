@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -403,7 +404,8 @@ func (d *deparser) valuesRow(tbl *catalog.Table, targetAttrs []int, pindex int) 
 		if isGenerated(tbl, attno) {
 			d.WriteString("DEFAULT")
 		} else {
-			d.printf("$%d", pindex)
+			d.WriteByte('$')
+			d.WriteString(strconv.Itoa(pindex))
 			pindex++
 		}
 	}

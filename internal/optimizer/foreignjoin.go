@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"math/bits"
 	"slices"
 
@@ -115,10 +116,13 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		return nil
 	}
 	j := &FdwJoin{Type: parser.JoinInner, Outer: outer.foreign, Inner: inner.foreign, OnSel: 1}
-	usable := true
+	// A remote query has no place for a value that is computed below its join.
+	usable := !slices.ContainsFunc(s.holders, func(at RelSet) bool {
+		return relsSubset(at, joinrel.Relids) && at != joinrel.Relids
+	})
 	if sj != nil {
 		j.Type = sj.Jointype
-		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
+		usable = usable && (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
 			relsSubset(sj.MinLefthand, outer.Relids) && relsSubset(sj.MinRighthand, inner.Relids)
 		if j.Type == parser.JoinSemi && s.classReadAbove(inner.Relids, joinrel.Relids) {
 			usable = false
@@ -151,6 +155,9 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		default:
 			plain = append(plain, ri.clause)
 		}
+	}
+	if j.Type == parser.JoinSemi {
+		j.OnSel = s.semiAntiJoinFactorsFor(outer, inner, j.Type, clauses).outerMatchFrac
 	}
 	slices.SortStableFunc(j.On, func(a, b Expr) int { return a.Pos() - b.Pos() })
 	j.On = append(j.On, onEqual...)
@@ -194,30 +201,41 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 // in one with a relation outside joinrel is in the reltarget of joinrel
 // (generate_base_implied_equalities).
 func (s *searchCtx) classReadAbove(inner, joinrel RelSet) bool {
-	classes := map[int]RelSet{}
-	sides := func(yield func(id int, side RelSet)) {
+	return len(s.classColumnsAbove(inner, joinrel)) > 0
+}
+
+// classColumnsAbove are the members of classes that have relations outside joinrel
+// too, as far as they are columns of rels.
+func (s *searchCtx) classColumnsAbove(rels, joinrel RelSet) []Expr {
+	sides := func(yield func(id int, side RelSet, e Expr)) {
 		for _, ri := range s.clauses.all {
 			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
 				continue
 			}
-			yield(ri.ecID, ri.leftRelids)
-			yield(ri.ecID, ri.rightRelids)
+			yield(ri.ecID, ri.leftRelids, ri.leftKey)
+			yield(ri.ecID, ri.rightRelids, ri.rightKey)
 		}
 	}
-	sides(func(id int, side RelSet) {
-		if relsSubset(side, inner) {
+	classes, above := map[int]RelSet{}, map[int]bool{}
+	sides(func(id int, side RelSet, _ Expr) {
+		if relsSubset(side, rels) {
 			classes[id] |= side
 		}
 	})
-	above := false
-	sides(func(id int, side RelSet) {
+	sides(func(id int, side RelSet, _ Expr) {
 		if in := classes[id]; in != 0 && !relsSubset(side, joinrel) {
 			// The clause of an outer join makes its sides no members of one class.
 			_, sameSide := s.nullableSidesOf(side | in)
-			above = above || sameSide
+			above[id] = above[id] || sameSide
 		}
 	})
-	return above
+	var out []Expr
+	sides(func(id int, side RelSet, e Expr) {
+		if above[id] && relsSubset(side, rels) {
+			out = append(out, e)
+		}
+	})
+	return out
 }
 
 // derivedEquality writes an equality of an equivalence class with the outer side
@@ -283,6 +301,7 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Alias, scan.RTIndex, scan.RTID, scan.RowMark = "", 0, 0, 0
 	scan.CtidColumn, scan.NeedCtid, scan.MarkCtid, scan.TableoidColumn, scan.need = false, false, false, false, nil
+	scan.marker, scan.Known = false, nil
 	scan.rowCopies, scan.recheck, scan.localJoin, scan.localCols = nil, nil, nil, nil
 	scan.LockParentOID, scan.InheritParentOID, scan.SkipIfVanished = 0, 0, false
 	scan.schema, scan.relCols, scan.Rels = nil, nil, nil
@@ -319,6 +338,9 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 		c.columns = append(c.columns, col.coord)
 		scan.schema = append(scan.schema, col.in.Scan.schema[col.at])
 		scan.relCols = append(scan.relCols, foreignRelCol{base, at})
+		if base.marker && at == len(base.schema)-1 && !slices.ContainsFunc(c.nullable(), func(b *FdwRelContext) bool { return b.Scan == base }) {
+			scan.Known = append(scan.Known, KnownColumn{i, base.Table.OID})
+		}
 		scan.Table.Columns = append(scan.Table.Columns, stored)
 	}
 	c.Scan = scan
@@ -355,6 +377,7 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 	for _, list := range done {
 		quals = append(quals, list...)
 	}
+	open = append(open, s.classColumnsAbove(relids, relids)...)
 	return foreignNeedAbove(c, func(*foreignNeed) []Expr { return quals }, open)
 }
 
@@ -378,22 +401,47 @@ func (c *FdwRelContext) subproblems() []*searchCtx {
 	return out
 }
 
+// semiJoinRestrictions are the restrictions of the relations in c that a semi join
+// checks.
+func (c *FdwRelContext) semiJoinRestrictions() (out []Expr) {
+	if c.Join == nil {
+		return nil
+	}
+	if c.Join.Type == parser.JoinSemi {
+		for _, b := range c.Join.Inner.BaseContexts() {
+			out = append(out, b.Restrict...)
+		}
+	} else {
+		out = c.Join.Inner.semiJoinRestrictions()
+	}
+	return append(out, c.Join.Outer.semiJoinRestrictions()...)
+}
+
 // foreignNeedAbove finds the output columns that something other than the
 // conditions that are done reads, by the query they are in.
 func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
+	pulled := c.semiJoinRestrictions()
+	var restrict []Expr // an EXISTS can have some of more than one relation
 	for _, b := range c.BaseContexts() {
-		quals := append(slices.Clone(done(b.Scan.need)), b.Restrict...)
+		restrict = append(restrict, b.Restrict...)
+	}
+	for _, b := range c.BaseContexts() {
+		quals := append(slices.Clone(done(b.Scan.need)), restrict...)
 		if b.Scan.need != nil {
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {
-				if o.Scan.need == b.Scan.need {
+				if o.Scan.need.sameQuery(b.Scan.need) {
 					scans = append(scans, o.Scan)
 				}
 			}
 			quals = append(quals, b.Scan.need.impliedIn(scans...)...)
 		}
-		read := b.Scan.need.columnsAbove(b.Scan, quals)
+		need := b.Scan.need
+		if _, whole := need.rowValue(b.Scan); whole {
+			need = need.withoutRow(b.Scan)
+		}
+		read := need.columnsAbove(b.Scan, quals, pulled)
 		for i := range read {
 			if at := c.OutputColumn(b.Offset + i); at >= 0 && read[i] {
 				out[at] = true
@@ -420,15 +468,16 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 // columnsAbove is columns for a relation under a join that checked quals. The
 // planner's clause and the conjunct as written are only taken for the same if
 // they name the same columns: a clause derived from others has the position of
-// one of them.
-func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
+// one of them. pulled are the restrictions of relations of sublinks: the conjunct
+// that had such a sublink is done only if they are.
+func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals, pulled []Expr) []bool {
 	if n == nil {
 		return n.columns(scan, quals)
 	}
 	// A condition can also come back changed, or as several (an IN). It is done
 	// if everything it reads is read by those of quals.
 	covered := map[foreignRefPos]bool{}
-	for _, q := range quals {
+	for _, q := range slices.Concat(quals, pulled) {
 		walkForeignExpr(q, func(e Expr) {
 			if x, ok := e.(*ColumnRef); ok {
 				covered[foreignRefPos{x.Name, x.Pos()}] = true
@@ -497,10 +546,16 @@ func (c *FdwRelContext) ToOutput(list []Expr) ([]Expr, error) {
 // the order of its target list. -n stands for a copy of the row of the relation
 // with RTIndex n.
 func (c *FdwRelContext) Target() []int {
+	return slices.DeleteFunc(c.target(), func(i int) bool {
+		return slices.ContainsFunc(c.Scan.Known, func(k KnownColumn) bool { return k.Column == i })
+	})
+}
+
+func (c *FdwRelContext) target() []int {
 	var out []int
 	if c.Join != nil && (c.costing || c.search == nil || !c.search.isWholeQuery(c.Rel.Relids)) {
 		for _, in := range []*FdwRelContext{c.Join.Outer, c.Join.Inner} {
-			for _, i := range in.Target() {
+			for _, i := range in.target() {
 				if i < 0 {
 					if in == c.Join.Outer || c.Join.Type != parser.JoinSemi {
 						out = append(out, i)
@@ -512,11 +567,25 @@ func (c *FdwRelContext) Target() []int {
 		}
 		return out
 	}
-	rank := make([]int, len(c.Needed))
+	rank := map[int]int{}
 	var conds []int // the columns that only conditions read
 	var returned []int
-	for i := range c.Needed {
-		if c.Needed[i] {
+	needed := c.Needed
+	for _, b := range c.BaseContexts() {
+		if at, whole := b.Scan.need.rowValue(b.Scan); whole {
+			rank[-b.Scan.RTIndex] = at
+			if inReturning := b.Scan.need.returned > 0 && at >= b.Scan.need.returned-1; !inReturning {
+				out = append(out, -b.Scan.RTIndex)
+			} else if !b.Scan.copiesRow() {
+				returned = append(returned, -b.Scan.RTIndex)
+			}
+			if c.Join == nil {
+				needed = c.Scan.need.withoutRow(c.Scan).columns(c.Scan, c.Restrict)
+			}
+		}
+	}
+	for i := range needed {
+		if needed[i] {
 			var inList bool
 			if rank[i], inList = c.firstUse(i); inList {
 				if rel, _ := c.Scan.RelColumn(i); rel != nil && rel.need != nil && rel.need.returned > 0 && rank[i] >= rel.need.returned-1 {
@@ -536,7 +605,9 @@ func (c *FdwRelContext) Target() []int {
 	copies := c.rowCopies()
 	slices.SortStableFunc(copies, func(a, b *FdwRelContext) int { return a.Scan.markOrder() - b.Scan.markOrder() })
 	for _, b := range copies {
-		out = append(out, -b.Scan.RTIndex)
+		if !slices.Contains(out, -b.Scan.RTIndex) {
+			out = append(out, -b.Scan.RTIndex)
+		}
 	}
 	return slices.Concat(out, returned, conds)
 }
@@ -568,6 +639,53 @@ func (c *FdwRelContext) RowRefs() []FdwRowRef {
 		}
 	}
 	return out
+}
+
+// RowValues are the relations of a join whose rows the query names in its lists.
+// Target has each as one value, for the columns that are given.
+func (c *FdwRelContext) RowValues() []FdwRowRef {
+	var out []FdwRowRef
+	if c.Join == nil {
+		return nil
+	}
+	for _, b := range c.BaseContexts() {
+		if _, whole := b.Scan.need.rowValue(b.Scan); !whole {
+			continue
+		}
+		r := FdwRowRef{Rel: b}
+		for i, col := range b.Scan.Table.Columns {
+			if at := c.OutputColumn(b.Offset + i); at >= 0 && !col.Dropped {
+				r.Columns = append(r.Columns, at)
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// rowValue finds the first use of the name of scan as a value in the lists of the
+// query, as firstUse counts them.
+func (n *foreignNeed) rowValue(scan *ForeignScan) (at int, ok bool) {
+	if n == nil || n.all || n.rows || n.wholeRow || scan.renamed || scan.member {
+		return 0, false
+	}
+	alias := scan.nameInQuery()
+	if schemaHasColumn(scan.schema, alias) {
+		return 0, false
+	}
+	at = slices.Index(n.refs.seq, foreignRef{"", alias})
+	return at, at >= 0
+}
+
+// withoutRow is n without the uses of the name of scan as a value.
+func (n *foreignNeed) withoutRow(scan *ForeignScan) *foreignNeed {
+	out := *n
+	out.refs.cols = maps.Clone(n.refs.cols)
+	alias := scan.nameInQuery()
+	by := maps.Clone(out.refs.cols[alias])
+	delete(by, "")
+	out.refs.cols[alias] = by
+	return &out
 }
 
 // nullable are the relations an outer join of c can replace by NULLs.
@@ -612,9 +730,10 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 	}
 	alias := rel.nameInQuery()
 	name, key := rel.schema[col].Name, rel.needKey
+	_, whole := rel.need.rowValue(rel)
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {
-			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias) {
+			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias && !whole) {
 				return true
 			}
 			n++
@@ -694,10 +813,7 @@ func (c *FdwRelContext) RelationIndex() int {
 	if c.search == nil {
 		return n + c.joinNumber
 	}
-	for lev := 2; lev < len(c.search.joinrels); lev++ {
-		n += len(c.search.joinrels[lev])
-	}
-	return n
+	return n + c.search.joinRelsBefore + c.search.joinRelCount()
 }
 
 // foreignPathOf looks through sorts for a foreign path that is all of p.

@@ -118,9 +118,6 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 		{"non-aggregate child (set op)",
 			"select u.a, t1.b from t1, (select a from t1 except select a from t1) u " +
 				"where t1.a = u.a and u.a > 0"},
-		{"non-passthrough targetlist",
-			"select u.a, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u " +
-				"where t1.a = u.a and u.s > 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := planSQL(t, cat, tc.sql)
@@ -133,6 +130,16 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 				t.Error("no Filter above the wrapper — a declined conjunct must stay leaf-local, not be dropped")
 			}
 		})
+	}
+}
+
+// TestSubqueryPushQualIntoWhere: a condition on an expression over the grouping
+// columns is checked before the rows are grouped.
+func TestSubqueryPushQualIntoWhere(t *testing.T) {
+	plan := planSQL(t, subqueryScanFixture(t),
+		"select u.a, u.c, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u where t1.a = u.a and u.s > 0")
+	if len(cipBodyLeafFilters(plan)) != 1 || findFilterOnAgg(plan) != nil {
+		t.Errorf("the condition is not on the scan below the aggregation")
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
 // simplifier carries the state of eval_const_expressions_context.
@@ -259,7 +260,16 @@ func (s *simplifier) evalFunction(key foldKey, fn uint32, result Base, inColl ui
 	if inColl != 0 && inColl != parsefunc.DefaultCollationOID {
 		parsefunc.Fail("constant expression with a collation")
 	}
+	if len(args) == 1 && widening[fn] {
+		return &Const{Base: result, Value: args[0].(*Const).Value}
+	}
 	return &Const{Base: result, Value: s.output(result.TypeOID, s.eval(sql(), result.TypeOID))}
+}
+
+// widening has the casts of integers to larger types, which keep the text.
+var widening = map[uint32]bool{
+	313: true, 754: true, 481: true, // int2 to int4 and int8, int4 to int8
+	1782: true, 1740: true, 1781: true, // int2, int4 and int8 to numeric
 }
 
 func (s *simplifier) opSQL(op uint32, args []Node) string {
@@ -415,9 +425,8 @@ func (s *simplifier) callSQL(f *FuncExpr) string {
 }
 
 // dropLengthCoercion is the planner support function of the length coercions
-// (varchar_support, numeric_support, varbit_support, TemporalSimplify): one
-// that cannot change the value becomes a relabeling. interval_support is left
-// out; the function then ships as written.
+// (varchar_support, numeric_support, varbit_support, interval_support,
+// TemporalSimplify): one that cannot change the value becomes a relabeling.
 func dropLengthCoercion(f *FuncExpr) Node {
 	if len(f.Args) < 2 {
 		return nil
@@ -442,6 +451,16 @@ func dropLengthCoercion(f *FuncExpr) Node {
 		noop = newMod < 4 || oldMod >= 4 && scale(oldMod) == scale(newMod) && precision(newMod) >= precision(oldMod)
 	case 1687: // varbit
 		noop = newMod <= 0 || oldMod > 0 && oldMod <= newMod
+	case 1200: // interval
+		noop = newMod < 0
+		if !noop {
+			oldField, newField := datetime.IntervalLeastField(int64(oldMod)), datetime.IntervalLeastField(int64(newMod))
+			oldPrec, newPrec := int32(0xFFFF), newMod&0xFFFF
+			if oldMod >= 0 {
+				oldPrec = oldMod & 0xFFFF
+			}
+			noop = newField <= oldField && (oldField > 0 || newPrec >= 6 || newPrec >= oldPrec)
+		}
 	case 1961, 1967, 1968, 1969: // timestamp, timestamptz, time, timetz
 		noop = newMod < 0 || newMod == 6 || oldMod >= 0 && newMod >= oldMod
 	}

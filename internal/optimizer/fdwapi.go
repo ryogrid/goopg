@@ -69,6 +69,9 @@ type FdwRelContext struct {
 	// read is Needed without the columns that are fetched only as a part of the
 	// row's copy, or nil if that is the same.
 	read []bool
+	// joined are the columns that conditions of the join search on this and other
+	// relations read. They are not all in the statement.
+	joined []int
 	// costing is set while the paths of a join are made: only later the target of
 	// the whole query's join becomes the select list
 	// (apply_scanjoin_target_to_paths).
@@ -199,14 +202,25 @@ func (c *FdwRelContext) NewPath(rows, startup, total float64, pathkeys []PathKey
 // Selectivity is clauselist_selectivity for conjuncts in the relation's
 // coordinates, or for a join in those of the join search.
 func (c *FdwRelContext) Selectivity(clauses []Expr) float64 {
-	if c.Join != nil {
-		moved, err := c.allToOutput(clauses)
-		if err != nil {
-			return 1
-		}
-		clauses = moved
+	if c.Join == nil {
+		return clauseSelectivity(combineAnd(clauses), c.Scan)
 	}
-	return clauseSelectivity(combineAnd(clauses), c.Scan)
+	sel := 1.0
+	var single []Expr
+	for _, e := range clauses {
+		if c.search != nil { // a join of UPDATE or DELETE has none
+			if joins := buildRestrictInfos([]Expr{e}, 0, c.search.itemSpans).all; len(joins) == 1 {
+				sel *= c.search.joinClauseSelectivity(joins[0])
+				continue
+			}
+		}
+		single = append(single, e)
+	}
+	moved, err := c.allToOutput(single)
+	if err != nil || len(moved) == 0 {
+		return sel
+	}
+	return sel * clauseSelectivity(combineAnd(moved), c.Scan)
 }
 
 // QualCost is cost_qual_eval.
@@ -275,8 +289,8 @@ func sublinkReadsParams(e Expr) (found bool) {
 // rowHeaderWidth is MAXALIGN(SizeofHeapTupleHeader).
 const rowHeaderWidth = 24
 
-// identityWidth is the width of the columns that only identify rows, besides a
-// ctid that is a needed column.
+// identityWidth is the width of the rows that are read as one value and of the
+// columns that only identify rows, besides a ctid that is a needed column.
 func (c *FdwRelContext) identityWidth() int {
 	switch {
 	case c.Upper != nil:
@@ -288,7 +302,7 @@ func (c *FdwRelContext) identityWidth() int {
 	copied, member := c.Scan.copiesRow(), c.Scan.member || c.Scan.tree != nil
 	if copied && member && c.Scan.tree == nil {
 		width = varlenaDefaultWidth // converted to the parent's row type
-	} else if copied {
+	} else if _, named := c.Scan.need.rowValue(c.Scan); copied || named {
 		width = rowHeaderWidth + tableDataWidth(c.Scan.Table)
 	}
 	if member && (copied || c.Scan.tree != nil) {

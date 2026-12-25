@@ -3,6 +3,7 @@ package array
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -300,7 +301,7 @@ func (r *reader) element() (Elem, *InputError) {
 
 // Text is array_out.
 func (v Value) Text(delim byte) string {
-	return v.render(delim, func(b *strings.Builder, i int) {
+	return v.Render(delim, func(b *strings.Builder, i int) {
 		if e := v.Elems[i]; e.Null {
 			b.WriteString("NULL")
 		} else {
@@ -309,8 +310,8 @@ func (v Value) Text(delim byte) string {
 	})
 }
 
-// render writes the bounds and braces around the elements that elem writes.
-func (v Value) render(delim byte, elem func(*strings.Builder, int)) string {
+// Render writes the bounds and braces around the elements that elem writes.
+func (v Value) Render(delim byte, elem func(*strings.Builder, int)) string {
 	if len(v.Dims) == 0 {
 		return "{}"
 	}
@@ -563,6 +564,18 @@ func (v Value) Slice(lower, upper []*int) Value {
 			scale *= v.Dims[d]
 		}
 		out.Elems[i] = v.Elems[offset]
+	}
+	return out
+}
+
+// Items is an array of the items of v with the given numbers, which has an item for each
+// subscript of the first dimension. The first subscript is lower.
+func (v Value) Items(numbers []int, lower int) Value {
+	size := len(v.Elems) / v.Dims[0]
+	out := Value{Dims: slices.Clone(v.Dims), Lower: slices.Clone(v.Lower), Elems: make([]Elem, 0, len(numbers)*size)}
+	out.Dims[0], out.Lower[0] = len(numbers), lower
+	for _, n := range numbers {
+		out.Elems = append(out.Elems, v.Elems[n*size:(n+1)*size]...)
 	}
 	return out
 }

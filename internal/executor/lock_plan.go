@@ -41,8 +41,117 @@ func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	return node, nil
 }
 
+// TableUse is a table or an index that a running statement or a cursor has open.
+type TableUse struct {
+	OID uint32
+	// Write says that rows are written to the table: all its indexes are open, too.
+	Write bool
+}
+
+// setLockedTables notes the tables that the executor opens for a plan: a
+// partitioned table that is only read is not among them, nor is a pruned partition.
+func (c *Context) setLockedTables(rels []optimizer.PlanRelation, pruned map[uint32]bool) {
+	c.lockedTables = nil
+	n := len(rels)
+	for i := range rels {
+		n += len(rels[i].Indexes)
+	}
+	if n == 0 {
+		return
+	}
+	uses := make([]TableUse, 0, n)
+	for i := range rels {
+		r := &rels[i]
+		if r.Table.View != nil && !r.Table.IsMatView || !r.Write && r.Table.PartitionMethod != "" || r.Root != 0 && pruned[r.Table.OID] {
+			continue
+		}
+		uses = append(uses, TableUse{r.Table.OID, r.Write})
+		for _, idx := range r.Indexes {
+			uses = append(uses, TableUse{OID: idx})
+		}
+	}
+	c.lockedTables = uses
+}
+
+// TakeLockedTables returns those of the plan that LockPlan returned last. A cursor
+// keeps them: its statement does not hold them.
+func (c *Context) TakeLockedTables() []TableUse {
+	uses := c.lockedTables
+	c.lockedTables = nil
+	return uses
+}
+
+// HeldTables are the tables that a running statement keeps in use.
+type HeldTables struct {
+	session *BasicSession
+	uses    []TableUse
+}
+
+// HoldTables keeps the tables of the plan that LockPlan returned last in use until
+// Release is called (checkTableNotInUse).
+func (c *Context) HoldTables() HeldTables {
+	uses := c.TakeLockedTables()
+	s, ok := c.Session.(*BasicSession)
+	if !ok || s == nil || len(uses) == 0 {
+		return HeldTables{}
+	}
+	s.activeMu.Lock()
+	s.activeUses = append(s.activeUses, uses)
+	s.activeMu.Unlock()
+	return HeldTables{s, uses}
+}
+
+// Release can be called again.
+func (h *HeldTables) Release() {
+	s := h.session
+	if s == nil {
+		return
+	}
+	h.session = nil
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	for i := len(s.activeUses) - 1; i >= 0; i-- { // mostly the last one
+		if &s.activeUses[i][0] == &h.uses[0] {
+			s.activeUses = slices.Delete(s.activeUses, i, i+1)
+			return
+		}
+	}
+}
+
+// checkTableNotInUse is CheckTableNotInUse: a statement cannot take away or rewrite
+// a table that an open cursor or a statement around it reads.
+func checkTableNotInUse(ctx *Context, tbl *catalog.Table, stmt string) error {
+	if ctx.relationInUse(TableUse{OID: tbl.OID}) {
+		return usedByActiveQueries(stmt, tbl.Name)
+	}
+	if s, ok := ctx.Session.(*BasicSession); ok && s != nil && s.triggerPendingOn(tbl.OID) {
+		return &ExecError{Code: "55006", Message: fmt.Sprintf("cannot %s \"%s\" because it has pending trigger events", stmt, tbl.Name)}
+	}
+	return nil
+}
+
+// checkIndexNotInUse is CheckTableNotInUse of an index. A table that is written has
+// all its indexes open.
+func checkIndexNotInUse(ctx *Context, idx *catalog.Index, stmt string) error {
+	if ctx.relationInUse(TableUse{OID: idx.OID}) || idx.Table != nil && ctx.relationInUse(TableUse{idx.Table.OID, true}) {
+		return usedByActiveQueries(stmt, idx.Name)
+	}
+	return nil
+}
+
+// relationInUse asks for a use for writing if u is one.
+func (c *Context) relationInUse(u TableUse) bool {
+	s, ok := c.Session.(*BasicSession)
+	return ok && s != nil && s.uses(u) || !u.Write && c.CursorUses != nil && c.CursorUses(u.OID)
+}
+
+func usedByActiveQueries(stmt, name string) error {
+	return &ExecError{Code: "55006", Message: fmt.Sprintf("cannot %s \"%s\" because it is being used by active queries in this session", stmt, name)}
+}
+
 func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, refresh func() error, replan func() (optimizer.Node, error)) (optimizer.Node, error) {
 	if ctx.BackendID == 0 && ctx.TxnLockBackendID == 0 {
+		ctx.lockedTables = nil
 		return node, nil
 	}
 	held := map[uint32]bool(nil)
@@ -93,6 +202,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		// out of date, whatever happened to others.
 		epoch := ExclusiveLockEpoch()
 		if !added || epoch == ctx.LockEpoch {
+			ctx.setLockedTables(rels, pruned)
 			return node, nil
 		}
 		if held == nil {
@@ -112,6 +222,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		rels = optimizer.PlanRelations(node)
 		if before != nil {
 			if keep, err := before.keepPlan(ctx, rels); err != nil || keep {
+				ctx.setLockedTables(rels, nil)
 				return first, err
 			}
 		}
@@ -272,23 +383,40 @@ func generic(ctx *Context) bool {
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx)
-	// The other settings of the session do not get here yet.
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
-			ps.EnablePartitionwiseJoin = v == "on"
-		}
-		if v, ok := ctx.GetSetting("enable_partitionwise_aggregate"); ok {
-			ps.EnablePartitionwiseAggregate = v == "on"
-		}
+	ps := optimizer.DefaultPlannerSettings()
+	if ctx.PlannerSettings != nil {
+		ps = ctx.PlannerSettings()
+		cat = withScanToggles(ctx, cat, ps)
 	}
-	node, err := optimizer.PlanWithSettings(stmt, cat, ps)
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.NestedPlannerSettings(cat, ps).WithContext(ctx.Ctx))
 	if err != nil {
 		if canceled := checkInterrupts(ctx); canceled != nil {
 			return nil, canceled
 		}
 	}
 	return node, err
+}
+
+// withScanToggles gives cat the scan settings of now: a function can have changed them
+// since the statement of the client started.
+func withScanToggles(ctx *Context, cat catalog.Catalog, ps optimizer.PlannerSettings) catalog.Catalog {
+	sp, ok := cat.(*catalog.SearchPathCatalog)
+	if !ok {
+		return cat
+	}
+	indexOnly := true
+	if ctx.GetSetting != nil {
+		v, _ := ctx.GetSetting("enable_indexonlyscan")
+		indexOnly = v != "off"
+	}
+	if sp.DisableSeqScan == !ps.EnableSeqScan && sp.DisableIndexScan == !ps.EnableIndexScan &&
+		sp.DisableBitmapScan == !ps.EnableBitmapScan && sp.DisableIndexOnlyScan == !indexOnly {
+		return cat
+	}
+	cp := *sp
+	cp.DisableSeqScan, cp.DisableIndexScan = !ps.EnableSeqScan, !ps.EnableIndexScan
+	cp.DisableBitmapScan, cp.DisableIndexOnlyScan = !ps.EnableBitmapScan, !indexOnly
+	return &cp
 }
 
 // planLocked makes a plan and locks its relations.

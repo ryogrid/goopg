@@ -197,7 +197,7 @@ func EstimateRows(n Node) int64 {
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
 			return r
 		}
-		return estimateDistinctRows(x.schema, x.Child)
+		return estimateDistinctRows(x)
 	case *DistinctOn:
 		// M0127-P5.6-g-ii: another of the pass-through wrappers whose absence
 		// zeroes every estimate above it (the M0125-0038 class documented
@@ -570,9 +570,11 @@ func filterSelectivity(f *Filter) float64 {
 func estimateSetOp(s *SetOp) int64 {
 	l := EstimateRows(s.Left)
 	r := EstimateRows(s.Right)
-	if l <= 0 || r <= 0 {
+	if l <= 0 && r <= 0 {
 		return 0
 	}
+	// An empty table counts as one row (clamp_row_est).
+	l, r = max(l, 1), max(r, 1)
 	// M0146-0005o: INTERSECT / EXCEPT follow generate_nonunion_paths
 	// (prepunion.c): each arm contributes its group count — its own rows
 	// when the arm is itself grouped, distinct or a set operation
@@ -641,7 +643,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Inner))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	// SEMI/ANTI: the output is a subset of the OUTER, sized by match
@@ -661,7 +663,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -794,7 +796,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Right))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	sel := lateralNLIMatchFraction(j)
@@ -802,7 +804,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -1021,7 +1023,11 @@ func indexScanRows(tbl *catalog.Table, idx *catalog.Index, key Expr, keys []Expr
 	for i := 0; i < nEq; i++ {
 		var cs *catalog.ColumnStats
 		if idx != nil && i < len(idx.Columns) {
-			cs = columnStatsByName(tbl, idx.Columns[i])
+			if idx.Columns[i] != "" {
+				cs = columnStatsByName(tbl, idx.Columns[i])
+			} else if !idx.HasPredicate {
+				cs = indexExprStats(idx, i)
+			}
 		}
 		// `relRows` is what lets a column carrying only the FRACTION form of
 		// its distinct count be read at all — see `variableNumDistinct`.
@@ -1067,7 +1073,13 @@ func indexRangeBoundSelectivity(tbl *catalog.Table, idx *catalog.Index, nEq int,
 		return fallback
 	}
 	colIdx := -1
+	if idx.Columns[nEq] == "" && !idx.HasPredicate && indexExprStats(idx, nEq) != nil {
+		tbl, colIdx = idx.KeyRelation, nEq
+	}
 	for i, c := range tbl.Columns {
+		if colIdx >= 0 {
+			break
+		}
 		if c.Name == idx.Columns[nEq] {
 			colIdx = i
 			break
@@ -1123,6 +1135,8 @@ func tableRows(tbl *catalog.Table) int64 {
 // `dpEntry.rows` from `filteredRows`, and Slice C's 3-part
 // hash-join cost reads the same field for build / probe inputs.
 type baseRelInfo struct {
+	// trivialTarget: a scan of a subquery that does nothing (cost_subqueryscan).
+	trivialTarget bool
 	// lateral are the relations whose columns the leaf reads: leaves of the
 	// statement, or items of the problem once searchOneProblem has the info.
 	lateral    RelSet
@@ -1535,12 +1549,13 @@ func estimateJoin(j *Join) int64 {
 	// costsize.c's JOIN_SEMI / JOIN_ANTI arms; the residual is folded
 	// into `jselec` because a row only counts as matched when the whole
 	// join condition holds.
-	if j.Type == JoinTypeSemi || j.Type == JoinTypeAnti {
+	leftAnti := j.Type == JoinTypeAnti || j.Type == JoinTypeLeft && j.NoMatch
+	if j.Type == JoinTypeSemi || leftAnti {
 		sel := semiJoinMatchFraction(j, r) * joinResidualSelectivity(j)
 		if sel > 1 {
 			sel = 1
 		}
-		if j.Type == JoinTypeAnti {
+		if leftAnti {
 			sel = 1 - sel
 		}
 		return scaleByFloat(l, sel)
@@ -2253,10 +2268,26 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 	if len(groupExprs) == 0 {
 		return 1
 	}
+	groupExprs, child = belowProjects(groupExprs, child)
 
 	var varinfos []groupVarInfo
 	seen := make(map[groupVarKey]bool)
 	for i, ge := range groupExprs {
+		// "If examine_variable is able to deduce anything about the GROUP BY
+		// expression, treat it as a single variable even if it's really more
+		// complicated."
+		if ref, k, ok := exprKeyVariable(ge, child); ok {
+			nd := ref.rawRows
+			if !k.unique {
+				nd = float64(k.stats.ResolvedNDistinct(ref.rawRows))
+			}
+			key := groupVarKey{rel: ref.scan, col: k.name}
+			if !seen[key] {
+				seen[key] = true
+				varinfos = append(varinfos, groupVarInfo{rel: ref.scan, ndistinct: groupVarNDistinct(nd, ref.rawRows), rawRows: ref.rawRows, tableOID: ref.table.OID})
+			}
+			continue
+		}
 		vars, enumerated := groupVarsOfExpr(ge)
 		if len(vars) == 0 && !enumerated {
 			// An expression this package cannot decompose is still a
@@ -2380,15 +2411,44 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 // `pull_var_clause` does not descend into.
 func groupVarsOfExpr(e Expr) ([]*ColumnRef, bool) {
 	var out []*ColumnRef
+	var value []Expr
 	enumerated := walkExprRefs(e, scopeIgnore, exprVisitor{
 		Visit: func(n Expr) bool {
 			if cr, ok := n.(*ColumnRef); ok {
 				out = append(out, cr)
 			}
+			if c, ok := n.(*CaseExpr); ok && c.PlaceHolder {
+				value = append(value, c.Whens[0].Then) // PVC_RECURSE_PLACEHOLDERS
+				return false
+			}
 			return true
 		},
 	})
+	for _, v := range value {
+		vars, all := groupVarsOfExpr(v)
+		out, enumerated = append(out, vars...), enumerated && all
+	}
 	return out, enumerated
+}
+
+// belowProjects returns the columns exprs of child as the expressions that its
+// projections compute, over what is below them.
+func belowProjects(exprs []Expr, child Node) ([]Expr, Node) {
+	for {
+		p, ok := child.(*Project)
+		if !ok {
+			return exprs, child
+		}
+		below := make([]Expr, len(exprs))
+		for i, e := range exprs {
+			cr, ok := e.(*ColumnRef)
+			if !ok || cr.Index < 0 || cr.Index >= len(p.Targets) {
+				return exprs, child
+			}
+			below[i] = p.Targets[cr.Index]
+		}
+		exprs, child = below, p.Child
+	}
 }
 
 // examineGroupVar is `examine_variable` + `get_variable_numdistinct` for one
@@ -2533,30 +2593,7 @@ func setOpExpandsTableHierarchy(so *SetOp) bool {
 	}
 	collect(so, 0)
 	for _, m := range members {
-		// Each member is the child scan, often under the appendrel's
-		// column-translation Project.
-		for {
-			if pr, ok := m.(*Project); ok && pr.Child != nil {
-				m = pr.Child
-				continue
-			}
-			break
-		}
-		var tbl *catalog.Table
-		switch sc := leafBaseScan(m).(type) {
-		case *SeqScan:
-			tbl = sc.Table
-		case *IndexScan:
-			tbl = sc.Table
-		case *IndexOnlyScan:
-			tbl = sc.Table
-		case *BitmapHeapScan:
-			tbl = sc.Table
-		case *TidScan:
-			tbl = sc.Table
-		case *ForeignScan:
-			tbl = sc.Table
-		}
+		tbl := memberTable(m)
 		if tbl != nil && (tbl.PartitionParentOID != 0 || len(tbl.InheritsParentOIDs) > 0) {
 			return true
 		}
@@ -2926,13 +2963,15 @@ func constInt(e Expr) (int64, bool) {
 // take2 P1-25. Upstream's create_distinct_paths calls estimate_num_groups over
 // the distinct clause; goopg returned the child count unchanged, which made a
 // DISTINCT look free and left every node above it sized on the ungrouped count.
-func estimateDistinctRows(schema Schema, child Node) int64 {
+func estimateDistinctRows(d *Distinct) int64 {
+	child := d.Child
 	in := EstimateRows(child)
-	if len(schema) == 0 {
+	if len(d.schema) == 0 {
 		return in
 	}
-	exprs := make([]Expr, 0, len(schema))
-	for i, c := range schema {
+	exprs := make([]Expr, 0, len(d.schema))
+	for _, i := range d.keyCols() {
+		c := d.schema[i]
 		exprs = append(exprs, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
 	}
 	return estimateNumGroups(exprs, child, in)

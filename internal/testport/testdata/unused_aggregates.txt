@@ -1,0 +1,84 @@
+0|100
+1|100
+2|100
+500500
+10
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+7
+Subquery Scan on uv
+  Output: uv.a, uv.n
+  ->  HashAggregate
+        Output: ua.a, count(*), NULL::bigint, NULL::numeric, NULL::bigint, NULL::text
+        Group Key: ua.a
+        ->  Seq Scan on public.ua
+              Output: ua.a, ua.b, ua.c, ua.d
+100
+1
+1
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+100
+0
+0
+6
+7
+8
+9
+100
+100|49601
+100|49701
+{"n":1000,"s":500500}
+1000
+1
+1
+1000
+49600
+100
+1
+1
+Subquery Scan on q
+  Output: q.n
+  ->  HashAggregate
+        Output: ua.a, count(*), NULL::integer[], NULL::json, NULL::text, NULL::boolean
+        Group Key: ua.a
+        ->  Seq Scan on public.ua
+              Output: ua.a, ua.b, ua.c, ua.d
+2

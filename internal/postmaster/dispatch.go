@@ -270,13 +270,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
 		}
-		ectx.SetSetting = func(name, value string, isLocal bool) error {
-			return sess.Set(name, value, isLocal)
-		}
+		ectx.SetSetting = sessionSetSetting(ectx, sess)
 		ectx.PushFunctionConfig = sessionPushFunctionConfig(sess)
 		ectx.PushSessionRole = func(role string) func() {
 			sess.PushRole(role)
@@ -455,6 +454,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// them after <waiting ...> instead of before the step header.
 	// M0100-0005 (eval-plan-qual / eval-plan-qual-trigger).
 	wireNotices(ectx, w)
+	ectx.QueryText = sql
 
 	// Wire pg_prepared_statements session rows into the executor context.
 	if prepStmts != nil {
@@ -643,7 +643,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					} else if code, msg := planErrorFields(planErr); strings.HasPrefix(string(code), "42") && analyzableStmt(ps.Query) != nil {
+					} else if code, msg := planErrorFields(planErr); analysisErrorCode(string(code)) && analyzableStmt(ps.Query) != nil {
 						prepStmts.Delete(ps.Name)
 						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
@@ -2643,7 +2643,10 @@ func isIdentByte(c byte) bool {
 // agrees (e.g. both "postgres") AND whose planner fingerprints agree
 // intentionally still share one entry.
 func planCacheKey(sql string, connDBOid uint32, fingerprint string) string {
-	return strconv.FormatUint(uint64(catalog.NamespaceDBOid(connDBOid)), 10) + "\x00" + fingerprint + "\x00" + normalizeCompatSQL(sql)
+	if len(sql) <= 4096 { // a longer text is made by a program, which spells it the same way each time
+		sql = normalizeCompatSQL(sql)
+	}
+	return strconv.FormatUint(uint64(catalog.NamespaceDBOid(connDBOid)), 10) + "\x00" + fingerprint + "\x00" + sql
 }
 
 // normalizeSQLPreservingLiterals lowercases SQL outside string literals and
@@ -3082,6 +3085,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 		ectx.PgTSConfigRows = func() [][]string {
 			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
+		ectx.PgTSConfigMapRows = func() [][]string {
+			return ptc.PGTSConfigMapRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+		}
 	}
 	// pg_publication must likewise reflect the connecting database's own
 	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
@@ -3222,6 +3228,7 @@ type pgTSDictRowLister interface {
 // M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
 type pgTSConfigRowLister interface {
 	PGTSConfigRowsForDBOid(dbOid uint32) [][]string
+	PGTSConfigMapRowsForDBOid(dbOid uint32) [][]string
 }
 
 // publicationRowsForDBOid builds the pg_publication VirtualRows for dbOid
@@ -3858,6 +3865,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
+	cur.uses = ectx.TakeLockedTables()
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is
@@ -3914,7 +3922,7 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 		out = append(out, []libpq.ErrorField{
 			{Code: libpq.FieldSeverity, Value: "WARNING"},
 			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
-			{Code: libpq.FieldSQLState, Value: "55000"},
+			{Code: libpq.FieldSQLState, Value: "01000"},
 			{Code: libpq.FieldMessage, Value: msg},
 		})
 	}
@@ -3956,4 +3964,18 @@ func subOriginText(origin string) string {
 		return "any"
 	}
 	return origin
+}
+
+// sessionSetSetting sets a parameter of the session. A check that needs the catalog, which
+// the session does not know, comes first.
+func sessionSetSetting(ectx *executor.Context, sess *misc.SessionRegistry) func(name, value string, isLocal bool) error {
+	return func(name, value string, isLocal bool) error {
+		if strings.EqualFold(name, "default_text_search_config") {
+			var err error
+			if value, err = executor.CheckTextSearchConfig(ectx, value); err != nil {
+				return err
+			}
+		}
+		return sess.Set(name, value, isLocal)
+	}
 }

@@ -3,6 +3,7 @@ package storage
 import (
 	"log/slog"
 	"sync"
+	"sync/atomic"
 )
 
 // vmKey identifies a heap relation (without fork) for Visibility Map lookups.
@@ -35,11 +36,11 @@ func vmKeyFor(rel RelFileNode) vmKey { return vmKey{StorageDBOid(rel.DBOid), rel
 type VisibilityMap struct {
 	mu    sync.RWMutex
 	pages map[vmKey][]uint8 // indexed by BlockNumber; bitmask of VM* flags
-	// dropped holds relations DropRelation forgot since the last
-	// VMSaveForks; the save removes their fork files (a TRUNCATE keeps the
-	// relfilenode, so a fork left on disk would hand the new rows the old
-	// bits on the next start). M0146-0063.
-	dropped map[vmKey]bool
+	// dirty holds the relations whose fork file VMSaveForks has to write, or to
+	// remove if they are no longer in pages. A TRUNCATE keeps the relfilenode.
+	dirty map[vmKey]bool
+	// noSync mirrors fsync = off.
+	noSync atomic.Bool
 	// walHook, when set, WAL-logs every change of the map (M0146-0063): PG's
 	// visibilitymap_set / visibilitymap_clear are WAL-logged, which is what
 	// makes the map trustworthy after a crash. Called under mu, so the WAL
@@ -97,6 +98,20 @@ func (v *VisibilityMap) logChange(rel RelFileNode, blk BlockNumber, flags uint8)
 	}
 }
 
+func (v *VisibilityMap) touchLocked(key vmKey) {
+	if v.dirty == nil {
+		v.dirty = make(map[vmKey]bool)
+	}
+	v.dirty[key] = true
+}
+
+// SetFsyncDisabled mirrors fsync = off.
+func (v *VisibilityMap) SetFsyncDisabled(off bool) {
+	if v != nil {
+		v.noSync.Store(off)
+	}
+}
+
 func (v *VisibilityMap) bitsFor(key vmKey, blk BlockNumber) uint8 {
 	blocks := v.pages[key]
 	if int(blk) >= len(blocks) {
@@ -112,12 +127,14 @@ func (v *VisibilityMap) setBits(key vmKey, blk BlockNumber, mask uint8) {
 	}
 	blocks[blk] |= mask
 	v.pages[key] = blocks
+	v.touchLocked(key)
 }
 
 func (v *VisibilityMap) clearBits(key vmKey, blk BlockNumber, mask uint8) {
 	blocks := v.pages[key]
 	if int(blk) < len(blocks) {
 		blocks[blk] &^= mask
+		v.touchLocked(key)
 	}
 }
 
@@ -261,6 +278,7 @@ func (v *VisibilityMap) TruncateRel(rel RelFileNode, nblocks BlockNumber) {
 		return
 	}
 	v.pages[key] = pages[:nblocks]
+	v.touchLocked(key)
 }
 
 // DropRelation removes all VM entries for rel. Called on DROP TABLE / TRUNCATE
@@ -290,12 +308,49 @@ func (v *VisibilityMap) dropRelation(rel RelFileNode, logIt bool) {
 		return
 	}
 	delete(v.pages, key)
-	if v.dropped == nil {
-		v.dropped = make(map[vmKey]bool)
-	}
-	v.dropped[key] = true
+	v.touchLocked(key)
 	if logIt {
 		v.logChange(rel, 0, VMWALDropRelation)
+	}
+}
+
+// DropDatabase forgets the relations of a database whose directory is removed.
+func (v *VisibilityMap) DropDatabase(dbOid uint32) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for key := range v.pages {
+		if key.DBOid == dbOid {
+			delete(v.pages, key)
+		}
+	}
+	for key := range v.dirty {
+		if key.DBOid == dbOid {
+			delete(v.dirty, key)
+		}
+	}
+}
+
+// CopyDatabase gives the relations of database dst, a copy of the files of src,
+// the bits of the originals: without them no change in dst would clear a bit of
+// the copied fork, and the next start would read it.
+func (v *VisibilityMap) CopyDatabase(src, dst uint32) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	pages := make(map[vmKey][]uint8)
+	for key, p := range v.pages {
+		if key.DBOid == src {
+			pages[vmKey{dst, key.RelOid}] = append([]uint8(nil), p...)
+		}
+	}
+	for key, p := range pages {
+		v.pages[key] = p
+		v.touchLocked(key)
 	}
 }
 

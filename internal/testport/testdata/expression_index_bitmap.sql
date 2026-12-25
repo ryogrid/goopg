@@ -1,0 +1,67 @@
+-- Bitmap scans whose conditions are on expressions that are keys of the index.
+CREATE FUNCTION plan(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+  FOR line IN EXECUTE 'EXPLAIN ' || q LOOP
+    RETURN NEXT regexp_replace(line, ' width=[0-9]+', '');
+  END LOOP;
+END $$;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE ei (id int PRIMARY KEY, a int, b int, t text);
+INSERT INTO ei SELECT i, (i * 7919) % 5000, i % 100, 'N' || ((i * 31) % 700) FROM generate_series(1, 20000) i;
+INSERT INTO ei SELECT i, NULL, i % 100, NULL FROM generate_series(20001, 20050) i;
+CREATE INDEX ei_a2 ON ei ((a * 2));
+CREATE INDEX ei_lt ON ei (lower(t), b);
+CREATE INDEX ei_b ON ei (b);
+CREATE INDEX ei_part ON ei ((a % 50)) WHERE b < 50;
+VACUUM ANALYZE ei;
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 = 20$q$);
+SELECT plan($q$SELECT * FROM ei WHERE 20 = a * 2$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 < 300$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 BETWEEN 100 AND 400 AND id > 5$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 IN (20, 40, 60)$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 = 20 OR a * 2 = 40$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 = 20 OR lower(t) = 'n5'$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 = 20 OR a * 2 = 44 OR id = 7$q$);
+SELECT plan($q$SELECT * FROM ei WHERE (a * 2 = 20 AND b = 3) OR lower(t) = 'n5'$q$);
+SELECT plan($q$SELECT * FROM ei WHERE lower(t) = 'n5'$q$);
+SELECT plan($q$SELECT * FROM ei WHERE lower(t) = 'n5' AND b = 5$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 IS NULL$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 < 1500 AND b = 5$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 < 1000 AND lower(t) < 'n15'$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a % 50 = 7 AND b < 50$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a % 50 = 7 AND b < 48$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a % 50 = 7$q$);
+SELECT plan($q$SELECT * FROM ei WHERE (a * 2 < 50 OR a * 2 < 70) AND b < 90$q$);
+SELECT plan($q$SELECT * FROM ei WHERE a * 2 = 20 OR a * 2 IS NULL$q$);
+SELECT count(*), sum(id) FROM ei WHERE a * 2 < 300;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 IN (20, 40, 60);
+SELECT count(*), sum(id) FROM ei WHERE a * 2 = 20 OR lower(t) = 'n5';
+SELECT count(*), sum(id) FROM ei WHERE a * 2 = 20 OR a * 2 = 44 OR id = 7;
+SELECT count(*), sum(id) FROM ei WHERE lower(t) IN ('n5', 'n6') AND b > 50;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 IS NULL;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 = 20 OR a * 2 IS NULL;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 < 1500 AND b = 5;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 < 1000 AND lower(t) < 'n15';
+SELECT count(*), sum(id) FROM ei WHERE a % 50 = 7 AND b < 20;
+SET work_mem = '64kB';
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 > 500;
+SELECT count(*), sum(id) FROM ei WHERE a * 2 > 500 AND lower(t) > 'n3';
+EXPLAIN (COSTS OFF) UPDATE ei SET b = 0 WHERE a * 2 = 20;
+UPDATE ei SET b = 0 WHERE a * 2 = 20 RETURNING *;
+EXPLAIN (COSTS OFF) SELECT id FROM ei WHERE a * 2 = 22 FOR UPDATE;
+SELECT id FROM ei WHERE a * 2 = 22 FOR UPDATE;
+DELETE FROM ei WHERE a * 2 = 20 OR lower(t) = 'n5' RETURNING id;
+RESET ALL;
+-- partial indexes on plain columns: the estimate counts the predicate
+CREATE TABLE nu (a int, b int);
+INSERT INTO nu SELECT i % 50, i % 100 FROM generate_series(1, 20000) i;
+CREATE INDEX nu_a ON nu (a) WHERE b < 50;
+CREATE INDEX nu_b ON nu (b) WHERE b < 10;
+VACUUM ANALYZE nu;
+SELECT plan($q$SELECT * FROM nu WHERE a = 7 AND b < 50$q$);
+SELECT plan($q$SELECT * FROM nu WHERE b = 3$q$);
+SET enable_bitmapscan = off;
+SELECT plan($q$SELECT * FROM nu WHERE b = 3$q$);

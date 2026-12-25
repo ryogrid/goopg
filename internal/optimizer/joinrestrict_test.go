@@ -154,6 +154,10 @@ func TestHasNoJoinClauseAtAll(t *testing.T) {
 	if l.hasNoJoinClauseAtAll(newRelOptInfo(0b101, 1, 4)) {
 		t.Error("{rel0,rel2} contains rel0; it is not clauseless")
 	}
+	// The clause inside a join is not one that connects it.
+	if !l.hasNoJoinClauseAtAll(newRelOptInfo(0b011, 2, 4)) {
+		t.Error("no clause connects {rel0,rel1} with anything; it must read as clauseless")
+	}
 }
 
 // TestEquivClassChargedOncePerJoin is 04 §5, the rule this task exists for.

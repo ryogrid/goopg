@@ -1,0 +1,131 @@
+-- to_timestamp, to_date and to_number read their input as formatting.c does
+\pset null NULL
+Null display is "NULL".
+set timezone = 'Europe/Berlin';
+SET
+select to_date('foo', 'YYYY');
+ERROR:  invalid value "foo" for "YYYY"
+DETAIL:  Value must be an integer.
+select to_date('2020 Feb 30', 'YYYY Mon DD');
+ERROR:  date/time field value out of range: "2020 Feb 30"
+select to_date('2020 Foo 30', 'YYYY Mon DD');
+ERROR:  invalid value "Foo" for "Mon"
+DETAIL:  The given value did not match any of the allowed values for this field.
+select to_date('2020-60', 'YYYY-DDD'), to_date('Tuesday 5 January 2021', 'Day DD Month YYYY'), to_date('2020-W05-3', 'IYYY-"W"IW-ID');
+  to_date   |  to_date   |  to_date   
+------------+------------+------------
+ 2020-02-29 | 2021-01-05 | 2020-01-29
+(1 row)
+
+select to_date('2020-W05', 'YYYY-"W"IW');
+ERROR:  invalid combination of date conventions
+HINT:  Do not mix Gregorian and ISO week date conventions in a formatting template.
+select to_date('2020xx01', 'YYYYMM');
+ERROR:  invalid value "xx" for "MM"
+DETAIL:  Value must be an integer.
+select to_date('20201', 'YYYYMM');
+  to_date   
+------------
+ 2020-01-01
+(1 row)
+
+select to_date('21', 'YY'), to_date('5', 'Y'), to_date('520', 'YYY'), to_date('', 'YYYY'), to_date(null, 'YYYY'), to_date('2020', '');
+  to_date   |  to_date   |  to_date   |    to_date    | to_date |    to_date    
+------------+------------+------------+---------------+---------+---------------
+ 2021-01-01 | 2005-01-01 | 1520-01-01 | 0001-01-01 BC | NULL    | 0001-01-01 BC
+(1 row)
+
+select to_date('44 BC', 'YYYY BC'), to_date('20 21', 'CC YY'), to_date('6 bc', 'CC bc'), to_date('2,020 XII', 'Y,YYY RM');
+    to_date    |  to_date   |    to_date    |  to_date   
+---------------+------------+---------------+------------
+ 0044-01-01 BC | 1921-01-01 | 0600-01-01 BC | 2020-12-01
+(1 row)
+
+select to_date('2,x', 'Y,YYY');
+ERROR:  invalid value "2,x" for "Y,YYY"
+select to_date('99999999999', 'YYYY');
+ERROR:  value for "YYYY" in source string is out of range
+DETAIL:  Value must be in the range -2147483648 to 2147483647.
+select to_date('5874898-01-01', 'YYYY-MM-DD');
+ERROR:  date out of range: "5874898-01-01"
+select to_date('60', 'DDD');
+ERROR:  cannot calculate day of year without year information
+select to_date('2020 2021', 'YYYY YYYY');
+ERROR:  conflicting values for "YYYY" field in formatting string
+DETAIL:  This value contradicts a previous setting for the same field type.
+select to_timestamp('2020-13-01', 'YYYY-MM-DD');
+ERROR:  date/time field value out of range: "2020-13-01"
+select to_timestamp('20200102 030405.123456', 'YYYYMMDD HH24MISS.US'), to_timestamp('20200102 030405.1', 'YYYYMMDD HH24MISS.FF3');
+         to_timestamp          |       to_timestamp       
+-------------------------------+--------------------------
+ 2020-01-02 03:04:05.123456+01 | 2020-01-02 03:04:05.1+01
+(1 row)
+
+select to_timestamp('2020-01-02 12:30 PM', 'YYYY-MM-DD HH:MI AM'), to_timestamp('2020-01-02 12:30 a.m.', 'YYYY-MM-DD HH12:MI p.m.');
+      to_timestamp      |      to_timestamp      
+------------------------+------------------------
+ 2020-01-02 12:30:00+01 | 2020-01-02 00:30:00+01
+(1 row)
+
+select to_timestamp('13:00', 'HH:MI');
+ERROR:  hour "13" is invalid for the 12-hour clock
+HINT:  Use the 24-hour clock, or give an hour between 1 and 12.
+select to_timestamp('25:00', 'HH24:MI');
+ERROR:  date/time field value out of range: "25:00"
+select to_timestamp('2020-07-01 10:00 EST', 'YYYY-MM-DD HH24:MI TZ'), to_timestamp('2020-07-01 10:00 -05:30', 'YYYY-MM-DD HH24:MI TZH:TZM'),
+  to_timestamp('2020-07-01 10:00+02', 'YYYY-MM-DD HH24:MIOF'), to_timestamp('2020-07-01 10:00 CEST', 'YYYY-MM-DD HH24:MI TZ');
+      to_timestamp      |      to_timestamp      |      to_timestamp      |      to_timestamp      
+------------------------+------------------------+------------------------+------------------------
+ 2020-07-01 17:00:00+02 | 2020-07-01 17:30:00+02 | 2020-07-01 10:00:00+02 | 2020-07-01 10:00:00+02
+(1 row)
+
+select to_timestamp('2020-07-01 10:00 FOO', 'YYYY-MM-DD HH24:MI TZ');
+ERROR:  invalid value "FOO" for "TZ"
+DETAIL:  Time zone abbreviation is not recognized.
+select to_timestamp('2020-07-01 10:00+17', 'YYYY-MM-DD HH24:MIOF');
+ERROR:  time zone displacement out of range: "2020-07-01 10:00+17"
+select to_timestamp('2020/01/02', 'FXYYYY-MM-DD'), to_timestamp('2020   01', 'YYYY MM'), to_timestamp('2020-01-02', 'YYYY MM DD');
+      to_timestamp      |      to_timestamp      |      to_timestamp      
+------------------------+------------------------+------------------------
+ 2020-01-02 00:00:00+01 | 2020-01-01 00:00:00+01 | 2020-01-02 00:00:00+01
+(1 row)
+
+select to_timestamp('2020  01', 'FXYYYY MM');
+      to_timestamp      
+------------------------
+ 2020-01-01 00:00:00+01
+(1 row)
+
+select to_timestamp('86399 2020', 'SSSSS YYYY'), to_timestamp('2nd 2020', 'DDth YYYY'), to_timestamp('3 2020', 'Q YYYY');
+      to_timestamp      |      to_timestamp      |      to_timestamp      
+------------------------+------------------------+------------------------
+ 2020-01-01 23:59:59+01 | 2020-01-02 00:00:00+01 | 2020-01-01 00:00:00+01
+(1 row)
+
+select pg_typeof(to_timestamp('2020', 'YYYY')), pg_typeof(to_number('1', '9'));
+        pg_typeof         | pg_typeof 
+--------------------------+-----------
+ timestamp with time zone | numeric
+(1 row)
+
+select to_number('foo', '999');
+ERROR:  invalid input syntax for type numeric: " "
+select to_number('1,234.50', '9G999D99'), to_number('-12.3', 'S99.9'), to_number('<12>', '99PR'), to_number('$12', 'L99'), to_number('12-', '99S'),
+  to_number('12.', '99.9'), to_number('1234', '99'), to_number('12.345', '99.99'), to_number('12', '99V99'), to_number('', '9'), to_number('1', '');
+ERROR:  invalid input syntax for type numeric: " "
+select to_number('1 2', '9 9'), to_number('ab12', '"ab"99'), to_number('12th', '99th'), to_number('-1', 'MI9'), to_number('+1', 'SG9');
+ to_number | to_number | to_number | to_number | to_number 
+-----------+-----------+-----------+-----------+-----------
+        12 |        12 |        12 |        -1 |         1
+(1 row)
+
+select to_number('MCMXCIX', 'RN'), to_number(' xiv ', 'rn');
+ to_number | to_number 
+-----------+-----------
+      1999 |        14
+(1 row)
+
+select to_number('IIII', 'RN');
+ERROR:  invalid Roman numeral
+select to_number('1e3', '9EEEE');
+ERROR:  "EEEE" not supported for input

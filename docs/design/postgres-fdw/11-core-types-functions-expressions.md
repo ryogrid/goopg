@@ -323,9 +323,17 @@ The values travel with the planning catalog (`SearchPathCatalog.ParamValues`, as
 
 The class is found once per text and kept with the parameter types. Gate: `pgbench -M simple`, `extended` and `prepared` within 2 % (document 15 §6), and the join above, whose loss in `extended` is expected and reported, not hidden.
 
+**Literals in stored text (P15-26 c).** goopg stores the text of views, defaults, checks, generated columns, index predicates, WHEN, domains and parsed function bodies, where PostgreSQL stores constants. `optimizer.StoredLiterals` finds the date/time literals in the resolved expression, also in domains, arrays and ranges and next to an operand that gives them their type; `rewriteDateTimeLiterals` writes their values in ISO form into the text when the object is made. Not done: multiranges, which have no input function yet, and literals with `E''` or `U&''`.
+
+**Variables of PL/pgSQL in queries (P15-28).** The variables were put into the text of a query, wherever the word appeared: also as
+the target of an INSERT, in an alias, or for a column. Now the names in the parsed query are resolved as for SQL functions: the
+analyzer says which references are columns, and the rest is replaced by typed literals in a copy (`bindStatement`). A name that is
+both is the error of PostgreSQL (42702), or what `#variable_conflict` or `plpgsql.variable_conflict` say. Utility commands get no
+variables. PostgreSQL reads the setting when it compiles the function, goopg when it calls it. A loop parses its queries once.
+
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:
 - DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. money is not folded, as it depends on `lc_monetary`;
-  `default_text_search_config` is due with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.
+  `to_tsvector(text)` is stable and not folded, so `default_text_search_config` need not be in the key. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.
 - `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` in date and time types stay unconverted in a shared plan and are read at execution, so every statement gets its own time. PREPARE and CREATE VIEW freeze them, as in PostgreSQL: there
   the planner has a clock (`PlannerSettings.LiteralClock`) and writes the time into the literal.
 - Stable functions are folded only for estimates, never into the plan.
@@ -380,7 +388,7 @@ older versions in array columns is binary on disk, so no migration; statistics t
 
 **State.** Of the names in pg_proc, 921 cannot be called: 649 implement operators, 25 casts, 120 are support or aggregate functions, 140 are ordinary.
 
-- **Operator and cast functions**: generic. When name lookup finds an unimplemented pg_proc row, find the operator with that `oprcode` (or the cast with that `castfunc`) and evaluate it. `int4eq(1, 2)`, `btint4cmp` (from the comparator) become callable. One file, `executor/builtin_by_oprcode.go`.
+- **Operator and cast functions**: generic. The planner resolves every built-in call to its pg_proc row. If a cast has that `castfunc` or an operator that `oprcode`, the call runs as the cast or the operator: `int4eq(1, 2)`, `date(ts)`, `int4(x)`. New functions are registered by their OID in `executor/builtin_procs.go` and called with arguments of the declared types; an operator whose function is registered runs it (inet, geometry, jsonb).
 - **Needed for the lists**: `make_interval` (named arguments and defaults from §2; defaults of built-ins are in `system_functions.sql`), OVERLAPS (all `overlaps` forms as in system_functions.sql and date.c; grammar `row OVERLAPS row` → function call, "wrong number of parameters on left side of OVERLAPS expression"),
   `jsonb_typeof`/`json_typeof`, inet functions (`host, text, abbrev, family, masklen, netmask, network, broadcast, hostmask, set_masklen, inet_same_family, inet_merge`),
   `int[] = ARRAY[...]` (types `int4[]`, solved by operator resolution on both sides), point operators `~=`, `<->`, `<@`; `pt = pt` → 42883.
@@ -411,7 +419,13 @@ A qualified operator class in `CREATE INDEX ... (a s.opc)` is a syntax error, an
 
 goopg has no `error_context_stack`; `ExecError.Context` is written at single places, and `wrapSQLFunctionContext` (`plpgsql_runtime.go:22`) puts the outer line first, where PostgreSQL puts the inner first.
 
-**Change.** `Context.errContext []func() string` with push and pop. A line is added when an error passes a level, or when a notice is sent: `ExecError.AddContext(line)` appends. Then:
+**Change** (`executor/error_context.go`). `Context.errContexts` is the stack, an immutable list, so that a
+context made for a query inherits it. An entry has `errContext(ctx, err) string`, which works as a callback of PostgreSQL: it gives the line, or turns the
+position of the error into one in its query and gives none. The whole stack is rendered where the error is first met, by
+`ctx.withErrContext(err)`, before the state which the entries report changes; for an error that has its context this does nothing, so `RAISE;` and
+`PG_EXCEPTION_CONTEXT` are right. (Adding a line at each level on the way out would not give a notice its context, nor a handler the outer lines.)
+`ctx.inErrContext(entry, run)` pushes an entry for run; `ctx.noticeContext()` is the text for a notice and for `PG_CONTEXT`.
+Compile errors of a body point into the statement that has the body as a literal, as `function_parse_error_transpose` does. The entries:
 
 | Level | Lines | Oracle |
 |---|---|---|
@@ -434,8 +448,16 @@ goopg has no `error_context_stack`; `ExecError.Context` is written at single pla
 
 ## 12. Text search
 
-**State.** initdb writes rows of pg_ts_* for a hosted PostgreSQL (`initdb/pg_ts_bootstrap*.go`, `pg_ts_snowball_generated.go`), but the live views show none of the configurations.
-Users' configurations are stored by DDL (`catalog.UserTSConfig`, `UserTSDict`), without the snowball template. `default_text_search_config` is `pg_catalog.simple`; PostgreSQL's initdb selects `english`.
+**State.** Done: stages A, B and C: the parser, both types with input, output, send and receive, tsvector with its functions (`to_tsvector` of text, `strip`, `setweight`,
+`ts_delete`, `ts_filter`, `||`, `length`, conversions with arrays), tsquery with its functions and operators (`to_tsquery` and the like, `@@`, `&&`, `!!`, `<->`, `@>`, `numnode`, `querytree`).
+These operators run as calls of their functions (`parsefunc.TextSearchOperator`), like the one of a user. Open: the dictionary templates synonym, ispell and thesaurus
+(using one is an error, 0A000), `to_tsvector` of json, ORDER BY and min/max on both types (they compare the text), btree indexes on it.
+
+- `internal/tsearch` holds the built-in rows (`catalog_*_generated.go`, from the .dat files and snowball_create.pl), which both initdb and the live views read.
+- A tsvector or a tsquery is stored as its canonical text, like jsonb, not in PostgreSQL's disk layout. Two equal vectors have the same text.
+- `ctx.textSearchConfig` builds a configuration once per statement.
+- initdb writes `default_text_search_config` from lc_ctype (`find_matching_ts_config`); C and POSIX give english.
+- The configurations of the 29 languages cannot be dropped (0A000): their rows belong to no database. PostgreSQL drops them.
 
 **Size.** The C code is 19.7k lines (tsearch/, utils/adt/ts*.c) without the generated Snowball stemmers (35.3k lines); stop word files 18.7 KB for 15 languages; 147 pg_proc rows, 24 operators.
 The upstream entries (465, 468, 474, 477) need stages A–C, about 6k lines of Go by hand.
@@ -447,15 +469,15 @@ The words were the stop words of all languages, words from pg_description and th
 | Stage | Content | Size |
 |---|---|---|
 | A | Built-in configurations, dictionaries, templates, parser and maps in the live catalog, from the bootstrap data; name lookup by `search_path`; `regconfig`/`regdictionary` input and output; default configuration `english`, also in the written postgresql.conf | M |
-| B | `internal/tsearch`: types tsvector and tsquery with PostgreSQL's binary layout, input and output (tsvector_parser.c, tsquery.c); default parser (wparser_def.c, a state table, 1:1); `parsetext`; dictionaries simple and synonym; `to_tsvector`, `to_tsquery`, `plainto_`, `phraseto_`, `websearch_to_tsquery`, `length`, `strip`, `setweight`, `@@`, `||`, comparison | L |
-| C | Generated stemmers (`tools/snowball2go`, output in `internal/tsearch/snowball`), snowball dictionary with embedded stop words | M |
+| B | `internal/tsearch`: types tsvector and tsquery, input and output (tsvector_parser.c, tsquery.c); default parser (wparser_def.c, a state table, 1:1); `parsetext`; dictionaries simple and synonym; `to_tsvector`, `to_tsquery`, `plainto_`, `phraseto_`, `websearch_to_tsquery`, `length`, `strip`, `setweight`, `@@`, `||`, comparison | L |
+| C | Generated stemmers (`scripts/gen-snowball.py`, output in `internal/tsearch/snowball`), snowball dictionary with embedded stop words | M |
 | D | `ts_rank*`, `ts_headline`, `ts_debug`, `ts_lexize`, `ts_parse`, `ts_stat`, `tsvector_update_trigger`, json variants, `ts_rewrite`, `ts_delete/filter` | L |
 | E | GIN and GiST operator classes, `ts_typanalyze`, `ts_selfuncs`, thesaurus and ispell | L |
 
 Order A, B, C. D and E are not needed by any list; they are ordinary compatibility work, to be scheduled by the owner. The first use of a language builds its tables, not program start.
 
 **Decisions.** `to_tsvector(regconfig, text)` is immutable, the one-argument form stable. In postgres_fdw a
-`regconfig` or `regdictionary` constant is shippable if its OID is below FirstNormalObjectId or its object is shippable; this rule is missing, see §8. Character classes in the parser use the database's locale (`t_isalpha`); test with C and UTF-8.
+`regconfig` or `regdictionary` constant is shippable if its OID is below FirstNormalObjectId or its object is shippable(`constShippable`); a literal in that argument is a regconfig, not a text. Character classes in the parser use the database's locale (`t_isalpha`); test with C and UTF-8.
 **Tests.** regress `tstypes`, `tsearch` (parts), `tsdicts`; the word list above, reduced to 200 words per language, as a fixture.
 
 ## 13. Whole rows: the value side
@@ -550,9 +572,9 @@ Total about 13–16k lines by hand, of these 6k text search, plus 43k generated.
 | P15-11 | Error context stack: a) PL/pgSQL, SPI, SQL functions, b) lock waits, c) COPY, d) partition DETAIL, DROP ROLE, type names | c: P15-8d for column text | L | `executor/{plpgsql_runtime,context,copy}.go`, `operators_{storage,upsert}.go`, `unique_insert.go` | texts against PostgreSQL; isolation lock timeout | 1310, 1311; modify 2 (\copy) |
 | P15-12 | Whole-row values: record_in, CONTEXT, `record_eq`/`record_cmp` | P15-8c; plan side: document 14 | M | `executor/expr.go`, `contrib/postgresfdw` | regress rowtypes; §13 cases | 1290; with 14: join 3, modify 1 |
 | P15-13 | pg_stat_get_activity | — | S | `catalog/builtin_srf_columns.go`, `optimizer/planner_builtin_srf.go`, `initdb/pg_stat_activity_view.go` | view and function agree; upstream script | 4276 |
-| P15-14 | Text search stage A: catalog, regconfig, default configuration | P15-8d | M | `initdb`, `catalog/sys_pg_ts_*.go`, `executor` | `\dF`, `\dFd` as in PostgreSQL | — |
-| P15-15 | Stage B: types, parser, simple dictionary, functions, `@@` | P15-14, P15-1b | L | new `internal/tsearch` | regress tstypes, tsearch (parts) | 465, 468, 474, 477 if the configuration maps to `simple`; see note |
-| P15-16 | Stage C: generated stemmers, stop words | P15-15 | M | new `tools/snowball2go`, `internal/tsearch/snowball` | word fixture for 29 languages | the same, for `english` |
+| P15-14 | Text search stage A: catalog, regconfig, default configuration | P15-8d | M | `initdb`, `catalog/sys_pg_ts_*.go`, `executor` | `\dF`, `\dFd` as in PostgreSQL | done |
+| P15-15 | Stage B: types, parser, simple dictionary, functions, `@@` | P15-14, P15-1b | L | new `internal/tsearch` | regress tstypes, tsearch (parts) | 465, 468, 474, 477; done |
+| P15-16 | Stage C: generated stemmers, stop words | P15-15 | M | `scripts/gen-snowball.py`, `internal/tsearch/snowball` | word fixture for 29 languages | the same, for `english`; done |
 | P15-17 | Remaining built-ins, by family; text search D and E | P15-9, P15-15 | L each | — | regress per family | none |
 | P15-18 | Values of generated columns, columns of a domain over an array, enum values in DML | P15-3 | M | `executor/{operators_generated,enumcols,expr,domain_check}.go`, `catalog`, `optimizer/foreignvirtual.go` | generated columns × statement, 237 expressions and enum conditions against PostgreSQL | — (wrong data) |
 | P15-19 | Silent wrong results of the evaluator: bounds of ranges, DISTINCT in array_agg/string_agg, -0, ceil/floor/trunc of numeric, precision of numeric sqrt/exp/ln/log/power, enum literals of PL/pgSQL | P15-18 | M | `executor/{numeric_math,rounding,float_math,range_ops,operators_join_agg}.go`, `optimizer/{numeric_math,range_ops}.go` | values against PostgreSQL | — (wrong data) |

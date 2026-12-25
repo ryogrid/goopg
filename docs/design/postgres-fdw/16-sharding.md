@@ -302,7 +302,18 @@ busy with other work, so only large differences mean anything.
 | rank over a window | 1674 | 1093 | 867 | 460 |
 | one order by key | 3.4 | 1.3 | 0.4 | 0.3 |
 
-**What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. goopg needs seven times the instructions at the coordinator (2.3
-against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row once; PostgreSQL does not copy it.
+**Planning.** PostgreSQL prunes partitions before it makes paths; goopg planned with all of them and, when one was left, again without the others.
+`pruneBeforeScan` prunes by the WHERE clause of a query on one table before the scans are made. For joins and UPDATE, `stopWhenPruned` ends the first
+planning in the join search, before any path is made. It does so only for a statement of one query level without views: another level can use the same
+FROM item of a view with other partitions. Thousands of user instructions at the coordinator per prepared statement, three shards:
+
+| Statement | at first | now | PostgreSQL |
+|---|---|---|---|
+| one order by key | 4177 | 945 | 329 |
+| order and items by key | 8955 | 2690 | 684 |
+| UPDATE by key | 3885 | 1353 | |
+
+**What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. The rest of the planning is spread over many passes, and a
+join still resolves its conditions twice. A Merge Append copies each row once; PostgreSQL does not copy it.
 
 `bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.

@@ -1,0 +1,77 @@
+-- the sides of a full join are numbered as relations of one query
+set client_min_messages=warning;
+SET
+create extension postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, fdw_startup_cost ''1000'')', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table la(k int, v int); insert into la select i, i%7 from generate_series(1,40) i; create table lb(k int, w int); insert into lb select i, i%5 from generate_series(1,50,3) i;
+CREATE TABLE
+INSERT 0 40
+CREATE TABLE
+INSERT 0 17
+create foreign table a(k int, v int) server lb options (table_name 'la'); create foreign table b(k int, w int) server lb options (table_name 'lb');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+analyze a; analyze b;
+ANALYZE
+ANALYZE
+\set q 'select x.k, y.w, p.k, q.v from (a x left join b y on x.k = y.k) full join (b p left join a q on p.k = q.k) on x.k = p.k'
+explain (verbose, costs off) :q;
+                                                                                               QUERY PLAN                                                                                                
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: x.k, y.w, p.k, q.v
+   Relations: ((public.a x) LEFT JOIN (public.b y)) FULL JOIN ((public.b p) LEFT JOIN (public.a q))
+   Remote SQL: SELECT r1.k, r2.w, r4.k, r5.v FROM ((public.la r1 LEFT JOIN public.lb r2 ON (((r1.k = r2.k)))) FULL JOIN (public.lb r4 LEFT JOIN public.la r5 ON (((r4.k = r5.k)))) ON (((r1.k = r4.k))))
+(4 rows)
+
+\set q 'select s.k, s.w, t.k, t.v from (select x.k, y.w from a x left join b y on x.k = y.k where x.v > 2) s full join (select p.k, q.v from b p left join a q on p.k = q.k where p.w < 4) t on s.k = t.k'
+explain (verbose, costs off) :q;
+                                                                                                                                                             QUERY PLAN                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: x.k, y.w, p.k, q.v
+   Relations: ((public.a x) LEFT JOIN (public.b y)) FULL JOIN ((public.b p) LEFT JOIN (public.a q))
+   Remote SQL: SELECT s10.c1, s10.c2, s11.c1, s11.c2 FROM ((SELECT r4.k, r5.w FROM (public.la r4 LEFT JOIN public.lb r5 ON (((r4.k = r5.k)))) WHERE ((r4.v > 2))) s10(c1, c2) FULL JOIN (SELECT r7.k, r8.v FROM (public.lb r7 LEFT JOIN public.la r8 ON (((r7.k = r8.k)))) WHERE ((r7.w < 4))) s11(c1, c2) ON (((s10.c1 = s11.c1))))
+(4 rows)
+
+:q order by 1, 3;
+ k  | w | k  | v 
+----+---+----+---
+  3 |   |    |  
+  4 | 4 |    |  
+  5 |   |    |  
+  6 |   |    |  
+ 10 | 0 | 10 | 3
+ 11 |   |    |  
+ 12 |   |    |  
+ 13 | 3 | 13 | 6
+ 17 |   |    |  
+ 18 |   |    |  
+ 19 | 4 |    |  
+ 20 |   |    |  
+ 24 |   |    |  
+ 25 | 0 | 25 | 4
+ 26 |   |    |  
+ 27 |   |    |  
+ 31 | 1 | 31 | 3
+ 32 |   |    |  
+ 33 |   |    |  
+ 34 | 4 |    |  
+ 38 |   |    |  
+ 39 |   |    |  
+ 40 | 0 | 40 | 5
+    |   |  1 | 1
+    |   |  7 | 0
+    |   | 16 | 2
+    |   | 22 | 1
+    |   | 28 | 0
+    |   | 37 | 2
+    |   | 43 |  
+    |   | 46 |  
+(31 rows)
+

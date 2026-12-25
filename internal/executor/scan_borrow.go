@@ -131,8 +131,8 @@ func givesOwnValues(op Operator) bool {
 //     probe row emits build rows only (PG's HJ_FILL_INNER_TUPLES).
 //
 // A parameterised nested loop (NestedLoopIndexJoin) passes its outer rows
-// through the same way. Anything else stops the descent, a Filter included
-// (its batch path reads ahead). A Gather ends it too, after marking its leader tree (see
+// through the same way. Anything else stops the descent, a Filter included.
+// A Gather ends it too, after marking its leader tree (see
 // gatherOp.borrowLeader).
 //
 // Besides a borrowing aggregate, two roots start a descent: a hash join's

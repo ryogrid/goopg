@@ -27,7 +27,7 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	text := v.StringValue()
 	fields, nulls, perr := parseRecordText(text)
 	if perr != nil {
-		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: %q", text), Detail: perr.Error()}
+		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: \"%s\"", text), Detail: perr.Error()}
 	}
 	idx := int(idxConst.Value)
 	if idx < 0 || idx >= len(fields) || nulls[idx] {
@@ -44,6 +44,15 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 		return d, nil
 	}
 	return evalCast(NewStringDatum(fields[idx]), typ, x.Pos(), ctx)
+}
+
+// RecordFields splits the text of a composite value into the texts of its fields.
+func RecordFields(s string) (fields []string, nulls []bool, err error) {
+	fields, nulls, err = parseRecordText(s)
+	if err != nil {
+		err = &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", s)}
+	}
+	return fields, nulls, err
 }
 
 // parseRecordText splits a composite value's text form into its fields —

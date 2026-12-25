@@ -13,11 +13,6 @@ import (
 
 const userOperatorsFile = "testdata/user_operators.txt"
 
-var userOperatorsDiffer = differs(map[string][]string{
-	"the built-in operator: another error, for text operands": {`select !!- 4, !!-4, 1 +++ 2 +++ 3, 'a' *+ 'b', 'a' *<> 'b'`, `update t set c = c *+ 'z' where a === 1 returning c`, `select 'a'::mood + 'b'::mood`},
-	"a name built-in operators have too is printed with its schema": {`select pg_get_viewdef('v3'::regclass)`},
-})
-
 func TestUserOperators(t *testing.T) {
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t)) // only runFdwScript's log
@@ -41,5 +36,5 @@ func TestUserOperators(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, userOperatorsFile, userOperatorsDiffer)
+	compareFdwSteps(t, steps, userOperatorsFile, nil)
 }

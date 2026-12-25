@@ -779,8 +779,8 @@ func PGAttributeColumns() []Column {
 		// Declaring it text made the physical decoder hand the raw blob back as a
 		// KindString, which pg_dump could not parse. M0119-0004-ACLHEAP.
 		{Name: "attacl", Type: Type{Name: "aclitem[]"}},
-		{Name: "attoptions", Type: Type{Name: "text"}},
-		{Name: "attfdwoptions", Type: Type{Name: "text"}},
+		{Name: "attoptions", Type: Type{Name: "text[]"}},
+		{Name: "attfdwoptions", Type: Type{Name: "text[]"}},
 		// attmissingval is PG's `anyarray` (OID 2277) — a one-element
 		// ArrayType written by StoreAttrMissingVal, not a text varlena.
 		// Sibling of executor.pgAttributeColumnsPG18 and initdb.pgAttrColDefs;

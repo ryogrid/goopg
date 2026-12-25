@@ -574,7 +574,6 @@ var fdwUpstreamReasons = map[string]string{
 	"order":      "the same rows in another order, for which the query does not ask",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
-	"opclass":    "goopg does not take the sort operator of the user",
 
 	// Lines of plans that say the same in another way.
 	"output":  "goopg's nodes pass on the rows of their inputs, so Output lists those columns and not PostgreSQL's target list, with its order, expressions, whole rows and row marks",
@@ -592,7 +591,7 @@ var fdwUpstreamReasons = map[string]string{
 	// Plans of another shape with the same result.
 	"join":          "goopg chooses another join order or method, or joins a subquery, semijoin or cross join locally",
 	"sort":          "goopg sorts elsewhere: it does not push the order of a join of subqueries or with HAVING, sends a sort key more, or takes the order of a scan where PostgreSQL sorts",
-	"param":         "goopg has no parameter of an outer relation in a foreign join or below an outer join, and so no Memoize there",
+	"param":         "goopg does not pull up a LATERAL subquery below an outer join, nor push the condition above it into it",
 	"group":         "goopg's costs prefer sorted grouping where PostgreSQL's prefer hashing, or the other way",
 	"aggregate":     "goopg does not push ordered-set and VARIADIC aggregates or expressions over aggregates; it pushes the parts",
 	"limit":         "goopg does not push LIMIT over this semijoin",
@@ -603,6 +602,7 @@ var fdwUpstreamReasons = map[string]string{
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
 	"partitionwise": "goopg has no partitionwise aggregation",
+	"decided": "left as it is: another member of an equivalence class is named, paths of equal cost are taken in another order, or the join for rechecks has another shape; the rows and the traffic are the same",
 
 	// Partitioned tables (TestPort_PostgresFdwSharding).
 	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",
@@ -610,7 +610,7 @@ var fdwUpstreamReasons = map[string]string{
 	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
-	"traffic":   "the same statements arrive at the shard in another order",
+	"traffic":   "the same statements arrive at the shard in another order, or a scan that starts again has a new cursor number",
 	"route":      "goopg refuses to move a row to a foreign partition that the UPDATE changes too before it runs the BEFORE DELETE trigger, whose message is missing",
 	"multirange": "goopg has no multirange functions",
 	"transition": "goopg refuses a statement trigger with REFERENCING, so its rows are missing here and later",

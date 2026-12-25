@@ -180,17 +180,17 @@ func TestInstrumentedOpAccountsMemory(t *testing.T) {
 
 // TestPlanToJSONWithStatsRendersMemoryWhenNonzero is the FORMAT
 // JSON/XML/YAML sibling of TestInstrumentedOpAccountsMemory: pins
-// planToJSONWithStats's "Memory Used"/"Memory Allocated" properties
+// explainStructure's "Memory Used"/"Memory Allocated" properties
 // directly against a synthetic stats table.
 func TestPlanToJSONWithStatsRendersMemoryWhenNonzero(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {memPeak: 8192, memAllocated: 65536}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Memory: true}, stats, false, 0)
-	if got, ok := obj["Memory Used"].(int64); !ok || got != 8 {
-		t.Errorf("Memory Used = %v, want 8 (8192 bytes / 1024)", obj["Memory Used"])
+	obj := explainedProps(n, parser.ExplainOptions{Memory: true}, stats, false)
+	if got := obj.get("Memory Used"); got != explainNumber("8") {
+		t.Errorf("Memory Used = %v, want 8 (8192 bytes / 1024)", obj.get("Memory Used"))
 	}
-	if got, ok := obj["Memory Allocated"].(int64); !ok || got != 64 {
-		t.Errorf("Memory Allocated = %v, want 64 (65536 bytes / 1024)", obj["Memory Allocated"])
+	if got := obj.get("Memory Allocated"); got != explainNumber("64") {
+		t.Errorf("Memory Allocated = %v, want 64 (65536 bytes / 1024)", obj.get("Memory Allocated"))
 	}
 }
 
@@ -200,11 +200,11 @@ func TestPlanToJSONWithStatsRendersMemoryWhenNonzero(t *testing.T) {
 func TestPlanToJSONWithStatsOmitsMemoryWhenOptionOff(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {memPeak: 4096, memAllocated: 16384}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{}, stats, false, 0)
-	if _, ok := obj["Memory Used"]; ok {
+	obj := explainedProps(n, parser.ExplainOptions{}, stats, false)
+	if obj.get("Memory Used") != nil {
 		t.Errorf("Memory Used present without opts.Memory, want absent")
 	}
-	if _, ok := obj["Memory Allocated"]; ok {
+	if obj.get("Memory Allocated") != nil {
 		t.Errorf("Memory Allocated present without opts.Memory, want absent")
 	}
 }

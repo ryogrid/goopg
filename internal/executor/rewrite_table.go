@@ -359,10 +359,12 @@ func (o *ddlOp) finishRewrite(w *tableRewrite, rows int64) error {
 	if err := w.swap(); err != nil {
 		return err
 	}
-	return o.rebuildAfterRewrite(w.tbl, rows)
+	return o.rebuildAfterRewrite(w.tbl, rows, true)
 }
 
-func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64) error {
+// rebuildAfterRewrite makes the indexes again. checkUnique is false when the
+// rows are the ones the table had (finish_heap_swap's check_constraints).
+func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64, checkUnique bool) error {
 	// What follows reads the rows just written.
 	o.ctx.CommandCounterIncrement()
 	o.ctx.CmdID = o.ctx.GetCurrentCommandId(true)
@@ -370,7 +372,7 @@ func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64) error {
 	for _, idx := range idxs {
 		delete(o.ctx.pgKeyDescCache, idx.OID)
 	}
-	if err := (&reindexOp{ctx: o.ctx}).rebuildTableIndexes(tbl, 0); err != nil {
+	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique}).rebuildTableIndexes(tbl, 0); err != nil {
 		return err
 	}
 	if err := setRewriteStats(o.ctx, tbl, len(idxs) > 0 && rows > 0, rows); err != nil {
@@ -386,7 +388,10 @@ func (o *ddlOp) truncateToNewFile(tbl *catalog.Table) error {
 	if err != nil {
 		return err
 	}
-	return o.finishRewrite(w, 0)
+	if err := w.swap(); err != nil {
+		return err
+	}
+	return o.rebuildAfterRewrite(tbl, 0, false)
 }
 
 // moveTable is ATExecSetTableSpace: the pages go to a new file in another
@@ -485,12 +490,7 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 		val, err = evalCast(src, target, 0, ctx)
 	}
 	if err != nil {
-		if using != nil {
-			return Datum{}, &ExecError{Code: "42804",
-				Message: fmt.Sprintf("result of USING clause for column %q cannot be cast automatically to type %s", c.column, c.newType.Name),
-				Hint:    "You might need to add an explicit cast."}
-		}
-		return Datum{}, noUsingCoercionError(c.column, c.newType.Name)
+		return Datum{}, err
 	}
 	if prec, scale, ok := numericColumnTypmod(c.newType); ok && !c.newType.IsArray && isTypmodNumericColumn(catalog.Column{Type: c.newType}) {
 		if val, err = applyNumericTypmod(val, prec, scale); err != nil {
@@ -513,6 +513,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		var err error
 		// Against the old row type, as ATPrepAlterColumnType does.
 		if using, err = optimizer.ResolveExprOver(c.using, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""}); err != nil {
+			return err
+		}
+		if err = checkColumnCoercion(o.planCatalog(), c.column, optimizer.ExprType(using), c.newType, true); err != nil {
 			return err
 		}
 	}
@@ -613,7 +616,10 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	if err := removeColumnStatistics(ctx, tbl.OID, int16(col+1)); err != nil {
 		return err
 	}
-	if err := o.rebuildAfterRewrite(tbl, rows); err != nil {
+	if err := forgetIndexStatistics(ctx, tbl, col); err != nil {
+		return err
+	}
+	if err := o.rebuildAfterRewrite(tbl, rows, true); err != nil {
 		return err
 	}
 	if err := rewriteTableCatalogRows(ctx, tbl); err != nil {

@@ -557,14 +557,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return newUtilityNoOp(p), nil
 	case *optimizer.Copy:
-		// COPY is currently driven from the wire-protocol layer
-		// (see internal/server/copy.go). The planner produces a
-		// Copy node so the layer can resolve table/columns through
-		// the catalog without re-parsing; once the executor copy
-		// operator lands the Build dispatch will return it. Until
-		// then, fall through with a stable feature-not-supported
-		// error rather than a generic "unsupported plan node".
-		return nil, &ExecError{Code: "0A000", Pos: p.Pos(), Message: "COPY is driven from the wire layer; planner.Copy has no executor path yet"}
+		return &copyOp{plan: p}, nil
 	case *optimizer.Call:
 		return newCallOp(p), nil
 	case *optimizer.BitmapIndexScan:
@@ -1268,6 +1261,8 @@ type stmtCTEScopeOp struct {
 	stable map[string][]Row
 	subs   map[optimizer.Expr]*subPlanHandle
 	trig   stmtAfterTriggers
+	// held are the statement's tables.
+	held HeldTables
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1309,6 +1304,9 @@ func (o *stmtCTEScopeOp) enter() func() {
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 	o.ctx, o.rows, o.stable = ctx, nil, nil
 	o.trig = stmtAfterTriggers{}
+	if o.held.session == nil {
+		o.held = ctx.HoldTables()
+	}
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
 	o.trig.noteErr(o.ctx, err)
@@ -1324,6 +1322,7 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 }
 
 func (o *stmtCTEScopeOp) Close() error {
+	defer o.held.Release()
 	defer o.enter()()
 	defer o.ctx.CloseSubPlans()
 	return o.trig.finish(o.ctx, o.Operator.Close())

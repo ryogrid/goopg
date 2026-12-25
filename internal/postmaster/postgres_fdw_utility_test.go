@@ -10,14 +10,6 @@ import (
 
 const fdwUtilityFile = "testdata/postgres_fdw_utility.txt"
 
-var fdwUtilityDiffers = differs(map[string][]string{
-	"on local tables too: a relative n_distinct is stored as a number": {
-		`SELECT attname, n_distinct FROM pg_stats WHERE tablename = 'few' ORDER BY attname`,
-		`SELECT attname, inherited, n_distinct FROM pg_stats WHERE tablename = 'inh' ORDER BY 1, 2`,
-	},
-	"on local tables too: the SQLSTATE of the warning": {`ANALYZE bobs`},
-})
-
 func TestPostgresFdwUtility(t *testing.T) {
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t))
@@ -41,5 +33,5 @@ func TestPostgresFdwUtility(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, fdwUtilityFile, fdwUtilityDiffers)
+	compareFdwSteps(t, steps, fdwUtilityFile, nil)
 }

@@ -17,6 +17,8 @@ package optimizer
 // add_path (:464) folds in pathkeys, parallel_safe, and required-outer relids.
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -373,6 +375,8 @@ type Path struct {
 	// copies it verbatim onto `IncrementalSort.PresortedCount`. Zero for
 	// every other kind.
 	PresortedCount int
+	// WindowInput is what the input of a PathWindow costs with its Sort.
+	WindowInput Cost
 
 	Rel *RelOptInfo
 
@@ -662,6 +666,8 @@ type RelOptInfo struct {
 	// rel so a candidate rebuilt from this rel's paths after the seam
 	// (searchedBoundaryRebuild) prints its clauses as the committed tree
 	// does (M0146-0042a). nil elsewhere.
+	// targetApplied: the paths compute the scan/join target.
+	targetApplied bool
 	ecWant ecOrientation
 	Relids RelSet
 	Rows   float64
@@ -898,11 +904,7 @@ type RelOptInfo struct {
 	// pathlist, and P5.7-b's fractional selection is precisely the consumer
 	// that makes the difference visible.
 	//
-	// ConsiderParamStartup stays false: PG sets it per base rel in
-	// `set_base_rel_consider_startup` (allpaths.c:247) from the outer-join
-	// `SpecialJoinInfo` list, and 03 §4.4's pin keeps special joins out of the
-	// search entirely, so nothing can set it truthfully yet (ledger row
-	// 2026-08-05).
+	// ConsiderParamStartup is set per base rel by setBaseRelsConsiderStartup.
 	ConsiderStartup      bool
 	ConsiderParamStartup bool
 
@@ -988,6 +990,23 @@ type rangeTblEntry struct {
 	// cost triple over them (joinrelNarrowedWidths, M0146-0234).
 	publishedMembers []*RelOptInfo
 	joinNarrow       narrowedWidths
+	// nullsInner are the anti joins of the query with NullsInner.
+	nullsInner []*SpecialJoinInfo
+}
+
+// noMatch reports whether p is an anti join that was an outer join as written, so
+// that it returns the columns of its right side as NULLs (Join.NoMatch).
+func (p *Path) noMatch() bool {
+	if p.Jointype != parser.JoinAnti && p.Jointype != parser.JoinRightAnti || p.Rel == nil || len(p.Children) != 2 {
+		return false
+	}
+	outer, inner := p.Children[0].Rel, p.Children[1].Rel
+	if p.Jointype == parser.JoinRightAnti {
+		outer, inner = inner, outer
+	}
+	return outer != nil && inner != nil && slices.ContainsFunc(p.Rel.nullsInner, func(sj *SpecialJoinInfo) bool {
+		return relsSubset(inner.Relids, sj.SynRighthand) && !relsSubset(outer.Relids, sj.SynRighthand)
+	})
 }
 
 // publishedBaseMembers is the base relations rel's row carries: itself for a

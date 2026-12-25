@@ -33,6 +33,8 @@ package optimizer
 
 import (
 	"fmt"
+	"math/bits"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -82,6 +84,9 @@ type joinRelBuilder interface {
 // M0128-P1.2: LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1095-1102).
 func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
+	if s.lateralBetween(rel1.Relids, rel2.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -145,6 +150,9 @@ func (s *searchCtx) joinOrderRestricted(rel1, rel2 *RelOptInfo) bool {
 // LEFT and FULL arms. M0128-P1.4: SEMI unique-ified skip added
 // (PG lines 1195-1202).
 func (s *searchCtx) hasJoinRestriction(rel *RelOptInfo) bool {
+	if s.hasLateralPartner(rel.Relids) {
+		return true
+	}
 	if len(s.joinInfoList) == 0 {
 		return false
 	}
@@ -346,6 +354,7 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 			// offered after set_cheapest could never become CheapestTotal and
 			// would be invisible to the level above. It is a no-op until a
 			// joinrel has partial paths (C-19f).
+			s.applyScanJoinTarget(rel)
 			s.generateUsefulGatherPaths(rel, false)
 			setCheapest(rel)
 			// R53 Step-0: one L-number per relset, after the whole level's
@@ -387,6 +396,95 @@ func (s *searchCtx) traceFailed(err error) {
 	s.trace.failed = err.Error()
 }
 
+// searchOrder has the initial rels in PostgreSQL's order, which decides between
+// equal costs. levelRels(1) follows the leaves of the statement.
+func (s *searchCtx) searchOrder() []*RelOptInfo {
+	out := s.levelRels(1)
+	if s.itemRank == nil {
+		return out
+	}
+	rank := func(rel *RelOptInfo) int { return s.itemRank[bits.TrailingZeros64(uint64(rel.Relids))] }
+	return slices.SortedStableFunc(slices.Values(out), func(a, b *RelOptInfo) int { return rank(a) - rank(b) })
+}
+
+// leafRanks gives each of the n leaves of the statement its place in PostgreSQL's
+// joinlist. The leaves are numbered as the FROM list is written, with those of
+// pulled up sublinks behind all others; in PostgreSQL reduce_outer_joins has
+// exchanged the sides of a RIGHT JOIN, and a sublink follows the FROM list of its
+// own query. nil if both are the same.
+func leafRanks(n int, infos []*SpecialJoinInfo, pu *jtPullup) []int {
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	in := func(set RelSet, leaf int) bool { return set&(RelSet(1)<<uint(leaf)) != 0 }
+	changed := false
+	for _, sj := range infos { // from the lowest join up
+		if !sj.Exchanged {
+			continue
+		}
+		var at, left, right []int
+		for k, leaf := range order {
+			switch {
+			case in(sj.SynLefthand, leaf):
+				left = append(left, leaf)
+			case in(sj.SynRighthand, leaf):
+				right = append(right, leaf)
+			default:
+				continue
+			}
+			at = append(at, k)
+		}
+		for k, leaf := range append(left, right...) {
+			order[at[k]] = leaf
+		}
+		changed = true
+	}
+	if pu != nil && pu.nLeaves > 0 && pu.base+pu.nLeaves == n {
+		type block struct{ scope, leaves RelSet }
+		var placed []block
+		for i, pos := 0, pu.base; i < len(pu.bodies); {
+			// A body and those nested in it have consecutive leaves.
+			b := block{pu.bodies[i].scope, leafRangeRelSet(pos, pos+pu.bodies[i].subtreeLeaves)}
+			pos += pu.bodies[i].subtreeLeaves
+			for i++; i < len(pu.bodies) && pu.bodies[i].parent != nil; i++ {
+			}
+			if b.scope == 0 {
+				continue
+			}
+			before := b.scope
+			for _, p := range placed {
+				if p.scope != 0 && relsSubset(p.scope, b.scope) {
+					before |= p.leaves
+				}
+			}
+			placed = append(placed, b)
+			var out, moved []int
+			at := 0
+			for _, leaf := range order {
+				if in(b.leaves, leaf) {
+					moved = append(moved, leaf)
+					continue
+				}
+				out = append(out, leaf)
+				if in(before, leaf) {
+					at = len(out)
+				}
+			}
+			order = slices.Insert(out, at, moved...)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	ranks := make([]int, n)
+	for k, leaf := range order {
+		ranks[leaf] = k
+	}
+	return ranks
+}
+
 // joinSearchOneLevel is `join_search_one_level` (joinrels.c:73) at phases 1 and
 // 3. It appends to `s.joinrels[lev]`, which PG requires to be empty on entry
 // (its `Assert(joinrels[level] == NIL)`, :79).
@@ -399,7 +497,10 @@ func (s *searchCtx) joinSearchOneLevel(lev int) error {
 	}
 
 	prev := s.levelRels(lev - 1)
-	initial := s.levelRels(1)
+	initial := s.searchOrder()
+	if lev == 2 {
+		prev = initial
+	}
 
 	// Phase 1 — left-sided and right-sided plans: rels of exactly lev-1
 	// members joined against initial rels (joinrels.c:85-137).
@@ -510,15 +611,10 @@ func (s *searchCtx) joinSearchOneLevel(lev int) error {
 				return err
 			}
 		}
-		// PG errors only when `join_info_list == NIL && !hasLateralRTEs`
-		// (:252-255), because with special joins an empty level can be legal
-		// and recoverable one level up. In v1 special joins never enter the
-		// search (03 §4.4), so PG's guard condition is unconditionally true
-		// here and a still-empty level is a planner bug. It is returned as an
-		// error rather than raised: 03 §4.2 requires the caller to fall back
-		// to the syntactic shape for the whole search problem, never to fail
-		// the statement.
-		if len(s.levelRels(lev)) == 0 {
+		// With special joins an empty level can be legal (joinrels.c:252): the
+		// next levels still have the pairs of larger relations. An error makes the
+		// caller take the order of the statement.
+		if len(s.levelRels(lev)) == 0 && len(s.joinInfoList) == 0 {
 			return fmt.Errorf("join search: failed to build any %d-way joins", lev)
 		}
 	}
@@ -607,7 +703,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	// An error here means the pair is illegal; the search continues with
 	// other pairs (03 §4.2).
 	sjinfo, reversed, err := s.joinIsLegal(rel1, rel2)
-	if err != nil {
+	if err != nil || s.needsLateral(rel1.Relids|rel2.Relids) {
 		s.trace.decline(s.tracePhase, rel1.Relids, rel2.Relids, "illegal")
 		return nil, nil
 	}
@@ -644,6 +740,7 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 		}
 		joinrel = newRelOptInfo(joinrelids, rows, width)
 		joinrel.usefulKeys = s.pathkeyUsefulnessFor(joinrelids)
+		joinrel.nullsInner = s.nullsInner
 		// M0146-0185: canonical pathkeys, only where no special join can
 		// null-extend a class member (the same gate as ecReduce).
 		if s.clauses != nil && s.clauses.ecReduce && joinrel.usefulKeys != nil {

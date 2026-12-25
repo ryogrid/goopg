@@ -121,10 +121,10 @@
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
 %type <qn>	trig_func
-%type <strs>	enum_val_list
+%type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	opt_field_collate range_opt_value
+%type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
 %type <node>	range_opt seq_opt domain_constraint
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
@@ -137,7 +137,7 @@
 %type <expr>	opt_merge_and
 %type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target vacuum_relation
 %type <str>	vacuum_opt_name opt_opt_value
-%type <strs>	opt_prep_types prep_type_list lock_mode_words
+%type <strs>	opt_prep_types prep_type_list lock_mode_words column_type_ref
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
 %type <i64>	fetch_count cursor_options opt_cursor_hold
 %type <node>	opt_reindex_opts reindex_opt_list reindex_opt
@@ -267,7 +267,7 @@
 %type <ct>	cast_target cast_typename
 %type <ivq>	interval_qual
 %type <str>	iv_field
-%type <ival>	opt_array_tail
+%type <ival>	opt_array_tail opt_array_bounds
 %type <exprs>	expr_list
 %type <expr>
 %type <node>	opt_select_limit select_limit limit_clause offset_clause
@@ -1252,18 +1252,13 @@ substr_list:
 			{
 				$$ = []Expr{$1, NewIntegerConst($<p>1, 1), NewCastExpr($<p>3, $3, ObjectName{Name: "int4"}, nil)}
 			}
-	| expr_list                            { $$ = $1 }
 
 overlay_list:
 		a_expr PLACING a_expr FROM a_expr              { $$ = []Expr{$1, $3, $5} }
 	| a_expr PLACING a_expr FROM a_expr FOR a_expr     { $$ = []Expr{$1, $3, $5, $7} }
-	| expr_list                                        { $$ = $1 }
 
 position_list:
 		b_expr IN_P b_expr                 { $$ = []Expr{$3, $1} }
-	/* b_expr first in both alternatives, so the reduce after the first
-	   argument is the same either way; an a_expr here would reduce/reduce. */
-	| b_expr ',' expr_list                 { $$ = append([]Expr{$1}, $3...) }
 
 explain_opt_list:
 		explain_opt                        { $$ = []*explainOpt{$1.(*explainOpt)} }
@@ -2405,7 +2400,7 @@ qualified_name:
 				   whether or not a lookahead was taken. */
 				$$ = qname{parts: []string{$1}, pos: $<p>1}
 			}
-	| qualified_name '.' ColId
+	| qualified_name '.' attr_name
 			{
 				$$ = qname{parts: append($1.parts, $3), pos: $1.pos}
 			}
@@ -2605,23 +2600,19 @@ a_expr:
 	   alone. Only the productions were missing — the %left AT precedence
 	   declaration was already there from the verbatim block — so every
 	   spelling was a hard 42601. Like TRIM these are SYNTHESISED calls, so
-	   Variadic stays nil.
-
-	   %prec Op, NOT %prec AT: legacy parses the zone with
-	   parseExprPrec(precCompare+1) (select.go:2455), which binds LOOSER than
-	   '+' and '*', so `x AT TIME ZONE 'UTC' + interval '1 day'` means
-	   timezone('UTC' + interval, x) there and timezone('UTC', x) + interval
-	   under upstream's %left AT. Upstream is the saner reading, but this is a
-	   migration and the routed parser must not disagree with the parser it
-	   replaces; Op sits below '+' and above the comparisons, which reproduces
-	   legacy's binding exactly. */
-	| a_expr AT TIME ZONE a_expr %prec Op
+	   Variadic stays nil. */
+	| a_expr AT TIME ZONE a_expr %prec AT
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{tzZone(yylex, $5), $1})
 			}
-	| a_expr AT LOCAL %prec Op
+	| a_expr AT LOCAL %prec AT
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{$1})
+			}
+	/* gram.y: row OVERLAPS row. A row is a c_expr here. */
+	| c_expr OVERLAPS c_expr
+			{
+				$$ = overlapsCall(yylex, $<p>2, $1, $3)
 			}
 	| a_expr Op a_expr
 			{
@@ -2718,19 +2709,19 @@ a_expr:
 				// trailing `'(' ICONST ')'` alternatives below.
 				$$ = castTo(yylex, $1, $3, nil, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ')' opt_array_tail
 			{
 				/* castTo, NOT an inline float fold: this arm carried its own
 				   copy that folded float(p) without opt_float's two range
 				   checks, so `'3'::float(54)` silently became float8 and
 				   `float(0)` became float4 — both hard 22023 errors upstream.
 				   One implementation, one behaviour. */
-				$$ = castTo(yylex, $1, $3, []int64{int64($5)}, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ',' ICONST ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ',' ICONST ')' opt_array_tail
 			{
 				tm := typmodsFor($3.name, []int64{int64($5), int64($7)}, 2)
-				$$ = NewCastExpr($<p>2, $1, ObjectName{Schema: $3.schema, Name: $3.name}, tm)
+				$$ = NewCastExpr($<p>2, $1, ObjectName{Schema: $3.schema, Name: $3.withArrays($9).name}, tm)
 			}
 
 	/* Subscripts — gram.y :15040ff opt_slice_bound forms: base[i],
@@ -2998,7 +2989,7 @@ c_expr:
 				if buildIntervalLit($<p>1, $5) == nil {
 					$$ = NewCastExpr($<p>5, NewStringConst($<p>5, $5), ObjectName{Name: "interval"}, nil)
 				} else {
-					$$ = NewIntervalLitQualified($<p>1, $5, "second", true, $3)
+					$$ = NewIntervalLitQualified($<p>1, $5, "second", true, min($3, 6), colTypmodArgs(&typeWithArgs{ct: castType{name: "interval"}}, int64(min($3, 6)))[0])
 				}
 			}
 	| INTERVAL SCONST
@@ -3147,14 +3138,14 @@ c_expr:
 	   error, and SELECT is routed, so it broke five TPC-DS queries
 	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
 	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
-	| CAST '(' a_expr AS cast_typename '(' ICONST ')' ')'
+	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
 			{
-				$$ = castTo(yylex, $3, $5, []int64{int64($7)}, $<p>5, $<p>1)
+				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
 			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' ICONST ')' ')'
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' ICONST ')' opt_array_tail ')'
 			{
 				tm := typmodsFor($5.name, []int64{int64($7), int64($9)}, 2)
-				$$ = NewCastExpr($<p>1, $3, ObjectName{Schema: $5.schema, Name: $5.name}, tm)
+				$$ = NewCastExpr($<p>1, $3, ObjectName{Schema: $5.schema, Name: $5.withArrays($11).name}, tm)
 			}
 	| func_expr_common_subexpr
 			{
@@ -3190,19 +3181,25 @@ func_expr_common_subexpr:
 	   fold has to happen here for the same reason. */
 		SUBSTRING '(' substr_list ')'
 			{ $$ = substringCall(yylex, $<p>1, $3) }
+	| SUBSTRING '(' expr_list ')'
+			{ $$ = plainCall(substringCall(yylex, $<p>1, $3)) }
 	| SUBSTRING '(' a_expr SIMILAR a_expr ESCAPE a_expr ')'
 			{ $$ = substringSimilar(yylex, $<p>1, $3, $5, $7) }
 	| OVERLAY '(' overlay_list ')'
 			{ $$ = specialFormCall($<p>1, "overlay", $3) }
+	| OVERLAY '(' expr_list ')'
+			{ $$ = plainCall(specialFormCall($<p>1, "overlay", $3)) }
 	| POSITION '(' position_list ')'
 			{ $$ = specialFormCall($<p>1, "position", $3) }
+	/* b_expr first in both alternatives, so the reduce after the first
+	   argument is the same either way; an a_expr here would reduce/reduce. */
+	| POSITION '(' b_expr ',' expr_list ')'
+			{ $$ = plainCall(specialFormCall($<p>1, "position", append([]Expr{$3}, $5...))) }
 	/* TRIM — gram.y :15900ff. The direction keyword picks the target function
 	   (btrim / ltrim / rtrim) and trim_list REVERSES the operands: the string
 	   to trim ends up first and the trim characters after it, because gram.y
 	   builds it with lappend($3, $1). Legacy reproduces that ordering, so the
-	   port has to as well. Note `TRIM(x)` and `TRIM(x, y)` are NOT accepted by
-	   legacy — trim_list's bare expr_list alternative is what covers the
-	   FROM-less spelling upstream, and legacy simply requires the FROM. */
+	   port has to as well. */
 	| TRIM '(' BOTH trim_list ')'
 			{
 				$$ = specialFormCall($<p>1, "btrim", $4)
@@ -3218,6 +3215,10 @@ func_expr_common_subexpr:
 	| TRIM '(' trim_list ')'
 			{
 				$$ = specialFormCall($<p>1, "btrim", $3)
+			}
+	| COLLATION FOR '(' a_expr ')'
+			{
+				$$ = specialFormCall($<p>1, "pg_collation_for", []Expr{$4})
 			}
 	/* NORMALIZE(str [, form]) — gram.y :15896ff, COERCE_SQL_SYNTAX rewrite to
 	   normalize(text[, text]). unicode_normal_form supplies the uppercase form
@@ -3243,15 +3244,10 @@ func_expr_common_subexpr:
    Keep this list and internal/parser/select.go:4753-4762 in sync: they are
    sibling paths (encode/decode-style) and a name present in only one of
    them is a silent parity diff. */
-/* gram.y's trim_list has a third, FROM-less alternative (`expr_list`) that
-   makes `TRIM(x)` and `TRIM(x, y)` legal upstream. It is deliberately NOT
-   ported: legacy rejects both, so admitting them would widen the routed parser
-   past the parser it replaces — and it costs a shift/reduce conflict, because
-   `TRIM(` then has to choose between starting an expr_list and starting the
-   `a_expr FROM ...` alternative. */
 trim_list:
 		a_expr FROM expr_list   { $$ = append($3, $1) }
 	| FROM expr_list            { $$ = $2 }
+	| expr_list                 { $$ = $1 }
 
 /* unicode_normal_form — gram.y :16789ff. Bare unquoted identifiers (NFC is an
    unreserved keyword, not a string literal), fed as a StringConst arg to
@@ -3914,12 +3910,12 @@ cast_target:
 	   hard 42601 in EVERY routed position: column definitions and casts alike. */
 	| INTERVAL interval_qual
 			{
-				c, cl, ok := IntervalQualTypmods($2.hi, $2.lo, $2.prec)
+				typmod, ok := IntervalQualTypmod($2.hi, $2.lo, $2.prec)
 				if !ok {
 					yylex.Error("invalid interval field combination")
 					return 1
 				}
-				$$ = castType{name: "interval", args: []int64{c}, ivCol: []int64{cl}}
+				$$ = castType{name: "interval", args: []int64{typmod}}
 			}
 
 /* cast_typename — cast_target plus optional array suffixes ("int[]" folds
@@ -3931,9 +3927,14 @@ cast_typename:
 			}
 
 opt_array_tail:
+		opt_array_bounds
+	| ARRAY %prec UMINUS       { $$ = 1 } /* '[' is of the type */
+	| ARRAY '[' ICONST ']'     { $$ = 1 }
+
+opt_array_bounds:
 		/* empty */          { $$ = 0 }
-	| '[' ']' opt_array_tail { $$ = $3 + 1 }
-	| '[' ICONST ']' opt_array_tail { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
+	| '[' ']' opt_array_bounds { $$ = $3 + 1 }
+	| '[' ICONST ']' opt_array_bounds { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
 
 character_word:
 		CHARACTER  { $$ = "character" }
@@ -3966,6 +3967,7 @@ cast_ident:
 	| REAL          { $$ = "real" }
 	| NUMERIC       { $$ = "numeric" }
 	| DECIMAL_P     { $$ = "decimal" }
+	| DEC           { $$ = "decimal" }
 	| BOOLEAN_P     { $$ = "boolean" }
 	| INTERVAL      { $$ = "interval" }
 	| UNKNOWN       { $$ = "unknown" }

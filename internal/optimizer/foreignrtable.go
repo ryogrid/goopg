@@ -18,8 +18,26 @@ type foreignRTable struct {
 	slots  []foreignRTSlot
 	n      int
 	kept   []foreignRTBody
+	// views is the number of views that the target of the statement goes through.
+	// rewriteTargetView adds an entry for what is below each, after FROM; target is
+	// the last of them.
+	views, target int
 	// taken are the bodies that were numbered: a table in one can have its name.
 	taken map[*parser.SelectStmt]bool
+	// queries has where the own list and the whole of each query end; order lists
+	// them, a query before its subqueries.
+	queries map[*parser.SelectStmt]rtQuery
+	order   []*parser.SelectStmt
+	// place has the relations by RTID, without what sublinks add.
+	place map[int32]int
+}
+
+type rtQuery struct{ list, end int }
+
+// rtPlace is the place of a relation in the range table of its query.
+type rtPlace struct {
+	table *foreignRTable
+	index int
 }
 
 type foreignRTSlot struct {
@@ -81,6 +99,18 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 			slots = append(slots, more...)
 		}
 	}
+	if depth == 0 && len(s.GroupBy) > 0 {
+		t.n++ // addRangeTableEntryForGroup
+	}
+	if depth == 0 && t.views > 0 {
+		t.n += t.views
+		t.target = t.n
+	}
+	if t.queries == nil {
+		t.queries = map[*parser.SelectStmt]rtQuery{}
+	}
+	listEnd := t.n
+	t.order = append(t.order, s)
 	pulled := t.pulled
 	if depth > 0 {
 		t.pulled = nil
@@ -101,6 +131,7 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 			out = append(out, slot)
 		}
 	}
+	t.queries[s] = rtQuery{listEnd, t.n}
 	return out
 }
 
@@ -161,15 +192,17 @@ func relationsOf(from Node, scope *rtableScope) (rels []fromRel) {
 // numberRelations gives the relations of a query level their range-table
 // indexes, and sets RTIndex of own, its foreign scans, which are in FROM order. It
 // returns the length of the range table and what is in it of the subqueries.
-func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, pulled []*pulledDerivedRel, scope *rtableScope, cat catalog.Catalog) (n int, kept []foreignRTBody, _ []fromRel) {
-	t := &foreignRTable{pulled: pulled}
+func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, ctx *resolveContext, scope *rtableScope, cat catalog.Catalog) (n int, kept []foreignRTBody, _ []fromRel) {
+	t := &foreignRTable{pulled: ctx.pulledDerived}
+	ctx.rtable = t
+	ch := changeOf(cat, s)
+	if ch != nil {
+		t.views = ch.views
+	}
 	if scope != nil && scope.insertSelect == s && pullsUpInsertSelect(s, cat) {
 		t.n = 2 // the target and the subquery
 	}
 	slots := t.query(s, 0)
-	if len(s.GroupBy) > 0 {
-		t.n++ // addRangeTableEntryForGroup
-	}
 	place, used := map[int32]int{}, map[int]bool{}
 	next := 0
 	put := func(rtid int32, name string) {
@@ -195,8 +228,13 @@ func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, pulled
 		if place[rel] == 0 {
 			put(rel, cmp.Or(l.Alias, l.Table.Name))
 		}
+		if l.target && t.target > 0 {
+			place[rel], ch.target.RTIndex = t.target, t.target
+		}
 		l.relIndex = place[rel]
 	}
+	t.queries[s] = rtQuery{t.queries[s].list, t.n}
+	t.place = place
 	if scope != nil {
 		if scope.rel == nil {
 			scope.rel = map[int32]relPlace{}
@@ -205,7 +243,7 @@ func numberRelations(from Node, own []*ForeignScan, s *parser.SelectStmt, pulled
 			scope.rel[rtid] = relPlace{index, t.n}
 		}
 	}
-	return numberMembers(rels, own, t.n, scope), t.kept, rels
+	return numberMembers(rels, own, t.n, t, scope), t.kept, rels
 }
 
 // foreignScansOf lists the unplanned foreign scans of rels and their members below nodes.
@@ -223,8 +261,8 @@ func foreignScansOf(rels []fromRel, scope *rtableScope, nodes ...Node) (own []*F
 
 // numberMembers sets the final RTIndex of scans. The members of a relation come
 // after all entries of the query, n, in the order of their relations
-// (add_other_rels_to_query). It returns the length of the range table.
-func numberMembers(rels []fromRel, scans []*ForeignScan, n int, scope *rtableScope) int {
+// (add_other_rels_to_query). It returns the length of the range table, which is t.
+func numberMembers(rels []fromRel, scans []*ForeignScan, n int, t *foreignRTable, scope *rtableScope) int {
 	member := map[int32]int{}
 	if scope != nil {
 		rels = slices.Clone(rels)
@@ -238,6 +276,15 @@ func numberMembers(rels []fromRel, scans []*ForeignScan, n int, scope *rtableSco
 					member[e.rtid] = n
 				}
 			}
+		}
+		if scope.order == nil {
+			scope.order = map[int32]rtPlace{}
+		}
+		for _, r := range rels {
+			scope.order[r.rtid] = rtPlace{t, scope.rel[r.rtid].index}
+		}
+		for rtid, at := range member {
+			scope.order[rtid] = rtPlace{t, at}
 		}
 	}
 	for _, l := range scans {
@@ -261,11 +308,12 @@ func (ctx *resolveContext) renumberMembers(scans []Node) {
 		n = max(n, scope.rel[r.rtid].n)
 	}
 	own := foreignScansOf(ctx.foreignRels, scope, scans...)
-	ctx.foreignRTLen = numberMembers(ctx.foreignRels, own, n, scope)
+	ctx.foreignRTLen = numberMembers(ctx.foreignRels, own, n, ctx.rtable, scope)
 }
 
 // pullsUpInsertSelect reports whether pull_up_subqueries makes the SELECT of an
-// INSERT part of it, so that its relations come after the INSERT's own entries.
+// INSERT, or that of an IN, part of the query around it, so that its relations come
+// after the query's own entries.
 func pullsUpInsertSelect(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	if len(s.OrderBy) > 0 || s.Limit != nil || s.Offset != nil || s.WithTies || s.With != nil || len(s.Locking) > 0 ||
 		s.SetOp != nil || s.SetOpOperand != nil ||
@@ -280,51 +328,148 @@ func pullsUpInsertSelect(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	})
 }
 
-// numberPulledSublinks appends the range tables of sublinks that became joins,
-// which come before the members of all relations.
+// rtBlock is a run of entries that sublinks add behind entry at. A sublink without
+// body stands for the entry of the subquery that IN becomes.
+type rtBlock struct {
+	at      int
+	members []rtMember
+}
+
+type rtMember struct {
+	body *jtPulledBody
+	n    int
+}
+
+// sublinkBlocks says where PostgreSQL has the range tables of sublinks that became
+// joins. pull_up_sublinks appends that of an EXISTS to the list of its query; IN
+// becomes a subquery of FROM, whose relations follow with those of the others.
+func (t *foreignRTable) sublinkBlocks(s *parser.SelectStmt, bodies []*jtPulledBody, size func(*jtPulledBody) int) []rtBlock {
+	nested := map[*jtPulledBody][]*jtPulledBody{}
+	top := map[*parser.SelectStmt][]*jtPulledBody{}
+	for _, b := range bodies {
+		switch {
+		case b.parent != nil:
+			nested[b.parent] = append(nested[b.parent], b)
+		case b.query != nil && t.queries[b.query].list > 0:
+			top[b.query] = append(top[b.query], b)
+		default:
+			top[s] = append(top[s], b)
+		}
+	}
+	var blocks []rtBlock
+	var place func(block *rtBlock, bs []*jtPulledBody) (later []*jtPulledBody)
+	place = func(block *rtBlock, bs []*jtPulledBody) (later []*jtPulledBody) {
+		for _, b := range bs {
+			if _, isIn := b.expr.(*InExpr); isIn {
+				block.members = append(block.members, rtMember{nil, 1})
+				later = append(later, b)
+				continue
+			}
+			block.members = append(block.members, rtMember{b, size(b)})
+			later = append(later, place(block, nested[b])...)
+		}
+		return later
+	}
+	var expand func(block *rtBlock, bs []*jtPulledBody)
+	expand = func(block *rtBlock, bs []*jtPulledBody) {
+		for _, b := range bs {
+			block.members = append(block.members, rtMember{b, size(b)})
+			expand(block, place(block, nested[b]))
+		}
+	}
+	// The end of a query can be the end of the query around it, too.
+	for _, q := range slices.Backward(t.order) {
+		own, rest := rtBlock{at: t.queries[q].list}, rtBlock{at: t.queries[q].end}
+		expand(&rest, place(&own, top[q]))
+		blocks = append(blocks, own, rest)
+	}
+	slices.SortStableFunc(blocks, func(a, b rtBlock) int { return a.at - b.at })
+	return blocks
+}
+
+// numberPulledSublinks puts the range tables of sublinks that became joins where
+// PostgreSQL has them. They come before the members of all relations.
 func numberPulledSublinks(from Node, s *parser.SelectStmt, ctx *resolveContext) {
-	pu, scope, st := ctx.jtPullup, rtableScopeFrom(ctx), planStateOf(ctx.cat)
-	if pu == nil || scope == nil || st == nil || !st.foreignLeaves {
+	pu, scope := ctx.jtPullup, rtableScopeFrom(ctx)
+	if pu == nil || scope == nil {
 		return
 	}
 	rels := relationsOf(from, scope)
-	if len(rels) > 0 && scope.rel[rels[0].rtid].index == 0 {
-		// The first foreign table of the statement is in a sublink.
+	if ctx.rtable == nil || len(rels) > 0 && scope.rel[rels[0].rtid].index == 0 {
+		// Nothing asked for the numbers before.
 		annotateForeignLeaves(from, s, ctx, ctx.cat)
 	}
-	scans := foreignScansOf(rels, scope, from)
-	n := 0
-	for _, r := range rels {
-		n = max(n, scope.rel[r.rtid].n)
+	if ctx.rtable == nil {
+		ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, nil, s, ctx, scope, ctx.cat)
 	}
-	for _, b := range pu.bodies {
-		if _, isIn := b.expr.(*InExpr); isIn {
-			n++ // the subquery itself
+	ownOf := map[Node][]fromRel{}
+	size := func(b *jtPulledBody) int {
+		if b.derived && b.subquery != nil && !pullsUpInsertSelect(b.subquery, ctx.cat) {
+			return 0 // it stays a subquery, with a range table of its own
 		}
-		top := n
+		n := 0
 		for _, leaf := range b.leafScans {
 			own := relationsOf(leaf, scope)
+			ownOf[leaf] = own
 			for _, r := range own {
-				p := scope.rel[r.rtid]
-				top = max(top, n+p.n)
-				scope.rel[r.rtid] = relPlace{n + p.index, n + p.n}
+				n = max(n, scope.rel[r.rtid].n)
 			}
 			if len(own) == 0 {
-				top++
-			}
-			rels = append(rels, own...)
-			for _, fs := range foreignScansOf(own, scope, leaf) {
-				fs.relIndex += n
-				scans = append(scans, fs)
+				n++
 			}
 		}
-		n = top
+		return n
+	}
+	blocks := ctx.rtable.sublinkBlocks(s, pu.bodies, size)
+	moved := func(index int) int {
+		n := index
+		for _, b := range blocks {
+			if b.at < index {
+				for _, m := range b.members {
+					n += m.n
+				}
+			}
+		}
+		return n
+	}
+	scans := foreignScansOf(rels, scope, from)
+	// The pull-up can be repeated, so this starts from the first numbers.
+	for _, fs := range scans {
+		fs.relIndex = moved(ctx.rtable.place[scope.markedRel(fs.RTID)])
 	}
 	for _, r := range rels {
-		p := scope.rel[r.rtid]
-		scope.rel[r.rtid] = relPlace{p.index, n}
+		scope.rel[r.rtid] = relPlace{index: moved(ctx.rtable.place[r.rtid])}
 	}
-	ctx.foreignRTLen, ctx.foreignRels = numberMembers(rels, scans, n, scope), rels
+	ctx.foreignBodies = nil
+	for _, b := range ctx.rtable.kept {
+		ctx.foreignBodies = append(ctx.foreignBodies, foreignRTBody{moved(b.first), moved(b.last)})
+	}
+	added := 0
+	for _, block := range blocks {
+		for _, m := range block.members {
+			base := block.at + added
+			added += m.n
+			if m.body == nil {
+				continue
+			}
+			for _, leaf := range m.body.leafScans {
+				own := ownOf[leaf]
+				for _, r := range own {
+					scope.rel[r.rtid] = relPlace{index: base + scope.rel[r.rtid].index}
+				}
+				rels = append(rels, own...)
+				for _, fs := range foreignScansOf(own, scope, leaf) {
+					fs.relIndex += base
+					scans = append(scans, fs)
+				}
+			}
+		}
+	}
+	n := ctx.rtable.n + added
+	for _, r := range rels {
+		scope.rel[r.rtid] = relPlace{scope.rel[r.rtid].index, n}
+	}
+	ctx.foreignRTLen, ctx.foreignRels = numberMembers(rels, scans, n, ctx.rtable, scope), rels
 }
 
 // unannotatedForeign lists the unplanned foreign scans of a FROM tree.

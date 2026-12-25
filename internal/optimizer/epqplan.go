@@ -173,8 +173,14 @@ func localJoinPath(rel *RelOptInfo) *Path {
 		out := *p
 		out.Children = append([]*Path(nil), p.Children...)
 		for i, c := range out.Children {
-			if c != nil && c.Kind == PathForeign && c.Rel.foreign != nil && c.Rel.foreign.localPath != nil {
-				out.Children[i] = c.Rel.foreign.localPathOf(c)
+			from := c
+			if c != nil && c.Kind == PathSort && len(c.Children) == 1 {
+				from = c.Children[0]
+			}
+			if from != nil && from.Kind == PathForeign && from.Rel.foreign != nil && from.Rel.foreign.localPath != nil {
+				// A sort for the merge join is of no use above a local path that
+				// has the order.
+				out.Children[i] = from.Rel.foreign.localPathOf(c)
 			}
 		}
 		return &out

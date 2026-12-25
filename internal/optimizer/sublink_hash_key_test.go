@@ -53,7 +53,7 @@ func TestParamSubPlanEqualityIsAHashKey(t *testing.T) {
 		t.Errorf("mergeableKeys: %d keys, %d residual; want the SubPlan key demoted", len(mkeys), len(mres))
 	}
 	// ...as do the parameterised index probes.
-	if got := indexableJoinClausesFor(relsetOf(1), l.all); len(got) != 0 {
+	if got := indexableJoinClausesFor(relsetOf(1), l.all, nil); len(got) != 0 {
 		t.Errorf("indexableJoinClausesFor: %d clauses, want none for a SubPlan key", len(got))
 	}
 

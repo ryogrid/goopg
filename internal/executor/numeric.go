@@ -249,59 +249,44 @@ func parseNumericFastScale(text string, expectedScale int16) (int64, int16, bool
 	if len(s) == 0 {
 		return 0, 0, false
 	}
-	// Reject exponent notation.
-	for i := 0; i < len(s); i++ {
-		if s[i] == 'e' || s[i] == 'E' {
-			return 0, 0, false
-		}
-	}
-	// Find decimal point.
-	dot := -1
-	for i := 0; i < len(s); i++ {
-		if s[i] == '.' {
-			dot = i
-			break
-		}
-	}
-	var intPart, fracPart string
-	if dot >= 0 {
-		intPart = s[:dot]
-		fracPart = s[dot+1:]
-	} else {
-		intPart = s
-	}
-	digits := intPart + fracPart
-	if len(digits) == 0 {
-		return 0, 0, false
-	}
-	// Leading zeros carry no magnitude, so they must not count against the
-	// 18-digit int64 budget. Without this, `0.060000000000000005` — which
-	// PostgreSQL produces by constant-folding `0.05 + 0.01`, and which TPC-H
-	// Q6 therefore evaluates once per scanned row — spells 19 digit
-	// characters, fails the cap, and falls into math/big for a mantissa
-	// (60000000000000005) that fits int64 with three orders of magnitude to
-	// spare.
-	lead := 0
-	for lead < len(digits)-1 && digits[lead] == '0' {
-		lead++
-	}
-	digits = digits[lead:]
-	if len(digits) > 18 {
-		return 0, 0, false
-	}
-	// Parse digits as int64.
+	// The digits, without the point, as an int64. Leading zeros carry no
+	// magnitude, so they must not count against the 18-digit int64 budget.
+	// Without this, `0.060000000000000005` — which PostgreSQL produces by
+	// constant-folding `0.05 + 0.01`, and which TPC-H Q6 therefore evaluates once
+	// per scanned row — spells 19 digit characters, fails the cap, and falls into
+	// math/big for a mantissa (60000000000000005) that fits int64 with three
+	// orders of magnitude to spare.
 	var v int64
-	for i := 0; i < len(digits); i++ {
-		c := digits[i]
-		if c < '0' || c > '9' {
+	seen, digits, dot := false, 0, -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' && dot < 0 {
+			dot = i
+			continue
+		}
+		if c < '0' || c > '9' { // an exponent, or no number
 			return 0, 0, false
 		}
-		v = v*10 + int64(c-'0')
+		seen = true
+		if v = v*10 + int64(c-'0'); v != 0 {
+			if digits++; digits > 18 {
+				return 0, 0, false
+			}
+		}
+	}
+	if !seen {
+		return 0, 0, false
 	}
 	if neg {
 		v = -v
 	}
-	actualScale := int16(len(fracPart))
+	actualScale := int16(0)
+	if dot >= 0 {
+		if len(s)-dot-1 > numericMaxDisplayScale {
+			return 0, 0, false
+		}
+		actualScale = int16(len(s) - dot - 1)
+	}
 	// When the column has a declared scale, verify it matches.
 	if expectedScale >= 0 && actualScale != expectedScale {
 		return 0, 0, false

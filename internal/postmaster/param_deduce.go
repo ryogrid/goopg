@@ -28,6 +28,8 @@ type paramDeducer struct {
 	dbOid uint32
 	rcat  *rexpr.Catalog
 	types map[int]uint32 // a domain by its own OID
+	// branches are the right sides of set operations.
+	branches map[*parser.SelectStmt]bool
 }
 
 func (d *paramDeducer) ParamType(n int) (catalog.Type, bool) {
@@ -160,8 +162,7 @@ func (d *paramDeducer) targets(list []parser.ResTarget) {
 	}
 }
 
-// common settles the parameters among es, the values of one column of VALUES or
-// of the branches of a UNION. The types of literals decide; with any other
+// common settles the parameters among es, the values of one column of VALUES. The types of literals decide; with any other
 // expression among them the parameter stays open.
 func (d *paramDeducer) common(es []parser.Expr) {
 	oid := uint32(catalog.OIDText)
@@ -266,25 +267,8 @@ func (d *paramDeducer) after(node any) {
 		d.settleExpr(x.Having, oidBool)
 		d.settleExpr(x.Limit, oidInt8)
 		d.settleExpr(x.Offset, oidInt8)
-		// The branches of a UNION have a common type.
-		if x.SetOp == nil {
+		if x.SetOp == nil && !d.branches[x] { // the planner settles those of a set operation
 			d.targets(x.Targets)
-		} else {
-			var rows [][]parser.Expr
-			for b := x; b != nil; {
-				var row []parser.Expr
-				for _, t := range b.Targets {
-					row = append(row, t.Expr)
-				}
-				rows = append(rows, row)
-				if b.SetOp == nil {
-					break
-				}
-				b = b.SetOp.Right
-			}
-			for _, c := range columns(rows) {
-				d.common(c)
-			}
 		}
 		for _, c := range columns(x.ValuesRows) {
 			d.common(c)
@@ -336,7 +320,12 @@ func deduceParamTypes(stmt parser.Stmt, cat catalog.Catalog, dbOid uint32, decla
 	for _, n := range nodes {
 		d.before(n)
 	}
-	later := &paramDeducer{cat: d.cat, dbOid: dbOid, rcat: d.rcat, types: map[int]uint32{}}
+	later := &paramDeducer{cat: d.cat, dbOid: dbOid, rcat: d.rcat, types: map[int]uint32{}, branches: map[*parser.SelectStmt]bool{}}
+	for _, n := range nodes {
+		if x, ok := n.(*parser.SelectStmt); ok && x.SetOp != nil {
+			later.branches[x.SetOp.Right] = true
+		}
+	}
 	for i := len(nodes) - 1; i >= 0; i-- {
 		later.after(nodes[i])
 	}
@@ -368,9 +357,91 @@ func analyzableStmt(stmt parser.Stmt) parser.Stmt {
 	return nil
 }
 
-type paramTypes struct {
-	types []catalog.Type
-	oids  []uint32
+// analyzedStmt is what Parse finds out about a statement.
+type analyzedStmt struct {
+	types    []catalog.Type
+	oids     []uint32 // of the types that were not declared
+	noResult bool
+	// paramRows reports the VALUES of firstRowOnly.
+	paramRows bool
+	tree     parser.Stmt // if it is still as the parser made it
+}
+
+// returnsNothing reports a statement without a result set: ChoosePortalStrategy
+// makes it a PORTAL_MULTI_QUERY, whatever its rules are.
+func returnsNothing(stmt parser.Stmt) bool {
+	switch x := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(x.Returning) == 0
+	case *parser.UpdateStmt:
+		return len(x.Returning) == 0
+	case *parser.DeleteStmt:
+		return len(x.Returning) == 0
+	case *parser.MergeStmt:
+		return len(x.Returning) == 0
+	}
+	return false
+}
+
+const maxBindParams = 65535
+
+// firstRowOnly returns stmt with the first of its rows, if this row says all
+// there is to know: the values are parameters of their own or DEFAULT, and the rows
+// differ in the numbers only. A bulk INSERT of a foreign table is of this form.
+func firstRowOnly(stmt parser.Stmt) (*parser.InsertStmt, bool) {
+	x, ok := stmt.(*parser.InsertStmt)
+	if !ok || x.With != nil || x.Select != nil || x.OnConflict != nil || len(x.Returning) > 0 || len(x.Rows) == 0 {
+		return nil, false
+	}
+	if slices.ContainsFunc(x.ColumnPaths, func(p []parser.Indirection) bool { return len(p) > 0 }) {
+		return nil, false
+	}
+	var seen []bool // by number
+	for _, row := range x.Rows {
+		if len(row) != len(x.Rows[0]) {
+			return nil, false
+		}
+		for i, e := range row {
+			switch v := e.(type) {
+			case *parser.ParamRef:
+				if _, same := x.Rows[0][i].(*parser.ParamRef); !same || v.Number < 1 || v.Number > maxBindParams {
+					return nil, false
+				}
+				if n := v.Number + 1 - len(seen); n > 0 {
+					seen = append(seen, make([]bool, n+len(seen))...)
+				}
+				if seen[v.Number] {
+					return nil, false
+				}
+				seen[v.Number] = true
+			case *parser.DefaultMarker:
+				if _, same := x.Rows[0][i].(*parser.DefaultMarker); !same {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+		}
+	}
+	first := *x
+	first.Columns, first.ColumnPos = slices.Clone(x.Columns), slices.Clone(x.ColumnPos)
+	first.Rows = [][]parser.Expr{slices.Clone(x.Rows[0])}
+	return &first, true
+}
+
+// rowParamTypes gives the parameters of the other rows of x the types of those of
+// the first.
+func rowParamTypes(x *parser.InsertStmt, types []catalog.Type, oids []uint32) {
+	for i, e := range x.Rows[0] {
+		p, ok := e.(*parser.ParamRef)
+		if !ok {
+			continue
+		}
+		for _, row := range x.Rows[1:] {
+			n := row[i].(*parser.ParamRef).Number
+			types[n-1], oids[n-1] = types[p.Number-1], oids[p.Number-1]
+		}
+	}
 }
 
 // statementCache keeps what was found out about a statement, as an unnamed one is
@@ -497,4 +568,11 @@ func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid
 		}
 	}
 	return types, nil
+}
+
+// analysisErrorCode says that parse analysis raises the error, not the evaluation
+// of constants, which PREPARE does not do: 22P02 and 22007 come from literals, those
+// of VALUES are not marked for optimizer.IsLiteralError.
+func analysisErrorCode(code string) bool {
+	return strings.HasPrefix(code, "42") || code == "22P02" || code == "22007"
 }

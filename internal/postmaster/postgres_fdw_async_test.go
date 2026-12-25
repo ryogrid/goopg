@@ -16,18 +16,11 @@ const fdwAsyncFile = "testdata/postgres_fdw_async.txt"
 
 // fdwAsyncDiffers is like fdwScanDiffers.
 var fdwAsyncDiffers = differs(map[string][]string{
-	"which of two servers with two cursors each answers first": {
-		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
-	},
 	"cursors are numbered when a scan is opened, which one that is pruned at run time never is": {
 		`SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
 	},
 	"a scan below an append reads all columns": {
 		`SELECT l.a, x.b, x.c FROM local_tbl l, LATERAL (SELECT * FROM async_p1 WHERE a >= l.a AND b < 510 UNION ALL SELECT * FROM async_p2 WHERE a = l.a) x ORDER BY 1, 2`,
-		`SELECT count(*) FROM (SELECT * FROM async_pt t1 WHERE leq(t1.b, 505) LIMIT 1) x`,
-		`SELECT count(*) FROM (SELECT * FROM async_pt LIMIT 250) x`,
-		`SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
-		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
 	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {

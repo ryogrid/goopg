@@ -44,8 +44,16 @@ func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 // setNeeded finds the columns that something besides quals reads.
 func (c *FdwRelContext) setNeeded(quals []Expr) {
 	c.Needed, c.read = c.Scan.need.columns(c.Scan, quals), nil
-	if c.Scan.copiesRow() {
+	if _, named := c.Scan.need.rowValue(c.Scan); named {
+		c.read = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, quals, nil)
+	} else if c.Scan.copiesRow() {
 		c.read = c.Scan.need.columnsBut(c.Scan, quals, nil)
+	}
+	for _, at := range c.joined {
+		c.Needed[at] = true
+		if c.read != nil {
+			c.read[at] = true
+		}
 	}
 }
 
@@ -105,6 +113,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
 		// The copy is a whole row there, not its columns.
 		n.Above = c.Scan.need.columnsBut(c.Scan, c.Restrict, nil)
+	}
+	if _, whole := c.Scan.need.rowValue(c.Scan); whole && c.Join == nil && c.Upper == nil {
+		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
@@ -192,9 +203,8 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
 		c.search, c.Offset = s, rel.baseOffset
-		for _, at := range joinedColumns(s.conjuncts, c.Offset, len(c.Needed)) {
-			c.Needed[at] = true
-		}
+		c.joined = joinedColumns(s.conjuncts, c.Offset, len(c.Needed))
+		c.setNeeded(quals)
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -393,11 +403,18 @@ type foreignNeed struct {
 	// implied are conditions that restrictions of the tables stand for
 	// (constantClasses).
 	implied []Expr
+	// withoutList is the need of the same query without its select list.
+	withoutList func() *foreignNeed
+	// from is the FROM list of the query, to tell it from another one.
+	from *parser.RangeVar
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// returned is one more than the number of references before those of the
 	// RETURNING list of a changed foreign table, 0 if there is no such list.
 	returned int
+	// change is the statement if that is an UPDATE or DELETE of a foreign table. The
+	// target has a need of its own there.
+	change *foreignChange
 	// rows says that the row of a pulled-up subquery is read, whose columns can
 	// come from any relation.
 	rows bool
@@ -411,6 +428,9 @@ type foreignConjunct struct {
 	refs       foreignRefs
 	sublink    bool
 	opaque     bool // shares its position with another
+	// twins is the number of others with the same position and references: the
+	// halves of a BETWEEN.
+	twins int
 	// ambiguous says that the same column is at the same position elsewhere.
 	ambiguous bool
 }
@@ -425,6 +445,17 @@ type foreignRefs struct {
 	// row of a relation as a value, and "*" for a list of its columns.
 	seq []foreignRef
 	at  []foreignRefPos
+	// late is where those in PlaceHolders go, if it is set: PostgreSQL adds the
+	// columns for them after all others.
+	late *foreignRefs
+}
+
+// of is where the references in e go, what a name of the query stands for.
+func (r *foreignRefs) of(e Expr) *foreignRefs {
+	if c, ok := e.(*CaseExpr); ok && c.PlaceHolder && r.late != nil {
+		return r.late
+	}
+	return r
 }
 
 // foreignRefPos is one reference in the text of the query.
@@ -575,7 +606,12 @@ func (n *foreignNeed) addConjunct(c foreignConjunct) {
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
 		if o.pos == c.pos {
-			o.opaque, c.opaque = true, true
+			if !o.sublink && !c.sublink && len(c.refs.seq) > 0 && slices.Equal(o.refs.seq, c.refs.seq) && slices.Equal(o.refs.at, c.refs.at) {
+				o.twins++
+				c.twins++
+			} else {
+				o.opaque, c.opaque = true, true
+			}
 		}
 		// The text of a view has positions of its own.
 		for _, r := range c.refs.at {
@@ -588,9 +624,9 @@ func (n *foreignNeed) addConjunct(c foreignConjunct) {
 }
 
 // resolvePulled adds what the columns of pulled-up subqueries stand for.
-func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
+func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel, bindings []rangeBinding) {
 	resolve := func(refs *foreignRefs) {
-		written := refs.n
+		written, before := refs.n, len(refs.seq)
 		// A subquery can read another pulled-up one.
 		for range pulled {
 			for _, r := range pulled {
@@ -606,9 +642,14 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
+					to := refs.of(r.cols[i])
 					known := WalkExprHostScope(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
-							refs.add("", cr.Name)
+							qual := ""
+							if cr.SourceTableIdx != 0 {
+								qual = relationKey(cr.SourceTableIdx)
+							}
+							to.add(qual, cr.Name)
 						}
 					})
 					if !known || exprHasSublinkPlan(r.cols[i]) {
@@ -618,10 +659,52 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 			}
 		}
 		refs.n = written
+		if len(pulled) > 0 && refs.whole[""] {
+			// `*` does not mean the relations in the subqueries.
+			delete(refs.whole, "")
+			for _, b := range bindings {
+				if !b.pulledHidden && b.table != nil {
+					refs.whole[markedName(b.alias, b.table)] = true
+				}
+			}
+			var seq []foreignRef
+			for _, r := range refs.seq[:before] {
+				if r.qual != "" || r.col != "*" && r.col != foreignRowRef {
+					seq = append(seq, r)
+					continue
+				}
+				for i, b := range bindings {
+					switch {
+					case b.table == nil:
+					case !b.pulledHidden:
+						seq = append(seq, foreignRef{markedName(b.alias, b.table), r.col})
+					case i == 0 || !bindings[i-1].pulledHidden:
+						// The subqueries that begin here.
+						keys := map[string]bool{}
+						for _, h := range bindings[i:] {
+							if !h.pulledHidden {
+								break
+							}
+							keys[relationKey(h.sourceIdx)] = true
+						}
+						for _, c := range refs.seq[before:] {
+							if keys[c.qual] {
+								seq = append(seq, c)
+							}
+						}
+					}
+				}
+			}
+			refs.seq = append(seq, refs.seq[before:]...)
+		}
 	}
 	resolve(&n.refs)
 	for i := range n.conjuncts {
 		resolve(&n.conjuncts[i].refs)
+	}
+	if late := n.refs.late; late != nil && len(late.seq) > 0 {
+		late.at, n.refs.late = nil, nil
+		n.conjuncts = append(n.conjuncts, foreignConjunct{refs: *late, opaque: true})
 	}
 }
 
@@ -660,7 +743,12 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 			return false // no whole row has the ctid
 		}
 		for q := range r.whole {
-			if mine(q) {
+			if !mine(q) {
+				continue
+			}
+			// A star in a list names the columns of the parent; anywhere else it is
+			// the row, which is converted to the parent's type.
+			if i >= len(scan.ownColumns) || !scan.ownColumns[i] || slices.Contains(r.seq, foreignRef{q, foreignRowRef}) {
 				return true
 			}
 		}
@@ -672,7 +760,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		return false
 	}
-	restricts := make(map[int]int, len(quals))
+	restricts, number := make(map[int]int, len(quals)), make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
 	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
@@ -686,6 +774,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		// A subquery that became a join is not in the restriction.
 		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
+		number[q.Pos()]++
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
@@ -695,13 +784,18 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 				continue
 			}
 			refs, isRestriction := restricts[c.pos]
-			if !c.opaque && isRestriction && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
+			if !c.opaque && isRestriction && number[c.pos] > c.twins && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
 				continue
 			}
 			out[i] = reads(&c.refs, i)
 		}
 	}
 	return out
+}
+
+// sameQuery says that both are needs of one query level.
+func (n *foreignNeed) sameQuery(o *foreignNeed) bool {
+	return n == o || n != nil && o != nil && n.change != nil && n.change == o.change
 }
 
 // nameInQuery is the name by which the query refers to the scan's columns.
@@ -732,6 +826,9 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		dropUnusedVirtual(from, func() *foreignNeed { return statementNeed(s, ctx) })
 	}
 	if st == nil || !st.foreignLeaves {
+		if scope := rtableScopeFrom(ctx); scope != nil && len(ctx.pulledDerived) > 0 {
+			numberRelations(from, nil, s, ctx, scope, cat) // for the names in EXPLAIN
+		}
 		return
 	}
 	leaves := unannotatedForeign(from)
@@ -754,8 +851,16 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			own = append(own, l) // only its number is missing
 		}
 	}
+	for _, l := range foreignLeavesOf(from) {
+		if l.outputs != nil {
+			if err := l.narrow(need); err != nil {
+				_ = noteFdwError(cat, err)
+				break
+			}
+		}
+	}
 	ctx.foreignNeed = need
-	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx.pulledDerived, scope, cat)
+	ctx.foreignRTLen, ctx.foreignBodies, ctx.foreignRels = numberRelations(from, own, s, ctx, scope, cat)
 }
 
 // foreignLeavesOf returns the foreign scans of a FROM list.
@@ -785,7 +890,8 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 }
 
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
-	need := &foreignNeed{}
+	need := &foreignNeed{from: firstInFrom(s)}
+	need.refs.late = &foreignRefs{}
 	need.addStatement(s, &needCollector{ctx: ctx})
 	var bodies func([]*pulledDerivedRel)
 	bodies = func(pulled []*pulledDerivedRel) {
@@ -797,7 +903,14 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		}
 	}
 	bodies(ctx.pulledDerived)
-	need.resolvePulled(ctx.pulledDerived)
+	need.resolvePulled(ctx.pulledDerived, ctx.bindings)
+	if len(s.Targets) > 0 {
+		need.withoutList = func() *foreignNeed {
+			c := *s
+			c.Targets = nil
+			return statementNeed(&c, ctx)
+		}
+	}
 	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
 	}
@@ -827,6 +940,12 @@ func locksForeignRel(s *parser.SelectStmt, ctx *resolveContext) bool {
 	}
 	for _, b := range ctx.bindings {
 		if b.table != nil && b.table.ForeignServerName != "" {
+			if b.pulledHidden {
+				if b.pulledLock.strength != 0 {
+					return true
+				}
+				continue
+			}
 			for _, lc := range s.Locking {
 				if len(lc.Targets) == 0 {
 					return true

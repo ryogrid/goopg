@@ -368,6 +368,10 @@ func (g *pruneGen) stripRelabel(e Expr) (Expr, string) {
 			e = x.Operand
 			continue
 		case *CastExpr:
+			if x.Compared { // the operator takes both types
+				e = x.Operand
+				continue
+			}
 			if t, ok := ExprResultType(x.Operand); ok && !t.IsArray && x.Typmod == 0 &&
 				isTextOrVarchar(t.Name) && isTextOrVarchar(x.TargetType) {
 				e = x.Operand

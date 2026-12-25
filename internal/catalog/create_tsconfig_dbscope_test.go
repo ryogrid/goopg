@@ -18,7 +18,7 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	first := &UserTSConfig{
 		Name:   "my_cfg",
 		Owner:  10,
-		Parser: BuiltinTSParserOID["default"],
+		Parser: DefaultTSParserOID,
 	}
 	firstOID, err := c.CreateTSConfig(first, "public", DefaultDBOid)
 	if err != nil {
@@ -30,7 +30,7 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	second := &UserTSConfig{
 		Name:   "my_cfg",
 		Owner:  10,
-		Parser: BuiltinTSParserOID["default"],
+		Parser: DefaultTSParserOID,
 	}
 	secondOID, err := c.CreateTSConfig(second, "public", otherDB)
 	if err != nil {
@@ -42,13 +42,14 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 
 	// A genuine same-database duplicate still errors (regression guard for
 	// the existing single-database behavior).
-	if _, err := c.CreateTSConfig(&UserTSConfig{Name: "my_cfg", Parser: BuiltinTSParserOID["default"]}, "public", DefaultDBOid); err == nil {
+	if _, err := c.CreateTSConfig(&UserTSConfig{Name: "my_cfg", Parser: DefaultTSParserOID}, "public", DefaultDBOid); err == nil {
 		t.Error("same-database duplicate CreateTSConfig should still error")
 	}
 
 	// Each database's pg_ts_config view sees only its own rows.
-	rowsDefault := c.PGTSConfigRowsForDBOid(DefaultDBOid)
-	rowsOther := c.PGTSConfigRowsForDBOid(otherDB)
+	userRows := func(dbOid uint32) [][]string { return c.PGTSConfigRowsForDBOid(dbOid)[len(builtinTSConfigs()):] }
+	rowsDefault := userRows(DefaultDBOid)
+	rowsOther := userRows(otherDB)
 	if len(rowsDefault) != 1 {
 		t.Errorf("PGTSConfigRowsForDBOid(DefaultDBOid) rows = %d, want 1", len(rowsDefault))
 	}
@@ -76,10 +77,10 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	if !c.DropTSConfig("my_cfg", "public", DefaultDBOid) {
 		t.Fatal("DropTSConfig(my_cfg) under DefaultDBOid = false, want true")
 	}
-	if rows := c.PGTSConfigRowsForDBOid(otherDB); len(rows) != 1 {
+	if rows := userRows(otherDB); len(rows) != 1 {
 		t.Error("otherDB's my_cfg vanished after dropping DefaultDBOid's own copy")
 	}
-	if rows := c.PGTSConfigRowsForDBOid(DefaultDBOid); len(rows) != 0 {
+	if rows := userRows(DefaultDBOid); len(rows) != 0 {
 		t.Error("DefaultDBOid's my_cfg still resolvable after DropTSConfig")
 	}
 }

@@ -248,9 +248,26 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 }
 
 // indexColumnShown is the name to print for a key column of the index that the
-// current node scans.
-func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int) string {
+// current node scans, its columns with the prefix of indexCondColumnPrefix.
+func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
+	if _, e, ok := pgIndexExprKey(idx, i); ok {
+		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
+		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
+			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}
+		})
+		if ok {
+			if nm := reg.names(); nm != nil {
+				for n := reg.currentNode(); n != nil; n = nm.parent[nodePtr(n)] {
+					if _, ok := explainNodeRTID(n); ok {
+						defer reg.enter(n)()
+						break
+					}
+				}
+			}
+			return formatExprQual(key, reg, prefix != "")
+		}
+	}
 	if nm := reg.names(); nm != nil && nm.aliases != nil {
 		for n := reg.currentNode(); n != nil; n = nm.parent[nodePtr(n)] {
 			if rtid, ok := explainNodeRTID(n); ok {
@@ -259,7 +276,7 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int) string {
 			}
 		}
 	}
-	return explainIdent(name)
+	return prefix + explainIdent(name)
 }
 
 // explainIdent is quote_identifier. A name that is the text of an expression,
@@ -781,6 +798,14 @@ func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) 
 
 func explainRelBaseName(n optimizer.Node) (string, bool) {
 	switch p := n.(type) {
+	case *optimizer.Values:
+		if !p.IsCatalogScan() {
+			return "", false
+		}
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.VirtualSource.Name, true
 	case *optimizer.Insert:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Update:
@@ -907,6 +932,10 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
 		rtid = p.RTID
+	case *optimizer.Values:
+		if p.IsCatalogScan() {
+			rtid = p.RTID
+		}
 	case *optimizer.Insert:
 		rtid = p.RTID
 	case *optimizer.ForeignScan:
@@ -1156,6 +1185,10 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 				crossed, n = true, p.Left
 				continue
 			}
+			if partial := partialAggregateBelow(p); partial != nil {
+				crossed, n = true, partial // groups, not rows, of the partitions
+				continue
+			}
 			// A join residual stops here: an appendrel (inheritance or
 			// partition) Var deparses with the PARENT's alias
 			// (`tuplesest_parted.b`, regress inherit), which the
@@ -1286,7 +1319,16 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if !ok {
 				return ""
 			}
+			if p.Mode == optimizer.AggModeFinal && p.PartialSource != nil {
+				n = p.Child // the partial groups have the key at the same place
+				continue
+			}
 			n, idx = p.Child, cr.Index
+		case *optimizer.Values:
+			if !crossed || idx >= len(p.Output()) || p.Output()[idx].Resjunk {
+				return ""
+			}
+			return relOutputNames([]optimizer.RelOutput{{Rel: p, Column: fmt.Sprintf("column%d", idx+1)}}, nm)[0]
 		default:
 			if !crossed {
 				return ""

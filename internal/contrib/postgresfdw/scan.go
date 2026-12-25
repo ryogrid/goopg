@@ -34,7 +34,7 @@ type scanState struct {
 
 	input *executor.ForeignInput
 	attrs []int // of each result column, the index into Table.Columns, or one of attrCtid, attrCopy
-	// copyAt has the index into the row for each attrCopy.
+	// copyAt has the index into the row for each attrCopy, or -1.
 	copyAt []int
 
 	reuse bool
@@ -67,10 +67,12 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 		if attno == wholeRowAttNo {
 			i = attrCopy
 			at := slices.IndexFunc(scan.RowCopies(), func(r *optimizer.ForeignScan) bool { return r.RTIndex == priv.rowCopies[len(s.copyAt)] })
-			if at < 0 {
+			if at >= 0 {
+				at += len(scan.Table.Columns)
+			} else if priv.rowColumns[priv.rowCopies[len(s.copyAt)]] == nil {
 				return nil, internalError("no relation has the row of a remote query result")
 			}
-			s.copyAt = append(s.copyAt, len(scan.Table.Columns)+at)
+			s.copyAt = append(s.copyAt, at)
 		} else if attno != ctidAttNo {
 			i = slices.IndexFunc(scan.Table.Columns, func(c catalog.Column) bool { return c.Ordinal == attno-1 && !c.Dropped })
 			if i < 0 {
@@ -90,6 +92,17 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 	s.conn = conn
 	s.cursor.number = conn.GetCursorNumber()
 	return s, nil
+}
+
+// Continue has the scan use the cursor number of ended, as
+// postgresReScanForeignScan does.
+func (s *scanState) Continue(ended executor.ForeignScanState) {
+	if e, ok := ended.(*scanState); ok && e.conn == s.conn && !e.cursor.open {
+		if c := s.conn.cache; c.cursorNumber == s.cursor.number {
+			c.cursorNumber--
+		}
+		s.cursor.number = e.cursor.number
+	}
 }
 
 // Next is postgresIterateForeignScan.
@@ -311,9 +324,15 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 		if i >= 0 {
 			err = s.input.Read(&row[i], i, cells[j])
 		} else if i == attrCopy {
-			d := &row[s.copyAt[copies]]
-			if *d = executor.NullDatum; cells[j] != nil {
-				*d = executor.NewStringDatum(string(cells[j]))
+			if at := s.copyAt[copies]; at >= 0 {
+				if row[at] = executor.NullDatum; cells[j] != nil {
+					row[at] = executor.NewStringDatum(string(cells[j]))
+				}
+			}
+			if cols := s.priv.rowColumns[s.priv.rowCopies[copies]]; cols != nil {
+				if err := setFields(s.input, row, cols, cells[j]); err != nil {
+					return nil, tid, executor.WithErrorContext(err, rowContext(s.scan, s.priv.rowCopies[copies]))
+				}
 			}
 			copies++
 		} else if cells[j] != nil {
@@ -331,6 +350,46 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 		}
 	}
 	return row, tid, nil
+}
+
+// setFields puts the fields of a row that came as one value into its columns.
+func setFields(input *executor.ForeignInput, row executor.Row, cols []int, value []byte) error {
+	if value == nil {
+		for _, i := range cols {
+			row[i] = executor.NullExtendedDatum()
+		}
+		return nil
+	}
+	fields, nulls, err := executor.RecordFields(string(value))
+	if err != nil {
+		return err
+	}
+	if len(fields) != len(cols) {
+		return internalError("remote query result does not match the foreign table")
+	}
+	for f, i := range cols {
+		var text []byte
+		if !nulls[f] {
+			text = []byte(fields[f])
+		}
+		if row[i], err = input.Value(i, text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rowContext is conversion_error_callback for the row of a relation of a join.
+func rowContext(scan *optimizer.ForeignScan, rtindex int) string {
+	name := ""
+	for _, r := range scan.Rels {
+		if r.RTIndex == rtindex {
+			if name = r.Alias; name == "" {
+				name = r.Table.Name
+			}
+		}
+	}
+	return fmt.Sprintf("whole-row reference to foreign table \"%s\"", name)
 }
 
 // columnContext is conversion_error_callback for the result's column j, which

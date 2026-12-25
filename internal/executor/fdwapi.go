@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -22,6 +21,12 @@ type FdwExecRoutine interface {
 	// ExplainForeignScan adds the wrapper's own lines to EXPLAIN. It sees the
 	// plan only.
 	ExplainForeignScan(scan *optimizer.ForeignScan, es *ForeignExplain) error
+}
+
+// ForeignScanContinuer is a state that can take over from the ended one of the
+// same scan what a rescan in PostgreSQL keeps.
+type ForeignScanContinuer interface {
+	Continue(ended ForeignScanState)
 }
 
 // RowReusingScan is a ForeignScanState that can return each row in the memory of
@@ -235,51 +240,6 @@ func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
 	return m.Table.Name
 }
 
-// foreignExplainObject adds a foreign scan's properties to a node of the other
-// formats.
-func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm *explainNames) {
-	scan, ok := n.(*optimizer.ForeignScan)
-	if !ok {
-		if t := foreignTargetOf(n); t != nil {
-			for _, p := range foreignModifyProperties(t, verbose) {
-				obj[p.label] = p.value
-			}
-		} else if t := treeOf(n); t != nil && t.Expanded {
-			var targets []any
-			for _, m := range t.List {
-				o := map[string]any{"Relation Name": m.Table.Name, "Alias": treeMemberName(m, nm)}
-				if verbose {
-					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
-				}
-				if m.Foreign != nil {
-					for _, p := range foreignModifyProperties(m.Foreign, verbose) {
-						o[p.label] = p.value
-					}
-				}
-				targets = append(targets, o)
-			}
-			obj["Target Tables"] = targets
-		}
-		return
-	}
-	obj["Node Type"] = "Foreign Scan"
-	obj["Operation"] = map[optimizer.ForeignOp]string{optimizer.ForeignSelect: "Select",
-		optimizer.ForeignUpdate: "Update", optimizer.ForeignDelete: "Delete"}[scan.Operation]
-	if scan.Rels == nil {
-		obj["Relation Name"] = scan.Table.Name
-		if verbose {
-			obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
-		}
-		obj["Alias"] = scan.Table.Name
-		if scan.Alias != "" {
-			obj["Alias"] = scan.Alias
-		}
-	}
-	for _, p := range foreignExplainProperties(scan, verbose, nm) {
-		obj[p.label] = p.value
-	}
-}
-
 // EvalForeignExprs evaluates the expressions a wrapper left in its scan, for
 // the outer row that is current now.
 func EvalForeignExprs(ctx *Context, scan *optimizer.ForeignScan) ([]Datum, error) {
@@ -331,6 +291,11 @@ type foreignScanOp struct {
 	areq *AsyncRequest
 	// vanished is set for an inheritance child dropped before it was locked.
 	vanished bool
+	// ended is the last state in the statement endedIn. A subplan and the inner
+	// side of a LATERAL join end their scans before they run them again.
+	ended   ForeignScanState
+	endedIn *Context
+
 	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
 	// with a row before it asks for the next one.
 	borrowRows bool
@@ -394,6 +359,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		state, err := routine.BeginForeignScan(ctx, o.plan)
 		if err != nil {
 			return err
+		}
+		if s, ok := state.(ForeignScanContinuer); ok && o.ended != nil && o.endedIn == ctx {
+			s.Continue(o.ended)
 		}
 		o.state = state
 		if r, ok := state.(RowReusingScan); ok && o.borrowRows {
@@ -464,6 +432,9 @@ func (o *foreignScanOp) next() (TupleSlot, error) {
 	if o.plan.CtidColumn || o.member != nil {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
+	for _, k := range o.plan.Known {
+		row[k.Column] = Datum{Kind: KindInt, Int: int64(k.OID)}
+	}
 	if o.plan.TableoidColumn {
 		row = append(row[:len(row):len(row)], Datum{Kind: KindInt, Int: int64(o.plan.Table.OID)})
 	}
@@ -519,7 +490,7 @@ func (o *foreignScanOp) end() error {
 		return nil
 	}
 	err := o.state.End()
-	o.state = nil
+	o.ended, o.endedIn, o.state = o.state, o.ctx, nil
 	if o.areq != nil {
 		o.areq.state = nil
 	}

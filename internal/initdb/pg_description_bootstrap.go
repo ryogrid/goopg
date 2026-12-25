@@ -4,11 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
@@ -33,7 +31,7 @@ func bootstrapPgDescription(dataDir string) error {
 		{Name: "objsubid", Type: catalog.Type{Name: "int4"}},
 		{Name: "description", Type: catalog.Type{Name: "text"}},
 	}
-	local := append(append([]pgDescriptionRow{}, catalog.PGInitdbDescriptions...), pgDescriptionInitdbTS...) // + snowball TS objects (slice 21)
+	local := catalog.PGInitdbDescriptions
 	rows := make([]executor.Row, len(local))
 	for i, r := range local {
 		rows[i] = executor.Row{executor.NewIntDatum(int64(r.ObjOID)), executor.NewIntDatum(int64(r.ClassOID)),
@@ -102,7 +100,7 @@ func writeDescriptionIndex(dataDir string, dirs []string, file string, rows []pg
 
 // reloadCommentsFromHeap reads pg_description of one database, or the shared
 // pg_shdescription for database 0.
-func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
+func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
 	relOID, name, cols := uint32(2609), "pg_description", executor.PGDescriptionColumnsPG18()
 	if heapDBOid == 0 {
 		relOID, name, cols = 2396, "pg_shdescription", executor.PGShdescriptionColumnsPG18()
@@ -117,20 +115,14 @@ func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 			if heapDBOid != 0 {
 				r.ObjSubID = int32(d[2].Int)
 			}
-			return r, committedOnly, nil
+			return r, false, nil
 		})
 	if err != nil {
 		return err
 	}
 	rows := make([]catalog.CommentRow, 0, len(raw))
 	for _, x := range raw {
-		r := x.(catalog.CommentRow)
-		// The text search objects are not in goopg's catalogs.
-		if !slices.ContainsFunc(tsDescriptions[r.ObjOID], func(ts pgDescriptionRow) bool {
-			return ts.ClassOID == r.ClassOID && ts.Description == r.Description
-		}) {
-			rows = append(rows, r)
-		}
+		rows = append(rows, x.(catalog.CommentRow))
 	}
 	if heapDBOid != 0 {
 		heapDBOid = catalog.NamespaceDBOid(heapDBOid)
@@ -138,11 +130,3 @@ func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	cat.ReplaceComments(heapDBOid, rows)
 	return nil
 }
-
-var tsDescriptions = func() map[uint32][]pgDescriptionRow {
-	m := map[uint32][]pgDescriptionRow{}
-	for _, r := range pgDescriptionInitdbTS {
-		m[r.ObjOID] = append(m[r.ObjOID], r)
-	}
-	return m
-}()

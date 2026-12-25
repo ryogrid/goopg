@@ -68,6 +68,9 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	if EvalConst == nil {
 		return nil
 	}
+	if c, ok := e.(*CastExpr); ok && f.readRegLiteral(c) {
+		return nil // it depends on the catalogs
+	}
 	args := foldOperands(e)
 	allConst, anyNull := true, false
 	for _, a := range args {
@@ -101,7 +104,7 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	}
 	typ := catalog.Type{Name: f.c.GoopgTypeName(result)}
 	if anyNull && p.strict {
-		return NewTypedConst(e.Pos(), typ.Name, "", true)
+		return NewTypedConst(exprStartPos(e), typ.Name, "", true)
 	}
 	if !allConst || p.volatile != 'i' || strings.HasPrefix(typ.Name, "reg") || result == moneyOID {
 		return nil // regclass depends on the catalogs, money on lc_monetary
@@ -121,6 +124,65 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		panic(foldEvalPanic{err})
 	}
 	return v
+}
+
+// CheckRegLiteral reads the literal of a reg* type for its errors.
+var CheckRegLiteral func(session FdwSession, typ, text string) *PlanError
+
+// readRegLiteral tells whether x is the literal of a reg* type, and raises the error of
+// its input function. The body of a view was read when the view was created.
+func (f *folder) readRegLiteral(x *CastExpr) bool {
+	s, ok := x.Operand.(*StringConst)
+	if !ok || !s.IsUntyped() || !strings.HasPrefix(x.TargetType, "reg") {
+		return false
+	}
+	session := fdwSessionOf(f.cat)
+	if st := planStateOf(f.cat); session == nil || CheckRegLiteral == nil || st != nil && st.inView {
+		return true
+	}
+	if err := CheckRegLiteral(session, x.TargetType, s.Value); err != nil {
+		err.Pos = s.pos
+		panic(foldEvalPanic{err})
+	}
+	return true
+}
+
+// constantRow makes ROW(...) of constants one constant if it is of a named type. An
+// anonymous row stays: operators compare its elements one by one.
+func (f *folder) constantRow(x *CastExpr) Expr {
+	row, ok := x.Operand.(*RowExpr)
+	if !ok || EvalConst == nil || f.cat == nil || x.Typmod != 0 || x.Elem != nil || !row.Constructor {
+		return nil
+	}
+	if !constantFields(row) {
+		return nil
+	}
+	c := f.typer().c
+	oid := c.TypeOID(catalog.Type{Name: x.TargetType})
+	if info := c.Type(oid); oid == 0 || info == nil || info.TypType != 'c' {
+		return nil
+	}
+	if v, err := EvalConst(f.cat, x, catalog.Type{Name: x.TargetType}, false); err == nil {
+		return v
+	}
+	return nil
+}
+
+func constantFields(row *RowExpr) bool {
+	for _, e := range row.Elems {
+		if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+			if r, ok := c.Operand.(*RowExpr); ok && r.Constructor && constantFields(r) {
+				continue
+			}
+			if c.Typmod != 0 || c.Assigned != nil {
+				e = c.Operand
+			}
+		}
+		if _, ok := isConstForm(e); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // readLiterals raises the errors of the literals in e, which parse analysis finds. A
@@ -228,7 +290,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		}
 	case *ExtractExpr:
 		types := []uint32{parsefunc.TextOID, t.typeOf(x.Source)}
-		if cd, p := t.c.FuncCandidate("pg_catalog", "extract", types); cd != nil && cd.Args[1] == types[1] {
+		if cd, p := t.c.FuncCandidate("pg_catalog", "extract", types, false); cd != nil && cd.Args[1] == types[1] {
 			return procForFold(p), parsefunc.NumericOID
 		}
 	case *IsDistinctFromExpr:
@@ -258,8 +320,14 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		}
 		return &foldProc{volatile: 'i'}, parsefunc.BoolOID
 	case *FuncCall:
-		if x.Star || x.Variadic || x.Distinct || x.Op != nil || x.Name == FieldSelectFuncName {
+		if x.Star || x.Variadic || x.Distinct || x.Name == FieldSelectFuncName {
 			return nil, 0
+		}
+		if x.Op != nil {
+			if x.Op.OID >= catalog.FirstUserOID || x.Op.Quantifier != "" {
+				return nil, 0
+			}
+			return procForFold(t.c.Proc(x.Op.Proc)), t.c.Proc(x.Op.Proc).RetType
 		}
 		if x.RoutineOID != 0 {
 			return procForFold(t.c.Proc(x.RoutineOID)), x.ResultOID
@@ -300,7 +368,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		if len(args) == 1 && !t.c.ExactFunction("pg_catalog", name, types) && t.c.CastInDisguise(name, parsefunc.Arg{Type: types[0]}) != nil {
 			return nil, 0
 		}
-		cd, p := t.c.FuncCandidate("pg_catalog", name, types)
+		cd, p := t.c.FuncCandidate("pg_catalog", name, types, false)
 		if cd == nil || p.Variadic != 0 {
 			return nil, 0
 		}

@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/tsearch"
 )
 
 // OperatorCall is an operator expression resolved through pg_operator, as an
@@ -34,6 +35,9 @@ type OperatorCall struct {
 	// Restrict is the built-in operator whose estimator oprrest names, of
 	// OpUnknown for none.
 	Restrict parser.OpCode
+	// Selectivity is what the restriction estimator returns without statistics, 0 for one
+	// that is not known.
+	Selectivity float64
 	// Merges and Hashes say that it is mergejoinable and hashjoinable.
 	Merges, Hashes bool
 	// Equality has the operand types of the built-in "=" with the same function.
@@ -65,6 +69,27 @@ var estimators = map[uint32]parser.OpCode{
 	101: parser.OpEq, 102: parser.OpNe, 103: parser.OpLt, 104: parser.OpGt, 336: parser.OpLe, 337: parser.OpGe,
 }
 
+// defaultSelectivity is for the estimators that goopg does not have: those of geo_selfuncs.c,
+// network_selfuncs.c and matchingsel.
+func defaultSelectivity(o *parsefunc.OperInfo) float64 {
+	switch o.Restrict {
+	case 139: // areasel
+		return 0.005
+	case 1300: // positionsel
+		return 0.1
+	case 1302: // contsel
+		return 0.001
+	case 3560: // networksel
+		if o.Name == "&&" {
+			return 0.01
+		}
+		return 0.005
+	case 5040: // matchingsel
+		return 0.01
+	}
+	return 0
+}
+
 // analysisError gives an error of package parsefunc its position.
 func analysisError(pos int, err error) error {
 	if e, ok := err.(*parsefunc.Error); ok {
@@ -92,7 +117,7 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 	}
 	p := o.Proc
 	call := &OperatorCall{OID: o.OID, Schema: o.Schema, Name: o.Name, Quantifier: op.Quantifier,
-		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict]}
+		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict], Selectivity: defaultSelectivity(o.OperInfo)}
 	if op.Quantifier == "" && len(args) == 2 {
 		call.Merges, call.Hashes = joinableOperator(cat, o.OID)
 		if left, right := builtinEquality(cat, p.OID); left != 0 {
@@ -241,6 +266,15 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if cat == nil {
 		return nil, false, nil
 	}
+	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(e, code) }) {
+		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
+			if err != nil {
+				return nil, false, err
+			}
+			e, err := operatorFuncCall(cat, pos, r, args)
+			return e, err == nil, err
+		}
+	}
 	if e, err := castBuiltinOperator(cat, pos, code, args); e != nil || err != nil {
 		return e, err == nil, err
 	}
@@ -265,6 +299,24 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	return e, err == nil, err
 }
 
+// HasProcOperators is hasProcOperators for an expression of PL/pgSQL.
+func HasProcOperators(e Expr, code parser.OpCode) bool { return hasProcOperators(e, code) }
+
+// hasProcOperators: the operators of the type, or some of them, are calls of functions
+// (parsefunc.Implemented).
+func hasProcOperators(e Expr, code parser.OpCode) bool {
+	t := exprType(e)
+	switch t.Name {
+	case "pg_lsn":
+		return !t.IsArray && (code == parser.OpAdd || code == parser.OpSub)
+	case "inet", "cidr", "point", "box", "path", "circle", "lseg", "line", "polygon":
+		return !t.IsArray
+	case "jsonb":
+		return !t.IsArray && code == parser.OpSub
+	}
+	return false
+}
+
 // overBaseType is an operand of a built-in operator: a domain's operators are
 // those of its base type (oper() through getBaseType).
 func overBaseType(cat catalog.Catalog, e Expr) Expr {
@@ -285,10 +337,15 @@ func checkArrayOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Exp
 	if err := checkRecordOperand(cat, op, l, r); err != nil {
 		return err
 	}
-	if !hasArrayType(l) && !hasArrayType(r) {
+	// The analyzer does not know the types of the parameters.
+	if !hasArrayType(l) && !hasArrayType(r) && !isTypedParam(l) && !isTypedParam(r) && !NoArithmetic(cat, op, l, r) {
 		return nil
 	}
-	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op.String()}, l, r)
+	name, ok := parsefunc.BinaryOpNames[op] // LIKE is ~~
+	if !ok {
+		return nil
+	}
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: name}, l, r)
 }
 
 func hasArrayType(e Expr) bool {
@@ -300,13 +357,15 @@ func hasArrayType(e Expr) bool {
 // checkArrayList is checkArrayOperator for an array compared with the members of a
 // list or by ANY and ALL.
 func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
-	if !hasArrayType(l) {
+	if !hasArrayType(l) && !(x.Quantified && hasCertainType(l) && !slices.ContainsFunc(list, func(e Expr) bool { return !hasCertainType(e) })) {
 		return nil
 	}
 	op := parser.OperatorName{Name: "="}
 	switch {
 	case x.AnyOp != 0:
-		op.Name = x.AnyOp.String()
+		if op.Name = parsefunc.BinaryOpNames[x.AnyOp]; op.Name == "" {
+			return nil
+		}
 	case x.Negated || x.NotEqualAny:
 		op.Name = "<>"
 	}
@@ -327,6 +386,13 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 	return nil
 }
 
+// hasCertainType is isConditionLeaf, or a cast or a string.
+func hasCertainType(e Expr) bool {
+	_, cast := e.(*CastExpr)
+	_, literal := e.(*StringConst)
+	return cast || literal || isConditionLeaf(e)
+}
+
 // arrayOperatorError reports an operator that does not exist, unless a type is not
 // known for certain or an operator of a user may be meant.
 func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l, r Expr) error {
@@ -340,8 +406,96 @@ func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l,
 	return nil
 }
 
+// OtherCategories says that op compares values of two built-in types without a common
+// type, such as a date and a number.
+func OtherCategories(op parser.OpCode, l, r Expr) bool {
+	switch op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	default:
+		return false
+	}
+	lt, rt := exprType(l), exprType(r)
+	if lt.Name == rt.Name || isUntypedLiteral(l) || isUntypedLiteral(r) {
+		return false
+	}
+	c := builtinTypes()
+	lo, ro := c.TypeOID(lt), c.TypeOID(rt)
+	if lo == 0 || ro == 0 || lo == parsefunc.UnknownOID || ro == parsefunc.UnknownOID {
+		return false
+	}
+	lc, _ := c.Category(lo)
+	rc, _ := c.Category(ro)
+	return lc != rc
+}
+
+// NoArithmetic says that an operator of arithmetic, or one of patterns, has
+// operands for which it may not exist.
+func NoArithmetic(cat catalog.Catalog, op parser.OpCode, l, r Expr) bool {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		return hasNoArithmetic(cat, l) || hasNoArithmetic(cat, r) || isUntypedLiteral(l) && isUntypedLiteral(r)
+	case parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
+		parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike:
+		return isNoText(l) || isNoText(r)
+	}
+	return false
+}
+
+// hasNoArithmetic: + - * / % take an operand of this type only through a cast.
+func hasNoArithmetic(cat catalog.Catalog, e Expr) bool {
+	if isUntypedLiteral(e) {
+		return false
+	}
+	switch t := exprType(e); t.Name {
+	case "text", "varchar", "bpchar", "char", "name", "bool", "boolean", "bytea", "uuid", "json", "jsonb", "record":
+		return !t.IsArray
+	default:
+		return catalog.TypeNameToOID(t.Name) == catalog.OIDText && parsefunc.NewCatalog(cat).IsEnumOrRow(t)
+	}
+}
+
+func isNoText(e Expr) bool {
+	if isUntypedLiteral(e) {
+		return false
+	}
+	switch exprType(e).Name {
+	case "", UnknownTypeName, "text", "varchar", "bpchar", "name":
+		return false
+	}
+	return true
+}
+
+// unaryOperand is the operand of the built-in prefix operator, coerced if it is a
+// literal without a type.
+func unaryOperand(cat catalog.Catalog, pos int, op parser.OpCode, operand Expr) (Expr, error) {
+	name := map[parser.OpCode]string{parser.OpUnaryNeg: "-", parser.OpUnaryPos: "+", parser.OpBitNot: "~"}[op]
+	literal := isUntypedLiteral(operand)
+	if cat == nil || name == "" || !literal && !hasNoArithmetic(cat, operand) {
+		return operand, nil
+	}
+	res, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, []Expr{operand})
+	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res.Builtin {
+		return nil, err
+	}
+	if literal && op != parser.OpBitNot {
+		err := newLiteralTyper(cat).coerce(&operand, parsefunc.Float8OID) // the preferred type
+		return operand, err
+	}
+	return operand, nil
+}
+
+func isArrayType(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+
+// isTypedParam says that e is a parameter whose type is known. That of a polymorphic
+// argument is known only to the call of the function.
+func isTypedParam(e Expr) bool {
+	p, ok := e.(*ParamRef)
+	return ok && p.Type.Name != "" && !strings.EqualFold(p.Type.Name, UnknownTypeName) &&
+		!parsefunc.IsPolymorphic(builtinTypes().TypeOID(p.Type))
+}
+
 func noteUserOperator(cat catalog.Catalog, pos int, oid uint32) {
-	for cat != nil {
+	for cat != nil && oid >= catalog.FirstUserOID {
 		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {
 			x.OnUserOperator(pos, oid)
 			return
@@ -454,6 +608,9 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 		return fc, nil
 	}
 	// A built-in function runs as the operator it belongs to.
+	if call.OID < catalog.FirstUserOID {
+		return fc, nil // parsefunc.TextSearchOperator
+	}
 	if len(in) == 1 {
 		switch r.BuiltinOperator {
 		case "-":
@@ -476,7 +633,7 @@ func operatorFuncCall(cat catalog.Catalog, pos int, r *OperatorResolution, args 
 	if call.Quantifier != "" {
 		right = &CastExpr{Operand: right, TargetType: call.Elem}
 	}
-	impl := builtinOperatorImpl(pos, code, in[0], right)
+	impl := builtinOperatorImpl(cat, pos, code, in[0], right)
 	if _, ok := impl.(*BinaryOp); ok {
 		call.Code = code
 	} else if f, ok := impl.(*FuncCall); ok {
@@ -507,7 +664,7 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 		if code == parser.OpUnknown {
 			break
 		}
-		impl := builtinOperatorImpl(0, code, in[0], in[1])
+		impl := builtinOperatorImpl(c.Source(), 0, code, in[0], in[1])
 		if _, ok := impl.(*BinaryOp); ok {
 			fc.Op = &OperatorCall{Code: code}
 			return fc.BinaryForm(in[0], in[1])
@@ -520,24 +677,26 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 
 // builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that
 // is not a call with the same operands.
-func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
-	same := func(e Expr) Expr {
-		if fc, ok := e.(*FuncCall); ok && len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r {
-			return fc
-		}
+func builtinOperatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r Expr) Expr {
+	e := operatorImpl(cat, pos, code, l, r)
+	if fc, ok := e.(*FuncCall); ok && !(len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r) {
 		return nil
 	}
+	return e
+}
+
+func operatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r Expr) Expr {
 	if fc, ok := bitStringOpCall(pos, code, l, r); ok {
-		return same(fc)
+		return fc
 	}
 	if fc, ok := moneyArithCall(pos, code, l, r); ok {
-		return same(fc)
+		return fc
 	}
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
-		return same(e)
+		return e
 	}
-	if e, ok := rangeOpCall(pos, code, l, r); ok {
-		return same(e)
+	if e, ok := rangeOpCall(cat, pos, code, l, r); ok {
+		return e
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}
 }
@@ -553,6 +712,26 @@ func (x *FuncCall) BinaryForm(l, r Expr) *BinaryOp {
 	return b
 }
 
+// CastForm is the expression that a call with Math.CastFrom runs as.
+func (x *FuncCall) CastForm() *CastExpr {
+	return &CastExpr{Operand: x.Args[0], TargetType: x.Math.Result, SourceType: x.Math.CastFrom, Explicit: true}
+}
+
+// OperatorForm is the expression that a call with Math.Operator runs as.
+func (x *FuncCall) OperatorForm() Expr {
+	f := *x
+	f.ReturnType, f.Op = x.Math.Result, &OperatorCall{Code: x.Math.Operator}
+	if len(x.Args) == 1 {
+		return f.UnaryForm()
+	}
+	if impl := operatorImpl(nil, x.pos, x.Math.Operator, x.Args[0], x.Args[1]); impl != nil {
+		if _, ok := impl.(*BinaryOp); !ok {
+			return impl
+		}
+	}
+	return f.BinaryForm(x.Args[0], x.Args[1])
+}
+
 // UnaryForm is BinaryForm for a prefix operator.
 func (x *FuncCall) UnaryForm() *UnaryOp {
 	return &UnaryOp{pos: x.pos, Op: x.Op.Code, Operand: x.Args[0]}
@@ -564,10 +743,49 @@ func operatorSelectivity(x *FuncCall, child Node) (float64, bool) {
 	if x.Op == nil || x.Op.Quantifier != "" || x.ReturnType != "bool" {
 		return 0, false
 	}
+	if s, ok := textMatchSelectivity(x); ok && x.Op.ProcSchema == "" {
+		return s, true
+	}
+	if x.Op.Selectivity != 0 {
+		return x.Op.Selectivity, true
+	}
 	if x.Op.Restrict == parser.OpUnknown || len(x.Args) != 2 {
 		return 0.5, true
 	}
 	return clauseSelectivity(&BinaryOp{pos: x.pos, Op: x.Op.Restrict, Left: x.Args[0], Right: x.Args[1]}, child), true
+}
+
+// IsTextSearchValue reports a tsvector or tsquery.
+func IsTextSearchValue(e Expr) bool {
+	t := exprType(e)
+	return !t.IsArray && (t.Name == "tsquery" || t.Name == "tsvector")
+}
+
+// textMatchSelectivity is tsmatchsel for a column without most common elements, and
+// contsel for the forms of @@ that take a text.
+func textMatchSelectivity(x *FuncCall) (float64, bool) {
+	switch x.Op.ProcName {
+	case "ts_match_tq", "ts_match_tt", "tsq_mcontains", "tsq_mcontained":
+		return 0.001, true
+	case "ts_match_vq", "ts_match_qv":
+	default:
+		return 0, false
+	}
+	for i, a := range x.Args {
+		c, ok := a.(*CastExpr)
+		if !ok || c.TargetType != "tsquery" {
+			continue
+		}
+		if _, isConst := x.Args[1-i].(*CastExpr); isConst {
+			continue
+		}
+		if s, ok := c.Operand.(*StringConst); ok {
+			if q, err := tsearch.ParseQuery(s.Value, nil); err == nil {
+				return q.Selectivity(), true
+			}
+		}
+	}
+	return tsearch.DefaultMatchSelectivity, true
 }
 
 // userOperatorVolatile reports whether an operator expression that is not

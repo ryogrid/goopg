@@ -642,6 +642,32 @@ func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) E
 }
 
 
+// overlapsCall is `row OVERLAPS row`.
+func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
+	ls, _ := l.(*lexerState)
+	var args []Expr
+	for i, e := range []Expr{left, right} {
+		var elems []Expr
+		if r, ok := e.(*RowExpr); ok {
+			elems = r.Elems
+		} else if f, ok := e.(*FuncCall); ok && f.Name.Schema == "" && f.Name.Name == "row" {
+			elems = f.Args
+		} else {
+			if ls != nil && ls.err == nil {
+				ls.err = &SyntaxError{Raw: true, Pos: pos, Message: `syntax error at or near "OVERLAPS"`}
+			}
+			return left
+		}
+		if len(elems) != 2 && ls != nil && ls.err == nil {
+			ls.err = &SyntaxError{Raw: true, Pos: e.Pos(), Message: "wrong number of parameters on " + [2]string{"left", "right"}[i] + " side of OVERLAPS expression"}
+		}
+		args = append(args, elems...)
+	}
+	call := specialFormCall(pos, "overlaps", args)
+	call.Name.Schema = "pg_catalog"
+	return call
+}
+
 // buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
 func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
 	patVal, patNull, patOK := similarToLiteralValue(pattern)
@@ -723,7 +749,11 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 	} else if prec > 6 {
 		prec = 6 // MAX_INTERVAL_PRECISION clamp
 	}
-	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec)
+	typmod := packIntervalTypmod(intervalRangeMask(hi, unit), -1)
+	if hasPrec {
+		typmod = packIntervalTypmod(intervalRangeMask(hi, unit), prec)
+	}
+	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec, typmod)
 }
 
 // castType carries a cast-target type name through the grammar: optional
@@ -735,18 +765,12 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 type castType struct {
 	schema, name string
 	args         []int64
-	// ivCol is the COLUMN-position typmod of an interval qualifier. The cast
-	// and column paths pack the same qualifier into different numbers (see
-	// IntervalQualTypmods), and cast_target cannot know which position
-	// it is in, so it fills args with the cast packing — which every cast site
-	// already consumes — and parks the column packing here for col_type_name.
-	ivCol []int64
 }
 
-// withArrays appends n "[]" pairs the way legacy folds them into Name.
+// withArrays makes the name that of an array if n brackets follow it.
 func (c castType) withArrays(n int) castType {
-	for i := 0; i < n; i++ {
-		c.name += "[]"
+	if n > 0 && !strings.HasSuffix(c.name, "[]") {
+		c.name += "[]" // the type of an array does not depend on its dimensions
 	}
 	return c
 }
@@ -758,6 +782,12 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
+	if elem, _ := trimArrayTail(name); elem == "interval" && len(given) == 1 && given[0] <= intervalFullPrecision {
+		// interval(p); with fields it is packed already.
+		if typmod, ok := IntervalQualTypmod("", "", int(given[0])); ok {
+			return []int64{typmod}
+		}
+	}
 	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
@@ -1029,7 +1059,10 @@ type typeWithArgs struct {
 	// a user type and must not take the float4/float8 normalisation, exactly
 	// as ddl.go's `first.Kind != TokenQuotedIdent` guard has it.
 	quoted bool
+	column []string // of column%TYPE
 }
+
+func typeOfColumn(names []string) string { return strings.Join(names, ".") + "%TYPE" }
 
 // createPrefix carries CREATE [TEMP|TEMPORARY|UNLOGGED] modifiers.
 type createPrefix struct {
@@ -1499,7 +1532,8 @@ func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 		// expansion and re-applied afterwards.
 		elemCast := ""
 		expr := a.expr
-		if ce, ok := expr.(*CastExpr); ok {
+		ce, ok := expr.(*CastExpr)
+		if ok {
 			if _, isArr := ce.Operand.(*ArrayConstructorExpr); isArr {
 				elemCast = strings.TrimSuffix(ce.Type.Name, "[]")
 				expr = ce.Operand
@@ -1509,7 +1543,7 @@ func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 			acc.array = a.expr
 			for _, el := range arr.Elements {
 				if elemCast != "" {
-					el = NewCastExpr(el.Pos(), el, ObjectName{Name: elemCast}, nil)
+					el = NewCastExpr(el.Pos(), el, ObjectName{Schema: ce.Type.Schema, Name: elemCast}, ce.Typmods)
 				}
 				acc.exprs = append(acc.exprs, el)
 				acc.variadic = append(acc.variadic, true)
@@ -1753,7 +1787,16 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	// canonDump but is a real errposition for a failed argument coercion.
 	fc := NewFuncCall(pos, ObjectName{pos: pos, Name: name}, args, false)
 	fc.Variadic = nil
+	fc.SQLSyntax = true
 	return fc
+}
+
+// plainCall is for the spelling with commas, which is an ordinary function call.
+func plainCall(e Expr) Expr {
+	if fc, ok := e.(*FuncCall); ok {
+		fc.SQLSyntax = false
+	}
+	return e
 }
 
 // tzZone is the zone operand of AT TIME ZONE, unchanged. It used to degrade a
@@ -1951,11 +1994,11 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 	case OpNe:
 		anyOp, notEq = OpUnknown, true
 	}
-	list, spliced, casts := unwrapAnyArray(l, list, listPos)
+	list, spliced := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, anyOp, false, sub, list)
 	ie.NotEqualAny = notEq
 	ie.Quantified = true
-	ie.SplicedArray, ie.SplicedCasts = spliced, casts
+	ie.SplicedArray = spliced
 	return ie
 }
 
@@ -1966,59 +2009,31 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 // quantifiedAny does, and InExpr.SplicedArray records that so the
 // M0122-0015f array-operand check exempts it.
 func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPos int) Expr {
-	spliced, wasSplice, casts := unwrapAnyArray(l, list, listPos)
+	spliced, wasSplice := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, op, true, nil, spliced)
-	ie.SplicedArray, ie.SplicedCasts = wasSplice, casts
+	ie.SplicedArray = wasSplice
 	return ie
 }
 
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
+// unwrapAnyArray gives the elements of a direct array constructor, `ANY (ARRAY[...])`,
+// and whether list is one. The test is of tokens, the two after the '(' are ARRAY and
+// '[', so `((ARRAY[1]))` stays an ordinary expression: the grammar's `'(' a_expr ')'`
+// leaves no node, so listPos, the position of the first terminal of the list, is
+// needed. So does a constructor below a cast, which changes the elements.
 //
-// The second result reports whether the splice happened. A spliced list is
-// scalar-element by construction yet is PG's legal `op ANY (ARRAY[...])`
-// (make_scalar_array_op takes the ARRAY syntax), so the caller records it on
-// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection. The
-// third result names the discarded casts, outermost first (InExpr.SplicedCasts).
-func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string) {
+// The caller records it on InExpr.SplicedArray to exempt the list from the
+// M0122-0015f non-array rejection.
+func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool) {
 	if len(list) != 1 {
-		return list, false, nil
+		return list, false
 	}
 	if ls, ok := l.(*lexerState); ok && !ls.directArrayAt(listPos) {
-		return list, false, nil
+		return list, false
 	}
-	e := list[0]
-	var casts []string
-	for {
-		c, ok := e.(*CastExpr)
-		if !ok {
-			break
-		}
-		name := strings.ToLower(c.Type.String())
-		if len(c.Typmods) > 0 {
-			name += "(typmod)" // names no type: the exact cast is not kept
-		}
-		casts = append(casts, name)
-		e = c.Operand
+	if ac, ok := list[0].(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
+		return ac.Elements, true
 	}
-	if ac, ok := e.(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
-		return ac.Elements, true, casts
-	}
-	return list, false, nil
+	return list, false
 }
 
 // parenExcludeElem reproduces legacy's reading of a PARENTHESISED exclusion
@@ -2736,7 +2751,7 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		args = []int64{1}
 	}
 	ct := NewColumnType(tw.ct.schema, elem, args, isArray)
-	ct.pos = pos
+	ct.pos, ct.OfColumn = pos, tw.column
 	return ct
 }
 
@@ -2845,11 +2860,11 @@ type ivQual struct {
 
 // colTypmodArgs applies a trailing `( N )` typmod. Interval is the one type
 // where the number is not stored raw: legacy packs it with the full range mask
-// (packIntervalColumnTypmod), so `interval(3)` and `numeric(3)` differ.
+// (packIntervalTypmod), so `interval(3)` and `numeric(3)` differ.
 func colTypmodArgs(tw *typeWithArgs, n int64) []int64 {
 	if strings.EqualFold(tw.ct.name, "interval") && tw.ct.schema == "" {
-		if _, col, ok := IntervalQualTypmods("", "", int(n)); ok {
-			return []int64{col}
+		if typmod, ok := IntervalQualTypmod("", "", int(n)); ok {
+			return []int64{typmod}
 		}
 	}
 	return []int64{n}
@@ -2901,7 +2916,7 @@ func tzIntervalValue(body string, q ivQual) string {
 	typmod := int64(-1)
 	unit := "second"
 	if q.hi != "" || q.prec >= 0 {
-		_, col, ok := IntervalQualTypmods(q.hi, q.lo, q.prec)
+		col, ok := IntervalQualTypmod(q.hi, q.lo, q.prec)
 		if !ok {
 			return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 		}
@@ -2912,11 +2927,14 @@ func tzIntervalValue(body string, q ivQual) string {
 			unit = q.hi
 		}
 	}
-	months, days, micros, ok := ParseIntervalBodyWithDefault(body, unit)
+	months, days, micros, ok := ParseIntervalBodyWithDefault(body, IntervalBodyUnit(typmod, unit))
 	if !ok {
 		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	months, days, micros, ok = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
+	}
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 
@@ -3097,12 +3115,10 @@ func mergeNotMatchedBy(word string) *MergeWhenClause {
 }
 
 // kvPair carries one `NAME = value` option from CREATE TYPE ... AS RANGE.
-// val is the raw token join legacy stores for SUBTYPE; last is the final
-// dotted component, which is what it stores for the three name-valued options.
+// val is typeSpelling's text, as def_arg of gram.y is a type.
 type kvPair struct {
 	key  string
 	val  string
-	last string
 }
 
 func appendRangeOpt(list any, one *kvPair) []any {
@@ -3121,11 +3137,11 @@ func applyRangeOpts(st *CreateTypeStmt, v any) {
 		case "subtype":
 			st.RangeSubtype = o.val
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.last
+			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "subtype_opclass":
-			st.RangeOpclassName = o.last
+			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.last
+			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		}
 	}
 }
@@ -3139,6 +3155,31 @@ func qnLastPart(q qname) string {
 	return q.parts[len(q.parts)-1]
 }
 
+
+// typeSpelling is a type as the text that CREATE TYPE keeps for a field: the words of the
+// name, "( 10 , 2 )" and "[ ]", separated by spaces.
+func typeSpelling(l yyLexer, typ any, pos int) string {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		return ""
+	}
+	t := colTypeOf(l, tw, pos)
+	out := t.Name
+	if t.Schema != "" {
+		out = t.Schema + "." + out
+	}
+	if len(t.Args) > 0 {
+		args := make([]string, len(t.Args))
+		for i, a := range t.Args {
+			args[i] = strconv.FormatInt(a, 10)
+		}
+		out += " ( " + strings.Join(args, " , ") + " )"
+	}
+	if t.IsArray {
+		out += " [ ]"
+	}
+	return out
+}
 
 // rawTypeSpan reproduces legacy's inner token scan: from the token at byte
 // position `from`, join raw token values with single spaces until a top-level

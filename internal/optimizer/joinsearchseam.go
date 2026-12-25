@@ -224,7 +224,7 @@ func tryJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalog.Catalo
 // the search cannot take it apart (a LATERAL item, more relations than a RelSet
 // holds).
 func searchAboveFrom(node Node, pred Expr, ctx *resolveContext, cat catalog.Catalog) (Node, Expr) {
-	pu := ctx.jtPullup
+	pu := ctx.jtPullup.withoutOnBodies()
 	if pu == nil || pu.nLeaves == 0 {
 		return node, pred
 	}
@@ -381,8 +381,18 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	var onQuals []chainOnQual
 	var outerLinks []outerChainLink
 	var semiAnti []semiAntiChainLink
+	var lateralReads map[Node][]int
 	if ctx.opaqueFrom {
 		scans, widths, ok = []Node{chain}, []int{len(chain.Output())}, true
+	} else if chainCarriesLateral(chain) {
+		// The search takes such a leaf as one that is parameterised by the
+		// relations it reads.
+		var tab *jtScopeTable
+		if tab, lateralReads, ok = lateralScope(chain, ctx.jtScope); !ok {
+			traceSeamDecline("lateral", nrels, len(scans))
+			return node, pred, false
+		}
+		scans, widths, onQuals, outerLinks, semiAnti, ok = extractScopeLeaves(tab, ctx.joinInfoList)
 	} else if ctx.jtScope != nil && ctx.jtScope.root == chain {
 		scans, widths, onQuals, outerLinks, semiAnti, ok = extractScopeLeaves(ctx.jtScope, ctx.joinInfoList)
 	} else {
@@ -518,10 +528,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		traceSeamDecline("leaf-count-overflow", nrels, len(scans))
 		return node, pred, false
 	}
-	if !ctx.opaqueFrom && chainCarriesLateral(chain) {
-		traceSeamDecline("lateral", nrels, len(scans))
-		return node, pred, false
-	}
 	for i := range scans {
 		if scans[i] == nil {
 			traceSeamDecline("nil-leaf", nrels, len(scans))
@@ -638,6 +644,12 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// partition would evaluate the sublink a second time beside the
 	// join. On the legacy pipeline `predConjuncts` is exactly
 	// `splitAnd(pred)`.
+	for i := range onQuals {
+		onQuals[i].pred = ctx.jtPullup.withoutOnPulled(onQuals[i].pred)
+	}
+	for i := range outerLinks {
+		outerLinks[i].pred = ctx.jtPullup.withoutOnPulled(outerLinks[i].pred)
+	}
 	predConjuncts := lowerClauseSublinks(splitAndExcludingPulled(pred, ctx.jtPullup), true, scans, spans, ctx)
 	for i := range onQuals {
 		onQuals[i].pred = combineAnd(lowerClauseSublinks(splitAnd(onQuals[i].pred), false, scans, spans, ctx))
@@ -655,10 +667,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			outerLinks[i].pred = combineAnd(joinableEqualities(splitAnd(outerLinks[i].pred), spans))
 		}
 	}
-	var conjuncts, heldAbovePrefix []Expr
+	var conjuncts, whereConjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
-		conjuncts = predConjuncts
+		whereConjuncts = predConjuncts
 	default:
 		var nullable RelSet
 		for _, lk := range outerLinks {
@@ -675,7 +687,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				heldAbovePrefix = append(heldAbovePrefix, c)
 				continue
 			}
-			conjuncts = append(conjuncts, c)
+			whereConjuncts = append(whereConjuncts, c)
 		}
 	}
 	// A condition above an outer join that reads its nullable side is delayed:
@@ -697,6 +709,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			conjuncts = append(conjuncts, c)
 		}
 	}
+	// deconstruct_distribute goes from the joins at the bottom to the WHERE clause,
+	// which gives the members of the equivalence classes their order.
+	conjuncts = append(conjuncts, whereConjuncts...)
 	var stays []Expr
 	for _, c := range heldAbovePrefix {
 		if rs, ok := relidsWithSublinks(c, spans); ok && rs != 0 && !sublinkReadsRow(c) {
@@ -885,8 +900,18 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// constrained by a real hand, so no link record survives. Already
 	// in problem space, so no remap.
 	lateral := map[int]RelSet{}
+	for i, scan := range scans {
+		for _, col := range lateralReads[scan] {
+			k := slices.IndexFunc(spans[:nReal], func(sp leafSpan) bool { return sp.lo <= col && col < sp.hi })
+			if k < 0 || k == i {
+				traceSeamDecline("lateral", nrels, len(scans))
+				return node, pred, false
+			}
+			lateral[i] |= RelSet(1) << uint(k)
+		}
+	}
 	if pu := ctx.jtPullup; pu != nil && pu.nLeaves > 0 {
-		if !classifyPulledQuals(pu, nReal, spans, ctx, &conjuncts, &ojHeld, lateral) {
+		if !classifyPulledQuals(pu, nReal, spans, ctx, &conjuncts, &ojHeld, lateral, outerLinks) {
 			traceSeamDecline("pullup-classify", nrels, len(scans))
 			return node, pred, false
 		}
@@ -896,7 +921,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			nullable |= lk.nulls()
 		}
 		for _, c := range pu.outerQuals {
-			switch rs, ok := relidsWithSublinks(c, spans); {
+			rs, ok := relidsWithSublinks(c, spans)
+			if side := pu.scopes[c]; side != 0 {
+				if nulledInside(rs, side, outerLinks) {
+					delayedQuals = append(delayedQuals, newDelayedQual(delayedCondition{c, side}, outerLinks, ctx.joinInfoList, spans))
+				} else {
+					conjuncts = append(conjuncts, c)
+				}
+				continue
+			}
+			switch {
 			case !ok || relsOverlap(rs, nullable) && sublinkReadsRow(c):
 				heldAbovePrefix = append(heldAbovePrefix, c)
 			case relsOverlap(rs, nullable):
@@ -919,6 +953,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	conjuncts = conjuncts[:semiTail]
 	for _, c := range semiQuals {
 		scope, isDelayed := semiQualScope(c, outerNullable, ctx.joinInfoList, spans)
+		if side := ctx.jtPullup.scopeOf(c); isDelayed && side != 0 {
+			rs, _ := relidsWithSublinks(c, spans)
+			scope, isDelayed = side, nulledInside(rs, side, outerLinks)
+		}
 		if !isDelayed {
 			conjuncts = append(conjuncts, c)
 			continue
@@ -939,20 +977,47 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
 	}
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
+	// The join with a lateral leaf pushes its outer row below these conditions.
+	raised := func(from map[int]int) bool {
+		for i := range lateral {
+			for k := from[i]; k < len(locals.byBinding[i]); k++ {
+				e, ok := raiseOuterRefs(locals.byBinding[i][k])
+				if !ok {
+					return false
+				}
+				locals.byBinding[i][k] = e
+			}
+		}
+		return true
+	}
+	if !raised(nil) {
+		traceSeamDecline("lateral-leaf-qual", nrels, len(scans))
+		return node, pred, false
+	}
 	// planFromItem has put the ON conditions that read only the nullable relation
 	// on its scan. They are in its baserestrictinfo: they count for its size and
 	// for its index paths.
 	for i := range nReal {
 		if f, ok := scans[i].(*Filter); ok && f.onQual {
 			scans[i] = f.Child
-			on := splitAnd(shiftColumnRefsBy(f.Predicate, spans[i].lo))
-			locals.byBinding[i] = append(on, locals.byBinding[i]...)
+			if own := ctx.jtPullup.withoutOnPulled(f.Predicate); own != nil {
+				on := splitAnd(shiftColumnRefsBy(own, spans[i].lo))
+				locals.byBinding[i] = append(on, locals.byBinding[i]...)
+			}
 		}
 	}
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
+	before := map[int]int{}
+	for i := range lateral {
+		before[i] = len(locals.byBinding[i])
+	}
 	orClauseSelDivisor := extractRestrictionOrClauses(searchConjuncts, spans, ctx.bindings[:nReal], scans[:nReal], immovableRels(outerLinks, ctx.joinInfoList), &locals, cat)
+	if !raised(before) {
+		traceSeamDecline("lateral-leaf-qual", nrels, len(scans))
+		return node, pred, false
+	}
 	// M0142-0008a-3i-plumbing-c2 (design doc §36, gaps 2-3): `leaves`/
 	// `relInfos`/the bindings handed to the search all grow from `nprefix` to
 	// `nprefix+len(semiAnti)` — one extra slot per synthetic Semi/Anti RHS
@@ -982,6 +1047,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		pruned = pruned || scans[i] != whole
 	}
 	if pruned {
+		planStateOf(cat).stopWhenPruned()
 		ctx.renumberMembers(scans)
 	}
 	for _, lk := range outerLinks {
@@ -1162,23 +1228,13 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			local = combineAnd(preds)
 			localized := make([]Expr, 0, len(preds))
 			for _, p := range preds {
-				p = localizeExprToLeaf(p, b)
-				if lateral[i] != 0 {
-					// The join with the leaf pushes its outer row.
-					var ok bool
-					if p, ok = raiseOuterRefs(p); !ok {
-						traceSeamDecline("lateral-leaf-qual", nrels, len(scans))
-						return node, pred, false
-					}
-				}
-				localized = append(localized, p)
+				localized = append(localized, localizeExprToLeaf(p, b))
 			}
 			leaves[i] = &Filter{Child: scan, Predicate: combineAnd(localized), LeafLocal: true}
 		} else {
 			leaves[i] = scan
 		}
 		relInfos[i] = seamLeafRelInfo(i, b, scan, local, cat)
-		relInfos[i].lateral = lateral[i]
 		relInfos[i].subqueryUniqueOutput = pulledLeafUniqueOutput(ctx, i-pulledBase)
 		// M0146-0229: a pulled sublink body's FROM item that is itself a
 		// derived rel — `x IN (SELECT k FROM cte)`, where pull_up_subqueries
@@ -1240,6 +1296,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 	}
 
+	for i, need := range lateral {
+		relInfos[i].lateral = need
+	}
+
 	// R21 slice 1 (plan-parity-fix-take2, K24): the search's own RelOptInfo
 	// now comes back instead of being discarded. Slice 1 CARRIES it only —
 	// `_` here is deliberate and temporary, and its replacement is what lets
@@ -1269,7 +1329,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		bindings:  bindings,
 		scans:     leaves,
 		relInfos:  relInfos,
-		conjuncts: searchConjuncts,
+		conjuncts: withScanEqualities(conjuncts, searchConjuncts),
 		// M0147-0053: outer-join ON conjuncts on the preserved side only.
 		ojHeldQuals: ojHeld,
 		delayedQuals: delayedQuals,
@@ -1278,6 +1338,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// M0146-0005 slice 4: PG's norm_selec compensation for the join OR
 		// clauses extractRestrictionOrClauses derived restrictions from.
 		orClauseSelDivisor: orClauseSelDivisor,
+		holderCols:         ctx.rtScope.holderCols(bindings),
 		// P0-H11: the problem carries the leaf spans THEMSELVES, not a
 		// cumulative boundary array — a synthetic leaf's out-of-band span
 		// survives the hand-off (a cumulative boundary array flattened it
@@ -1311,6 +1372,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// truncate_useless_pathkeys' grouping and distinct arms.
 		groupPathkeys:    ctx.groupPathkeys,
 		distinctPathkeys: ctx.distinctPathkeys,
+		target:           ctx.target,
+		selectColumns:    ctx.selectColumns,
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
@@ -1352,8 +1415,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// semiAntiJoinInfoList here appended a SECOND, undeduped copy of
 		// each entry on top; deleted as a confirmed duplicate-list bug.
 		joinInfoList: ctx.joinInfoList,
+		leafRanks:    leafRanks(searchJl.nrels(), ctx.joinInfoList, ctx.jtPullup),
 	})
 	if err != nil || searched == nil {
+		// The plan as written can check again above the joins what its foreign
+		// scans have checked, so that they need those columns.
+		if ctx.foreignNeed != nil {
+			ctx.foreignNeed.all = true
+		}
 		return node, pred, false
 	}
 
@@ -1437,7 +1506,7 @@ func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInf
 // like left joins.
 func antiLinks(list []*SpecialJoinInfo, quals []Expr, spans []leafSpan) (out []outerChainLink) {
 	for _, sj := range list {
-		if sj == nil || sj.Jointype != parser.JoinAnti || sj.NullAware {
+		if sj == nil || sj.Jointype != parser.JoinAnti || sj.NullAware || sj.NullsInner {
 			continue
 		}
 		var on []Expr
@@ -1675,6 +1744,9 @@ func lowerNullable(lk outerChainLink, links []outerChainLink) RelSet {
 func heldNullable(c Expr, rs RelSet, lk outerChainLink, links []outerChainLink, spans []leafSpan) bool {
 	if lk.jointype == parser.JoinFull || relsOverlap(rs, lowerNullable(lk, links)) {
 		return true
+	}
+	if leaf := correlatedScalarSublinkLeaf(c, spans); leaf >= 0 && rs == leafBit(leaf) {
+		return false
 	}
 	return !(conjunctIsLocalEligible(c) && tableForCol(c, spans) >= 0) && !searchConsumes(c, spans)
 }
@@ -2298,10 +2370,17 @@ func extractScopeLeaves(tab *jtScopeTable, sjis []*SpecialJoinInfo) (scans []Nod
 				pred:      pred,
 			}
 			switch lk.jn.Type {
+			case JoinTypeLeft:
+				if lk.jn.NoMatch {
+					lk2.jointype = parser.JoinAnti
+				}
 			case JoinTypeFull:
 				lk2.jointype = parser.JoinFull
 			case JoinTypeRight:
 				lk2.jointype, lk2.preserved, lk2.nullable = reduceRightLink(lk2.preserved, lk2.nullable)
+				if lk.jn.NoMatch {
+					lk2.jointype = parser.JoinAnti
+				}
 			}
 			outer = append(outer, lk2)
 			outerSubs = append(outerSubs, outerSub{members: members(lk.loLeft, lk.hiRight), nullable: lk2.nulls()})
@@ -2523,12 +2602,8 @@ type chainOnQual struct {
 // know. So the unsafe half of the header's decline is answered by the driver,
 // not by the caller's diligence.
 //
-// `scopeVeto` declines any qual containing a sublink or other inner plan: the
-// inner plan's own coordinate space is not this one, its correlated references
-// are `OuterColumnRef`s resolved against a scope this shift knows nothing
-// about, and no driver in this package descends a subplan. Declining is the
-// conservative answer — the statement falls back to the syntactic tree, which
-// carries the qual on its own node in its own coordinates.
+// `scopeVeto` stops at a sublink: the references in its plan to this scope are
+// positions too, which shiftScopeColumns moves.
 func rebaseChainQual(e Expr, delta int) (Expr, bool) {
 	if e == nil {
 		return nil, true
@@ -2549,7 +2624,7 @@ func rebaseChainQual(e Expr, delta int) (Expr, bool) {
 		},
 	})
 	if !ok {
-		return nil, false
+		return shiftScopeColumns(e, delta) // a sublink
 	}
 	return out, true
 }

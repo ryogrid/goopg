@@ -146,6 +146,13 @@ func (s *searchCtx) memberRel(parent *RelOptInfo, member Node, restrict *Filter,
 			return true
 		}
 	}
+	if len(out) == len(m.schema) {
+		// The query knows the columns by the names of the first member of UNION ALL.
+		m.schema = slices.Clone(m.schema)
+		for i := range out {
+			m.schema[i].Name = out[i].Name
+		}
+	}
 	scan := newRelOptInfo(parent.Relids, rows, parent.Width)
 	scan.NCols, scan.AvgVarBytes = len(base.Output()), parent.AvgVarBytes
 	scan.ConsiderStartup = parent.ConsiderStartup
@@ -214,23 +221,29 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 	info.localFilter = memberLocalFilter(base)
 	info.hasLocalFilter = info.localFilter != nil
 	p := newPrebuiltPath(scan, base)
-	_, _, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
-	pages, tuples := memberSeqScanSize(base, tbl)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(info.localFilter, nil))
+	pages, tuples := memberSeqScanSize(base, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps)
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, base)
 	addPath(scan, p, "append-member.seqscan")
 	scan.memberKeys = map[string]Expr{}
+	exprKeyOf := leafExprKeyOf(base)
 	useful := func(key Expr) {
-		// An index with an expression is not matched here.
 		e, ok := m.toMember(key, parent.baseOffset)
-		if c, isCol := e.(*ColumnRef); ok && isCol && c.Name != "" {
-			if _, dup := scan.memberKeys[c.Name]; !dup {
-				scan.memberKeys[c.Name] = key
+		name := ""
+		if c, isCol := e.(*ColumnRef); isCol {
+			name = c.Name
+		} else if ok && exprKeyOf != nil {
+			if k := exprKeyOf(e); k != nil {
+				name = k.name
 			}
+		}
+		if ok && name != "" && scan.memberKeys[name] == nil {
+			scan.memberKeys[name] = key
 		}
 	}
 	if s.nrels > 1 {
-		merge := mergeableColumnExprsFor(parent.Relids, s.clausesAll())
+		merge := mergeableColumnExprsFor(parent.Relids, s.clausesAll(), nil)
 		for _, name := range slices.Sorted(maps.Keys(merge)) {
 			useful(merge[name])
 		}
@@ -309,11 +322,10 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	}
 	for _, at := range joinedColumns(s.conjuncts, parent.baseOffset, len(m.targets)) {
 		if e, ok := m.column(at); ok {
-			for _, own := range referencedColumns(e, c.Offset, len(c.Needed)) {
-				c.Needed[own] = true
-			}
+			c.joined = append(c.joined, referencedColumns(e, c.Offset, len(c.Needed))...)
 		}
 	}
+	c.setNeeded(quals)
 	if err := c.setForeignSize(); err != nil {
 		return nil, err
 	}

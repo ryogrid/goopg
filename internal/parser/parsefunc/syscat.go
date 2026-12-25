@@ -87,7 +87,7 @@ type OperInfo struct {
 	Negator    uint32
 	Code       uint32
 	CanMerge   bool
-	Restrict   uint32 // oprrest, of a user operator only
+	Restrict   uint32 // oprrest
 }
 
 type castInfo struct {
@@ -199,6 +199,11 @@ func loadSyscat() *syscat {
 			s.btree[oid(1)] = btreeOps{lt: oid(2), eq: oid(3), gt: oid(4)}
 		}
 	}
+	for _, e := range catalog.PGOperatorAllEntries() {
+		if o := s.opers[e.OID]; o != nil {
+			o.Restrict = e.Restrict
+		}
+	}
 	return s
 }
 
@@ -217,6 +222,9 @@ type Catalog struct {
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
 }
+
+// Source is the catalog that c reads, nil if it knows only built-in objects.
+func (c *Catalog) Source() catalog.Catalog { return c.cat }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
 func NewCatalog(cat catalog.Catalog) *Catalog {
@@ -861,6 +869,15 @@ func (c *Catalog) isPreferred(category byte, oid uint32) bool {
 	return pref && (category == cat || category == 0)
 }
 
+// RangeSubtype is the type of the bounds of a range or multirange type, or 0.
+func (c *Catalog) RangeSubtype(oid uint32) uint32 {
+	if r, ok := c.rangeByOID(oid); ok {
+		return r.sub
+	}
+	r, _ := c.rangeByMultirange(oid)
+	return r.sub
+}
+
 func (c *Catalog) rangeByOID(oid uint32) (rangeInfo, bool) {
 	for _, r := range c.ranges {
 		if r.oid == oid {
@@ -890,7 +907,7 @@ func (c *Catalog) rangeByMultirange(oid uint32) (rangeInfo, bool) {
 }
 
 func (c *Catalog) userRange(r *catalog.RangeType) (rangeInfo, bool) {
-	sub := c.TypeOID(catalog.Type{Name: r.SubtypeName})
+	sub := r.SubtypeOID
 	return rangeInfo{oid: r.OID, sub: sub, multi: r.MultirangeOID, coll: r.CollationOID}, sub != 0
 }
 
@@ -898,29 +915,35 @@ func (c *Catalog) userRange(r *catalog.RangeType) (rangeInfo, bool) {
 // btree operator class of the type or of what it is binary-coercible to
 // (GetDefaultOpClass).
 func (c *Catalog) defaultBtreeOps(typeOID uint32) (btreeOps, bool) {
+	in, ok := c.defaultBtreeInput(typeOID)
+	return c.btree[in], ok
+}
+
+// defaultBtreeInput is the input type of the default btree operator class of a type.
+func (c *Catalog) defaultBtreeInput(typeOID uint32) (uint32, bool) {
 	typeOID = c.GetBaseType(typeOID)
-	if b, ok := c.btree[typeOID]; ok {
-		return b, true
+	if _, ok := c.btree[typeOID]; ok {
+		return typeOID, true
 	}
 	cat, _ := c.Category(typeOID)
-	var found btreeOps
+	var found uint32
 	n, preferred := 0, 0
-	for in, b := range c.btree {
+	for in := range c.btree {
 		if !c.IsBinaryCoercible(typeOID, in) {
 			continue
 		}
 		if c.isPreferred(cat, in) {
 			if preferred++; preferred == 1 {
-				found, n = b, 1
+				found, n = in, 1
 			}
 		} else if preferred == 0 {
 			if n++; n == 1 {
-				found = b
+				found = in
 			}
 		}
 	}
 	if preferred > 1 || preferred == 0 && n != 1 {
-		return btreeOps{}, false
+		return 0, false
 	}
 	return found, true
 }
@@ -1086,6 +1109,15 @@ func (c *Catalog) IsDomain(oid uint32) (base uint32, ok bool) {
 	return c.GetBaseType(oid), c.TypType(oid) == 'd'
 }
 
+// IsEnumOrRow says that t is an enum or a composite type made by CREATE TYPE or a table.
+func (c *Catalog) IsEnumOrRow(t catalog.Type) bool {
+	if t.IsArray || t.Name == "" {
+		return false
+	}
+	k := c.TypType(c.TypeOID(t))
+	return k == 'e' || k == 'c'
+}
+
 // ColumnTypmod is atttypmod for a goopg type's arguments.
 func (c *Catalog) ColumnTypmod(oid uint32, args []int64) int32 {
 	if len(args) == 0 {
@@ -1127,4 +1159,42 @@ func relSchema(t *catalog.Table) string {
 		return "public"
 	}
 	return t.Schema
+}
+
+// BtreeOpclass is findRangeSubOpclass (typecmds.c): the btree operator class for a
+// range over a type, the default one if name is empty.
+func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
+	const btree = 403
+	var user []*catalog.UserOperatorClass
+	if c.mem != nil {
+		user = c.mem.ListUserOperatorClasses()
+	}
+	if name == "" {
+		base := c.GetBaseType(typeOID)
+		for _, u := range user {
+			if u.Method == btree && u.IsDefault && u.InTypeOID == base {
+				return u.OID, nil
+			}
+		}
+		if in, ok := c.defaultBtreeInput(base); ok {
+			if oid := catalog.DefaultOpclassOID(btree, in); oid != 0 {
+				return oid, nil
+			}
+		}
+		return 0, &Error{Code: "42704", Message: `data type ` + c.FormatTypeBE(typeOID) + ` has no default operator class for access method "btree"`,
+			Hint: "You must specify an operator class for the range type or define a default operator class for the subtype."}
+	}
+	oid, in := catalog.BuiltinOpclass(name, btree)
+	for _, u := range user {
+		if oid == 0 && u.Method == btree && u.Name == name {
+			oid, in = u.OID, u.InTypeOID
+		}
+	}
+	switch {
+	case oid == 0:
+		return 0, &Error{Code: "42704", Message: `operator class "` + name + `" does not exist for access method "btree"`}
+	case !c.IsBinaryCoercible(typeOID, in):
+		return 0, &Error{Code: "42804", Message: `operator class "` + name + `" does not accept data type ` + c.FormatTypeBE(typeOID)}
+	}
+	return oid, nil
 }

@@ -436,6 +436,13 @@ select tableoid::regclass, * from tp order by n;
  tp2      | 10.0.10.0   | 4
 (4 rows)
 
+explain (costs off) select * from tp where n < '10.0.8.0';
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on tp1 tp
+   Filter: (n < '10.0.8.0'::inet)
+(2 rows)
+
 create index on t (n); create index on t (e);
 CREATE INDEX
 CREATE INDEX

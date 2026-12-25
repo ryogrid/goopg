@@ -21,7 +21,28 @@ var CanonicalDateTimeLiteral func(typ, value string, settings PlannerSettings) (
 // plan cache reuses a plan across statements, where PG parses again. For a
 // prepared statement and a view LiteralClock has the time that they mean.
 func canonicalizeDateTimeLiterals(n Node, settings PlannerSettings) {
-	if CanonicalDateTimeLiteral == nil || n == nil {
+	if n != nil {
+		canonicalizeLiterals(settings, func(visit func(Expr)) { walkStatementExprs(n, visit) })
+	}
+}
+
+// CanonicalizeExprLiterals is canonicalizeDateTimeLiterals for an expression
+// outside of a plan.
+func CanonicalizeExprLiterals(e Expr, settings PlannerSettings) {
+	canonicalizeLiterals(settings, func(visit func(Expr)) { WalkExprDeep(e, visit) })
+}
+
+// WalkStatementExprs visits the expressions of a plan, also of one that changes
+// data.
+func WalkStatementExprs(n Node, visit func(Expr)) { walkStatementExprs(n, visit) }
+
+// WalkExprDeep visits e and what is below it, in subqueries too.
+func WalkExprDeep(e Expr, visit func(Expr)) {
+	walkExprTreeDeep(e, 0, func(e Expr, _ int) { visit(e) })
+}
+
+func canonicalizeLiterals(settings PlannerSettings, walk func(visit func(Expr))) {
+	if CanonicalDateTimeLiteral == nil {
 		return
 	}
 	fix := func(typ string, value *string) {
@@ -37,7 +58,7 @@ func canonicalizeDateTimeLiterals(n Node, settings PlannerSettings) {
 		}
 	}
 	done := map[*TypedStringLit]bool{}
-	walkStatementExprs(n, func(e Expr) {
+	walk(func(e Expr) {
 		if b, ok := e.(*BinaryOp); ok && isDateTimeComparison(b.Op) {
 			// An untyped literal compared with a date/time operand takes the
 			// operand's type, as coerce_type does during parse analysis.

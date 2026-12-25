@@ -1,6 +1,9 @@
 package parsefunc
 
 import (
+	"slices"
+	"sync"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -87,7 +90,14 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	if o == nil {
 		Fail("its operand types or function")
 	}
-	if oid < FirstGenbkiObjectID {
+	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && !implemented[o.Code] {
+		if op.Quantifier != "" && input[1] == UnknownOID { // else the array is there
+			declared := []uint32{o.Left, o.Right}
+			c.EnforceGenericTypeConsistency(input, declared, o.Result)
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{Builtin: true}, err
+			}
+		}
 		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
@@ -110,16 +120,22 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		if IsPolymorphic(declared[1]) {
 			res.Elem, declared[1] = input[1], types[1]
 		} else {
-			t := c.Type(declared[1])
-			if t == nil || t.Array == 0 {
-				return &Operator{}, &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(declared[1])}
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{}, err
 			}
-			declared[1] = t.Array
+			declared[1] = c.Type(declared[1]).Array
 		}
 	}
 	for i, d := range declared {
 		if types[i] != d && !IsPolymorphic(d) && (types[i] == UnknownOID || !c.IsBinaryCoercible(types[i], d)) {
 			res.Coerce[i] = d
+		}
+	}
+	if oid < FirstGenbkiObjectID {
+		for i := range declared { // PostgreSQL shows this conversion too
+			if d := declared[i]; types[i] != d && !IsPolymorphic(d) {
+				res.Coerce[i] = d
+			}
 		}
 	}
 	if p.Schema == "" {
@@ -130,6 +146,59 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		}
 	}
 	return res, nil
+}
+
+// TextSearchOperator reports a built-in operator that runs as a call of its function, as
+// the one of a user does: goopg has no other form of it.
+func TextSearchOperator(o *OperInfo) bool {
+	const tsvector, tsquery, matchText = 3614, 3615, 3760
+	switch {
+	case o.Code == matchText:
+		return true
+	case o.Left == tsquery || o.Right == tsquery:
+		return o.Name != "=" && o.Name != "<>"
+	}
+	return o.Left == tsvector && o.Name != "=" && o.Name != "<>" && o.Name != "||"
+}
+
+// implemented holds the built-in functions that the executor calls by their OID. An
+// operator that uses one becomes a call of it.
+var implemented = map[uint32]bool{}
+
+// Implement registers functions when the program starts.
+func Implement(oids []uint32) {
+	for _, oid := range oids {
+		implemented[oid] = true
+	}
+}
+
+// Implemented reports whether the function was registered with Implement.
+func Implemented(oid uint32) bool { return implemented[oid] }
+
+// NeedsOverload reports whether a built-in function of this name is called by its OID or
+// runs as an operator or a cast, so that the executor has to be told which one is meant.
+func NeedsOverload(name string) bool {
+	if v, ok := needsOverload.Load(name); ok {
+		return v.(bool)
+	}
+	b := builtins()
+	needs := slices.ContainsFunc(b.procByName[name], func(p *ProcInfo) bool {
+		if implemented[p.OID] || len(b.operByCode[p.OID]) > 0 {
+			return true
+		}
+		return len(p.ArgTypes) == 1 && b.casts[[2]uint32{p.ArgTypes[0], p.RetType}].fn == p.OID
+	})
+	if len(b.procByName[name]) > 0 { // other names are not limited in number
+		needsOverload.Store(name, needs)
+	}
+	return needs
+}
+
+var needsOverload sync.Map
+
+// IsCastFunction reports whether pg_cast names the built-in function for this cast.
+func (c *Catalog) IsCastFunction(oid, from, to uint32) bool {
+	return c.casts[[2]uint32{from, to}].fn == oid
 }
 
 // OperandTypes resolves a built-in or user-defined operator for operands of the
@@ -298,6 +367,20 @@ func (c *Catalog) operatorDisplay(o *OperInfo, nargs int) string {
 	return (&parser.OperatorName{Schema: o.Schema, Name: o.Name}).String()
 }
 
+// OperatorVisible says that the bare name finds the operator for operands of its own
+// types: generate_operator_name then writes no schema.
+func (c *Catalog) OperatorVisible(oid uint32) bool {
+	o := c.Oper(oid)
+	if o == nil {
+		return false
+	}
+	nargs := 2
+	if o.Left == 0 {
+		nargs = 1
+	}
+	return c.operatorDisplay(o, nargs) == o.Name
+}
+
 // BinaryOpNames is pg_operator.oprname of the operators that have an OpCode.
 var BinaryOpNames = map[parser.OpCode]string{
 	parser.OpAdd: "+", parser.OpSub: "-", parser.OpMul: "*", parser.OpDiv: "/", parser.OpMod: "%", parser.OpPow: "^",
@@ -308,4 +391,12 @@ var BinaryOpNames = map[parser.OpCode]string{
 	parser.OpContainedBy: "<@", parser.OpContains: "@>", parser.OpOverlap: "&&",
 	parser.OpJSONGet: "->", parser.OpJSONGetText: "->>", parser.OpJSONPathGet: "#>", parser.OpJSONPathGetText: "#>>",
 	parser.OpOverLeft: "&<", parser.OpOverRight: "&>", parser.OpAdjacent: "-|-",
+}
+
+// arrayTypeError is the error of make_scalar_array_op for a type without an array type.
+func (c *Catalog) arrayTypeError(elem uint32) error {
+	if t := c.Type(elem); t != nil && t.Array != 0 || IsPolymorphic(elem) {
+		return nil
+	}
+	return &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(elem)}
 }

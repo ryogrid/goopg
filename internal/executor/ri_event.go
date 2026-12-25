@@ -308,6 +308,11 @@ type fkReference struct {
 	ordinal     int
 }
 
+// query is the query of the trigger for the rows that refer to r's.
+func (r *fkReference) query(command string) *riQuery {
+	return &riQuery{command: command, tbl: r.child, cols: r.fk.Columns, other: r.parent, given: r.refCols}
+}
+
 // fkReferences returns the enforced foreign keys that refer to a row of tbl, by
 // tbl itself or, unless direct, by a table that it is a partition of. now is the
 // row after an UPDATE; those whose key stays as it is are left out then
@@ -434,8 +439,10 @@ func (r *fkReference) act(ctx *Context) error {
 			return r.setChildren(ctx)
 		}
 		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}}
-		err := r.changeChildren(ctx, "delete", nil, func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
-			return op.deleteRow(m, ptr, row, nil)
+		err := ctx.inErrContext(r.query("DELETE"), func() error {
+			return r.changeChildren(ctx, "delete", nil, func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
+				return op.deleteRow(m, ptr, row, nil)
+			})
 		})
 		recordRelDelete(ctx, tableOIDFromCatalog(r.child), op.rowsAffected)
 		return err
@@ -488,7 +495,7 @@ func (r *fkReference) waitForAttach(ctx *Context) error {
 			if !found {
 				continue
 			}
-			if err := waitForXact(ctx, xid); err != nil {
+			if err := waitForXact(ctx, xid, nil); err != nil {
 				return err
 			}
 			ctx.riSnapshot()
@@ -526,8 +533,18 @@ func (r *fkReference) setChildren(ctx *Context) error {
 	}
 	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given}
 	op.prepare()
-	err := r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
-		return op.updateRow(m, ptr, row, nil)
+	query := r.query("UPDATE")
+	query.set = cols
+	switch r.action() {
+	case parser.FKActionSetNull:
+		query.value = "NULL"
+	case parser.FKActionSetDefault:
+		query.value = "DEFAULT"
+	}
+	err := ctx.inErrContext(query, func() error {
+		return r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
+			return op.updateRow(m, ptr, row, nil)
+		})
 	})
 	recordRelUpdate(ctx, tableOIDFromCatalog(r.child), op.rowsAffected)
 	if err != nil || r.action() != parser.FKActionSetDefault {
@@ -588,7 +605,11 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	if isPartitionFKClone(im, catalog.FKRef{Child: r.child, FK: r.fk}) {
 		return errAttachEnded // while this waited for the lock
 	}
-	found, err := lockMatchingRow(ctx, r.child, partitions, r.fk.Columns, r.vals)
+	found := false
+	err := ctx.inErrContext(r.query("SELECT 1"), func() (err error) {
+		found, err = lockMatchingRow(ctx, r.child, partitions, r.fk.Columns, r.vals)
+		return err
+	})
 	if err != nil || !found {
 		return err
 	}

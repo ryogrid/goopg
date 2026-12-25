@@ -96,7 +96,7 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 			if isNull[i] {
 				continue
 			}
-			ce, err := applyArrayElemTypmod(t, e)
+			ce, err := applyArrayElemTypmod(ctx, t, e)
 			if err != nil {
 				return nil, err
 			}
@@ -178,10 +178,31 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 // with the column's typmod for every element (arrayfuncs.c ReadArrayStr →
 // InputFunctionCallSafe(..., typmod)): varchar(n) and char(n) check the length
 // (trailing spaces trimmed first) and char(n) pads; numeric(p,s) rounds and
-// checks the precision (apply_typmod). The scalar arms are the same code the
+// checks the precision (apply_typmod); the types of time round theirs. The scalar arms are the same code the
 // column paths use. M0149-0001h1a46.
-func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
+func applyArrayElemTypmod(ctx *Context, t catalog.Type, e string) (string, error) {
+	t.IsArray = false
 	switch t.Name {
+	case "interval":
+		d, err := roundIntervalDatumToTypmod(NewStringDatum(e), intervalColumnTypmod(t))
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, d), nil
+	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimestampDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "time", "time without time zone", "timetz", "time with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimeDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "bit", "varbit", "bit varying":
+		return coerceTextLikeDatum(t, NewStringDatum(e))
 	case "varchar", "character varying":
 		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
 	case "bpchar", "char", "character":
@@ -208,7 +229,7 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 // holds the rounded / padded elements, as it does in PG (the input function ran with the
 // typmod). It reports ok=false for a value it leaves to the codec, which applies the
 // same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
-func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
+func coerceArrayTextTypmod(ctx *Context, t catalog.Type, text string) (string, bool, error) {
 	if len(t.Args) == 0 {
 		return "", false, nil
 	}
@@ -220,7 +241,7 @@ func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
 	for i := range v.Elems {
 		if e := &v.Elems[i]; !e.Null {
 			var err error
-			if e.Text, err = applyArrayElemTypmod(t, e.Text); err != nil {
+			if e.Text, err = applyArrayElemTypmod(ctx, t, e.Text); err != nil {
 				return "", false, err
 			}
 		}
@@ -251,7 +272,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 			body, nerr := nodes.NumericBodyFromText(strings.TrimSpace(e))
 			if nerr != nil {
 				return nil, &ExecError{Code: "22P02",
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", e)}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", e)}
 			}
 			return array4ByteVarlenaBytes(body), nil
 		}
@@ -314,7 +335,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		raw, ok := uuidBytesFromCanonical(s)
 		if !ok || !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", e)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", e)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "interval":
@@ -333,7 +354,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int2", "smallint":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: \"%s\"", e)}
 		}
 		var b [2]byte
 		binary.LittleEndian.PutUint16(b[:], uint16(int16(v)))
@@ -341,7 +362,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int4", "integer", "int", "serial", "serial4":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(int32(v)))
@@ -349,7 +370,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int8", "bigint", "bigserial", "serial8":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(v))
@@ -357,7 +378,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "oid":
 		v, err := strconv.ParseUint(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(v))
@@ -365,7 +386,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float4", "real":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 32)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], math.Float32bits(float32(f)))
@@ -373,7 +394,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float8", "double precision", "double", "float":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], math.Float64bits(f))

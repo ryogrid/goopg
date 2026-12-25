@@ -43,6 +43,13 @@ func newProver(cat catalog.Catalog, collated func(*ColumnRef) bool) *prover {
 	return &prover{cat: cat, im: im, collated: collated}
 }
 
+// atomImplies is predicate_implied_by_simple_clause for operands of every kind. It
+// does not know the collations of columns, so it proves nothing from the order of
+// strings.
+func atomImplies(clause, predicate Expr) bool {
+	return EvalConstBool != nil && PruneEnv != nil && (&prover{}).impliesAtom(clause, predicate, false)
+}
+
 func (p *prover) evalConst(e Expr) (value, ok bool) {
 	if p.env == nil {
 		settings := DefaultPlannerSettings()
@@ -212,7 +219,7 @@ func (p *prover) classifyArray(x *InExpr) (predClass, []Expr) {
 // arrayElements returns what x.Operand is compared with, one by one. ok is false
 // if that is not known, or the array is NULL.
 func (p *prover) arrayElements(x *InExpr) (elems []Expr, ok bool) {
-	if x.Plan != nil || len(x.SplicedCasts) > 0 {
+	if x.Plan != nil {
 		return nil, false
 	}
 	t, known := ExprResultType(x.Operand)

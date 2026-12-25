@@ -21,15 +21,3 @@ func (c *InMemory) NoteRoleSpelling(name string) {
 		c.noteRoleSpellingLocked(name)
 	}
 }
-
-// SetTableOwnerDuringReplay sets a relation's owner on a running standby, whose
-// catalog refresh leaves relations it already knows as they are. M0146-0161.
-func (c *InMemory) SetTableOwnerDuringReplay(relOID, owner uint32) {
-	tbl, _, ok := c.LookupTableByOIDAllDBs(relOID)
-	if !ok || relOID < FirstUserOID {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	tbl.Owner = owner
-}

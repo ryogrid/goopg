@@ -50,6 +50,7 @@ create table tp1 partition of tp for values from ('9.0.0.0') to ('10.0.9.0');
 create table tp2 partition of tp for values from ('10.0.9.0') to ('::1');
 insert into tp select n, row_number() over (order by n) from t where n < '::1';
 select tableoid::regclass, * from tp order by n;
+explain (costs off) select * from tp where n < '10.0.8.0';
 create index on t (n); create index on t (e);
 set enable_seqscan = off; set enable_sort = off;
 select n from t order by n;

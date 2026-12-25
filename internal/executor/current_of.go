@@ -44,12 +44,10 @@ func FindCursorTables(ctx *Context, op Operator) *CursorTables {
 	}
 	var search func(op Operator, depth int)
 	search = func(op Operator, depth int) {
-		top := op
 		for {
 			switch x := op.(type) {
 			case *OpIterator:
 				op = operatorIn(x.tree, x.rootIdx)
-				top = op
 				continue
 			case *opNodeOperator:
 				op = operatorIn(x.tree, x.idx)
@@ -110,7 +108,6 @@ func FindCursorTables(ctx *Context, op Operator) *CursorTables {
 			}
 			if depth == 0 && t.locks == nil {
 				t.scans = op
-				disableFilterReadAhead(top)
 			}
 			return
 		}

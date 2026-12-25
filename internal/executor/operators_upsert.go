@@ -60,12 +60,16 @@ import (
 //     M0017-0003 inherits — non-arbiter indexes are populated via
 //     CREATE INDEX backfill.
 type upsertOp struct {
+	// awaited is the row that findInProgressConflictKey found.
+	awaited storage.ItemPointer
+
 	leaves       routedLeaves
 	plan         *optimizer.Insert
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
 	child        Operator
 	rowsAffected int64
+	conflicts    *conflictCounts // for EXPLAIN ANALYZE
 	done         bool
 	// uncheckedInserted is uncheckedColumns for rows that are inserted.
 	uncheckedInserted func(*catalog.Column) bool
@@ -113,7 +117,7 @@ type upsertOp struct {
 func (o *upsertOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpsertOp(p *optimizer.Insert, child Operator) *upsertOp {
-	return &upsertOp{plan: p, child: child}
+	return &upsertOp{plan: p, child: child, conflicts: &conflictCounts{}}
 }
 
 func (o *upsertOp) Schema() optimizer.Schema {
@@ -450,6 +454,7 @@ func (o *upsertOp) insertRows() error {
 					}
 				}
 				if conflict.otherIndex {
+					o.conflicts.rows++
 					continue // bare DO NOTHING: skip the row
 				}
 				if o.plan.OnConflict.Action == optimizer.OnConflictActionNothing {
@@ -473,6 +478,7 @@ func (o *upsertOp) insertRows() error {
 				continue
 			}
 		}
+		o.conflicts.rows++
 		switch o.plan.OnConflict.Action {
 		case optimizer.OnConflictActionNothing:
 			// PostgreSQL's conflict-nothing path evaluates the arbiter expression
@@ -530,6 +536,7 @@ func (o *upsertOp) insertRows() error {
 					return err
 				}
 				if skip {
+					o.conflicts.filtered++
 					continue nextSourceRow
 				}
 				inProgressXID, isInFlightInsert, hasInProgress := o.findInProgressConflictKey(rel, arbiterKey)
@@ -564,7 +571,7 @@ func (o *upsertOp) insertRows() error {
 					}
 					if o.ctx.TxnMgr != nil && hasInProgress {
 						globalSpecReg.RegisterXIDWait(o.ctx.backendPID(), o.ctx.Tx.XID, inProgressXID)
-						err := waitForXact(o.ctx, inProgressXID)
+						err := waitForXact(o.ctx, inProgressXID, &lockWait{waitInsertIndex, o.awaited, rel})
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
 						if err != nil {
 							return err
@@ -619,6 +626,7 @@ func (o *upsertOp) insertRows() error {
 							return err
 						}
 						o.rowsAffected++
+						o.conflicts.rows--
 						continue nextSourceRow
 					}
 					// Update evalConflictRow for the re-probed conflict row.
@@ -975,10 +983,9 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 		if !hasInProgress {
 			ptr, row, found, err := o.probeArbiterByKey(rel, cols, arbKey); return arbKey, ptr, row, found, err
 		}
-		if err := waitForXact(o.ctx, inProgressXID); err != nil {
+		if err := waitForXact(o.ctx, inProgressXID, &lockWait{waitInsertIndex, o.awaited, rel}); err != nil {
 			// "No conflict" would store a second row with the key: applyInsert
 			// does not check the arbiter index again.
-			err.Pos = o.plan.Pos()
 			return nil, storage.ItemPointer{}, nil, false, err
 		}
 		// M0100-0005x: under RR / SERIALIZABLE, if the in-flight conflict
@@ -1055,7 +1062,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 		// in the chain, so the in-progress checks run per member in chain
 		// order (M0143-0010).
 		stop := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, at uint16) bool {
 			xmin := tuple.Header.Xmin
 			xmax := tuple.Header.Xmax
 			// Case 1: in-flight insert (xmin still active, not us). Use the live
@@ -1068,7 +1075,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// made two sessions that had both withdrawn wait for each other.
 			// M0149-0124.
 			if xmin != storage.InvalidTransactionID && !own(xmin) && xmax != xmin && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmin) {
-				foundXID = xmin
+				foundXID, o.awaited = xmin, storage.ItemPointer{Block: ptr.Block, Offset: at}
 				case1 = true
 				stop = true
 				return false
@@ -1090,7 +1097,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 				xminSettled := own(xmin) || (o.ctx.Snap.SeesCommittedXID(xmin))
 				if effXmax != storage.InvalidTransactionID && !own(effXmax) &&
 					xminSettled && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(effXmax) {
-					foundXID = effXmax
+					foundXID, o.awaited = effXmax, storage.ItemPointer{Block: ptr.Block, Offset: at}
 					case1 = false
 					stop = true
 					return false
@@ -1297,7 +1304,7 @@ func (o *upsertOp) member(tbl *catalog.Table, rel storage.RelFileNode) *dmlMembe
 }
 
 func (o *upsertOp) conflictTarget(rel storage.RelFileNode, cols []catalog.Column, ptr storage.ItemPointer) *rowTarget {
-	t := &rowTarget{ctx: o.ctx, rel: rel, cols: cols, ptr: ptr, req: multixact.StatusNoKeyUpdate}
+	t := &rowTarget{ctx: o.ctx, rel: rel, cols: cols, ptr: ptr, req: multixact.StatusNoKeyUpdate, locks: true}
 	if o.onConflictUpdateTouchesKeyColumn() {
 		t.req = multixact.StatusUpdate
 	}
@@ -1334,7 +1341,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if o.onConflictUpdateTouchesKeyColumn() {
 		reqStatus = multixact.StatusUpdate
 	}
-	if err := waitForConflictingRowLock(o.ctx, rel, oldPtr.Block, oldPtr.Offset, reqStatus, o.plan.Pos()); err != nil {
+	if err := waitForConflictingRowLock(o.ctx, rel, oldPtr.Block, oldPtr.Offset, reqStatus); err != nil {
 		return err
 	}
 	// Materialise the XID BEFORE stamping xmax so the old tuple gets a

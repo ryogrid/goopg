@@ -50,7 +50,8 @@ beforehand. The framework itself is core functionality, as upstream.
 | [14-target-lists-and-explain.md](14-target-lists-and-explain.md) | Part two: evaluation order, target lists, Inner Unique, EXPLAIN (P18) |
 | [15-roadmap-part-two.md](15-roadmap-part-two.md) | Order, owners, coupling and data of old clusters for P14 to P18 |
 | [16-sharding.md](16-sharding.md) | Tables divided over several servers: what the original plans and sends, its limits, the acceptance test (S) |
-| [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design) |
+| [17-expression-indexes.md](17-expression-indexes.md) | Indexes on expressions: statistics, conditions, join clauses, and what they are worth on a shard (P16-60) |
+| [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design); [a5](appendix/a5-postgresql-pruned-foreign-modify.md) is a defect of PostgreSQL 18.3 that goopg does not have |
 
 Line numbers of goopg files are as of commit 63f27f2eb and will drift; function
 names are the stable reference. `CONTRIB` below means

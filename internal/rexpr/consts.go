@@ -19,6 +19,8 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/tsearch"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
 var (
@@ -66,7 +68,7 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 		parsefunc.Fail("unknown type")
 	}
 	if typmod != -1 {
-		parsefunc.Fail("interval literal with a type modifier")
+		return r.checked(typ, r.eval(literalSQL(s)+"::interval"+datetime.IntervalTypmodSQL(int64(typmod)), typ))
 	}
 	if t.TypType == 'e' {
 		if r.c.EnumLabel(typ, s) {
@@ -133,6 +135,14 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 		}
 		if bitText.MatchString(s) {
 			return s
+		}
+	case 3614: // tsvector
+		if v, err := tsearch.ParseVector(s); err == nil {
+			return v.String()
+		}
+	case 3615: // tsquery
+		if q, err := tsearch.ParseQuery(s, nil); err == nil {
+			return q.String()
 		}
 	case parsefunc.JSONOID:
 		r.eval(literalSQL(s)+"::json", typ)

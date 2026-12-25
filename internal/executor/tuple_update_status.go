@@ -107,6 +107,23 @@ type rowTarget struct {
 	req multixact.Status
 	// follow makes settle go to the newest version in REPEATABLE READ too.
 	follow bool
+	// deletes and locks are set if the change is no update.
+	deletes, locks bool
+}
+
+// waitingFor says for what settle waits, at a version whose state is st. prior is the
+// transaction that made it if it is not the first.
+func (t *rowTarget) waitingFor(prior storage.TransactionID, st tmResult) *lockWait {
+	format := waitUpdate
+	switch {
+	case prior != storage.InvalidTransactionID && st == tmBeingModified:
+		format = waitFetchUpdated // EvalPlanQualFetch
+	case prior != storage.InvalidTransactionID || t.locks:
+		format = waitLock
+	case t.deletes:
+		format = waitDelete
+	}
+	return &lockWait{format: format, ptr: t.ptr, rel: t.rel}
 }
 
 // pin returns the row's page, locked, if the row can be changed now. It returns
@@ -230,7 +247,7 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 			wfgNoteTarget(ctx.Tx.XID, t.rel, t.ptr.Block, t.ptr.Offset, tup.Header)
 		}
 		for _, xid := range wait {
-			if err := waitForXact(ctx, xid); err != nil {
+			if err := waitForXact(ctx, xid, t.waitingFor(prior, st)); err != nil {
 				return 0, f, nil, err
 			}
 		}
@@ -241,6 +258,8 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 // what the trigger sees must be what is changed after it (GetTupleForTrigger).
 func (t *rowTarget) lock() (tmResult, tmFailure, Row, error) {
 	var latest Row
+	defer func(locks bool) { t.locks = locks }(t.locks)
+	t.locks = true
 	for {
 		st, f, row, err := t.settle()
 		if err != nil || st != tmOK {
@@ -295,8 +314,16 @@ func (t *rowTarget) invisible(what string) error {
 
 // waitForXact waits for the end of a transaction (XactLockTableWait). The error
 // is that this one is waited for too, directly or not, or the end of the
-// statement.
-func waitForXact(ctx *Context, xid storage.TransactionID) *ExecError {
+// statement. at says what for, if not nil.
+func waitForXact(ctx *Context, xid storage.TransactionID, at *lockWait) *ExecError {
+	err := awaitXact(ctx, xid)
+	if err == nil || at == nil {
+		return err
+	}
+	return ctx.inErrContext(at, func() error { return err }).(*ExecError)
+}
+
+func awaitXact(ctx *Context, xid storage.TransactionID) *ExecError {
 	if ctx.TxnMgr == nil {
 		return nil
 	}

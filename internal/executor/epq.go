@@ -236,6 +236,9 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		if !ok || err != nil || x.Type == optimizer.JoinTypeAnti {
 			return outer, ok && err == nil, err
 		}
+		if x.NoMatch {
+			return concatRows(outer, nullRow(len(x.Inner.Output()))), true, nil
+		}
 		marks := x.InnerMarks()
 		if x.Type == optimizer.JoinTypeSemi && len(marks) == 0 {
 			_, ok, err = r.probe(x, outer)
@@ -358,9 +361,6 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 	if !ok {
 		return nil, false, nil
 	}
-	if ok, err := r.nullTests(x, row); !ok || err != nil {
-		return nil, false, err
-	}
 	if ok, err := r.holds(x.Cond, row); !ok || err != nil {
 		return nil, false, err
 	}
@@ -396,35 +396,13 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 			}
 		}
 	}
-	bounded := x.Key != nil || len(x.Keys)+len(x.SAOPKeys) > 0 || x.LowKey != nil || x.HighKey != nil
+	bounded := indexScanCompares(x) || x.LeadingNullTest != optimizer.IndexNullTestNone
 	cond := indexScanPredicate(&scan)
 	if !cloned || bounded && cond == nil {
 		return nil, false, &ExecError{Code: "XX000", Message: fmt.Sprintf("the condition of index \"%s\" cannot be checked again", x.Index.Name)}
 	}
 	ok, err := r.holds(cond, concatRows(row, outer))
 	return row, ok, err
-}
-
-// nullTests checks the IS [NOT] NULL conditions of an index scan.
-func (r *rowRecheck) nullTests(x *optimizer.IndexScan, row Row) (bool, error) {
-	kinds := []optimizer.IndexNullTest{x.LeadingNullTest}
-	for _, t := range x.ExtraNullTests {
-		kinds = append(kinds, t.Kind)
-	}
-	for _, k := range kinds {
-		if k == optimizer.IndexNullTestNone {
-			continue
-		}
-		ref, ok := indexScanColumnRef(x, x.Index.Columns[len(x.RangePrefix)])
-		if !ok {
-			return false, &ExecError{Code: "XX000", Message: fmt.Sprintf("the condition of index \"%s\" cannot be checked again", x.Index.Name)}
-		}
-		d, err := r.eval(ref, row)
-		if err != nil || d.IsNull() != (k == optimizer.IndexNullTestIsNull) {
-			return false, err
-		}
-	}
-	return true, nil
 }
 
 // firstOf is the first row of an operator.
@@ -500,6 +478,14 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 // predicate. An anti join is not checked again: PostgreSQL takes the inner row
 // that the joined row had, and that is none.
 func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
+	if x.NoMatch {
+		if x.Type == optimizer.JoinTypeRight {
+			right, ok, err := r.row(x.Right)
+			return concatRows(nullRow(len(x.Left.Output())), right), ok, err
+		}
+		left, ok, err := r.row(x.Left)
+		return concatRows(left, nullRow(len(x.Right.Output()))), ok, err
+	}
 	if x.Type.IsRightSemiAnti() {
 		right, ok, err := r.row(x.Right)
 		if !ok || err != nil {

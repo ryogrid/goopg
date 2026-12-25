@@ -51,11 +51,8 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 var fdwScanDiffers = differs(map[string][]string{
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
-		`\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
 	"another join method, and the column b of both": {
-		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
 	"an order by an expression that a view computes stays here": {
@@ -72,30 +69,13 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
 	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
-		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
 		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
 		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
-		`SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x`,
-		`SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true`,
 	},
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
 	"a cursor's plan is closed at its end": {
 		`FETCH ALL FROM a`, `CLOSE a`, `COMMIT`,
-	},
-})
-
-var fdwQualsDiffer = differs(map[string][]string{
-	"goopg does not accept the expression, on local tables either": {
-		`\where trim(t) = 'foo'`,
-		`\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`,
-	},
-	"another error, or none, on local tables too": {
-		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
-	},
-	"the literal of a reg* type is read when the statement runs, not when it is planned": {
-		`\where f_regoper_ext('!~~*', c1)`,
 	},
 })
 
@@ -494,7 +474,7 @@ func TestPostgresFdwQuals(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, file, fdwQualsDiffer)
+	compareFdwSteps(t, steps, file, nil)
 }
 
 func TestPostgresFdwScan(t *testing.T) {

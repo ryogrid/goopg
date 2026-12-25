@@ -1,0 +1,21 @@
+-- A semijoin of partitions fetches only what is read above it.
+CREATE EXTENSION postgres_fdw;
+DO $$ BEGIN EXECUTE format('CREATE SERVER lo FOREIGN DATA WRAPPER postgres_fdw OPTIONS (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); END $$;
+CREATE USER MAPPING FOR CURRENT_USER SERVER lo OPTIONS (user 'postgres', password_required 'false');
+create table o1 (id int primary key, p text, d int); create table o2 (like o1 including all); create table l1 (id int, n int, a int, b int, primary key (id, n)); create table l2 (like l1 including all);
+insert into o1 select g, 'p' || g % 3, g % 7 from generate_series(2, 400, 2) g; insert into o2 select g, 'p' || g % 3, g % 7 from generate_series(1, 399, 2) g;
+insert into l1 select g, n, g % 5, n from generate_series(2, 400, 2) g, generate_series(1, 3) n; insert into l2 select g, n, g % 5, n from generate_series(1, 399, 2) g, generate_series(1, 3) n;
+analyze o1, o2, l1, l2;
+create table o (id int not null, p text, d int) partition by range (id); create table l (id int not null, n int, a int, b int) partition by range (id);
+update o2 set id = id + 1000; update l2 set id = id + 1000;
+create foreign table fo1 partition of o for values from (0) to (1000) server lo options (table_name 'o1'); create foreign table fo2 partition of o for values from (1000) to (2000) server lo options (table_name 'o2');
+create foreign table fl1 partition of l for values from (0) to (1000) server lo options (table_name 'l1'); create foreign table fl2 partition of l for values from (1000) to (2000) server lo options (table_name 'l2');
+alter server lo options (add use_remote_estimate 'true');
+analyze o; analyze l;
+set enable_partitionwise_join = on; set enable_partitionwise_aggregate = on;
+explain (verbose, costs off) select p, count(*) from o where d < 3 and exists (select * from l where l.id = o.id and a < b) group by p order by p;
+select p, count(*) from o where d < 3 and exists (select * from l where l.id = o.id and a < b) group by p order by p;
+explain (verbose, costs off) select p from o where exists (select * from l where l.id = o.id and a < b);
+explain (verbose, costs off) select p from o where id in (select id from l where a < b);
+explain (verbose, costs off) select p from fo1 where exists (select * from fl1 where fl1.id = fo1.id and a < b);
+explain (verbose, costs off) select o.p from o join l on l.id = o.id where a < b;

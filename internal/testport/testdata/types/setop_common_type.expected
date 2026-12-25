@@ -182,6 +182,15 @@ SELECT * FROM q ORDER BY 1;
  bcdefghij | 2.345 | bcdefghij | 2
 (2 rows)
 
+CREATE TABLE q4 AS SELECT n FROM p UNION SELECT '2.345';
+SELECT 2
+SELECT * FROM q4 ORDER BY 1;
+   n   
+-------
+  1.00
+ 2.345
+(2 rows)
+
 -- a length that is missing is not one
 SELECT format_type(1560,-1), format_type(1560,NULL), format_type(1561,-1),format_type(1014,-1),format_type(1014,NULL),format_type(1042,3);
  format_type | format_type | format_type | format_type | format_type | format_type 

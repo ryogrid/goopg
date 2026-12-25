@@ -4,6 +4,7 @@ import (
 	"bytes"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -54,6 +55,29 @@ func indexBuildVisibility(ctx *Context, h storage.HeapTupleHeader, horizon stora
 	}
 	// Inserted and deleted by one transaction: no other sees it.
 	return indexBuild{index: h.Xmin != xmax}
+}
+
+// committedInserter remembers a transaction that has committed, for a scan of a
+// table that one transaction or a few have loaded.
+type committedInserter struct {
+	committed, other storage.TransactionID
+}
+
+// wrote reports that the tuple of h was inserted by a transaction that has
+// committed and was never deleted or locked. False says nothing.
+func (c *committedInserter) wrote(ctx *Context, h *storage.HeapTupleHeader) bool {
+	switch {
+	case h.Xmax != storage.InvalidTransactionID || h.Xmin == storage.InvalidTransactionID || h.Xmin == c.other:
+		return false
+	case h.Xmin == c.committed:
+		return true
+	case ctx.TxnMgr == nil || ctx.TxnMgr.IsXIDActive(h.Xmin) || !isLiveForUniqueCheck(ctx, h.Xmin, storage.InvalidTransactionID) ||
+		ctx.TxnMgr.ClassifyXID(h.Xmin) != transam.XidVisCommitted:
+		c.other = h.Xmin
+		return false
+	}
+	c.committed = h.Xmin
+	return true
 }
 
 // hotChainRoots knows the roots of the HOT chains of a page, and the entries that

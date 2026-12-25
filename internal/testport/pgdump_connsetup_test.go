@@ -2291,7 +2291,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// the node reaches pg_attrdef.adbin. Before this slice neither renderer had
 	// a *RowExpr arm, so it fell through to fmt.Sprintf("%v", e) — a Go pointer
 	// string — corrupting the dumped DEFAULT. Both twins now emit the ROW(…)
-	// form PG's ruleutils always prints for a RowExpr. The `pair integer` column
+	// form PG's ruleutils always prints for a RowExpr. The `pair` column, of a
+	// composite type since an integer column cannot have this default,
 	// guards the row-constructor path end-to-end.
 	//
 	// Slice 180: a column DEFAULT that is an interval literal (`DEFAULT INTERVAL
@@ -2304,7 +2305,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// const-folded value as `'1 day'::interval`; both are valid, re-parseable SQL
 	// that round-trips). The `span interval` column guards the interval-literal
 	// path end-to-end.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair integer DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TYPE public.defpair AS (a integer, b integer)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair public.defpair DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
 		t.Fatalf("create table defcol with function-call default: %v", err)
 	}
 
@@ -4300,7 +4304,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// pg_catalog.default) followed by one ALTER ... ADD MAPPING per distinct
 	// token type. Unlike DICTIONARY (slice 437), this needed two new catalog
 	// dependencies to resolve: a live pg_ts_parser row for the built-in
-	// "default" parser (BuiltinTSParserOID, dumpTSConfig's own nspname/prsname
+	// "default" parser (DefaultTSParserOID, dumpTSConfig's own nspname/prsname
 	// lookup) and a live pg_ts_dict row for the built-in "simple" dictionary
 	// (BuiltinTSDictOID, the mapdict::regdictionary cast) — both previously
 	// absent, since goopg surfaced neither pg_ts_parser nor pg_ts_dict rows for
@@ -8156,12 +8160,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			}
 			// **Slice 180 (asserted):** an interval-literal default. The `span`
 			// column carries `DEFAULT INTERVAL '1' day`, parsed as a *IntervalLit.
-			// validateDefaultExpr accepts it; both renderers now emit the native
-			// `INTERVAL '<n>' <unit>` form. Before the fix the node fell through to
-			// fmt.Sprintf("%v", e), so the dumped DEFAULT was a corrupt Go pointer
-			// string. Assert the interval literal survives intact.
-			if !strings.Contains(block, "DEFAULT INTERVAL '1' day") {
-				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT INTERVAL '1' day", block)
+			// Checked against PostgreSQL 18.3, which prints the constant.
+			if !strings.Contains(block, "DEFAULT '1 day'::interval,") {
+				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT '1 day'::interval,", block)
 			}
 			// **Slice 181 (asserted):** the boolean-test predicate family closes
 			// the last realistic fall-through-corruption gap in the column-DEFAULT
@@ -11040,7 +11041,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// MAPPING entries must round-trip through pg_dump. Verified byte-for-byte
 		// against real PG 18.3's own pg_dump output for the identical DDL: the
 		// PARSER clause resolves the bare `pg_catalog."default"` name via the
-		// built-in pg_ts_parser row (catalog.BuiltinTSParserOID), and dumpTSConfig
+		// built-in pg_ts_parser row (catalog.DefaultTSParserOID), and dumpTSConfig
 		// re-emits the two-token ADD MAPPING as two separate ALTER statements (one
 		// per distinct token type, even though both were added in a single input
 		// ALTER ... FOR asciiword, word WITH simple statement here) because it

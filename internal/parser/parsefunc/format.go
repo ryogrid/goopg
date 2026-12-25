@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
 func quoteIdent(s string) string { return sqlkeywords.QuoteIdentifier(s) }
@@ -101,22 +102,9 @@ func typmodOut(oid uint32, typmod int32) string {
 	case TimetzOID, TimestamptzOID:
 		return fmt.Sprintf("(%d) with time zone", typmod)
 	case IntervalOID:
-		fields := intervalFields[typmod>>16&0x7fff]
-		if p := typmod & 0xffff; p != 0xffff {
-			return fmt.Sprintf("%s(%d)", fields, p)
-		}
-		return fields
+		return datetime.IntervalTypmodSQL(int64(typmod))
 	}
 	return fmt.Sprintf("(%d)", typmod)
-}
-
-// intervalFields is intervaltypmodout's switch; the bits are INTERVAL_MASK of
-// MONTH 1, YEAR 2, DAY 3, HOUR 10, MINUTE 11 and SECOND 12.
-var intervalFields = map[int32]string{
-	1 << 2: " year", 1 << 1: " month", 1 << 3: " day", 1 << 10: " hour", 1 << 11: " minute", 1 << 12: " second",
-	1<<2 | 1<<1: " year to month", 1<<3 | 1<<10: " day to hour", 1<<3 | 1<<10 | 1<<11: " day to minute",
-	1<<3 | 1<<10 | 1<<11 | 1<<12: " day to second", 1<<10 | 1<<11: " hour to minute",
-	1<<10 | 1<<11 | 1<<12: " hour to second", 1<<11 | 1<<12: " minute to second",
 }
 
 // IsRowType is type_is_rowtype.
@@ -142,8 +130,11 @@ func (c *Catalog) FormatTypeBE(oid uint32) string {
 }
 
 // FormatTypeWithTypemod is format_type_with_typemod for a type modifier of -1.
-func (c *Catalog) FormatTypeWithTypemod(oid uint32) string {
-	s := c.FormatType(oid, -1)
+func (c *Catalog) FormatTypeWithTypemod(oid uint32) string { return c.FormatTypeVisible(oid, -1) }
+
+// FormatTypeVisible is format_type_with_typemod.
+func (c *Catalog) FormatTypeVisible(oid uint32, typmod int32) string {
+	s := c.FormatType(oid, typmod)
 	if t := c.Type(oid); t != nil && t.Elem != 0 {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
 			t = e
@@ -196,14 +187,4 @@ func (c *Catalog) rowTypeReference(oid uint32, t *TypeInfo) string {
 		return t.Schema + "." + t.Name
 	}
 	return t.Name
-}
-
-// IntervalFieldsTypmod is the type modifier of `interval 'x' day to second` and the like.
-func IntervalFieldsTypmod(fields string) (int32, bool) {
-	for mask, name := range intervalFields {
-		if name != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(fields)) {
-			return mask<<16 | 0xffff, true
-		}
-	}
-	return -1, false
 }

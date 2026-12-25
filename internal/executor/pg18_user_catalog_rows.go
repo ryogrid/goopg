@@ -107,8 +107,8 @@ func pgAttributeColumnsPG18() []catalog.Column {
 		{Name: "attcollation", Type: catalog.Type{Name: "oid"}},
 		{Name: "attstattarget", Type: catalog.Type{Name: "int2"}},
 		{Name: "attacl", Type: catalog.Type{Name: "aclitem[]"}},
-		{Name: "attoptions", Type: catalog.Type{Name: "text"}},
-		{Name: "attfdwoptions", Type: catalog.Type{Name: "text"}},
+		{Name: "attoptions", Type: catalog.Type{Name: "text[]"}},
+		{Name: "attfdwoptions", Type: catalog.Type{Name: "text[]"}},
 		// attmissingval is `anyarray` (OID 2277), NOT text: PG stores the
 		// fast-default value as a one-element ArrayType built by
 		// StoreAttrMissingVal (postgres/src/backend/catalog/heap.c:2030) and
@@ -970,11 +970,11 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// mutually exclusive. DU-002 slice 429 follow-up.
 	rangeOID := uint32(0)
 	rangeArrayOID := uint32(0)
-	rangeSubtypeName := ""
+	rangeTypeAlign := byte(0)
 	if cat != nil && typOID == catalog.OIDText && enumOID == 0 && enumArrayOID == 0 && compositeOID == 0 && compositeArrayOID == 0 {
 		var rt *catalog.RangeType
 		if inTableDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(col.Type.Name, db...); return ok }) {
-			rangeSubtypeName = rt.SubtypeName
+			rangeTypeAlign = rangeAlign(rt)
 			if col.Type.IsArray {
 				rangeArrayOID = rt.ArrayOID
 			} else {
@@ -982,7 +982,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 				rangeOID = rt.OID
 			}
 		} else if inTableDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(col.Type.Name, db...); return ok }) {
-			rangeSubtypeName = rt.SubtypeName
+			rangeTypeAlign = rangeAlign(rt)
 			if col.Type.IsArray {
 				rangeArrayOID = rt.MultirangeArrayOID
 			} else {
@@ -1076,11 +1076,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// rule — double if the subtype is double-aligned, int otherwise
 		// (matches buildUserPGTypeRowForRange/ForRangeArray/ForMultirange/
 		// ForMultirangeArray). DU-002 slice 429 follow-up.
-		align := byte('i')
-		if userTypeAttrsForOID(catalog.TypeNameToOID(rangeSubtypeName)).TypAlign == 'd' {
-			align = 'd'
-		}
-		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: align, TypStorage: 'x'}
+		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: rangeTypeAlign, TypStorage: 'x'}
 	}
 	// A per-column storage override (ALTER COLUMN ... SET STORAGE) shadows the
 	// type's default storage in pg_attribute.attstorage. pg_dump compares
@@ -1122,7 +1118,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// DU-002 slice 185.
 	attOptionsDatum := NullDatum
 	if len(col.Options) > 0 {
-		attOptionsDatum = NewStringDatum("{" + strings.Join(col.Options, ",") + "}")
+		attOptionsDatum = NewBytesDatum(pgTextArrayBytes(col.Options))
 	}
 	// Per-column foreign-table options (`CREATE FOREIGN TABLE (col type
 	// OPTIONS (name 'value', …))`) are stored in pg_attribute.attfdwoptions
@@ -1130,7 +1126,10 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// getTableAttrs expands it via pg_options_to_table(attfdwoptions) and
 	// dumpTableSchema emits `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ...
 	// OPTIONS (...)` whenever it is non-empty. DU-002 slice 418.
-	attFDWOptionsDatum := optionsDatum(col.FDWOptions)
+	attFDWOptionsDatum := NullDatum
+	if len(col.FDWOptions) > 0 {
+		attFDWOptionsDatum = NewBytesDatum(pgTextArrayBytes(col.FDWOptions))
+	}
 	// A per-column explicit collation (`COLLATE <name>`) shadows the type's
 	// typcollation in pg_attribute.attcollation. pg_dump's getTableAttrs query
 	// reports attcollation only when `a.attcollation <> t.typcollation`, and
@@ -2238,17 +2237,26 @@ func buildUserPGTypeRowForCompositeArray(ct *catalog.CompositeType) Row {
 // type so the caller can remap to the array OID (built-in via ArrayOIDForBase,
 // enum via et.ArrayOID) and stamp attndims=1. DU-002 slice 246.
 func parseCompositeFieldType(colType string) (uint32, int64, string, bool) {
+	base, args, isArray := splitCompositeFieldType(colType)
+	typOID := catalog.TypeNameToOID(base)
+	if base == "char" && len(args) == 0 {
+		typOID = 18 // "char"; the parser gives char the modifier 1
+	}
+	return typOID, pgAttTypmod(typOID, args), base, isArray
+}
+
+// splitCompositeFieldType separates the type of a field into the name of its base type, the
+// modifiers and whether it is an array.
+func splitCompositeFieldType(colType string) (base string, args []int64, isArray bool) {
 	s := strings.TrimSpace(colType)
 	// Strip any array suffix before parsing the element type. The suffix appears
 	// after the optional type modifier, e.g. "numeric ( 10 , 2 ) [ ]", so the
 	// first '[' marks the start of the array brackets regardless of typmod.
-	isArray := false
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		isArray = true
 		s = strings.TrimSpace(s[:i])
 	}
-	base := s
-	var args []int64
+	base = s
 	if i := strings.IndexByte(base, '('); i >= 0 {
 		inner := base[i+1:]
 		base = strings.TrimSpace(base[:i])
@@ -2269,9 +2277,7 @@ func parseCompositeFieldType(colType string) (uint32, int64, string, bool) {
 	// "character varying", "timestamp with time zone") to a single-spaced form
 	// TypeNameToOID recognises.
 	base = strings.ReplaceAll(strings.Join(strings.Fields(base), " "), " . ", ".")
-	base = strings.TrimPrefix(base, "pg_catalog.")
-	typOID := catalog.TypeNameToOID(base)
-	return typOID, pgAttTypmod(typOID, args), base, isArray
+	return strings.TrimPrefix(base, "pg_catalog."), args, isArray
 }
 
 // buildUserPGClassRowForComposite builds the 34-column PG18-canonical pg_class
@@ -2446,11 +2452,11 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	// Mirrors the table-column path (DU-002 slice 429 follow-up).
 	rangeOID := uint32(0)
 	rangeArrayOID := uint32(0)
-	rangeSubtypeName := ""
+	rangeTypeAlign := byte(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var rt *catalog.RangeType
 		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
-			rangeSubtypeName = rt.SubtypeName
+			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.ArrayOID
 			} else {
@@ -2458,7 +2464,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				rangeOID = rt.OID
 			}
 		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
-			rangeSubtypeName = rt.SubtypeName
+			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
 			} else {
@@ -2505,11 +2511,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	case rangeOID != 0, rangeArrayOID != 0:
 		// Mirrors the table-column range/multirange case. DU-002 slice 429
 		// follow-up.
-		align := byte('i')
-		if userTypeAttrsForOID(catalog.TypeNameToOID(rangeSubtypeName)).TypAlign == 'd' {
-			align = 'd'
-		}
-		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: align, TypStorage: 'x'}
+		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: rangeTypeAlign, TypStorage: 'x'}
 	case compositeArrayOID != 0:
 		// An array of a composite type is a standard varlena array: -1 length,
 		// double-aligned (matching the double-aligned composite element),
@@ -2666,9 +2668,31 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewIntDatum(0),                                 // typndims
 		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
-		NullDatum,                                      // typdefault (NULL; pg_dump prefers typdefaultbin)
+		NullDatum,                                      // typdefault: see domainTypeRow
 		NullDatum,                                      // typacl (NULL)
 	}
+}
+
+// domainTypeRow is the row with typdefault, the default as pg_get_expr shows it.
+func domainTypeRow(ctx *Context, d *catalog.Domain) Row {
+	row := buildUserPGTypeRowForDomain(d)
+	bin, text := &row[len(row)-3], &row[len(row)-2]
+	if bin.IsNull() {
+		return row
+	}
+	if _, null := d.Default.(*parser.NullConst); null { // is no default
+		*bin = NullDatum
+		return row
+	}
+	if d.Base.Name == "interval" {
+		*bin = NewStringDatum(catalog.FormatExprForAttrdef(labelledDefault(ctx, catalog.Column{Type: d.Base, DefaultExpr: d.Default})))
+	}
+	shown, ok := tableExprPrinter(ctx, nil, false).printList(bin.StringValue())
+	if !ok {
+		shown = bin.StringValue()
+	}
+	*text = NewStringDatum(displayOperators(ctx, shown))
+	return row
 }
 
 // buildUserPGTypeRowForDomainArray builds the pg_type row for a domain's
@@ -2726,11 +2750,7 @@ func buildUserPGTypeRowForDomainArray(d *catalog.Domain) Row {
 // the auto-generated `_name` array type (buildUserPGTypeRowForRangeArray).
 // DU-002 (M0110-0001).
 func buildUserPGTypeRowForRange(rt *catalog.RangeType) Row {
-	subtypeOID := catalog.TypeNameToOID(rt.SubtypeName)
-	align := byte('i')
-	if userTypeAttrsForOID(subtypeOID).TypAlign == 'd' {
-		align = 'd'
-	}
+	align := rangeAlign(rt)
 	return Row{
 		NewIntDatum(int64(rt.OID)),                     // oid
 		NewStringDatum(rt.Name),                        // typname
@@ -2774,11 +2794,7 @@ func buildUserPGTypeRowForRange(rt *catalog.RangeType) Row {
 // itself; typarray points at the multirange's own auto-generated `_name`
 // array type (buildUserPGTypeRowForMultirangeArray). DU-002 (M0110-0001).
 func buildUserPGTypeRowForMultirange(rt *catalog.RangeType) Row {
-	subtypeOID := catalog.TypeNameToOID(rt.SubtypeName)
-	align := byte('i')
-	if userTypeAttrsForOID(subtypeOID).TypAlign == 'd' {
-		align = 'd'
-	}
+	align := rangeAlign(rt)
 	return Row{
 		NewIntDatum(int64(rt.MultirangeOID)),           // oid
 		NewStringDatum(rt.MultirangeName),              // typname
@@ -2821,11 +2837,7 @@ func buildUserPGTypeRowForMultirange(rt *catalog.RangeType) Row {
 // Alignment matches the range type's own alignment (an array's alignment
 // equals its element's). DU-002 (M0110-0001) array-type follow-up.
 func buildUserPGTypeRowForRangeArray(rt *catalog.RangeType) Row {
-	subtypeOID := catalog.TypeNameToOID(rt.SubtypeName)
-	align := byte('i')
-	if userTypeAttrsForOID(subtypeOID).TypAlign == 'd' {
-		align = 'd'
-	}
+	align := rangeAlign(rt)
 	return Row{
 		NewIntDatum(int64(rt.ArrayOID)),                // oid
 		NewStringDatum("_" + rt.Name),                  // typname (array type name)
@@ -2867,11 +2879,7 @@ func buildUserPGTypeRowForRangeArray(rt *catalog.RangeType) Row {
 // buildUserPGTypeRowForRangeArray but keyed on the multirange's own OID/name.
 // DU-002 (M0110-0001) array-type follow-up.
 func buildUserPGTypeRowForMultirangeArray(rt *catalog.RangeType) Row {
-	subtypeOID := catalog.TypeNameToOID(rt.SubtypeName)
-	align := byte('i')
-	if userTypeAttrsForOID(subtypeOID).TypAlign == 'd' {
-		align = 'd'
-	}
+	align := rangeAlign(rt)
 	return Row{
 		NewIntDatum(int64(rt.MultirangeArrayOID)),      // oid
 		NewStringDatum("_" + rt.MultirangeName),        // typname (array type name)

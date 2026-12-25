@@ -44,7 +44,7 @@ func TestPlainPlan(t *testing.T) {
 		node, wrapped := wrapInlinedCTEScans(node)
 		flattenAppendRels(node)
 		wrapAppendRelMembers(node)
-		renumberRTIDsFlatRtableOrder(node, nil)
+		renumberRTIDsFlatRtableOrder(node, nil, nil)
 		chargeInitPlans(node)
 		node = stripTrivialSubqueryScans(node, nil, wrapped)
 		stripSublinkBodies(node, nil, wrapped)

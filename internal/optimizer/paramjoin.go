@@ -365,6 +365,7 @@ func createNestLoopParamJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		Right:       moveBelowParamLoop("param-join", in.inner),
 		Predicate:   in.joinPredicate("PathNestLoop(param-join)", nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 		SJInfo:      p.SJInfo,
 	}
@@ -416,6 +417,10 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 			panic(fmt.Sprintf("createPlan: %s bitmap clause names no index column", what))
 		}
 		name := idxPath.IndexInfo.Columns[c.indexCol]
+		if c.exprKey != nil {
+			conds = append(conds, &BinaryOp{Op: parser.OpEq, Left: overScanOutput(c.exprKey, out), Right: keys[k]})
+			continue
+		}
 		col := -1
 		for j, sc := range out {
 			if sc.Name == name {
