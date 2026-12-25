@@ -863,6 +863,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// statement's es_output_cid.
 			ectx.CommandCounterIncrement()
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
 		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false
@@ -2822,7 +2823,7 @@ func isValidSQLTypeName(t string) bool {
 		`"char"`:
 		return true
 	}
-	return false
+	return strings.HasSuffix(s, "range") && parsefunc.IsBuiltinType(s)
 }
 
 func stmtSQL(sql string, stmts []parser.Stmt, idx int) string {
@@ -3673,21 +3674,25 @@ func schemaOutput(ctx *executor.Context, schema optimizer.Schema) *executor.RowO
 // character in one cell should not break the whole result set).
 // M0122-0008: encoding conversion first slice (LATIN1 ↔ UTF8).
 func (s *Server) maybeConvertCellsForClientEncoding(cells [][]byte, getSetting func(string) (string, bool)) [][]byte {
+	return convertCells(cells, resultEncoding(getSetting))
+}
+
+// resultEncoding is the encoding that results have to be converted to, 0 for none.
+func resultEncoding(getSetting func(string) (string, bool)) int32 {
 	encName, ok := getSetting("client_encoding")
 	if !ok || encName == "" {
-		return cells
+		return 0
 	}
 	encName = strings.ToUpper(encName)
 	if encName == "UTF8" || encName == "UNICODE" {
-		return cells
+		return 0
 	}
-	// Resolve encoding name to PG encoding ID via the catalog table.
-	// catalog.EncodingNameToID returns -1 for unknown names.
-	clientEnc := catalog.EncodingNameToID(encName)
-	if clientEnc < 0 {
-		return cells
-	}
-	// SQL_ASCII means no conversion.
+	// SQL_ASCII (0) means no conversion, as does an unknown name.
+	return max(catalog.EncodingNameToID(encName), 0)
+}
+
+// convertCells converts cells in place; see maybeConvertCellsForClientEncoding.
+func convertCells(cells [][]byte, clientEnc int32) [][]byte {
 	if clientEnc == 0 {
 		return cells
 	}
@@ -3789,6 +3794,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	}
 
 	out := schemaOutput(ectx, schema)
+	clientEnc := resultEncoding(ectx.GetSetting) // the rows are all made
 	for _, row := range rows {
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
@@ -3812,7 +3818,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 				}
 				cells = append(cells, cell)
 			}
-			cells = s.maybeConvertCellsForClientEncoding(cells, ectx.GetSetting)
+			cells = convertCells(cells, clientEnc)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				return err
 			}
@@ -3821,8 +3827,8 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", n))
 }
 
-// openCursor plans the cursor's SELECT and opens the plan (PortalStart),
-// keeping it as the cursor's portal; FETCH pulls rows from it on demand and
+// openCursor plans the cursor's SELECT and locks its relations (PortalStart),
+// keeping the plan as the cursor's portal, which the first FETCH opens; FETCH pulls rows from it on demand and
 // the end of the transaction runs or drops it (preCommitPortals, dropPortals).
 // M0149-0031b.
 func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query parser.Stmt, sessMctx *mmgr.Context) error {
@@ -3864,26 +3870,30 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 			cur.options |= parser.CursorNoScroll
 		}
 	}
-	cur.tables = executor.FindCursorTables(ectx, op)
-	cur.uses = ectx.TakeLockedTables()
-	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
-	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
-	// The portal outlives the DECLARE message, whose query context is
-	// cancelled when it ends; an operator that keeps the context it was
-	// opened with keeps the portal's instead. Opening a plan can take long (a
-	// sort or an aggregate reads its input then), so until it is open a cancel
-	// or a timeout of DECLARE ends the portal's context too.
-	open := newPortalOpenContext()
-	portal.ectx.Ctx, portal.cancel = open, open.cancel
-	opened := open.follow(ectx.Ctx)
-	openErr := op.Open(portal.ectx)
-	opened()
-	if openErr != nil {
-		portal.close(true)
-		return openErr
-	}
 	cur.Schema = op.Schema()
-	cur.portal = portal
+	cur.uses = ectx.TakeLockedTables()
+	declared := newCursorContext(ectx, nil)
+	start := func(op executor.Operator) {
+		cur.tables = executor.FindCursorTables(declared, op)
+		executor.BorrowRows(op) // appendCursorRow copies them
+		mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
+		cur.portal = &cursorPortal{op: op, ectx: newCursorContext(declared, mctx), mctx: mctx}
+	}
+	start(op)
+	if cur.options&parser.CursorNoScroll == 0 && optimizer.RepeatsRows(node, ctxPlanCatalog(ectx, s.cfg.Catalog)) {
+		cur.again = func() error {
+			op, err := executor.BuildFastIterator(node)
+			if err == nil {
+				start(op)
+			}
+			return err
+		}
+	}
+	if err := executor.BeginForeignScans(cur.portal.ectx, node); err != nil {
+		cur.portal.close(true)
+		cur.portal = nil
+		return err
+	}
 	return nil
 }
 

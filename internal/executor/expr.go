@@ -813,8 +813,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var mode concatMode
 		if x.Op == parser.OpConcat {
 			// The compiled twin sends the types this is about here (exprnode.go).
-			mode = concatModeOf(x.Left, x.Right)
-			left, right = concatOperands(ctx, x, mode, left, right)
+			op := ctx.concatOpOf(x)
+			mode = op.mode
+			left, right = op.operands(ctx, x, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -5002,14 +5003,15 @@ func roundFloatToInt(d Datum, pos int) (int64, error) {
 		return 0, &ExecError{Code: "22P02", Pos: pos,
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
-	// Check for NaN and out-of-range before converting to int64.
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	// Check for NaN and out-of-range before converting to int64: what the conversion gives
+	// for 2^63, which is what MaxInt64 is as a float64, depends on the processor.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	// Banker's rounding: round half to nearest even.
 	rounded := math.RoundToEven(f)
 	// Re-check after rounding (the rounded value could edge over MaxInt64).
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -5033,11 +5035,11 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
 	f := float64(float32(f32))
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	rounded := math.RoundToEven(f)
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -6686,6 +6688,13 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	if s, ok := datumAsString(d); ok {
 		if _, isRange := lookupRangeTypeForIO(targetType, ctx); isRange {
 			out, err := rangeIn(targetType, s, pos, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		if isMultirangeTypeName(ctx, targetType) {
+			out, err := multirangeIn(ctx, targetType, s, pos)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9759,6 +9768,16 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// is bounded by the sublink result caches and, later, the S2 handles.
 	operandNull := operand.IsNull()
 
+	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
+		if ctx.lastInText != x {
+			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
+				ctx.lastInText, ctx.lastInTextItems = x, c.text
+			}
+		}
+		if ctx.lastInText == x {
+			return ctx.lastInTextItems.probe(operand, x.Negated), nil
+		}
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -10171,6 +10190,11 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// fraction is that of fractionElem.
+	fraction      string
+	fractionKnown bool
+	// text answers for a short list on a column of a text type.
+	text *inListText
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10211,6 +10235,7 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 			owned[i] = v.MaterializeArena()
 		}
 		c.values, c.itemBP, c.itemLit = owned, itemBP, itemLit
+		c.text = c.textItems(x)
 		if ctx.inListConsts == nil {
 			ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 		}
@@ -10273,15 +10298,8 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	switch {
 	case x.Quantified && !x.SplicedArray && len(x.List) == 1:
 		var bp int64
-		t, ok := optimizer.ExprResultType(x.List[0])
-		if p, isParam := x.List[0].(*optimizer.ParamRef); isParam {
-			t, ok = p.Type, true
-		}
-		if ok {
-			name, isArray := strings.CutSuffix(t.Name, "[]")
-			if (isArray || t.IsArray) && bpcharCatalogType(catalog.Type{Name: name}) {
-				bp = 1
-			}
+		if slices.ContainsFunc(values, func(v Datum) bool { return v.Kind == KindString }) && bpcharArray(x.List[0]) {
+			bp = 1
 		}
 		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
@@ -10304,6 +10322,52 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 	}
 	return values, itemBP, itemLit, nil
+}
+
+func bpcharArray(e optimizer.Expr) bool {
+	return slices.ContainsFunc(arrayTypesOf(e), func(t catalog.Type) bool {
+		return bpcharCatalogType(catalog.Type{Name: strings.TrimSuffix(t.Name, "[]")})
+	})
+}
+
+// arrayTypesOf returns the array types that the planner knows for e: ExprType knows
+// ARRAY(SELECT ...), and ExprResultType more functions.
+func arrayTypesOf(e optimizer.Expr) []catalog.Type {
+	var types []catalog.Type
+	result, _ := optimizer.ExprResultType(e)
+	for _, t := range []catalog.Type{optimizer.ExprType(e), result} {
+		if t.IsArray || strings.HasSuffix(t.Name, "[]") {
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
+// fractionElem is the type of the elements of the array in x if they are numbers with a
+// fraction, whose texts do not compare: 1 = 1.0.
+func fractionElem(x *optimizer.InExpr, ctx *Context) string {
+	if ctx == nil {
+		return ""
+	}
+	c := ctx.inListConsts[x]
+	if c != nil && c.fractionKnown {
+		return c.fraction
+	}
+	elem := ""
+	for _, t := range arrayTypesOf(x.List[0]) {
+		name := strings.TrimSuffix(t.Name, "[]")
+		if base, err := domainInputType(ctx, name); err == nil {
+			name = base
+		}
+		switch name {
+		case "numeric", "decimal", "float8", "float4", "double precision", "real":
+			elem = name
+		}
+	}
+	if c != nil {
+		c.fraction, c.fractionKnown = elem, true
+	}
+	return elem
 }
 
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
@@ -10516,15 +10580,29 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
-			if len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
+			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
+			if vector && s == "" {
+				return nil, nil
+			}
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
+				fraction := ""
+				if x.Quantified && !vector {
+					fraction = fractionElem(x, ctx)
+				}
 				for i, el := range elems {
 					if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
 						out[i] = NullDatum
-					} else {
-						out[i] = NewStringDatum(el.Text)
+						continue
 					}
+					if fraction != "" {
+						if d, ok := arraySubscriptElemDatumCtx(fraction, el.Text, ctx); ok {
+							out[i] = d
+							continue
+						}
+					}
+					out[i] = NewStringDatum(el.Text)
 				}
 				return out, nil
 			}
@@ -11687,9 +11765,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return d, err
 		}
 	}
-	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
-		return evalRangeOperator(fn, typ, x, slot, ctx)
-	}
 	name := strings.ToLower(x.Name)
 	// Strip pg_catalog. prefix for matching — these are schema-qualified
 	// versions of the same built-in functions.
@@ -11797,7 +11872,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args = append(args, v)
 		}
-		return evalRangeConstructor(name, args, x.Pos(), ctx)
+		return evalRangeConstructor(name, args, 0, ctx)
 	case "bt_index_check":
 		// amcheck B-tree structural verification (slice S4 of 0110-0008).
 		return evalBtIndexCheck(x, slot, ctx, false)
@@ -12745,6 +12820,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			v := strings.TrimSpace(val.StringValue())
 			t := inputTypeName(typName.StringValue())
+			if strings.HasSuffix(t, "[]") {
+				message, _, _, err := inputError(ctx, val.StringValue(), t)
+				return NewBoolDatum(message == ""), err
+			}
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -12891,6 +12970,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
 				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
 					return NewBoolDatum(valid), nil
+				}
+				if ok, err := inputRange(ctx, t, val.StringValue()); ok {
+					return NewBoolDatum(err == nil), nil
 				}
 				if fields, ok := compositeCastTarget(ctx, t); ok {
 					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
@@ -14808,8 +14890,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToUpper(
@@ -14823,8 +14905,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToLower(
@@ -19899,6 +19981,13 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		}
 	}
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		if isVectorText(s) {
+			var elems []textArrayElem
+			for _, f := range strings.Fields(s) {
+				elems = append(elems, textArrayElem{Text: f})
+			}
+			return elems
+		}
 		return []textArrayElem{{Text: s}}
 	}
 	inner := s[1 : len(s)-1]
@@ -20250,12 +20339,15 @@ func castSourceVector(x *optimizer.CastExpr, v Datum) string {
 		return "oid[]"
 	case "int2", "int2[]", "oid", "oid[]":
 		// Such vectors as pg_index.indkey are declared as arrays.
-		if s := v.StringValue(); s != "" && strings.Trim(s, "0123456789 ") == "" {
+		if isVectorText(v.StringValue()) {
 			return strings.TrimSuffix(from, "[]") + "[]"
 		}
 	}
 	return ""
 }
+
+// isVectorText tells whether s is the text of an int2vector or oidvector.
+func isVectorText(s string) bool { return s != "" && strings.Trim(s, "-0123456789 ") == "" }
 
 // vectorArrayText is the array with the elements of an int2vector or oidvector; they
 // count from 0.

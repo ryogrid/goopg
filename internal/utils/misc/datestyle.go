@@ -213,10 +213,14 @@ func isoDate(y, mo, d int, era string) string {
 
 // isoTimestamp renders "YYYY-MM-DD HH:MM:SS" + frac for the display year y.
 func isoTimestamp(t time.Time, y int, frac string) string {
+	var b [48]byte
+	return string(appendISOTimestamp(b[:0], t, y, frac))
+}
+
+func appendISOTimestamp(buf []byte, t time.Time, y int, frac string) []byte {
 	_, mo, d := t.Date()
 	hh, mi, ss := t.Clock()
-	var b [48]byte
-	buf := appendYear4(b[:0], y)
+	buf = appendYear4(buf, y)
 	buf = append(buf, '-')
 	buf = appendPad2(buf, int(mo))
 	buf = append(buf, '-')
@@ -227,8 +231,17 @@ func isoTimestamp(t time.Time, y int, frac string) string {
 	buf = appendPad2(buf, mi)
 	buf = append(buf, ':')
 	buf = appendPad2(buf, ss)
-	buf = append(buf, frac...)
-	return string(buf)
+	return append(buf, frac...)
+}
+
+// AppendTimestamp appends FormatTimestamp(t, style, order) to buf.
+func AppendTimestamp(buf []byte, t time.Time, style, order string) []byte {
+	switch style {
+	case "SQL", "Postgres", "German":
+		return append(buf, FormatTimestamp(t, style, order)...)
+	}
+	y, era := eraYear(t)
+	return append(appendISOTimestamp(buf, t, y, fracSecondsSuffix(t)), era...)
 }
 
 // eraYear gives the year digits PostgreSQL prints for t and the trailing era

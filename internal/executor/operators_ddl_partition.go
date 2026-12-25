@@ -575,7 +575,7 @@ func isKnownAggregate(name string) bool {
 		"regr_count", "regr_intercept", "regr_r2", "regr_slope",
 		"regr_sxx", "regr_sxy", "regr_syy", "stddev", "stddev_pop",
 		"stddev_samp", "variance", "var_pop", "var_samp",
-		"any_value", "bit_xor":
+		"any_value", "bit_xor", "range_agg", "range_intersect_agg":
 		return true
 	}
 	_, ok := optimizer.JSONAggregate(name)

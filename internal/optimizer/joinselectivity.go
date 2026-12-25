@@ -1131,7 +1131,10 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 	tuples := float64(s.relInfos[i].baseRows)
 	s1 := 0.0
 	s1disjoint := 0.0
-	for _, elem := range e.List {
+	for _, elem := range estimatedElements(e) {
+		if _, isNull := elem.(*NullConst); isNull {
+			continue // matches nothing
+		}
 		if !isConstExpr(elem) {
 			return decline()
 		}

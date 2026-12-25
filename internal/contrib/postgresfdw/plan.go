@@ -176,6 +176,9 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 		if p.conn, err = p.serverUser(c); err != nil {
 			return err
 		}
+		if draft := c.Env.Draft; draft != nil {
+			*draft, p.useRemoteEstimate = true, false
+		}
 	}
 
 	remote, local := p.classify(c)

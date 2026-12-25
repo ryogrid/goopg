@@ -197,11 +197,14 @@ func joinClauseIsMovableInto(ri *restrictInfo, currentRelids, currentAndOuter Re
 // inventory-parameterised scan (cheaper per probe) with
 // `cs_item_sk = i_item_sk` as its filter, where PG's catalog_sales probe
 // enforces the class's equality and carries none.
-func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerRelids, innerParam RelSet) []*restrictInfo {
+//
+// A class is reduced only where its members on each side are equal already
+// (oneClausePerEquatedClass).
+func (l *restrictInfoList) nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerRelids, innerParam RelSet) []*restrictInfo {
 	innerAndOuter := innerRelids | innerParam
 	enforced := probeEnforcedClauses(innerPath)
 	var residual []*restrictInfo
-	for _, ri := range oneClausePerEquivClass(clauses) {
+	for _, ri := range l.oneClausePerEquatedClass(clauses, innerRelids) {
 		if ri == nil {
 			continue
 		}
@@ -211,6 +214,13 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 		residual = append(residual, ri)
 	}
 	return residual
+}
+
+func (s *searchCtx) clauseList() *restrictInfoList {
+	if s == nil {
+		return nil
+	}
+	return s.clauses
 }
 
 // probeEnforcedClauses is `is_redundant_with_indexclauses` (createplan.c:3075)
@@ -396,7 +406,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 			if req != 0 {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
 			// PG offers the bare inner AND, when `get_memoize_path` returns one,
 			// the cache-wrapped inner — both to the same `try_nestloop_path`
 			// (joinpath.c:1965-1986), so `add_path` decides whether the cache pays.
@@ -614,7 +624,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if !s.paramOuterKeepsRHS(o, i.RequiredOuter) {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
 			// The reparameterizability check
 			// (`path_is_reparameterizable_by_child`) has no goopg
 			// machinery to mirror — and nothing to check: with `req == 0`
@@ -695,7 +705,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if req != 0 {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, in, inner.Relids, in.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, in, inner.Relids, in.RequiredOuter)
 			if !addPartialPathPrecheck(joinrel, disabledNodesFor(!cp.enableNestLoop, o, in),
 				nliNestLoopInitialCost(cp, o, in, semi).Total, buildJoinPathkeysFor(joinrel, jt, o.Pathkeys)) {
 				continue

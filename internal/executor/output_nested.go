@@ -56,6 +56,8 @@ func nestedOutputFunc(ctx *Context, typ catalog.Type) (outputFunc, bool) {
 		f.delim = array.ElemDelim(elem.Name)
 	} else if info, ok := lookupRangeTypeForIO(typ.Name, ctx); ok {
 		f.kind, f.parts = outputRange, []outputFunc{outputFuncFor(ctx, catalog.Type{Name: info.subtype})}
+	} else if r, ok := multirangeElement(ctx, typ.Name); ok {
+		f.kind, f.parts = outputMultirange, []outputFunc{outputFuncFor(ctx, catalog.Type{Name: r})}
 	} else if fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ)); ok {
 		f.kind = outputRecord
 		for _, c := range fields {
@@ -136,6 +138,19 @@ func (f *outputFunc) appendNested(dst []byte, text string, st *OutputStyle, ctx 
 			}
 		}
 		return append(dst, ')')
+	case outputMultirange:
+		texts, err := splitMultirange(text, 0)
+		if err != nil {
+			break
+		}
+		dst = append(dst, '{')
+		for i, t := range texts {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = f.parts[0].appendNested(dst, t, st, ctx)
+		}
+		return append(dst, '}')
 	case outputRange:
 		flags, lower, upper, err := rangeParse(text, 0)
 		if err != nil || flags&rangeFlagEmpty != 0 {
@@ -202,7 +217,7 @@ func (f *outputFunc) appendArray(dst []byte, text string, st *OutputStyle, ctx *
 func (f *outputFunc) restyle(text string, st *OutputStyle, ctx *Context) string {
 	d := NewStringDatum(text)
 	switch f.kind {
-	case outputArray, outputRecord, outputRange:
+	case outputArray, outputRecord, outputRange, outputMultirange:
 		return string(f.appendNested(nil, text, st, ctx))
 	case outputFloat, outputGeometric:
 	case outputDate, outputTimestamp, outputTimestampTZ:

@@ -53,11 +53,10 @@ import (
 //
 // # Deliberate divergences from upstream (ledger rows, 2026-07-31)
 //
-//   - PG builds BOTH the plain and the hashed SubPlan and defers the
-//     choice to setrefs.c (AlternativeSubPlan). goopg has no alternative-
-//     subplan machinery and — per `M0125-0026` §C5 — no cardinality above
-//     base scans to choose with, so the conversion is unconditional when
-//     the shape matches, with GOOPG_EXISTS_TO_ANY=off as the escape.
+//   - Upstream converts an EXISTS only if the hashed form is the cheaper one.
+//     exists_hashed.go makes that choice before this pass; what it leaves is
+//     converted here whatever it costs, with GOOPG_EXISTS_TO_ANY=off as the
+//     escape.
 //   - Single correlation equality only. PG's testexpr can be a ROW
 //     comparison over N pairs; goopg's InExpr operand is single-column
 //     (see subplan_hash.go's "goopg's IN test expressions are

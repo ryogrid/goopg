@@ -235,6 +235,17 @@ func isBlankPaddedType(t catalog.Type) bool {
 	return t.Name == "bpchar" || t.Name == "character" || t.Name == "char" && len(t.Args) > 0
 }
 
+// unpadded casts an argument of type char(n) to the text that the function takes.
+func unpadded(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	if t := exprType(e); t.IsArray || !isBlankPaddedType(t) {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "text", SourceType: "bpchar", Explicit: true}
+}
+
 // isHashSafeTypeName whitelists the types whose datumKey encoding is a
 // faithful equality encoding.
 //
@@ -243,7 +254,7 @@ func isBlankPaddedType(t catalog.Type) bool {
 //
 //   - float4/float8: `-0.0 = 0.0` is true and NaN's behaviour is operator-
 //     specific, but their datumKey forms differ.
-//   - json, arrays, composites, ranges: no equality operator at all, or one
+//   - json, arrays, composites: no equality operator at all, or one
 //     that is structural rather than byte-wise.
 //   - domains: need base-type resolution first.
 //
@@ -271,10 +282,10 @@ func isHashSafeTypeName(name string) bool {
 		"date",
 		"timestamp", "timestamp without time zone",
 		"timestamptz", "timestamp with time zone",
-		"bytea", "uuid":
+		"bytea", "uuid", "jsonb": // jsonb and ranges by their key image
 		return true
 	}
-	return false
+	return catalog.IsBuiltinRangeType(name)
 }
 
 // keyExprType resolves a key expression's static type in the MERGED

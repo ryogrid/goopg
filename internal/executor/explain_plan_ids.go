@@ -70,6 +70,9 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 			}
 			r.hashedPlanID[ref.Plan] = r.lastID
 		}
+		if ex, ok := ref.Expr.(*optimizer.ExistsExpr); ok && ex.HasHashedForm {
+			r.lastID++
+		}
 	}
 	// walk numbers the query level whose top is n: its own sublinks in
 	// source order (each after its body), then the nested levels below it.

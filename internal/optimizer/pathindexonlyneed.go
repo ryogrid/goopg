@@ -54,6 +54,30 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 // `t.*` of the select list as the columns of the tables that they are for, if other
 // relations take part: those of IN and EXISTS, or tables that no star is for.
 func withStarColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
+	if names, ok := starColumns(collect, s, ctx); ok {
+		return names, true
+	}
+	names, ok := collect(withoutPulledStars(s, ctx.pulledDerived))
+	if !ok {
+		return nil, false
+	}
+	for _, t := range s.Targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok && star.Table != "" {
+			for _, r := range ctx.pulledDerived {
+				if r.alias != star.Table {
+					continue
+				}
+				for _, name := range r.names {
+					names[name], names[neededQualKey(r.alias, name)] = true, true
+				}
+			}
+		}
+	}
+	return names, true
+}
+
+// starColumns is withStarColumns if each star is of tables with known columns.
+func starColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
 	plain := withoutStarTargets(s, true)
 	if plain == s {
 		return collect(s)
@@ -311,12 +335,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			keep(rv, 0)
 		}
 	}
-	expandScope(s, ctx.pulledDerived)
+	expandScope(withoutPulledStars(s, ctx.pulledDerived), ctx.pulledDerived)
 	var expandBodies func([]*pulledDerivedRel)
 	expandBodies = func(pulled []*pulledDerivedRel) {
 		for _, r := range pulled {
 			if r.body != nil {
-				expandScope(r.body, r.inner)
+				expandScope(withoutPulledStars(r.body, r.inner), r.inner)
 			}
 			expandBodies(r.inner)
 		}
@@ -1112,9 +1136,7 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 			return
 		}
 	}
-	if ctx.rtScope.hasPlaceHolders() {
-		m["tableoid"] = true
-	}
+	ctx.rtScope.addMarkerNames(m)
 	m[neededBareStarOnlyKey] = true
 	ctx.neededCols = m
 }

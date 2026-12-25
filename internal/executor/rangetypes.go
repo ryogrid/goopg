@@ -122,6 +122,20 @@ func isMultirangeTypeName(ctx *Context, name string) bool {
 	return ok
 }
 
+// inputRange checks the text of a value of the type. ok is false if it is neither a range
+// nor a multirange type.
+func inputRange(ctx *Context, typeName, text string) (ok bool, err error) {
+	if isMultirangeTypeName(ctx, typeName) {
+		_, err = multirangeIn(ctx, typeName, text, 0)
+		return true, err
+	}
+	if _, ok := lookupRangeTypeForIO(typeName, ctx); !ok {
+		return false, nil
+	}
+	_, err = rangeIn(typeName, text, 0, ctx)
+	return true, err
+}
+
 // rangeBound mirrors upstream's RangeBound (rangetypes.h:60-66).
 type rangeBound struct {
 	val       Datum
@@ -361,6 +375,14 @@ func rangeMakeText(info builtinRangeType, lower, upper rangeBound, empty bool, p
 		if err != nil {
 			return "", err
 		}
+		if info.canonical != rangeCanonicalNone && rangeHasLbound(flags) && rangeHasUbound(flags) {
+			// (1,2) of integers has nothing between its bounds.
+			if c, err := rangeCmpBoundValues(lower, upper, pos); err != nil {
+				return "", err
+			} else if c == 0 && flags&(rangeFlagLbInc|rangeFlagUbInc) != rangeFlagLbInc|rangeFlagUbInc {
+				flags = rangeFlagEmpty
+			}
+		}
 	}
 
 	var lbText, ubText string
@@ -400,7 +422,7 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		return flags, lower, upper, nil
 	}
 	// Lower bound: exclusive → inclusive by adding one step.
-	if rangeHasLbound(flags) && flags&rangeFlagLbInc == 0 {
+	if rangeHasLbound(flags) && flags&rangeFlagLbInc == 0 && !infiniteDate(info, lower.val) {
 		v, err := rangeBoundStep(info.canonical, lower.val, pos)
 		if err != nil {
 			return 0, lower, upper, err
@@ -409,7 +431,7 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		flags |= rangeFlagLbInc
 	}
 	// Upper bound: inclusive → exclusive by adding one step.
-	if rangeHasUbound(flags) && flags&rangeFlagUbInc != 0 {
+	if rangeHasUbound(flags) && flags&rangeFlagUbInc != 0 && !infiniteDate(info, upper.val) {
 		v, err := rangeBoundStep(info.canonical, upper.val, pos)
 		if err != nil {
 			return 0, lower, upper, err
@@ -418,6 +440,11 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		flags &^= rangeFlagUbInc
 	}
 	return flags, lower, upper, nil
+}
+
+// infiniteDate tells a bound that daterange_canonical leaves as it is.
+func infiniteDate(info builtinRangeType, d Datum) bool {
+	return info.canonical == rangeCanonicalDate && d.Kind == KindTime && (d.Int == math.MaxInt64 || d.Int == math.MinInt64)
 }
 
 // rangeBoundStep adds one to a discrete bound value, raising the subtype's own
@@ -443,11 +470,6 @@ func rangeBoundStep(kind rangeCanonicalKind, d Datum, pos int) (Datum, error) {
 		return Datum{Kind: KindInt, Int: d.Int + 1}, nil
 	case rangeCanonicalDate:
 		if d.Kind != KindTime {
-			return d, nil
-		}
-		// ±infinity dates are NOT stepped (DATE_NOT_FINITE guard in
-		// daterange_canonical).
-		if d.Int == math.MaxInt64 || d.Int == math.MinInt64 {
 			return d, nil
 		}
 		next := d.TimeValue().AddDate(0, 0, 1)
@@ -526,7 +548,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 }
 
 // evalRangeConstructor implements range_constructor2 / range_constructor3 for
-// the six built-in range types (pg_proc.dat OIDs 3840/3841, 3844/3845,
+// a user's range type and the six built-in ones (pg_proc.dat OIDs 3840/3841, 3844/3845,
 // 3933/3934, 3937/3938, 3941/3942, 3945/3946 — all already present in goopg's
 // pg_proc seed, which is why they resolve in the catalog but used to 42883 at
 // execution: the catalog advertised a function the executor never implemented).
@@ -534,7 +556,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 // Both are proisstrict = 'f': a NULL bound means an INFINITE bound, not a NULL
 // result. A NULL flags argument, however, is its own error.
 func evalRangeConstructor(name string, args []Datum, pos int, ctx *Context) (Datum, error) {
-	info, ok := builtinRangeTypes[name]
+	info, ok := lookupRangeTypeForIO(name, ctx)
 	if !ok {
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %s does not exist", name)}

@@ -24,8 +24,8 @@ import (
 	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
-// unixSocketPathMax is sizeof(sun_path) - 1 on Linux (UNIXSOCK_PATH_BUFLEN).
-const unixSocketPathMax = 107
+// unixSocketPathMax is sizeof(sun_path) - 1 (UNIXSOCK_PATH_BUFLEN): 107 on Linux, 103 on macOS.
+const unixSocketPathMax = len(syscall.RawSockaddrUnix{}.Path) - 1
 
 // unixSocketName is UNIXSOCK_PATH: <dir>/.s.PGSQL.<port>.
 func unixSocketName(dir string, port int) string {

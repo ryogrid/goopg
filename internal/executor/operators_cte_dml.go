@@ -295,10 +295,8 @@ func newMaterializedCTEScanOp(p *optimizer.MaterializedCTEScan) *materializedCTE
 
 // cteScanOp executes a regular (SELECT) CTE with two modes:
 //
-//   - Streaming mode (recursive CTEs): passes rows from child directly.
-//     Used when Child is *planner.WorkTableScan (recursive self-reference)
-//     or *planner.RecursiveUnion (outer reference). LIMIT must be able to
-//     stop a recursive CTE before it buffers infinitely. M0097-0099.
+//   - Streaming mode: passes rows from child directly, for a self-reference in a
+//     recursive term. The rows of a recursive CTE itself are kept (recursiveCTE).
 //
 //   - Materializing mode (non-recursive CTEs): buffers all rows on first
 //     Open(), replays from ctx.CTERowCache on subsequent Open()s. This
@@ -311,6 +309,10 @@ type cteScanOp struct {
 	// stable: the body reads no outer value, so its rows live in
 	// ctx.CTEStableCache, which no LATERAL re-binding swaps (M0146-0049d2).
 	stable bool
+	// readsWorkTable: the body depends on the round of a recursive query around it.
+	readsWorkTable bool
+	// shared has the rows of a recursive query.
+	shared *recursiveCTE
 	rows   []Row
 	idx    int
 	// slot is the one slot Next returns, re-pointed at each cached row —
@@ -333,7 +335,7 @@ func newCteScanOp(p *optimizer.CTEScan, scope *instrumenter) (*cteScanOp, error)
 	if err != nil {
 		return nil, err
 	}
-	return &cteScanOp{plan: p, child: child, stable: !optimizer.PlanHasOuterRef(p.Child)}, nil
+	return &cteScanOp{plan: p, child: child, stable: !optimizer.PlanHasOuterRef(p.Child), readsWorkTable: optimizer.ReadsWorkTable(p.Child)}, nil
 }
 
 // cache returns the map this scan's materialisation lives in, creating it
@@ -341,6 +343,18 @@ func newCteScanOp(p *optimizer.CTEScan, scope *instrumenter) (*cteScanOp, error)
 // value, ctx.CTERowCache — which a LATERAL join swaps per outer tuple — for
 // one that does.
 func (o *cteScanOp) cache(ctx *Context, create bool) map[string][]Row {
+	if o.readsWorkTable && o.stable && len(ctx.workTables) > 0 { // until the innermost recursion has its next round
+		var t *workTable
+		for _, x := range ctx.workTables {
+			if t == nil || x.depth > t.depth {
+				t = x
+			}
+		}
+		if t.ctes == nil && create {
+			t.ctes = make(map[string][]Row)
+		}
+		return t.ctes
+	}
 	if o.stable {
 		if ctx.CTEStableCache == nil && create {
 			ctx.CTEStableCache = make(map[string][]Row)
@@ -355,58 +369,66 @@ func (o *cteScanOp) cache(ctx *Context, create bool) map[string][]Row {
 
 func (o *cteScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
-func (o *cteScanOp) isStreamingChild() bool {
-	switch o.plan.Child.(type) {
-	case *optimizer.WorkTableScan, *optimizer.RecursiveUnion:
-		return true
-	}
-	// If the child plan subtree contains a WorkTableScan (e.g. a non-recursive
-	// CTE that wraps another CTE which is the recursive work table reference),
-	// we must stream to avoid caching stale rows from the first iteration.
-	return planContainsWorkTableScan(o.plan.Child)
+// recursiveCTE is a WITH query that calls itself, whose rows are computed when the first
+// of its scans needs them (CteScanNext): there may be no end of them.
+type recursiveCTE struct {
+	op   Operator
+	rows []Row
+	done bool
 }
 
-// planContainsWorkTableScan walks the plan tree looking for a WorkTableScan node.
-// This is needed to detect CTEs whose body (even indirectly) reads from a recursive
-// CTE's work table — those CTEs must be streamed, not materialized.
-func planContainsWorkTableScan(n optimizer.Node) bool {
-	if n == nil {
-		return false
+// row is the i-th row, if there are so many.
+func (c *recursiveCTE) row(i int) (Row, bool, error) {
+	for i >= len(c.rows) {
+		if c.done {
+			return nil, false, nil
+		}
+		slot, err := c.op.Next()
+		if err == EOF {
+			if err := c.finish(); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		c.rows = append(c.rows, cloneRowOwned(slotRow(slot)))
 	}
-	if _, ok := n.(*optimizer.WorkTableScan); ok {
-		return true
+	return c.rows[i], true, nil
+}
+
+func (c *recursiveCTE) finish() error {
+	if c.done {
+		return nil
 	}
-	if scan, ok := n.(*optimizer.CTEScan); ok {
-		return planContainsWorkTableScan(scan.Child)
-	}
-	if ru, ok := n.(*optimizer.RecursiveUnion); ok {
-		return planContainsWorkTableScan(ru.Anchor) || planContainsWorkTableScan(ru.Recursive)
-	}
-	if p, ok := n.(*optimizer.Project); ok {
-		return planContainsWorkTableScan(p.Child)
-	}
-	if f, ok := n.(*optimizer.Filter); ok {
-		return planContainsWorkTableScan(f.Child)
-	}
-	if s, ok := n.(*optimizer.Sort); ok {
-		return planContainsWorkTableScan(s.Child)
-	}
-	if is, ok := n.(*optimizer.IncrementalSort); ok {
-		return planContainsWorkTableScan(is.Child)
-	}
-	if so, ok := n.(*optimizer.SetOp); ok {
-		return planContainsWorkTableScan(so.Left) || planContainsWorkTableScan(so.Right)
-	}
-	return false
+	c.done = true
+	return c.op.Close()
 }
 
 func (o *cteScanOp) Open(ctx *Context) error {
-	// Streaming mode: WorkTableScan (recursive self-reference) and RecursiveUnion
-	// (outer reference to recursive CTE) must NOT be cached. Both need lazy row
-	// delivery so LIMIT can stop them before the full sequence is produced.
-	if o.isStreamingChild() {
+	o.shared, o.idx = nil, 0
+	switch o.plan.Child.(type) {
+	case *optimizer.WorkTableScan:
 		o.streaming = true
 		return o.child.Open(ctx)
+	case *optimizer.RecursiveUnion:
+		if !o.stable || o.readsWorkTable {
+			o.streaming = true
+			return o.child.Open(ctx)
+		}
+		key := o.plan.DeclKey()
+		if o.shared = ctx.recursiveCTEs[key]; o.shared == nil {
+			if err := o.child.Open(ctx); err != nil {
+				return err
+			}
+			o.shared = &recursiveCTE{op: o.child}
+			if ctx.recursiveCTEs == nil {
+				ctx.recursiveCTEs = map[string]*recursiveCTE{}
+			}
+			ctx.recursiveCTEs[key] = o.shared
+		}
+		return nil
 	}
 	// An inlined CTE (PG's inline_cte: one reference, no MATERIALIZED, no
 	// volatile function) is an ordinary subquery in PG, which runs its body
@@ -467,10 +489,19 @@ func (o *cteScanOp) Next() (TupleSlot, error) {
 	if o.streaming {
 		return o.child.Next()
 	}
-	if o.idx >= len(o.rows) {
+	var row Row
+	more := o.idx < len(o.rows)
+	if o.shared != nil {
+		var err error
+		if row, more, err = o.shared.row(o.idx); err != nil {
+			return nil, err
+		}
+	} else if more {
+		row = o.rows[o.idx]
+	}
+	if !more {
 		return nil, EOF
 	}
-	row := o.rows[o.idx]
 	o.idx++
 	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
 	return &o.slot, nil

@@ -36,6 +36,40 @@ type chainLeaf struct {
 	marks bool
 }
 
+// rowMarker is a column that is not NULL in each row of a relation: a column of the
+// table that is NOT NULL, or tableoid.
+type rowMarker struct{ table, column string }
+
+const tableoidColumn = "tableoid"
+
+// markerOf is the marker of the relation name of a chain, the one that body reads as
+// item. A scan that returns tableoid has no paths of its indexes, so a column is
+// better. A foreign table or a child of a table can have NULL in one that is NOT NULL.
+func markerOf(name string, item *qualItem, body *parser.SelectStmt, cat catalog.Catalog) rowMarker {
+	out, tbl := rowMarker{name, tableoidColumn}, item.table
+	if tbl.ForeignServerName != "" || len(tbl.PartitionKey) > 0 || len(item.rv.Columns) > 0 || hasInheritanceChildren(cat, tbl) {
+		return out
+	}
+	for _, c := range tbl.Columns {
+		if !c.NotNull || c.Dropped || c.GeneratedVirtual || slices.ContainsFunc(tbl.NotNullConstraints, func(n catalog.NamedNotNullConstraint) bool {
+			return n.ColName == c.Name && n.NotValid
+		}) {
+			continue
+		}
+		if parserExprHasNode(reflect.ValueOf(body), 0, func(x any) bool {
+			r, ok := x.(*parser.ColumnRef)
+			return ok && r.Column == c.Name && (r.Table == "" || r.Table == item.alias)
+		}) {
+			out.column = c.Name
+			return out // it is read anyway
+		}
+		if out.column == tableoidColumn {
+			out.column = c.Name
+		}
+	}
+	return out
+}
+
 func (s *rtableScope) chainLeaf(rv parser.RangeVar) *chainLeaf {
 	if s == nil || rv.Alias == "" {
 		return nil
@@ -106,7 +140,7 @@ type chainRel struct {
 	// holds has the outputs that are not NULL where the relations are.
 	holds []bool
 	// markers are the tables of the body that have a row wherever the body has one.
-	markers []string
+	markers []rowMarker
 	// cand is the pulled subquery.
 	cand *derivedPullupCandidate
 	// full says that it is for the condition of a FULL JOIN (forFullJoin).
@@ -197,11 +231,8 @@ func pullUpChain(item parser.FromExpr, query *parser.SelectStmt, where parser.Ex
 	p.usedTests = above.usedTests(anti, cat)
 	for _, c := range p.cands {
 		for _, h := range c.holders {
-			if h.marker != "" && h.read {
-				p.leaves[h.marker].marks = true
-			}
-			if h.full != "" {
-				p.leaves[h.full].marks = true
+			for _, m := range h.used() {
+				p.leaves[m.table].marks = p.leaves[m.table].marks || m.column == tableoidColumn
 			}
 		}
 	}
@@ -414,26 +445,37 @@ func (p *chainPullup) nullable(rel *chainRel) {
 
 // marker is the table whose row tells that there is a row for output i, one that the
 // output reads if possible.
-func (r *chainRel) marker(i int) string {
+func (r *chainRel) marker(i int) rowMarker {
 	from := tablesIn(r.cols[i])
-	return r.markers[max(0, slices.IndexFunc(r.markers, func(m string) bool { return slices.Contains(from, m) }))]
+	return r.markers[max(0, slices.IndexFunc(r.markers, func(m rowMarker) bool { return slices.Contains(from, m.table) }))]
 }
 
 // outputHolder tells about an output of a pulled subquery that is a PlaceHolder above
 // an outer join.
 type outputHolder struct {
-	marker string   // the table that tells whether there is a row, "" if it is none
-	from   []string // the relations that it is computed from, ph_eval_at
-	named  bool     // in the query
-	read   bool     // there above the join
-	full   string   // marker for the condition of a FULL JOIN that reads it
+	marker rowMarker // tells whether there is a row, without a table if it is none
+	from   []string  // the relations that it is computed from, ph_eval_at
+	named  bool      // in the query
+	read   bool      // there above the join
+	full   rowMarker // marker for the condition of a FULL JOIN that reads it
+}
+
+// used are the markers that the query reads.
+func (h outputHolder) used() (out []rowMarker) {
+	if h.marker.table != "" && h.read {
+		out = append(out, h.marker)
+	}
+	if h.full.table != "" {
+		out = append(out, h.full)
+	}
+	return out
 }
 
 // placeHolder is the output e of a subquery above an outer join that can replace it
-// by NULL, a PlaceHolderVar. marker is a table that has a row if the subquery has one.
-func placeHolder(e parser.Expr, marker string) parser.Expr {
+// by NULL, a PlaceHolderVar. marker is of a table that has a row if the subquery has one.
+func placeHolder(e parser.Expr, marker rowMarker) parser.Expr {
 	c := parser.NewCaseExpr(e.Pos(), nil, []parser.CaseWhen{{
-		When: parser.NewIsNullExpr(e.Pos(), parser.NewColumnRef(e.Pos(), []string{marker, "tableoid"}), true),
+		When: parser.NewIsNullExpr(e.Pos(), parser.NewColumnRef(e.Pos(), []string{marker.table, marker.column}), true),
 		Then: e,
 	}}, nil)
 	c.PlaceHolder = true
@@ -466,9 +508,17 @@ func (r *chainRel) holder(at int) *outputHolder {
 
 // tablesIn are the relations whose columns e reads, without the markers.
 func tablesIn(e parser.Expr) (out []string) {
+	var marker parser.Expr
 	parserExprHasNode(reflect.ValueOf(e), 0, func(x any) bool {
-		if c, ok := x.(*parser.ColumnRef); ok && c.Column != "tableoid" && !slices.Contains(out, c.Table) {
-			out = append(out, c.Table)
+		switch c := x.(type) {
+		case *parser.CaseExpr:
+			if c.PlaceHolder {
+				marker = c.Whens[0].When.(*parser.IsNullExpr).Operand
+			}
+		case *parser.ColumnRef:
+			if parser.Expr(c) != marker && !slices.Contains(out, c.Table) {
+				out = append(out, c.Table)
+			}
 		}
 		return false
 	})
@@ -544,7 +594,7 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 			rel.cols = append(rel.cols, &parser.ColumnRef{Table: name, Column: c})
 		}
 		if item.table != nil && item.table.View == nil && !item.table.Virtual {
-			rel.markers = []string{name}
+			rel.markers = []rowMarker{markerOf(name, item, owner.body, cat)}
 		}
 		owner.leaves = append(owner.leaves, name)
 		rv = parser.RangeVar{Schema: rv.Schema, Name: rv.Name, Alias: name, Subquery: rv.Subquery, Only: rv.Only}
@@ -814,7 +864,7 @@ func chainColumn(cr *parser.ColumnRef, rels []chainRel) (parser.Expr, bool) {
 			case *parser.ColumnRef:
 				found = parser.NewColumnRef(cr.Pos(), []string{out.Table, out.Column})
 			default:
-				if h := r.holder(at); h != nil && h.marker != "" {
+				if h := r.holder(at); h != nil && h.marker.table != "" {
 					h.read = true
 				} else if c, ok := out.(*parser.CaseExpr); h != nil && r.full && r.holds[at] && ok && c.PlaceHolder {
 					h.full = r.marker(at)
@@ -990,16 +1040,33 @@ func (s *rtableScope) addChain(p *chainPullup) {
 	maps.Copy(s.chain, p.leaves)
 	for _, c := range p.cands {
 		for _, h := range c.holders {
-			if h.marker != "" && h.read || h.full != "" {
-				s.holders = append(s.holders, h.from)
+			if used := h.used(); len(used) > 0 {
+				s.holders, s.markers = append(s.holders, h.from), append(s.markers, used...)
 			}
 		}
 	}
 	s.chainNames = p.next
 }
 
-// hasPlaceHolders reports whether a scan returns tableoid for a PlaceHolder.
 func (s *rtableScope) hasPlaceHolders() bool { return s != nil && len(s.holders) > 0 }
+
+// addMarkerNames adds the columns that the PlaceHolders are made with to those that
+// the query reads.
+func (s *rtableScope) addMarkerNames(needed map[string]bool) {
+	if s == nil {
+		return
+	}
+	for _, m := range s.markers {
+		needed[m.column] = true
+		if leaf := s.chain[m.table]; leaf != nil {
+			ref := leaf.rv.Alias
+			if ref == "" {
+				ref = leaf.rv.Name
+			}
+			needed[neededQualKey(ref, m.column)] = true
+		}
+	}
+}
 
 // holderCols has a column of each relation that a PlaceHolder is computed from, for
 // those of the query that has bindings.

@@ -1,75 +1,35 @@
 package executor
 
 import (
+	"errors"
 
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
-// maxRecursiveDepth is a safety limit to prevent infinite loops in
-// WITH RECURSIVE queries. After this many iterations, execution stops
-// with an error. Matches PostgreSQL's default max_recursion_depth (1000).
-// M0097-0006.
-const maxRecursiveDepth = 1000
+// workTable is a round's input of a recursive term.
+type workTable struct {
+	rows []Row
+	// ctes are the rows of the WITH queries that read it.
+	ctes map[string][]Row
+	// depth counts the recursive queries around.
+	depth int
+}
 
-// maxRecursiveIterationRows bounds how many rows a SINGLE fixpoint
-// iteration may accumulate before Next() gives up and errors out.
-//
-// M0134-0086: the maxRecursiveDepth counter above only advances once per
-// *completed* iteration — Phase 2 fully drains o.recursive to EOF before
-// incrementing depth again. A recursive term that itself never reaches EOF
-// within one iteration (e.g. a WITH RECURSIVE query nested inside another
-// WITH RECURSIVE query, where the inner query's recursive term unions a
-// reference back out to the still-open outer query — with.sql's "with
-// recursive q as (... union all (with recursive x as (... union all
-// (select * from q union all select * from x)) select * from x)) select *
-// from q limit 32" is real, PG-accepted SQL, see
-// postgres/src/test/regress/sql/with.sql) never advances depth at all: it
-// is stuck accumulating rows inside the very first iteration forever. Real
-// PostgreSQL (nodeRecursiveunion.c) evaluates the recursive term and
-// returns each produced tuple to its caller as it is produced, instead of
-// fully materialising one iteration before yielding anything — that lets a
-// LIMIT above the recursive union stop the pull chain early even when the
-// query graph is not naturally finite. Reworking recursiveUnionOp to match
-// that row-at-a-time pull model is a real executor refactor (also needs a
-// shared/reentrant CTE instance so an inner "select * from q" pulls from
-// the SAME in-flight outer q rather than recursing into a second one) and
-// is deliberately out of scope here (M0134-0086 ledger row, deferred).
-// This cap is the safety net in the meantime: it turns an unbounded RSS
-// blow-up / host OOM into a bounded, catchable 54001 error, matching the
-// existing maxRecursiveDepth error family. It is set far above any
-// legitimate regress/production recursive CTE (the largest recursive CTE
-// fixtures in postgres/src/test/regress produce at most a few thousand
-// rows per iteration).
-//
-// A var (not a const) so tests can shrink it to avoid materialising
-// millions of rows just to exercise the guard.
-var maxRecursiveIterationRows = 2_000_000
-
-// recursiveUnionOp executes a WITH RECURSIVE fixpoint (M0016-0004).
-// It drains the anchor first, then iterates the recursive member with
-// the current working table (set on ctx.WorkTableRows) until no more
-// rows are produced.
-//
-// For UNION semantics (plan.UnionAll==false), duplicate rows are
-// suppressed and iteration stops when no new rows are produced.
-// For UNION ALL semantics, all rows are retained each iteration and
-// iteration stops when the recursive member produces no rows.
-// M0097-0006: added UnionAll/UNION distinction.
+// recursiveUnionOp is nodeRecursiveunion.c: a row goes to the caller as soon as either
+// term returns it, so that a LIMIT ends an endless recursion.
 type recursiveUnionOp struct {
 	plan      *optimizer.RecursiveUnion
 	anchor    Operator
 	recursive Operator
-	working   []Row
-	output    []Row
+	work      *workTable
+	next      []Row // the intermediate table
+	recursing bool
+	open      bool // the recursive term is
 	// seen tracks rows already in output for UNION (non-ALL) dedup.
 	seen map[string]bool
 	// forms are those of the output columns in the dedup key of UNION. M0146.
-	forms    keyForms
-	outIdx   int
-	initDone bool
-	done     bool
-	depth    int // iteration counter for maxRecursiveDepth guard
-	ctx      *Context
+	forms keyForms
+	ctx   *Context
 	// slot is reused across emissions (review/260831 EO2-24); the returned
 	// pointer is stable and its row field is overwritten each Next, as in
 	// indexScanOp (M0092-0007).
@@ -84,139 +44,104 @@ func (o *recursiveUnionOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *recursiveUnionOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	if err := o.anchor.Open(ctx); err != nil {
-		return err
+	o.work, o.next, o.recursing, o.seen = &workTable{}, nil, false, nil
+	if !o.plan.UnionAll {
+		o.seen = make(map[string]bool)
+		if o.forms == nil {
+			o.forms = schemaKeyForms(o.plan.Output())
+		}
 	}
-	// Recursive member is opened fresh for each iteration.
-	return nil
+	return o.anchor.Open(ctx)
 }
 
 func (o *recursiveUnionOp) Close() error {
-	o.output = nil
-	o.working = nil
-	o.seen = nil
-	o.ctx = nil
-	if o.recursive != nil {
-		_ = o.recursive.Close()
+	o.work, o.next, o.seen, o.ctx = nil, nil, nil, nil
+	err := o.closeTerm()
+	return errors.Join(err, o.anchor.Close())
+}
+
+func (o *recursiveUnionOp) closeTerm() error {
+	if !o.open {
+		return nil
 	}
-	if o.anchor != nil {
-		return o.anchor.Close()
+	o.open = false
+	return o.recursive.Close()
+}
+
+// inTerm runs f, a call into the recursive term, which finds the working table.
+func (o *recursiveUnionOp) inTerm(f func() error) error {
+	was := o.ctx.workTables
+	tables := make(map[*optimizer.WorkTable]*workTable, len(was)+1)
+	for k, v := range was {
+		tables[k] = v
 	}
-	return nil
+	o.work.depth = len(was)
+	tables[o.plan.Table] = o.work
+	o.ctx.workTables = tables
+	defer func() { o.ctx.workTables = was }()
+	return f()
 }
 
 func (o *recursiveUnionOp) Next() (TupleSlot, error) {
-	if o.done {
-		return nil, EOF
-	}
-
-	// Phase 1: drain the anchor.
-	if !o.initDone {
-		if !o.plan.UnionAll {
-			o.seen = make(map[string]bool)
-			if o.forms == nil {
-				o.forms = schemaKeyForms(o.plan.Output())
-			}
+	for !o.recursing {
+		slot, err := o.anchor.Next()
+		if err == EOF {
+			o.recursing = true
+			o.work.rows, o.next = o.next, nil
+			break
 		}
-		for {
-			slot, err := o.anchor.Next()
-			if err == EOF {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			row := slotRow(slot)
-			r := cloneRowOwned(row)
-			if !o.plan.UnionAll {
-				key := rowKeyTrimmed(o.ctx, r, nil, o.forms)
-				if o.seen[key] {
-					continue // skip duplicates in anchor for UNION
-				}
-				o.seen[key] = true
-			}
-			o.working = append(o.working, r)
-			o.output = append(o.output, r)
-		}
-		o.initDone = true
-	}
-
-	// Phase 2: iterate the fixpoint.
-	for o.outIdx >= len(o.output) {
-		if len(o.working) == 0 {
-			o.done = true
-			return nil, EOF
-		}
-		if o.depth >= maxRecursiveDepth {
-			o.done = true
-			return nil, &ExecError{
-				Code:    "54001",
-				Message: "WITH RECURSIVE exceeded maximum recursion depth " + itoa(maxRecursiveDepth),
-			}
-		}
-
-		// Set the working table so WorkTableScanOp reads from it.
-		o.ctx.WorkTableRows = o.working
-		o.depth++
-
-		// Open and drain the recursive member.
-		if err := o.recursive.Open(o.ctx); err != nil {
+		if err != nil {
 			return nil, err
 		}
-		iterRows := make([]Row, 0)
-		for {
-			// Check context cancellation (statement timeout) periodically
-			// so LIMIT propagation works even within a long recursive iteration.
-			if err := o.ctx.Ctx.Err(); err != nil {
-				o.recursive.Close()
-				return nil, statementCanceled(err)
-			}
-			slot, err := o.recursive.Next()
-			if err == EOF {
-				break
-			}
-			if err != nil {
-				o.recursive.Close()
-				return nil, err
-			}
-			if len(iterRows) >= maxRecursiveIterationRows {
-				// M0134-0086: this single iteration never reached EOF on its
-				// own — see maxRecursiveIterationRows' doc comment. Without
-				// this the loop keeps materialising iterRows without bound.
-				o.recursive.Close()
-				o.done = true
-				return nil, &ExecError{
-					Code:    "54001",
-					Message: "WITH RECURSIVE exceeded maximum recursion depth " + itoa(maxRecursiveDepth),
-				}
-			}
-			row := slotRow(slot)
-			r := cloneRowOwned(row)
-			if !o.plan.UnionAll {
-				// UNION semantics: only keep rows not already seen.
-				key := rowKeyTrimmed(o.ctx, r, nil, o.forms)
-				if o.seen[key] {
-					continue
-				}
-				o.seen[key] = true
-			}
-			iterRows = append(iterRows, r)
-		}
-		o.recursive.Close()
-
-		o.working = iterRows
-		o.output = append(o.output, iterRows...)
-		if len(iterRows) == 0 {
-			o.done = true
-			return nil, EOF
+		if out := o.keep(slot); out != nil {
+			return out, nil
 		}
 	}
+	for {
+		if err := o.ctx.Ctx.Err(); err != nil {
+			return nil, statementCanceled(err)
+		}
+		if !o.open {
+			if len(o.work.rows) == 0 {
+				return nil, EOF
+			}
+			if err := o.inTerm(func() error { return o.recursive.Open(o.ctx) }); err != nil {
+				return nil, err
+			}
+			o.open = true
+		}
+		var slot TupleSlot
+		err := o.inTerm(func() (err error) { slot, err = o.recursive.Next(); return err })
+		if err == EOF {
+			if err := o.closeTerm(); err != nil {
+				return nil, err
+			}
+			o.work, o.next = &workTable{rows: o.next}, nil
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if out := o.keep(slot); out != nil {
+			return out, nil
+		}
+	}
+}
 
-	row := o.output[o.outIdx]
-	o.outIdx++
-	o.slot.schema = o.Schema()
-	o.slot.row = row
-	return &o.slot, nil
+// keep stores a row for the next round, and is nil for one that UNION has had already.
+func (o *recursiveUnionOp) keep(slot TupleSlot) TupleSlot {
+	row := slotRow(slot)
+	if o.seen != nil {
+		key := rowKeyTrimmed(o.ctx, row, nil, o.forms)
+		if o.seen[key] {
+			return nil
+		}
+		o.seen[key] = true
+	}
+	r := cloneRowOwned(row)
+	o.next = append(o.next, r)
+	o.slot = MaterializedSlot{schema: o.plan.Output(), row: r}
+	return &o.slot
 }
 
 // rowKey builds a string key for row deduplication. M0097-0006.
@@ -280,12 +205,10 @@ func itoa(n int) string {
 	return string(buf)
 }
 
-// workTableScanOp reads rows from ctx.WorkTableRows, returning one
-// row per Next() call. Used inside the recursive member of a
-// RecursiveUnion.
+// workTableScanOp reads the working table of the RecursiveUnion around it.
 type workTableScanOp struct {
 	plan *optimizer.WorkTableScan
-	ctx  *Context
+	rows []Row
 	idx  int
 	// slot is reused across emissions (review/260831 EO2-24).
 	slot MaterializedSlot
@@ -298,20 +221,24 @@ func newWorkTableScanOp(p *optimizer.WorkTableScan) *workTableScanOp {
 func (o *workTableScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *workTableScanOp) Open(ctx *Context) error {
-	o.ctx = ctx
-	o.idx = 0
+	t := ctx.workTables[o.plan.Table]
+	if t == nil {
+		return &ExecError{Code: "XX000", Message: "could not find the working table of the recursive query \"" + o.plan.Table.Name + "\""}
+	}
+	o.rows, o.idx = t.rows, 0
 	return nil
 }
 
-func (o *workTableScanOp) Close() error { return nil }
+func (o *workTableScanOp) Close() error {
+	o.rows = nil
+	return nil
+}
 
 func (o *workTableScanOp) Next() (TupleSlot, error) {
-	if o.ctx == nil || o.idx >= len(o.ctx.WorkTableRows) {
+	if o.idx >= len(o.rows) {
 		return nil, EOF
 	}
-	row := o.ctx.WorkTableRows[o.idx]
+	o.slot = MaterializedSlot{schema: o.plan.Output(), row: o.rows[o.idx]}
 	o.idx++
-	o.slot.schema = o.Schema()
-	o.slot.row = row
 	return &o.slot, nil
 }

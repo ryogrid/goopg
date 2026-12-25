@@ -2151,6 +2151,10 @@ with_clause:
 			{
 				$$ = NewWithClause($<p>1, false, $2)
 			}
+	| WITH_LA cte_list
+			{
+				$$ = NewWithClause($<p>1, false, $2)
+			}
 	| WITH RECURSIVE cte_list
 			{
 				$$ = NewWithClause($<p>1, true, $3)

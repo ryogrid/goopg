@@ -10,7 +10,10 @@ import (
 
 // rangeDefinition is the part of DefineRange (typecmds.c) that reads the options of
 // CREATE TYPE ... AS RANGE.
-func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStmt) (def catalog.RangeType, err error) {
+func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStmt, ns uint32) (def catalog.RangeType, err error) {
+	if s.RangeUnknownOption != "" {
+		return def, &ExecError{Code: "42601", Message: fmt.Sprintf("type attribute \"%s\" not recognized", s.RangeUnknownOption)}
+	}
 	if s.RangeSubtype == "" {
 		return def, &ExecError{Code: "42601", Message: `type attribute "subtype" is required`}
 	}
@@ -48,6 +51,30 @@ func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStm
 			return def, &ExecError{Code: rerr.Code, Message: rerr.Message}
 		}
 		def.CollationOID = oid
+	}
+	if s.RangeCanonical.Name != "" {
+		if t, ok := pgTypeByName(ctx, s.Name, ns); ok && !t.defined {
+			return def, unsupported("canonical functions of range types are not supported")
+		}
+		return def, &ExecError{Code: "42P17", Message: "cannot specify a canonical function without a pre-created shell type",
+			Hint: "Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE."}
+	}
+	if diff := s.RangeSubtypeDiff; diff.Name != "" {
+		if def.SubtypeDiffOID, err = types.LookupFuncName(diff, name, name); err != nil {
+			return def, rangeOptionError(err)
+		}
+		f := types.Proc(def.SubtypeDiffOID)
+		text := diff.Name
+		if diff.Schema != "" {
+			text = diff.Schema + "." + text
+		}
+		text = types.FunctionSignature(f.OID, text)
+		if f.RetType != catalog.OIDFloat8 {
+			return def, &ExecError{Code: "42P17", Message: "range subtype diff function " + text + " must return type double precision"}
+		}
+		if f.Volatile != 'i' {
+			return def, &ExecError{Code: "42P17", Message: "range subtype diff function " + text + " must be immutable"}
+		}
 	}
 	if typeAlign(ctx, types.GoopgTypeName(types.GetBaseType(sub))) == "d" {
 		def.Align = 'd'
