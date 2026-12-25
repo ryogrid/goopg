@@ -2935,6 +2935,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		curGroup = make([]*groupRuntime, len(sets))
 	}
 	rowSeq := 0
+	var onlyGroup *groupRuntime // of an aggregation without columns to group by
 
 	for {
 		slot, err := o.child.Next()
@@ -2969,7 +2970,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		rowSeq++
 		o.aggArgRow++
 		for si, set := range sets {
-			var gr *groupRuntime
+			gr := onlyGroup
 			// M0122-0012 slice 24: the int64 group lane (see intLane above).
 			if intLane {
 				if ik, ok := datumToInt64Key(allVals[set[0]]); ok {
@@ -3002,6 +3003,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					groups[key] = gr
 					order = append(order, key)
 					founded = append(founded, gr)
+				}
+				if len(sets) == 1 && len(set) == 0 {
+					onlyGroup = gr
 				}
 			}
 			if closeOrderOK {

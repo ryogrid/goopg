@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"math/bits"
 	"os"
 	"unsafe"
@@ -100,7 +101,7 @@ func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 	if !h.keepsRow {
 		h.scratch, state = make([]aggRuntime, len(o.plan.Aggs)), unsafe.Sizeof(plainAggState{})
 	}
-	h.groupSize = int64(unsafe.Sizeof(groupRuntime{})) + int64(len(o.plan.Aggs))*int64(state) +
+	h.groupSize = int64(countVarianceAggs(o.plan))*int64(unsafe.Sizeof(varianceState{})) + int64(unsafe.Sizeof(groupRuntime{})) + int64(len(o.plan.Aggs))*int64(state) +
 		int64(unsafe.Sizeof(intGroupEntry{}))*2 + 16
 	if ctx.WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
 		h.limit = hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
@@ -391,28 +392,58 @@ type groupFactory struct {
 	aggs   []aggRuntime
 	values rowChunk
 
-	scratch []aggRuntime // if not nil, the groups have plain states
-	plain   []plainAggState
+	scratch   []aggRuntime // if not nil, the groups have plain states
+	plain     []plainAggState
+	variances []varianceState
 }
 
 // plainAggState holds the fields of an aggRuntime that count, sum, avg, min and max use
-// (aggregateBorrowsGatherRows), a fifth of its size.
+// (aggregateBorrowsGatherRows), a fifth of its size. A variance has more in variance.
 type plainAggState struct {
 	value, numericSum Datum
 	sum, count        int64
 	floatSx, floatM2  float64
 	floatSpecial      floatSpecialKind
 	hasValue          bool
+	variance          *varianceState // nil if the aggregate is another one
+}
+
+// varianceState holds the exact sums of var_pop, stddev_samp and so on.
+type varianceState struct {
+	intExact, int128On, numericExact bool
+	sx128, sxx128                    int128
+	intSx, intSxx                    *big.Int
+	numericSx, numericSxx            *big.Rat
+	numericScale                     int
+}
+
+func countVarianceAggs(p *optimizer.Aggregate) (n int) {
+	for i := range p.Aggs {
+		if isVarianceAgg(p.Aggs[i].Name) {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *plainAggState) load(st *aggRuntime) {
 	st.value, st.numericSum, st.sum, st.count = p.value, p.numericSum, p.sum, p.count
 	st.floatSx, st.floatM2, st.floatSpecial, st.hasValue = p.floatSx, p.floatM2, p.floatSpecial, p.hasValue
+	if v := p.variance; v != nil {
+		st.intExact, st.int128On, st.numericExact = v.intExact, v.int128On, v.numericExact
+		st.sx128, st.sxx128, st.intSx, st.intSxx = v.sx128, v.sxx128, v.intSx, v.intSxx
+		st.numericSx, st.numericSxx, st.numericScale = v.numericSx, v.numericSxx, v.numericScale
+	}
 }
 
 func (p *plainAggState) store(st *aggRuntime) {
 	p.value, p.numericSum, p.sum, p.count = st.value, st.numericSum, st.sum, st.count
 	p.floatSx, p.floatM2, p.floatSpecial, p.hasValue = st.floatSx, st.floatM2, st.floatSpecial, st.hasValue
+	if v := p.variance; v != nil {
+		v.intExact, v.int128On, v.numericExact = st.intExact, st.int128On, st.numericExact
+		v.sx128, v.sxx128, v.intSx, v.intSxx = st.sx128, st.sxx128, st.intSx, st.intSxx
+		v.numericSx, v.numericSxx, v.numericScale = st.numericSx, st.numericSxx, st.numericScale
+	}
 }
 
 // newGroup founds a group of grouping set si, with the columns set, from its first
@@ -455,6 +486,16 @@ func (f *groupFactory) newGroup(si int, set []int, allVals Row, slot TupleSlot) 
 		}
 		g.aggs, g.plain = f.scratch, f.plain[:n:n]
 		f.plain = f.plain[n:]
+		for i := range g.plain {
+			if !isVarianceAgg(o.plan.Aggs[i].Name) {
+				continue
+			}
+			if len(f.variances) == 0 {
+				f.variances = make([]varianceState, groupChunkGroups)
+			}
+			g.plain[i].variance = &f.variances[0]
+			f.variances = f.variances[1:]
+		}
 	} else {
 		if len(f.aggs) < n {
 			f.aggs = make([]aggRuntime, n*groupChunkGroups)

@@ -332,6 +332,8 @@ type projectState struct {
 	needsCTID bool
 	// copyComputed is projectOp.copyComputed.
 	copyComputed bool
+	// ownCells is projectOp.ownCells.
+	ownCells bool
 	// ownNulls is optimizer.Project.OwnNulls.
 	ownNulls bool
 }
@@ -945,6 +947,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if predIdx != noExpr && !s.ownNulls && !seqScanDeformPoison {
 			if c := s.exprs[predIdx].column(); c >= 0 && c < len(s.srcSlot.Cells) {
 				s.outCells[i] = s.srcSlot.Cells[c]
+				if s.ownCells {
+					s.outCells[i] = ownComputedValue(s.outCells[i])
+				}
 				continue
 			}
 		}
@@ -952,7 +957,7 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if err != nil {
 			return err
 		}
-		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+		if s.ownCells || s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
 			v = ownComputedValue(v)
 		}
 		if s.ownNulls && v.IsNullExtended() {

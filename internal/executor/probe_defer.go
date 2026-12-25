@@ -164,7 +164,7 @@ func (o *joinOp) armProbeDefer() {
 	op := unwrapInstrumented(o.lazyProbe)
 	var proj *projectOp
 	if p, ok := op.(*projectOp); ok {
-		if p.live != nil {
+		if p.live != nil || p.ownCells {
 			return
 		}
 		refs := projectColRefs(p.targets)
