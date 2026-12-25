@@ -175,7 +175,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		var encErr error
 		switch {
 		case binary:
-			buf, encErr = AppendCopyBinaryRow(buf, row, cols)
+			buf, encErr = AppendCopyBinaryRow(ctx, buf, row, cols)
 		case format.csv:
 			buf, encErr = appendCopyCsvRow(buf, row, cols, format, out)
 		default:
@@ -1136,7 +1136,7 @@ func (c *CopyFromExecutor) pushBinaryRows() (done bool, err error) {
 	if c.binaryDone {
 		return true, c.binaryAfterTrailer()
 	}
-	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.binaryBuf, c.listedColumns())
+	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.ctx, c.binaryBuf, c.listedColumns())
 	c.binaryBuf = c.binaryBuf[consumed:]
 
 	c.lineLen = 0

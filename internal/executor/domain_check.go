@@ -280,7 +280,7 @@ func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) 
 // columnDeclaredType is the type a column was declared with: Column.Type has
 // the type below a domain.
 func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
-	if c.DeclaredTypeName == "" {
+	if c.DeclaredTypeName == "" || ctx == nil {
 		return c.Type
 	}
 	t := catalog.Type{Name: strings.TrimSuffix(c.DeclaredTypeName, "[]"), IsArray: c.Type.IsArray}
@@ -320,14 +320,15 @@ func (o *ddlOp) validateDomainCheck(cat *catalog.InMemory, name, check string, d
 	if !ok {
 		return nil
 	}
-	var e optimizer.Expr
+	// Its constants are evaluated even if there are no rows.
+	e, err := compileDomainCheck(o.ctx, base, check)
+	if err == nil {
+		e, err = optimizer.FoldConstantsIn(ctxPlanCatalog(o.ctx), e)
+	}
+	if err != nil {
+		return withoutPosition(err)
+	}
 	return o.scanDomainColumns(cat, name, dbOid, func(v Datum) (bool, error) {
-		if e == nil {
-			var err error
-			if e, err = compileDomainCheck(o.ctx, base, check); err != nil {
-				return false, err
-			}
-		}
 		res, err := evalExpr(e, Row{v}, o.ctx)
 		return err == nil && (res.IsNull() || res.Kind == KindBool && res.BoolValue()), err
 	}, "23514", "column %q of table %q contains values that violate the new constraint")

@@ -237,7 +237,10 @@ ALTER EVENT TRIGGER on_login_trigger ENABLE ALWAYS;
 	ok(regexp.MustCompile(`^physical\|[^|]*\|1$`).MatchString(stdout), "READ_REPLICATION_SLOT returns tuple with slot information", stdout)
 	nodePrimary.PSQLConnstr(connstrRep, "DROP_REPLICATION_SLOT "+slotname+";", false)
 
-	// Wait for the walsender to update its IO statistics.
+	// Wait for the walsender to update its IO statistics. The walsender of PostgreSQL reads
+	// WAL from files only when a standby connects again, which one does every 5 seconds. This
+	// probably explains a timeout seen on a busy host: the standby came back before the
+	// statistics were reset above, and nothing was read after that.
 	if !nodePrimary.PollQueryUntil("postgres", `SELECT sum(reads) > 0
        FROM pg_catalog.pg_stat_io
        WHERE backend_type = 'walsender'
