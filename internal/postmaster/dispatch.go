@@ -873,7 +873,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
 		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
-		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false
 
 		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009

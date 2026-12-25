@@ -322,6 +322,7 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 				u.newClassMember(left, ri.leftRelids, id), u.newClassMember(right, ri.rightRelids, id))
 		}
 	}
+	linkClassMembers(u.classMembers)
 	// The clause of an outer join has the class of each of its keys
 	// (initialize_mergeclause_eclasses): what is equal to its left key serves it too.
 	for id, ms := range classes {
@@ -403,6 +404,48 @@ func outsideKeysOf(conjuncts []Expr, items, leaves []leafSpan) (out []outsideKey
 		}
 	}
 	return out
+}
+
+// linkClassMembers gives the members of a class, which come as the two sides of
+// each clause, one id only if clauses lead from one to the other. In {s, w} the
+// clauses s.x = w.y and s.k = w.k of one class do not make s.x and s.k equal: the
+// clause that does so can join a relation that is not in there yet.
+func linkClassMembers(ms []classMember) {
+	type memberOf struct {
+		id  int
+		key any
+	}
+	ids := make(map[memberOf]int, len(ms))
+	parent := make([]int, 0, len(ms))
+	find := func(i int) int {
+		for parent[i] != i {
+			i = parent[i]
+		}
+		return i
+	}
+	node := func(m *classMember) int {
+		k := memberOf{m.id, m.expr}
+		if m.keyOK {
+			k.key = m.key
+		}
+		n, seen := ids[k]
+		if !seen {
+			n = len(parent)
+			parent = append(parent, n)
+			ids[k] = n
+		}
+		return n
+	}
+	nodes := make([]int, len(ms))
+	for i := range ms {
+		nodes[i] = node(&ms[i])
+		if i%2 == 1 {
+			parent[find(nodes[i])] = find(nodes[i-1])
+		}
+	}
+	for i := range ms {
+		ms[i].id = find(nodes[i])
+	}
 }
 
 // nullableSidesOf names the outer joins that have all of relids on a nullable

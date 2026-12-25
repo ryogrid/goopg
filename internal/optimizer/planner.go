@@ -3762,11 +3762,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if len(outerKeys) > 0 {
 			// M0141-S2b-1: let the ORDERED rel adjudicate BOTH
 			// `addDistinctPaths` candidates (hashed, unique-over-sorted)
-			// against outerKeys before falling back to the legacy
-			// single-node `distinctOutputSatisfiesOrder` check + always-Sort.
+			// against outerKeys before falling back to a Sort.
 			if built, ok := electOrderedDistinct(upper, spec, outerKeys, s.Pos(), plannerSet.costParams(), orderTupleFraction, orderLimitTuples); ok {
 				out = built
-			} else if !distinctOutputSatisfiesOrder(out, outerKeys) {
+			} else {
 				out = &Sort{pos: s.Pos(), Child: out, Keys: outerKeys}
 			}
 		}
@@ -19563,9 +19562,9 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	ex := &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft, waits: slices.Contains(parent.draftExists, x)}
 	// What may become a join waits for planDraftsAgain.
-	if st := planStateOf(parent.cat); st != nil && st.draft == nil && !ex.IsNonCorrelated && !slices.Contains(parent.draftExists, x) {
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && !ex.IsNonCorrelated && !ex.waits {
 		ex.hashed = planHashedExists(sub, x.Negated, parent)
 	}
 	return ex, nil
@@ -19595,7 +19594,8 @@ func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
 		if !ok || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
 			continue
 		}
-		if ex.hashed == nil && !ex.IsNonCorrelated {
+		// The names of a condition of ON are not those of ctx.
+		if ex.waits && ex.hashed == nil && !ex.IsNonCorrelated {
 			ex.hashed = planHashedExists(ex.Subquery, ex.Negated, ctx)
 		}
 		if !ex.draft {

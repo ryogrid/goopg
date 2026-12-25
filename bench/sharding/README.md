@@ -63,15 +63,43 @@ As written, Q18 and Q12 are slower over shards than on one server, with PostgreS
   are several servers: `SHARDS="db1:5432/a db1:5432/b db2:5432/a db2:5432/b"`. Each partition then has its own process.
 
 Milliseconds, the best of 3 or 4 runs in turns, scale factor 0.2, all servers on one machine that was busy with other work. The first three rows
-are one run, the last three another; compare within a run. The rows were equal everywhere.
+are one run, the last three another with an older goopg; compare within a run. The rows were equal everywhere.
 
 | | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
 |---|---|---|---|---|
-| one PostgreSQL, not partitioned | 1284 | | 233 | 270 |
-| 3 PostgreSQL shards, PostgreSQL / goopg coordinator | 4187 / 3245 | 442 / 417 | 601 / 601 | 233 / 274 |
-| 3 goopg shards, goopg coordinator | 3099 | 691 | 426 | 346 |
+| one PostgreSQL, not partitioned | 1264 | | 181 | 155 |
+| 3 PostgreSQL shards, PostgreSQL / goopg coordinator | 3582 / 1967 | 399 / 282 | 525 / 513 | 176 / 212 |
+| 3 goopg shards, goopg coordinator | 1402 | 372 | 196 | 155 |
 | one PostgreSQL, not partitioned | 1135 | | 155 | 163 |
 | 3 shards of 1 partition, PostgreSQL / goopg coordinator | 3103 / 2384 | 302 / 314 | 478 / 482 | 207 / 226 |
 | 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
 
-Shards on machines of their own have not been measured. Loading into goopg shards took 450 s in this setup, into PostgreSQL shards 91 s.
+Shards on machines of their own have not been measured. Loading 1.2 million rows of `lineitem` through goopg took
+about as long into goopg shards as into PostgreSQL shards (102 s and 106 s, one run each); the indexes took 19 s and 9 s.
+
+# All 22 queries of TPC-H
+
+`tpch_all.sh` puts all eight tables over the shards: `orders` and `lineitem` partitioned by the hash or by ranges of the order key, `part` and
+`partsupp` by the part key, `customer` by its key. `supplier`, `nation` and `region` are not partitioned: they are foreign tables of the first
+shard, or with `SMALL=local` tables of the coordinator. The queries are in `all.sql`, with the parameters of the validation run of the
+specification. The right answers come from one PostgreSQL server (`ONE`) with the same rows.
+
+```bash
+export SOURCE=127.0.0.1:65432/tpch                                  # only read
+export ONE=127.0.0.1:5532/one SHARDS="db1:5432/shard db2:5432/shard db3:5432/shard"
+export SF=0.05                                                      # up to that of SOURCE
+
+bench/sharding/tpch_all.sh one                                      # the one server
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh setup      # shards and coordinator
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh check      # "Q1 equal, (4 rows)" ..., or a diff and exit status 1
+
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh plans > goopg.plans
+COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh attach     # a PostgreSQL coordinator over the same shards
+COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh plans | diff goopg.plans -
+```
+
+`PARTITIONWISE`, `REMOTE_ESTIMATE`, `BY`, `SMALL` and `QUERIES` choose variants; `tpch_all.sh` without an argument lists all settings.
+`BY` and `SMALL` have to be the same for `setup` and `attach`. What the first section says about databases, passwords, locale and `drop` holds here
+too. Without remote estimates (`REMOTE_ESTIMATE=false`) Q20 and Q21
+fetch row by row, also with PostgreSQL as coordinator: at scale factor 0.05 Q20 sends 360000 statements (80 s with PostgreSQL, 140 s with
+goopg), and Q21 did not end within 400 s with either.

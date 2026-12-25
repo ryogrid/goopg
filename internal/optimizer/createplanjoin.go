@@ -74,6 +74,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -826,7 +827,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	in := joinInputsFor(p, "PathMergeJoin",
 		absorbMergeSort(p.Children[0], "outer"),
 		absorbMergeSort(p.Children[1], "inner"))
-	pairs := in.keyPairs("PathMergeJoin", p.HashKeys)
+	pairs, desc := distinctMergeKeys(in.keyPairs("PathMergeJoin", p.HashKeys), p.MergeDesc)
 	// M0146-0099: the absorbed sorts go back on as plan nodes, over the
 	// narrowed inputs, after the key pairs were translated against them. A
 	// Sort publishes its child's schema, so `merged`/`lay` stay valid.
@@ -851,7 +852,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
-		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+		MergeKeyDesc: desc,
 		InputsSorted: true, // by the Sort above or by the pathkeys of the input
 	}
 	if len(pairs) > 0 { // none for a FULL JOIN on a constant
@@ -859,6 +860,22 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	}
 	assertPartialMergeJoinIsRunnable(p, j)
 	return j, in.publishedLayout(jt)
+}
+
+// distinctMergeKeys drops the pairs that are there twice, with their directions.
+// fillOneJoinHashKeys does so when it makes the list again from the condition: a
+// count with them would take in an equality by which the inputs are not sorted.
+func distinctMergeKeys(pairs []JoinKeyPair, desc []bool) (out []JoinKeyPair, outDesc []bool) {
+	for i, p := range pairs {
+		if slices.ContainsFunc(out, func(q JoinKeyPair) bool { return exprEqual(p.Left, q.Left) && exprEqual(p.Right, q.Right) }) {
+			continue
+		}
+		out = append(out, p)
+		if i < len(desc) {
+			outDesc = append(outDesc, desc[i])
+		}
+	}
+	return out, outDesc
 }
 
 // assertPartialMergeJoinIsRunnable is the merge twin of

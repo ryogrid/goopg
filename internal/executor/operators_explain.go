@@ -101,6 +101,8 @@ func (o *explainOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		ctx.StorageStats, ctx.CTEStorage = make(map[optimizer.Node]*[2]storageStat), make(map[string]*storageStat)
+		ctx.HashAggStats = make(map[optimizer.Node]*hashAggStat)
 		if err := inner.Open(ctx); err != nil {
 			return err
 		}
@@ -4925,6 +4927,9 @@ type explainEnv struct {
 	// regText is what the output function writes for such a literal.
 	regText func(typ, text string) string
 	catalog catalog.Catalog
+	storage    map[optimizer.Node]*[2]storageStat // Context.StorageStats
+	cteStorage map[string]*storageStat            // Context.CTEStorage
+	hashAggs   map[optimizer.Node]*hashAggStat    // Context.HashAggStats
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4950,7 +4955,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 			return text
 		}
 		return OutputText(ctx, catalog.Type{Name: typ}, v)
-	}, ctx.Catalog}
+	}, ctx.Catalog, ctx.StorageStats, ctx.CTEStorage, ctx.HashAggStats}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -8836,6 +8841,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		} else if s, ok := stats[n]; ok && s != nil {
 			filterRowsRemoved += s.filterRejected
 		}
+		if reg != nil && reg.hashAggs[n] != nil {
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + reg.hashAggs[n].line())})
+		}
 		if filterRowsRemoved > 0 {
 			// Same source as the actuals above: dividing the filter's
 			// reject count by the CHILD's loops mixed two operators again.
@@ -8997,6 +9005,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 				wblocks.add(w.Worker, formatSortStatLine(w))
 			}
 		}
+	}
+
+	if line := storageLine(n, reg); line != "" {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
 	}
 
 	// EXPLAIN (ANALYZE, BUFFERS) emits a "Buffers: shared hit=N read=N"

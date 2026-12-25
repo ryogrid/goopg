@@ -88,7 +88,8 @@ func TestExistsToAnyConvertsOrEXISTS(t *testing.T) {
 // two-valued; `IN` is three-valued, and the two differ exactly when the
 // operand does not match a value set that contains a NULL (FALSE vs NULL).
 // Under a qual that difference is invisible — but `NOT FALSE` is TRUE while
-// `NOT NULL` is NULL, so a negated EXISTS must keep its SubPlan.
+// `NOT NULL` is NULL, so a negated EXISTS must keep its SubPlan, or become the
+// hashed one, which takes unknown for false.
 func TestExistsToAnyDeclinesNotExists(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT x FROM t1 WHERE x = -1 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t2.z = t1.x)"
@@ -96,7 +97,7 @@ func TestExistsToAnyDeclinesNotExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if findExistsExprIn(node) == nil {
+	if in := findInExprIn(node); findExistsExprIn(node) == nil && (in == nil || !in.UnknownEqFalse) {
 		t.Fatalf("NOT EXISTS was converted — `NOT NULL` is NULL, not TRUE:\n%s", planString(node))
 	}
 }
@@ -121,7 +122,8 @@ func TestExistsToAnyDeclinesTopLevelConjunct(t *testing.T) {
 
 // TestExistsToAnyDeclinesCompositeCorrelation: goopg's IN test expression is
 // single-column (executor/subplan_hash.go), so a two-equality correlation has
-// no operand to become. Upstream expresses the same shape as a ROW testexpr.
+// no operand to become. Upstream expresses the same shape as a ROW testexpr, as the
+// hashed SubPlan does here.
 func TestExistsToAnyDeclinesCompositeCorrelation(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT a FROM t3 WHERE a = -1 OR EXISTS (SELECT 1 FROM t2 WHERE t2.z = t3.a AND t2.y = t3.b)"
@@ -130,7 +132,13 @@ func TestExistsToAnyDeclinesCompositeCorrelation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if findExistsExprIn(node) == nil {
-		t.Fatalf("a composite correlation was converted to a single-column IN:\n%s", planString(node))
+		in := findInExprIn(node)
+		if in == nil {
+			t.Fatalf("no sublink is left:\n%s", planString(node))
+		}
+		if row, ok := in.Operand.(*RowExpr); !ok || len(row.Elems) != 2 {
+			t.Fatalf("a composite correlation was converted to a single-column IN:\n%s", planString(node))
+		}
 	}
 }
 

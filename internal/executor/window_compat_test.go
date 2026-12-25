@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/optimizer"
 )
 
 func TestCompatWindowRowNumberPartitionOrder(t *testing.T) {
@@ -500,19 +499,7 @@ func TestCompatWindowNthValueOutOfFrameAndInvalidN(t *testing.T) {
 	}
 
 	sql := "SELECT val, nth_value(val, 0) OVER (ORDER BY val) FROM t"
-	stmts, err := parser.Parse(sql)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", sql, err)
-	}
-	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
-	if err != nil {
-		t.Fatalf("Plan(%q): %v", sql, err)
-	}
-	op, err := Build(plan)
-	if err != nil {
-		t.Fatalf("Build(%q): %v", sql, err)
-	}
-	if err := op.Open(ctx); err == nil {
+	if _, err := runQueryErr(t, ctx, sql); err == nil {
 		t.Fatal("nth_value(val, 0) expected error, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "22016" {
 		t.Fatalf("nth_value(val, 0) err=%v want ExecError 22016", err)
@@ -640,19 +627,7 @@ func TestCompatWindowNtileInvalidArgument(t *testing.T) {
 	advanceStmtCounter(ctx)
 
 	sql := "SELECT val, ntile(0) OVER (ORDER BY val) FROM t"
-	stmts, err := parser.Parse(sql)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", sql, err)
-	}
-	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
-	if err != nil {
-		t.Fatalf("Plan(%q): %v", sql, err)
-	}
-	op, err := Build(plan)
-	if err != nil {
-		t.Fatalf("Build(%q): %v", sql, err)
-	}
-	if err := op.Open(ctx); err == nil {
+	if _, err := runQueryErr(t, ctx, sql); err == nil {
 		t.Fatal("ntile(0) expected error, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "22014" {
 		t.Fatalf("ntile(0) err=%v want ExecError 22014", err)
@@ -952,19 +927,7 @@ func TestCompatWindowFrameNegativeOffsetRejected(t *testing.T) {
 	}
 
 	sql := "SELECT sum(val) OVER (ORDER BY val ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t"
-	stmts, err := parser.Parse(sql)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", sql, err)
-	}
-	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
-	if err != nil {
-		t.Fatalf("Plan(%q): %v", sql, err)
-	}
-	op, err := Build(plan)
-	if err != nil {
-		t.Fatalf("Build(%q): %v", sql, err)
-	}
-	if err := op.Open(ctx); err == nil {
+	if _, err := runQueryErr(t, ctx, sql); err == nil {
 		t.Fatal("expected error, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "22013" {
 		t.Fatalf("err=%v want ExecError 22013", err)

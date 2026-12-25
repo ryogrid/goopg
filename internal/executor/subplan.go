@@ -360,7 +360,7 @@ func (h *subPlanHandle) close() {
 	h.opOpen = false
 }
 
-// CloseSubPlans closes every SubPlan handle's operator tree and those of the recursive
+// CloseSubPlans closes every SubPlan handle's operator tree and those of the
 // WITH queries, and clears the tables. Called at the statement-dispatch teardown seam (simple and
 // extended protocol paths); Operator.Close never releases heavyweight
 // locks (design bundle ch.04 §10.5), so this is lock-safe at any point
@@ -369,10 +369,8 @@ func (c *Context) CloseSubPlans() {
 	if c == nil {
 		return
 	}
-	for _, r := range c.recursiveCTEs {
-		_ = r.finish()
-	}
-	c.recursiveCTEs = nil
+	c.startedCTEs.close(nil)
+	c.startedCTEs = nil
 	for _, h := range c.SubPlanHandles {
 		h.close()
 	}

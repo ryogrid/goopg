@@ -143,7 +143,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 			p.remoteHaving = append(p.remoteHaving, e)
 			continue
 		}
-		p.localConds = append(p.localConds, e)
+		p.addLocalCond(c, e)
 		if !parts(e) {
 			return nil
 		}
@@ -280,8 +280,8 @@ func (p *relPrivate) groupingCosts(c *optimizer.FdwRelContext, ps *optimizer.Pla
 	run := in.relTotal - in.relStartup + u.InputCost*inputRows
 	run += (u.FinalCost + ps.CPUTupleCost) * numGroups
 	_, remote := c.QualCost(p.remoteHaving)
-	_, local := c.QualCost(p.localConds)
-	run += remote*numGroups + local*p.retrievedRows + u.TargetCost*rows
+	run += remote*numGroups + p.localOps*ps.CPUOperatorCost*p.retrievedRows + u.TargetCost*rows
+	p.relStartup += p.localStart
 	p.relTotal = p.relStartup + run
 }
 

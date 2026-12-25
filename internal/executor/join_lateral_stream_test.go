@@ -322,7 +322,7 @@ func TestLateralJoinDoesNotLeakCorrelationContext(t *testing.T) {
 	// a CTE cache that belongs to it.
 	enclosing := Row{NewIntDatum(999)}
 	ctx.OuterRows = append(ctx.OuterRows, enclosing)
-	ctx.CTERowCache = map[string][]Row{"enclosing": {enclosing}}
+	ctx.CTERowCache = cteCache{"enclosing": {}}
 	enclosingCache := ctx.CTERowCache
 
 	if err := o.Open(ctx); err != nil {
