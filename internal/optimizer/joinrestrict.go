@@ -165,9 +165,13 @@ type restrictInfo struct {
 
 	// onlyBesideRel, when set, is the relation (a SEMI join's RHS) this
 	// clause reads columns of that no semi/anti join above it emits: the
-	// clause applies only at a join one of whose inputs is exactly this
-	// relation (M0146-0127, semiecderive.go).
+	// clause applies only at joins whose inputs still have them (keepsRHS;
+	// M0146-0127, semiecderive.go).
 	onlyBesideRel RelSet
+	// semiLeft are the relations that must be there before that semijoin can be
+	// done as one: an input with only a part of them has joined the unique rows of
+	// onlyBesideRel, and has its columns.
+	semiLeft RelSet
 	// flipOf is the clause that this one is written the other way round.
 	flipOf *restrictInfo
 
@@ -258,6 +262,8 @@ type restrictInfoList struct {
 	ecMembers map[int][]columnIdent
 	// ecPairs holds every member pair some clause in the list equates.
 	ecPairs map[[2]columnIdent]bool
+	// besidePairs are those of clauses with onlyBesideRel.
+	besidePairs map[[2]columnIdent]*restrictInfo
 	// ecReduce enables reduceEquivClassJoinClauses. The search sets it
 	// only for a problem with no special joins: an outer join's nullable
 	// member is not equal to its class-mates once null-extended, so
@@ -576,12 +582,18 @@ func (l *restrictInfoList) clausesForAll(outer, inner RelSet) []*restrictInfo {
 		if !relsOverlap(ri.relids, outer) || !relsOverlap(ri.relids, inner) {
 			continue
 		}
-		if ri.onlyBesideRel != 0 && outer != ri.onlyBesideRel && inner != ri.onlyBesideRel {
+		if !ri.keepsRHS(outer) || !ri.keepsRHS(inner) {
 			continue
 		}
 		out = append(out, ri)
 	}
 	return out
+}
+
+// keepsRHS reports whether every path of the join input rels, if it has
+// onlyBesideRel, still has its columns.
+func (ri *restrictInfo) keepsRHS(rels RelSet) bool {
+	return !relsOverlap(rels, ri.onlyBesideRel) || rels == ri.onlyBesideRel || !relsSubset(ri.semiLeft, rels)
 }
 
 // dropRedundantSemiDerived keeps a semijoin-derived clause (M0146-0127) only
@@ -741,7 +753,7 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 			im = append(im, m)
 		}
 	}
-	if len(om) == 0 || len(im) == 0 || !l.connected(om) || !l.connected(im) {
+	if len(om) == 0 || len(im) == 0 || !l.connected(om, outer) || !l.connected(im, inner) {
 		return nil
 	}
 	// A column goes before an expression on each side: best_score of
@@ -786,7 +798,7 @@ func (ri *restrictInfo) written() *restrictInfo {
 // on each side of the join are equal. Those of the condition of an IN are not
 // always: in `x.a + 1 IN (SELECT k.a FROM k WHERE k.a = x.a)` nothing below the
 // join equates x.a + 1 and x.a. Then all clauses of the class stay.
-func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, inner RelSet) []*restrictInfo {
+func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, outer, inner RelSet) []*restrictInfo {
 	kept := oneClausePerEquivClass(clauses)
 	if l == nil || len(kept) == len(clauses) {
 		return kept
@@ -816,19 +828,24 @@ func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, inn
 			continue
 		}
 		s := sides[ri.ecID]
-		if slices.Contains(kept, ri) || s != nil && !(l.connected(s[0]) && l.connected(s[1])) {
+		if slices.Contains(kept, ri) || s != nil && !(l.connected(s[0], outer) && l.connected(s[1], inner)) {
 			out = append(out, ri)
 		}
 	}
 	return out
 }
 
-// connected reports whether clauses in the list make all of ms equal.
-func (l *restrictInfoList) connected(ms []columnIdent) bool {
+// connected reports whether clauses that every path of rels has checked make all of
+// ms, its members of a class, equal.
+func (l *restrictInfoList) connected(ms []columnIdent, rels RelSet) bool {
 	reached := ms[:1:1]
 	for i := 0; i < len(reached); i++ {
 		for _, m := range ms {
-			if !slices.Contains(reached, m) && l.ecPairs[orderedPair(reached[i], m)] {
+			pair := orderedPair(reached[i], m)
+			if beside := l.besidePairs[pair]; beside != nil && !beside.keepsRHS(rels) {
+				continue
+			}
+			if !slices.Contains(reached, m) && l.ecPairs[pair] {
 				reached = append(reached, m)
 			}
 		}
@@ -860,6 +877,7 @@ func (l *restrictInfoList) flipped(ri *restrictInfo) *restrictInfo {
 		ecID:        ri.ecID,
 		// M0146-0127: the flipped clause reads the same RHS columns.
 		onlyBesideRel: ri.onlyBesideRel,
+		semiLeft:      ri.semiLeft,
 		flipOf:        ri,
 	}
 	if l.flips == nil {

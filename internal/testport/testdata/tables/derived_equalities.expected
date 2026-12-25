@@ -248,3 +248,54 @@ SELECT count(*) FROM ea LEFT JOIN eb ON ea.i = eb.i AND ea.i = eb.j;
   1000
 (1 row)
 
+-- The members on one side of two semijoins are equal by them together; a join with the
+-- unique rows of one checks all of its conditions that it can.
+CREATE TABLE i1 (a int, b int, c int); CREATE TABLE i2 (LIKE i1); CREATE TABLE i3 (LIKE i1);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT INTO i1 SELECT g % 7, g % 5, g % 6 FROM generate_series(1, 60) g;
+INSERT 0 60
+INSERT INTO i2 SELECT g % 3, g % 6, g % 4 FROM generate_series(1, 50) g;
+INSERT 0 50
+INSERT INTO i3 SELECT g % 4, g % 7, g % 5 FROM generate_series(1, 40) g;
+INSERT 0 40
+ANALYZE i1; ANALYZE i2; ANALYZE i3;
+ANALYZE
+ANALYZE
+ANALYZE
+SELECT count(*) FROM i2 x, i2 y WHERE x.b IN (SELECT s0.b FROM i2 s0 WHERE s0.b = y.c) AND y.c IN (SELECT s1.c FROM (SELECT * FROM i1 UNION ALL SELECT * FROM i3) s1 WHERE x.b = s1.a);
+ count 
+-------
+   426
+(1 row)
+
+SELECT count(*) FROM i2 x, i2 y WHERE x.b IN (SELECT s0.b FROM i2 s0 WHERE s0.b = y.c) AND y.c IN (SELECT s1.c FROM i1 s1 WHERE x.b = s1.a);
+ count 
+-------
+   426
+(1 row)
+
+SELECT count(*) FROM i2 x, (SELECT * FROM i1 UNION ALL SELECT * FROM i3) y, i1 w WHERE x.b = w.c AND y.c - 1 = x.a AND y.a = x.a AND w.b + 1 IN (SELECT s0.b FROM i2 s0 WHERE x.a = s0.c);
+ count 
+-------
+   936
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM i2 x, i2 y WHERE x.b IN (SELECT s0.b FROM i2 s0 WHERE s0.b = y.c);
+                   QUERY PLAN                    
+-------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (s0.b = x.b)
+         ->  Hash Join
+               Hash Cond: (y.c = s0.b)
+               ->  Seq Scan on i2 y
+               ->  Hash
+                     ->  HashAggregate
+                           Group Key: s0.b
+                           ->  Seq Scan on i2 s0
+         ->  Hash
+               ->  Seq Scan on i2 x
+(12 rows)
+

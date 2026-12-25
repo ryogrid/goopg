@@ -202,11 +202,11 @@ func joinClauseIsMovableInto(ri *restrictInfo, currentRelids, currentAndOuter Re
 //
 // A class is reduced only where its members on each side are equal already
 // (oneClausePerEquatedClass).
-func (l *restrictInfoList) nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerRelids, innerParam RelSet) []*restrictInfo {
+func (l *restrictInfoList) nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, outerRelids, innerRelids, innerParam RelSet) []*restrictInfo {
 	innerAndOuter := innerRelids | innerParam
 	enforced := probeEnforcedClauses(innerPath)
 	var residual []*restrictInfo
-	for _, ri := range l.oneClausePerEquatedClass(clauses, innerRelids) {
+	for _, ri := range l.oneClausePerEquatedClass(clauses, outerRelids, innerRelids) {
 		if ri == nil {
 			continue
 		}
@@ -408,7 +408,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 			if req != 0 {
 				continue
 			}
-			residual := s.clauseList().nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, outer.Relids, inner.Relids, i.RequiredOuter)
 			// PG offers the bare inner AND, when `get_memoize_path` returns one,
 			// the cache-wrapped inner — both to the same `try_nestloop_path`
 			// (joinpath.c:1965-1986), so `add_path` decides whether the cache pays.
@@ -626,7 +626,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if !s.paramOuterKeepsRHS(o, i.RequiredOuter) {
 				continue
 			}
-			residual := s.clauseList().nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, outer.Relids, inner.Relids, i.RequiredOuter)
 			// The reparameterizability check
 			// (`path_is_reparameterizable_by_child`) has no goopg
 			// machinery to mirror — and nothing to check: with `req == 0`
@@ -707,7 +707,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if req != 0 {
 				continue
 			}
-			residual := s.clauseList().nestloopResidualClauses(clauses, in, inner.Relids, in.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, in, outer.Relids, inner.Relids, in.RequiredOuter)
 			if !addPartialPathPrecheck(joinrel, disabledNodesFor(!cp.enableNestLoop, o, in),
 				nliNestLoopInitialCost(cp, o, in, semi).Total, buildJoinPathkeysFor(joinrel, jt, o.Pathkeys)) {
 				continue
