@@ -762,6 +762,61 @@ func (l *restrictInfoList) allEquated(ms []columnIdent) bool {
 	return true
 }
 
+// oneClausePerEquatedClass is oneClausePerEquivClass for clauses that a join
+// checks: one clause says as much as the others of its class only if the members
+// on each side of the join are equal. Those of the condition of an IN are not
+// always: in `x.a + 1 IN (SELECT k.a FROM k WHERE k.a = x.a)` nothing below the
+// join equates x.a + 1 and x.a. Then all clauses of the class stay.
+func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, inner RelSet) []*restrictInfo {
+	kept := oneClausePerEquivClass(clauses)
+	if l == nil || len(kept) == len(clauses) {
+		return kept
+	}
+	sides := map[int]*[2][]columnIdent{}
+	for _, ri := range clauses {
+		if ri == nil || ri.ecID == noEquivClass {
+			continue
+		}
+		left, right, ok := ecEqualityIdents(ri.clause)
+		if !ok {
+			continue
+		}
+		if relsOverlap(ri.leftRelids, inner) {
+			left, right = right, left
+		}
+		s := sides[ri.ecID]
+		if s == nil {
+			s = &[2][]columnIdent{}
+			sides[ri.ecID] = s
+		}
+		s[0], s[1] = append(s[0], left), append(s[1], right)
+	}
+	var out []*restrictInfo
+	for _, ri := range clauses {
+		if ri == nil {
+			continue
+		}
+		s := sides[ri.ecID]
+		if slices.Contains(kept, ri) || s != nil && !(l.connected(s[0]) && l.connected(s[1])) {
+			out = append(out, ri)
+		}
+	}
+	return out
+}
+
+// connected reports whether clauses in the list make all of ms equal.
+func (l *restrictInfoList) connected(ms []columnIdent) bool {
+	reached := ms[:1:1]
+	for i := 0; i < len(reached); i++ {
+		for _, m := range ms {
+			if !slices.Contains(reached, m) && l.ecPairs[orderedPair(reached[i], m)] {
+				reached = append(reached, m)
+			}
+		}
+	}
+	return !slices.ContainsFunc(ms, func(m columnIdent) bool { return !slices.Contains(reached, m) })
+}
+
 // flipped returns ri written the other way round (`r = l`), cached so the
 // copy keeps one identity. Equality over one type is symmetric, so the
 // operator is unchanged.
