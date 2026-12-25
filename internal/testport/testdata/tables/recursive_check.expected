@@ -407,3 +407,19 @@ PREPARE
 
 do $$ begin perform 1 from (with recursive b as (select * from a), a as (select 1 as x) select * from b) q; end $$;
 DO
+-- the rows of a recursive UNION are hashed
+with recursive t(n) as (values ('01'::varbit) union select n || '10'::varbit from t where n < '100'::varbit) select n from t;
+ERROR:  could not implement recursive UNION
+DETAIL:  All column datatypes must be hashable.
+with recursive t(n) as (select array['1'::money] union select n from t) select n from t;
+ERROR:  could not implement recursive UNION
+DETAIL:  All column datatypes must be hashable.
+with recursive t(n) as (values ('01'::varbit) union all select n || '1'::varbit from t where length(n) < 5) select n from t;
+   n   
+-------
+ 01
+ 011
+ 0111
+ 01111
+(4 rows)
+

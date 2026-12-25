@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -440,6 +441,13 @@ func planRecursiveCTE(cte parser.WithItem, cat catalog.Catalog, ps PlannerSettin
 		return nil, err
 	}
 	anchor, rec = castAnchor, wrapSetOpBranchWithCasts(cte.Pos(), castAnchor.Output(), castRec)
+	if !cte.UnionAll { // generate_recursion_path
+		for _, c := range schema {
+			if groupingUnhashableTypes[strings.TrimPrefix(strings.TrimSuffix(groupingTypeName(c.Type), "[]"), "_")] {
+				return nil, &PlanError{Pos: -1, Code: "0A000", Message: "could not implement recursive UNION", Detail: "All column datatypes must be hashable."}
+			}
+		}
+	}
 
 	return &RecursiveUnion{
 		pos:       cte.Pos(),

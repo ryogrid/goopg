@@ -70,3 +70,7 @@ create view vw as with recursive b as (select * from a), a as (select 1 as x uni
 create view vx as with recursive c(id) as (select 1 union all select 2 union all select id+10 from c where id<20) select * from c; select * from vx;
 prepare p(int) as with recursive b as (select * from a), a as (select 1 as x union all select x+1 from a where x<$1) select * from b; execute p(2); execute p(4);
 do $$ begin perform 1 from (with recursive b as (select * from a), a as (select 1 as x) select * from b) q; end $$;
+-- the rows of a recursive UNION are hashed
+with recursive t(n) as (values ('01'::varbit) union select n || '10'::varbit from t where n < '100'::varbit) select n from t;
+with recursive t(n) as (select array['1'::money] union select n from t) select n from t;
+with recursive t(n) as (values ('01'::varbit) union all select n || '1'::varbit from t where length(n) < 5) select n from t;
