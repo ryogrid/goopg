@@ -1,9 +1,7 @@
 package optimizer
 
 // SELECT DISTINCT ... ORDER BY: since M0141-S2b-4d the ORDER BY is served by
-// the Unique candidate's own distinct-clause Sort (PG's shape); the R84
-// helper distinctOutputSatisfiesOrder survives as the electOrderedDistinct
-// fallback and is pinned directly below.
+// the Unique candidate's own distinct-clause Sort (PG's shape).
 
 import (
 	"testing"
@@ -126,35 +124,5 @@ func TestDistinctOrderByNeedsOutputColumn(t *testing.T) {
 	_, err := Plan(parseOne(t, q), cat)
 	if pe, ok := err.(*PlanError); !ok || pe.Code != "42P10" {
 		t.Fatalf("plan %q: %v, want 42P10", q, err)
-	}
-}
-
-// TestDistinctOutputSatisfiesOrderHelper pins the R84 helper the
-// electOrderedDistinct fallback still uses: goopg's hashed dedup re-sorts
-// ascending over every column, so exactly the ascending, nulls-last,
-// positional-prefix ORDER BYs are satisfied.
-func TestDistinctOutputSatisfiesOrderHelper(t *testing.T) {
-	txt := catalog.Type{Name: "text"}
-	d := &Distinct{Child: nil, schema: Schema{{Name: "a", Type: txt}, {Name: "b", Type: txt}}}
-	col := func(i int, desc, nf bool) SortKey {
-		return SortKey{Expr: &ColumnRef{Index: i, Type: txt}, Desc: desc, NullsFirst: nf}
-	}
-	for _, tc := range []struct {
-		name string
-		n    Node
-		keys []SortKey
-		want bool
-	}{
-		{"asc-prefix", d, []SortKey{col(0, false, false)}, true},
-		{"asc-full", d, []SortKey{col(0, false, false), col(1, false, false)}, true},
-		{"non-prefix", d, []SortKey{col(1, false, false)}, false},
-		{"desc", d, []SortKey{col(0, true, true)}, false},
-		{"nulls-first", d, []SortKey{col(0, false, true)}, false},
-		{"not-a-distinct", &DistinctOn{schema: d.schema}, []SortKey{col(0, false, false)}, false},
-		{"no-keys", d, nil, false},
-	} {
-		if got := distinctOutputSatisfiesOrder(tc.n, tc.keys); got != tc.want {
-			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
-		}
 	}
 }

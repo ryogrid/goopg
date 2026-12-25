@@ -588,6 +588,7 @@ func (r *rowRecheck) bind(row Row) func() {
 	return func() {
 		r.outer = outer
 		r.ctx.OuterRows = r.ctx.OuterRows[:len(r.ctx.OuterRows)-1]
+		r.ctx.CTERowCache.close(nil)
 		r.ctx.CTERowCache = saved
 	}
 }

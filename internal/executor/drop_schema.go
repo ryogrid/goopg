@@ -313,6 +313,13 @@ type userType struct {
 	name                     string
 	domain                   *catalog.Domain
 	base                     *catalog.BaseType
+	multirange               *userType // of a range type
+	multirangeOf             uint32
+}
+
+func rangeUserType(r *catalog.RangeType) userType {
+	return userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name,
+		multirange: &userType{oid: r.MultirangeOID, arrayOID: r.MultirangeArrayOID, namespace: r.NamespaceOID, name: r.MultirangeName}}
 }
 
 func (d *foreignDDL) userTypes() (out []userType) {
@@ -328,7 +335,7 @@ func (d *foreignDDL) userTypes() (out []userType) {
 	}
 	for _, r := range d.im.ListRangeTypes() {
 		if have, ok := d.im.LookupRangeType(r.Name, d.dbOid); ok && have == r {
-			out = append(out, userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name})
+			out = append(out, rangeUserType(r))
 		}
 	}
 	for _, m := range d.im.AllDomains() {
@@ -384,6 +391,16 @@ func (d *foreignDDL) typeDependents(o *ddlOp, t userType, desc string) (out []*d
 	if len(ofArray) > 0 {
 		array.deps = func() []*dropObject { return ofArray }
 		out = append(out, array)
+	}
+	for _, r := range d.im.ListRangeTypes() {
+		if r.SubtypeOID == t.oid && r.DBOid == d.dbOid {
+			out = append(out, d.dropTypeObject(o, rangeUserType(r)))
+		}
+	}
+	if m := t.multirange; m != nil {
+		name := "type " + formatTypeWithTypmod(d.ctx, m.oid, -1)
+		out = append(out, &dropObject{class: depClassType, oid: m.oid, desc: name, auto: true,
+			deps: func() []*dropObject { return d.typeDependents(o, *m, name) }})
 	}
 	return out
 }

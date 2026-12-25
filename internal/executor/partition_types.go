@@ -228,16 +228,16 @@ func setPartitionCompare(im *catalog.InMemory, parent *catalog.Table, col *parti
 			return partition.Value{V: strings.Clone(d.StringValue())}, nil
 		}
 		col.Compare = func(env partition.Env, a, b any) (int, error) {
-			ctx := partitionEnv(env, im)
-			x, err := rangeDeserialize(typ.Name, a.(string), 0, ctx)
+			c := newRangeCalc(partitionEnv(env, im), typ.Name)
+			x, err := c.spansOf(NewStringDatum(a.(string)))
 			if err != nil {
 				return 0, err
 			}
-			y, err := rangeDeserialize(typ.Name, b.(string), 0, ctx)
+			y, err := c.spansOf(NewStringDatum(b.(string)))
 			if err != nil {
 				return 0, err
 			}
-			return rangeCmp(x, y, 0)
+			return spansCmp(x, y)
 		}
 		return nil
 	}

@@ -1,6 +1,9 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // SupportsBackwardScan is ExecSupportsBackwardScan: a cursor on such a plan is
 // scrollable without the word SCROLL. goopg can step back in every cursor, but
@@ -32,4 +35,41 @@ func SupportsBackwardScan(n Node) bool {
 		return true
 	}
 	return false
+}
+
+// RepeatsRows reports whether n, run again under the same snapshot, returns the
+// same rows in the same order: a cursor over it does not have to keep the rows
+// that it could be sent back to.
+func RepeatsRows(n Node, cat catalog.Catalog) bool {
+	for scan := n; ; {
+		switch x := scan.(type) {
+		case *Filter:
+			scan = x.Child
+		case *Project:
+			scan = x.Child
+		case *SubqueryScan:
+			scan = x.Child
+		case *Limit:
+			scan = x.Child
+		case *SeqScan:
+			return x.TableSample == nil && !x.Table.Virtual && repeatsValues(n, cat)
+		case *IndexScan:
+			return !x.Table.Virtual && repeatsValues(n, cat)
+		default:
+			return false
+		}
+	}
+}
+
+// repeatsValues reports that the expressions of n have neither a volatile
+// function nor a sublink. One that cannot be walked counts as if it had.
+func repeatsValues(n Node, cat catalog.Catalog) bool {
+	repeats := true
+	walkPlanExprs(n, func(e Expr) {
+		var all []Expr
+		if !WalkExprHostScope(e, func(x Expr) { all = append(all, x) }) || exprListHasVolatileBuiltin(all, cat) || exprListHasSublinkPlan(all) {
+			repeats = false
+		}
+	})
+	return repeats
 }

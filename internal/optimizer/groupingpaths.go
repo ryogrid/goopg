@@ -1186,7 +1186,7 @@ func groupingSetsHashTooBig(cp costParams, a *Aggregate, seed *Path, numGroups f
 	if _, ok := rollupSortKeys(a); !ok {
 		return false
 	}
-	size := hashAggEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
+	size := aggClauseCosts(cp, a, aggSplitSimple).hashEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
 	return size > float64(cp.workMem)
 }
 
@@ -1341,7 +1341,7 @@ func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (
 		clone.Child = filtClone
 	}
 	seqScan, ok := scanChild.(*SeqScan)
-	if !ok || seqScan.Table == nil {
+	if !ok || seqScan.Table == nil || seqScan.TableSample != nil {
 		return nil, nil, false
 	}
 	for _, idx := range plannerIndexes(cat, seqScan.Table) {

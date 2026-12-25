@@ -60,6 +60,9 @@ func callOperatorRoutine(x *optimizer.FuncCall, args []Datum, ctx *Context) (Dat
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
+	if r.Language == "c" {
+		defer ctx.setCallArgs(x.Args)()
+	}
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 

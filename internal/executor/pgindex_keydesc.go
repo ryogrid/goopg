@@ -357,5 +357,5 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 			Abbrev:     pgIndexAbbrevForOID(typOID),
 		})
 	}
-	return &nbtree.PGIndexKeyDesc{Attrs: attrs}, nil
+	return nbtree.NewPGIndexKeyDesc(attrs), nil
 }

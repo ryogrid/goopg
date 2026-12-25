@@ -1,0 +1,175 @@
+-- Outputs of subqueries below outer joins that are computed there.
+create table ojh_a (id int primary key, v int, w text); insert into ojh_a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table ojh_b (id int primary key, v int, w text); insert into ojh_b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze ojh_a, ojh_b;
+CREATE TABLE
+INSERT 0 1000
+VACUUM
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server lo foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server lo options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table ojh_fa (id int, v int, w text) server lo options (table_name 'ojh_a'); create foreign table ojh_fb (id int, v int, w text) server lo options (table_name 'ojh_b');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create table ojh_c as select * from ojh_a a where id < 50; vacuum analyze ojh_c; create foreign table ojh_fc (id int, v int, w text) server lo options (table_name 'ojh_c');
+SELECT 49
+VACUUM
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select q.a, b.id from (select 13 from ojh_fa where id = 13) q(a) right join ojh_fb b on (q.a = b.id) where b.id between 10 and 15;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Nested Loop Left Join
+   Output: (13), b.id
+   Join Filter: (13 = b.id)
+   ->  Foreign Scan on public.ojh_fb b
+         Output: b.id, b.v, b.w
+         Remote SQL: SELECT id FROM public.ojh_b WHERE ((id >= 10)) AND ((id <= 15))
+   ->  Materialize
+         Output: (13)
+         ->  Foreign Scan on public.ojh_fa
+               Output: 13
+               Remote SQL: SELECT NULL FROM public.ojh_a WHERE ((id = 13))
+(11 rows)
+
+explain (verbose, costs off) select q.*, c.id from ojh_c c left join (select 13, a.id, b.v from ojh_fa a join ojh_fb b on a.id = b.id where a.id = 12) q(a, b, c) on (c.id = q.b);
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Hash Right Join
+   Output: (13), a.id, b.v, c.id
+   Hash Cond: (a.id = c.id)
+   ->  Foreign Scan
+         Output: a.id, b.v, 13
+         Relations: (public.ojh_fa a) INNER JOIN (public.ojh_fb b)
+         Remote SQL: SELECT r4.id, r5.v FROM (public.ojh_a r4 INNER JOIN public.ojh_b r5 ON (((r5.id = 12)) AND ((r4.id = 12))))
+   ->  Hash
+         Output: c.id
+         ->  Seq Scan on public.ojh_c c
+               Output: c.id
+(11 rows)
+
+explain (verbose, costs off) select q.a + 1, coalesce(q.b, 'n') , c.id from ojh_fc c left join (select 13, w || 'x', id from ojh_fa) q(a, b, c) on (c.id = q.c);
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Merge Right Join
+   Output: ((13) + 1), COALESCE((ojh_fa.w || 'x'::text), 'n'::text), c.id
+   Merge Cond: (ojh_fa.id = c.id)
+   ->  Sort
+         Output: ojh_fa.w, ojh_fa.id, (13)
+         Sort Key: ojh_fa.id
+         ->  Foreign Scan on public.ojh_fa
+               Output: ojh_fa.w, ojh_fa.id, 13
+               Remote SQL: SELECT id, w FROM public.ojh_a
+   ->  Sort
+         Output: c.id
+         Sort Key: c.id
+         ->  Foreign Scan on public.ojh_fc c
+               Output: c.id
+               Remote SQL: SELECT id FROM public.ojh_c
+(15 rows)
+
+explain (verbose, costs off) select c.id, q.* from ojh_fc c left join (select 13, a.id, b.id from ojh_fa a right join ojh_fb b on (a.id = b.id) where a.id = 12) q(a, b, c) on (c.id = q.b) where c.id between 10 and 15;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Hash Right Join
+   Output: c.id, (13), a.id, b.id
+   Hash Cond: (a.id = c.id)
+   ->  Foreign Scan
+         Output: a.id, b.id, 13
+         Relations: (public.ojh_fa a) INNER JOIN (public.ojh_fb b)
+         Remote SQL: SELECT r4.id, r5.id FROM (public.ojh_a r4 INNER JOIN public.ojh_b r5 ON (((r5.id = 12)) AND ((r4.id = 12))))
+   ->  Hash
+         Output: c.id
+         ->  Foreign Scan on public.ojh_fc c
+               Output: c.id
+               Remote SQL: SELECT id FROM public.ojh_c WHERE ((id >= 10)) AND ((id <= 15))
+(12 rows)
+
+explain (verbose, costs off) select q.*, b.id from ojh_fb b left join (select 13, id, v from ojh_fa where v = 3) q(a, b, c) on (q.b = b.id) order by q.a, b.id;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Sort
+   Output: (13), ojh_fa.id, ojh_fa.v, b.id
+   Sort Key: (13), b.id
+   ->  Hash Left Join
+         Output: (13), ojh_fa.id, ojh_fa.v, b.id
+         Hash Cond: (b.id = ojh_fa.id)
+         ->  Foreign Scan on public.ojh_fb b
+               Output: b.id, b.v, b.w
+               Remote SQL: SELECT id FROM public.ojh_b
+         ->  Hash
+               Output: ojh_fa.id, ojh_fa.v, (13)
+               ->  Foreign Scan on public.ojh_fa
+                     Output: ojh_fa.id, ojh_fa.v, 13
+                     Remote SQL: SELECT id, v FROM public.ojh_a WHERE ((v = 3))
+(14 rows)
+
+explain (verbose, costs off) select q.*, b.id from ojh_fb b left join (select 13, id + 1, v from ojh_fa where v = 3) q(a, b, c) on (q.b = b.id);
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Hash Left Join
+   Output: (13), (ojh_fa.id + 1), ojh_fa.v, b.id
+   Hash Cond: (b.id = (ojh_fa.id + 1))
+   ->  Foreign Scan on public.ojh_fb b
+         Output: b.id, b.v, b.w
+         Remote SQL: SELECT id FROM public.ojh_b
+   ->  Hash
+         Output: ojh_fa.id, ojh_fa.v, (13)
+         ->  Foreign Scan on public.ojh_fa
+               Output: ojh_fa.id, ojh_fa.v, 13
+               Remote SQL: SELECT id, v FROM public.ojh_a WHERE ((v = 3))
+(11 rows)
+
+explain (verbose, costs off) select q.a, count(*) from ojh_c b left join (select 13, id, v from ojh_fa where v = 3) q(a, b, c) on (q.b = b.id) group by q.a;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ HashAggregate
+   Output: (13), count(*)
+   Group Key: (13)
+   ->  Hash Right Join
+         Output: (13)
+         Hash Cond: (ojh_fa.id = b.id)
+         ->  Foreign Scan on public.ojh_fa
+               Output: ojh_fa.id, 13
+               Remote SQL: SELECT id FROM public.ojh_a WHERE ((v = 3))
+         ->  Hash
+               Output: b.id
+               ->  Seq Scan on public.ojh_c b
+                     Output: b.id
+(13 rows)
+
+explain (verbose, costs off) select c.id, q.one, r.two from ojh_c c left join (select 1 one, id from ojh_fa) q on c.id = q.id left join (select 2 two, id from ojh_fb) r on q.one = r.id;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Hash Right Join
+   Output: c.id, (1), (2)
+   Hash Cond: (ojh_fb.id = (1))
+   ->  Foreign Scan on public.ojh_fb
+         Output: ojh_fb.id, 2
+         Remote SQL: SELECT id FROM public.ojh_b
+   ->  Hash
+         Output: c.id, (1)
+         ->  Hash Right Join
+               Output: c.id, (1)
+               Hash Cond: (ojh_fa.id = c.id)
+               ->  Foreign Scan on public.ojh_fa
+                     Output: ojh_fa.id, 1
+                     Remote SQL: SELECT id FROM public.ojh_a
+               ->  Hash
+                     Output: c.id
+                     ->  Seq Scan on public.ojh_c c
+                           Output: c.id
+(18 rows)
+
+select c.id, q.one, r.two from ojh_c c left join (select 1 one, id from ojh_fa where id % 2 = 0) q on c.id = q.id left join (select 2 two, id from ojh_fb) r on q.one = r.id where c.id < 5 order by 1;
+ id | one | two 
+----+-----+-----
+  1 |     |    
+  2 |   1 |   2
+  3 |     |    
+  4 |   1 |   2
+(4 rows)
+

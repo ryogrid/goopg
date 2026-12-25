@@ -1,0 +1,205 @@
+-- DECLARE plans the query and takes the snapshot and the locks; the first FETCH
+-- begins to run it
+CREATE TABLE t (a int, b int);
+CREATE TABLE
+INSERT INTO t SELECT i, i % 3 FROM generate_series(1, 6) i;
+INSERT 0 6
+CREATE SEQUENCE s;
+CREATE SEQUENCE
+CREATE FUNCTION noisy(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'row %', $1; RETURN $1; END $$;
+CREATE FUNCTION
+-- an error of a value is the FETCH's
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT 6 / (a - 3) FROM t ORDER BY 1;
+DECLARE CURSOR
+SAVEPOINT p;
+SAVEPOINT
+FETCH c;
+ERROR:  division by zero
+ROLLBACK TO p;
+ROLLBACK
+FETCH c;
+ERROR:  portal "c" cannot be run
+ROLLBACK;
+ROLLBACK
+-- and so are the messages and the effects of functions
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT sum(noisy(a)), max(nextval('s')) FROM t WHERE a < 4;
+DECLARE CURSOR
+SELECT is_called FROM s;
+ is_called 
+-----------
+ f
+(1 row)
+
+MOVE 0 IN c;
+MOVE 0
+SELECT is_called FROM s;
+ is_called 
+-----------
+ f
+(1 row)
+
+FETCH 1 FROM c;
+NOTICE:  row 1
+NOTICE:  row 2
+NOTICE:  row 3
+ sum | max 
+-----+-----
+   6 |   3
+(1 row)
+
+SELECT is_called FROM s;
+ is_called 
+-----------
+ t
+(1 row)
+
+FETCH ALL FROM c;
+ sum | max 
+-----+-----
+(0 rows)
+
+COMMIT;
+COMMIT
+-- rows as at the DECLARE, for a sort, a hash join and an aggregate
+BEGIN;
+BEGIN
+DECLARE c1 CURSOR FOR SELECT * FROM t ORDER BY a DESC;
+DECLARE CURSOR
+DECLARE c2 CURSOR FOR SELECT x.a, y.a FROM t x JOIN t y ON x.a = y.a + 3 ORDER BY 1;
+DECLARE CURSOR
+DECLARE c3 CURSOR FOR SELECT count(*), sum(a) FROM t;
+DECLARE CURSOR
+INSERT INTO t VALUES (100, 1), (103, 1);
+INSERT 0 2
+DELETE FROM t WHERE a = 2;
+DELETE 1
+UPDATE t SET a = -a WHERE a = 6;
+UPDATE 1
+FETCH ALL FROM c1;
+ a | b 
+---+---
+ 6 | 0
+ 5 | 2
+ 4 | 1
+ 3 | 0
+ 2 | 2
+ 1 | 1
+(6 rows)
+
+FETCH ALL FROM c2;
+ a | a 
+---+---
+ 4 | 1
+ 5 | 2
+ 6 | 3
+(3 rows)
+
+FETCH ALL FROM c3;
+ count | sum 
+-------+-----
+     6 |  21
+(1 row)
+
+SELECT count(*), sum(a) FROM t;
+ count | sum 
+-------+-----
+     7 | 210
+(1 row)
+
+FETCH BACKWARD 2 FROM c1;
+ a | b 
+---+---
+ 1 | 1
+ 2 | 2
+(2 rows)
+
+ROLLBACK;
+ROLLBACK
+-- one that no FETCH has asked for
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT noisy(a) FROM t ORDER BY 1;
+DECLARE CURSOR
+CLOSE c;
+CLOSE CURSOR
+DECLARE c CURSOR FOR SELECT noisy(a) FROM t ORDER BY 1;
+DECLARE CURSOR
+COMMIT;
+COMMIT
+-- WITH HOLD runs at COMMIT
+BEGIN;
+BEGIN
+DECLARE h CURSOR WITH HOLD FOR SELECT noisy(a) FROM t WHERE a < 3 ORDER BY 1;
+DECLARE CURSOR
+DELETE FROM t WHERE a = 1;
+DELETE 1
+COMMIT;
+NOTICE:  row 1
+NOTICE:  row 2
+COMMIT
+FETCH ALL FROM h;
+ noisy 
+-------
+     1
+     2
+(2 rows)
+
+CLOSE h;
+CLOSE CURSOR
+BEGIN;
+BEGIN
+DECLARE h CURSOR WITH HOLD FOR SELECT 1 / (a - 3) FROM t ORDER BY 1;
+DECLARE CURSOR
+INSERT INTO t VALUES (7, 7);
+INSERT 0 1
+COMMIT;
+ERROR:  division by zero
+SELECT count(*) FROM t;
+ count 
+-------
+     5
+(1 row)
+
+-- the lock and the permissions are those of the DECLARE
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY a;
+DECLARE CURSOR
+SELECT mode FROM pg_locks WHERE relation = 't'::regclass AND pid = pg_backend_pid();
+      mode       
+-----------------
+ AccessShareLock
+(1 row)
+
+COMMIT;
+COMMIT
+CREATE ROLE cursor_opened_by_fetch;
+CREATE ROLE
+BEGIN;
+BEGIN
+SAVEPOINT p;
+SAVEPOINT
+SET LOCAL ROLE cursor_opened_by_fetch;
+SET
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY a;
+ERROR:  permission denied for table t
+ROLLBACK TO p;
+ROLLBACK
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY a;
+DECLARE CURSOR
+SET LOCAL ROLE cursor_opened_by_fetch;
+SET
+FETCH 1 FROM c;
+ a | b 
+---+---
+ 2 | 2
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+DROP ROLE cursor_opened_by_fetch;
+DROP ROLE

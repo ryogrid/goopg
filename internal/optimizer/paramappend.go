@@ -579,6 +579,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 				if c.memberFirst {
 					eq.Left, eq.Right = eq.Right, eq.Left
 				}
+				eq.Left, eq.Right = coerceMixedOperands(eq.Left, eq.Right) // key is below the column's cast
 				conds = append(conds, eq)
 			}
 			f.Predicate = combineAnd(conds)
@@ -600,7 +601,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		Lateral:     true,
 		Left:        in.outer,
 		Right:       moveBelowParamLoop(kind, in.inner),
-		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),

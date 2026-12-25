@@ -16,6 +16,10 @@ type BuiltinAggCost struct {
 	// arguments with equal keys share one state, as find_compatible_trans
 	// (prepagg.c) arranges, and get_agg_clause_costs charges it once.
 	TransKey string
+	// TransType and TransSpace are aggtranstype and aggtransspace, for the size of
+	// a group in a hash table.
+	TransType  string
+	TransSpace int
 }
 
 // builtinAggCostsByName indexes builtinAggCosts by proname, each overload with

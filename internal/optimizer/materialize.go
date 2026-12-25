@@ -35,16 +35,12 @@ import (
 //	startup passes through unchanged — the Material adds no startup of its
 //	own (:2489).
 //
-// `input` is the wrapped path's cost; tuples/avgVarBytes/ncols are its row and
-// width figures. `cp.workMem` is the one deliberate divergence: it is the
-// hash-multiplier-adjusted budget the rest of this cost model spills against
-// (cost_funcs.go), so the Material arm shares the project's width model
-// instead of introducing a second one — the same reading pathRescanCost's
-// PathSort arm already takes.
-func costMaterial(cp costParams, input Cost, tuples, avgVarBytes float64, ncols int) Cost {
+// `input` is the wrapped path's cost; tuples and width are its row and width
+// figures.
+func costMaterial(cp costParams, input Cost, tuples float64, width int) Cost {
 	run := input.Total - input.Startup
 	run += 2 * cp.cpuOperatorCost * tuples
-	if nbytes := relationByteSize(tuples, avgVarBytes, ncols); nbytes > float64(cp.workMem) {
+	if nbytes := relationByteSize(tuples, width); nbytes > float64(cp.sortMem()) {
 		run += cp.seqPageCost * math.Ceil(nbytes/blockSizeBytes)
 	}
 	return Cost{Startup: input.Startup, Total: input.Startup + run}
@@ -56,9 +52,9 @@ func costMaterial(cp costParams, input Cost, tuples, avgVarBytes float64, ncols 
 // not implement qual filtering or projection" — plus `seq_page_cost` per page
 // of re-read when the buffer spilled. pathRescanCost dispatches here for both
 // PathMaterial and PathSort so the two cannot drift.
-func materialRescanCost(cp costParams, rows, avgVarBytes float64, ncols int) float64 {
+func materialRescanCost(cp costParams, rows float64, width int) float64 {
 	run := cp.cpuOperatorCost * rows
-	if nbytes := relationByteSize(rows, avgVarBytes, ncols); nbytes > float64(cp.workMem) {
+	if nbytes := relationByteSize(rows, width); nbytes > float64(cp.sortMem()) {
 		run += cp.seqPageCost * math.Ceil(nbytes/blockSizeBytes)
 	}
 	return run
@@ -84,7 +80,7 @@ func materialInnerPath(rel *RelOptInfo, sub *Path, cp costParams) *Path {
 		NCols:       sub.NCols,
 		AvgVarBytes: sub.AvgVarBytes,
 		OutputWidth: sub.OutputWidth,
-		Cost:      costMaterial(cp, sub.Cost, sub.Rows, pathAvgVarBytes(sub), pathNCols(sub)),
+		Cost:      costMaterial(cp, sub.Cost, sub.Rows, pathWidth(sub)),
 		// :1647-1648 — `parallel_safe = rel->consider_parallel &&
 		// subpath->parallel_safe`; `parallel_workers = subpath->parallel_workers`;
 		// `parallel_aware = false`. `Assert(matpath->parallel_safe)` at

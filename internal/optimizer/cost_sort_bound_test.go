@@ -91,7 +91,7 @@ func TestCostSortRun_BoundPricesBelowUnbounded(t *testing.T) {
 	const ncols = 8
 	// 0.5x budget: input fits, so the unbounded arm is pure quicksort and
 	// any difference is the bound alone.
-	rows := sortRowsFillingBudget(cp.workMem, ncols, 0.5)
+	rows := sortRowsFillingBudget(cp.sortMem(), ncols, 0.5)
 	const bound = 100.0
 	if rows <= 2*bound {
 		t.Fatalf("fixture rows=%v do not clear the 2*K crossover (K=%v)", rows, bound)
@@ -118,7 +118,7 @@ func TestCostSortRun_BoundPricesBelowUnbounded(t *testing.T) {
 func TestCostSortRun_BoundContinuityAtCrossover(t *testing.T) {
 	cp := defaultCostParams()
 	const ncols = 8
-	rows := sortRowsFillingBudget(cp.workMem, ncols, 0.5)
+	rows := sortRowsFillingBudget(cp.sortMem(), ncols, 0.5)
 	bound := rows / 2
 
 	bounded := costSortRun(cp, rows, ncols, 0, bound)
@@ -134,7 +134,7 @@ func TestCostSortRun_BoundContinuityAtCrossover(t *testing.T) {
 func TestCostSortRun_UselessBoundPricesAsUnbounded(t *testing.T) {
 	cp := defaultCostParams()
 	const ncols = 8
-	rows := sortRowsFillingBudget(cp.workMem, ncols, 0.5)
+	rows := sortRowsFillingBudget(cp.sortMem(), ncols, 0.5)
 	plain := costSortRun(cp, rows, ncols, 0, -1)
 	for _, bound := range []float64{0, -1, rows, rows * 4} {
 		if got := costSortRun(cp, rows, ncols, 0, bound); got != plain {
@@ -150,7 +150,7 @@ func TestCostSortRun_UselessBoundPricesAsUnbounded(t *testing.T) {
 func TestCostSortRun_BoundDiskArmFollowsOutputBytes(t *testing.T) {
 	cp := defaultCostParams()
 	const ncols = 16
-	big := sortRowsFillingBudget(cp.workMem, ncols, 4.0) // input spills 4x over
+	big := sortRowsFillingBudget(cp.sortMem(), ncols, 4.0) // input spills 4x over
 
 	// Tiny bound, fitting output: heap price, far below the unbounded disk price.
 	small := costSortRun(cp, big, ncols, 0, 100)
@@ -164,7 +164,7 @@ func TestCostSortRun_BoundDiskArmFollowsOutputBytes(t *testing.T) {
 	}
 
 	// Bound whose output itself spills 2x over: disk arm, above the heap term.
-	spilling := sortRowsFillingBudget(cp.workMem, ncols, 2.0)
+	spilling := sortRowsFillingBudget(cp.sortMem(), ncols, 2.0)
 	got := costSortRun(cp, big, ncols, 0, spilling)
 	heapTerm := 2 * cp.cpuOperatorCost * big * math.Log2(2.0*spilling)
 	if !(got.Startup > heapTerm) {

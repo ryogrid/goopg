@@ -32,9 +32,8 @@ func (s *Server) declareCursor(ectx *executor.Context, connTx *connTxState, dc *
 		return &executor.ExecError{Code: "42P03", Message: fmt.Sprintf("cursor \"%s\" already exists", dc.Name)}
 	}
 	connTx.cursorDeclare(dc.Name, sql, dc.Options)
-	// The plan is opened here and not at the first FETCH: the snapshot and the
-	// relation locks are those of the DECLARE (PortalStart), and so are the
-	// errors. M0118-0008.
+	// The snapshot, the relation locks and the errors of planning are those of the
+	// DECLARE (PortalStart). M0118-0008.
 	if cur, found := connTx.cursorLookup(dc.Name); found {
 		if err := s.openCursor(ectx, cur, dc.Query, connTx.SessCtx); err != nil {
 			connTx.cursorClose(dc.Name)

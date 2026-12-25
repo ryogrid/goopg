@@ -813,8 +813,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var mode concatMode
 		if x.Op == parser.OpConcat {
 			// The compiled twin sends the types this is about here (exprnode.go).
-			mode = concatModeOf(x.Left, x.Right)
-			left, right = concatOperands(ctx, x, mode, left, right)
+			op := ctx.concatOpOf(x)
+			mode = op.mode
+			left, right = op.operands(ctx, x, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -5002,14 +5003,15 @@ func roundFloatToInt(d Datum, pos int) (int64, error) {
 		return 0, &ExecError{Code: "22P02", Pos: pos,
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
-	// Check for NaN and out-of-range before converting to int64.
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	// Check for NaN and out-of-range before converting to int64: what the conversion gives
+	// for 2^63, which is what MaxInt64 is as a float64, depends on the processor.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	// Banker's rounding: round half to nearest even.
 	rounded := math.RoundToEven(f)
 	// Re-check after rounding (the rounded value could edge over MaxInt64).
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -5033,11 +5035,11 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
 	f := float64(float32(f32))
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	rounded := math.RoundToEven(f)
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -6686,6 +6688,13 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	if s, ok := datumAsString(d); ok {
 		if _, isRange := lookupRangeTypeForIO(targetType, ctx); isRange {
 			out, err := rangeIn(targetType, s, pos, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		if isMultirangeTypeName(ctx, targetType) {
+			out, err := multirangeIn(ctx, targetType, s, pos)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9759,6 +9768,16 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// is bounded by the sublink result caches and, later, the S2 handles.
 	operandNull := operand.IsNull()
 
+	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
+		if ctx.lastInText != x {
+			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
+				ctx.lastInText, ctx.lastInTextItems = x, c.text
+			}
+		}
+		if ctx.lastInText == x {
+			return ctx.lastInTextItems.probe(operand, x.Negated), nil
+		}
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -10174,6 +10193,8 @@ type inListConst struct {
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
+	// text answers for a short list on a column of a text type.
+	text *inListText
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10214,6 +10235,7 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 			owned[i] = v.MaterializeArena()
 		}
 		c.values, c.itemBP, c.itemLit = owned, itemBP, itemLit
+		c.text = c.textItems(x)
 		if ctx.inListConsts == nil {
 			ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 		}
@@ -11743,9 +11765,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return d, err
 		}
 	}
-	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
-		return evalRangeOperator(fn, typ, x, slot, ctx)
-	}
 	name := strings.ToLower(x.Name)
 	// Strip pg_catalog. prefix for matching — these are schema-qualified
 	// versions of the same built-in functions.
@@ -11853,7 +11872,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args = append(args, v)
 		}
-		return evalRangeConstructor(name, args, x.Pos(), ctx)
+		return evalRangeConstructor(name, args, 0, ctx)
 	case "bt_index_check":
 		// amcheck B-tree structural verification (slice S4 of 0110-0008).
 		return evalBtIndexCheck(x, slot, ctx, false)
@@ -12588,6 +12607,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "array_assign_subscript", "array_assign_slice":
 		return evalArrayAssign(x, slot, ctx)
+	case optimizer.HstoreFetchFunc:
+		return evalHstoreFetch(x, slot, ctx)
+	case optimizer.HstoreAssignFunc:
+		return evalHstoreAssign(x, slot, ctx)
 	case "field_store":
 		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":
@@ -12801,10 +12824,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			v := strings.TrimSpace(val.StringValue())
 			t := inputTypeName(typName.StringValue())
-			if strings.HasSuffix(t, "[]") {
-				message, _, _, err := inputError(ctx, val.StringValue(), t)
-				return NewBoolDatum(message == ""), err
-			}
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -12948,25 +12967,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// xmlValidate (xmltypes.go).
 				return NewBoolDatum(xmlValidate(v, xmlOptionFromCtx(ctx)) == nil), nil
 			default:
-				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
-				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
-					return NewBoolDatum(valid), nil
-				}
-				if fields, ok := compositeCastTarget(ctx, t); ok {
-					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
-					return NewBoolDatum(err == nil), nil
-				}
-				// Check if it's a registered enum type. M0097-0071.
-				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-					if et, isEnum := im.LookupEnum(t); isEnum {
-						for _, ev := range et.Values {
-							if ev.Label == v {
-								return NewBoolDatum(true), nil
-							}
-						}
-						return NewBoolDatum(false), nil
-					}
-				}
+				bad, err := inputError(ctx, val.StringValue(), typName.StringValue())
+				return NewBoolDatum(bad == nil), err
 			}
 		}
 		return NewBoolDatum(true), nil
@@ -14868,8 +14870,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToUpper(
@@ -14883,8 +14885,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToLower(
@@ -19126,37 +19128,6 @@ func nonCorrelatedCacheKey(x optimizer.Expr, plan optimizer.Node) string {
 	return fmt.Sprintf("\x00nc:%T:%p", x, plan)
 }
 
-// isValidBoolInput reports whether v is a valid PostgreSQL boolean literal.
-// Used by pg_input_is_valid('...', 'bool'). Mirrors evalTypedStringLit bool case.
-// pgInputIsValidTypedLen checks validity for varchar(N)/char(N)/character varying(N)
-// type strings as used in pg_input_is_valid. Returns (valid, handled). M0097-0003.
-func pgInputIsValidTypedLen(v, typStr string) (bool, bool) {
-	// Match "varchar(N)", "character varying(N)", "char(N)" etc.
-	var base string
-	var n int
-	for _, pfx := range []string{"character varying(", "varchar(", "character(", "char(", "bpchar("} {
-		if strings.HasPrefix(typStr, pfx) && strings.HasSuffix(typStr, ")") {
-			mid := typStr[len(pfx) : len(typStr)-1]
-			if parsed, err := strconv.Atoi(mid); err == nil && parsed > 0 {
-				base = pfx[:len(pfx)-1]
-				n = parsed
-				break
-			}
-		}
-	}
-	if n == 0 {
-		return false, false
-	}
-	// PostgreSQL's input functions check raw length (NO trailing space stripping).
-	if strings.Contains(base, "char") && !strings.Contains(base, "varying") {
-		// char(N): fixed-width; check stripped length
-		stripped := bcTrimRight(v)
-		return len(stripped) <= n, true
-	}
-	// varchar(N): raw length check (varcharin does not strip trailing spaces).
-	return len(v) <= n, true
-}
-
 // parseIdentString parses a qualified SQL identifier string (like "schema.table")
 // into its components. Returns (components, errMsg, detail). If errMsg != "", an error occurred.
 // Matches PostgreSQL's parse_ident() behavior. M0097-0003.
@@ -21204,7 +21175,7 @@ func formatTypeOID(typeOID, typmod int64) string {
 		if typmod >= 4 {
 			m := typmod - 4
 			precision := (m >> 16) & 0xffff
-			scale := m & 0xffff
+			scale := m&0x7ff ^ 1024 - 1024 // 11 bits with sign
 			return fmt.Sprintf("numeric(%d,%d)", precision, scale)
 		}
 		return "numeric"
@@ -21649,8 +21620,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
 	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
-	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
-	null = x.NotNullElem >= 0
+	// Var is (varnullingrels). A real row whose fields are NULL and a row constructor keep "(,)".
+	null = x.NotNullElem >= 0 && !x.Constructor
 	for i, elem := range x.Elems {
 		if fields[i], err = evalExprSlot(elem, slot, ctx); err != nil {
 			return nil, false, err
@@ -22301,22 +22272,25 @@ func topLevelXID(ctx *Context) storage.TransactionID {
 // of the enclosing scope's entries, so a CTE that scope already
 // materialised is still shared; what the execution adds is dropped when it
 // ends, as the LATERAL join does per outer tuple (join_lateral_stream.go).
-// A CTE whose body reads no outer value lives in ctx.CTEStableCache and is
+// A CTE whose body reads no outer value lives in ctx.startedCTEs and is
 // untouched. Uncorrelated sublinks get no window.
 func enterSublinkCTEWindow(ctx *Context, correlated bool) func() {
 	if !correlated || ctx == nil {
 		return func() {}
 	}
 	saved := ctx.CTERowCache
-	var window map[string][]Row
+	var window cteCache
 	if len(saved) > 0 {
-		window = make(map[string][]Row, len(saved))
+		window = make(cteCache, len(saved))
 		for k, v := range saved {
 			window[k] = v
 		}
 	}
 	ctx.CTERowCache = window
-	return func() { ctx.CTERowCache = saved }
+	return func() {
+		ctx.CTERowCache.close(saved)
+		ctx.CTERowCache = saved
+	}
 }
 
 // evalConcat evaluates `||` (M0146-0074 split it out of evalBinary). mode is

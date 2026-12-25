@@ -143,7 +143,7 @@ func TestHashJoinInnerUniqueFinalCostUsesRoundToEvenWhenGeometryDeclines(t *test
 	cp := defaultCostParams()
 	base := hashJoinInputs{
 		outerRows: 5, innerRows: 10, numHashClauses: 1,
-		innerBucketSize: 0.1,
+		innerBuckets: fixedBucket(0.1),
 	}
 	unique := base
 	unique.final = hashJoinFinalCostInput{innerUnique: true, outerMatchFrac: 0.5}
@@ -181,7 +181,7 @@ func TestHashJoinInnerUniqueWithoutBucketStatsAddsUnmatchedVirtualBucketCost(t *
 func TestHashJoinInnerUniqueUsesSharedTotalCoordinateFractionForPartialOuter(t *testing.T) {
 	cp := defaultCostParams()
 	final := hashJoinFinalCostInput{innerUnique: true, outerMatchFrac: 0.5}
-	serial := hashJoinInputs{outerRows: 10, innerRows: 10, numHashClauses: 1, innerBucketSize: 0.1, innerWidth: 48, final: final}
+	serial := hashJoinInputs{outerRows: 10, innerRows: 10, numHashClauses: 1, innerBuckets: fixedBucket(0.1), innerWidth: 48, final: final}
 	partial := serial
 	partial.outerRows = 3
 
@@ -203,7 +203,7 @@ func TestHashJoinFinalCostInputNonInnerJoinTypes(t *testing.T) {
 	s, joinrel, outer, inner, keys := r90UniqueFixture(t)
 	base := hashJoinInputs{
 		outerRows: 100, innerRows: 40, numHashClauses: len(keys),
-		innerBucketSize: 0.1, innerWidth: 48,
+		innerBuckets: fixedBucket(0.1), innerWidth: 48,
 	}
 	want := hashJoinCost(s.cp, base)
 	// M0146-0183: an outer join asks innerrel_is_unique too
@@ -241,7 +241,7 @@ func TestHashJoinFinalCostInputNonInnerJoinTypes(t *testing.T) {
 		candidate.final = hashJoinFinalCostInput{earlyExit: true, anti: jt == parser.JoinAnti,
 			outerMatchFrac: 0.4, matchCount: 3}
 		withoutWalk := candidate
-		withoutWalk.innerBucketSize = 0
+		withoutWalk.innerBuckets = nil
 		walk := hashJoinCost(cp, candidate).Total - hashJoinCost(cp, withoutWalk).Total
 		// 40 matched rows walk clamp(40 * 0.1 * 2/(3+1)) = 2 bucket tuples.
 		if want := cp.cpuOperatorCost * float64(len(keys)) * 40 * 2 * 0.5; math.Abs(walk-want) > 1e-9 {
@@ -264,7 +264,7 @@ func TestHashJoinUniqueVirtualGeometryLeavesExecutorSpillCostUnchanged(t *testin
 	cp.workMem = 64 << 10
 	base := hashJoinInputs{
 		outerRows: 100, innerRows: 100000, numHashClauses: 1,
-		innerBucketSize: 0.01, innerCols: 4, innerAvgVarBytes: 32,
+		innerBuckets: fixedBucket(0.01), innerCols: 4, innerAvgVarBytes: 32,
 		final: hashJoinFinalCostInput{innerUnique: true, outerMatchFrac: 1},
 	}
 	// The valid PG geometries are deliberately different, but every outer row
@@ -328,11 +328,11 @@ func TestHashJoinInnerUniquePathInputReachesSerialAndPartialCosts(t *testing.T) 
 	}
 
 	final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, parser.JoinInner, keys, keys)
-	bucket := s.estimateHashBucketSize(keys, inner.Relids)
+	bucket := s.hashKeyBucketsOf(keys, inner.Relids)
 	wantSerial := hashJoinCost(s.cp, hashJoinInputs{
 		outer: serial.Children[0].Cost, inner: serial.Children[1].Cost,
 		outerRows: serial.Children[0].Rows, innerRows: serial.Children[1].Rows,
-		outputRows: joinrel.Rows, numHashClauses: len(keys), innerBucketSize: bucket, final: final,
+		outputRows: joinrel.Rows, numHashClauses: len(keys), innerBuckets: bucket, final: final,
 		// M0146-0012a slice C: the residual is qp_qual_cost.per_tuple,
 		// charged on hashjointuples inside hashJoinCost.
 		qualPerTuple: s.cp.cpuOperatorCost,
@@ -348,7 +348,7 @@ func TestHashJoinInnerUniquePathInputReachesSerialAndPartialCosts(t *testing.T) 
 	wantPartial := hashJoinCost(s.cp, hashJoinInputs{
 		outer: partial.Children[0].Cost, inner: partial.Children[1].Cost,
 		outerRows: partial.Children[0].Rows, innerRows: partial.Children[1].Rows,
-		outputRows: wantPartialRows, numHashClauses: len(keys), innerBucketSize: bucket, final: final,
+		outputRows: wantPartialRows, numHashClauses: len(keys), innerBuckets: bucket, final: final,
 		qualPerTuple: s.cp.cpuOperatorCost,
 		innerWidth:   pathWidth(partial.Children[1]),
 		outerCols:    pathNCols(partial.Children[0]), innerCols: pathNCols(partial.Children[1]),
@@ -371,7 +371,7 @@ func TestHashJoinInnerUniqueReproducesPGQ31WebSalesDateDim(t *testing.T) {
 	in := hashJoinInputs{
 		outer: Cost{Startup: 0, Total: 6543.56}, inner: Cost{Startup: 0, Total: 2154.49},
 		outerRows: 179956, innerRows: 73049, outputRows: 179914, numHashClauses: 1,
-		innerBucketSize: 1.0 / 73049, innerWidth: 12,
+		innerBuckets: fixedBucket(1.0 / 73049), innerWidth: 12,
 		final: hashJoinFinalCostInput{innerUnique: true, outerMatchFrac: 1.0 / 73049, matchCount: 73049},
 	}
 	got := hashJoinCost(cp, in)

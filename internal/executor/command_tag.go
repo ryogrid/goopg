@@ -62,10 +62,7 @@ func DDLCommandTag(stmt parser.Stmt) string {
 	case *parser.CreateCollationStmt:
 		return "CREATE COLLATION"
 	case *parser.AlterOpClassStmt:
-		if stmt.(*parser.AlterOpClassStmt).Kind == "operator class" {
-			return "ALTER OPERATOR CLASS"
-		}
-		return "ALTER OPERATOR FAMILY"
+		return "ALTER " + strings.ToUpper(stmt.(*parser.AlterOpClassStmt).Kind)
 	case *parser.AlterCollationStmt:
 		return "ALTER COLLATION"
 	case *parser.AlterConversionStmt:

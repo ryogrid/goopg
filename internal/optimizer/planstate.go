@@ -36,6 +36,10 @@ type planState struct {
 	// ctes is the WITH list in scope (formerly the package-level planCTEs):
 	// nil when no WITH clause is in scope.
 	ctes map[string]*plannedCTE
+	// declarations are the numbers that declaration has given in the text being
+	// planned, lastDeclaration is the last one in the statement.
+	declarations    map[*parser.CommonTableExpr]int
+	lastDeclaration int
 	// parent is the outer resolveContext the next nested sub-SELECT's
 	// top-level context is seeded with (formerly planParent).
 	parent *resolveContext
@@ -88,6 +92,8 @@ type planState struct {
 	virtualMembers bool
 	fdwErr        error
 	fdwMemo       map[any]any
+	// draft is FdwEnv.Draft.
+	draft *bool
 	// change is the UPDATE or DELETE of a foreign table whose subplan is being
 	// planned.
 	change *foreignChange

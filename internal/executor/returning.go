@@ -102,7 +102,7 @@ type contextState struct {
 	cid         storage.CommandId
 	outerRows   []Row
 	outerTIDs   []outerTID
-	cteRows     map[string][]Row
+	cteRows     cteCache
 	workTables  map[*optimizer.WorkTable]*workTable
 	multiAssign map[uintptr][]Datum
 	direct      map[*optimizer.ForeignScan]*foreignChangeOp

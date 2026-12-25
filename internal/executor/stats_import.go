@@ -485,16 +485,17 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		doRangeLength, doBoundsHist, result = false, false, false
 	}
 
-	if inherited {
-		// goopg keeps no inheritance statistics (ledger, M0146-0215).
-		return NewBoolDatum(result), nil
-	}
-
 	// Start from the column's existing statistics (the existing pg_statistic
 	// tuple upstream) and replace only what was given.
 	var cs catalog.ColumnStats
-	if tbl.Stats != nil && colIdx < len(tbl.Stats.Columns) {
-		cs = tbl.Stats.Columns[colIdx]
+	if tbl.Stats != nil {
+		old := tbl.Stats.Columns
+		if inherited {
+			old = tbl.Stats.InhColumns
+		}
+		if colIdx < len(old) {
+			cs = old[colIdx]
+		}
 	}
 	if a.has(attNullFrac) {
 		cs.NullFrac = statsFloat4(a.vals[attNullFrac])
@@ -531,17 +532,22 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 	// Element and range statistic kinds pass their checks above but are
 	// not kept: ColumnStats has no slot for them (ledger, M0146-0215).
 
-	stats := &catalog.TableStats{Analyzed: true, Columns: make([]catalog.ColumnStats, len(tbl.Columns))}
+	stats := &catalog.TableStats{}
 	if tbl.Stats != nil {
 		cp := *tbl.Stats
 		stats = &cp
-		stats.Columns = make([]catalog.ColumnStats, len(tbl.Columns))
-		copy(stats.Columns, tbl.Stats.Columns)
-		// The presence of a pg_statistic row is what the reload reads as
-		// "analyzed".
-		stats.Analyzed = true
 	}
-	stats.Columns[colIdx] = cs
+	// The presence of a pg_statistic row is what the reload reads as
+	// "analyzed".
+	stats.Analyzed = true
+	of := &stats.Columns
+	if inherited {
+		of = &stats.InhColumns
+	}
+	cols := make([]catalog.ColumnStats, len(tbl.Columns))
+	copy(cols, *of)
+	cols[colIdx] = cs
+	*of = cols
 	if idx != nil {
 		if col.StatTarget == nil { // an expression; the planner reads no others
 			keys := *tbl
@@ -553,7 +559,7 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		return NewBoolDatum(result), nil
 	}
 	ctx.Catalog.SetTableStats(tbl, stats)
-	if werr := persistColumnStats(ctx, tbl, col, cs); werr != nil {
+	if werr := persistColumnStats(ctx, tbl, col, cs, inherited); werr != nil {
 		// Non-fatal, as for ANALYZE: the statistics are installed in memory.
 		_ = werr
 	}
@@ -606,7 +612,11 @@ func evalPgRestoreRelationStats(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 		pages, rows, analyzed = tbl.Stats.Pages, tbl.Stats.RowCount, tbl.Stats.Analyzed
 	}
 	if a.has(relPages) {
+		// BlockNumber, but for a partitioned table, which has -1: no pages of its own.
 		pages = int(uint32(a.vals[relPages].Int))
+		if int32(a.vals[relPages].Int) == -1 {
+			pages = 0
+		}
 	}
 	if updTuples {
 		if tuples < 0 {

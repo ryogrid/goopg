@@ -95,8 +95,9 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 	}
 
 	phys := desc.Physical()[:len(vals)]
-	values := make([][]byte, len(vals))
-	isnull := make([]bool, len(vals))
+	var valueBuf [4][]byte
+	var nullBuf [4]bool
+	values, isnull := append(valueBuf[:0], make([][]byte, len(vals))...), append(nullBuf[:0], make([]bool, len(vals))...)
 	for i, d := range vals {
 		if d.IsNull() {
 			isnull[i] = true

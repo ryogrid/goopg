@@ -1042,11 +1042,11 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// storage, alignment matching the base element (a domain inherits the
 		// base's layout, and an array's alignment equals its element's). DU-002
 		// slice 251.
-		base := userTypeAttrsForOID(domainBaseOID)
+		_, base, _ := domainStorage(colDomain)
 		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: base.TypAlign, TypStorage: 'x', TypCollation: domainCollation(colDomain, base)}
 	case domainBaseOID != 0:
 		// A domain inherits its base type's physical layout. DU-002 slice 90.
-		attrs = userTypeAttrsForOID(domainBaseOID)
+		_, attrs, _ = domainStorage(colDomain)
 		// A column of a domain takes the domain's typcollation, which a
 		// COLLATE clause may set (DefineDomain domaincoll; heap.c copies
 		// typcollation into attcollation). M0110-0001e1.

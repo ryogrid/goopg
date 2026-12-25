@@ -58,6 +58,7 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	for _, r := range im.ListRangeTypes() {
 		if catalog.NamespaceDBOid(r.DBOid) == db {
 			add(typ(r.OID), typ(r.SubtypeOID), 'n')
+			add(typ(r.OID), proc(r.SubtypeDiffOID), 'n')
 			add(typ(r.ArrayOID), typ(r.OID), 'i')
 			add(typ(r.MultirangeOID), typ(r.OID), 'i')
 			add(typ(r.MultirangeArrayOID), typ(r.MultirangeOID), 'i')
@@ -100,6 +101,9 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	if rs := im.Routines(); rs != nil {
 		for _, r := range rs.ListInDB(db) {
 			add(proc(r.OID), named(r.ReturnTypeOID, r.ReturnType.Name), 'n')
+			if isRangeConstructor(r) {
+				add(proc(r.OID), typ(r.ReturnTypeOID), 'i')
+			}
 			for i, a := range r.ArgTypes {
 				var oid uint32
 				if i < len(r.ArgTypeOIDs) {

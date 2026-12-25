@@ -1,0 +1,525 @@
+-- Where set-returning functions are not allowed, also if only the types of the arguments tell that one is meant.
+create table a (id int primary key, v int); insert into a values (1, 1), (2, 5);
+CREATE TABLE
+INSERT 0 2
+create function os(int) returns setof int language sql as 'select $1 union all select 1';
+CREATE FUNCTION
+create function ob(int) returns setof bool language sql as 'select true';
+CREATE FUNCTION
+create function ov(int) returns int language sql as 'select $1'; create function ov(text) returns setof int language sql as 'select 1 union all select 2';
+CREATE FUNCTION
+CREATE FUNCTION
+select os(1) between 1 and 2;
+ERROR:  argument of AND must not return a set
+LINE 1: select os(1) between 1 and 2;
+               ^
+select os(1) not between 1 and 2;
+ERROR:  argument of OR must not return a set
+LINE 1: select os(1) not between 1 and 2;
+               ^
+select 1 between os(1) and 2;
+ERROR:  argument of AND must not return a set
+LINE 1: select 1 between os(1) and 2;
+               ^
+select os(2) = 1 or true;
+ERROR:  argument of OR must not return a set
+LINE 1: select os(2) = 1 or true;
+               ^
+select ob(2) and true;
+ERROR:  argument of AND must not return a set
+LINE 1: select ob(2) and true;
+               ^
+select not ob(1);
+ERROR:  argument of NOT must not return a set
+LINE 1: select not ob(1);
+                   ^
+select ob(1) is true;
+ERROR:  argument of IS TRUE must not return a set
+LINE 1: select ob(1) is true;
+               ^
+select ob(1) is not true; select ob(1) is false; select ob(1) is not false;
+ERROR:  argument of IS NOT TRUE must not return a set
+LINE 1: select ob(1) is not true;
+               ^
+ERROR:  argument of IS FALSE must not return a set
+LINE 1: select ob(1) is false;
+               ^
+ERROR:  argument of IS NOT FALSE must not return a set
+LINE 1: select ob(1) is not false;
+               ^
+select ob(1) is unknown; select (os(1) = 1) is not unknown;
+ERROR:  argument of IS UNKNOWN must not return a set
+LINE 1: select ob(1) is unknown;
+               ^
+ERROR:  argument of IS NOT UNKNOWN must not return a set
+LINE 1: select (os(1) = 1) is not unknown;
+                ^
+select id in (os(id), 3) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select id in (os(id), 3) from a;
+               ^
+select os(id) in (1, 2) from a;
+ ?column? 
+----------
+ t
+ t
+ t
+ t
+(4 rows)
+
+select os(id) in (1) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select os(id) in (1) from a;
+               ^
+select os(id) in (1, v) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select os(id) in (1, v) from a;
+               ^
+select id in (v, os(2)) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select id in (v, os(2)) from a;
+               ^
+select id in (1, 2, os(2)) from a;
+ ?column? 
+----------
+ t
+ t
+ t
+ t
+(4 rows)
+
+select id not in (v, os(2)) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select id not in (v, os(2)) from a;
+               ^
+select 1 in (os(id), 1, 2) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select 1 in (os(id), 1, 2) from a;
+               ^
+select 1 + os(id) in (1, v) from a;
+ERROR:  argument of IN must not return a set
+LINE 1: select 1 + os(id) in (1, v) from a;
+               ^
+select case os(1) when 1 then 2 end;
+ERROR:  set-returning functions are not allowed in CASE
+LINE 1: select case os(1) when 1 then 2 end;
+                    ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select case ov(1) when 1 then 2 end;
+ case 
+------
+    2
+(1 row)
+
+select case when ob(1) then 2 end;
+ERROR:  argument of CASE/WHEN must not return a set
+LINE 1: select case when ob(1) then 2 end;
+                         ^
+select case when true then 1 else os(1) end;
+ERROR:  set-returning functions are not allowed in CASE
+LINE 1: select case when true then 1 else os(1) end;
+                                          ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select coalesce(ov(1), os(2));
+ERROR:  set-returning functions are not allowed in COALESCE
+LINE 1: select coalesce(ov(1), os(2));
+                               ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select coalesce(ov(1), 5);
+ coalesce 
+----------
+        1
+(1 row)
+
+select coalesce(ov('1'), 5);
+ERROR:  set-returning functions are not allowed in COALESCE
+LINE 1: select coalesce(ov('1'), 5);
+                        ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select greatest(ov('1'), 5);
+ greatest 
+----------
+        5
+        5
+(2 rows)
+
+select * from generate_series(1, os(3));
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from generate_series(1, os(3));
+                                         ^
+select * from generate_series(1, generate_series(1, 3));
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from generate_series(1, generate_series(1, 3));
+                                         ^
+select * from int4mul(generate_series(1,2), 10);
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from int4mul(generate_series(1,2), 10);
+                              ^
+select * from rows from (os(1), os(os(2)));
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from rows from (os(1), os(os(2)));
+                                           ^
+select * from ov(ov('x'::text));
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from ov(ov('x'::text));
+                         ^
+select * from a, lateral generate_series(1, os(a.id)) g;
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from a, lateral generate_series(1, os(a.id)) g;
+                                                    ^
+values (os(1)); values (1), (os(1)); values (1, generate_series(1, 2));
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: values (os(1));
+                ^
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: values (1), (os(1));
+                     ^
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: values (1, generate_series(1, 2));
+                   ^
+select * from (values (os(1))) q;
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: select * from (values (os(1))) q;
+                               ^
+insert into a values (os(30), 1); insert into a values (os(40), 1), (41, 2); insert into a values (41, ov(1)), (42, ov('x'));
+ERROR:  duplicate key value violates unique constraint "a_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: insert into a values (os(40), 1), (41, 2);
+                              ^
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: insert into a values (41, ov(1)), (42, ov('x'));
+                                               ^
+insert into a (id, v) values (50 + os(1), default);
+ERROR:  duplicate key value violates unique constraint "a_pkey"
+DETAIL:  Key (id)=(51) already exists.
+merge into a using (select 60 as k) q on a.id = q.k when not matched then insert values (os(60), 1);
+ERROR:  set-valued function called in context that cannot accept a set
+LINE 1: ...n a.id = q.k when not matched then insert values (os(60), 1)...
+                                                             ^
+merge into a using (select 60 as k) q on a.id = q.k when matched and ov('x') = 1 then delete;
+ERROR:  set-returning functions are not allowed in MERGE WHEN conditions
+LINE 1: ...(select 60 as k) q on a.id = q.k when matched and ov('x') = ...
+                                                             ^
+merge into a using (select 60 as k) q on a.id = q.k when matched then update set v = os(1);
+ERROR:  set-returning functions are not allowed in UPDATE
+LINE 1: ...s k) q on a.id = q.k when matched then update set v = os(1);
+                                                                 ^
+merge into a using (select 60 as k) q on a.id = os(q.k) when matched then delete;
+ERROR:  set-returning functions are not allowed in JOIN conditions
+LINE 1: merge into a using (select 60 as k) q on a.id = os(q.k) when...
+                                                        ^
+with d as (delete from a where os(1) = 1 returning 1) select * from d;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: with d as (delete from a where os(1) = 1 returning 1) select...
+                                       ^
+with d as (update a set v = ov('x') returning 1) select * from d;
+ERROR:  set-returning functions are not allowed in UPDATE
+LINE 1: with d as (update a set v = ov('x') returning 1) select * fr...
+                                    ^
+with d as (delete from a where id = 99 returning ov('x'::text)) select * from d;
+ERROR:  set-returning functions are not allowed in RETURNING
+LINE 1: with d as (delete from a where id = 99 returning ov('x'::tex...
+                                                         ^
+with q as (select 1 k), d as (delete from a where id in (select k + 98 from q where ov(k) = 1) returning id) select * from d;
+ id 
+----
+(0 rows)
+
+select id, (select ov(a.id)) from a where ov(a.id) = 1 order by 1;
+ id | ov 
+----+----
+  1 |  1
+(1 row)
+
+select id from a where exists (select 1 from a b where ov(a.id::text) = b.id);
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: ...t id from a where exists (select 1 from a b where ov(a.id::t...
+                                                             ^
+select id from a where exists (select 1 from a b where ov(a.v) = b.id) order by 1;
+ id 
+----
+  1
+(1 row)
+
+select id from a order by ov(id), ov('x'::text), 1 limit 3;
+ id 
+----
+  1
+  1
+  2
+(3 rows)
+
+select sum(ov(v)) filter (where ov(id) = 1) from a; select max(ov(v)) over (partition by ov(id)) from a order by 1;
+ sum 
+-----
+   1
+(1 row)
+
+ max 
+-----
+   1
+   5
+(2 rows)
+
+select sum(ov('x')) over () from a; select sum(id) over (order by id rows os(1) preceding) from a;
+ERROR:  window function calls cannot contain set-returning function calls
+LINE 1: select sum(ov('x')) over () from a;
+                   ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+ERROR:  set-returning functions are not allowed in window definitions
+LINE 1: select sum(id) over (order by id rows os(1) preceding) from ...
+                                              ^
+select id from a for update; select ov('x') from a for update; select ov(id) from a order by 1 for update;
+ id 
+----
+  1
+  2
+(2 rows)
+
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+ ov 
+----
+  1
+  2
+(2 rows)
+
+create view v1 as select ov(id) from a where ov(id) = 1; select * from v1; create view v2 as select ov(id::text) from a where ov('x') = 1;
+CREATE VIEW
+ ov 
+----
+  1
+(1 row)
+
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: ...reate view v2 as select ov(id::text) from a where ov('x') = ...
+                                                             ^
+prepare q(int, text) as select id from a where ov($1) = 1; prepare q2(int, text) as select id from a where ov($2) = 1;
+PREPARE
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: prepare q2(int, text) as select id from a where ov($2) = 1;
+                                                        ^
+prepare q3 as select id from a where ov($1) = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: prepare q3 as select id from a where ov($1) = 1;
+                                             ^
+do $$ declare x int := 1; r record; begin select id into r from a where ov(x) = 1 limit 1; raise notice '%', r.id; select id into r from a where ov('x'::text) = 1; end $$;
+NOTICE:  1
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id        from a where ov('x'::text) = 1
+                                      ^
+QUERY:  select id        from a where ov('x'::text) = 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+create function f1() returns int language sql as 'select id from a where ov(id) = 1'; create function f2(x int) returns int language sql as 'select id from a where ov(x) = id'; select f1(), f2(2);
+CREATE FUNCTION
+CREATE FUNCTION
+ f1 | f2 
+----+----
+  1 |  2
+(1 row)
+
+create table c1 (x int check (ov(x) = 1), y int default ov(3)); create table c2 (x int default ov('x'::text)); create index on a (ov('x'::text)); create index on a (id) where ov('x'::text) = 1;
+CREATE TABLE
+ERROR:  set-returning functions are not allowed in DEFAULT expressions
+LINE 1: create table c2 (x int default ov('x'::text));
+                                       ^
+ERROR:  set-returning functions are not allowed in index expressions
+LINE 1: create index on a (ov('x'::text));
+                           ^
+ERROR:  set-returning functions are not allowed in index predicates
+LINE 1: create index on a (id) where ov('x'::text) = 1;
+                                     ^
+alter table a alter v type int using ov('x'::text);
+ERROR:  set-returning functions are not allowed in transform expressions
+LINE 1: alter table a alter v type int using ov('x'::text);
+                                             ^
+select id from a where ov(id) = 1;
+ id 
+----
+  1
+(1 row)
+
+select id from a where ov('x') = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where ov('x') = 1;
+                               ^
+select id from a where ov('x'::text) = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where ov('x'::text) = 1;
+                               ^
+select id from a where os(id) = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where os(id) = 1;
+                               ^
+select id from a where id in (1, os(id));
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where id in (1, os(id));
+                                         ^
+select count(*) from a having ov('x'::text) = 1;
+ERROR:  set-returning functions are not allowed in HAVING
+LINE 1: select count(*) from a having ov('x'::text) = 1;
+                                      ^
+select count(*) from a having ov(1) = 1;
+ count 
+-------
+     2
+(1 row)
+
+select a.id from a join a b on ov('x'::text) = b.id;
+ERROR:  set-returning functions are not allowed in JOIN conditions
+LINE 1: select a.id from a join a b on ov('x'::text) = b.id;
+                                       ^
+select id from a limit ov('x'::text);
+ERROR:  set-returning functions are not allowed in LIMIT
+LINE 1: select id from a limit ov('x'::text);
+                               ^
+select id from a group by id, ov('x'::text);
+ id 
+----
+  1
+  1
+  2
+  2
+(4 rows)
+
+select id, ov('x'::text) from a order by 1, 2;
+ id | ov 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+(4 rows)
+
+select id from a order by ov('x'::text), id;
+ id 
+----
+  1
+  2
+  1
+  2
+(4 rows)
+
+select case when id = 1 then ov('x'::text) end from a;
+ERROR:  set-returning functions are not allowed in CASE
+LINE 1: select case when id = 1 then ov('x'::text) end from a;
+                                     ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select case when id = 1 then ov(id) end from a order by 1;
+ case 
+------
+    1
+     
+(2 rows)
+
+select coalesce(ov('x'::text), 1) from a;
+ERROR:  set-returning functions are not allowed in COALESCE
+LINE 1: select coalesce(ov('x'::text), 1) from a;
+                        ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select sum(ov('x'::text)) from a;
+ERROR:  aggregate function calls cannot contain set-returning function calls
+LINE 1: select sum(ov('x'::text)) from a;
+                   ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+select count(*) filter (where ov('x'::text) = 1) from a;
+ERROR:  set-returning functions are not allowed in FILTER
+LINE 1: select count(*) filter (where ov('x'::text) = 1) from a;
+                                      ^
+select sum(ov(id)) from a;
+ sum 
+-----
+   3
+(1 row)
+
+update a set v = ov('x'::text); update a set v = ov(v); update a set v = 1 where ov('x'::text) = 1;
+ERROR:  set-returning functions are not allowed in UPDATE
+LINE 1: update a set v = ov('x'::text);
+                         ^
+UPDATE 2
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: update a set v = 1 where ov('x'::text) = 1;
+                                 ^
+delete from a where ov('x'::text) = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: delete from a where ov('x'::text) = 1;
+                            ^
+insert into a values (ov('x'::text) + 5, 1) returning id;
+ id 
+----
+  6
+  7
+(2 rows)
+
+INSERT 0 2
+insert into a values (9, ov('x'::text)), (10, 2);
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: insert into a values (9, ov('x'::text)), (10, 2);
+                                 ^
+values (ov('x'::text)), (1);
+ERROR:  set-returning functions are not allowed in VALUES
+LINE 1: values (ov('x'::text)), (1);
+                ^
+insert into a values (20, 1) returning ov('x'::text);
+ERROR:  set-returning functions are not allowed in RETURNING
+LINE 1: insert into a values (20, 1) returning ov('x'::text);
+                                               ^
+select lag(ov('x'::text)) over () from a; select row_number() over (order by ov('x'::text)) from a;
+ERROR:  window function calls cannot contain set-returning function calls
+LINE 1: select lag(ov('x'::text)) over () from a;
+                   ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+ row_number 
+------------
+          1
+          2
+          3
+          4
+          5
+          6
+          7
+          8
+(8 rows)
+
+select * from generate_series(1, ov('x'::text)); select * from ov('x'::text) x; select * from ov(3) x;
+ERROR:  set-returning functions must appear at top level of FROM
+LINE 1: select * from generate_series(1, ov('x'::text));
+                                         ^
+ x 
+---
+ 1
+ 2
+(2 rows)
+
+ x 
+---
+ 3
+(1 row)
+
+select id from a where exists (select ov('x'::text)); select id from a where id in (select ov('x'::text)) order by 1; select id from a where (select ov(2)) = id;
+ id 
+----
+  1
+  2
+  6
+  7
+(4 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  2
+(1 row)
+
+select id from a where generate_series(1, 2) = 1; select id from a where ov(generate_series(1, 2)) = 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where generate_series(1, 2) = 1;
+                               ^
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select id from a where ov(generate_series(1, 2)) = 1;
+                                  ^

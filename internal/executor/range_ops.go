@@ -1,14 +1,9 @@
 package executor
 
-import (
-	"fmt"
+import "fmt"
 
-	"github.com/goopg/goopg/internal/optimizer"
-)
-
-// Range operators: the function bodies of rangetypes.c over goopg's text
-// carrier of a range value. The planner resolves each operator by type
-// (optimizer.rangeOpCall) and names the pg_proc function.
+// The internal functions of rangetypes.c over goopg's text carrier of a range
+// value. rangeProcs has the functions of pg_proc.
 
 // rangeValue is a deserialized range (range_deserialize).
 type rangeValue struct {
@@ -41,26 +36,6 @@ func rangeDeserialize(typeName string, text string, pos int, ctx *Context) (rang
 		}
 	}
 	return v, nil
-}
-
-// rangeBoundValue is range_lower or range_upper: NULL for an empty range and an
-// infinite bound.
-func rangeBoundValue(lower bool, rangeType string, v Datum, pos int, ctx *Context) (Datum, error) {
-	if v.IsNull() {
-		return NullDatum, nil
-	}
-	r, err := rangeDeserialize(rangeType, v.StringValue(), pos, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	b := r.upper
-	if lower {
-		b = r.lower
-	}
-	if r.empty || b.infinite {
-		return NullDatum, nil
-	}
-	return b.val, nil
 }
 
 // rangeCmpBounds is range_cmp_bounds: bounds ordered by value, with an
@@ -232,124 +207,6 @@ func rangeCmp(r1, r2 rangeValue, pos int) (int, error) {
 		return c, err
 	}
 	return rangeCmpBounds(r1.upper, r2.upper, pos)
-}
-
-func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if name == "range_lower" || name == "range_upper" {
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return Datum{}, err
-		}
-		return rangeBoundValue(name == "range_lower", rangeType, v, x.Pos(), ctx)
-	}
-	if len(x.Args) != 2 {
-		return NullDatum, nil
-	}
-	pos := x.Pos()
-	a, err := evalExprSlot(x.Args[0], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	b, err := evalExprSlot(x.Args[1], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	if a.IsNull() || b.IsNull() {
-		return NullDatum, nil
-	}
-	deser := func(_ optimizer.Expr, d Datum) (rangeValue, error) {
-		return rangeDeserialize(rangeType, d.StringValue(), pos, ctx)
-	}
-	elemOf := func(r rangeValue, d Datum) (Datum, error) {
-		return rangeElement(r.info, d, pos, ctx)
-	}
-	boolean := func(ok bool, err error) (Datum, error) {
-		if err != nil {
-			return Datum{}, err
-		}
-		return NewBoolDatum(ok), nil
-	}
-	switch name {
-	case "range_contains_elem":
-		r, err := deser(x.Args[0], a)
-		if err != nil {
-			return Datum{}, err
-		}
-		e, err := elemOf(r, b)
-		if err != nil {
-			return Datum{}, err
-		}
-		return boolean(rangeContainsElem(r, e, pos))
-	case "elem_contained_by_range":
-		r, err := deser(x.Args[1], b)
-		if err != nil {
-			return Datum{}, err
-		}
-		e, err := elemOf(r, a)
-		if err != nil {
-			return Datum{}, err
-		}
-		return boolean(rangeContainsElem(r, e, pos))
-	}
-	r1, err := deser(x.Args[0], a)
-	if err != nil {
-		return Datum{}, err
-	}
-	r2, err := deser(x.Args[1], b)
-	if err != nil {
-		return Datum{}, err
-	}
-	cmp := func(f func(int) bool) (Datum, error) {
-		c, err := rangeCmp(r1, r2, pos)
-		return boolean(f(c), err)
-	}
-	bound := func(b1, b2 rangeBound, f func(int) bool) (Datum, error) {
-		if r1.empty || r2.empty {
-			return NewBoolDatum(false), nil
-		}
-		c, err := rangeCmpBounds(b1, b2, pos)
-		return boolean(f(c), err)
-	}
-	switch name {
-	case "range_contains":
-		return boolean(rangeContains(r1, r2, pos))
-	case "range_contained_by":
-		return boolean(rangeContains(r2, r1, pos))
-	case "range_overlaps":
-		return boolean(rangeOverlaps(r1, r2, pos))
-	case "range_before":
-		return bound(r1.upper, r2.lower, func(c int) bool { return c < 0 })
-	case "range_after":
-		return bound(r1.lower, r2.upper, func(c int) bool { return c > 0 })
-	case "range_overleft":
-		return bound(r1.upper, r2.upper, func(c int) bool { return c <= 0 })
-	case "range_overright":
-		return bound(r1.lower, r2.lower, func(c int) bool { return c >= 0 })
-	case "range_adjacent":
-		if r1.empty || r2.empty {
-			return NewBoolDatum(false), nil
-		}
-		ok, err := boundsAdjacent(r1, r1.upper, r2.lower, pos, ctx)
-		if err != nil || ok {
-			return boolean(ok, err)
-		}
-		return boolean(boundsAdjacent(r1, r2.upper, r1.lower, pos, ctx))
-	case "range_lt":
-		return cmp(func(c int) bool { return c < 0 })
-	case "range_le":
-		return cmp(func(c int) bool { return c <= 0 })
-	case "range_gt":
-		return cmp(func(c int) bool { return c > 0 })
-	case "range_ge":
-		return cmp(func(c int) bool { return c >= 0 })
-	case "range_union":
-		return rangeUnion(r1, r2, pos, ctx)
-	case "range_intersect":
-		return rangeIntersect(r1, r2, pos, ctx)
-	case "range_minus":
-		return rangeMinus(r1, r2, pos, ctx)
-	}
-	return NullDatum, nil
 }
 
 // rangeUnion is range_union_internal with strict = true.

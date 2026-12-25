@@ -74,6 +74,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -535,7 +536,7 @@ func (in joinInputs) keyPairs(kind string, keys []*restrictInfo) []JoinKeyPair {
 // (join_hash_keys.go:193), in conjunct order, so a key that is not a conjunct
 // would be dropped from the list this arm just published — and for a merge join
 // that list is the sort order itself.
-func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []*restrictInfo, ecLast bool) Expr {
+func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []*restrictInfo, jt parser.JoinType) Expr {
 	conjuncts := make([]Expr, 0, len(pairs)+len(residual))
 	for _, kp := range pairs {
 		conjuncts = append(conjuncts, &BinaryOp{pos: kp.Left.Pos(), Op: parser.OpEq, Left: kp.Left, Right: kp.Right})
@@ -548,49 +549,37 @@ func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []
 	// M0146-0013: every create_*join_plan runs order_qual_clauses over its
 	// join quals, so a cheap comparison is evaluated before a SubPlan or an
 	// OR the list happens to carry first.
-	// M0146-0042b: build_joinrel_restrictlist (relnode.c) lists an inner
-	// join's joininfo clauses first and generate_join_implied_equalities'
-	// equivalence-class equalities after them; the stable cost sort keeps
-	// that order among equal-cost quals.
+	// The stable cost sort keeps the order of equalitiesLast.
 	// M0146-0224: a pushed-down restriction is priced at this join but is
 	// not one of its join quals — the Filter above the searched tree applies
 	// it after the outer join's null-extension, as PG's otherquals.
 	residual = joinQualsOnly(residual)
-	if ecLast {
-		residual = ecJoinClausesLast(residual)
-	}
+	residual = equalitiesLast(residual, jt)
 	for _, ri := range orderQualRestrictInfos(residual) {
 		conjuncts = append(conjuncts, translateToLayout("join clause", ri.clause, in.lay, in.index))
 	}
 	return combineAnd(conjuncts)
 }
 
-// ecClausesLast reports whether this join's equivalence-class equalities
-// follow its other quals, as build_joinrel_restrictlist orders them: an inner
-// or cross join. An outer join's ON clause is never an EC member in PG
-// (distribute_qual_to_rels keeps it out), so its written order stands; semi
-// and anti joins keep theirs too.
-func (p *Path) ecClausesLast() bool {
-	return p != nil && (p.Jointype == parser.JoinInner || p.Jointype == parser.JoinCross)
-}
-
-// ecJoinClausesLast moves the equivalence-class equalities after the other
-// quals, each group in its own order (M0146-0042b; the scan-qual sibling is
-// equivalenceClausesLast).
-func ecJoinClausesLast(ris []*restrictInfo) []*restrictInfo {
+// equalitiesLast moves the equalities of equivalence classes after the other
+// quals: build_joinrel_restrictlist generates them after joininfo. Those of an
+// outer join's ON clause get into joininfo after the others, since
+// distribute_qual_to_rels leaves them to reconsider_outer_join_clauses.
+func equalitiesLast(ris []*restrictInfo, jt parser.JoinType) []*restrictInfo {
 	if len(ris) < 2 {
 		return ris
 	}
+	outer := jt != parser.JoinInner && jt != parser.JoinCross && jt != parser.JoinSemi
 	rest := make([]*restrictInfo, 0, len(ris))
-	var ec []*restrictInfo
+	var last []*restrictInfo
 	for _, ri := range ris {
-		if ri != nil && ri.isEquijoin && ri.ecID != noEquivClass {
-			ec = append(ec, ri)
+		if ri != nil && ri.isEquijoin && (ri.ecID != noEquivClass || outer && !ri.ojHeld) {
+			last = append(last, ri)
 		} else {
 			rest = append(rest, ri)
 		}
 	}
-	return append(rest, ec...)
+	return append(rest, last...)
 }
 
 // createHashJoinPlan is `create_hashjoin_plan` (createplan.c:4633): recurse into
@@ -660,7 +649,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		// why BuildLeft stays false rather than being re-decided here.
 		Left:        in.outer,
 		Right:       in.inner,
-		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		// M0146-0002: the build side is partial and built cooperatively.
@@ -805,11 +794,8 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 //     one is — `calc_non_nestloop_required_outer` (:1071) propagates rather than
 //     binds — unless a nested loop above binds it (createNestLoopParamJoinPlan);
 //   - a result ordering the operator does not emit is a LIE about the node.
-//     goopg's merge comparator takes each key's direction from the path
-//     (`Path.MergeDesc`, M0148-0001c3a3 slice 4) but files NULL-keyed rows
-//     after every real key (`mergeSortedSource.less`), so a NULLS FIRST
-//     result is refused for a join that emits NULL-keyed outer rows — a merge
-//     one level up would skip a sort it still needs.
+//     The merge comparator takes each key's direction
+//     and the place of its NULLs from the path (`Path.MergeOrder`).
 func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	if len(p.Children) != 2 {
 		panic(fmt.Sprintf("createPlan: PathMergeJoin with %d children, want exactly 2", len(p.Children)))
@@ -821,24 +807,13 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		panic(fmt.Sprintf("createPlan: parameterised PathMergeJoin over relset %#08x; a merge join propagates a parameter rather than binding it",
 			uint32(p.Rel.Relids)))
 	}
-	if len(p.MergeDesc) > len(p.HashKeys) {
-		panic(fmt.Sprintf("createPlan: PathMergeJoin carries %d merge directions for %d merge clauses", len(p.MergeDesc), len(p.HashKeys)))
+	if len(p.MergeOrder) > len(p.HashKeys) {
+		panic(fmt.Sprintf("createPlan: PathMergeJoin carries %d merge directions for %d merge clauses", len(p.MergeOrder), len(p.HashKeys)))
 	}
-	for i, pk := range p.Pathkeys {
-		// M0148-0001c3a3 slice 4: the merge compares each key in its path
-		// direction (MergeDesc), so a descending result is delivered; what
-		// it cannot deliver is NULLS FIRST when NULL-keyed outer rows are
-		// emitted — it files them after every real key.
-		if pk.NullsFirst && !mergeNullsFirstDeliverable(p.Jointype) {
-			panic(fmt.Sprintf("createPlan: PathMergeJoin result pathkey %d is %s; goopg's merge operator emits NULL-keyed outer rows last, so this ordering would not be delivered",
-				i, describePathKeyOrder(pk)))
-		}
-	}
-
 	in := joinInputsFor(p, "PathMergeJoin",
 		absorbMergeSort(p.Children[0], "outer"),
 		absorbMergeSort(p.Children[1], "inner"))
-	pairs := in.keyPairs("PathMergeJoin", p.HashKeys)
+	pairs, orders := distinctMergeKeys(in.keyPairs("PathMergeJoin", p.HashKeys), p.MergeOrder)
 	// M0146-0099: the absorbed sorts go back on as plan nodes, over the
 	// narrowed inputs, after the key pairs were translated against them. A
 	// Sort publishes its child's schema, so `merged`/`lay` stay valid.
@@ -855,7 +830,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// is meaningless here and stays false.
 		Left:        in.outer,
 		Right:       in.inner,
-		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		HashKeys:    pairs,
@@ -863,7 +838,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
-		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+		MergeKeyOrders: orders,
 		InputsSorted: true, // by the Sort above or by the pathkeys of the input
 	}
 	if len(pairs) > 0 { // none for a FULL JOIN on a constant
@@ -871,6 +846,22 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	}
 	assertPartialMergeJoinIsRunnable(p, j)
 	return j, in.publishedLayout(jt)
+}
+
+// distinctMergeKeys drops the pairs that are there twice, with their directions.
+// fillOneJoinHashKeys does so when it makes the list again from the condition: a
+// count with them would take in an equality by which the inputs are not sorted.
+func distinctMergeKeys(pairs []JoinKeyPair, orders []MergeKeyOrder) (out []JoinKeyPair, outOrders []MergeKeyOrder) {
+	for i, p := range pairs {
+		if slices.ContainsFunc(out, func(q JoinKeyPair) bool { return exprEqual(p.Left, q.Left) && exprEqual(p.Right, q.Right) }) {
+			continue
+		}
+		out = append(out, p)
+		if i < len(orders) {
+			outOrders = append(outOrders, orders[i])
+		}
+	}
+	return out, outOrders
 }
 
 // assertPartialMergeJoinIsRunnable is the merge twin of
@@ -906,7 +897,7 @@ func assertPartialMergeJoinIsRunnable(p *Path, j *Join) {
 // once that node is narrowed. See `createMergeJoinPlan`'s doc.
 //
 // A descending sort key is the merge's own direction: `mergeInnerSortKeys`
-// copies it from the outer pathkey and `Path.MergeDesc` makes the operator
+// copies it from the outer pathkey and `Path.MergeOrder` makes the operator
 // compare that key the same way (M0148-0001c3a3 slice 4), so the restored
 // Sort's order is the order the operator merges in.
 func absorbMergeSort(child *Path, side string) *Path {
@@ -917,9 +908,8 @@ func absorbMergeSort(child *Path, side string) *Path {
 		panic(fmt.Sprintf("createPlan: PathMergeJoin %s child is a PathSort with %d children, want exactly 1", side, len(child.Children)))
 	}
 	// M0148-0001c3a3 slice 4: a descending sort key is the merge's own
-	// direction (Path.MergeDesc, mergeInnerSortKeys copies it from the
-	// outer pathkey), so the sort is consumed, not discarded; the operator
-	// still files NULL-keyed rows itself.
+	// direction (Path.MergeOrder, mergeInnerSortKeys copies it from the
+	// outer pathkey), so the sort is consumed, not discarded.
 	return child.Children[0]
 }
 

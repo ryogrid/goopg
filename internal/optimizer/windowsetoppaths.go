@@ -719,7 +719,7 @@ func setOpStreams(n *SetOp) bool {
 // for the hash lookups; the total adds `cpu_operator_cost` per OUTPUT row
 // ("charge only operator cost not cpu_tuple_cost, since SetOp does no
 // qual-checking or projection", pathnode.c:3862). Every output column is a
-// comparison column here: goopg's `computeBuffered` keys on the whole row.
+// comparison column here: goopg's `fillGroups` keys on the whole row.
 //
 // The sorted form of INTERSECT and EXCEPT is addSortedSetOpPath's.
 func costSetOp(cp costParams, streaming bool, leftStartup, leftTotal, leftRows,
@@ -884,7 +884,7 @@ func sortedArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node,
 
 // setOpArmSortedAllCols reports whether a set-operation arm's finished plan
 // is sorted on all of its output columns ascending (NULLS LAST): a sort-based
-// DISTINCT (a Unique — goopg's DistinctOn over every column, or Distinct —
+// DISTINCT (a Unique, which is a DistinctOn over every column,
 // over a Sort whose keys are the output columns in order), or a nested
 // sorted INTERSECT / EXCEPT, whose merge emits in that order. Anything else —
 // a hashed DISTINCT, a bare scan — answers false, so the sorted candidate is
@@ -908,8 +908,6 @@ func setOpArmSortedAllCols(n Node) bool {
 				return false
 			}
 		}
-		child = x.Child
-	case *Distinct:
 		child = x.Child
 	default:
 		return false
@@ -1026,7 +1024,7 @@ func addPartialSetOpPath(setOpRel *RelOptInfo, setOpNode *SetOp, cp costParams, 
 	if setOpRel == nil || setOpNode == nil || !setOpStreams(setOpNode) {
 		// Only Op=UNION ALL streams (setOpStreams); goopg's buffered/hashed
 		// arm drains both inputs fully before emitting anything
-		// (operators_setop.go's computeBuffered) and has no partial-safe
+		// (operators_setop.go's fillGroups) and has no partial-safe
 		// executor shape — PG's SetOp HASHED strategy is not an Append
 		// either, so cost_append never applies to it upstream.
 		return

@@ -97,6 +97,7 @@ const (
 	outputArray
 	outputRecord
 	outputRange
+	outputMultirange
 )
 
 // outputFunc is the output function of a type.
@@ -192,7 +193,7 @@ func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) 
 			case outputDate:
 				return append(dst, misc.FormatDate(d.TimeValue(), st.DateStyle, st.DateOrder)...)
 			case outputTimestamp:
-				return append(dst, misc.FormatTimestamp(d.TimeValue(), st.DateStyle, st.DateOrder)...)
+				return misc.AppendTimestamp(dst, d.TimeValue(), st.DateStyle, st.DateOrder)
 			}
 			return append(dst, misc.FormatTimestampTZ(d.TimeValue(), st.DateStyle, st.DateOrder, st.Zone)...)
 		}
@@ -224,7 +225,7 @@ func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) 
 		}
 	case outputByDatum:
 		return appendByDatum(dst, d, ctx)
-	case outputArray, outputRecord, outputRange:
+	case outputArray, outputRecord, outputRange, outputMultirange:
 		if d.Kind == KindString {
 			return f.appendNested(dst, d.StringValue(), st, ctx)
 		}

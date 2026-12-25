@@ -226,6 +226,10 @@ func projectSetSRFOps(n *ProjectSet) (startup, perTuple float64) {
 	for _, u := range n.UserSrfCols {
 		add(srfCallOps(u.Args, routineProCost(u.Routine)))
 	}
+	if below := n.SetsBelow(); below != nil {
+		// Only setrefs.c makes these arguments columns.
+		add(projectSetSRFOps(below))
+	}
 	return startup, perTuple
 }
 

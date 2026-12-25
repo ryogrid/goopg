@@ -63,7 +63,7 @@ func TestAggClauseCostsPortsGetAggClauseCosts(t *testing.T) {
 	}
 	// A user-defined aggregate keeps the legacy one-unit pricing.
 	user := &Aggregate{Aggs: []AggregateCall{{Name: "myagg", Arg: col(0), UserAgg: &catalog.UserAggregate{}}}}
-	if got := aggClauseCosts(cp, user, aggSplitFinalDeserial); got != legacyAggCosts(cp, 1) {
+	if got := aggClauseCosts(cp, user, aggSplitFinalDeserial); got.transPerTuple != op || got.finalPerGroup != op || got.transStates != 1 {
 		t.Errorf("user aggregate: got %+v, want the legacy pricing", got)
 	}
 }

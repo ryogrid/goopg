@@ -44,7 +44,7 @@ type TypeInfo struct {
 	BaseType  uint32
 	Typmod    int32
 	Collation uint32
-	Subscript byte // 'a' array, 'r' raw array, 'o' other handler, '-' none
+	Subscript byte // 'a' array, 'r' raw array, 'h' hstore, 'o' other handler, '-' none
 	HasTypmod bool // typmodin
 	Shell     bool // not typisdefined
 }
@@ -342,7 +342,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
 		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-', Shell: r.Base != nil && !r.Base.Defined}
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
@@ -592,6 +592,21 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 		found, _ = catalog.InformationSchemaTypeOID(name)
 	}
 	return found
+}
+
+// subscriptHandler is TypeInfo.Subscript of a base type of the user.
+func (c *Catalog) subscriptHandler(b *catalog.BaseType) byte {
+	if b == nil || b.Subscript == 0 {
+		return '-'
+	}
+	if c.cat != nil {
+		if rs := c.cat.Routines(); rs != nil {
+			if r := rs.LookupByOID(b.Subscript); r != nil && r.Symbol() == "hstore_subscript_handler" {
+				return 'h'
+			}
+		}
+	}
+	return 'o'
 }
 
 // Proc returns the function's row, or nil.

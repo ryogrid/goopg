@@ -1,0 +1,44 @@
+-- ALTER OPERATOR ... SET SCHEMA and OWNER TO.
+\set VERBOSITY terse
+create schema x;
+CREATE SCHEMA
+create operator public.<+> (leftarg=int, rightarg=int, function=int4pl);
+CREATE OPERATOR
+create operator x.<+> (leftarg=int, rightarg=int, function=int4mi);
+CREATE OPERATOR
+create view vo as select 5 <+> 3 as v;
+CREATE VIEW
+alter operator <+> (int, int) set schema x;
+ERROR:  duplicate key value violates unique constraint "pg_operator_oprname_l_r_n_index"
+alter operator <+> (int, bigint) set schema x;
+ERROR:  operator does not exist: integer <+> bigint
+drop operator x.<+> (int, int);
+DROP OPERATOR
+alter operator <+> (int, int) set schema x;
+ALTER OPERATOR
+select 5 operator(x.<+>) 3;
+ ?column? 
+----------
+        8
+(1 row)
+
+select 5 <+> 3;
+ERROR:  operator does not exist: integer <+> integer at character 10
+select * from vo;
+ v 
+---
+ 8
+(1 row)
+
+select pg_get_viewdef('vo');
+           pg_get_viewdef            
+-------------------------------------
+  SELECT (5 OPERATOR(x.<+>) 3) AS v;
+(1 row)
+
+alter operator x.<+> (int, int) owner to nobody;
+ERROR:  role "nobody" does not exist
+alter operator x.<+> (int, int) rename to foo;
+ERROR:  syntax error at or near "rename" at character 33
+drop schema x;
+ERROR:  cannot drop schema x because other objects depend on it

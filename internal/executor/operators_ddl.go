@@ -53,6 +53,9 @@ type ddlOp struct {
 	// brokenHotChain is ii_BrokenHotChain of the latest btree build: a snapshot
 	// that is older than the index can want a version of a row that it lacks.
 	brokenHotChain bool
+	// buildDistinct says that the entries of the latest btree build are in order
+	// and have different keys.
+	buildDistinct bool
 	// foundRoutines remembers lookupFuncWithArgs' answers for one statement.
 	foundRoutines map[routineName]foundRoutine
 	// addedSchema has the names that qualifyNames gave a schema.
@@ -3350,6 +3353,12 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	}
 	o.ctx.loadPLpgSQL()
 	block, err := plpgsql.Parse(s.Body)
+	if err == nil {
+		err = checkCompiled(&catalog.Routine{ReturnType: catalog.Type{Name: "void"}}, block)
+	}
+	if err == nil && checkFunctionBodies(o.ctx) {
+		err = checkQueries(block)
+	}
 	if err != nil {
 		if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 			return compileErrorAtCreate(o.ctx, se, "inline_code_block", s.Body)
@@ -7348,7 +7357,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
 			// A locking clause over rows that cannot be locked is refused here too.
-			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && len(s.Query.Locking) > 0 {
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && (len(s.Query.Locking) > 0 || optimizer.IsSetPlacementError(pe)) {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
@@ -13996,6 +14005,42 @@ func (o *ddlOp) exclusionProps(tbl *catalog.Table, where parser.Expr) (*btreeInd
 	return props, nil
 }
 
+// checkPartitionedKey is the check of DefineIndex that equal keys of a
+// partitioned table are in one partition, as each has an index of its own.
+func checkPartitionedKey(tbl *catalog.Table, constraint string, columns, collations []string, op string) error {
+	unsupported := func(message, detail string) error {
+		return &ExecError{Code: "0A000", Message: message, Detail: detail}
+	}
+	for i, name := range tbl.PartitionKey {
+		if i < len(tbl.PartitionKeyExprs) && tbl.PartitionKeyExprs[i] != nil {
+			return unsupported(fmt.Sprintf("unsupported %s constraint with partition key definition", constraint),
+				constraint+" constraints cannot be used when partition keys include expressions.")
+		}
+		own := ""
+		if col := findColumnByName(tbl, name); col != nil {
+			own = col.Collation
+		}
+		collation := func(list []string, i int) string {
+			if i < len(list) && list[i] != "" {
+				return strings.Trim(list[i], `"`)
+			}
+			return own
+		}
+		found := false
+		for j, c := range columns {
+			found = found || c == name && collation(collations, j) == collation(tbl.PartitionKeyCollations, i)
+		}
+		switch {
+		case !found:
+			return unsupported("unique constraint on partitioned table must include all partitioning columns",
+				fmt.Sprintf("%s constraint on table \"%s\" lacks column \"%s\" which is part of the partition key.", constraint, tbl.Name, name))
+		case op != "=":
+			return unsupported(fmt.Sprintf("cannot match partition key to index on column \"%s\" using non-equal operator \"%s\"", name, op), "")
+		}
+	}
+	return nil
+}
+
 // createExclusionIndexStub registers an EXCLUDE USING constraint in the catalog
 // without B-tree building (exclusion semantics beyond "=" and "&&" are not
 // enforced in v0; the stub exists so pg_constraint and pg_index queries return
@@ -14029,6 +14074,9 @@ func (o *ddlOp) createExclusionIndexStub(pos int, idxName parser.ObjectName, tbl
 					col.Type.Name, method),
 			}
 		}
+	}
+	if err := checkPartitionedKey(tbl, "EXCLUDE", ec.Columns, nil, ec.ExclusionOp); err != nil {
+		return err
 	}
 	idx, err := im.CreateIndex(idxName, tbl, ec.Columns, false, "btree", false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
@@ -14193,6 +14241,24 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		}
 		cols[i] = col
 	}
+	constraint, op := "", "="
+	switch {
+	case primary:
+		constraint = "PRIMARY KEY"
+	case unique:
+		constraint = "UNIQUE"
+	case xp != nil && xp.IsExclusion:
+		constraint, op = "EXCLUDE", xp.ExclusionOp
+	}
+	if constraint != "" {
+		var collations []string
+		if xp != nil {
+			collations = xp.ColCollations
+		}
+		if err := checkPartitionedKey(tbl, constraint, columns, collations, op); err != nil {
+			return err
+		}
+	}
 	idx, err := o.ctx.Catalog.CreateIndex(idxName, tbl, columns, unique, "btree", primary, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
@@ -14315,7 +14381,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		// or REINDEX. The partial storage is replaced by an empty tree.
 		o.ctx.Pool.InvalidateRel(idxRel)
 		_ = o.ctx.Pool.Manager().DropRelation(idxRel)
-		if _, err := bulkCreateIndexBTree(o.ctx, idx, idxRel, nil); err != nil {
+		if _, err := bulkCreateIndexBTree(o.ctx, idx, idxRel, nil, false); err != nil {
 			_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			return buildErr
 		}
@@ -14429,7 +14495,7 @@ func (o *ddlOp) bulkBuildBTreeFull(idx *catalog.Index, idxRel storage.RelFileNod
 	if err != nil {
 		return err
 	}
-	_, err = bulkCreateIndexBTree(o.ctx, idx, idxRel, entries)
+	_, err = bulkCreateIndexBTree(o.ctx, idx, idxRel, entries, o.buildDistinct)
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
@@ -14489,7 +14555,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
 	var entries []nbtree.BulkEntry
-	o.buildHeapTuples, o.brokenHotChain = 0, false
+	o.buildHeapTuples, o.brokenHotChain, o.buildDistinct = 0, false, false
 	horizon := indexBuildHorizon(o.ctx, tbl)
 	// seenNull dedups null-bearing rows for a NULLS NOT DISTINCT unique index
 	// (NULLs collide). Lazily allocated; nil for every default index so non-NND
@@ -14519,6 +14585,14 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	if !hasExpr && predExpr == nil {
 		for i := range info {
 			info[i].skip = !slices.ContainsFunc(cols, func(c *catalog.Column) bool { return c != nil && c.Ordinal == i })
+		}
+	}
+	enums := make([]*catalog.EnumType, len(cols))
+	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+		for i, c := range cols {
+			if c != nil {
+				enums[i], _ = im.LookupEnum(c.Type.Name)
+			}
 		}
 	}
 	var inserter committedInserter
@@ -14584,26 +14658,16 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// For enum columns, convert KindString labels to KindEnum (sort order)
 			// so encodeBTreeKeyForColumn can use float64 encoding consistently
 			// with the probe path. M0097-0022.
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				for _, c := range cols {
-					if c == nil {
-						continue
-					}
-					et, isEnum := im.LookupEnum(c.Type.Name)
-					if !isEnum {
-						continue
-					}
-					idx := c.Ordinal
-					if idx < 0 || idx >= len(row) {
-						continue
-					}
-					if row[idx].Kind == KindString {
-						label := row[idx].StringValue()
-						for _, ev := range et.Values {
-							if ev.Label == label {
-								row[idx] = NewEnumDatum(ev.SortOrder, label)
-								break
-							}
+			for i, et := range enums {
+				if et == nil || cols[i].Ordinal < 0 || cols[i].Ordinal >= len(row) {
+					continue
+				}
+				if d := &row[cols[i].Ordinal]; d.Kind == KindString {
+					label := d.StringValue()
+					for _, ev := range et.Values {
+						if ev.Label == label {
+							*d = NewEnumDatum(ev.SortOrder, label)
+							break
 						}
 					}
 				}
@@ -14736,6 +14800,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				Detail:  entries[di].KeyDesc + " is duplicated."}).aboutConstraint(tbl, indexName)
 		}
 	}
+	o.buildDistinct = checkDup && len(entries) > 1 && len(nullEntries)+len(deadEntries) == 0
 	return append(append(entries, nullEntries...), deadEntries...), nil
 }
 
@@ -16121,6 +16186,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// btree/inet_ops opclass (cidr binary-coerces to it).
 		isInetType(name) || isCidrType(name) ||
 		name == "jsonb" || // btree_jsonb_key.go
+		catalog.IsBuiltinRangeType(name) || // the order image of key_image.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
 		isMoneyTypeName(name)
 }
@@ -16130,7 +16196,7 @@ func isSupportedBTreeKeyType(name string) bool {
 // carries gist/spgist/brin only), so PG raises 42704 "data type box has no
 // default operator class for access method \"btree\"" with a HINT (indexcmds.c
 // ResolveOpClass -> GetDefaultOpClass -> InvalidOid, ~2270-2277). Every other
-// type goopg rejects here is one PG *can* btree-index (int4range via range_ops)
+// type goopg rejects here is one PG *can* btree-index (a user's range type via range_ops)
 // or one the v0 encoder has not implemented yet — those keep the honest 0A000.
 func btreeKeyTypeRejectionError(typName string, pos int) *ExecError {
 	if typName == "box" {
@@ -17042,6 +17108,8 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		return err
 	}
 	switch lang { // the language's validator
+	case "sql":
+		return checkSQLBody(o.ctx, created)
 	case "c":
 		return o.checkCFunction(created)
 	case "plpgsql":
@@ -17073,8 +17141,8 @@ func canonReturnTypeName(name string) string {
 // (anyarray, anyelement, anynonarray, anyrange, anycompatible, etc.).
 func isPolymorphicTypeName(name string) bool {
 	switch name {
-	case "anyarray", "anyelement", "anynonarray", "anyrange", "anycompatible",
-		"anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange":
+	case "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible",
+		"anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange":
 		return true
 	}
 	return false
@@ -17092,8 +17160,7 @@ func checkFunctionBodies(ctx *Context) bool {
 	return true
 }
 
-// checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too. What
-// only goopg's parser cannot read stays an error of the call.
+// checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too.
 func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
 		return nil
@@ -17101,9 +17168,12 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	r.Body = body
 	b, err := parsePLpgSQLBody(body)
 	if err == nil {
-		err = checkReturns(r, b)
+		err = checkCompiled(r, b)
 	}
-	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" && !se.InExpr {
+	if err == nil {
+		err = checkQueries(b)
+	}
+	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 		return compileErrorAtCreate(o.ctx, se, r.Name, body)
 	}
 	if err != nil {
@@ -17157,11 +17227,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	// type-check and execution errors). So we omit the Context field here.
 	stmts, parseErr := parser.Parse(body)
 	if parseErr != nil {
-		return &ExecError{
-			Code:    "42601",
-			Pos:     s.Pos(),
-			Message: parseErr.Error(),
-		}
+		return errorInBody(o.ctx, body, syntaxError(parseErr))
 	}
 
 	// Empty parse result for a non-void function.
@@ -17882,6 +17948,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	if err := o.recordRoutineMembership(created, replaced); err != nil {
 		return err
+	}
+	if lang == "sql" {
+		return checkSQLBody(o.ctx, created)
 	}
 	return nil
 }
@@ -19741,6 +19810,9 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	if err := checkStatementCasts(o.ctx, actions, s.Action); err != nil {
 		return err
 	}
+	if err := checkRule(o.ctx, tbl, s, actions); err != nil {
+		return err
+	}
 	rule := catalog.RuleInfo{Name: s.Name, Event: s.Event, Instead: s.Instead, Qual: qual, Action: s.Action}
 	rules := slices.Clone(tbl.Rules) // a rollback puts the old ones back
 	i := slices.IndexFunc(rules, func(r catalog.RuleInfo) bool { return r.Name == s.Name })
@@ -21567,41 +21639,6 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	return t
 }
 
-// domainOffSearchPath reports a bare type name that names only domains in
-// schemas outside the search path. TypenameGetTypid (namespace.c) looks a bare
-// type name up in pg_catalog and then each schema on search_path, so such a
-// name is 42704 "type does not exist" wherever a type name is written. A
-// built-in type, or an enum, composite, range or table row type of that name,
-// still resolves (those registries do not follow search_path yet; see the
-// deferral ledger, M0110-0001e2d). M0110-0001e2d.
-func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) bool {
-	if im == nil {
-		return false
-	}
-	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
-		return false
-	}
-	if domainOnSearchPath(im, schemas, dbOid, name) != nil {
-		return false
-	}
-	if _, ok := im.LookupEnum(name); ok {
-		return false
-	}
-	if im.LookupCompositeType(name) != nil {
-		return false
-	}
-	if _, ok := im.LookupRangeType(name); ok {
-		return false
-	}
-	if _, ok := im.LookupRangeTypeByMultirangeName(name); ok {
-		return false
-	}
-	if _, ok := im.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
-		return false
-	}
-	return true
-}
-
 // domainOnSearchPath is the domain a bare name denotes along search_path
 // (pg_catalog first, then each schema in order), or nil. Each same-named
 // domain's own schema is compared, so a domain the per-schema registry key
@@ -22088,10 +22125,18 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			if err := upsertOperatorCatalogRow(o.ctx, op); err != nil {
 				return fmt.Errorf("pg_operator journal: %w", err)
 			}
+			if err := recordNewMember(o.ctx, im, pgOperatorRelOID, op.OID); err != nil {
+				return err
+			}
 			if hasCommutator && !selfCommutator {
 				if other := im.LookupUserOperatorByOID(commutatorOID); other != nil {
 					if err := upsertOperatorCatalogRow(o.ctx, other); err != nil {
 						return fmt.Errorf("pg_operator journal (commutator): %w", err)
+					}
+					if other.FuncOID == 0 {
+						if err := recordNewMember(o.ctx, im, pgOperatorRelOID, other.OID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -22099,6 +22144,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if other := im.LookupUserOperatorByOID(negatorOID); other != nil {
 					if err := upsertOperatorCatalogRow(o.ctx, other); err != nil {
 						return fmt.Errorf("pg_operator journal (negator): %w", err)
+					}
+					if other.FuncOID == 0 {
+						if err := recordNewMember(o.ctx, im, pgOperatorRelOID, other.OID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -22131,6 +22181,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// pg_opfamily heap row + 2754/2755 entries (kind 85 retired).
 		if err := writeOpFamilyCatalogRow(o.ctx, fam); err != nil {
 			return fmt.Errorf("pg_opfamily journal: %w", err)
+		}
+		if err := recordNewMember(o.ctx, im, pgOpfamilyRelOID, fam.OID); err != nil {
+			return err
 		}
 	case "cast":
 		// Register the user-defined cast (CREATE CAST (source AS target) …) so it
@@ -22197,6 +22250,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 					return fmt.Errorf("pg_cast: %w", err)
 				}
 				mirrorCastCatalogFiles(o.ctx)
+			}
+			if err := recordNewMember(o.ctx, im, pgCastRelOID, cs.OID); err != nil {
+				return err
 			}
 		}
 	case "schema":
@@ -23389,12 +23445,12 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
-	inTypeOID := catalog.TypeNameToOID(s.ForType)
+	inTypeOID := operandTypeOID(o.ctx, s.ForType)
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 
 	var famOID uint32
 	if s.FamilyName != "" {
-		fam, found := im.LookupOperatorFamily(s.FamilySchema, s.FamilyName, methodOID, dbOid)
+		fam, found := o.findOperatorFamily(im, s.FamilySchema, s.FamilyName, methodOID)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.FamilyName, s.Method)}
@@ -23413,11 +23469,14 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 		if err := writeOpFamilyCatalogRow(o.ctx, fam); err != nil {
 			return fmt.Errorf("pg_opfamily journal: %w", err)
 		}
+		if err := recordNewMember(o.ctx, im, pgOpfamilyRelOID, fam.OID); err != nil {
+			return err
+		}
 	}
 
 	var keyTypeOID uint32
 	if s.StorageType != "" {
-		keyTypeOID = catalog.TypeNameToOID(s.StorageType)
+		keyTypeOID = operandTypeOID(o.ctx, s.StorageType)
 		// A STORAGE clause matching the class's own FOR TYPE is redundant —
 		// PG resets it to InvalidOid (opclasscmds.c DefineOpClass:
 		// "if (storageoid == typeoid) storageoid = InvalidOid"), which
@@ -23437,7 +23496,24 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	if err := writeOpClassCatalogRow(o.ctx, oc); err != nil {
 		return fmt.Errorf("pg_opclass journal: %w", err)
 	}
+	if err := recordNewMember(o.ctx, im, pgOpclassRelOID, oc.OID); err != nil {
+		return err
+	}
 	return o.registerOpClassMembers(im, s.Members, schema, famOID, oc.OID, methodOID, s.Method, s.Pos(), false, "")
+}
+
+// findOperatorFamily is get_opfamily_oid.
+func (o *ddlOp) findOperatorFamily(im *catalog.InMemory, schema, name string, method uint32) (*catalog.UserOperatorFamily, bool) {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if schema != "" {
+		return im.LookupOperatorFamily(schema, name, method, dbOid)
+	}
+	for _, sc := range append([]string{"pg_catalog"}, searchPathSchemas(o.ctx)...) {
+		if f, ok := im.LookupOperatorFamily(sc, name, method, dbOid); ok {
+			return f, true
+		}
+	}
+	return nil, false
 }
 
 // execAlterOpFamilyAdd implements ALTER OPERATOR FAMILY name USING method
@@ -23466,14 +23542,14 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := o.findOperatorFamily(im, s.Schema, s.Name, methodOID)
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
 	}
 	schema := s.Schema
 	if schema == "" || schema == "pg_catalog" {
-		schema = "public"
+		schema = cmp.Or(currentWritableSchema(o.ctx), "public")
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -23500,7 +23576,7 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := o.findOperatorFamily(im, s.Schema, s.Name, methodOID)
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
@@ -23619,7 +23695,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 		var sortFamilyOID uint32
 		if m.SortFamilyName != "" {
 			btreeOID := catalog.AccessMethodOIDByName("btree")
-			fam, found := im.LookupOperatorFamily(m.SortFamilySchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			fam, found := o.findOperatorFamily(im, m.SortFamilySchema, m.SortFamilyName, btreeOID)
 			if !found {
 				return &ExecError{Code: "42704", Pos: pos,
 					Message: fmt.Sprintf("operator family %q does not exist for access method \"btree\"", m.SortFamilyName)}
@@ -23765,32 +23841,35 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// round-trips through pg_dump instead of vanishing as a bare name-only
 		// stub. DU-002 (M0110-0001).
 		if s.IsRange {
-			if err := o.checkRangeTypeNames(s); err != nil {
+			schema := s.Schema
+			if schema == "" {
+				path := searchPathSchemas(o.ctx)
+				if len(path) == 0 {
+					return &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
+				}
+				schema = path[0]
+			}
+			ns := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if ns == 0 {
+				return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", schema)}
+			}
+			if err := o.checkRangeTypeNames(s, ns); err != nil {
 				return err
 			}
-			def, err := rangeDefinition(o.ctx, cat, s)
+			def, err := rangeDefinition(o.ctx, cat, s, ns)
 			if err != nil {
 				return err
 			}
-			// Resolve the type's schema to a namespace OID so pg_type
-			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
-			// schema-with-public-fallback resolution). M0119-0006 (deferral
-			// ledger row 1355).
-			schema := s.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if nsOID == 0 {
-				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			}
-			def.NamespaceOID = nsOID
+			def.NamespaceOID = ns
 			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
 			rt.Owner = o.currentDDLOwnerOID()
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err
 			}
 			syncRangeTypeToCatalogHeap(o.ctx, rt)
+			if err := o.createRangeConstructors(rt); err != nil {
+				return err
+			}
 			// B2.1c: no bespoke WAL record — the pg_type + pg_range heap
 			// inserts (syncRangeTypeToCatalogHeap above) ARE the journal
 			// (kind 81 retired); reload = reloadUserRangeTypesFromHeap.
@@ -24384,6 +24463,10 @@ func (o *ddlOp) dropTypes(names []parser.ObjectName, ifExists, cascade, domains 
 			o.ctx.AddNotice(fmt.Sprintf("type \"%s\" does not exist, skipping", name.String()))
 		case !ok:
 			return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type \"%s\" does not exist", name.String())}
+		case t.multirangeOf != 0:
+			typ := "type " + formatTypeWithTypmod(o.ctx, t.multirangeOf, -1)
+			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop type %s because %s requires it", formatTypeWithTypmod(o.ctx, t.oid, -1), typ),
+				Hint: "You can drop " + typ + " instead."}
 		case domains && t.domain == nil:
 			return &ExecError{Code: "42809", Pos: pos, Message: fmt.Sprintf("\"%s\" is not a domain", name.String())}
 		case !slices.ContainsFunc(roots, func(r *dropObject) bool { return r.oid == t.oid }):
@@ -24411,7 +24494,10 @@ func (d *foreignDDL) typeToDrop(name parser.ObjectName) (userType, bool) {
 		return userType{oid: c.OID, arrayOID: c.ArrayOID, namespace: c.NamespaceOID, name: c.Name, base: c.Base}, true
 	}
 	if r, ok := d.im.LookupRangeType(name.Name, db); ok {
-		return userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name}, true
+		return rangeUserType(r), true
+	}
+	if r, ok := d.im.LookupRangeTypeByMultirangeName(name.Name, db); ok {
+		return userType{oid: r.MultirangeOID, multirangeOf: r.OID}, true
 	}
 	return userType{}, false
 }
@@ -24534,7 +24620,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
-		expr, err := bindCheck(o.ctx, c.Expr, "", domainValueColumn(o.ctx, baseType))
+		expr, err := bindDomainCheck(o.ctx, c.Expr, baseType)
 		if err != nil {
 			return err
 		}
@@ -24700,7 +24786,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		expr, err := bindCheck(o.ctx, s.CheckExpr, "", domainValueColumn(o.ctx, d.Base))
+		expr, err := bindDomainCheck(o.ctx, s.CheckExpr, d.Base)
 		if err != nil {
 			return err
 		}

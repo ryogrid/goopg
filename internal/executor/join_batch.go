@@ -154,8 +154,11 @@ type hashBatchState struct {
 	replayHash uint32
 	replayOp   *batchReplayOp
 
-	innerSpilled int64
-	outerSpilled int64
+	innerSpilled      int64
+	innerSpilledBytes int64 // in memory, of the rows that the build saved
+	outerSpilled      int64
+
+	probeRow Row // for the cells of a probe row that has no row of its own
 
 	// nbuckets is the bucket count hashsize.Choose picked for this build —
 	// the CHOSEN geometry, which is what PG's nbuckets reports too, not a
@@ -539,6 +542,7 @@ func (bs *hashBatchState) insertBuildRow(o *joinOp, kd Datum, row Row) error {
 			// row. The lane is chosen exactly as lazyHashInsertDatum
 			// chooses it, including the int-lane fallback to the canonical
 			// string when the datum is not int64-representable.
+			bs.innerSpilledBytes += estimatedRowBytes(row) + hashsize.RowSliceBytes
 			return bs.writeInner(b, h, o.spillKeyOfDatum(kd), row)
 		}
 	}
@@ -627,6 +631,76 @@ func (bs *hashBatchState) increaseNumBatches(o *joinOp) error {
 	// close — a query cancelled mid-build has still already paid for it.
 	bs.publish()
 	return nil
+}
+
+// testKeepJoinBatches lets a test have many batches with few rows.
+var testKeepJoinBatches bool
+
+// joinBatches makes one batch of a finished build whose rows all fit in memory.
+// PostgreSQL keeps the number that it chose from the estimate, and so writes and
+// reads again most of the outer rows even for an inner side of a few rows.
+func (bs *hashBatchState) joinBatches(o *joinOp) error {
+	if testKeepJoinBatches || bs.nbatch <= 1 || bs.nbatch != bs.origNBatch || bs.innerShared || bs.curBatch != 0 ||
+		bs.spaceUsed+bs.innerSpilledBytes > bs.spaceAllowed {
+		return nil
+	}
+	for b := range bs.inner {
+		if bs.inner[b] == nil {
+			continue
+		}
+		r, err := bs.openReader(bs.inner, b)
+		if err != nil {
+			return err
+		}
+		for {
+			_, k, row, err := r.ReadRowKeyedInto(nil)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				r.Close()
+				return err
+			}
+			o.fileReloadedRow(k, row)
+		}
+		r.Close()
+	}
+	bs.spaceUsed += bs.innerSpilledBytes
+	bs.peakSpace = max(bs.peakSpace, bs.spaceUsed)
+	if bs.stats != nil && bs.stats.NBatch == bs.nbatch {
+		bs.stats.NBatch = 1
+	}
+	bs.nbatch, bs.inner, bs.outer = 1, bs.inner[:1], bs.outer[:1]
+	return nil
+}
+
+// fileReloadedRow puts a row of an inner batch file into the hash table.
+func (o *joinOp) fileReloadedRow(k spillRowKey, row Row) {
+	// E-14: the canonical key came out of the frame. Before, the build key
+	// EXPRESSION was evaluated again against the row, which pinned the key
+	// columns live in every retained build row (design executor-e14-build-half
+	// §2) and cost one expression evaluation per reloaded row.
+	if k.tag == spillKeyNone {
+		// A NULL key cannot match anything. Today's writers divert such rows
+		// before they can spill, so this is defensive: it keeps the in-memory
+		// build's behaviour (never inserted; retained for the fill sweep on
+		// the two join types where "matches nothing" still emits, M0127-P4.2).
+		o.recordBuildNullKey(row)
+		return
+	}
+	o.lazyHashInsertKeyed(k, row)
+}
+
+// mayHoldInner tells whether batch b, one after the current, can have inner rows.
+// Those written before the number of batches was doubled can still be in the file of
+// the batch that b was split from.
+func (bs *hashBatchState) mayHoldInner(b int) bool {
+	for n := bs.nbatch; n >= bs.origNBatch; n /= 2 {
+		if from := b & (n - 1); from > bs.curBatch && bs.inner[from] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (bs *hashBatchState) freezeGrowth(why string) {
@@ -730,7 +804,7 @@ func (bs *hashBatchState) nextBatch(o *joinOp) (bool, error) {
 		}
 		bs.extraOuter[bs.curBatch] = nil
 	}
-	bs.replayOp = &batchReplayOp{readers: readers, bs: bs}
+	bs.replayOp = &batchReplayOp{readers: readers, bs: bs, borrowed: o.replayBorrowed}
 	bs.replaying = true
 	o.lazyProbe = bs.replayOp
 	return true, nil
@@ -788,22 +862,10 @@ func (bs *hashBatchState) loadInnerBatch(o *joinOp) error {
 			continue
 		}
 		owned := cloneRow(row)
-		// E-14: the canonical key came out of the frame. Before, this line
-		// re-evaluated the build key EXPRESSION against `owned`, which is
-		// what pinned the key columns live in every retained build row
-		// (design executor-e14-build-half §2) and cost one expression
-		// evaluation per reloaded row for a value the build already had.
+		o.fileReloadedRow(k, owned)
 		if k.tag == spillKeyNone {
-			// A NULL key cannot match anything. Today's writers divert such
-			// rows before they can spill, so this is defensive: it keeps the
-			// in-memory build's behaviour (never inserted; retained for the
-			// fill sweep on the two join types where "matches nothing" still
-			// emits, M0127-P4.2) rather than filing them under a synthetic
-			// bucket.
-			o.recordBuildNullKey(owned)
 			continue
 		}
-		o.lazyHashInsertKeyed(k, owned)
 		bs.spaceUsed += estimatedRowBytes(owned) + hashsize.RowSliceBytes
 		if bs.spaceUsed > bs.peakSpace {
 			bs.peakSpace = bs.spaceUsed
@@ -1504,6 +1566,10 @@ type batchReplayOp struct {
 	readers []*spillReader
 	bs      *hashBatchState
 	out     Row
+	// borrowed: whoever reads the output of the join is done with a row before it asks
+	// for the next, as in markScanBorrowChain.
+	borrowed bool
+	slot     *MaterializedSlot
 }
 
 func (op *batchReplayOp) Open(*Context) error    { return nil }
@@ -1534,7 +1600,14 @@ func (op *batchReplayOp) Next() (TupleSlot, error) {
 	op.out = row
 	op.bs.replayHash = h
 	// The probe row stays bound while its whole match set drains, so it may
-	// not alias the reader's reusable buffer.
+	// not alias the reader's reusable buffer; the next one is read after that.
+	if op.borrowed {
+		if op.slot == nil {
+			op.slot = &MaterializedSlot{}
+		}
+		op.slot.row = row
+		return op.slot, nil
+	}
 	return asSlot(nil, cloneRow(row)), nil
 }
 
@@ -1574,7 +1647,7 @@ func (o *joinOp) resetHashTable() {
 // it does not, the row is saved to its batch's outer file and the caller must
 // move on to the next probe row (PG's ExecHashJoinOuterGetTuple,
 // nodeHashjoin.c:979).
-func (bs *hashBatchState) routeProbeRow(h uint32, row Row) (routed bool, err error) {
+func (bs *hashBatchState) routeProbeRow(o *joinOp, h uint32, probe TupleSlot) (routed bool, err error) {
 	b := bs.batchOf(h)
 	if b == bs.curBatch {
 		return false, nil
@@ -1589,9 +1662,19 @@ func (bs *hashBatchState) routeProbeRow(h uint32, row Row) (routed bool, err err
 			Message: fmt.Sprintf("hash join probe row routed backwards (batch %d < current %d)", b, bs.curBatch),
 		}
 	}
+	if !bs.mayHoldInner(b) && !o.probeFillsUnmatched() {
+		return true, nil // it matches nothing
+	}
 	// No copy: WriteRowHashed encodes the datums before returning, and the
 	// producer cannot advance (or reset its arena) until the caller asks for
 	// the next row.
+	var row Row
+	if _, virtual := probe.(*VirtualSlot); virtual {
+		bs.probeRow = appendSlotCells(bs.probeRow[:0], probe)
+		row = bs.probeRow
+	} else {
+		row = slotRow(probe)
+	}
 	if err := bs.writeOuter(b, h, row); err != nil {
 		return false, err
 	}

@@ -722,7 +722,7 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 		// `cpu_operator_cost` per tuple, no startup, plus a re-read charge
 		// when the buffer spilled. materialRescanCost holds the expression so
 		// the two kinds cannot drift.
-		return 0, materialRescanCost(cp, p.Rows, pathAvgVarBytes(p), pathNCols(p))
+		return 0, materialRescanCost(cp, p.Rows, pathWidth(p))
 	}
 	switch leaf := pathLeafNode(p); {
 	case isTuplestoreScanNode(leaf):
@@ -731,7 +731,7 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 		// cpu_tuple_cost per tuple (not cpu_operator_cost — unlike Material,
 		// the scan still filters and projects), plus a re-read charge when
 		// the store spilled.
-		return 0, tuplestoreRescanCost(cp, p.Rows, pathAvgVarBytes(p), pathNCols(p))
+		return 0, tuplestoreRescanCost(cp, p.Rows, pathWidth(p))
 	case isFunctionScanNode(leaf):
 		// T_FunctionScan (costsize.c:4647-4658): the function runs to
 		// completion into a tuplestore on the first pass, so its eval cost —
@@ -746,25 +746,18 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 
 // tuplestoreRescanCost is cost_rescan's T_CteScan/T_WorkTableScan expression
 // (costsize.c:4684-4697) — materialRescanCost's shape at cpu_tuple_cost.
-func tuplestoreRescanCost(cp costParams, rows, avgVarBytes float64, ncols int) float64 {
+func tuplestoreRescanCost(cp costParams, rows float64, width int) float64 {
 	run := cp.cpuTupleCost * rows
-	if nbytes := relationByteSize(rows, avgVarBytes, ncols); nbytes > float64(cp.workMem) {
+	if nbytes := relationByteSize(rows, width); nbytes > float64(cp.sortMem()) {
 		run += cp.seqPageCost * math.Ceil(nbytes/blockSizeBytes)
 	}
 	return run
 }
 
-// relationByteSize is `relation_byte_size` (costsize.c): rows x per-tuple
-// width, the same figure the sort and hash sizing already solve for.
-func relationByteSize(rows, avgVarBytes float64, ncols int) float64 {
-	w := avgVarBytes
-	if w <= 0 {
-		// No width stats: fall back to the column count at the same per-column
-		// figure hashsize.EntryBytes assumes, rather than inventing a second
-		// width model.
-		w = float64(ncols) * 8
-	}
-	return rows * w
+// relationByteSize is `relation_byte_size` (costsize.c) of tuples of the given width.
+func relationByteSize(rows float64, width int) float64 {
+	n, _ := pgRelationByteSize(rows, width)
+	return n
 }
 
 // M0146-0010 retired the two helpers that used to sit here

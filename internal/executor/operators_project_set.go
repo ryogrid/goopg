@@ -218,7 +218,10 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 		var vals []Datum
 		if !arrD.IsNull() {
 			// Use expandArrayDatum for multi-dimensional array flattening (PG semantics).
-			elems := expandArrayDatum(arrD)
+			elems, err := unnestDatum(ctx, uc.ArrExpr, arrD)
+			if err != nil {
+				return nil, err
+			}
 			elem := elemType(optimizer.ExprType(uc.ArrExpr)).Name
 			for _, d := range elems {
 				d = coerceUnnestElem(ctx, d, elem)

@@ -26,6 +26,8 @@ import (
 //   - RTE_RELATION — a base-table leaf with a non-partial UNIQUE index whose
 //     every column is equated, by a plain `=` between operands of one type, to
 //     something on the left-hand side (`relation_has_unique_index_for`).
+//   - RTE_SUBQUERY in the FROM of a body that is pulled up itself, such as a view
+//     with GROUP BY: groupedLeafDistinctFor and setOpLeafDistinctFor.
 //
 // Everything else answers false, which keeps the SpecialJoinInfo — the
 // pre-M0145-0008ae behaviour, never a wrong answer. Restriction clauses that
@@ -79,6 +81,14 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning, quals []Expr,
 		// The derived leaf has exactly one output column, so any equated
 		// RHS column is col0.
 		return pb.distinct
+	}
+	pairs := make([]joinKeyPair, len(rhsCols))
+	for i, name := range rhsCols {
+		pairs[i] = joinKeyPair{rel: [2]int{0, -1}, col: [2]string{name}}
+	}
+	// A view or another subquery in the FROM of the body: query_is_distinct_for.
+	if leaf := pb.leafScans[0]; setOpLeafDistinctFor(leaf, 0, pairs) || groupedLeafDistinctFor(leaf, 0, pairs) {
+		return true
 	}
 	// A foreign table has no unique index.
 	scan, ok := pb.leafScans[0].(*SeqScan)

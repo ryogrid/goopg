@@ -572,7 +572,11 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 		return nil
 	}
 	if sq, ok := n.(*SubqueryScan); ok && trivial[sq] {
-		return stripPlanRebuild(sq.Child, trivial)
+		body := stripPlanRebuild(sq.Child, trivial)
+		if top, ok := body.(interface{ setElided() }); ok {
+			top.setElided() // body is a copy
+		}
+		return body
 	}
 	return mapPlanChildren(n, func(c Node) Node {
 		return stripPlanRebuild(c, trivial)

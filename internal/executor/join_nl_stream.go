@@ -157,6 +157,11 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 	if err := o.left.Open(ctx); err != nil {
 		return err
 	}
+	// RIGHT and FULL need the rows in the same order in every pass.
+	runsAgain := rescansItself(o.right) && o.plan.Type != optimizer.JoinTypeRight && o.plan.Type != optimizer.JoinTypeFull
+	if runsAgain {
+		borrowForeignRows(o.right)
+	}
 	if err := o.right.Open(ctx); err != nil {
 		_ = o.left.Close()
 		return err
@@ -197,8 +202,7 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		// store_sales (M0146-0010b, design doc m0146-0010-materialize-node.md
 		// §7).
 		inner = rs
-	} else if rescansItself(o.right) && o.plan.Type != optimizer.JoinTypeRight && o.plan.Type != optimizer.JoinTypeFull {
-		// RIGHT and FULL need the rows in the same order in every pass.
+	} else if runsAgain {
 		inner = &rescanByReexec{op: o.right, ctx: ctx, reopen: true}
 	} else if nlBareReexec {
 		// The strict bare-inner arm: no Materialize node means PG's cost

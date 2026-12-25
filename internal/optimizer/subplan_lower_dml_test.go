@@ -23,7 +23,7 @@ import (
 // param slots and its inner plan is rewritten to read them.
 func TestLowerUpdateWhereExists(t *testing.T) {
 	cat := threeTablesCatalog(t)
-	node, err := Plan(parseOne(t, `update t1 set x = 0 where x = 7 or exists (select 1 from t2 where t2.y = t1.x)`), cat)
+	node, err := Plan(parseOne(t, `update t1 set x = 0 where x = 7 or exists (select 1 from t2 where t2.y > t1.x)`), cat)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}

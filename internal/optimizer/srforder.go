@@ -58,6 +58,17 @@ func isSetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	return slices.ContainsFunc(parsefunc.NewCatalog(cat).RoutinesByArity(name), expandsAsUserSRF)
 }
 
+// alwaysReturnsSet reports that all functions fc can mean return sets, as the
+// types of its arguments are not known.
+func alwaysReturnsSet(fc *parser.FuncCall, cat catalog.Catalog) bool {
+	if !isSetCall(fc, cat) {
+		return false
+	}
+	rc := funcCallAsWritten(fc)
+	name := parsefunc.FuncName{Schema: rc.name.Schema, Name: rc.name.Name, NArgs: len(rc.args), ArgNames: rc.argNames, Variadic: rc.variadic}
+	return !slices.ContainsFunc(parsefunc.NewCatalog(cat).RoutinesByArity(name), func(r *catalog.Routine) bool { return !r.ReturnsSet })
+}
+
 // withSetKeys adds the set-returning ORDER BY items that are not in the select
 // list to its end, as findTargetlistEntrySQL92 does: they make rows, too. items
 // has the ORDER BY of s with names and positions replaced. The caller drops the

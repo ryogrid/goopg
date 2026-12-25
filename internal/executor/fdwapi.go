@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -324,6 +325,55 @@ func openForeignRels(ctx *Context, plan *optimizer.ForeignScan) error {
 	return nil
 }
 
+// BeginForeignScans begins the foreign scans of node, which is to be opened with
+// ctx later: ExecutorStart does that when a cursor is declared, and with it the
+// remote transactions begin. A scan that is left out here begins when it is
+// opened.
+func BeginForeignScans(ctx *Context, node optimizer.Node) error {
+	scans := optimizer.ForeignScans(node)
+	if len(scans) == 0 {
+		return nil
+	}
+	pruned := prunedPartitions(ctx, node)
+	for _, scan := range scans {
+		routine, ok := scan.Routine.(FdwExecRoutine)
+		if !ok || !scan.Planned || scan.Operation != optimizer.ForeignSelect || vanished(ctx, scan) || ctx.begunScans[scan] != nil ||
+			slices.ContainsFunc(scan.BaseRels(), func(r *optimizer.ForeignScan) bool { return pruned[r.Table.OID] }) {
+			continue
+		}
+		if err := openForeignRels(ctx, scan); err != nil {
+			return err
+		}
+		state, err := routine.BeginForeignScan(ctx, scan)
+		if err != nil {
+			return err
+		}
+		if ctx.begunScans == nil {
+			ctx.begunScans = map[*optimizer.ForeignScan]ForeignScanState{}
+		}
+		ctx.begunScans[scan] = state
+	}
+	return nil
+}
+
+// vanished tells whether the child table of scan was dropped after the planning.
+func vanished(ctx *Context, scan *optimizer.ForeignScan) bool {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok || !scan.SkipIfVanished {
+		return false
+	}
+	_, exists := im.LookupTableByOID(scan.Table.OID, catalog.NamespaceDBOid(scan.Table.DBOid))
+	return !exists
+}
+
+// EndForeignScans ends those scans of BeginForeignScans that nothing has opened.
+func (c *Context) EndForeignScans() {
+	for _, state := range c.begunScans {
+		_ = state.End()
+	}
+	c.begunScans = nil
+}
+
 // Open is ExecInitForeignScan, or ExecReScanForeignScan for an open scan.
 func (o *foreignScanOp) Open(ctx *Context) error {
 	if o.state != nil {
@@ -346,19 +396,18 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		return err
 	}
 	o.ctx = ctx
-	o.vanished = false
-	if o.plan.SkipIfVanished {
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if _, exists := im.LookupTableByOID(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)); !exists {
-				o.vanished = true
-				return nil
-			}
-		}
+	if o.vanished = vanished(ctx, o.plan); o.vanished {
+		return nil
 	}
 	if o.plan.Operation == optimizer.ForeignSelect {
-		state, err := routine.BeginForeignScan(ctx, o.plan)
-		if err != nil {
-			return err
+		state := ctx.begunScans[o.plan]
+		if state != nil {
+			delete(ctx.begunScans, o.plan)
+		} else {
+			var err error
+			if state, err = routine.BeginForeignScan(ctx, o.plan); err != nil {
+				return err
+			}
 		}
 		if s, ok := state.(ForeignScanContinuer); ok && o.ended != nil && o.endedIn == ctx {
 			s.Continue(o.ended)

@@ -11,7 +11,7 @@ import (
 // locked relation may be on the nullable side of an outer join that
 // reduceOuterJoins has left. A WHERE clause outside of this subquery or view would
 // count, too; there the error is left out.
-func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) error {
+func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog, scope *rtableScope) error {
 	if lock.inherited.filtered {
 		return nil
 	}
@@ -25,13 +25,13 @@ func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBin
 			nullable = append(slices.Clip(nullable), j.Right)
 		}
 		for _, rv := range nullable {
-			if m := rowMarkOf(rv, lock, bindings, cat); m.strength != 0 {
+			if m := rowMarkOf(rv, lock, bindings, cat, scope); m.strength != 0 {
 				return &PlanError{Pos: -1, Code: "0A000",
 					Message: m.parsed.String() + " cannot be applied to the nullable side of an outer join"}
 			}
 		}
 		if inner, ok := j.Right.GroupedJoin(); ok {
-			if err := checkLockedNullable(inner, lock, bindings, cat); err != nil {
+			if err := checkLockedNullable(inner, lock, bindings, cat, scope); err != nil {
 				return err
 			}
 		}
@@ -42,18 +42,21 @@ func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBin
 
 // rowMarkOf is the lock on a FROM item, or on one inside it for a join in
 // parentheses.
-func rowMarkOf(rv parser.RangeVar, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) inheritedLock {
-	if rv.InParentheses() {
+func rowMarkOf(rv parser.RangeVar, lock lockScope, bindings []rangeBinding, cat catalog.Catalog, scope *rtableScope) inheritedLock {
+	if rv.InParentheses() || rv.GroupedJoinUnaliased {
 		if !rv.GroupedJoinUnaliased {
 			// An alias does not hide the tables from OF.
 			lock = lockScope{inherited: lock.passTo(rv.Alias), clauses: lock.clauses}
 		}
 		for _, in := range rv.Subquery.From {
-			if m := rowMarkOf(in, lock, bindings, cat); m.strength != 0 {
+			if m := rowMarkOf(in, lock, bindings, cat, scope); m.strength != 0 {
 				return m
 			}
 		}
 		return inheritedLock{}
+	}
+	if leaf := scope.chainLeaf(rv); leaf != nil {
+		return rowMarkOf(leaf.rv, leaf.body.lockIn(lock), nil, leaf.cat, nil)
 	}
 	name := rv.Alias
 	if name == "" {

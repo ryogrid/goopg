@@ -173,6 +173,7 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 			v.typeName, v.isBool, v.isUnique = k.typ.Name, k.typ.Name == "bool", k.unique
 			if !info.inhParent {
 				v.stats = k.stats
+				v.probe = actualRangeProbe(exprKeyTable(info.table, []exprKey{*k}), k.name)
 			}
 			return v
 		}
@@ -460,8 +461,7 @@ func derivedColumnIsUnique(idx int, n Node, depth int) bool {
 		if x.Left == nil || x.Right == nil {
 			return false
 		}
-		lw := len(x.Left.Output())
-		if idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return derivedColumnIsUnique(idx-lw, x.Right, depth+1)
 		}
 		return derivedColumnIsUnique(idx, x.Left, depth+1)
@@ -1131,7 +1131,10 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 	tuples := float64(s.relInfos[i].baseRows)
 	s1 := 0.0
 	s1disjoint := 0.0
-	for _, elem := range e.List {
+	for _, elem := range estimatedElements(e) {
+		if _, isNull := elem.(*NullConst); isNull {
+			continue // matches nothing
+		}
 		if !isConstExpr(elem) {
 			return decline()
 		}
@@ -1451,48 +1454,65 @@ func (s *searchCtx) mergeJoinTuples(mergeClauses []*restrictInfo, outerRows, inn
 	return clampRowEst(outerRows * innerRows * sel)
 }
 
-// estimateHashBucketSize is `estimate_hash_bucket_stats` (selfuncs.c:4060)
-// reduced to the fraction it exists to produce: what share of the inner
-// relation lands in the bucket an average outer probe walks. take2 P2-11.
-//
-// B-16 (P2-11b) landed the MCV half: the 1/ndistinct fraction is scaled up by
-// the most-common-value frequency over the average frequency, clamped to
-// [1e-6, 1], and a default-ndistinct key reports Max(0.1, mcv_freq) instead of
-// being skipped.
-//
-// SCOPE: the 1/nbuckets arm is OUT. PG starts from 1/nbuckets when ndistinct
-// exceeds the executor's bucket count and only then falls to 1/ndistinct;
-// nbuckets is a build-geometry input that would have to be widened through
-// `addHashJoinPath`'s signature to reach this site. Without it a
-// highly-distinct key prices CHEAPER than upstream (1/nd < 1/nbuckets when
-// nd > nbuckets).
-//
-// The point of the term is the one thing goopg's hash cost could not see: a
-// hash join keyed on a LOW-ndistinct column has long buckets, so every probe
-// walks many tuples, while a unique key gives one. Priced without it, the two
-// cost the same — the degeneracy `reselectDegenerateHashKeys` was written to
-// work around (Q78's collapsed bucket, M0125-0035b).
-//
-// Returns 0 only when no hash clause has an inner-side operand. A key
-// without statistics is NOT skipped: like PG it gets the default ndistinct
-// and the 0.1 bucket (M0146-0005 slice 5).
-func (s *searchCtx) estimateHashBucketSize(clauses []*restrictInfo, innerRelids RelSet) float64 {
-	// No search context (a hand-built unit-test pair) has no planner state
-	// to examine a key against: report "no information", as before.
-	if s == nil {
-		return 0
-	}
-	// PG takes the SMALLEST bucketsize over the hash clauses: "we use the
-	// smallest bucketsize estimated for any individual hashclause", because the
-	// most selective key is the one that spreads the table.
+// hashKeyBucket is what estimate_hash_bucket_stats knows of a hash key before it
+// is told the number of buckets.
+type hashKeyBucket struct {
+	distinct float64 // of the rows that pass the restrictions; 0 if not known
+	skew     float64 // the most common value against the average one, at least 1
+	mcvFreq  float64
+}
+
+// hashKeyBuckets are the keys of a hash join on its inner side. Without any, the
+// walk through the buckets is not priced.
+type hashKeyBuckets []hashKeyBucket
+
+// fraction is innerbucketsize of final_cost_hashjoin: the share of the inner
+// relation in the bucket that an average outer row reads, for the key that
+// spreads the rows best.
+func (keys hashKeyBuckets) fraction(nbuckets float64) float64 {
 	best := 0.0
+	for i, k := range keys {
+		// "If ndistinct isn't real, punt": also for a key without statistics,
+		// such as the output of a subquery (M0146-0005 slice 5).
+		frac := math.Max(0.1, k.mcvFreq)
+		if k.distinct > 0 {
+			frac = 1 / math.Min(k.distinct, nbuckets) * k.skew
+			frac = math.Min(math.Max(frac, 1e-6), 1)
+		}
+		if i == 0 || frac < best {
+			best = frac
+		}
+	}
+	return best
+}
+
+// mcvFreq is innermcvfreq of final_cost_hashjoin.
+func (keys hashKeyBuckets) mcvFreq() float64 {
+	least := 0.0
+	for i, k := range keys {
+		if i == 0 || k.mcvFreq < least {
+			least = k.mcvFreq
+		}
+	}
+	return least
+}
+
+// hashKeyBucketsOf is estimate_hash_bucket_stats (selfuncs.c) for the operands of
+// the clauses that belong to innerRelids, but for what depends on the number of
+// buckets: that is another one for every path.
+func (s *searchCtx) hashKeyBucketsOf(clauses []*restrictInfo, innerRelids RelSet) hashKeyBuckets {
+	// No search context (a hand-built unit-test pair) has no planner state
+	// to examine a key against: report "no information".
+	if s == nil {
+		return nil
+	}
+	var out hashKeyBuckets
 	for _, ri := range clauses {
 		if ri == nil {
 			continue
 		}
 		// The operand on the INNER side is the one that was hashed.
-		key := ri.rightKey
-		relids := ri.rightRelids
+		key, relids := ri.rightKey, ri.rightRelids
 		if !relsSubset(ri.rightRelids, innerRelids) {
 			key, relids = ri.leftKey, ri.leftRelids
 		}
@@ -1500,65 +1520,28 @@ func (s *searchCtx) estimateHashBucketSize(clauses []*restrictInfo, innerRelids 
 			continue
 		}
 		v := s.examineJoinVar(key, relids)
-		// M0146-0005 slice 5: no `continue` for a key without statistics.
-		// PG's estimate_hash_bucket_stats calls get_variable_numdistinct for
-		// every hash key; a stats-less key (a derived relation's GROUP BY
-		// output, an expression) comes back isdefault on a relation of 200+
-		// rows and takes the Max(0.1, mcv_freq) arm below — ten entries per
-		// bucket. Skipping it priced TPC-DS Q79's hash of a 1131-row
-		// aggregated subquery with no bucket walk at all (goopg 22509 vs
-		// PG's 37599 for the same join), so the hash join beat PG's
-		// nested loop into customer_pkey.
-		// `mcv_freq`: the first MCV entry is the most common value
-		// (ColumnStats.MCV is stored Frequency-desc, catalog.go:1809).
-		mcvFreq := 0.0
-		if v.stats != nil && len(v.stats.MCV) > 0 {
-			mcvFreq = v.stats.MCV[0].Frequency
-		}
-		nd, isDefault := getVariableNumDistinct(v)
-		if isDefault || nd <= 0 {
-			// PG's isdefault arm: Max(0.1, mcv_freq). An explicit decision,
-			// not an oversight: the old code SKIPPED a default-ndistinct
-			// clause so a guess could never steer the cost, but upstream
-			// deliberately steers here — 0.1 discourages hashing a large
-			// unknown inner, while a known-hot MCV steers harder. As one
-			// smallest-wins candidate it can only lose to a measured
-			// selective key; an all-default key set reports PG's 0.1
-			// instead of "no information".
-			frac := math.Max(0.1, mcvFreq)
-			if best == 0 || frac < best {
-				best = frac
-			}
-			continue
-		}
+		var k hashKeyBucket
 		nullFrac := 0.0
 		if v.stats != nil {
 			nullFrac = v.stats.NullFrac
+			if len(v.stats.MCV) > 0 {
+				k.mcvFreq = v.stats.MCV[0].Frequency // the most common one is the first
+			}
 		}
-		// `avgfreq` is over the RAW relation (unscaled ndistinct) — PG
-		// computes it before the restriction-clause adjustment below.
-		avgFreq := (1.0 - nullFrac) / nd
-		// Restriction clauses are assumed to thin rows uniformly: scale the
-		// distinct count by filtered/raw. Skipped when either count is
-		// unknown (a zero `rows` is a hand-built context without filter
-		// info, not a truly empty relation).
-		if v.rows > 0 && v.tuples > 0 {
-			nd = clampRowEst(nd * v.rows / v.tuples)
+		if nd, isDefault := getVariableNumDistinct(v); !isDefault && nd > 0 {
+			k.distinct, k.skew = nd, 1
+			// The average frequency in the raw relation, before the
+			// restrictions are taken into account.
+			if avgFreq := (1 - nullFrac) / nd; avgFreq > 0 && k.mcvFreq > avgFreq {
+				k.skew = k.mcvFreq / avgFreq
+			}
+			if v.rows > 0 && v.tuples > 0 {
+				k.distinct = clampRowEst(nd * v.rows / v.tuples)
+			}
 		}
-		frac := 1.0 / nd
-		if avgFreq > 0 && mcvFreq > avgFreq {
-			frac *= mcvFreq / avgFreq
-		}
-		if frac < 1e-6 {
-			frac = 1e-6
-		} else if frac > 1 {
-			frac = 1
-		}
-		if best == 0 || frac < best {
-			best = frac
-		}
+		out = append(out, k)
 	}
-	return best
+	return out
 }
 
 // mergeScanSel is what a merge join reads of each input, in the join's own

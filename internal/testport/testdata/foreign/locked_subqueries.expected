@@ -1,0 +1,149 @@
+-- Subqueries with outputs that are computed, joined by the clauses of a query with
+-- a locking clause.
+create table lsq_a (id int primary key, v int, w text); insert into lsq_a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table lsq_b (id int primary key, v int, w text); insert into lsq_b select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table lsq_c as select * from lsq_a where id < 50; vacuum analyze lsq_a, lsq_b, lsq_c;
+SELECT 49
+VACUUM
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server lo foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server lo options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table lsq_fa (id int, v int, w text) server lo options (table_name 'lsq_a'); create foreign table lsq_fb (id int, v int, w text) server lo options (table_name 'lsq_b');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create foreign table lsq_fc (id int, v int, w text) server lo options (table_name 'lsq_c');
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select * from lsq_c c left join (select 13, a.id from lsq_fa a) ss on c.id = ss.id for update of c;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ LockRows
+   Output: c.id, c.v, c.w, (13), a.id, c.ctid, a.*
+   ->  Hash Right Join
+         Output: c.id, c.v, c.w, (13), a.id, c.ctid, a.*
+         Hash Cond: (a.id = c.id)
+         ->  Foreign Scan on public.lsq_fa a
+               Output: a.id, a.*, 13
+               Remote SQL: SELECT id, v, w FROM public.lsq_a
+         ->  Hash
+               Output: c.id, c.v, c.w, c.ctid
+               ->  Seq Scan on public.lsq_c c
+                     Output: c.id, c.v, c.w, c.ctid
+(12 rows)
+
+explain (verbose, costs off) select * from lsq_c c left join (select a.*, coalesce(a.w || b.w, 'foobar') from lsq_fa a join lsq_fb b on a.id = b.id and a.id < 100) ss on c.id = ss.id for update of c;
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
+ LockRows
+   Output: c.id, c.v, c.w, a.id, a.v, a.w, (COALESCE((a.w || b.w), 'foobar'::text)), c.ctid, a.*, b.*
+   ->  Hash Right Join
+         Output: c.id, c.v, c.w, a.id, a.v, a.w, (COALESCE((a.w || b.w), 'foobar'::text)), c.ctid, a.*, b.*
+         Hash Cond: (a.id = c.id)
+         ->  Hash Join
+               Output: a.id, a.v, a.w, a.*, b.*, COALESCE((a.w || b.w), 'foobar'::text)
+               Hash Cond: (b.id = a.id)
+               ->  Foreign Scan on public.lsq_fb b
+                     Output: b.*, b.id, b.w
+                     Remote SQL: SELECT id, v, w FROM public.lsq_b
+               ->  Hash
+                     Output: a.id, a.v, a.w, a.*
+                     ->  Foreign Scan on public.lsq_fa a
+                           Output: a.id, a.v, a.w, a.*
+                           Remote SQL: SELECT id, v, w FROM public.lsq_a WHERE ((id < 100))
+         ->  Hash
+               Output: c.id, c.v, c.w, c.ctid
+               ->  Seq Scan on public.lsq_c c
+                     Output: c.id, c.v, c.w, c.ctid
+(20 rows)
+
+explain (verbose, costs off) select * from lsq_fc c left join (select a.*, coalesce(a.w || b.w, 'foobar') from lsq_fa a join lsq_fb b on a.id = b.id and a.id < 100) ss on c.id = ss.id order by c.id for update of c;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ LockRows
+   Output: c.id, c.v, c.w, a.id, a.v, a.w, (COALESCE((a.w || b.w), 'foobar'::text)), c.*, a.*, b.*
+   ->  Merge Left Join
+         Output: c.id, c.v, c.w, a.id, a.v, a.w, (COALESCE((a.w || b.w), 'foobar'::text)), c.*, a.*, b.*
+         Merge Cond: (c.id = a.id)
+         ->  Foreign Scan on public.lsq_fc c
+               Output: c.id, c.v, c.w, c.*
+               Remote SQL: SELECT id, v, w FROM public.lsq_c ORDER BY id ASC NULLS LAST FOR UPDATE
+         ->  Materialize
+               Output: a.id, a.v, a.w, a.*, b.*, (COALESCE((a.w || b.w), 'foobar'::text))
+               ->  Merge Join
+                     Output: a.id, a.v, a.w, a.*, b.*, COALESCE((a.w || b.w), 'foobar'::text)
+                     Merge Cond: (a.id = b.id)
+                     ->  Sort
+                           Output: a.id, a.v, a.w, a.*
+                           Sort Key: a.id
+                           ->  Foreign Scan on public.lsq_fa a
+                                 Output: a.id, a.v, a.w, a.*
+                                 Remote SQL: SELECT id, v, w FROM public.lsq_a WHERE ((id < 100))
+                     ->  Sort
+                           Output: b.*, b.id, b.w
+                           Sort Key: b.id
+                           ->  Foreign Scan on public.lsq_fb b
+                                 Output: b.*, b.id, b.w
+                                 Remote SQL: SELECT id, v, w FROM public.lsq_b
+(25 rows)
+
+-- the lock reaches the tables of the subquery, which an outer join must not extend
+explain (verbose, costs off) select * from lsq_c c left join (select 13, a.id from lsq_a a) ss on c.id = ss.id for update;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+explain (verbose, costs off) select * from lsq_c c left join (select 13, a.id from lsq_a a) ss on c.id = ss.id for update of ss;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+explain (verbose, costs off) select * from lsq_c c join (select 13 x, a.id from lsq_a a left join lsq_b b on a.id = b.id) ss on c.id = ss.id for update of ss;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+explain (costs off) select * from lsq_c c left join (select 13 x, a.id from lsq_a a) ss on c.id = ss.id where ss.id < 20 for update;
+                     QUERY PLAN                     
+----------------------------------------------------
+ LockRows
+   ->  Merge Join
+         Merge Cond: (c.id = a.id)
+         ->  Sort
+               Sort Key: c.id
+               ->  Seq Scan on lsq_c c
+         ->  Index Scan using lsq_a_pkey on lsq_a a
+               Index Cond: (id < 20)
+(8 rows)
+
+create view lsq_v as select a.id, b.w, 5 five from lsq_a a join lsq_b b on a.id = b.id;
+CREATE VIEW
+explain (verbose, costs off) select * from lsq_c c left join lsq_v on c.id = lsq_v.id for update of lsq_v;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+with q as (select id, 3 z from lsq_a) select * from lsq_c c left join q on c.id = q.id where c.id < 3 order by c.id for update;
+ id | v | w | id | z 
+----+---+---+----+---
+  1 | 1 | 1 |  1 | 3
+  2 | 2 | 2 |  2 | 3
+(2 rows)
+
+select c.id, ss.k, ss.id from lsq_c c left join (select 13 k, a.id from lsq_a a where a.id % 2 = 0) ss on c.id = ss.id where c.id < 4 order by 1 for update of c;
+ id | k  | id 
+----+----+----
+  1 |    |   
+  2 | 13 |  2
+  3 |    |   
+(3 rows)
+
+select c.id, ss.k, ss.id from lsq_c c left join (select 13 k, a.id from lsq_fa a where a.id % 2 = 0) ss on c.id = ss.id where c.id < 4 order by 1 for update of c;
+ id | k  | id 
+----+----+----
+  1 |    |   
+  2 | 13 |  2
+  3 |    |   
+(3 rows)
+
+select c.id, ss.k, ss.id from (select 13 k, a.id from lsq_fa a where a.id % 2 = 0) ss right join lsq_fc c on c.id = ss.id where c.id < 4 order by 1 for share of c nowait;
+ id | k  | id 
+----+----+----
+  1 |    |   
+  2 | 13 |  2
+  3 |    |   
+(3 rows)
+

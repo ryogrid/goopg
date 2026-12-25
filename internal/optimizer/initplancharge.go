@@ -43,6 +43,16 @@ type InitPlanCharge struct {
 	// It sits on the subquery's own top node, which survives the trivial
 	// SubqueryScan strip. P0-E27.
 	partialWall bool
+	// elided marks the top node of a subquery whose Subquery Scan is gone.
+	elided bool
+}
+
+func (c *InitPlanCharge) setElided()     { c.elided = true }
+func (c *InitPlanCharge) isElided() bool { return c.elided }
+
+func isElided(n Node) bool {
+	c, ok := n.(interface{ isElided() bool })
+	return ok && c.isElided()
 }
 
 // isPartialWall reports the P0-E27 mark.

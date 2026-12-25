@@ -44,7 +44,7 @@ func parsePLpgSQLBody(body string) (*plpgsql.Block, error) {
 func compilePLpgSQL(ctx *Context, r *catalog.Routine, pos int) (*plpgsql.Block, error) {
 	b, err := parsePLpgSQLBody(r.Body)
 	if err == nil {
-		err = checkReturns(r, b)
+		err = checkCompiled(r, b)
 	}
 	if err == nil {
 		return b, nil
@@ -68,6 +68,66 @@ func compilePLpgSQL(ctx *Context, r *catalog.Routine, pos int) (*plpgsql.Block, 
 func compileError(se *plpgsql.SyntaxError, name, body string) *ExecError {
 	return &ExecError{Code: se.Code, Message: se.Message, Hint: se.Hint,
 		Context: fmt.Sprintf("compilation of PL/pgSQL function \"%s\" near line %d", name, bodyLine(body, se.Near))}
+}
+
+// checkCompiled has the checks of the compiler that need the signature of the routine.
+func checkCompiled(r *catalog.Routine, b *plpgsql.Block) error {
+	if err := checkReturns(r, b); err != nil {
+		return err
+	}
+	for _, t := range b.Unknown {
+		if !isRoutineVariable(r, t.Name) {
+			msg := fmt.Sprintf("\"%s\" is not a known variable", t.Name)
+			if t.Loop {
+				msg = "loop variable of loop over rows must be a record variable or list of scalar variables"
+			}
+			return &plpgsql.SyntaxError{Code: "42601", Pos: t.Pos, Near: t.Pos, Message: msg}
+		}
+	}
+	return nil
+}
+
+// isRoutineVariable reports whether name is a parameter or a variable that every body has.
+func isRoutineVariable(r *catalog.Routine, name string) bool {
+	switch {
+	case name == "found", strings.HasPrefix(name, "$"):
+		return true
+	case r.ReturnType.Name == "trigger" && (name == "new" || name == "old"):
+		return true
+	case r.ReturnType.Name == "trigger" || r.ReturnType.Name == "event_trigger":
+		if strings.HasPrefix(name, "tg_") {
+			return true
+		}
+	}
+	return slices.Contains(r.ArgNames, name)
+}
+
+// textDDL are the first words of statements of which some are read as text only.
+var textDDL = map[string]bool{"create": true, "alter": true, "drop": true, "grant": true, "revoke": true, "comment": true, "reassign": true, "security": true}
+
+// checkQueries is check_sql_expr for the SQL statements of the body.
+func checkQueries(b *plpgsql.Block) error {
+	for _, q := range b.Queries {
+		word, _, _ := strings.Cut(strings.ToLower(q.Text), " ")
+		text, at := q.Text, q.Pos
+		if q.Select {
+			const verb = "SELECT "
+			text, at = verb+text, at-len(verb)
+		} else if textDDL[strings.TrimSpace(word)] {
+			continue
+		}
+		var se *parser.SyntaxError
+		if _, err := parser.Parse(text); errors.As(err, &se) {
+			ee := syntaxError(err).(*ExecError)
+			if strings.HasSuffix(ee.Message, "at end of input") {
+				at += len(text)
+			} else {
+				at += se.Pos
+			}
+			return &plpgsql.SyntaxError{Code: ee.Code, Message: ee.Message, Hint: ee.Hint, Pos: max(at, 0), Near: q.Pos}
+		}
+	}
+	return nil
 }
 
 // checkReturns has the checks of make_return_stmt, make_return_next_stmt and
@@ -152,6 +212,8 @@ type plpgsqlFrame struct {
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// blockSlots has the slots of the variables of nested blocks.
 	blockSlots map[blockVariable]int
+	// loopSlots has those of the variables of integer FOR loops.
+	loopSlots map[*plpgsql.ForStmt]int
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
 	// by SQL-issuing statements (PERFORM, SELECT INTO, embedded DML, …) to
 	// whether the underlying query produced at least one row, and read via a
@@ -727,6 +789,9 @@ func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, 
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
+	if r.Language == "c" {
+		defer ctx.setCallArgs(x.Args)()
+	}
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -952,6 +1017,9 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 // in PG (pg_proc.proisstrict), so NULL args → NULL result here.
 func dispatchInternalFunction(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	name := strings.ToLower(r.Body)
+	if isRangeConstructor(r) {
+		return callRangeConstructor(ctx, r, args, pos)
+	}
 	for _, a := range args {
 		if a.Kind == KindNull {
 			return NullDatum, nil // strict
@@ -2146,15 +2214,20 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		key := s.Var
 		prevIdx, exists := frame.indexByName[key]
 		
-		// Always push a new slot for the loop variable.
-		idx := len(frame.values)
+		// The loop variable has one slot in the frame. It stays there after the loop, as the
+		// variables of blocks and the records inside the loop have theirs behind it.
+		idx, ok := frame.loopSlots[s]
+		if !ok {
+			idx = len(frame.values)
+			frame.types = append(frame.types, catalog.Type{Name: "integer"})
+			frame.values = append(frame.values, NullDatum)
+			if frame.loopSlots == nil {
+				frame.loopSlots = map[*plpgsql.ForStmt]int{}
+			}
+			frame.loopSlots[s] = idx
+		}
 		frame.indexByName[key] = idx
-		frame.types = append(frame.types, catalog.Type{Name: "integer"})
-		frame.values = append(frame.values, NullDatum)
 		defer func() {
-			// Restore frame state.
-			frame.values = frame.values[:idx]
-			frame.types = frame.types[:idx]
 			if exists {
 				frame.indexByName[key] = prevIdx
 			} else {
@@ -3289,8 +3362,8 @@ func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (D
 		}
 		return v, nil
 	}
-	if !toRecord && !toText {
-		if f := outputFuncFor(ctx, typ); f.kind != outputArray && f.kind != outputRecord && f.kind != outputRange {
+	if !toRecord && !toText && !rangeColumnType(ctx, typ.Name) {
+		if f := outputFuncFor(ctx, typ); f.kind != outputArray && f.kind != outputRecord && f.kind != outputRange && f.kind != outputMultirange {
 			return v, nil
 		}
 	}
@@ -3753,7 +3826,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
 		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
-			optimizer.HasProcOperators(left, x.Op) || optimizer.HasProcOperators(right, x.Op) ||
+			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
@@ -3867,6 +3940,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					args = append(args, bound)
 				}
 			}
+			if isHstoreTypeName(optimizer.ExprType(base).Name) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore allows only one subscript"})
+			}
 			return &optimizer.FuncCall{Name: "array_slice", Args: args}, nil
 		}
 		baseExpr, indexes := optimizer.SubscriptChain(x)
@@ -3877,6 +3953,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, err
 			}
 			args = append(args, arg)
+		}
+		if isHstoreTypeName(optimizer.ExprType(args[0]).Name) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore subscript"})
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name

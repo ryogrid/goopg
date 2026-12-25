@@ -39,7 +39,7 @@ func binaryCopyStream(t *testing.T, cols []catalog.Column, rows []Row) []byte {
 	out := CopyBinaryHeader()
 	for _, r := range rows {
 		var err error
-		out, err = AppendCopyBinaryRow(out, r, cols)
+		out, err = AppendCopyBinaryRow(nil, out, r, cols)
 		if err != nil {
 			t.Fatalf("AppendCopyBinaryRow: %v", err)
 		}

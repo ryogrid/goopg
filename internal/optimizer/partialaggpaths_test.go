@@ -382,7 +382,7 @@ func TestPartialAggVerdictCrossesTheSpillThreshold(t *testing.T) {
 	}
 	// Sanity: the flip must be attributable to the threshold, i.e. the group
 	// count on the spilling side really does exceed what the budget holds.
-	entry := hashAggEntrySize(1, 100)
+	entry := hashAggEntrySize(1, 100, 0)
 	if got := float64(cp.workMem) / entry; got > 50_000_000 {
 		t.Fatalf("fixture does not actually spill: %v groups fit in the budget", got)
 	}

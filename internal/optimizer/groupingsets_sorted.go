@@ -137,7 +137,7 @@ func mixedGroupingRollups(cp costParams, a *Aggregate, seed *Path, inputRows flo
 	if !ok {
 		return nil, nil, false
 	}
-	entry := hashAggEntrySize(len(a.Aggs), float64(pathWidth(seed)))
+	entry := aggClauseCosts(cp, a, aggSplitSimple).hashEntrySize(len(a.Aggs), float64(pathWidth(seed)))
 	avail := float64(cp.workMem)
 	scale := math.Max(avail/(20.0*float64(len(a.Rollups))), 1.0)
 	capacity := int(math.Floor(avail / scale))

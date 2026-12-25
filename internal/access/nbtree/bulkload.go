@@ -268,12 +268,19 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	for i, e := range entries {
 		items[i] = item{ptr: e.Ptr, key: e.Key}
 	}
-	sortBulkItems(bt.format(), items)
+	if !opts.Distinct {
+		sortBulkItems(bt.format(), items)
+	}
 
 	// Phase 1: build leaf level with deduplication (M0047-0003).
 	// Same-key entries are grouped into posting-list items so a key
 	// with N duplicates occupies one page slot instead of N.
-	leafRaws := deduplicateToRawItems(bt.format(), items)
+	var leafRaws []rawItem
+	if opts.Distinct {
+		leafRaws = bt.format().itemsToRawItems(items)
+	} else {
+		leafRaws = deduplicateToRawItems(bt.format(), items)
+	}
 	leafLinks, err := bt.buildLevelRaw(leafRaws, BTLeaf, 0)
 	if err != nil {
 		metaSlot.Unlock()

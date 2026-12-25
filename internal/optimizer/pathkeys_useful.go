@@ -322,6 +322,7 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 				u.newClassMember(left, ri.leftRelids, id), u.newClassMember(right, ri.rightRelids, id))
 		}
 	}
+	linkClassMembers(u.classMembers)
 	// The clause of an outer join has the class of each of its keys
 	// (initialize_mergeclause_eclasses): what is equal to its left key serves it too.
 	for id, ms := range classes {
@@ -353,7 +354,98 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 			}
 		}
 	}
+	// A join above the search can merge by these, and by what is equal to them.
+	for _, k := range s.outsideKeys {
+		if !relsSubset(k.relids, joinrelids) {
+			continue
+		}
+		u.mergeExprs = append(u.mergeExprs, k.expr)
+		for id, ms := range classes {
+			if id < s.clauses.nclasses && slices.ContainsFunc(ms, func(m member) bool { return exprEqual(m.expr, k.expr) }) {
+				for _, m := range ms {
+					if m.relids != 0 && relsSubset(m.relids, joinrelids) && !exprEqual(m.expr, k.expr) {
+						u.mergeExprs = append(u.mergeExprs, m.expr)
+					}
+				}
+			}
+		}
+	}
 	return u
+}
+
+type outsideKey struct {
+	expr   Expr
+	relids RelSet
+}
+
+// outsideKeysOf returns the sides that are of the items of those equalities whose
+// other side is of leaves that are in no item. PostgreSQL's sub-problems of a FULL
+// JOIN or of join_collapse_limit see all clauses of the query.
+func outsideKeysOf(conjuncts []Expr, items, leaves []leafSpan) (out []outsideKey) {
+	if len(items) < 2 {
+		return nil
+	}
+	for _, c := range conjuncts {
+		eq, ok := c.(*BinaryOp)
+		if !ok || eq.Op != parser.OpEq || exprCarriesSublink(eq) {
+			continue
+		}
+		for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+			own, ok := relidsOfExpr(side[0], items)
+			if !ok || own == 0 {
+				continue
+			}
+			if _, inside := relidsOfExpr(side[1], items); inside {
+				continue
+			}
+			if other, ok := relidsOfExpr(side[1], leaves); ok && other != 0 {
+				out = append(out, outsideKey{orderedAs(side[0]), own})
+			}
+		}
+	}
+	return out
+}
+
+// linkClassMembers gives the members of a class, which come as the two sides of
+// each clause, one id only if clauses lead from one to the other. In {s, w} the
+// clauses s.x = w.y and s.k = w.k of one class do not make s.x and s.k equal: the
+// clause that does so can join a relation that is not in there yet.
+func linkClassMembers(ms []classMember) {
+	type memberOf struct {
+		id  int
+		key any
+	}
+	ids := make(map[memberOf]int, len(ms))
+	parent := make([]int, 0, len(ms))
+	find := func(i int) int {
+		for parent[i] != i {
+			i = parent[i]
+		}
+		return i
+	}
+	node := func(m *classMember) int {
+		k := memberOf{m.id, m.expr}
+		if m.keyOK {
+			k.key = m.key
+		}
+		n, seen := ids[k]
+		if !seen {
+			n = len(parent)
+			parent = append(parent, n)
+			ids[k] = n
+		}
+		return n
+	}
+	nodes := make([]int, len(ms))
+	for i := range ms {
+		nodes[i] = node(&ms[i])
+		if i%2 == 1 {
+			parent[find(nodes[i])] = find(nodes[i-1])
+		}
+	}
+	for i := range ms {
+		ms[i].id = find(nodes[i])
+	}
 }
 
 // nullableSidesOf names the outer joins that have all of relids on a nullable

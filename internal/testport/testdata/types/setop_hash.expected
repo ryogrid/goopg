@@ -1,0 +1,202 @@
+-- INTERSECT and EXCEPT, hashed and sorted.
+create table l as select (g * 7) % 50 as a, case when g % 9 > 0 then 'v' || g % 5 end as s from generate_series(1, 400) g;
+SELECT 400
+create table r as select g % 60 as a, case when g % 4 > 0 then 'v' || g % 6 end as s from generate_series(1, 300) g;
+SELECT 300
+create table e (a int, s text);
+CREATE TABLE
+analyze l;
+ANALYZE
+analyze r;
+ANALYZE
+create function side(i int) returns int volatile language plpgsql as $$ begin raise notice 'side %', i; return i; end $$;
+CREATE FUNCTION
+set max_parallel_workers_per_gather = 0;
+SET
+create view hashes(op, n, sum, s, min) as
+  select 'intersect' as op, count(*), sum(a), count(s), min(s) from (select * from l intersect select * from r) x union all
+  select 'intersect all', count(*), sum(a), count(s), min(s) from (select * from l intersect all select * from r) x union all
+  select 'except', count(*), sum(a), count(s), min(s) from (select * from l except select * from r) x union all
+  select 'except all', count(*), sum(a), count(s), min(s) from (select * from l except all select * from r) x union all
+  select 'except empty', count(*), sum(a), count(s), min(s) from (select * from l except all select * from e) x;
+CREATE VIEW
+explain (costs off) select * from l intersect all select * from r;
+       QUERY PLAN        
+-------------------------
+ HashSetOp Intersect All
+   ->  Seq Scan on l
+   ->  Seq Scan on r
+(3 rows)
+
+select * from hashes;
+      op       |  n  | sum  |  s  | min 
+---------------+-----+------+-----+-----
+ intersect     |  15 |  349 |   5 | v0
+ intersect all |  35 |  785 |  25 | v0
+ except        |  79 | 1946 |  45 | v0
+ except all    | 365 | 9015 | 331 | v0
+ except empty  | 400 | 9800 | 356 | v0
+(5 rows)
+
+set enable_hashagg = off;
+SET
+explain (costs off) select * from l intersect all select * from r;
+         QUERY PLAN         
+----------------------------
+ SetOp Intersect All
+   ->  Sort
+         Sort Key: l.a, l.s
+         ->  Seq Scan on l
+   ->  Sort
+         Sort Key: r.a, r.s
+         ->  Seq Scan on r
+(7 rows)
+
+select * from hashes;
+      op       |  n  | sum  |  s  | min 
+---------------+-----+------+-----+-----
+ intersect     |  15 |  349 |   5 | v0
+ intersect all |  35 |  785 |  25 | v0
+ except        |  79 | 1946 |  45 | v0
+ except all    | 365 | 9015 | 331 | v0
+ except empty  | 400 | 9800 | 356 | v0
+(5 rows)
+
+reset enable_hashagg;
+RESET
+-- the right input is not needed for an empty left one
+select a from e except select side(1);
+ a 
+---
+(0 rows)
+
+select a from e except all select side(1);
+ a 
+---
+(0 rows)
+
+set enable_hashagg = off;
+SET
+select a from e except select side(1);
+ a 
+---
+(0 rows)
+
+reset enable_hashagg;
+RESET
+explain (analyze, costs off, timing off, summary off, buffers off) select a from e except select a from r where a > 5;
+                   QUERY PLAN                   
+------------------------------------------------
+ HashSetOp Except (actual rows=0.00 loops=1)
+   ->  Seq Scan on e (actual rows=0.00 loops=1)
+   ->  Seq Scan on r (never executed)
+         Filter: (a > 5)
+(4 rows)
+
+select a from l where a < 3 except all select a from r where a = 1 order by a;
+ a 
+---
+ 0
+ 0
+ 0
+ 0
+ 0
+ 0
+ 0
+ 0
+ 1
+ 1
+ 1
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+(19 rows)
+
+select x.a, (select count(*) from (select a from l where l.a = x.a except all select a from r where r.a = x.a) y) from generate_series(45, 52) x(a);
+ a  | count 
+----+-------
+ 45 |     3
+ 46 |     3
+ 47 |     3
+ 48 |     3
+ 49 |     3
+ 50 |     0
+ 51 |     0
+ 52 |     0
+(8 rows)
+
+select 'a '::char(5) intersect select 'a'::text;
+ bpchar 
+--------
+ a    
+(1 row)
+
+select 'a '::char(5) as c intersect select 'a'::char(9);
+   c   
+-------
+ a    
+(1 row)
+
+select 1.0 as n intersect select 1.00;
+  n  
+-----
+ 1.0
+(1 row)
+
+select null::int intersect select null;
+ int4 
+------
+     
+(1 row)
+
+select count(*) from (select from l intersect select from r) x;
+ count 
+-------
+     1
+(1 row)
+
+-- an estimate that does not fit in work_mem makes it sort
+create table w as select g as a, repeat('x', g % 50) as s from generate_series(1, 20000) g;
+SELECT 20000
+analyze w;
+ANALYZE
+set work_mem = '64kB';
+SET
+explain (costs off) select * from w except select * from w where a > 100;
+           QUERY PLAN            
+---------------------------------
+ SetOp Except
+   ->  Sort
+         Sort Key: w.a, w.s
+         ->  Seq Scan on w
+   ->  Sort
+         Sort Key: w_1.a, w_1.s
+         ->  Seq Scan on w w_1
+               Filter: (a > 100)
+(8 rows)
+
+select count(*) from (select * from w except select * from w where a > 100) x;
+ count 
+-------
+   100
+(1 row)
+
+select count(*), sum(a) from (select * from w intersect all select * from w where a % 7 = 0) x;
+ count |   sum    
+-------+----------
+  2857 | 28578571
+(1 row)
+
+select sum(1 / (a - 700)) from (select * from w intersect all select * from w where a % 7 = 0) x;
+ERROR:  division by zero
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+

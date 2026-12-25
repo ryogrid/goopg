@@ -296,6 +296,12 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				if perr != nil {
 					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SyntaxError, Msg: perr.Error()}}
 				}
+				if bs, ok := ctx.Session.(*executor.BasicSession); ok && bs.SnapshotSet() && parsedLvl != ctx.Tx.Isolation {
+					// The transaction below would be another one, without the work of
+					// the statements before.
+					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.ActiveSQLTransaction,
+						Msg: "SET TRANSACTION ISOLATION LEVEL must be called before any query"}}
+				}
 				if parsedLvl != ctx.Tx.Isolation {
 					// Roll back the placeholder auto-commit tx so it does
 					// not consume an XID / leak SSI bookkeeping.
@@ -370,6 +376,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				}
 				if priorSess != nil {
 					sess.AdoptCatalogUndos(priorSess)
+					sess.AdoptDeferred(priorSess)
 				}
 				sess.SetOnCommitActions(priorOnCommit)
 			}

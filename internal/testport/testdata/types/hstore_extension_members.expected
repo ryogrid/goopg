@@ -1,0 +1,196 @@
+-- What a script of CREATE EXTENSION makes are members of the extension.
+create extension hstore;
+CREATE EXTENSION
+\dx+ hstore
+                           Objects in extension "hstore"
+                                 Object description                                 
+------------------------------------------------------------------------------------
+ cast from hstore to json
+ cast from hstore to jsonb
+ cast from text[] to hstore
+ function akeys(hstore)
+ function avals(hstore)
+ function defined(hstore,text)
+ function delete(hstore,hstore)
+ function delete(hstore,text)
+ function delete(hstore,text[])
+ function each(hstore)
+ function exist(hstore,text)
+ function exists_all(hstore,text[])
+ function exists_any(hstore,text[])
+ function fetchval(hstore,text)
+ function ghstore_compress(internal)
+ function ghstore_consistent(internal,hstore,smallint,oid,internal)
+ function ghstore_decompress(internal)
+ function ghstore_in(cstring)
+ function ghstore_options(internal)
+ function ghstore_out(ghstore)
+ function ghstore_penalty(internal,internal,internal)
+ function ghstore_picksplit(internal,internal)
+ function ghstore_same(ghstore,ghstore,internal)
+ function ghstore_union(internal,internal)
+ function gin_consistent_hstore(internal,smallint,hstore,integer,internal,internal)
+ function gin_extract_hstore(hstore,internal)
+ function gin_extract_hstore_query(hstore,internal,smallint,internal,internal)
+ function hs_concat(hstore,hstore)
+ function hs_contained(hstore,hstore)
+ function hs_contains(hstore,hstore)
+ function hstore(record)
+ function hstore(text,text)
+ function hstore(text[])
+ function hstore(text[],text[])
+ function hstore_cmp(hstore,hstore)
+ function hstore_eq(hstore,hstore)
+ function hstore_ge(hstore,hstore)
+ function hstore_gt(hstore,hstore)
+ function hstore_hash(hstore)
+ function hstore_hash_extended(hstore,bigint)
+ function hstore_in(cstring)
+ function hstore_le(hstore,hstore)
+ function hstore_lt(hstore,hstore)
+ function hstore_ne(hstore,hstore)
+ function hstore_out(hstore)
+ function hstore_recv(internal)
+ function hstore_send(hstore)
+ function hstore_subscript_handler(internal)
+ function hstore_to_array(hstore)
+ function hstore_to_json(hstore)
+ function hstore_to_json_loose(hstore)
+ function hstore_to_jsonb(hstore)
+ function hstore_to_jsonb_loose(hstore)
+ function hstore_to_matrix(hstore)
+ function hstore_version_diag(hstore)
+ function isdefined(hstore,text)
+ function isexists(hstore,text)
+ function populate_record(anyelement,hstore)
+ function skeys(hstore)
+ function slice(hstore,text[])
+ function slice_array(hstore,text[])
+ function svals(hstore)
+ function tconvert(text,text)
+ operator #<#(hstore,hstore)
+ operator #<=#(hstore,hstore)
+ operator #=(anyelement,hstore)
+ operator #>#(hstore,hstore)
+ operator #>=#(hstore,hstore)
+ operator %#(NONE,hstore)
+ operator %%(NONE,hstore)
+ operator -(hstore,hstore)
+ operator -(hstore,text)
+ operator -(hstore,text[])
+ operator ->(hstore,text)
+ operator ->(hstore,text[])
+ operator <>(hstore,hstore)
+ operator <@(hstore,hstore)
+ operator =(hstore,hstore)
+ operator ?&(hstore,text[])
+ operator ?(hstore,text)
+ operator ?|(hstore,text[])
+ operator @>(hstore,hstore)
+ operator class btree_hstore_ops for access method btree
+ operator class gin_hstore_ops for access method gin
+ operator class gist_hstore_ops for access method gist
+ operator class hash_hstore_ops for access method hash
+ operator family btree_hstore_ops for access method btree
+ operator family gin_hstore_ops for access method gin
+ operator family gist_hstore_ops for access method gist
+ operator family hash_hstore_ops for access method hash
+ operator ||(hstore,hstore)
+ type ghstore
+ type ghstore[]
+ type hstore
+ type hstore[]
+(95 rows)
+
+create table h1 (h hstore);
+CREATE TABLE
+create view v1 as select h -> 'a' as x, h::json from h1;
+CREATE VIEW
+drop operator -> (hstore, text);
+ERROR:  cannot drop operator ->(hstore,text) because extension hstore requires it
+HINT:  You can drop extension hstore instead.
+drop cast (hstore as json);
+ERROR:  cannot drop cast from hstore to json because extension hstore requires it
+HINT:  You can drop extension hstore instead.
+drop operator class btree_hstore_ops using btree;
+ERROR:  cannot drop operator class btree_hstore_ops for access method btree because extension hstore requires it
+HINT:  You can drop extension hstore instead.
+drop extension hstore;
+ERROR:  cannot drop extension hstore because other objects depend on it
+DETAIL:  column h of table h1 depends on type hstore
+view v1 depends on column h of table h1
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop extension hstore cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to column h of table h1
+drop cascades to view v1
+DROP EXTENSION
+select count(*) from pg_operator where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_cast where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_opclass where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_opfamily where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_amop where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_amproc where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_proc where oid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+\d h1
+               Table "public.h1"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+
+create schema x;
+CREATE SCHEMA
+create extension hstore schema x;
+CREATE EXTENSION
+select x.hstore('a', 'b') operator(x.->) 'a';
+ ?column? 
+----------
+ b
+(1 row)
+
+alter extension hstore set schema public;
+ALTER EXTENSION
+select hstore('a', 'b') -> 'a';
+ ?column? 
+----------
+ b
+(1 row)
+
+drop schema x;
+DROP SCHEMA
+drop extension hstore;
+DROP EXTENSION

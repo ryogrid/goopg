@@ -88,7 +88,7 @@ func TestDistinctUnorderedEmitsFirstSeenOrder(t *testing.T) {
 		{NewIntDatum(3)}, {NewIntDatum(1)}, {NewIntDatum(3)}, {NullDatum}, {NewIntDatum(2)}, {NewIntDatum(1)},
 	}
 	run := func(unordered bool) []string {
-		d := newDistinctOp(&optimizer.Distinct{}, &rowsOp{rows: rows})
+		d := newHashedDistinct(optimizer.SeqScanWithSchemaForTest(deformTable(1), optimizer.Schema{{Name: "n"}}), []int{0}, &rowsOp{rows: rows})
 		d.unordered = unordered
 		if err := d.Open(&Context{}); err != nil {
 			t.Fatal(err)

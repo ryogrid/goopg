@@ -106,6 +106,14 @@ type PGIndexKeyDesc struct {
 	// describes just its key prefix here, matching
 	// IndexRelationGetNumberOfKeyAttributes.
 	Attrs []PGKeyAttr
+	phys  []PGIndexAttr // what Physical returns, if it is known
+}
+
+// NewPGIndexKeyDesc describes an index with the key attributes attrs.
+func NewPGIndexKeyDesc(attrs []PGKeyAttr) *PGIndexKeyDesc {
+	d := &PGIndexKeyDesc{Attrs: attrs}
+	d.phys = d.Physical()
+	return d
 }
 
 // NKeyAtts is IndexRelationGetNumberOfKeyAttributes.
@@ -121,6 +129,9 @@ func (d *PGIndexKeyDesc) NKeyAtts() int {
 func (d *PGIndexKeyDesc) Physical() []PGIndexAttr {
 	if d == nil {
 		return nil
+	}
+	if d.phys != nil {
+		return d.phys
 	}
 	out := make([]PGIndexAttr, len(d.Attrs))
 	for i, a := range d.Attrs {

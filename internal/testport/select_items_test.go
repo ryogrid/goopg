@@ -29,6 +29,10 @@ func TestPort_SelectItems(t *testing.T) {
 	for _, file := range files {
 		t.Run(strings.TrimSuffix(filepath.Base(file), ".sql"), func(t *testing.T) {
 			compareAnswers(t, statementLines(t, file), pg, g)
+			for _, n := range []*tapnode.Node{pg, g} {
+				// The files use the same names.
+				n.SafePSQL("postgres", "SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+			}
 		})
 	}
 }

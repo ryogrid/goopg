@@ -9,7 +9,7 @@ import (
 
 // sortedDistinctArm is a sort-based DISTINCT arm: Unique over a Sort on every
 // output column ascending, the shape setOpArmSortedAllCols recognises.
-func sortedDistinctArm(rows float64, desc bool) *Distinct {
+func sortedDistinctArm(rows float64, desc bool) *DistinctOn {
 	in := upperOrderedInput(rows)
 	cols := in.Output()
 	keys := make([]SortKey, len(cols))
@@ -17,7 +17,7 @@ func sortedDistinctArm(rows float64, desc bool) *Distinct {
 		keys[i] = SortKey{Expr: &ColumnRef{Index: i, Name: c.Name, Type: c.Type}, Desc: desc && i == 0}
 	}
 	srt := &Sort{Child: in, Keys: keys}
-	return &Distinct{Child: srt, schema: srt.Output()}
+	return &DistinctOn{Child: srt, KeyCols: []int{0, 1, 2}, schema: srt.Output()}
 }
 
 // TestSortedSetOpCandidate pins M0146-0005q: over two presorted DISTINCT
@@ -69,6 +69,10 @@ func TestSetOpArmSortedShapes(t *testing.T) {
 	nested := &SetOp{Left: d, Right: d, Op: parser.SetOpIntersect, MergeKeys: distinctAllColKeys(d)}
 	if !setOpArmSortedAllCols(nested) {
 		t.Fatal("a sorted INTERSECT arm must count as sorted")
+	}
+	// The executor returns the groups that did not fit in memory last.
+	if setOpArmSortedAllCols(&Distinct{Child: d.Child, schema: d.Output()}) {
+		t.Fatal("a hashed DISTINCT is unordered, also over a Sort")
 	}
 	hashed := &SetOp{Left: d, Right: d, Op: parser.SetOpIntersect}
 	if setOpArmSortedAllCols(hashed) {

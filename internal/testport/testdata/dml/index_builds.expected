@@ -1,0 +1,170 @@
+-- The order, the uniqueness and the visible rows of index builds.
+create table t(a int, b numeric, c char(6), d text, e varchar(9), f timestamp, g uuid, h bytea, i date);
+CREATE TABLE
+insert into t select i, (i*7919%1000)/7.0-50, 'k'||i%50, md5(i::text), 'v'||i, '2020-01-01'::timestamp + i*'1 hour'::interval, md5((i%77)::text)::uuid, decode(md5(i::text),'hex'), '2020-01-01'::date+i from generate_series(1,2000) i;
+INSERT 0 2000
+begin; savepoint s; insert into t select * from t where a<100; rollback to s; insert into t(a,b) values (5000,'NaN'),(5001,'Infinity'),(5002,'-Infinity'),(5003,null); commit;
+BEGIN
+SAVEPOINT
+INSERT 0 99
+ROLLBACK
+INSERT 0 4
+COMMIT
+begin; insert into t select * from t where a<50; rollback;
+BEGIN
+INSERT 0 49
+ROLLBACK
+update t set d='x'||a where a%10=0;
+UPDATE 201
+delete from t where a%100=7;
+DELETE 20
+create unique index t_a on t(a);
+CREATE INDEX
+create unique index t_a2 on t(a desc, b nulls first);
+CREATE INDEX
+create index t_b on t(b); create index t_bd on t(b desc nulls last); create index t_c on t(c); create index t_d on t(d desc); create index t_f on t(f); create index t_g on t(g,a); create index t_h on t(h); create index t_i on t(i) where a>500; create index t_x on t((a%13), lower(e));
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+set enable_seqscan=off; set enable_sort=off; set enable_bitmapscan=off;
+SET
+SET
+SET
+select md5(string_agg(coalesce(b::text,'-'),',')) from (select b from t order by b) s;
+               md5                
+----------------------------------
+ d8cc8522cd2f2a21649e5eaadbfc28a3
+(1 row)
+
+select md5(string_agg(coalesce(b::text,'-'),',')) from (select b from t order by b desc nulls last) s;
+               md5                
+----------------------------------
+ c27df14e457926b18a192bdede26b062
+(1 row)
+
+select md5(string_agg(a||'',',')) from (select a from t order by g,a) s;
+               md5                
+----------------------------------
+ 70ae22c4a4dc42c1db0fc5028fd934ac
+(1 row)
+
+select md5(string_agg(coalesce(d,'-'),',' )) from (select d from t order by d collate "C" desc) s;
+               md5                
+----------------------------------
+ 71c52236a948f0f2d2d9c43d1b5e01a5
+(1 row)
+
+select count(*), sum(a) from t where b between -10 and 3; select count(*), sum(a) from t where c='k7'; select count(*) from t where a%13=5 and lower(e)>'v2';
+ count |  sum   
+-------+--------
+   182 | 183454
+(1 row)
+
+ count |  sum  
+-------+-------
+    20 | 20140
+(1 row)
+
+ count 
+-------
+    68
+(1 row)
+
+reset all;
+RESET
+insert into t(a,b) values (5004,null);
+INSERT 0 1
+alter table t add primary key (a);
+ALTER TABLE
+\d t
+                           Table "public.t"
+ Column |            Type             | Collation | Nullable | Default 
+--------+-----------------------------+-----------+----------+---------
+ a      | integer                     |           | not null | 
+ b      | numeric                     |           |          | 
+ c      | character(6)                |           |          | 
+ d      | text                        |           |          | 
+ e      | character varying(9)        |           |          | 
+ f      | timestamp without time zone |           |          | 
+ g      | uuid                        |           |          | 
+ h      | bytea                       |           |          | 
+ i      | date                        |           |          | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (a)
+    "t_a" UNIQUE, btree (a)
+    "t_a2" UNIQUE, btree (a DESC, b NULLS FIRST)
+    "t_b" btree (b)
+    "t_bd" btree (b DESC NULLS LAST)
+    "t_c" btree (c)
+    "t_d" btree (d DESC)
+    "t_f" btree (f)
+    "t_g" btree (g, a)
+    "t_h" btree (h)
+    "t_i" btree (i) WHERE a > 500
+    "t_x" btree ((a % 13), lower(e::text))
+
+create table n(a int, b text); insert into n values (1,'x'),(null,'y'); alter table n add primary key(a); update n set a=2 where a is null; alter table n add primary key(a); \d n
+CREATE TABLE
+INSERT 0 2
+ERROR:  column "a" of relation "n" contains null values
+UPDATE 1
+ALTER TABLE
+                 Table "public.n"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | text    |           |          | 
+Indexes:
+    "n_pkey" PRIMARY KEY, btree (a)
+
+create table c(a char(4), t text); insert into c values ('ab','q'),('ab  ','r'); alter table c add primary key(a); alter table c add unique(a,t); alter table c add exclude using btree (a with =);
+CREATE TABLE
+INSERT 0 2
+ERROR:  could not create unique index "c_pkey"
+DETAIL:  Key (a)=(ab  ) is duplicated.
+ALTER TABLE
+ERROR:  could not create exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(ab  ) conflicts with key (a)=(ab  ).
+begin; create table g(a int, b numeric); insert into g select i, i/3.0 from generate_series(1,3000) i; savepoint z; insert into g values (5,5); rollback to z; alter table g add primary key(a); create unique index on g(b); commit; select count(*) from g where a between 5 and 90;
+BEGIN
+CREATE TABLE
+INSERT 0 3000
+SAVEPOINT
+INSERT 0 1
+ROLLBACK
+ALTER TABLE
+CREATE INDEX
+COMMIT
+ count 
+-------
+    86
+(1 row)
+
+begin; insert into g values (7000,1),(7001,1); create unique index on g(b); rollback; select count(*) from g;
+BEGIN
+ERROR:  duplicate key value violates unique constraint "g_b_idx"
+DETAIL:  Key (b)=(1) already exists.
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+ count 
+-------
+  3000
+(1 row)
+
+create table gp(a int, b int) partition by hash(a); create table gp0 partition of gp for values with (modulus 2, remainder 0); create table gp1 partition of gp for values with (modulus 2, remainder 1); insert into gp select i,i%10 from generate_series(1,500) i; insert into gp values (null,1); alter table gp add primary key(a); delete from gp where a is null; alter table gp add primary key(a); insert into gp values (3,3);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 500
+INSERT 0 1
+ERROR:  column "a" of relation "gp0" contains null values
+DELETE 1
+ALTER TABLE
+ERROR:  duplicate key value violates unique constraint "gp1_pkey"
+DETAIL:  Key (a)=(3) already exists.

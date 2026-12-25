@@ -1,0 +1,34 @@
+-- Sort keys that a condition of a subquery makes equal to a constant.
+create table psk_a (id int primary key, v int, w text); insert into psk_a select i, i % 10, i from generate_series(1, 1000) i;
+create table psk_b (id int primary key, v int, w text); insert into psk_b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze psk_a, psk_b;
+create extension postgres_fdw;
+do $$ begin execute format('create server lo foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+create user mapping for current_user server lo options (user 'postgres', password_required 'false');
+create foreign table psk_fa (id int, v int, w text) server lo options (table_name 'psk_a'); create foreign table psk_fb (id int, v int, w text) server lo options (table_name 'psk_b');
+create table psk_c as select * from psk_a a where id < 50; vacuum analyze psk_c; create foreign table psk_fc (id int, v int, w text) server lo options (table_name 'psk_c');
+create view psk_v as select id, v, w from psk_a a where v = 3;
+explain (verbose, costs off) select x.v, x.id from psk_v x join psk_b b on x.id = b.id order by x.v, x.id;
+explain (verbose, costs off) select x.v, x.w, count(*) from psk_v x, psk_b b where x.id = b.v group by x.v, x.w;
+explain (verbose, costs off) select x.v, b.v, count(*) from psk_v x join psk_b b on x.v = b.v group by x.v, b.v;
+explain (verbose, costs off) select distinct x.v, b.w from psk_v x join psk_b b on x.id = b.id order by x.v, b.w;
+explain (verbose, costs off) select x.v, x.id, rank() over (partition by x.v order by b.w) from psk_v x join psk_b b on x.id = b.id;
+explain (verbose, costs off) select x.v, psk_c.id from psk_c left join psk_v x on x.id = psk_c.id order by x.v, psk_c.id;
+explain (verbose, costs off) select x.v, psk_c.id from psk_c left join psk_v x on x.id = psk_c.id where x.v is not null order by x.v, psk_c.id;
+explain (verbose, costs off) select x.v, psk_c.id from psk_v x left join psk_c on x.id = psk_c.id order by x.v, psk_c.id;
+explain (verbose, costs off) select x.v, psk_c.id from psk_v x full join psk_c on x.id = psk_c.id order by x.v, psk_c.id;
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_a a where v = 3 and id < 100) x order by x.v, x.id limit 5;
+explain (verbose, costs off) select x.v, y.v, y.id from psk_v x, (select id, v from psk_b b) y where x.v = y.v order by y.v, x.v, y.id;
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_fa where v = 3) x join psk_fb on x.id = psk_fb.id order by x.v, x.id;
+explain (verbose, costs off) select x.v, x.id from (select v, id from psk_fa where v = 3) x, psk_fb where x.id = psk_fb.id order by x.v, x.id;
+explain (costs off) select t1.id, b.id from (select id from psk_a a where id = 50) t1 join psk_b b on true where b.id < 60 order by t1.id, b.id for update of t1;
+explain (costs off) select a.id, b.id from psk_a a join psk_b b on true where a.id = 50 and b.id < 60 order by a.id, b.id for update of a;
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b;
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b for update of t1;
+explain (costs off) select t1.id, ss.a, ss.b from psk_a t1 join (select t2.id, t3.id from (select id from psk_b b where id between 50 and 60) t2 full join (select id from psk_c where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true where t1.id = 50 order by t1.id, ss.a, ss.b;
+explain (costs off) select t1.id, ss.a, ss.b from psk_a t1 join (select t2.id, t3.id from psk_b t2 full join psk_c t3 on t2.id = t3.id) ss(a,b) on true where t1.id = 50 order by t1.id, ss.a, ss.b;
+explain (verbose, costs off) select t1.id, ss.a, ss.b from (select id from psk_a a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_fb where id between 50 and 60) t2 full join (select id from psk_fc where id between 50 and 60) t3 on t2.id = t3.id) ss(a,b) on true order by t1.id, ss.a, ss.b;
+explain (verbose, costs off) select t2.*, t3.id, t2 from (select * from psk_fb where id between 50 and 60) t2 full join (select * from psk_fc where id between 50 and 60) t3 on t2.id = t3.id for share;
+explain (verbose, costs off) select t2.id, t3.id, l.id from psk_a l left join ((select * from psk_fb where id between 50 and 60) t2 full join (select * from psk_fc where id between 50 and 60) t3 on t2.id = t3.id) on true for update of l;
+explain (costs off) select t1.id, b.id from (select id from psk_a a where id = 50) t1 join psk_b b on true where b.id < 60 order by t1.id, b.id;
+-- the FULL JOIN is planned on its own, and its order is used above
+explain (costs off) select t1.id, ss.a, ss.b from (select id from psk_a where id = 50) t1 join (select t2.id, t3.id from (select id from psk_fb where id between 50 and 60) t2 full join (select id from psk_fc where id between 50 and 60) t3 on t2.id = t3.id where t2.id is null or t2.id is not null) ss(a,b) on true order by t1.id, ss.a, ss.b for update of t1;

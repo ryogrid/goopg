@@ -38,6 +38,8 @@ func TestPort_ExtensionTypeRestart(t *testing.T) {
 integer,S.hstore,S.hstore[],public.dom
 public.f(S.hstore)|"z"=>"1"|S.hstore
 S.hstore
+type S.ghstore
+type S.ghstore[]
 type S.hstore
 type S.hstore[]`, "S.", schema+".")
 		if got := n.SafePSQL(db, state); got != want {

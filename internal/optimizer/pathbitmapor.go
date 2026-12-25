@@ -243,8 +243,8 @@ func orInequalitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, c
 // the elements of a lone array literal (`= ANY ('{7, 8, 9}')`, or the literal
 // cast to the column's own array type), as PG's constant array is
 // (_bt_preprocess_array_keys deconstructs it). ok is false when the literal
-// cannot be taken apart here exactly (quotes, nested braces, a cast to
-// another element type): the qual then stays a Filter, which evaluates it
+// cannot be taken apart here exactly (a cast to another
+// element type): the qual then stays a Filter, which evaluates it
 // correctly. Without this the probe encoded the whole `{7, 8, 9}` string as
 // one integer key and failed with 22P02 (M0148-0001c3a4 (i)).
 func saopElementsFor(col catalog.Column, in *InExpr) ([]Expr, bool) {
@@ -356,37 +356,70 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 	if !isStr || !isArrayLiteralString(sc.Value) {
 		return list, true
 	}
-	v, perr := array.Parse(sc.Value, ',')
-	if perr != nil {
+	return splitArrayLiteral(sc, typ)
+}
+
+// splitArrayLiteral has the elements of sc as literals to compare with a value of
+// typ. An empty array matches nothing. The primary-array producers keep it a
+// Filter (a zero-element probe has no shape here); a column qual or the
+// selectivity estimator takes it as is.
+func splitArrayLiteral(sc *StringConst, typ catalog.Type) ([]Expr, bool) {
+	arr, err := array.Parse(sc.Value, ',')
+	if err != nil {
 		return nil, false
 	}
-	if len(v.Elems) == 0 {
-		// An empty array matches nothing. The primary-array producers keep
-		// it a Filter (a zero-element probe has no shape here); a column
-		// qual or the selectivity estimator takes it as is.
-		return []Expr{}, true
+	name := commonTypeCanonical(typ.Name)
+	if typ.IsArray {
+		name = ""
 	}
-	intCol := false
-	switch typ.Name {
-	case "int2", "int4", "int8", "smallint", "integer", "bigint", "int":
-		intCol = !typ.IsArray
-	}
-	var out []Expr
-	for _, e := range v.Elems {
-		switch {
-		case e.Null:
+	out := make([]Expr, 0, len(arr.Elems))
+	for _, el := range arr.Elems {
+		if el.Null {
 			out = append(out, &NullConst{pos: sc.pos})
-		case intCol:
-			v, err := strconv.ParseInt(strings.TrimSpace(e.Text), 10, 64)
+			continue
+		}
+		switch name {
+		case "int2", "int4", "int8":
+			v, err := strconv.ParseInt(strings.TrimSpace(el.Text), 10, 64)
 			if err != nil {
 				return nil, false
 			}
 			out = append(out, &IntegerConst{pos: sc.pos, Value: v})
+		case "numeric":
+			if strings.Trim(strings.TrimPrefix(el.Text, "-"), "0123456789.") != "" {
+				return nil, false
+			}
+			out = append(out, &NumericConst{pos: sc.pos, Value: el.Text})
+		case "timestamp", "timestamptz", "time":
+			out = append(out, NewTypedConst(sc.pos, name, el.Text, false))
 		default:
-			out = append(out, &StringConst{pos: sc.pos, Value: e.Text})
+			out = append(out, &StringConst{pos: sc.pos, Value: el.Text})
 		}
 	}
 	return out, true
+}
+
+// estimatedElements is the list of in for estimates: the elements of a constant
+// array, whatever their type is, and else the list itself.
+func estimatedElements(in *InExpr) []Expr {
+	if !in.Quantified || in.SplicedArray || len(in.List) != 1 {
+		return in.List
+	}
+	e := in.List[0]
+	if c, isCast := e.(*CastExpr); isCast {
+		e = c.Operand
+	}
+	sc, isStr := e.(*StringConst)
+	if !isStr || !isArrayLiteralString(sc.Value) {
+		return in.List
+	}
+	if elems, ok := splitArrayLiteral(sc, exprType(BelowComparedCast(in.Operand))); ok {
+		return elems
+	}
+	if elems, ok := splitArrayLiteral(sc, catalog.Type{Name: "text"}); ok {
+		return elems
+	}
+	return in.List
 }
 
 // isArrayLiteralString is the `{…}` shape collectInValues expands.
@@ -394,8 +427,6 @@ func isArrayLiteralString(v string) bool {
 	return len(v) >= 2 && v[0] == '{' && v[len(v)-1] == '}'
 }
 
-// castIsColumnArrayType reports whether an array cast's target is the
-// column's own type as an array (`'{…}'::int[]` on an int4 column).
 // crossIntArrayLiteral is `= ANY ('{…}'::T[])` with T another integer type
 // than the integer column's: PG's integer_ops btree family holds the
 // cross-type `=` (int24eq, int48eq, …), so the array is an index qual. It
@@ -484,17 +515,26 @@ func crossIntCastKey(c *CastExpr, col catalog.Type) (int64, bool) {
 	return ic.Value, true
 }
 
+// castIsColumnArrayType reports whether an array cast's target is an array of the
+// column's own type (`'{…}'::int[]` on an int4 column), or of text for a varchar.
+// One with a length (`character(1)[]`) is not: the cast cuts the elements.
 func castIsColumnArrayType(target string, typ catalog.Type) bool {
 	t := strings.TrimSpace(target)
 	if !strings.HasSuffix(t, "[]") {
 		return false
 	}
-	elem := strings.TrimSpace(strings.TrimSuffix(t, "[]"))
-	canon := map[string]string{"int": "int4", "integer": "int4", "int4": "int4", "smallint": "int2", "int2": "int2",
-		"bigint": "int8", "int8": "int8", "text": "text", "varchar": "text", "character varying": "text"}
-	ce, ok1 := canon[elem]
-	cc, ok2 := canon[typ.Name]
-	return ok1 && ok2 && ce == cc
+	elem, col := commonTypeCanonical(strings.TrimSuffix(t, "[]")), commonTypeCanonical(typ.Name)
+	if elem == "varchar" {
+		elem = "text"
+	}
+	if col == "varchar" {
+		col = "text"
+	}
+	switch elem {
+	case "int2", "int4", "int8", "numeric", "float4", "float8", "bool", "text", "bpchar", "date", "time", "timestamp", "timestamptz", "uuid":
+		return !typ.IsArray && elem == col
+	}
+	return false
 }
 
 // saopAnyInequality reports an explicit `col op ANY (list)` with an

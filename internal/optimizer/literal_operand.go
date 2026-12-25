@@ -164,7 +164,7 @@ func (t literalTyper) literalType(op string, other uint32, left bool) (typ uint3
 		}
 	case "+", "-", "*", "/", "%", "^", "&", "|", "#", "<<", ">>":
 		if !numeric {
-			return 0 // see timeArithCall, dateTimeLiteralCall, moneyArithCall and rangeOpCall
+			return 0 // see timeArithCall, dateTimeLiteralCall, moneyArithCall and hasProcOperators
 		}
 	default:
 		return 0

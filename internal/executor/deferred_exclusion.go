@@ -46,11 +46,11 @@ import (
 // be queued to COMMIT instead of raised now. It honours both the constraint's
 // declared DEFERRABLE INITIALLY {DEFERRED|IMMEDIATE} mode and any in-effect
 // SET CONSTRAINTS override on the session. Only a DEFERRABLE exclusion constraint
-// inside an explicit transaction can ever be deferred. Mirrors uniqueCheckDeferred
+// in a transaction that runs the checks can be deferred. Mirrors uniqueCheckDeferred
 // / fkCheckDeferred. 0119-0004.
 func excludeCheckDeferred(ctx *Context, idx *catalog.Index) bool {
 	if idx == nil || !idx.IsExclusion || !idx.Deferrable ||
-		ctx.Session == nil || !ctx.Session.InExplicitTransaction() {
+		!ctx.defersChecks() {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {

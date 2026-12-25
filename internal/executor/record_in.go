@@ -72,13 +72,17 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 	}
 	parts := make([]string, len(fields))
 	for i := range fields {
+		typ := columnDeclaredType(ctx, fields[i])
 		if nulls[i] {
-			if err := checkNullOf(ctx, fields[i].Type); err != nil {
+			if err := checkNullOf(ctx, typ); err != nil {
+				if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+					ee.Pos = pos
+				}
 				return "", err
 			}
 			continue
 		}
-		d, err := typedFieldInput(ctx, fields[i].Type, vals[i], pos)
+		d, err := typedFieldInput(ctx, typ, vals[i], pos)
 		if err == nil {
 			d, err = applyColumnLength(ctx, fields[i].Name, fields[i].Type, d)
 		}
@@ -271,20 +275,20 @@ func capitalizeDetail(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:] + "."
 }
 
-// rangeColumnType reports whether typeName is a range type (a built-in or a
-// CREATE TYPE … AS RANGE type), for range_in at assignment and in array
+// rangeColumnType reports whether typeName is a range or multirange type (a built-in or
+// one of CREATE TYPE … AS RANGE), for range_in at assignment and in array
 // casts (M0149-0046d). Built-in scalar names answer false without a catalog
 // lookup.
 func rangeColumnType(ctx *Context, typeName string) bool {
 	lower := strings.TrimSpace(typeName)
-	if _, ok := builtinRangeTypes[lower]; ok {
+	if _, ok := builtinRangeTypes[lower]; ok || isMultirangeTypeName(nil, lower) {
 		return true
 	}
 	if oid := catalog.TypeNameToOID(lower); oid != catalog.OIDText || lower == "text" {
 		return false
 	}
 	_, ok := lookupRangeTypeForIO(lower, ctx)
-	return ok
+	return ok || isMultirangeTypeName(ctx, lower)
 }
 
 // quotedArrayElems splits the text of an array into the texts of its elements,

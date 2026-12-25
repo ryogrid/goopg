@@ -5,8 +5,8 @@ package executor
 // multirange-array, written by syncRangeTypeToCatalogHeap since DU-002) plus
 // a pg_range row (this file) with entries in both pg_range indexes — so the
 // startup reload reconstructs the registry from the heaps and the bespoke
-// range RecordKinds (81/82/117/118) retire. rngcanonical/rngsubdiff stay 0
-// (goopg defines no canonical/subdiff procs for user ranges).
+// range RecordKinds (81/82/117/118) retire. rngcanonical stays 0
+// (goopg refuses canonical functions of user ranges).
 
 import (
 	"encoding/binary"
@@ -41,13 +41,13 @@ func PGRangeColumnsPG18() []catalog.Column {
 // initdb's pgRangeRow value semantics.
 func buildPGRangeRow(rt *catalog.RangeType) Row {
 	return Row{
-		NewIntDatum(int64(rt.OID)),           // 1 rngtypid
-		NewIntDatum(int64(rt.SubtypeOID)),    // 2 rngsubtype
-		NewIntDatum(int64(rt.MultirangeOID)), // 3 rngmultitypid
-		NewIntDatum(int64(rt.CollationOID)),  // 4 rngcollation
-		NewIntDatum(int64(rt.OpclassOID)),    // 5 rngsubopc
-		NewIntDatum(0),                       // 6 rngcanonical
-		NewIntDatum(0),                       // 7 rngsubdiff
+		NewIntDatum(int64(rt.OID)),            // 1 rngtypid
+		NewIntDatum(int64(rt.SubtypeOID)),     // 2 rngsubtype
+		NewIntDatum(int64(rt.MultirangeOID)),  // 3 rngmultitypid
+		NewIntDatum(int64(rt.CollationOID)),   // 4 rngcollation
+		NewIntDatum(int64(rt.OpclassOID)),     // 5 rngsubopc
+		NewIntDatum(0),                        // 6 rngcanonical
+		NewIntDatum(int64(rt.SubtypeDiffOID)), // 7 rngsubdiff
 	}
 }
 

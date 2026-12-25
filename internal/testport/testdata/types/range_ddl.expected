@@ -1,0 +1,141 @@
+-- CREATE TYPE AS RANGE: options, constructors, dependencies.
+create type tr as range (subtype=text, multirange_type_name=mtr); drop type tr;
+CREATE TYPE
+DROP TYPE
+select '{[1,2)}' @> 3;
+ERROR:  operator is not unique: unknown @> integer
+LINE 1: select '{[1,2)}' @> 3;
+                         ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select 3 <@ $$[1,2)$$; select $$a$$ @> 1.5; select int4range(5,1); select numrange(5,1);
+ERROR:  operator is not unique: integer <@ unknown
+LINE 1: select 3 <@ $$[1,2)$$;
+                 ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+ERROR:  operator is not unique: unknown @> numeric
+LINE 1: select $$a$$ @> 1.5;
+                     ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+ERROR:  range lower bound must be less than or equal to range upper bound
+ERROR:  range lower bound must be less than or equal to range upper bound
+prepare a as select $1 @> 3;
+ERROR:  operator is not unique: unknown @> integer
+LINE 1: prepare a as select $1 @> 3;
+                               ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+prepare b as select $1 && int4range(1,2); execute b('[1,9)'); 
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+prepare c as select $1 @> int4range(1,2); execute c('[1,9)');
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+create type tr as range (subtype=text, multirange_type_name=mtr);
+CREATE TYPE
+create function f(tr) returns text language sql as 'select lower($1)'; create function g(mtr) returns int language sql as 'select 1';
+CREATE FUNCTION
+CREATE FUNCTION
+create table trt(a tr, b mtr, c tr[], d int4multirange[]); insert into trt values ('[a,b)','{[a,b),[c,d)}',array['[a,b)'::tr,'[b,c)'],array['{[1,2)}'::int4multirange]);
+CREATE TABLE
+INSERT 0 1
+drop type tr; drop type mtr; drop type tr cascade; \d trt
+ERROR:  cannot drop type tr because other objects depend on it
+DETAIL:  column c of table trt depends on type tr[]
+function g(mtr) depends on type mtr
+column b of table trt depends on type mtr
+function f(tr) depends on type tr
+column a of table trt depends on type tr
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop type mtr because type tr requires it
+HINT:  You can drop type tr instead.
+NOTICE:  drop cascades to 5 other objects
+DETAIL:  drop cascades to column c of table trt
+drop cascades to function g(mtr)
+drop cascades to column b of table trt
+drop cascades to function f(tr)
+drop cascades to column a of table trt
+DROP TYPE
+                     Table "public.trt"
+ Column |       Type       | Collation | Nullable | Default 
+--------+------------------+-----------+----------+---------
+ d      | int4multirange[] |           |          | 
+
+create schema ss; create type ss.r2 as range(subtype=int8); create table ss.t(x ss.r2, y ss.r2multirange); select ss.r2(1,2); select ss.r2multirange(ss.r2(1,2)); drop schema ss; drop schema ss cascade;
+CREATE SCHEMA
+CREATE TYPE
+ERROR:  type "ss.r2multirange" does not exist
+LINE 1: create table ss.t(x ss.r2, y ss.r2multirange);
+                                     ^
+  r2   
+-------
+ [1,2)
+(1 row)
+
+ERROR:  function ss.r2multirange(ss.r2) does not exist
+LINE 1: select ss.r2multirange(ss.r2(1,2));
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  cannot drop schema ss because other objects depend on it
+DETAIL:  type ss.r2 depends on schema ss
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  drop cascades to type ss.r2
+DROP SCHEMA
+select typname, typtype, typcategory from pg_type where typname like '%r2%';
+ typname | typtype | typcategory 
+---------+---------+-------------
+(0 rows)
+
+create type e as enum('a','b','c'); create type er as range(subtype=e); select er('a','c') @> 'b'::e, er('a','b') + er('b','c'), '{[a,b)}'::ermultirange; alter type er rename to er9; select er9('a','b'); \dT er*
+CREATE TYPE
+CREATE TYPE
+ERROR:  type "ermultirange" does not exist
+LINE 1: ... @> 'b'::e, er('a','b') + er('b','c'), '{[a,b)}'::ermultiran...
+                                                             ^
+ALTER TYPE
+ERROR:  function er9(unknown, unknown) does not exist
+LINE 1: select er9('a','b');
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+          List of data types
+ Schema |     Name      | Description 
+--------+---------------+-------------
+ public | er9           | 
+ public | er_multirange | 
+(2 rows)
+
+create type tr8 as range(subtype=text, collation="C"); select tr8('a','B'); select tr8('B','a'); select tr8('a','b','(]'), tr8('a',null);  select tr8('a','b','x');
+CREATE TYPE
+ERROR:  range lower bound must be less than or equal to range upper bound
+  tr8  
+-------
+ [B,a)
+(1 row)
+
+  tr8  | tr8  
+-------+------
+ (a,b] | [a,)
+(1 row)
+
+ERROR:  invalid range bound flags
+HINT:  Valid values are "[]", "[)", "(]", and "()".
+explain (costs off, verbose) select * from trt where d[1] @> 3;
+        QUERY PLAN         
+---------------------------
+ Seq Scan on public.trt
+   Output: d
+   Filter: (trt.d[1] @> 3)
+(3 rows)
+
+-- names that are types of pg_catalog
+create type o2 as range(subtype=text, multirange_type_name=numeric); create type o4 as range(subtype=text, multirange_type_name=integer); create type o5 as range(subtype=text, multirange_type_name=date); drop type o5;
+ERROR:  type "numeric" already exists
+ERROR:  type "int4" already exists
+CREATE TYPE
+DROP TYPE

@@ -737,6 +737,14 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 			}
 		}
 		return &c, nil
+	case *SubqueryScan:
+		// The plan below is a query of its own.
+		c := *n
+		c.schema = remapSchema(n.schema)
+		if c.src != 0 {
+			c.src += offset
+		}
+		return &c, nil
 	case *CTEScan:
 		c := *n
 		c.schema = remapSchema(n.schema)

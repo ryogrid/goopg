@@ -95,16 +95,14 @@ type plannedCTE struct {
 	// node's subplan list, which is built in declaration order
 	// (`SS_process_ctes`, optimizer/plan/subselect.c). M0125-0049.
 	declSeq int
-	// declPos is the source offset of the declaring parser.CommonTableExpr.
-	// Together with name it identifies the DECLARATION — see
-	// CTEScan.DeclKey, which is what the executor keys its materialization
-	// buffer by. M0125-0050.
-	declPos int
+	// decl numbers the declaration within the statement (planState.declaration): it
+	// is what the executor keys the rows by, see CTEScan.DeclKey.
+	decl int
 	// synth memoizes this CTE's synthesized output statistics
 	// (cte_stats_synthesis.go), computed on first consumer access.
 	//
 	// M0145-0009 slice 1. The B-06 design specifies a registry keyed by
-	// `DeclKey()` (`declPos:name`) living on the planning context. The entry
+	// `DeclKey()` living on the planning context. The entry
 	// POINTER is a strictly stronger identity than that key and has exactly
 	// the lifetime the design asks for — per-`Plan()` call, dangling never,
 	// because the body is planned inside the same call and every consumer
@@ -205,6 +203,22 @@ func planHasVolatileExpr(n Node, cat catalog.Catalog) bool {
 // statement's declarations and never needs resetting.
 var cteDeclSeq atomic.Int64
 
+// declaration numbers the WITH queries of the statement. One that is planned again (the
+// first operand of a set operation) keeps its number; those of a view or of an inlined
+// function have numbers of their own, for each reference to the view.
+func (st *planState) declaration(cte *parser.CommonTableExpr) int {
+	n, ok := st.declarations[cte]
+	if !ok {
+		if st.declarations == nil {
+			st.declarations = map[*parser.CommonTableExpr]int{}
+		}
+		st.lastDeclaration++
+		n = st.lastDeclaration
+		st.declarations[cte] = n
+	}
+	return n
+}
+
 func nextCTEDeclSeq() int {
 	return int(cteDeclSeq.Add(1))
 }
@@ -275,7 +289,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 				table:     &catalog.Table{Name: cte.Name, Columns: cols},
 				declSeq:   nextCTEDeclSeq(),
 				declLevel: queryLevel(st.parent),
-				declPos:   cte.Pos(),
+				decl:      st.declaration(cte),
 			}
 			continue
 		}
@@ -303,7 +317,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 				isDML:     true,
 				declSeq:   nextCTEDeclSeq(),
 				declLevel: queryLevel(st.parent),
-				declPos:   cte.Pos(),
+				decl:      st.declaration(cte),
 			}
 			cur[cte.Name] = entry
 			dmlPlans = append(dmlPlans, dmlCTEPlan{name: cte.Name, plan: body, schema: schema, declSeq: entry.declSeq})
@@ -348,7 +362,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 			table:     &catalog.Table{Name: cte.Name, Columns: cols},
 			declSeq:   nextCTEDeclSeq(),
 			declLevel: queryLevel(st.parent),
-			declPos:   cte.Pos(),
+			decl:      st.declaration(cte),
 			// Plain non-recursive SELECT body: the only shape whose Child
 			// a single-reference qual may descend into. The WITH RECURSIVE
 			// branch above and the DML branch never set this, and neither

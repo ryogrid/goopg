@@ -1,0 +1,131 @@
+SELECT * FROM o JOIN l USING (ok)
+Hash Join  (cost=993.00..3844.00 rows=60000)
+  Hash Cond: (l.ok = o.ok)
+  ->  Append  (cost=0.00..1225.00 rows=60000)
+        ->  Seq Scan on l0 l_1  (cost=0.00..463.69 rows=30069)
+        ->  Seq Scan on l1 l_2  (cost=0.00..461.31 rows=29931)
+  ->  Hash  (cost=528.00..528.00 rows=20000)
+        ->  Append  (cost=0.00..528.00 rows=20000)
+              ->  Seq Scan on o0 o_1  (cost=0.00..214.23 rows=10023)
+              ->  Seq Scan on o1 o_2  (cost=0.00..213.77 rows=9977)
+SELECT * FROM o JOIN l USING (ok)
+Append  (cost=447.52..3748.00 rows=60000)
+  ->  Hash Join  (cost=447.52..1726.66 rows=30069)
+        Hash Cond: (l_1.ok = o_1.ok)
+        ->  Seq Scan on l0 l_1  (cost=0.00..463.69 rows=30069)
+        ->  Hash  (cost=214.23..214.23 rows=10023)
+              ->  Seq Scan on o0 o_1  (cost=0.00..214.23 rows=10023)
+  ->  Hash Join  (cost=446.48..1721.34 rows=29931)
+        Hash Cond: (l_2.ok = o_2.ok)
+        ->  Seq Scan on l1 l_2  (cost=0.00..461.31 rows=29931)
+        ->  Hash  (cost=213.77..213.77 rows=9977)
+              ->  Seq Scan on o1 o_2  (cost=0.00..213.77 rows=9977)
+SELECT prio, qty FROM o JOIN l USING (ok)
+Append  (cost=339.52..2728.00 rows=60000)
+  ->  Hash Join  (cost=339.52..1216.66 rows=30069)
+        Hash Cond: (l_1.ok = o_1.ok)
+        ->  Seq Scan on l0 l_1  (cost=0.00..463.69 rows=30069)
+        ->  Hash  (cost=214.23..214.23 rows=10023)
+              ->  Seq Scan on o0 o_1  (cost=0.00..214.23 rows=10023)
+  ->  Hash Join  (cost=338.48..1211.34 rows=29931)
+        Hash Cond: (l_2.ok = o_2.ok)
+        ->  Seq Scan on l1 l_2  (cost=0.00..461.31 rows=29931)
+        ->  Hash  (cost=213.77..213.77 rows=9977)
+              ->  Seq Scan on o1 o_2  (cost=0.00..213.77 rows=9977)
+WITH big AS MATERIALIZED (SELECT * FROM o WHERE ok < 1000) SELECT name FROM c LEFT JOIN big USING (ck)
+Hash Right Join  (cost=538.99..572.67 rows=2000)
+  Hash Cond: (big.ck = c.ck)
+  CTE big
+    ->  Append  (cost=0.00..482.99 rows=998)
+          ->  Seq Scan on o0 o_1  (cost=0.00..239.29 rows=533)
+                Filter: (ok < 1000)
+          ->  Seq Scan on o1 o_2  (cost=0.00..238.71 rows=465)
+                Filter: (ok < 1000)
+  ->  CTE Scan on big  (cost=0.00..19.96 rows=998)
+  ->  Hash  (cost=31.00..31.00 rows=2000)
+        ->  Seq Scan on c  (cost=0.00..31.00 rows=2000)
+SELECT name FROM c LEFT JOIN o0 USING (ck) WHERE name < 'name2'
+Hash Right Join  (cost=49.91..357.51 rows=5578)
+  Hash Cond: (o0.ck = c.ck)
+  ->  Seq Scan on o0  (cost=0.00..214.23 rows=10023)
+  ->  Hash  (cost=36.00..36.00 rows=1113)
+        ->  Seq Scan on c  (cost=0.00..36.00 rows=1113)
+              Filter: (name < 'name2'::text)
+SELECT name FROM c FULL JOIN o0 USING (ck)
+Hash Full Join  (cost=66.00..508.05 rows=10023)
+  Hash Cond: (o0.ck = c.ck)
+  ->  Seq Scan on o0  (cost=0.00..214.23 rows=10023)
+  ->  Hash  (cost=31.00..31.00 rows=2000)
+        ->  Seq Scan on c  (cost=0.00..31.00 rows=2000)
+SELECT prio, count(*) FROM o0 WHERE ok < 200 AND EXISTS (SELECT 1 FROM l0 WHERE l0.ok = o0.ok) GROUP BY prio
+GroupAggregate  (cost=824.48..825.38 rows=5)
+  Group Key: o0.prio
+  ->  Sort  (cost=824.48..824.76 rows=114)
+        Sort Key: o0.prio
+        ->  Hash Right Semi Join  (cost=240.71..820.58 rows=114)
+              Hash Cond: (l0.ok = o0.ok)
+              ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+              ->  Hash  (cost=239.29..239.29 rows=114)
+                    ->  Seq Scan on o0  (cost=0.00..239.29 rows=114)
+                          Filter: (ok < 200)
+SELECT note FROM o0 WHERE ok IN (SELECT ok FROM l0 GROUP BY ok HAVING sum(qty) > 100)
+Hash Join  (cost=781.09..1021.64 rows=3341)
+  Hash Cond: (o0.ok = l0.ok)
+  ->  Seq Scan on o0  (cost=0.00..214.23 rows=10023)
+  ->  Hash  (cost=739.32..739.32 rows=3341)
+        ->  HashAggregate  (cost=614.03..739.32 rows=3341)
+              Group Key: l0.ok
+              Filter: (sum(l0.qty) > 100)
+              ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+SELECT ok, sum(qty::numeric), avg(qty) FROM l0 GROUP BY ok
+HashAggregate  (cost=2305.42..2690.68 rows=10023)
+  Group Key: ok
+  ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+SELECT ok, max(qty) FROM l0 GROUP BY ok
+HashAggregate  (cost=614.03..714.26 rows=10023)
+  Group Key: ok
+  ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+SELECT * FROM l0 ORDER BY qty
+Sort  (cost=3214.72..3289.89 rows=30069)
+  Sort Key: qty
+  ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+SELECT * FROM c JOIN l0 ON ck < qty
+Nested Loop  (cost=0.00..902569.69 rows=20046000)
+  Join Filter: (c.ck < l0.qty)
+  ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
+  ->  Materialize  (cost=0.00..41.00 rows=2000)
+        ->  Seq Scan on c  (cost=0.00..31.00 rows=2000)
+Sort
+  Output: l.line, (sum((l.qty * o.ck)))
+  Sort Key: (sum((l.qty * o.ck))) DESC
+  ->  Finalize GroupAggregate
+        Output: l.line, sum((l.qty * o.ck))
+        Group Key: l.line
+        ->  Sort
+              Output: l.line, (PARTIAL sum((l.qty * o.ck)))
+              Sort Key: l.line
+              ->  Append
+                    ->  Partial HashAggregate
+                          Output: l.line, PARTIAL sum((l.qty * o.ck))
+                          Group Key: l.line
+                          ->  Hash Join
+                                Output: l.line, l.qty, o.ck
+                                Hash Cond: (l.ok = o.ok)
+                                ->  Seq Scan on public.l0 l
+                                      Output: l.line, l.qty, l.ok
+                                ->  Hash
+                                      Output: o.ck, o.ok
+                                      ->  Seq Scan on public.o0 o
+                                            Output: o.ck, o.ok
+                    ->  Partial HashAggregate
+                          Output: l_1.line, PARTIAL sum((l_1.qty * o_1.ck))
+                          Group Key: l_1.line
+                          ->  Hash Join
+                                Output: l_1.line, l_1.qty, o_1.ck
+                                Hash Cond: (l_1.ok = o_1.ok)
+                                ->  Seq Scan on public.l1 l_1
+                                      Output: l_1.line, l_1.qty, l_1.ok
+                                ->  Hash
+                                      Output: o_1.ck, o_1.ok
+                                      ->  Seq Scan on public.o1 o_1
+                                            Output: o_1.ck, o_1.ok

@@ -1,0 +1,68 @@
+-- The input of a row checks the domains of its fields, also of the row type of a table.
+create domain dnn as int not null check (value > 0);
+CREATE DOMAIN
+create table t1 (a int, e dnn);
+CREATE TABLE
+create type c1 as (a int, e dnn);
+CREATE TYPE
+select '(1,)'::t1;
+ERROR:  domain dnn does not allow null values
+LINE 1: select '(1,)'::t1;
+               ^
+select '(1,)'::c1;
+ERROR:  domain dnn does not allow null values
+LINE 1: select '(1,)'::c1;
+               ^
+select '(1,-5)'::t1;
+ERROR:  value for domain dnn violates check constraint "dnn_check"
+LINE 1: select '(1,-5)'::t1;
+               ^
+select '(1,-5)'::c1;
+ERROR:  value for domain dnn violates check constraint "dnn_check"
+LINE 1: select '(1,-5)'::c1;
+               ^
+select '(1,5)'::t1;
+  t1   
+-------
+ (1,5)
+(1 row)
+
+create domain da as int[] check (value[1] > 0);
+CREATE DOMAIN
+create schema x; create domain x.dnn as int check (value < 0);
+CREATE SCHEMA
+CREATE DOMAIN
+create table t2 (a varchar(3), d dnn[], b da, c x.dnn, dd int);
+CREATE TABLE
+select '(abc,"{1,2}","{3}",-4,5)'::t2;
+           t2           
+------------------------
+ (abc,"{1,2}",{3},-4,5)
+(1 row)
+
+select '(abc,"{1,-2}","{3}",-4,5)'::t2;
+ERROR:  value for domain dnn violates check constraint "dnn_check"
+LINE 1: select '(abc,"{1,-2}","{3}",-4,5)'::t2;
+               ^
+select '(abc,"{1,2}","{-3}",-4,5)'::t2;
+ERROR:  value for domain da violates check constraint "da_check"
+LINE 1: select '(abc,"{1,2}","{-3}",-4,5)'::t2;
+               ^
+select '(abc,"{1,2}","{3}",4,5)'::t2;
+ERROR:  value for domain x.dnn violates check constraint "dnn_check"
+LINE 1: select '(abc,"{1,2}","{3}",4,5)'::t2;
+               ^
+select '(,,,,)'::t2;
+   t2   
+--------
+ (,,,,)
+(1 row)
+
+alter table t2 drop column d;
+ALTER TABLE
+select '(abc,"{3}",-4,5)'::t2;
+       t2       
+----------------
+ (abc,{3},-4,5)
+(1 row)
+

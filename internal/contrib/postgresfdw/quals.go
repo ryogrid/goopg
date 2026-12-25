@@ -194,8 +194,10 @@ func (p *relPrivate) classify(c *optimizer.FdwRelContext) (remote []rexpr.Node, 
 	for _, i := range local {
 		ops := 1.0
 		if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
-			_, cost := c.QualCost(c.Restrict[i : i+1])
+			start, cost := c.QualCost(c.Restrict[i : i+1])
 			ops = cost / unit
+			p.restrictStart += start
+			p.localStart += start
 		}
 		p.restrictOps += ops
 		p.localOps += ops
@@ -213,6 +215,16 @@ func (p *relPrivate) classify(c *optimizer.FdwRelContext) (remote []rexpr.Node, 
 	}
 	slices.Sort(local)
 	return remote, slices.Compact(local)
+}
+
+// addLocalCond adds a condition of a join or a grouping that is checked here.
+func (p *relPrivate) addLocalCond(c *optimizer.FdwRelContext, e optimizer.Expr) {
+	p.localConds = append(p.localConds, e)
+	if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
+		start, cost := c.QualCost([]optimizer.Expr{e})
+		p.localOps += cost / unit
+		p.localStart += start
+	}
 }
 
 // orderQuals is order_qual_clauses: cheap conditions first.

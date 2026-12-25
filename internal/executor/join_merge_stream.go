@@ -143,6 +143,11 @@ func (s *mergeSortedSource) canStream() bool {
 	return true
 }
 
+func (s *mergeSortedSource) nullsFirst(key int) bool {
+	order := s.o.mergeKeyOrder
+	return key < len(order) && order[key].NullsFirst
+}
+
 func (s *mergeSortedSource) emitsUnmatched() bool {
 	switch s.o.plan.Type {
 	case optimizer.JoinTypeFull:
@@ -170,13 +175,13 @@ func (s *mergeSortedSource) nextSorted() (mergeStreamRow, error) {
 			if s.emitsUnmatched() {
 				return mergeStreamRow{row: row, keys: keys, nullKey: true}, nil
 			}
-			if s.prevKeys != nil && keys[0].IsNull() {
+			if s.prevKeys != nil && keys[0].IsNull() && !s.nullsFirst(0) {
 				return mergeStreamRow{}, EOF // the NULLs are last
 			}
 			continue
 		}
 		if s.prevKeys != nil {
-			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyDesc)
+			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyOrder)
 			if err != nil {
 				return mergeStreamRow{}, err
 			}
@@ -379,9 +384,9 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 
 // less is the run comparator: the key tuple lexicographically (compareMergeKeys — the
 // same comparator the group boundary uses, so the order the sides merge on and the
-// equality that closes a group cannot disagree), NULLS LAST in each key.
+// equality that closes a group cannot disagree), the NULLs of each key in their place.
 func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
-	from, text, desc := 0, s.o.mergeKeyText, s.o.mergeKeyDesc
+	from, text, order := 0, s.o.mergeKeyText, s.o.mergeKeyOrder
 	for i := range a.keys {
 		if !a.nullKey && !b.nullKey {
 			break
@@ -390,7 +395,7 @@ func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
 		if !an && !bn {
 			continue
 		}
-		cmp, err := compareMergeKeys(a.keys[from:i], b.keys[from:i], s.o.plan.Pos(), text[min(from, len(text)):], desc[min(from, len(desc)):])
+		cmp, err := compareMergeKeys(a.keys[from:i], b.keys[from:i], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
 		if err != nil && s.sortErr == nil {
 			s.sortErr = err
 		}
@@ -398,11 +403,11 @@ func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
 			return cmp < 0
 		}
 		if an != bn {
-			return bn
+			return bn != s.nullsFirst(i)
 		}
 		from = i + 1
 	}
-	cmp, err := compareMergeKeys(a.keys[from:], b.keys[from:], s.o.plan.Pos(), text[min(from, len(text)):], desc[min(from, len(desc)):])
+	cmp, err := compareMergeKeys(a.keys[from:], b.keys[from:], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
 	if err != nil {
 		if s.sortErr == nil {
 			s.sortErr = err
@@ -719,7 +724,7 @@ func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 		m.phase = mjPhaseTail
 		return nil, false, nil
 	}
-	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 	if err != nil {
 		return nil, false, err
 	}
@@ -760,7 +765,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 		if !m.haveR || m.rr.nullKey {
 			break
 		}
-		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}
@@ -925,7 +930,7 @@ func (m *mergeJoinStream) advanceOuterInGroup() error {
 		return err
 	}
 	if m.haveL && !m.lr.nullKey {
-		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}

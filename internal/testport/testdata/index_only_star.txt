@@ -1,0 +1,255 @@
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Nested Loop Semi Join
+  ->  Seq Scan on ej
+        Filter: (c < 3)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.o_orderkey)
+Nested Loop Semi Join
+  ->  Seq Scan on ej
+        Filter: (c < 3)
+  ->  Index Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.o_orderkey)
+        Filter: (qty > '3'::numeric)
+Nested Loop Semi Join
+  ->  Seq Scan on ej
+        Filter: (c < 4)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.o_orderkey)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Nested Loop Left Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Sort
+  Sort Key: ei.x
+  ->  Merge Join
+        Merge Cond: (ei.l_orderkey = ej.c)
+        ->  Index Scan using ei_k on ei
+        ->  Sort
+              Sort Key: ej.c
+              ->  Index Scan using ej_pkey on ej
+                    Index Cond: (o_orderkey < 20)
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Only Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 20)
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Only Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 20)
+Index Scan using ej_pkey on ej
+  Index Cond: (o_orderkey < 20)
+  Filter: (NOT (ANY (o_orderkey = (hashed SubPlan 1).col1)))
+  SubPlan 1
+    ->  Seq Scan on ei
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey < 20)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Merge Join
+  Merge Cond: (b.o_orderkey = a.c)
+  ->  Index Only Scan using ej_pkey on ej b
+  ->  Sort
+        Sort Key: a.c
+        ->  Index Scan using ej_pkey on ej a
+              Index Cond: (o_orderkey < 20)
+Merge Join
+  Merge Cond: (b.o_orderkey = a.c)
+  ->  Index Only Scan using ej_pkey on ej b
+  ->  Sort
+        Sort Key: a.c
+        ->  Index Scan using ej_pkey on ej a
+              Index Cond: (o_orderkey < 20)
+1|1|2020-01-02|1
+2|2|2020-01-03|2
+3|3|2020-01-04|3
+2|2|2020-01-03|2|(2,8,8)
+2|2|2020-01-03|2|(2,9,9)
+2|2|2020-01-03|2|(2,10,10)
+2|2|2020-01-03|2|(2,11,11)
+2|2|2020-01-03|2|8|(0,8)
+2|2|2020-01-03|2|9|(0,9)
+2|2|2020-01-03|2|10|(0,10)
+2|2|2020-01-03|2|11|(0,11)
+1|1|2020-01-02|1
+2|2|2020-01-03|2
+77|77|2020-03-18|0
+78|78|2020-03-19|1
+79|79|2020-03-20|2
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Index Scan using ei_k on ei
+        Index Cond: (l_orderkey = ej.c)
+Index Scan using ej_pkey on ej b
+  Index Cond: (o_orderkey < 20)
+Index Scan using ej_pkey on ej b
+  Index Cond: (o_orderkey < 20)
+Nested Loop
+  ->  Hash Join
+        Hash Cond: (ej.c = ei.x)
+        ->  Seq Scan on ej
+        ->  Hash
+              ->  Seq Scan on ei
+                    Filter: (x < 30)
+  ->  Index Scan using ej_pkey on ej j
+        Index Cond: (o_orderkey = ei.l_orderkey)
+Merge Right Join
+  Merge Cond: (b.l_orderkey = a.c)
+  ->  Index Scan using ei_k on ei b
+  ->  Sort
+        Sort Key: a.c
+        ->  Index Scan using ej_pkey on ej a
+              Index Cond: (o_orderkey < 4)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej z
+        Index Cond: (o_orderkey < 4)
+  ->  Limit
+        ->  Index Scan using ei_k on ei
+              Index Cond: (l_orderkey = z.c)
+1|4|4
+1|5|5
+1|6|6
+1|7|7
+2|8|8
+2|9|9
+2|10|10
+2|11|11
+3|12|12
+3|13|13
+1|1|2020-01-02|1|1|4|4|4
+1|1|2020-01-02|1|1|5|5|5
+1|1|2020-01-02|1|1|6|6|6
+1|1|2020-01-02|1|1|7|7|7
+2|2|2020-01-03|2|2|8|8|8
+2|2|2020-01-03|2|2|9|9|9
+2|2|2020-01-03|2|2|10|10|10
+2|2|2020-01-03|2|2|11|11|11
+3|3|2020-01-04|3|3|12|12|12
+3|3|2020-01-04|3|3|13|13|13
+3|3|2020-01-04|3|3|14|14|14
+3|3|2020-01-04|3|3|15|15|15
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Only Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 4)
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Only Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 4)
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 4)
+Merge Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 4)
+Merge Right Join
+  Merge Cond: (ei.l_orderkey = ej.c)
+  ->  Index Only Scan using ei_k on ei
+  ->  Sort
+        Sort Key: ej.c
+        ->  Index Scan using ej_pkey on ej
+              Index Cond: (o_orderkey < 4)
+Nested Loop Semi Join
+  ->  Merge Join
+        Merge Cond: (ei_1.l_orderkey = ej.c)
+        ->  Index Only Scan using ei_k on ei ei_1
+        ->  Sort
+              Sort Key: ej.c
+              ->  Index Scan using ej_pkey on ej
+                    Index Cond: (o_orderkey < 4)
+  ->  Index Only Scan using ei_k on ei
+        Index Cond: (l_orderkey = ei_1.l_orderkey)
+Aggregate
+  ->  Merge Join
+        Merge Cond: (ei.l_orderkey = ej.c)
+        ->  Index Scan using ei_k on ei
+        ->  Sort
+              Sort Key: ej.c
+              ->  Index Scan using ej_pkey on ej
+                    Index Cond: (o_orderkey < 4)
+1|1
+1|1
+1|1
+1|1
+2|2
+2|2
+2|2
+2|2
+3|3
+3|3
+3|3
+3|3
+1|(1,5,5)
+1|(1,6,6)
+1|(1,7,7)
+1|1|5|5
+1|1|6|6
+1|1|7|7
+1|1|8|8
+1|10000
+2|
+3|
+3|16
+3|15
+3|14

@@ -79,6 +79,13 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 	if t.Subscript == 'a' {
 		return r.arrayInput(t.Elem, s)
 	}
+	if t.Subscript == 'h' {
+		out, err := executor.HstoreInput(s)
+		if err != nil {
+			parsefunc.Fail(err.Error())
+		}
+		return out
+	}
 	trimmed := strings.Trim(s, " \t\n\r\v\f")
 	switch typ {
 	case parsefunc.TextOID, parsefunc.VarcharOID, parsefunc.BpcharOID:

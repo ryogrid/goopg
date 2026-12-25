@@ -194,7 +194,7 @@ func (c *FdwRelContext) localPathOf(p *Path) *Path {
 	if len(p.Pathkeys) == 0 || pathkeysContainedIn(c.localPath.Pathkeys, p.Pathkeys) {
 		return c.localPath
 	}
-	return sortPathFor(c.localPath, p.Pathkeys, c.search.cp)
+	return sortPathFor(cmp.Or(c.joinPath, c.localPath), p.Pathkeys, c.search.cp)
 }
 
 // withoutQuals leaves out the conditions of a join that are checked above it

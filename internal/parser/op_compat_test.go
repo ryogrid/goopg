@@ -500,29 +500,6 @@ func TestParseAlterOperatorSetImmutableAttr(t *testing.T) {
 	}
 }
 
-// TestParseAlterOperatorOwnerToIsNoop verifies ALTER OPERATOR ... OWNER TO
-// still parses as the pre-existing no-op compat stub (goopg does not track
-// per-operator ownership changes at ALTER time).
-func TestParseAlterOperatorOwnerToIsNoop(t *testing.T) {
-	for _, sql := range []string{
-		`ALTER OPERATOR === (int4, int4) OWNER TO someone`,
-		`ALTER OPERATOR === (int4, int4) SET SCHEMA other`,
-	} {
-		stmts, err := Parse(sql)
-		if err != nil {
-			t.Fatalf("%q: Parse error: %v", sql, err)
-		}
-		// A bare *AlterTableStmt no-op stub (no Name) used to reach the
-		// executor's generic ALTER TABLE path, which tried to resolve the
-		// empty relation name and raised a spurious 42P01 instead of
-		// succeeding silently — CompatNoopStmt short-circuits before any
-		// lookup happens.
-		if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-			t.Errorf("%q: Expected *CompatNoopStmt (no-op stub), got %T", sql, stmts[0])
-		}
-	}
-}
-
 func TestParseAlterOperatorClass(t *testing.T) {
 	name := ObjectName{Schema: "s", Name: "o"}
 	for sql, want := range map[string]AlterOpClassStmt{
@@ -530,6 +507,8 @@ func TestParseAlterOperatorClass(t *testing.T) {
 		`ALTER OPERATOR CLASS s.o USING hash OWNER TO CURRENT_USER`:   {Kind: "operator class", Name: name, Method: "hash", NewOwner: "current_user"},
 		`ALTER OPERATOR FAMILY s.o USING btree RENAME TO p`:           {Kind: "operator family", Name: name, Method: "btree", NewName: "p"},
 		`ALTER OPERATOR FAMILY s.o USING btree SET SCHEMA t`:          {Kind: "operator family", Name: name, Method: "btree", NewSchema: "t"},
+		`ALTER OPERATOR s.=== (int4, NONE) OWNER TO someone`: {Kind: "operator", Name: ObjectName{Schema: "s", Name: "==="}, ArgTypes: []string{"int4", ""}, NewOwner: "someone"},
+		`ALTER OPERATOR s.=== (int4, int4) SET SCHEMA other`: {Kind: "operator", Name: ObjectName{Schema: "s", Name: "==="}, ArgTypes: []string{"int4", "int4"}, NewSchema: "other"},
 	} {
 		stmts, err := Parse(sql)
 		if err != nil {
@@ -543,11 +522,11 @@ func TestParseAlterOperatorClass(t *testing.T) {
 		}
 		got.pos = 0
 		got.Name.pos = 0
-		if *got != want {
+		if !reflect.DeepEqual(*got, want) {
 			t.Errorf("%s: %+v, want %+v", sql, *got, want)
 		}
 	}
-	for _, sql := range []string{`ALTER OPERATOR CLASS o USING btree`, `ALTER OPERATOR FAMILY o USING btree OWNER someone`} {
+	for _, sql := range []string{`ALTER OPERATOR CLASS o USING btree`, `ALTER OPERATOR FAMILY o USING btree OWNER someone`, `ALTER OPERATOR === (int4, int4) RENAME TO o`} {
 		if _, err := Parse(sql); err == nil {
 			t.Errorf("%s: no error", sql)
 		}

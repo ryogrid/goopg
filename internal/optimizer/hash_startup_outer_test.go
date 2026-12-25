@@ -24,7 +24,7 @@ func TestAddHashJoinPath_TriesTheCheapestStartupOuter(t *testing.T) {
 	buildRel := scanRel(relsetOf(1), 10000, 100)
 	joinRel := newRelOptInfo(probeRel.Relids|buildRel.Relids, 5000, 64)
 
-	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, 0, hashJoinFinalCostInput{}, uniqueSideNone, nil)
+	addHashJoinPath(joinRel, probeRel, buildRel, cp, parser.JoinInner, nil, nil, nil, hashJoinFinalCostInput{}, uniqueSideNone, nil)
 
 	var overStartup, overTotal bool
 	for _, p := range joinRel.Pathlist {

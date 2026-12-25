@@ -317,7 +317,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// returns to earlier pages; without the VM, a COPY into an all-visible
 	// page left the page's visibility bit set.
 	ectx.Tx = own.tx
-	ectx.Session = executor.NewAutocommitUndoSession()
+	ectx.Session = executor.NewImplicitSession()
 	if !own.open {
 		sess := connTx.Session()
 		ectx.Session = sess

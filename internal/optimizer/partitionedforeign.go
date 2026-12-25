@@ -128,9 +128,12 @@ func (s *searchCtx) joinForeignMembers(m, m1, m2 *relMember, clauses []*restrict
 		on = append(on, moved[original])
 	}
 	own.queryPathkeys = nil
-	for _, pk := range s.queryPathkeys {
+	for _, pk := range s.queryPathkeysIn(m.rel) {
+		// A column of a relation that is not joined here would be taken for one of
+		// the partitions.
+		rs, known := relidsOfExpr(SortOperand(pk.Expr), s.itemSpans)
 		e, ok := f.translate(pk.Expr)
-		if !ok {
+		if !ok || !known || !relsSubset(rs, m.rel.Relids) {
 			own.queryPathkeys = nil
 			break
 		}

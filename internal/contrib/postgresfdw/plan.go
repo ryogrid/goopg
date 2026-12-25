@@ -55,6 +55,8 @@ type relPrivate struct {
 	localCondsSel  float64
 	restrictOps    float64 // to evaluate all conditions, and
 	localOps       float64 // localConds, in cpu_operator_cost
+	restrictStart  float64 // once, for both: a hashed SubPlan
+	localStart     float64
 	rows           float64
 	width          int
 	startup, total float64
@@ -176,6 +178,9 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 		if p.conn, err = p.serverUser(c); err != nil {
 			return err
 		}
+		if draft := c.Env.Draft; draft != nil {
+			*draft, p.useRemoteEstimate = true, false
+		}
 	}
 
 	remote, local := p.classify(c)
@@ -255,6 +260,10 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			ops += joins.localOps
 		}
 		total = e.total + ops*ps.CPUOperatorCost*e.rows
+		e.startup += p.localStart
+		if joins != nil {
+			e.startup += joins.localStart
+		}
 		if joins == nil && x.plain() {
 			p.retrievedRows, p.relStartup, p.relTotal = e.rows, e.startup, total
 		}
@@ -270,8 +279,8 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			// Cost as though this were a sequential scan. It is in the local
 			// costs of evaluating the conditions too, which is fine for a guess.
 			qualPerTuple := p.restrictOps * ps.CPUOperatorCost
-			p.relStartup = 0
-			p.relTotal = ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
+			p.relStartup = p.restrictStart
+			p.relTotal = p.relStartup + ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
 		case JoinRel:
 			p.joinCosts(c, ps)
 		case UpperRel:
@@ -382,7 +391,7 @@ type sortOrder struct {
 func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	var out []sortOrder
 	if len(c.QueryPathkeys) > 0 {
-		if remote, ok := p.remoteSortKeys(c, c.QueryPathkeys); ok {
+		if remote, ok := p.remoteSortKeys(c, c.QueryPathkeys, false); ok {
 			out = append(out, sortOrder{c.QueryPathkeys, remote})
 		}
 	}
@@ -391,9 +400,13 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	if !p.useRemoteEstimate {
 		return out
 	}
-	for _, k := range c.MergeKeys() {
+	merge, sorted, outer := c.MergeKeys(func(k optimizer.PathKey) bool {
+		_, ok := p.remoteSortKeys(c, []optimizer.PathKey{k}, true)
+		return ok
+	})
+	for i, k := range merge {
 		keys := []optimizer.PathKey{k}
-		if remote, ok := p.remoteSortKeys(c, keys); ok && len(remote) > 0 {
+		if remote, ok := p.remoteSortKeys(c, sorted[i:i+1], outer[i]); ok && len(remote) > 0 {
 			out = append(out, sortOrder{keys, remote})
 		}
 	}
@@ -402,8 +415,8 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 
 // remoteSortKeys translates path keys, which are in the coordinates of the join
 // search. A key whose column can have only one value is left out, as in
-// PostgreSQL's canonical path keys.
-func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer.PathKey) ([]SortKey, bool) {
+// PostgreSQL's canonical path keys, except with constants.
+func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer.PathKey, constants bool) ([]SortKey, bool) {
 	scope := *p.scope
 	if c.Join == nil {
 		scope.Rels = []rexpr.Rel{p.scopeRel(c, c.Offset)}
@@ -421,7 +434,7 @@ func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer
 		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) {
 			return nil, false
 		}
-		if p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
+		if !constants && p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
 		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})

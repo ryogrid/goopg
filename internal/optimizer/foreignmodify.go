@@ -542,7 +542,7 @@ func (n *foreignNeed) renameColumns(ch *foreignChange, scan *ForeignScan, table 
 		add := map[string]bool{}
 		for i, c := range ch.proxy.Columns {
 			by := refs.cols[c.Name]
-			if c.Name != "" && (by[ch.alias] || by[""] || key != "" && by[key] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
+			if c.Name != "" && (by[ch.alias] || by[""] || key != "" && by[key] || refs.whole[ch.alias] || key != "" && refs.whole[key] || refs.cols[ch.alias][""]) {
 				add[table[i].Name] = true
 			}
 		}

@@ -44,6 +44,18 @@ EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON a * 2 = x JOIN nu ON lower(k) = 
 EXPLAIN (COSTS OFF) UPDATE ei SET b = 1 FROM ej WHERE a * 2 = x AND z = 3;
 EXPLAIN (COSTS OFF) DELETE FROM ei USING ej WHERE lower(t) = y AND z = 3;
 EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON a * 2 = x WHERE z = 3 FOR UPDATE;
+-- A class with a function: the constant and the third table reach the index.
+EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON lower(t) = y WHERE y = 'n6';
+EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON lower(t) = lower(y) WHERE lower(y) = 'n6';
+EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON lower(t) = y JOIN nt ON e = y WHERE d < 9;
+EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON lower(t) = y JOIN nt ON lower(t) = e WHERE d < 9;
+EXPLAIN (COSTS OFF) SELECT * FROM ej JOIN ei ON length(t) = z WHERE z = 3 AND a * 2 = 8;
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON lower(t) = y WHERE y = 'n6';
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON lower(t) = lower(y) WHERE lower(y) = 'n6';
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON lower(t) = y JOIN nt ON e = y WHERE d < 9;
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON lower(t) = y JOIN nt ON lower(t) = e WHERE d < 9;
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON a * 2 = x JOIN nt ON a * 2 = d WHERE ej.g < 100;
+SELECT count(*), sum(ei.id) FROM ej JOIN ei ON length(t) = z WHERE z = 3 AND a * 2 = 8;
 SELECT count(*), sum(id) FROM ej JOIN ei ON a * 2 = n;
 SELECT count(*), sum(id) FROM ej JOIN ei ON a * 2 = g AND a + b = x;
 SELECT count(*), sum(id) FROM ej JOIN ei ON a + b = x AND id = 7;

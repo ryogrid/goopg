@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
@@ -32,11 +31,6 @@ rel acl_v {postgres=arwdDxtm/postgres,acl_r=r/postgres}`
 	check := func(n *tapnode.Node, what string) {
 		t.Helper()
 		for _, db := range []string{"postgres", "acl_db"} {
-			want := want
-			if what == "goopg standby" {
-				// It does not see a view created after it started (M0150-0006).
-				want = want[:strings.Index(want, "\nrel acl_v")]
-			}
 			if got := n.SafePSQL(db, acls); got != want {
 				t.Errorf("%s, database %s:\n%s\nwant:\n%s", what, db, got, want)
 			}

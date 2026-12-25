@@ -1,0 +1,25 @@
+-- pg_input_is_valid and pg_input_error_info for all types.
+create extension hstore;
+create domain di as int check (value > 0);
+create type ty as (a int, h hstore);
+select pg_input_is_valid('a=>b', 'hstore'), pg_input_is_valid('a=b', 'hstore'), pg_input_is_valid('a=>b', 'public.hstore'), pg_input_is_valid('{a=b}', 'hstore[]');
+select pg_input_is_valid('-1', 'di'), pg_input_is_valid('x', 'di'), pg_input_is_valid('5', 'di'), pg_input_is_valid('{1,x}', 'int[]');
+select pg_input_is_valid('(1,a=b)', 'ty'), pg_input_is_valid('(x,a=>b)', 'ty'), pg_input_is_valid('(1,a=>b)', 'ty');
+select * from pg_input_error_info('a=b', 'hstore');
+select * from pg_input_error_info('-1', 'di');
+select * from pg_input_error_info('x', 'di');
+select * from pg_input_error_info('5', 'di');
+select * from pg_input_error_info('{1,x}', 'int[]');
+select * from pg_input_error_info('(1,a=b)', 'ty');
+select pg_input_is_valid('x', 'nosuch');
+select t, pg_input_is_valid(v, t) from (values ('abcd','varchar(3)'),('abc  ','varchar(3)'),('abcd','char(3)'),('abcd','"char"'),('x','numeric'),('12345','numeric(3)'),('1.239','numeric(3,2)'),('101','bit(2)'),('10','varbit(1)'),('1 dayx','interval'),('{"a"','json'),('{"a":1}','jsonb'),('1.2.3.4.5','inet'),('[1,x]','int4range'),('2001-02-30','date'),('x','timestamp(3)'),('{abcd}','varchar(3)[]'),('(1,2)','box'),('7','pg_catalog.int4'),('x','pg_catalog.int4'),('x', 'character varying (3)'), ('', 'text'), ('(1,2', 'circle')) v(v,t);
+select pg_input_is_valid('x', '');
+select pg_input_is_valid('x', 'numeric(1000000)');
+create type mood as enum ('sad', 'Ok');
+select pg_input_is_valid('ok', 'mood'), pg_input_is_valid('Ok', 'mood'), pg_input_is_valid('{Ok,x}', 'mood[]');
+select * from pg_input_error_info('ok', 'mood');
+select * from pg_input_error_info('12345', 'numeric(3)');
+select * from pg_input_error_info('101', 'bit(2)');
+select * from pg_input_error_info('{"a"', 'json');
+select * from pg_input_error_info('{abcd}', 'varchar(3)[]');
+select * from pg_input_error_info('abcd', 'varchar(3)');

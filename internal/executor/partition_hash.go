@@ -233,7 +233,12 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 		return hashInt64Extended(int64(v), seed), err
 	}
 	if rangeColumnType(ctx, name) {
-		return hashRangeExtended(ctx, typ.Name, d.StringValue(), seed)
+		c := newRangeCalc(ctx, typ.Name)
+		if text := d.StringValue(); strings.HasPrefix(text, "{") {
+			return c.hashMultirange(text, seed, true)
+		} else {
+			return c.hashRange(text, seed, true)
+		}
 	}
 	if fields, ok := compositeKeyFields(ctx, typ.Name); ok {
 		return hashRecordExtended(ctx, fields, d, seed)
@@ -296,15 +301,13 @@ func hashTID(tid storage.ItemPointer, seed uint64) uint64 {
 	return hashBytesExtended(b[:], seed)
 }
 
-// hashRangeExtended is hash_range_extended (rangetypes.c).
-func hashRangeExtended(ctx *Context, typeName, text string, seed uint64) (uint64, error) {
+// rangeHashes has the flags of a range and the hashes of its bounds.
+func rangeHashes(ctx *Context, typeName, text string, seed uint64) (flags uint32, hashes [2]uint64, err error) {
 	r, err := rangeDeserialize(typeName, text, 0, ctx)
 	if err != nil {
-		return 0, err
+		return 0, hashes, err
 	}
 	const empty, lowerInc, upperInc, lowerInf, upperInf = 1, 2, 4, 8, 16
-	var flags uint32
-	var hashes [2]uint64
 	if r.empty {
 		flags = empty
 	}
@@ -322,11 +325,11 @@ func hashRangeExtended(ctx *Context, typeName, text string, seed uint64) (uint64
 				flags |= inc
 			}
 			if hashes[i], err = hashValueExtended(ctx, catalog.Type{Name: r.info.subtype}, "", b.val, seed); err != nil {
-				return 0, err
+				return 0, hashes, err
 			}
 		}
 	}
-	return rotateHashHalves(hashUint32Extended(flags, seed)^hashes[0]) ^ hashes[1], nil
+	return flags, hashes, nil
 }
 
 // hashRecordExtended is hash_record_extended (rowtypes.c).

@@ -1,0 +1,139 @@
+-- pg_input_is_valid and pg_input_error_info for all types.
+create extension hstore;
+CREATE EXTENSION
+create domain di as int check (value > 0);
+CREATE DOMAIN
+create type ty as (a int, h hstore);
+CREATE TYPE
+select pg_input_is_valid('a=>b', 'hstore'), pg_input_is_valid('a=b', 'hstore'), pg_input_is_valid('a=>b', 'public.hstore'), pg_input_is_valid('{a=b}', 'hstore[]');
+ pg_input_is_valid | pg_input_is_valid | pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------+-------------------+-------------------
+ t                 | f                 | t                 | f
+(1 row)
+
+select pg_input_is_valid('-1', 'di'), pg_input_is_valid('x', 'di'), pg_input_is_valid('5', 'di'), pg_input_is_valid('{1,x}', 'int[]');
+ pg_input_is_valid | pg_input_is_valid | pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------+-------------------+-------------------
+ f                 | f                 | t                 | f
+(1 row)
+
+select pg_input_is_valid('(1,a=b)', 'ty'), pg_input_is_valid('(x,a=>b)', 'ty'), pg_input_is_valid('(1,a=>b)', 'ty');
+ pg_input_is_valid | pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------+-------------------
+ f                 | f                 | t
+(1 row)
+
+select * from pg_input_error_info('a=b', 'hstore');
+                    message                     | detail | hint | sql_error_code 
+------------------------------------------------+--------+------+----------------
+ syntax error in hstore, near "b" at position 2 |        |      | 42601
+(1 row)
+
+select * from pg_input_error_info('-1', 'di');
+                         message                          | detail | hint | sql_error_code 
+----------------------------------------------------------+--------+------+----------------
+ value for domain di violates check constraint "di_check" |        |      | 23514
+(1 row)
+
+select * from pg_input_error_info('x', 'di');
+                  message                   | detail | hint | sql_error_code 
+--------------------------------------------+--------+------+----------------
+ invalid input syntax for type integer: "x" |        |      | 22P02
+(1 row)
+
+select * from pg_input_error_info('5', 'di');
+ message | detail | hint | sql_error_code 
+---------+--------+------+----------------
+         |        |      | 
+(1 row)
+
+select * from pg_input_error_info('{1,x}', 'int[]');
+                  message                   | detail | hint | sql_error_code 
+--------------------------------------------+--------+------+----------------
+ invalid input syntax for type integer: "x" |        |      | 22P02
+(1 row)
+
+select * from pg_input_error_info('(1,a=b)', 'ty');
+                    message                     | detail | hint | sql_error_code 
+------------------------------------------------+--------+------+----------------
+ syntax error in hstore, near "b" at position 2 |        |      | 42601
+(1 row)
+
+select pg_input_is_valid('x', 'nosuch');
+ERROR:  type "nosuch" does not exist
+select t, pg_input_is_valid(v, t) from (values ('abcd','varchar(3)'),('abc  ','varchar(3)'),('abcd','char(3)'),('abcd','"char"'),('x','numeric'),('12345','numeric(3)'),('1.239','numeric(3,2)'),('101','bit(2)'),('10','varbit(1)'),('1 dayx','interval'),('{"a"','json'),('{"a":1}','jsonb'),('1.2.3.4.5','inet'),('[1,x]','int4range'),('2001-02-30','date'),('x','timestamp(3)'),('{abcd}','varchar(3)[]'),('(1,2)','box'),('7','pg_catalog.int4'),('x','pg_catalog.int4'),('x', 'character varying (3)'), ('', 'text'), ('(1,2', 'circle')) v(v,t);
+           t           | pg_input_is_valid 
+-----------------------+-------------------
+ varchar(3)            | f
+ varchar(3)            | t
+ char(3)               | f
+ "char"                | t
+ numeric               | f
+ numeric(3)            | f
+ numeric(3,2)          | t
+ bit(2)                | f
+ varbit(1)             | f
+ interval              | f
+ json                  | f
+ jsonb                 | t
+ inet                  | f
+ int4range             | f
+ date                  | f
+ timestamp(3)          | f
+ varchar(3)[]          | f
+ box                   | f
+ pg_catalog.int4       | t
+ pg_catalog.int4       | f
+ character varying (3) | t
+ text                  | t
+ circle                | f
+(23 rows)
+
+select pg_input_is_valid('x', '');
+ERROR:  invalid type name ""
+select pg_input_is_valid('x', 'numeric(1000000)');
+ERROR:  NUMERIC precision 1000000 must be between 1 and 1000
+create type mood as enum ('sad', 'Ok');
+CREATE TYPE
+select pg_input_is_valid('ok', 'mood'), pg_input_is_valid('Ok', 'mood'), pg_input_is_valid('{Ok,x}', 'mood[]');
+ pg_input_is_valid | pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------+-------------------
+ f                 | t                 | f
+(1 row)
+
+select * from pg_input_error_info('ok', 'mood');
+                 message                 | detail | hint | sql_error_code 
+-----------------------------------------+--------+------+----------------
+ invalid input value for enum mood: "ok" |        |      | 22P02
+(1 row)
+
+select * from pg_input_error_info('12345', 'numeric(3)');
+        message         |                                      detail                                       | hint | sql_error_code 
+------------------------+-----------------------------------------------------------------------------------+------+----------------
+ numeric field overflow | A field with precision 3, scale 0 must round to an absolute value less than 10^3. |      | 22003
+(1 row)
+
+select * from pg_input_error_info('101', 'bit(2)');
+                    message                     | detail | hint | sql_error_code 
+------------------------------------------------+--------+------+----------------
+ bit string length 3 does not match type bit(2) |        |      | 22026
+(1 row)
+
+select * from pg_input_error_info('{"a"', 'json');
+              message               |                detail                | hint | sql_error_code 
+------------------------------------+--------------------------------------+------+----------------
+ invalid input syntax for type json | The input string ended unexpectedly. |      | 22P02
+(1 row)
+
+select * from pg_input_error_info('{abcd}', 'varchar(3)[]');
+                   message                    | detail | hint | sql_error_code 
+----------------------------------------------+--------+------+----------------
+ value too long for type character varying(3) |        |      | 22001
+(1 row)
+
+select * from pg_input_error_info('abcd', 'varchar(3)');
+                   message                    | detail | hint | sql_error_code 
+----------------------------------------------+--------+------+----------------
+ value too long for type character varying(3) |        |      | 22001
+(1 row)
+

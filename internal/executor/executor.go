@@ -138,7 +138,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		return maybeInstrument(p, newMaterializeOp(child), scope), nil
+		return maybeInstrument(p, &materializeOp{child: child, node: p}, scope), nil
 	case *optimizer.Project:
 		return buildProjectNode(p, bound, nil, scope)
 	case *optimizer.Filter:
@@ -449,6 +449,11 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		child, err := buildNode(p.Child, deformBoundFull, scope)
 		if err != nil {
 			return nil, err
+		}
+		if p.Hashed {
+			unique := newHashedDistinct(p, p.KeyCols, child)
+			unique.unordered = true
+			return maybeInstrument(p, unique, scope), nil
 		}
 		return maybeInstrument(p, newDistinctOnOp(p, child), scope), nil
 	case *optimizer.SetOp:
@@ -1238,7 +1243,7 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 }
 
 // stmtCTEScopeOp gives one statement execution its own CTE materialisations
-// (M0146-0059). ctx.CTERowCache and ctx.CTEStableCache are keyed by CTE
+// (M0146-0059). ctx.CTERowCache and ctx.startedCTEs are keyed by CTE
 // declaration, and a routine body's statements run on one Context, so a
 // second statement declaring `x` at the same position replayed the first
 // statement's rows. PG starts every statement with fresh CTE tuplestores.
@@ -1249,7 +1254,7 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 // fetched by later statements) never leaks its entries into them.
 //
 // It also owns the statement's AFTER trigger query level (M0146-0076),
-// swapped in the same way and fired once the root has closed cleanly, and its
+// swapped in the same way and fired once the root has closed cleanly (end), and its
 // sublinks' operator trees, which Close closes. An EXISTS stops at the first
 // row and so keeps a page pinned until then; a function body's sublinks stayed
 // open for good, and the page of a table dropped later could not be discarded:
@@ -1257,14 +1262,17 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 type stmtCTEScopeOp struct {
 	Operator
 	ctx    *Context
-	rows   map[string][]Row
-	stable map[string][]Row
+	rows   cteCache
+	ctes   cteCache
 	subs   map[optimizer.Expr]*subPlanHandle
-	// recursive are the statement's recursive WITH queries.
-	recursive map[string]*recursiveCTE
 	trig   stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
+	// ended is set when end has run. kept are the rows that came before that, and
+	// uniqueFrom is where the unique checks of the statement begin in the queue.
+	ended      bool
+	kept       []TupleSlot
+	uniqueFrom int
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1292,33 +1300,67 @@ func (o *stmtCTEScopeOp) enter() func() {
 	if ctx == nil {
 		return func() {}
 	}
-	savedRows, savedStable := ctx.CTERowCache, ctx.CTEStableCache
+	savedRows, savedCTEs := ctx.CTERowCache, ctx.startedCTEs
 	savedSubs := ctx.SubPlanHandles
-	ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = o.rows, o.stable, o.subs
-	savedRecursive := ctx.recursiveCTEs
-	ctx.recursiveCTEs = o.recursive
+	ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = o.rows, o.ctes, o.subs
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
-		o.rows, o.stable, o.subs = ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles
-		ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = savedRows, savedStable, savedSubs
-		o.recursive, ctx.recursiveCTEs = ctx.recursiveCTEs, savedRecursive
+		o.rows, o.ctes, o.subs = ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles
+		ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = savedRows, savedCTEs, savedSubs
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.stable, o.recursive = ctx, nil, nil, nil
-	o.trig = stmtAfterTriggers{}
+	o.ctx, o.rows, o.ctes = ctx, nil, nil
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}
+	o.trig, o.ended, o.kept, o.uniqueFrom = stmtAfterTriggers{}, false, nil, ctx.queuedUniqueChecks()
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
 	o.trig.noteErr(o.ctx, err)
 	return err
 }
 
+// Next runs the end of the statement before it reports the end of the rows, and before it
+// returns the first row of a statement that has left events (PORTAL_ONE_RETURNING runs a
+// statement to its end too). So a caller sees an error of a trigger or a foreign key
+// even if it reads one row only or drops the error of Close.
 func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
+	if o.ended {
+		return o.nextKept()
+	}
+	slot, err := o.next()
+	if err == nil && o.hasEvents() {
+		for ; err == nil; slot, err = o.next() {
+			var kept TupleSlot
+			if slot != nil {
+				kept = &MaterializedSlot{schema: slot.Schema(), row: cloneRowOwned(slot.Row())}
+			}
+			o.kept = append(o.kept, kept)
+		}
+	}
+	if err != EOF {
+		return slot, err
+	}
+	if err := o.end(); err != nil {
+		o.kept = nil
+		return nil, err
+	}
+	return o.nextKept()
+}
+
+func (o *stmtCTEScopeOp) nextKept() (TupleSlot, error) {
+	if len(o.kept) == 0 {
+		return nil, EOF
+	}
+	slot := o.kept[0]
+	o.kept = o.kept[1:]
+	return slot, nil
+}
+
+func (o *stmtCTEScopeOp) next() (TupleSlot, error) {
 	defer o.enter()()
 	slot, err := o.Operator.Next()
 	o.trig.noteErr(o.ctx, err)
@@ -1326,11 +1368,28 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 	return slot, err
 }
 
-func (o *stmtCTEScopeOp) Close() error {
+func (o *stmtCTEScopeOp) hasEvents() bool {
+	return o.trig.level != nil && len(o.trig.level.events) > 0 || o.ctx.hasStmtEndUnique(&o.uniqueFrom)
+}
+
+// end is ExecutorFinish and ExecutorEnd: it closes the operators and fires the events.
+func (o *stmtCTEScopeOp) end() error {
+	if o.ended {
+		return nil
+	}
+	o.ended = true
 	defer o.held.Release()
 	defer o.enter()()
 	defer o.ctx.CloseSubPlans()
-	return o.trig.finish(o.ctx, o.Operator.Close())
+	if err := o.trig.finish(o.ctx, o.Operator.Close()); err != nil || o.trig.failed {
+		return err
+	}
+	return o.ctx.checkQueuedUnique(o.uniqueFrom)
+}
+
+func (o *stmtCTEScopeOp) Close() error {
+	o.kept = nil
+	return o.end()
 }
 
 // RowsAffected forwards the root's DML count, which the embedded Operator

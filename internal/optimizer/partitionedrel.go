@@ -311,6 +311,7 @@ func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 		}
 	}
 	s.addMemberAppends(&rel, part.parents, rels, fills)
+	s.baseRelNarrowedWidths(b.rel).applyToPathsOf(&rel)
 	setCheapest(&rel)
 	return &relMember{rel: &rel, tables: map[int]placeTable{b.i: {table: tbl, rows: tuples, left: int64(rows)}}}
 }
@@ -669,6 +670,9 @@ func (s *searchCtx) forMembers(tables map[int]placeTable, clauses []*restrictInf
 		if ri != nil {
 			cp := *ri
 			cp.normSelecValid, cp.scanSelValid = false, false
+			if cp.origin == nil {
+				cp.origin = ri
+			}
 			copies[i] = &cp
 		}
 	}

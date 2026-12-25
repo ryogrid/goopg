@@ -42,12 +42,17 @@ import (
 // (the operand whose relids the clause must find as a whole join input).
 // inner holds the conjuncts the seam's closure already ran over (WHERE
 // equalities, no outer ON quals); tail holds what joined the list after it —
-// the semijoin quals among them. Equalities that would equate two members
-// outside the RHS, two members inside it, or the RHSs of two semijoins, are not returned (deferral
-// ledger M0146-0127).
+// the semijoin quals among them. An equality between the RHSs of two semijoins is
+// not returned (deferral ledger M0146-0127). One between two members inside the RHS
+// is a restriction of it, one between two members that no semijoin or outer join
+// drops or makes NULL is an ordinary condition; both have no entry in the map.
 func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet) ([]Expr, map[Expr]Expr) {
 	var rhsSets []RelSet
+	special := nullable
 	for _, sj := range joinInfo {
+		if sj.dropsInner() {
+			special |= sj.SynRighthand
+		}
 		if sj != nil && sj.Jointype == parser.JoinSemi && relLevel(sj.SynRighthand) == 1 {
 			rhsSets = append(rhsSets, sj.SynRighthand)
 		}
@@ -109,6 +114,17 @@ func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*
 	var derived []Expr
 	out := map[Expr]Expr{}
 	for _, d := range inferTransitiveEqualities(closureIn) {
+		// Two columns of the RHS that are equal are so in its scan already
+		// (generate_base_implied_equalities_no_const). The joins check only one of
+		// the clauses of a class.
+		if b, isBin := d.(*BinaryOp); isBin && b.Op == parser.OpEq {
+			l, r := rhsOf(b.Left), rhsOf(b.Right)
+			rs, ok := relidsOfExpr(d, spans)
+			if l != 0 && l == r || ok && !relsOverlap(rs, special) {
+				derived = append(derived, d)
+				continue
+			}
+		}
 		// Between two semijoin RHSs neither column is left once its semijoin is
 		// done, and each is equal to a column of the preserved side.
 		if rhsSide, other, _, ok := split(d); ok && rhsOf(other) == 0 {

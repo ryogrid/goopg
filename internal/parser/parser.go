@@ -2009,6 +2009,10 @@ func (p *parser) parseOperatorName() (ObjectName, error) {
 // here — the latter simply falls through to parseOperatorName. DU-002
 // slice 407.
 func (p *parser) parseOperatorRefName() (ObjectName, error) {
+	if t := p.cur(); t.Kind == TokenStringLit {
+		p.advance()
+		return ObjectName{pos: t.Pos, Name: t.Value}, nil
+	}
 	if t := p.cur(); t.Kind == TokenIdent && strings.EqualFold(t.Value, "operator") &&
 		p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(" {
 		p.advance() // OPERATOR

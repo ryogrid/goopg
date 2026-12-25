@@ -112,6 +112,8 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 		rel.NCols = len(member.Output())
 		s.addChildIndexPaths(rel, tbl)
 	}
+	// The reltarget of the parent is that of the child (set_append_rel_size).
+	s.baseRelNarrowedWidths(parent).applyToPathsOf(rel)
 	setCheapest(rel)
 	return rel, fill
 }
@@ -1091,6 +1093,9 @@ func newPartitionwiseAppendPath(joinrel *RelOptInfo, children []*Path, cp costPa
 		p.Cost.Total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
 	}
 	p.DisabledNodes = disabled
+	if joinrel != nil {
+		joinrel.joinNarrow.applyTo(p)
+	}
 	return p
 }
 
@@ -1177,8 +1182,12 @@ func (p *Path) pwFillSchema() map[int]SchemaColumn {
 	if p.Rel == nil {
 		return out
 	}
-	for _, rel := range p.Rel.baseMembers() {
+	members := p.Rel.baseMembers()
+	for _, rel := range members {
 		so, _ := appendRelLeaf(rel)
+		if so == nil && len(members) == 1 && len(p.pwParents) == 1 {
+			so = p.pwParents[0] // a partition of which one partition remains
+		}
 		if so == nil {
 			continue
 		}
@@ -1216,7 +1225,7 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 			if !ok {
 				continue
 			}
-		} else if !indexUnboundKeysNotNull(tbl, idx, 0) {
+		} else if idx.HasPredicate || !indexUnboundKeysNotNull(tbl, idx, 0) {
 			continue
 		}
 		s.addOneIndexOnlyPath(s.cat, rel, tbl, idx, needed, clauses, colExprs, relPages, relTuples, totalPages)

@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	unixPathMax = 108 // UNIXSOCK_PATH_BUFLEN: sizeof(sockaddr_un.sun_path)
+	unixPathMax = len(syscall.RawSockaddrUnix{}.Path) // UNIXSOCK_PATH_BUFLEN: 108 on Linux, 104 on macOS
 
 	sqlstateAppnameUnknown   = "42704"
 	sqlstateCannotConnectNow = "57P03"

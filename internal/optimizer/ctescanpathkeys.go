@@ -1,5 +1,7 @@
 package optimizer
 
+import "slices"
+
 // addCTEScanPathkeys gives every CTE-scan base relation's prebuilt path the
 // ordering its CTE body delivers, translated into this query's terms — PG's
 // set_cte_pathlist (allpaths.c), which since PG 17 hands the CTE scan path
@@ -104,9 +106,15 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 		if !ok || cr.Index < 0 || cr.Index >= len(out) {
 			break
 		}
-		e, ok := colExprs[out[cr.Index].Name]
+		col := out[cr.Index]
+		e, ok := colExprs[col.Name]
 		if !ok {
 			break
+		}
+		// The output of a join can have the name twice.
+		named := func(c SchemaColumn) bool { return c.Name == col.Name }
+		if slices.ContainsFunc(out[:cr.Index], named) || slices.ContainsFunc(out[cr.Index+1:], named) {
+			e = &ColumnRef{Index: rel.baseOffset + cr.Index, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
 		}
 		keys = append(keys, PathKey{Expr: e, SortAsc: bk.SortAsc, NullsFirst: bk.NullsFirst})
 	}

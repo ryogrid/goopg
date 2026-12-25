@@ -163,6 +163,58 @@ LockRows
               Sort Key: ej.x
               ->  Seq Scan on ej
                     Filter: (z = 3)
+Nested Loop
+  ->  Seq Scan on ej
+        Filter: (y = 'n6'::text)
+  ->  Bitmap Heap Scan on ei
+        Recheck Cond: (lower(t) = 'n6'::text)
+        ->  Bitmap Index Scan on ei_lt
+              Index Cond: (lower(t) = 'n6'::text)
+Nested Loop
+  ->  Seq Scan on ej
+        Filter: (lower(y) = 'n6'::text)
+  ->  Bitmap Heap Scan on ei
+        Recheck Cond: (lower(t) = 'n6'::text)
+        ->  Bitmap Index Scan on ei_lt
+              Index Cond: (lower(t) = 'n6'::text)
+Merge Join
+  Merge Cond: (ej.y = nt.e)
+  ->  Merge Join
+        Merge Cond: (lower(ei.t) = ej.y)
+        ->  Index Scan using ei_lt on ei
+        ->  Sort
+              Sort Key: ej.y
+              ->  Seq Scan on ej
+  ->  Sort
+        Sort Key: nt.e
+        ->  Seq Scan on nt
+              Filter: (d < 9)
+Merge Join
+  Merge Cond: (ej.y = nt.e)
+  ->  Merge Join
+        Merge Cond: (lower(ei.t) = ej.y)
+        ->  Index Scan using ei_lt on ei
+        ->  Sort
+              Sort Key: ej.y
+              ->  Seq Scan on ej
+  ->  Sort
+        Sort Key: nt.e
+        ->  Seq Scan on nt
+              Filter: (d < 9)
+Nested Loop
+  ->  Bitmap Heap Scan on ei
+        Recheck Cond: ((a * 2) = 8)
+        Filter: (length(t) = 3)
+        ->  Bitmap Index Scan on ei_a2
+              Index Cond: ((a * 2) = 8)
+  ->  Seq Scan on ej
+        Filter: (z = 3)
+3|21678
+3|21678
+0|
+0|
+28|270336
+0|
 120|1140580
 0|
 0|

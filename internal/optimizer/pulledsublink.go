@@ -156,7 +156,7 @@ func keptSubplanAdmissible(e Expr, cat catalog.Catalog) (string, bool) {
 		return "nested-sublink-volatile", false
 	}
 	try := *h
-	try.setPlan, try.setParams, try.setNC = func(Node) {}, func([]int, []Expr) {}, func(bool) {}
+	try.setPlan, try.setParams, try.setNC, try.hashed = func(Node) {}, func([]int, []Expr) {}, func(bool) {}, nil
 	if !lowerSublink(&try, &paramAlloc{}, hostRowArg(0)) {
 		return "nested-sublink-unmodelled", false
 	}

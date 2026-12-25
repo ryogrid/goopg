@@ -1,0 +1,166 @@
+-- Equal keys of a partitioned table have to be in one partition (DefineIndex).
+\set VERBOSITY verbose
+create table p1(a int, b int unique) partition by hash(a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p1" lacks column "a" which is part of the partition key.
+create table p1(a int, b int primary key) partition by list(a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "p1" lacks column "a" which is part of the partition key.
+create table p1(a int, b int, c text, primary key(b,c)) partition by range(a,b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "p1" lacks column "a" which is part of the partition key.
+create table p1(a int, b int, unique(a)) partition by range((a+b));
+ERROR:  0A000: unsupported UNIQUE constraint with partition key definition
+DETAIL:  UNIQUE constraints cannot be used when partition keys include expressions.
+create table p1(a int, b int, unique(b,a)) partition by range(a,b);
+CREATE TABLE
+create table p2(a int, b int, c text) partition by hash(a);
+CREATE TABLE
+create unique index on p2(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p2" lacks column "a" which is part of the partition key.
+create unique index on p2((a+1));
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p2" lacks column "a" which is part of the partition key.
+create unique index on p2(b) include (a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p2" lacks column "a" which is part of the partition key.
+create unique index p2_u on p2(b,a);
+CREATE INDEX
+create unique index on p2(a) where b>1;
+CREATE INDEX
+alter table p2 add primary key(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "p2" lacks column "a" which is part of the partition key.
+alter table p2 add unique(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p2" lacks column "a" which is part of the partition key.
+alter table p2 add constraint x unique(c) include (a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p2" lacks column "a" which is part of the partition key.
+alter table p2 add primary key(a);
+ALTER TABLE
+create table p3(a int, b int) partition by range((a+b));
+CREATE TABLE
+create unique index on p3(a);
+ERROR:  0A000: unsupported UNIQUE constraint with partition key definition
+DETAIL:  UNIQUE constraints cannot be used when partition keys include expressions.
+alter table p3 add primary key(a);
+ERROR:  0A000: unsupported PRIMARY KEY constraint with partition key definition
+DETAIL:  PRIMARY KEY constraints cannot be used when partition keys include expressions.
+create table p4(a int, b int, exclude using btree (b with =)) partition by hash(a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  EXCLUDE constraint on table "p4" lacks column "a" which is part of the partition key.
+create table p4(a int, b int, exclude using btree (a with =)) partition by hash(a);
+CREATE TABLE
+create table p5(a int, c text collate "C") partition by hash(c);
+CREATE TABLE
+create unique index on p5(c collate "POSIX");
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p5" lacks column "c" which is part of the partition key.
+create unique index on p5(c text_pattern_ops);
+CREATE INDEX
+create unique index on p5(c);
+CREATE INDEX
+create table p6(a int, b int) partition by hash(a);
+CREATE TABLE
+create table p6_1 partition of p6 for values with (modulus 1, remainder 0) partition by list(b);
+CREATE TABLE
+create unique index on p6(a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p6_1" lacks column "b" which is part of the partition key.
+create table p6_2(a int unique, b int) partition by hash(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p6_2" lacks column "b" which is part of the partition key.
+create unique index on only p6(a);
+CREATE INDEX
+\d p2
+           Partitioned table "public.p2"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | integer |           |          | 
+ c      | text    |           |          | 
+Partition key: HASH (a)
+Indexes:
+    "p2_pkey" PRIMARY KEY, btree (a)
+    "p2_a_idx" UNIQUE, btree (a) WHERE b > 1
+    "p2_u" UNIQUE, btree (b, a)
+Number of partitions: 0
+
+\d p6
+           Partitioned table "public.p6"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+ b      | integer |           |          | 
+Partition key: HASH (a)
+Indexes:
+    "p6_a_idx" UNIQUE, btree (a) INVALID
+Number of partitions: 1 (Use \d+ to list them.)
+
+create table p7(a int, b int) partition by hash(a); create unique index on p7(a);
+CREATE TABLE
+CREATE INDEX
+create table p7_1(b int, a int) partition by list(b);
+CREATE TABLE
+alter table p7 attach partition p7_1 for values with (modulus 1, remainder 0);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p7_1" lacks column "b" which is part of the partition key.
+create table p7_2 partition of p7 for values with (modulus 1, remainder 0) partition by list(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p7_2" lacks column "b" which is part of the partition key.
+create extension if not exists postgres_fdw; create server if not exists ls foreign data wrapper postgres_fdw;
+CREATE EXTENSION
+CREATE SERVER
+create table p8(a int, b int) partition by hash(a); create foreign table p8_1 partition of p8 for values with (modulus 2, remainder 0) server ls;
+CREATE TABLE
+CREATE FOREIGN TABLE
+create unique index on p8(a); create index p8_i on p8(b); alter table p8 add primary key(a); alter table p8 add unique(a);
+ERROR:  42809: cannot create unique index on partitioned table "p8"
+DETAIL:  Table "p8" contains partitions that are foreign tables.
+CREATE INDEX
+ERROR:  42809: cannot create unique index on partitioned table "p8"
+DETAIL:  Table "p8" contains partitions that are foreign tables.
+ERROR:  42809: cannot create unique index on partitioned table "p8"
+DETAIL:  Table "p8" contains partitions that are foreign tables.
+create table p9(a int primary key, b int) partition by hash(a); create foreign table p9_1 partition of p9 for values with (modulus 2, remainder 0) server ls;
+CREATE TABLE
+ERROR:  42809: cannot create foreign partition of partitioned table "p9"
+DETAIL:  Table "p9" contains indexes that are unique.
+create foreign table p9_2(a int, b int) server ls; alter table p9 attach partition p9_2 for values with (modulus 2, remainder 1);
+CREATE FOREIGN TABLE
+ERROR:  42804: column "a" in child table "p9_2" must be marked NOT NULL
+create index on p9(b); \d p9
+CREATE INDEX
+           Partitioned table "public.p9"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | integer |           |          | 
+Partition key: HASH (a)
+Indexes:
+    "p9_pkey" PRIMARY KEY, btree (a)
+    "p9_b_idx" btree (b)
+Number of partitions: 0
+
+create table p10(a int, b box, c int, exclude using gist (b with &&)) partition by hash(a);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  EXCLUDE constraint on table "p10" lacks column "a" which is part of the partition key.
+create table p10(a int, b box, c int, exclude using gist (b with &&)) partition by hash(c);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  EXCLUDE constraint on table "p10" lacks column "c" which is part of the partition key.
+drop table if exists p10;
+NOTICE:  00000: table "p10" does not exist, skipping
+DROP TABLE
+create table lk(like p7 including indexes) partition by list(b);
+ERROR:  0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "lk" lacks column "b" which is part of the partition key.
+drop table if exists lk;
+NOTICE:  00000: table "lk" does not exist, skipping
+DROP TABLE
+drop server ls cascade;
+NOTICE:  00000: drop cascades to 2 other objects
+DETAIL:  drop cascades to foreign table p8_1
+drop cascades to foreign table p9_2
+DROP SERVER

@@ -35,7 +35,7 @@ func CheckSelectLocking(s *parser.SelectStmt, strength parser.LockStrength, cat 
 		return refuse("aggregate functions")
 	case has(func(fc *parser.FuncCall) bool { return fc.Over != nil }):
 		return refuse("window functions")
-	case has(func(fc *parser.FuncCall) bool { return isSRFCall(fc, cat) }):
+	case has(func(fc *parser.FuncCall) bool { return alwaysSRFCall(fc, cat) }):
 		return refuse("set-returning functions in the target list")
 	}
 	return nil
@@ -72,7 +72,7 @@ func isAnalyzerAggregateName(name string) bool {
 		"json_agg_strict", "jsonb_agg_strict",
 		"json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
 		"jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict",
-		"xmlagg", "any_value",
+		"xmlagg", "any_value", "range_agg", "range_intersect_agg",
 		"percentile_cont", "percentile_disc", "mode",
 		"rank", "dense_rank", "cume_dist", "percent_rank":
 		return true

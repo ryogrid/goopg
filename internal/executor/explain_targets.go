@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -16,9 +17,7 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if reg.names() == nil || reg.root == nil {
 		return nil, false
 	}
-	if reg.targets == nil {
-		reg.targets = optimizer.PlanTargets(reg.root)
-	}
+	reg.findTargets()
 	if _, ok := reg.targets[n]; !ok {
 		return nil, false
 	}
@@ -51,7 +50,11 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 		return nil, false
 	}
 	reg.names().parent[nodePtr(theHash)] = reg.names().parent[nodePtr(n)]
-	return reg.listText(reg.targets[n], theHash, qualify), true
+	list := reg.targets[n]
+	if own, ok := reg.targets[optimizer.HashAbove{Node: n}]; ok {
+		list = own
+	}
+	return reg.listText(list, theHash, qualify), true
 }
 
 // keyEntryText is a sort key, a column of the input: get_variable for OUTER_VAR.
@@ -71,6 +74,16 @@ func (reg *subPlanReg) keyEntryText(key optimizer.Expr, input optimizer.Node, qu
 	return reg.entryText(e, theHash, qualify), true
 }
 
+// unnamedKeyText is keyEntryText for a column that prints as its bare name although
+// the names of relations are shown: a column of a subquery that has no scan.
+func (reg *subPlanReg) unnamedKeyText(key optimizer.Expr, input optimizer.Node, text string, qualify bool) (string, bool) {
+	c, ok := key.(*optimizer.ColumnRef)
+	if !ok || !qualify || text != pgQuoteIdent(c.Name) || input == nil || c.Index >= len(input.Output()) {
+		return "", false
+	}
+	return reg.keyEntryText(key, input, qualify)
+}
+
 // computedKeyText is a key that goopg's Sort computes and PostgreSQL's input.
 func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
 	if reg.names() == nil || reg.rowMerge || isConstExpr(key) {
@@ -86,7 +99,11 @@ func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node,
 	if !known {
 		return "", false
 	}
-	text := reg.exprText(key, input, theHash, qualify)
+	at := optimizer.Node(theHash)
+	if so, ok := optimizer.PrintedNode(input).(*optimizer.SetOp); ok {
+		at = so // its members compute it
+	}
+	text := reg.exprText(key, input, at, qualify)
 	if isPlaceHolder(key) {
 		return text, true
 	}
@@ -123,6 +140,7 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
+			return reg.rowText(e.Column, text, at)
 		}
 		return text
 	}
@@ -148,6 +166,9 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 	}
 	if e.Type != nil && reg.constant != nil {
 		if text, ok := reg.constant(e.Expr, *e.Type); ok {
+			if e.Nullable && e.Home != at {
+				return "(" + text + ")"
+			}
 			return text
 		}
 	}
@@ -333,6 +354,78 @@ func (reg *subPlanReg) columnText(c optimizer.RelOutput, qualify bool) string {
 	return name
 }
 
+// rowText is text, the row c of a relation, in the list of the node at: above its
+// scan the row of a partition is converted to the type of the partitioned table.
+func (reg *subPlanReg) rowText(c optimizer.RelOutput, text string, at optimizer.Node) string {
+	rel, ok := strings.CutSuffix(text, ".*")
+	if !ok || c.Row != "" || ownsRow(at, c.RTID) {
+		return text
+	}
+	return reg.convertedRow(rel)
+}
+
+// ownsRow says that the row of the relation rtid is no reference to a node below
+// at: it is the relation that at scans or, in RETURNING, changes.
+func ownsRow(at optimizer.Node, rtid int32) bool {
+	if _, isScan := explainNodeRTID(at); isScan {
+		return true
+	}
+	if so, ok := at.(*optimizer.SetOp); ok && setOpRendersAsAppend(so) {
+		return true // its members compute it
+	}
+	t := treeOf(at)
+	return t != nil && t.Changes(optimizer.RelOutput{RTID: rtid, Column: "*"})
+}
+
+// convertedRow is the row of the relation that the plan names rel, above its scan.
+func (reg *subPlanReg) convertedRow(rel string) string {
+	if _, parent := reg.rowParent(rel); parent != "" {
+		return "((" + rel + ".*)::" + parent + ")"
+	}
+	return rel + ".*"
+}
+
+// rowParent is the partitioned table that the relation with the name rel is a
+// partition of, or "", and the relation's number.
+func (reg *subPlanReg) rowParent(rel string) (int32, string) {
+	if reg.root == nil || reg.regText == nil {
+		return 0, ""
+	}
+	if reg.partitionedRows == nil {
+		reg.partitionedRows = optimizer.PartitionedRows(reg.root)
+	}
+	for id, oid := range reg.partitionedRows {
+		if name := reg.names().bySource[id]; name != "" && explainIdent(name) == rel {
+			return id, reg.regText("regclass", strconv.FormatUint(uint64(oid), 10))
+		}
+	}
+	return 0, ""
+}
+
+// wholeRowText is the text of r in a condition or key, if it is the row of a
+// relation.
+func (reg *subPlanReg) wholeRowText(r *optimizer.RowExpr) (string, bool) {
+	if reg == nil || reg.names() == nil || r.Constructor || r.Pulled || r.RowTypeOID == 0 || len(r.Elems) == 0 {
+		return "", false
+	}
+	rel := ""
+	for i, el := range r.Elems {
+		c, ok := el.(*optimizer.ColumnRef)
+		if !ok {
+			return "", false
+		}
+		at, _, ok := strings.Cut(formatExprQual(c, reg, true), ".")
+		if !ok || i > 0 && at != rel || strings.ContainsAny(at, "( ") && at[0] != '"' {
+			return "", false
+		}
+		rel = at
+	}
+	if id, _ := reg.rowParent(rel); ownsRow(reg.currentNode(), id) {
+		return rel + ".*", true
+	}
+	return reg.convertedRow(rel), true
+}
+
 // computedText deparses what is computed at the node at, or elsewhere as a whole
 // if at is nil.
 func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, qualify bool) string {
@@ -411,7 +504,7 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 				if reg.rowNames == nil {
 					reg.rowNames = map[*optimizer.RowExpr]string{}
 				}
-				reg.rowNames[r] = reg.columnText(c, qualify)
+				reg.rowNames[r] = reg.rowText(c, reg.columnText(c, qualify), at)
 			}
 			return
 		}
@@ -419,7 +512,7 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 			if reg.targetText == nil {
 				reg.targetText = map[optimizer.Expr]string{}
 			}
-			reg.targetText[sub] = reg.columnText(c, qualify)
+			reg.targetText[sub] = reg.rowText(c, reg.columnText(c, qualify), at)
 			return
 		}
 		c, ok := sub.(*optimizer.ColumnRef)
@@ -526,4 +619,124 @@ func (reg *subPlanReg) computedInJoin(join optimizer.Node, i int) (string, bool)
 		return "", false
 	}
 	return reg.entryText(e, theHash, true), true
+}
+
+func (reg *subPlanReg) findTargets() {
+	if reg.targets == nil {
+		reg.targets = optimizer.PlanTargets(reg.root)
+	}
+}
+
+// appendResult prints the Result that PostgreSQL has above the Append or Sort n and
+// returns the node line's indent for n and what is to be done after n. subtrees
+// prints the subplans of the Result.
+func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, s *nodeStats, subtrees func(indent, detail int)) (int, func()) {
+	so := n
+	switch n.(type) {
+	case *optimizer.SetOp, *optimizer.Sort:
+	default:
+		return indent, func() {}
+	}
+	if reg.names() == nil || reg.root == nil || reg.resultShown[so] {
+		return indent, func() {}
+	}
+	reg.findTargets()
+	list, ok := reg.targets[optimizer.ResultAbove{Node: so}]
+	if !ok {
+		return indent, func() {}
+	}
+	reg.noteAppendResult(so)
+	line, detail := "Result", 1
+	showCosts := !opts.Set.Costs || opts.Costs
+	if indent > 0 {
+		detail = emitHashNodeLine(rows, line, indent, n, showCosts, s)
+	} else {
+		var first []Row
+		emitHashNodeLine(&first, line, 0, n, showCosts, s)
+		*rows = append(*rows, Row{NewStringDatum(strings.TrimPrefix(first[0][0].StringValue(), "->  "))})
+	}
+	if opts.Verbose && len(list) > 0 {
+		*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", detail*2) + "Output: " + strings.Join(reg.listText(list, n, reg.names().qualifyTlist()), ", "))})
+	}
+	reg.takePassed(n)
+	leave := reg.enterSublinks(n)
+	deferred := reg.deferSubPlans()
+	subtrees(indent, detail)
+	leave()
+	return detail, func() {
+		if len(deferred) > 0 {
+			defer reg.enterSublinks(n)()
+			reg.requeueSubPlans(deferred)
+			subtrees(indent, detail)
+		}
+	}
+}
+
+// hasResult says that n is an Append or a Sort with a Result above it, which is not in the plan.
+func (reg *subPlanReg) hasResult(n optimizer.Node) bool {
+	so := optimizer.PrintedNode(n)
+	if reg.names() == nil || reg.root == nil {
+		return false
+	}
+	reg.findTargets()
+	_, ok := reg.targets[optimizer.ResultAbove{Node: so}]
+	return ok
+}
+
+func (reg *subPlanReg) noteAppendResult(so optimizer.Node) {
+	if reg.resultShown == nil {
+		reg.resultShown = map[optimizer.Node]bool{}
+	}
+	reg.resultShown[so] = true
+}
+
+// nameComputed lets the columns of e, a condition over the rows of left and right,
+// print as what the inputs compute, until the returned function is called.
+func (reg *subPlanReg) nameComputed(e optimizer.Expr, left, right optimizer.Node, qualify bool) func() {
+	if reg.names() == nil || left == nil || right == nil {
+		return func() {}
+	}
+	var set []*optimizer.ColumnRef
+	optimizer.WalkExprTree(e, func(x optimizer.Expr) {
+		c, ok := x.(*optimizer.ColumnRef)
+		if !ok {
+			return
+		}
+		from, at := left, c.Index
+		if w := len(left.Output()); at >= w {
+			from, at = right, at-w
+		}
+		entry, ok := optimizer.EntryOf(from, at)
+		if !ok || entry.Column.Column != "" || reg.boundaryKeyName[c] != "" {
+			return
+		}
+		if reg.boundaryKeyName == nil {
+			reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
+		}
+		reg.boundaryKeyName[c] = reg.entryText(entry, theHash, qualify)
+		set = append(set, c)
+	})
+	return func() {
+		for _, c := range set {
+			delete(reg.boundaryKeyName, c)
+		}
+	}
+}
+
+// nameSortMembers replaces the texts of the keys of n for which PostgreSQL names
+// another member of the equivalence class.
+func (reg *subPlanReg) nameSortMembers(n optimizer.Node, keys []optimizer.SortKey, full, bare []string, qualify bool) {
+	if reg.names() == nil || reg.root == nil {
+		return
+	}
+	reg.findTargets()
+	for i, e := range reg.targets[optimizer.SortMembers{Node: n}] {
+		if e == (optimizer.OutputEntry{}) {
+			continue
+		}
+		text := reg.entryText(e, n, qualify)
+		if full[i] = text + sortOrderSuffix(keys[i]); bare != nil {
+			bare[i] = text
+		}
+	}
 }

@@ -79,7 +79,7 @@ type copyInput struct {
 // textInputTypes are the types whose value goopg does not keep as the input text.
 var textInputTypes = map[string]bool{
 	"float4": true, "real": true, "float8": true, "double precision": true, "uuid": true, "json": true, "jsonb": true, "xml": true,
-	"inet": true, "cidr": true, "macaddr": true, "macaddr8": true, "oid": true, "bytea": true,
+	"inet": true, "cidr": true, "macaddr": true, "macaddr8": true, "oid": true, "bytea": true, "int2vector": true, "oidvector": true,
 	"point": true, "lseg": true, "path": true, "box": true, "polygon": true, "line": true, "circle": true,
 }
 

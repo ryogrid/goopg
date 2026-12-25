@@ -1,0 +1,395 @@
+-- Window functions over partitions that do not fit in work_mem.
+create function lines(q text) returns setof text language plpgsql as $$
+declare l text;
+begin
+  for l in execute 'explain (analyze, costs off, timing off, summary off, buffers off) ' || q loop
+    return next regexp_replace(regexp_replace(l, '(Maximum Storage|Memory|Disk): \d+', '\1: N', 'g'), 'quicksort|external merge|external sort', 'sort');
+  end loop;
+end $$;
+CREATE FUNCTION
+select lines('select sum(n) over () from generate_series(1, 10) a(n)');
+                                lines                                 
+----------------------------------------------------------------------
+ WindowAgg (actual rows=10.00 loops=1)
+   Window: w1 AS ()
+   Storage: Memory  Maximum Storage: NkB
+   ->  Function Scan on generate_series a (actual rows=10.00 loops=1)
+(4 rows)
+
+select lines('select row_number() over () from generate_series(1, 20000) a(n) limit 3');
+                                   lines                                   
+---------------------------------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   ->  WindowAgg (actual rows=3.00 loops=1)
+         Window: w1 AS (ROWS UNBOUNDED PRECEDING)
+         Storage: Memory  Maximum Storage: NkB
+         ->  Function Scan on generate_series a (actual rows=3.00 loops=1)
+(5 rows)
+
+select lines('select count(*) over (order by n) from generate_series(1, 20000) a(n) limit 3');
+                                        lines                                        
+-------------------------------------------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   ->  WindowAgg (actual rows=3.00 loops=1)
+         Window: w1 AS (ORDER BY n)
+         Storage: Memory  Maximum Storage: NkB
+         ->  Sort (actual rows=4.00 loops=1)
+               Sort Key: n
+               Sort Method: sort  Memory: NkB
+               ->  Function Scan on generate_series a (actual rows=20000.00 loops=1)
+(8 rows)
+
+set work_mem = '64kB';
+SET
+select lines('select sum(n) over () from generate_series(1, 5000) a(n)');
+                                 lines                                  
+------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS ()
+   Storage: Disk  Maximum Storage: NkB
+   ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(4 rows)
+
+select lines('select row_number() over () from generate_series(1, 5000) a(n)');
+                                 lines                                  
+------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (ROWS UNBOUNDED PRECEDING)
+   Storage: Memory  Maximum Storage: NkB
+   ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(4 rows)
+
+select lines('select lag(n) over (order by n), rank() over (order by n) from generate_series(1, 5000) a(n)');
+                                    lines                                     
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (ORDER BY n)
+   Storage: Memory  Maximum Storage: NkB
+   ->  Sort (actual rows=5000.00 loops=1)
+         Sort Key: n
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(7 rows)
+
+select lines('select ntile(3) over (order by n) from generate_series(1, 5000) a(n)');
+                                    lines                                     
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (ORDER BY n ROWS UNBOUNDED PRECEDING)
+   Storage: Disk  Maximum Storage: NkB
+   ->  Sort (actual rows=5000.00 loops=1)
+         Sort Key: n
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(7 rows)
+
+select lines('select sum(n) over (partition by m) from (select n < 3 as m, n from generate_series(1, 5000) a(n)) t');
+                                    lines                                     
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (PARTITION BY ((a.n < 3)))
+   Storage: Disk  Maximum Storage: NkB
+   ->  Sort (actual rows=5000.00 loops=1)
+         Sort Key: ((a.n < 3))
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(7 rows)
+
+select lines('select sum(n) over (partition by m) from (select n / 10 as m, n from generate_series(1, 5000) a(n)) t');
+                                    lines                                     
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (PARTITION BY ((a.n / 10)))
+   Storage: Memory  Maximum Storage: NkB
+   ->  Sort (actual rows=5000.00 loops=1)
+         Sort Key: ((a.n / 10))
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(7 rows)
+
+select lines('select sum(n) over (order by n rows between 5 preceding and 5 following) from generate_series(1, 5000) a(n)');
+                                           lines                                           
+-------------------------------------------------------------------------------------------
+ WindowAgg (actual rows=5000.00 loops=1)
+   Window: w1 AS (ORDER BY n ROWS BETWEEN '5'::bigint PRECEDING AND '5'::bigint FOLLOWING)
+   Storage: Memory  Maximum Storage: NkB
+   ->  Sort (actual rows=5000.00 loops=1)
+         Sort Key: n
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(7 rows)
+
+select lines('select * from (select n, row_number() over (order by n) r from generate_series(1, 5000) a(n)) t where r < 3');
+                                    lines                                     
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=2.00 loops=1)
+   Window: w1 AS (ORDER BY a.n ROWS UNBOUNDED PRECEDING)
+   Run Condition: (row_number() OVER w1 < 3)
+   Storage: Memory  Maximum Storage: NkB
+   ->  Sort (actual rows=3.00 loops=1)
+         Sort Key: a.n
+         Sort Method: sort  Disk: NkB
+         ->  Function Scan on generate_series a (actual rows=5000.00 loops=1)
+(8 rows)
+
+create table w as select g % 7 as p, g / 3 as o, g as id, (g * 37) % 101 as v, nullif(g % 5, 0) as x, repeat(chr(97 + g % 26), g % 30) as t
+  from generate_series(1, 3000) g;
+SELECT 3000
+analyze w;
+ANALYZE
+create function sum_of(funcs text, win text) returns text language plpgsql as $$
+declare r text;
+begin
+  execute format('select md5(string_agg(s::text, ''|'' order by id)) || '' '' || count(*) from (select id, row(%s) as s from w window z as (%s)) q', funcs, win) into r;
+  return r;
+exception when others then return sqlstate || ' ' || sqlerrm;
+end $$;
+CREATE FUNCTION
+select k, f, sum_of(k, 'partition by p order by ' || o || ' ' || f)
+from (values ('sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)'),
+             ('first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z'),
+             ('avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, '','') over z')) k(k),
+     (values ('id', ''), ('id', 'rows unbounded preceding'), ('id', 'rows between 3 preceding and 2 following'),
+             ('id', 'rows between 2 following and 5 following'), ('id', 'rows between 5 preceding and 2 preceding'),
+             ('id', 'rows between current row and unbounded following'),
+             ('id', 'rows between 4 preceding and 4 following exclude current row'),
+             ('id', 'range between 20 preceding and 15 following'), ('id desc', 'range between 20 preceding and 15 following exclude ties'),
+             ('id', 'range between 20 following and 45 following'), ('id', 'range between 45 preceding and 20 preceding'),
+             ('id', 'range between unbounded preceding and unbounded following'),
+            
+             ('id', 'groups between 1 preceding and 2 following'), ('id', 'groups between 1 following and 2 following'),
+             ('id', 'groups between 3 preceding and 1 preceding')) f(o, f)
+order by 1, 2, o;
+                                              k                                              |                              f                               |                 sum_of                 
+---------------------------------------------------------------------------------------------+--------------------------------------------------------------+----------------------------------------
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          |                                                              | 08dbf57f3ea68ce9ecb24e44fe239068 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | groups between 1 following and 2 following                   | f48fdbffc1f621b6379c25663d971454 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | groups between 1 preceding and 2 following                   | d3237507cffd7119420416e6c69b5b49 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | groups between 3 preceding and 1 preceding                   | c8322ded3469d52ca9b2ba25fbf16faa 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | range between 20 following and 45 following                  | b214ded90f610f3b37afb6504046a1f1 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | range between 20 preceding and 15 following                  | c1704927ecc099fb20278e72d4ca997c 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | range between 20 preceding and 15 following exclude ties     | 5551cee1cd02390e01f5f31c3e4118c9 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | range between 45 preceding and 20 preceding                  | 7f2cb471d6982624dcca959c901c13b9 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | range between unbounded preceding and unbounded following    | 0f9f03cbd40bdd2b2cb6d6b19e7d4b01 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows between 2 following and 5 following                     | d2f579bb2a94ab435c25425606b0b070 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows between 3 preceding and 2 following                     | 1621d4f946772ac3018c26449806378b 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows between 4 preceding and 4 following exclude current row | 00cb0b97db7e24d02a5c2b250dca45c2 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows between 5 preceding and 2 preceding                     | 3a536cb94ad3171cfd0e51a3bb16d482 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows between current row and unbounded following             | 6a8f239dc72a7ae5595ef4df72c3d589 3000
+ avg(v) over z, sum(v) filter (where x > 2) over z, string_agg(x::text, ',') over z          | rows unbounded preceding                                     | 08dbf57f3ea68ce9ecb24e44fe239068 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z |                                                              | fa2e88564806090c068017b4dcac4a47 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | groups between 1 following and 2 following                   | 1962af5ac402ded7f87e6df4150a03cb 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | groups between 1 preceding and 2 following                   | 209b428fb7ea26b41b8b5dc61ba3b482 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | groups between 3 preceding and 1 preceding                   | 3143d739b834a1f584554b800615bf31 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | range between 20 following and 45 following                  | f2a0e30e18b8b1075d7db3bb6f35ba04 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | range between 20 preceding and 15 following                  | f138af5af1b091af64f35aa0a6f5cab0 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | range between 20 preceding and 15 following exclude ties     | fb000482c7e5039c30224cfb80c127af 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | range between 45 preceding and 20 preceding                  | 63d28f9097399004dbbd8a915c1670ab 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | range between unbounded preceding and unbounded following    | bf7aa29a296f2d178ee052e576cd11c1 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows between 2 following and 5 following                     | f9b14c0a85d65ce15257c6faa1a1c998 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows between 3 preceding and 2 following                     | a7e107630f728babba30ffd703cf6ad2 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows between 4 preceding and 4 following exclude current row | 952c255efd594d8791f2ffb1f6439f66 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows between 5 preceding and 2 preceding                     | 7e852e860818adfcf3329234fe251db3 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows between current row and unbounded following             | 0e7a69ee0fcc646d083ea8d1b5112049 3000
+ first_value(v) over z, last_value(t) over z, nth_value(v, 3) over z, nth_value(v, x) over z | rows unbounded preceding                                     | fa2e88564806090c068017b4dcac4a47 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            |                                                              | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | groups between 1 following and 2 following                   | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | groups between 1 preceding and 2 following                   | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | groups between 3 preceding and 1 preceding                   | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | range between 20 following and 45 following                  | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | range between 20 preceding and 15 following                  | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | range between 20 preceding and 15 following exclude ties     | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | range between 45 preceding and 20 preceding                  | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | range between unbounded preceding and unbounded following    | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows between 2 following and 5 following                     | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows between 3 preceding and 2 following                     | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows between 4 preceding and 4 following exclude current row | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows between 5 preceding and 2 preceding                     | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows between current row and unbounded following             | 42601 syntax error at or near "filter"
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z filter (where true)            | rows unbounded preceding                                     | 42601 syntax error at or near "filter"
+(45 rows)
+
+create view peers as select k, f, sum_of(k, 'partition by p order by o / 9 ' || f) as r
+from (values ('sum(v) over z, count(x) over z, min(t) over z, max(v) over z'),
+             ('rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z')) k(k),
+     (values (''), ('range between current row and unbounded following'), ('range current row'), ('groups current row'),
+             ('range between unbounded preceding and current row exclude group'),
+             ('range between unbounded preceding and unbounded following exclude ties'),
+             ('groups between 1 preceding and 2 following'), ('groups between 1 following and 2 following'),
+             ('groups between 3 preceding and 1 preceding exclude group'), ('groups between 3 preceding and 1 following exclude ties'),
+             ('range between 2 preceding and 1 following exclude group'), ('range between 1 following and 3 following')) f(f);
+CREATE VIEW
+select * from peers order by 1, 2;
+                                       k                                       |                                   f                                    |                   r                   
+-------------------------------------------------------------------------------+------------------------------------------------------------------------+---------------------------------------
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z |                                                                        | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 1 following and 2 following                             | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 1 preceding and 2 following                             | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 3 preceding and 1 following exclude ties                | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 3 preceding and 1 preceding exclude group               | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups current row                                                     | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between 1 following and 3 following                              | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between 2 preceding and 1 following exclude group                | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between current row and unbounded following                      | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between unbounded preceding and current row exclude group        | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between unbounded preceding and unbounded following exclude ties | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range current row                                                      | 2d4ca18191bb85d87abe811145139452 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  |                                                                        | b31d40a29981ed34153a0b5584aed8ae 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 1 following and 2 following                             | d688ab33fb7a17d75d449a0c491fd182 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 1 preceding and 2 following                             | 871215190558863ef6209c7cd381a8be 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 3 preceding and 1 following exclude ties                | 529b16fcb3a47ed759292996800b4a99 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 3 preceding and 1 preceding exclude group               | eb38240c8c0812b38f0facd7b86f8136 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups current row                                                     | c7466f72563e45a530b9a67c0ab579d1 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between 1 following and 3 following                              | f4adf5598b226d293ddac72921b9e262 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between 2 preceding and 1 following exclude group                | 7a89a49917084e41c77dac0664f06ff6 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between current row and unbounded following                      | cf21e024c0cc414d5c96c0fc63842d14 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between unbounded preceding and current row exclude group        | e6956dcc6896ec209b13473253da7e21 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between unbounded preceding and unbounded following exclude ties | f172d1b02551f464fd8a9b5de63fefdf 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range current row                                                      | c7466f72563e45a530b9a67c0ab579d1 3000
+(24 rows)
+
+select sum_of('row_number() over z, ntile(4) over z, ntile(x) over z, lag(v) over z, lead(t, 2) over z, lag(v, 3, -1) over z, lead(v, x, 7) over z, lag(v, -2) over z', 'partition by p order by id');
+                sum_of                 
+---------------------------------------
+ e135feca13717651995dc491816d95c1 3000
+(1 row)
+
+select sum_of('row_number() over z, ntile(5000) over z, lag(v, 2999) over z, lead(t, 2900, ''none'') over z, lag(t, x) over z', 'order by id');
+                sum_of                 
+---------------------------------------
+ 40ba97945da44d51ab1c380db8f3af67 3000
+(1 row)
+
+select sum_of('ntile(0) over z', 'order by id'), sum_of('nth_value(v, 0) over z', 'order by id'), sum_of('ntile(null) over z', 'order by id');
+                      sum_of                       |                        sum_of                         |                sum_of                 
+---------------------------------------------------+-------------------------------------------------------+---------------------------------------
+ 22014 argument of ntile must be greater than zero | 22016 argument of nth_value must be greater than zero | 69afd4238a712f39365d4ae86bdbb682 3000
+(1 row)
+
+select sum_of('sum(v) over z', 'order by id rows -1 preceding'), sum_of('sum(v) over z', 'order by id rows null preceding');
+                      sum_of                      |                    sum_of                    
+--------------------------------------------------+----------------------------------------------
+ 22013 frame starting offset must not be negative | 22004 frame starting offset must not be null
+(1 row)
+
+select sum(v) over (order by id rows -1 preceding) from w where false;
+ERROR:  frame starting offset must not be negative
+-- The file goes away with the statement or the cursor.
+begin;
+BEGIN
+declare c cursor for select n, sum(n) over () from generate_series(1, 5000) n;
+DECLARE CURSOR
+fetch 2 from c;
+ n |   sum    
+---+----------
+ 1 | 12502500
+ 2 | 12502500
+(2 rows)
+
+select count(*) > 0 as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+ t
+(1 row)
+
+close c;
+CLOSE CURSOR
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+declare c cursor for select n, ntile(2) over () from generate_series(1, 5000) n;
+DECLARE CURSOR
+fetch 2 from c;
+ n | ntile 
+---+-------
+ 1 |     1
+ 2 |     1
+(2 rows)
+
+commit;
+COMMIT
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+select sum(1 / (4000 - n)) over (order by n), ntile(3) over (order by n) from generate_series(1, 5000) n;
+ERROR:  division by zero
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+set statement_timeout = 300;
+SET
+select count(pg_sleep(0.001)) from (select sum(n) over () from generate_series(1, 5000) n) x;
+ERROR:  canceling statement due to statement timeout
+reset statement_timeout;
+RESET
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+reset work_mem;
+RESET
+select * from peers order by 1, 2;
+                                       k                                       |                                   f                                    |                   r                   
+-------------------------------------------------------------------------------+------------------------------------------------------------------------+---------------------------------------
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z |                                                                        | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 1 following and 2 following                             | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 1 preceding and 2 following                             | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 3 preceding and 1 following exclude ties                | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups between 3 preceding and 1 preceding exclude group               | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | groups current row                                                     | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between 1 following and 3 following                              | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between 2 preceding and 1 following exclude group                | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between current row and unbounded following                      | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between unbounded preceding and current row exclude group        | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range between unbounded preceding and unbounded following exclude ties | 2d4ca18191bb85d87abe811145139452 3000
+ rank() over z, dense_rank() over z, percent_rank() over z, cume_dist() over z | range current row                                                      | 2d4ca18191bb85d87abe811145139452 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  |                                                                        | b31d40a29981ed34153a0b5584aed8ae 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 1 following and 2 following                             | d688ab33fb7a17d75d449a0c491fd182 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 1 preceding and 2 following                             | 871215190558863ef6209c7cd381a8be 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 3 preceding and 1 following exclude ties                | 529b16fcb3a47ed759292996800b4a99 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups between 3 preceding and 1 preceding exclude group               | eb38240c8c0812b38f0facd7b86f8136 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | groups current row                                                     | c7466f72563e45a530b9a67c0ab579d1 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between 1 following and 3 following                              | f4adf5598b226d293ddac72921b9e262 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between 2 preceding and 1 following exclude group                | 7a89a49917084e41c77dac0664f06ff6 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between current row and unbounded following                      | cf21e024c0cc414d5c96c0fc63842d14 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between unbounded preceding and current row exclude group        | e6956dcc6896ec209b13473253da7e21 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range between unbounded preceding and unbounded following exclude ties | f172d1b02551f464fd8a9b5de63fefdf 3000
+ sum(v) over z, count(x) over z, min(t) over z, max(v) over z                  | range current row                                                      | c7466f72563e45a530b9a67c0ab579d1 3000
+(24 rows)
+
+select id, lag(id, null) over (order by id), nth_value(id, 2) over (order by id groups between 1 preceding and 1 following exclude current row),
+  sum(id) over (partition by p order by id desc nulls first range between unbounded preceding and 7 following) from w where id < 20 order by id;
+ id | lag | nth_value | sum 
+----+-----+-----------+-----
+  1 |     |           |  24
+  2 |     |         3 |  27
+  3 |     |         4 |  30
+  4 |     |         5 |  33
+  5 |     |         6 |  36
+  6 |     |         7 |  19
+  7 |     |         8 |  21
+  8 |     |         9 |  24
+  9 |     |        10 |  27
+ 10 |     |        11 |  30
+ 11 |     |        12 |  33
+ 12 |     |        13 |  36
+ 13 |     |        14 |  19
+ 14 |     |        15 |  21
+ 15 |     |        16 |  23
+ 16 |     |        17 |  25
+ 17 |     |        18 |  27
+ 18 |     |        19 |  29
+ 19 |     |           |  31
+(19 rows)
+

@@ -111,3 +111,38 @@ func PlanRelations(root Node) []PlanRelation {
 	}
 	return out
 }
+
+// PartitionedRows has the partitioned table for the RTIDs of the scans of its
+// partitions and of the Append over them.
+func PartitionedRows(root Node) map[int32]uint32 {
+	out := map[int32]uint32{}
+	parent := func(n Node) uint32 {
+		switch x := n.(type) {
+		case *SeqScan:
+			return x.LockParentOID
+		case *IndexScan:
+			return x.LockParentOID
+		case *IndexOnlyScan:
+			return x.LockParentOID
+		case *BitmapHeapScan:
+			return x.LockParentOID
+		case *TidScan:
+			return x.LockParentOID
+		case *ForeignScan:
+			return x.LockParentOID
+		}
+		return 0
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		if s, ok := n.(*SetOp); ok && isMemberAppend(s) {
+			for _, p := range appendParents(s) {
+				if p.RTID != 0 && p.partitionsTable() {
+					out[p.RTID] = p.partitioned.root.OID
+				}
+			}
+		} else if oid := parent(n); oid != 0 {
+			out[leafRTID(n)] = oid
+		}
+	})
+	return out
+}

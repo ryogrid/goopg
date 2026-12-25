@@ -246,7 +246,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	}
 	fnNode := func(r *catalog.Routine) *typeDepNode {
 		return node("function", r.OID, 0, func() *typeDepNode {
-			return &typeDepNode{kind: "function", oid: r.OID, classID: depClassProc, desc: "function " + routineDependencyDesc(r), routine: r}
+			return &typeDepNode{kind: "function", oid: r.OID, classID: depClassProc, desc: "function " + routineDependencyDesc(r), routine: r, internal: isRangeConstructor(r)}
 		})
 	}
 	aggNode := func(a *catalog.UserAggregate) *typeDepNode {

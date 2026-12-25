@@ -28,17 +28,15 @@ type DeferredTriggerEvent struct {
 
 // triggerDeferredToCommit reports whether an AFTER ROW constraint trigger's
 // event is queued for COMMIT instead of firing now: the trigger is DEFERRABLE,
-// deferred by its INITIALLY DEFERRED default or a SET CONSTRAINTS override,
-// and the statement runs in a transaction block (outside one the statement's
-// end is its COMMIT, so firing now is firing at COMMIT).
+// deferred by its INITIALLY DEFERRED default or a SET CONSTRAINTS override.
 func triggerDeferredToCommit(ctx *Context, trig *catalog.Trigger) bool {
 	if !trig.IsConstraint || !trig.Deferrable || ctx == nil {
 		return false
 	}
-	sess, ok := ctx.Session.(*BasicSession)
-	if !ok || !sess.InExplicitTransaction() {
+	if !ctx.defersChecks() {
 		return false
 	}
+	sess := ctx.Session.(*BasicSession)
 	return sess.constraintDeferredByName(trig.Name, trig.InitDeferred)
 }
 

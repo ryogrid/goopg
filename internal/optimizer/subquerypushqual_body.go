@@ -181,6 +181,9 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 					continue
 				}
 				cond := parser.NewBinaryOp(c.expr.Pos(), parser.OpEq, parser.NewColumnRef(col.Pos(), []string{x.names[m.column]}), value)
+				if len(members) == 1 {
+					cond = c.expr.(*parser.BinaryOp) // generate_base_implied_equalities_const
+				}
 				x.push(pushedQual{cond: cond, column: m.column, value: value, pos: c.expr.Pos()}, []int{m.column})
 			}
 			continue
@@ -604,6 +607,16 @@ func (x *qualItem) push(q pushedQual, columns []int) bool {
 
 // withQuals is x with the pushed conditions in the WHERE of each arm.
 func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar, bool) {
+	// Clauses of equivalence classes come after the others in baserestrictinfo.
+	slices.SortStableFunc(x.pushed, func(a, b pushedQual) int {
+		switch {
+		case a.value == nil && b.value != nil:
+			return -1
+		case a.value != nil && b.value == nil:
+			return 1
+		}
+		return 0
+	})
 	ok := true
 	next := 0
 	appendrel := subqueryChainIsSimpleUnionAll(x.body)

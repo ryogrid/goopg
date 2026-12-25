@@ -28,47 +28,15 @@ func projectSetSelectList(ps *optimizer.ProjectSet) bool {
 // projectSetSRFCalls returns each SRF's call, deparsed, keyed by its column:
 // visible output columns for the bare SRFs, eval-row slots for the wrapped.
 func projectSetSRFCalls(ps *optimizer.ProjectSet, reg *subPlanReg, qualify bool) (bare, slot map[int]string) {
-	bare, slot = map[int]string{}, map[int]string{}
-	put := func(col int, wrapped bool, fc *optimizer.FuncCall) {
-		txt := formatExprQual(fc, reg, qualify)
-		if wrapped {
-			slot[col] = txt
-		} else {
-			bare[col] = txt
+	text := func(calls map[int]*optimizer.FuncCall) map[int]string {
+		out := map[int]string{}
+		for i, fc := range calls {
+			out[i] = formatExprQual(nameSetsBelow(ps, fc, reg, qualify), reg, qualify)
 		}
+		return out
 	}
-	for _, sc := range ps.SrfCols {
-		args := []optimizer.Expr{sc.Start, sc.Stop}
-		if sc.Step != nil {
-			args = append(args, sc.Step)
-		}
-		if sc.Zone != nil {
-			args = append(args, sc.Zone)
-		}
-		put(sc.ColIdx, sc.Wrapped, &optimizer.FuncCall{Name: "generate_series", Args: args})
-	}
-	for _, u := range ps.UnnestCols {
-		if fc, ok := u.ArrExpr.(*optimizer.FuncCall); ok && u.FuncName != "" {
-			put(u.ColIdx, u.Wrapped, &optimizer.FuncCall{Name: u.FuncName, Args: fc.Args})
-			continue
-		}
-		put(u.ColIdx, u.Wrapped, &optimizer.FuncCall{Name: "unnest", Args: []optimizer.Expr{u.ArrExpr}})
-	}
-	for _, rc := range ps.RegexpMatchesCols {
-		args := []optimizer.Expr{rc.StringExpr, rc.PatternExpr}
-		if rc.FlagsExpr != nil {
-			args = append(args, rc.FlagsExpr)
-		}
-		put(rc.ColIdx, rc.Wrapped, &optimizer.FuncCall{Name: "regexp_matches", Args: args})
-	}
-	for _, u := range ps.UserSrfCols {
-		name := "srf"
-		if u.Routine != nil {
-			name = u.Routine.Name
-		}
-		put(u.ColIdx, u.Wrapped, &optimizer.FuncCall{Name: name, Args: u.Args})
-	}
-	return bare, slot
+	columns, slots := ps.SetCalls()
+	return text(columns), text(slots)
 }
 
 // projectSetVerboseLists returns the ProjectSet's Output list and, when PG
@@ -106,7 +74,7 @@ func projectSetVerboseLists(ps *optimizer.ProjectSet, reg *subPlanReg, qualify b
 					return displayColumn(c, "("+txt+")", reg)
 				}
 			}
-			return nil
+			return setBelow(ps, c, reg, qualify)
 		})
 		if !ok {
 			cloned = e
@@ -191,7 +159,33 @@ func otherExprText(ps *optimizer.ProjectSet, i int, reg *subPlanReg, qualify boo
 			}
 		}
 	}
-	return formatExprQual(e, reg, qualify)
+	return formatExprQual(nameSetsBelow(ps, e, reg, qualify), reg, qualify)
+}
+
+// setBelow is what c prints as if it is a set that the ProjectSet below ps computes.
+func setBelow(ps *optimizer.ProjectSet, c *optimizer.ColumnRef, reg *subPlanReg, qualify bool) optimizer.Expr {
+	below := ps.SetsBelow()
+	if below == nil {
+		return nil
+	}
+	columns, _ := below.SetCalls()
+	if columns[c.Index] == nil {
+		return nil
+	}
+	return displayColumn(c, "("+formatExprQual(nameSetsBelow(below, columns[c.Index], reg, qualify), reg, qualify)+")", reg)
+}
+
+func nameSetsBelow(ps *optimizer.ProjectSet, e optimizer.Expr, reg *subPlanReg, qualify bool) optimizer.Expr {
+	if ps.SetsBelow() == nil || e == nil {
+		return e
+	}
+	named, ok := optimizer.CloneExprReplacingColumnRefs(e, func(c *optimizer.ColumnRef) optimizer.Expr {
+		return setBelow(ps, c, reg, qualify)
+	})
+	if !ok {
+		return e
+	}
+	return named
 }
 
 // emitSRFResultOutput prints the VERBOSE Output of the Result synthesised

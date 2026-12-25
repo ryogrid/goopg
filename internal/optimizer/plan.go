@@ -423,6 +423,12 @@ type ExistsExpr struct {
 	// leading NULLs, and PARAM_EXEC lowering subtracts it from the host
 	// arguments it builds. 0 everywhere else.
 	OuterRowPad int
+	draft       bool // Plan was made with FdwEnv.Draft
+	waits       bool // a condition of WHERE: planDraftsAgain makes hashed
+	// hashed is the other plan of a correlated EXISTS (planHashedExists), and
+	// HasHashedForm says that it was a choice: PostgreSQL has numbered both.
+	hashed        *InExpr
+	HasHashedForm bool
 }
 
 func (e *ExistsExpr) Pos() int { return e.pos }
@@ -1723,6 +1729,14 @@ func (t JoinType) IsRightSemiAnti() bool {
 	return t == JoinTypeRightSemi || t == JoinTypeRightAnti
 }
 
+// leftOutputWidth is the number of columns of the left side in the output of j.
+func (j *Join) leftOutputWidth() int {
+	if j.Left == nil || j.Type.IsRightSemiAnti() {
+		return 0
+	}
+	return len(j.Left.Output())
+}
+
 // JoinAlgo is the physical algorithm the executor uses for a Join.
 // v0 has three: nested-loop (the universal fallback), hash join
 // (used for INNER/LEFT equality joins with disjoint-side keys),
@@ -1735,6 +1749,9 @@ const (
 	JoinAlgoHash
 	JoinAlgoMerge
 )
+
+// MergeKeyOrder is the order in which a merge join compares one of its keys.
+type MergeKeyOrder struct{ Desc, NullsFirst bool }
 
 // Join combines two child relations with an optional predicate.
 // Predicate is nil for CROSS JOIN and NATURAL/USING joins with no
@@ -1813,10 +1830,9 @@ type Join struct {
 	// predicate lists the merge pairs first, so fillJoinHashKeys keeps this
 	// prefix and the rest stay residual — `Join Filter:` as in PG.
 	MergeKeyCount int
-	// MergeKeyDesc marks the merge keys (HashKeys[:MergeKeyCount]) compared
-	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
-	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
-	MergeKeyDesc []bool
+	// MergeKeyOrders is the order of the merge keys (HashKeys[:MergeKeyCount]); nil
+	// is all ascending, nulls last. PG's mergeReversals and mergeNullsFirst.
+	MergeKeyOrders []MergeKeyOrder
 	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
 	// it need not read them to the end before the first row.
 	InputsSorted bool
@@ -2495,7 +2511,7 @@ func (n *Filter) Output() Schema { return n.Child.Output() }
 // NULL/false result short-circuits the node to emit no rows at all (PG's
 // rs_checkqual latch). Both Child and OneTimeFilter are nil for the plain
 // childless Result (the min/max InitPlan hangs off a SubqueryExpr target, not a
-// child scan — see rewriteMinMaxAggregates); the const-arg rewrite
+// child scan — see minmaxGrouping); the const-arg rewrite
 // (`SELECT max(100) FROM t`) sets both.
 type Result struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
@@ -2765,31 +2781,19 @@ func (n *CTEScan) DeclSeq() int {
 // two disjoint scopes is two declarations, and keying by "x" made the second
 // replay the first's rows (goopg answered 1,1 where PG answers 1,2).
 //
-// The key is the declaring CommonTableExpr's source offset plus its name, not
-// the plannedCTE pointer, because ONE declaration can legitimately be planned
-// more than once: planSelect re-enters on the head operand of a set-op chain,
-// which yielded two distinct plannedCTEs for the one synthetic `__gs_src_N`
-// AST node M0125-0040's grouping-sets rewrite built. That rewrite is gone
-// (M0125-0048 replaced it with a single-pass aggregate that needs no synthetic
-// CTE), but the re-entry it exposed is not: any declaration reached through a
-// set-op head operand is planned twice and must keep sharing one
-// materialization, and a declaration site is stable across replanning where a
-// pointer is not.
+// Nor is the source offset of the declaration, which it was after that: a view and an
+// inlined function have texts of their own, so `WITH r` in a view and `WITH r` in the
+// query around it could both be at the same offset and share rows. The key is the number
+// of the declaration within the statement (planState.declaration), which stays when a
+// declaration is planned twice.
 //
-// Both producers of a CommonTableExpr give distinct declarations distinct
-// (pos, name) pairs: the parser stamps pos from the declaring identifier token,
-// and the synthetic producer (CREATE RECURSIVE VIEW) leaves pos 0 but generates
-// a name unique within the statement.
-//
-// Falls back to the bare name for a CTEScan built outside preplanWithClause
-// (tests), which is the pre-M0125-0050 behaviour and unambiguous there: such a
-// plan has at most one declaration per name.
+// Falls back to the bare name for a CTEScan built outside preplanWithClause (tests).
 func (n *CTEScan) DeclKey() string {
 	name := n.Name
 	if n.cte == nil {
 		return name
 	}
-	return strconv.Itoa(n.cte.declPos) + ":" + name
+	return strconv.Itoa(n.cte.decl) + ":" + name
 }
 
 // Sort — orders the child's rows by the given keys.
@@ -3215,6 +3219,8 @@ type ProjectSet struct {
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
+	presorted    bool       // the rows are in the order of ORDER BY
+	overSet      bool       // Child has the sets in the arguments of these (selectListSets)
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
@@ -4359,6 +4365,34 @@ func (n *Distinct) Keys() []SortKey {
 		keys = distinctAllColKeys(n)
 	}
 	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool { return n.isRedundant(k.Expr) })
+}
+
+// DistinctAggregate is the HashAggregate that makes the output of n unique by the
+// columns keys: it returns these, and then the others from the first row of each group.
+// n is a Distinct or a DistinctOn.
+func DistinctAggregate(n Node, keys []int) *Aggregate {
+	agg := &Aggregate{pos: n.Pos(), Strategy: AggStrategyHashed}
+	switch n := n.(type) {
+	case *Distinct:
+		agg.Child = n.Child
+	case *DistinctOn:
+		agg.Child = n.Child
+	}
+	cols := n.Output()
+	column := func(i int) Expr {
+		c := cols[i]
+		agg.schema = append(agg.schema, c)
+		return &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+	}
+	for _, i := range keys {
+		agg.GroupExprs = append(agg.GroupExprs, column(i))
+	}
+	for i := range cols {
+		if !slices.Contains(keys, i) {
+			agg.Passthrough = append(agg.Passthrough, column(i))
+		}
+	}
+	return agg
 }
 
 func (n *Distinct) isRedundant(key Expr) bool {

@@ -46,7 +46,9 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 			if arrD.IsNull() {
 				arrays[i] = nil
 			} else {
-				arrays[i] = expandArrayDatum(arrD)
+				if arrays[i], err = unnestDatum(ctx, arrExpr, arrD); err != nil {
+					return err
+				}
 			}
 			if len(arrays[i]) > maxLen {
 				maxLen = len(arrays[i])
@@ -86,7 +88,10 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 	if out := o.plan.Output(); len(out) > 0 {
 		elemType = out[0].Type.Name
 	}
-	elems := expandArrayDatum(arrD)
+	elems, err := unnestDatum(ctx, o.plan.ArrExpr, arrD)
+	if err != nil {
+		return err
+	}
 	o.rows = make([]Row, len(elems))
 	for i, elem := range elems {
 		o.rows[i] = Row{coerceUnnestElem(ctx, elem, elemType)}
@@ -150,6 +155,20 @@ func (o *fromUnnestOp) Next() (TupleSlot, error) {
 	row := o.rows[o.idx]
 	o.idx++
 	return SlotFromRow(nil, row), nil
+}
+
+// unnestDatum is array_unnest or multirange_unnest of the value of e.
+func unnestDatum(ctx *Context, e optimizer.Expr, d Datum) ([]Datum, error) {
+	t := optimizer.ExprType(e)
+	if t.IsArray || strings.HasSuffix(t.Name, "[]") || !isMultirangeTypeName(ctx, t.Name) {
+		return expandArrayDatum(d), nil
+	}
+	texts, err := splitMultirange(d.StringValue(), e.Pos())
+	out := make([]Datum, len(texts))
+	for i, t := range texts {
+		out[i] = NewStringDatum(t)
+	}
+	return out, err
 }
 
 // expandArrayDatum returns the elements of an array, those of all its dimensions

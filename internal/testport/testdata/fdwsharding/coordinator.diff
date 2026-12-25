@@ -432,31 +432,6 @@
 -s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < COMMIT TRANSACTION
 -s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-#### 423 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT g.region, s.* FROM regions g LEFT JOIN LATERAL (SELECT oid, amount FROM orders o WHERE o.region = g.region ORDER BY amount DESC, oid LIMIT 2) s ON true ORDER BY 1, 3 DESC, 2;
- Incremental Sort
-   Output: g.region, o.oid, o.amount
-   Sort Key: g.region, o.amount DESC, o.oid
-   Presorted Key: g.region
-   ->  Nested Loop Left Join
-         Output: g.region, o.oid, o.amount
--        ->  Index Only Scan using regions_pkey on public.regions g
--              Output: g.region
-+        ->  Index Scan using regions_pkey on public.regions g
-+              Output: g.region, g.name
-         ->  Limit
-               Output: o.oid, o.amount
-               ->  Merge Append
-                     Sort Key: o.amount DESC, o.oid
-                     ->  Foreign Scan on public.orders_1 o_1
-                           Output: o_1.oid, o_1.amount
-                           Remote SQL: SELECT oid, amount FROM public.orders WHERE ((region = $1::text)) ORDER BY amount DESC NULLS FIRST, oid ASC NULLS LAST
-                     ->  Foreign Scan on public.orders_2 o_2
-                           Output: o_2.oid, o_2.amount
-                           Remote SQL: SELECT oid, amount FROM public.orders WHERE ((region = $1::text)) ORDER BY amount DESC NULLS FIRST, oid ASC NULLS LAST
-                     ->  Foreign Scan on public.orders_3 o_3
-                           Output: o_3.oid, o_3.amount
-                           Remote SQL: SELECT oid, amount FROM public.orders WHERE ((region = $1::text)) ORDER BY amount DESC NULLS FIRST, oid ASC NULLS LAST
 #### 427 traffic
 # SELECT r.id, (SELECT max(o.oid) FROM orders o WHERE o.cust = r.id) FROM ref1 r ORDER BY 1;
  1|3001
@@ -985,38 +960,6 @@
 -s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
-#### 517 columns,output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o FROM orders o JOIN items i USING (oid) WHERE o.cust = 5;
- Hash Join
--  Output: ((o.*)::orders)
-+  Output: o.*
-   Hash Cond: (i.oid = o.oid)
-   ->  Append
-         ->  Foreign Scan on public.items_1 i_1
-               Output: i_1.oid
-               Remote SQL: SELECT oid FROM public.items
-         ->  Foreign Scan on public.items_2 i_2
-               Output: i_2.oid
-               Remote SQL: SELECT oid FROM public.items
-         ->  Foreign Scan on public.items_3 i_3
-               Output: i_3.oid
-               Remote SQL: SELECT oid FROM public.items
-   ->  Hash
--        Output: ((o.*)::orders), o.oid
-+        Output: o.*, o.oid
-         ->  Append
-               ->  Foreign Scan on public.orders_1 o_1
--                    Output: o_1.*, o_1.oid
-+                    Output: o_1.oid
-                     Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5))
-               ->  Foreign Scan on public.orders_2 o_2
--                    Output: o_2.*, o_2.oid
-+                    Output: o_2.oid
-                     Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5))
-               ->  Foreign Scan on public.orders_3 o_3
--                    Output: o_3.*, o_3.oid
-+                    Output: o_3.oid
-                     Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((cust = 5))
 #### 518 output,rowmark
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty FROM orders o JOIN items i USING (oid) WHERE o.cust = 5 FOR UPDATE OF o;
  LockRows

@@ -554,11 +554,7 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	if !ok {
 		return nil, EOF
 	}
-	// Outside an explicit transaction block the surrounding single-statement
-	// transaction ends immediately, so the override has no lasting effect — PG
-	// treats this as a near no-op. Record nothing to avoid leaking state across
-	// autocommit statements.
-	if !sess.InExplicitTransaction() {
+	if !o.ctx.defersChecks() {
 		return nil, EOF
 	}
 	if o.stmt.All {

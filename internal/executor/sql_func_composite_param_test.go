@@ -57,6 +57,8 @@ func TestSQLFunctionCompositeParamFieldSelect(t *testing.T) {
 func TestSQLFunctionParamNamesAreExact(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	t.Cleanup(cleanup)
+	// Otherwise CREATE FUNCTION refuses fn2 and fn3.
+	ctx.GetSetting = func(name string) (string, bool) { return "off", name == "check_function_bodies" }
 	for _, q := range []string{
 		`CREATE FUNCTION fn1("P" int, p int) RETURNS int LANGUAGE sql AS 'SELECT 10 * "P" + P + 1000 * FN1."P"'`,
 		`CREATE FUNCTION fn2("P" int) RETURNS int LANGUAGE sql AS 'SELECT p'`,

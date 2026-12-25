@@ -1,5 +1,6 @@
 package optimizer
 
+import "slices"
 
 // M0148-0001k — restrictions on an inheritance / partition appendrel are
 // pushed into every member scan, as set_append_rel_size does.
@@ -278,27 +279,63 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 }
 
 // appendRelConjunctMovable is appendRelConjunctPushable for the finished plan: a
-// member can also evaluate references to outer levels and an InitPlan, and the
-// scan of a local table its ctid.
+// member can also evaluate references to outer levels, an InitPlan and a sublink
+// that gets the row as Args, and the scan of a local table its ctid.
 func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 	movable := true
 	known := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		switch x := n.(type) {
 		case *ColumnRef:
 			movable = movable && x.Index >= 0 && x.Index < len(out) && (x.Name == "" || out[x.Index].Name == x.Name)
-		case *SubqueryExpr:
-			movable = movable && x.IsNonCorrelated && !planHasEscapingOuterRef(x.Plan, 1)
-			return false
 		case *CTIDExpr:
 			movable = movable && local
 		case *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
 			movable = false
 		default:
-			movable = movable && len(ExprSubplans(n)) == 0
+			if plans := ExprSubplans(n); len(plans) > 0 {
+				if sub, ok := n.(*SubqueryExpr); ok && sub.IsNonCorrelated {
+					movable = movable && !planHasEscapingOuterRef(sub.Plan, 1)
+					return false
+				}
+				movable = movable && copiesForMember(n) && !planHasEscapingOuterRef(plans[0], 1)
+			}
 		}
 		return movable
 	}})
 	return known && movable
+}
+
+// copiesForMember reports a SubPlan that each member can have a copy of: it reads
+// the row through its Args, if at all. An InitPlan has to stay one.
+func copiesForMember(e Expr) bool {
+	h := handleFor(e)
+	_, any := e.(*InExpr)
+	return h != nil && (any || len(h.params()) > 0) && sublinkReadsNoRow(h.plan, h.args(), h.params())
+}
+
+// lowerMemberSublinks gives the sublinks in the condition of an appendrel the row
+// as Args, which can be translated for each member.
+func lowerMemberSublinks(pred Expr, st *planState) Expr {
+	if st == nil {
+		return pred
+	}
+	conjuncts := slices.Clone(splitAnd(pred))
+	for i, c := range conjuncts {
+		if !sublinkReadsRow(c) {
+			continue
+		}
+		cp, ok := cloneExprRefs(c, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr { return n }})
+		walked := ok && walkExprRefs(cp, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+			if h := handleFor(n); h != nil && len(h.params()) == 0 {
+				ok = ok && lowerSublink(h, &st.params, hostRowArg(h.pad))
+			}
+			return ok
+		}})
+		if walked && ok {
+			conjuncts[i] = keptExistsToAnyQual(cp)
+		}
+	}
+	return combineAnd(conjuncts)
 }
 
 // replaceMemberColumns copies e with other expressions for its columns. What has no
@@ -318,7 +355,7 @@ func replaceMemberColumns(e Expr, by func(*ColumnRef) (Expr, bool)) (Expr, bool)
 	if !walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
 		_, isColumn := n.(*ColumnRef)
 		columns = columns || isColumn
-		sublink = sublink || len(ExprSubplans(n)) > 0
+		sublink = sublink || len(ExprSubplans(n)) > 0 && !copiesForMember(n)
 		return true
 	}}) {
 		return nil, false

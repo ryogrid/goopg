@@ -1,0 +1,40 @@
+-- The parse analysis of CREATE RULE.
+create table t(a int); create table l(a int);
+CREATE TABLE
+CREATE TABLE
+create rule r1 as on insert to t do also insert into l values (new.a);
+CREATE RULE
+create rule r2 as on delete to t do instead nothing;
+CREATE RULE
+create rule r3 as on insert to t do also select old.a;
+ERROR:  ON INSERT rule cannot use OLD
+create rule r4 as on insert to t where a > 1 do also select 1;
+CREATE RULE
+create rule r5 as on update to t where old.a > new.b do also select 1;
+ERROR:  column new.b does not exist
+LINE 1: create rule r5 as on update to t where old.a > new.b do also...
+                                                       ^
+create rule r6 as on update to t do also update l set a = new.a where l.a = old.a returning a;
+ERROR:  RETURNING lists are not supported in non-INSTEAD rules
+create rule r7 as on update to t do also (update l set a = new.a from new where l.a = old.a);
+ERROR:  relation "new" does not exist
+LINE 1: ... update to t do also (update l set a = new.a from new where ...
+                                                             ^
+create rule r11 as on update to t where a > 1 do also select 1;
+ERROR:  column reference "a" is ambiguous
+LINE 1: create rule r11 as on update to t where a > 1 do also select...
+                                                ^
+create rule r12 as on delete to t where a > 1 and exists (select 1 from l where l.a = old.a) do also select 1;
+CREATE RULE
+create rule r13 as on delete to t do instead (delete from l returning a; delete from l returning a);
+ERROR:  cannot have multiple RETURNING lists in a rule
+create rule r8 as on update to t where new.a do also select 1;
+ERROR:  argument of WHERE must be type boolean, not type integer
+LINE 1: create rule r8 as on update to t where new.a do also select ...
+                                               ^
+create rule r9 as on update to t do also insert into l select new.*;
+CREATE RULE
+create rule r10 as on update to t do also insert into l select a from new;
+ERROR:  relation "new" does not exist
+LINE 1: ...0 as on update to t do also insert into l select a from new;
+                                                                   ^

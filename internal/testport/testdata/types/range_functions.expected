@@ -1,0 +1,180 @@
+-- The functions of ranges, and the constructors of the range types of users.
+select isempty('[1,1)'::int4range), lower_inc('[1,2)'::int4range), upper_inc('[1,2)'::int4range), lower_inf('(,2)'::int4range), upper_inf('[1,)'::int4range);
+ isempty | lower_inc | upper_inc | lower_inf | upper_inf 
+---------+-----------+-----------+-----------+-----------
+ t       | t         | f         | t         | t
+(1 row)
+
+select isempty(null::int4range), lower('empty'::int4range), lower_inc('empty'::int4range), upper_inf('empty'::int4range), lower('[1,2)'::numrange), upper('(,)'::int8range);
+ isempty | lower | lower_inc | upper_inf | lower | upper 
+---------+-------+-----------+-----------+-------+-------
+         |       | f         | f         |     1 |      
+(1 row)
+
+select range_merge('[1,2)'::int4range, '[5,6)'::int4range), range_merge('empty'::int4range, '[5,6)'::int4range);
+ range_merge | range_merge 
+-------------+-------------
+ [1,6)       | [5,6)
+(1 row)
+
+select isempty(int4range(1, 1)), upper(daterange('2020-01-01', '2020-01-05', '[]'));
+ isempty |   upper    
+---------+------------
+ t       | 2020-01-06
+(1 row)
+
+select int4range(3, 1);
+ERROR:  range lower bound must be less than or equal to range upper bound
+select int4range(1, 3, null);
+ERROR:  range constructor flags argument must not be null
+select int4range(1, 3, 'x');
+ERROR:  invalid range bound flags
+HINT:  Valid values are "[]", "[)", "(]", and "()".
+create type fr as range (subtype = float8, subtype_diff = float8mi);
+CREATE TYPE
+select fr(1,2), fr(1,2,'[]'), fr(1,null), fr(null,2,'(]'), fr(null,null);
+  fr   |  fr   |  fr  |  fr  | fr  
+-------+-------+------+------+-----
+ [1,2) | [1,2] | [1,) | (,2] | (,)
+(1 row)
+
+select fr(3,1);
+ERROR:  range lower bound must be less than or equal to range upper bound
+select fr(1,3) @> 2.0::float8, lower(fr(1,3)), upper(fr(1,3)), isempty(fr(1,1)), range_merge(fr(1,2), fr(4,5));
+ ?column? | lower | upper | isempty | range_merge 
+----------+-------+-------+---------+-------------
+ t        |     1 |     3 | t       | [1,5)
+(1 row)
+
+create table rt(r fr);
+CREATE TABLE
+insert into rt values (fr(1,2)), (fr(0,1));
+INSERT 0 2
+select * from rt order by r;
+   r   
+-------
+ [0,1)
+ [1,2)
+(2 rows)
+
+select proname, pronargs, prosrc, provolatile, proisstrict, proparallel, prorettype::regtype, proargtypes::oidvector from pg_proc where proname = 'fr' order by pronargs;
+ proname | pronargs |       prosrc       | provolatile | proisstrict | proparallel | prorettype | proargtypes 
+---------+----------+--------------------+-------------+-------------+-------------+------------+-------------
+ fr      |        2 | range_constructor2 | i           | f           | s           | fr         | 701 701
+ fr      |        3 | range_constructor3 | i           | f           | s           | fr         | 701 701 25
+(2 rows)
+
+select count(*) from pg_depend where classid = 'pg_proc'::regclass and refobjid = 'fr'::regtype and deptype = 'i';
+ count 
+-------
+     2
+(1 row)
+
+select rngsubdiff::regproc from pg_range where rngtypid = 'fr'::regtype;
+ rngsubdiff 
+------------
+ float8mi
+(1 row)
+
+drop function fr(float8, float8);
+ERROR:  cannot drop function fr(double precision,double precision) because type fr requires it
+HINT:  You can drop type fr instead.
+drop table rt;
+DROP TABLE
+create view v as select fr(1,2) r;
+CREATE VIEW
+drop type fr;
+ERROR:  cannot drop type fr because other objects depend on it
+DETAIL:  view v depends on function fr(double precision,double precision)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop type fr cascade;
+NOTICE:  drop cascades to view v
+DROP TYPE
+select count(*) from pg_proc where proname = 'fr';
+ count 
+-------
+     0
+(1 row)
+
+create schema sr;
+CREATE SCHEMA
+create type sr.r as range (subtype = text);
+CREATE TYPE
+select sr.r('a','c'), sr.r('a','c','[]') @> 'c'::text;
+   r   | ?column? 
+-------+----------
+ [a,c) | t
+(1 row)
+
+select r('a','c');
+ERROR:  function r(unknown, unknown) does not exist
+LINE 1: select r('a','c');
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+drop schema sr cascade;
+NOTICE:  drop cascades to type sr.r
+DROP SCHEMA
+begin;
+BEGIN
+create type txr as range (subtype = int4);
+CREATE TYPE
+select txr(1,3);
+  txr  
+-------
+ [1,3)
+(1 row)
+
+rollback;
+ROLLBACK
+select txr(1,3);
+ERROR:  function txr(integer, integer) does not exist
+LINE 1: select txr(1,3);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create type txr as range (subtype = int4);
+CREATE TYPE
+create function f(a int) returns txr language sql as 'select txr(a, a + 2)';
+CREATE FUNCTION
+select f(4), lower(f(4)), upper(f(4));
+   f   | lower | upper 
+-------+-------+-------
+ [4,6) |     4 |     6
+(1 row)
+
+alter type txr rename to txr2;
+ALTER TYPE
+select txr2(1,3);
+ERROR:  function txr2(integer, integer) does not exist
+LINE 1: select txr2(1,3);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create function mydiff(int, int) returns float8 language sql immutable strict as 'select ($1-$2)::float8';
+CREATE FUNCTION
+create type ir as range (subtype = int4, subtype_diff = mydiff);
+CREATE TYPE
+drop function mydiff(int, int);
+ERROR:  cannot drop function mydiff(integer,integer) because other objects depend on it
+DETAIL:  type ir depends on function mydiff(integer,integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop function mydiff(int, int) cascade;
+NOTICE:  drop cascades to type ir
+DROP FUNCTION
+create function vdiff(int, int) returns float8 language sql as 'select 1.0::float8';
+CREATE FUNCTION
+create type bad as range (subtype = int4, subtype_diff = vdiff);
+ERROR:  range subtype diff function vdiff(integer, integer) must be immutable
+create type bad as range (subtype = int4, subtype_diff = int4mi);
+ERROR:  range subtype diff function int4mi(integer, integer) must return type double precision
+create type bad as range (subtype = int4, subtype_diff = nosch.foo);
+ERROR:  function nosch.foo(integer, integer) does not exist
+create type bad as range (subtype = int4, canonical = foo);
+ERROR:  cannot specify a canonical function without a pre-created shell type
+HINT:  Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE.
+create type bad as range (subtype = int4, foo = int4mi);
+ERROR:  type attribute "foo" not recognized
+create type bad as range (subtype = int4, subtype = int4);
+ERROR:  conflicting or redundant options
+LINE 1: create type bad as range (subtype = int4, subtype = int4);
+                                                  ^
+create type bad as range (subtype_diff = int4mi);
+ERROR:  type attribute "subtype" is required

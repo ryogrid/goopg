@@ -141,6 +141,7 @@ func (s *searchCtx) memberRel(parent *RelOptInfo, member Node, restrict *Filter,
 			p.Cost = Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
 			p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, member)
 			p.Pathkeys = s.memberPathkeys(parent, member)
+			s.baseRelNarrowedWidths(parent).applyTo(p)
 			addPath(rel, p, "append-member")
 			setCheapest(rel)
 			return true
@@ -184,10 +185,13 @@ func (s *searchCtx) memberRel(parent *RelOptInfo, member Node, restrict *Filter,
 			_ = noteFdwError(s.cat, err)
 			return false
 		}
+		// The reltarget of the parent is that of the member (set_append_rel_size).
+		narrow := s.baseRelNarrowedWidths(parent)
 		for _, p := range scan.Pathlist {
 			w := &Path{Kind: PathAppendMember, Rel: rel, Children: []*Path{p}, member: m,
 				Cost: p.Cost, Rows: p.Rows, Pathkeys: p.Pathkeys, DisabledNodes: p.DisabledNodes,
 				RequiredOuter: p.RequiredOuter, ParallelSafe: p.ParallelSafe}
+			narrow.applyTo(w)
 			addPath(rel, w, "append-member")
 		}
 		setCheapest(rel)
