@@ -297,7 +297,8 @@ func (f *plpgsqlFrame) planningError(ctx *Context, e parser.Expr, pe optimizer.E
 func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error {
 	var ee *ExecError
 	src := f.exprContext(e)
-	if src == nil || src.what != "PL/pgSQL assignment" || !errors.As(err, &ee) || ee.contextDone {
+	if src == nil || src.what != "PL/pgSQL assignment" || !errors.As(err, &ee) || ee.contextDone ||
+		ee.Code == "23514" || ee.Code == "23502" { // a domain is not checked in planning
 		return ctx.withErrContext(err)
 	}
 	pe, lerr := lowerPLpgSQLExpr(e, f)
@@ -306,7 +307,9 @@ func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error
 	}
 	out := *ee
 	out.Pos = 0
-	if lit, ok := pe.(*optimizer.StringConst); ok && lit.IsUntyped() {
+	// The cast to a length or precision comes after the input function.
+	toTypmod := ee.Code == "22001" || ee.Message == "numeric field overflow"
+	if lit, ok := pe.(*optimizer.StringConst); ok && lit.IsUntyped() && !toTypmod {
 		out.Pos, out.AtStart = e.Pos(), e.Pos() == 0
 	} else if folded, ferr := optimizer.FoldConstantsIn(f.cat, pe); ferr != nil || !optimizer.IsConst(folded) {
 		return ctx.withErrContext(err)

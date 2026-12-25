@@ -3356,7 +3356,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 		}
 		return &ExecError{Code: "P0000", Pos: s.Pos(), Message: "invalid PL/pgSQL DO body: " + err.Error()}
 	}
-	if err := checkDeclaredTypes(o.ctx, block, s.Body); err != nil {
+	if err := checkDeclaredTypes(o.ctx, block, &catalog.Routine{Name: "inline_code_block", Body: s.Body}); err != nil {
 		return err
 	}
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
@@ -16936,7 +16936,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgModes: argModes}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
@@ -17076,6 +17076,7 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
 		return nil
 	}
+	r.Body = body
 	b, err := parsePLpgSQLBody(body)
 	if err == nil {
 		err = checkReturns(r, b)
@@ -17086,7 +17087,7 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if err != nil {
 		return nil
 	}
-	return checkDeclaredTypes(o.ctx, b, body)
+	return checkDeclaredTypes(o.ctx, b, r)
 }
 
 // validateSQLFunctionBody validates the body of a SQL-language function at
@@ -17808,7 +17809,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			}
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	r := &catalog.Routine{

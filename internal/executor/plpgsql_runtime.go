@@ -146,6 +146,8 @@ type plpgsqlFrame struct {
 	// (and for function arguments) so that field access / assignment works
 	// inside the PL/pgSQL body. M0097-composite.
 	compositeVarFields map[string][]catalog.CompositeField
+	// referenced are the types that %TYPE and %ROWTYPE mean.
+	referenced map[*plpgsql.Declaration]catalog.Type
 	// parts are the parts of variables that statements assign to.
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// blockSlots has the slots of the variables of nested blocks.
@@ -197,6 +199,9 @@ func (f *plpgsqlFrame) enter(child *Context, r *catalog.Routine, block *plpgsql.
 
 // declareAll adds the variables of the outermost block.
 func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
+	if err := f.resolveTypes(ctx, block); err != nil {
+		return err
+	}
 	f.errState.stmt, f.errState.text = block, errTextLocals
 	for _, d := range block.Declarations {
 		f.errState.declared = d
@@ -205,6 +210,33 @@ func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
 		}
 	}
 	f.errState.declared, f.errState.text = nil, ""
+	return nil
+}
+
+// resolveTypes finds the types that the declarations of the body refer to, when only the
+// parameters are in the frame.
+func (f *plpgsqlFrame) resolveTypes(ctx *Context, block *plpgsql.Block) error {
+	for _, d := range block.Declared {
+		if d.TypeOf == nil {
+			continue
+		}
+		t, err := referencedType(ctx, d, func(name string) (catalog.Type, bool) {
+			i, ok := f.lookup(name)
+			if !ok {
+				return catalog.Type{}, false
+			}
+			return f.types[i], true
+		})
+		if err != nil {
+			caller := *ctx
+			caller.errContexts = ctx.errContexts.outer // the function is not running yet
+			return caller.withErrContext(compileError(err, f.routine.Name, f.routine.Body))
+		}
+		if f.referenced == nil {
+			f.referenced = map[*plpgsql.Declaration]catalog.Type{}
+		}
+		f.referenced[d] = t
+	}
 	return nil
 }
 
@@ -332,6 +364,9 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 
 func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catalog.Type, Datum, error) {
 	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
+	if d.TypeOf != nil {
+		typ = f.referenced[d]
+	}
 	if d.Default != nil {
 		var err error
 		if value, err = evalPLpgSQLAssigned(d.Default, typ, f, ctx, true); err != nil {
@@ -361,13 +396,21 @@ func fieldsOfType(ctx *Context, typ catalog.Type) []catalog.CompositeField {
 	}
 	var out []catalog.CompositeField
 	for _, c := range catalog.RowTypeColumns(ctxPlanCatalogBase(ctx), typ) {
-		text := c.Type.Name
-		if c.Type.IsArray && !strings.HasSuffix(text, "[]") {
-			text += "[]"
-		}
-		out = append(out, catalog.CompositeField{Name: c.Name, ColType: text})
+		out = append(out, catalog.CompositeField{Name: c.Name, ColType: fieldTypeText(c.Type)})
 	}
 	return out
+}
+
+// fieldTypeText is the ColType of a field of type t.
+func fieldTypeText(t catalog.Type) string {
+	text, isArray := strings.CutSuffix(t.Name, "[]")
+	if len(t.Args) > 0 {
+		text += "(" + strings.Trim(strings.ReplaceAll(fmt.Sprint(t.Args), " ", ","), "[]") + ")"
+	}
+	if isArray || t.IsArray {
+		text += "[]"
+	}
+	return text
 }
 
 // blockVariable identifies a variable of a nested block.
@@ -473,10 +516,7 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 		if i < len(row) && !row[i].IsNull() {
 			parts[i] = recordFieldQuote(recordFieldText(ctx, sc.Type, row[i]))
 		}
-		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
-		if sc.Type.IsArray {
-			cf[i].ColType += "[]"
-		}
+		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: fieldTypeText(sc.Type)}
 	}
 	frame.values[idx] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
 	frame.compositeVarFields[name] = cf
@@ -3158,7 +3198,9 @@ func castRowAssigned(e parser.Expr, typ catalog.Type, ctx *Context) parser.Expr 
 			return e
 		}
 	}
-	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Name: typ.Name}, nil)
+	cast := parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Name: typ.Name}, nil)
+	cast.Assignment = true
+	return cast
 }
 
 // mayNeedSourceType tells whether assignTyped may convert v.

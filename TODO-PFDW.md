@@ -396,8 +396,14 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-70 Accepted, but errors in PostgreSQL: `a @> 1` for a range over a domain (operator does not exist), the quoted type name `"dec"`, `ALTER DOMAIN ... ADD CHECK` with a condition that cannot be evaluated
 - [ ] P15-71 `%TYPE`: the second NOTICE for a column of RETURNS TABLE is missing, one error points two characters off, and a table named by an unreserved keyword is refused (`begin.a%type`)
 - [ ] P15-72 A cast to a type of a missing schema says that the type does not exist, PostgreSQL that the schema does not; `pg_typeof` of a domain column read through a subquery in the select list gives the base type
-- [ ] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
-- [ ] P15-74 PL/pgSQL has no `FOREACH ... IN ARRAY` (syntax error at its END).
+- [x] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
+- [x] P15-74 PL/pgSQL has no `FOREACH ... IN ARRAY [SLICE n]`; `variable%TYPE` became text, a type of a column or a row (`t.a%TYPE`, `t%ROWTYPE`) was refused; the length and precision of fields and array elements was ignored in assignments
+- [ ] P15-75 PL/pgSQL: no CASE statement
+- [ ] P15-76 PL/pgSQL: no ASSERT, no `plpgsql.check_asserts`
+- [ ] P15-77 PL/pgSQL: no labels of blocks and loops (`EXIT label`, `CONTINUE label`, `label.variable`, labels after END and their messages), no `function.parameter` in expressions, no ALIAS FOR
+- [ ] P15-78 PL/pgSQL: no cursor variables (bound cursors with arguments, OPEN ... FOR query or EXECUTE, FETCH, MOVE, CLOSE, FOR over a cursor, WHERE CURRENT OF, refcursor parameters)
+- [ ] P15-79 PL/pgSQL: no COLLATE in a declaration, no `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN`, no `x['a'] := ...` for jsonb, FOREACH over an array of anonymous rows fails
+- [ ] P15-80 PL/pgSQL: many syntax errors come as `invalid PL/pgSQL DO body: ... at byte n` instead of the message, the position and the context of PostgreSQL; FOR over rows with an undeclared variable fails only when it runs; `new%TYPE` is accepted
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`

@@ -827,7 +827,7 @@ func (p *bodyParser) parseFor() (Stmt, error) {
 	}
 	p.advance() // LOOP
 	// The loop has a variable of its own.
-	defer p.enter([]*Declaration{{Name: targets[0]}})()
+	defer p.enter([]*Declaration{{Name: targets[0], Type: parser.ColumnType{Name: "int4"}}})()
 	body, err := p.parseLoopBody()
 	if err != nil {
 		return nil, err
@@ -1132,7 +1132,7 @@ func (p *bodyParser) parseDeclSection() ([]*Declaration, error) {
 		if slices.ContainsFunc(decls, func(d *Declaration) bool { return d.Name == name.Value }) {
 			return nil, p.yyerror(name, "duplicate declaration")
 		}
-		d, err := p.parseDeclaration()
+		d, err := p.parseDeclaration(decls)
 		if err != nil {
 			return nil, err
 		}
@@ -1171,7 +1171,8 @@ func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
 
 // parseDeclaration parses
 // `varname [CONSTANT] type [NOT NULL] [{DEFAULT | := | =} expr];`.
-func (p *bodyParser) parseDeclaration() (*Declaration, error) {
+// before are the declarations before it in the same section.
+func (p *bodyParser) parseDeclaration(before []*Declaration) (*Declaration, error) {
 	if !p.isPLVarNameToken(p.cur()) {
 		return nil, p.errAtCur("expected variable name in DECLARE section")
 	}
@@ -1184,7 +1185,13 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	}
 	d.typePos = p.cur().Pos
 	var err error
-	if d.Type, err = p.parseTypeRef(); err != nil {
+	if d.TypeOf, d.IsRow = p.typeOf(); d.TypeOf != nil {
+		isArray := p.arrayDecoration()
+		if v := p.variable(before, d.TypeOf); v != nil && !d.IsRow {
+			d.Type, d.TypeOf, d.IsRow = v.Type, v.TypeOf, v.IsRow
+		}
+		d.Type.IsArray = d.Type.IsArray || isArray
+	} else if d.Type, err = p.parseTypeRef(); err != nil {
 		return nil, err
 	}
 	p.declared = append(p.declared, d)
@@ -1607,6 +1614,61 @@ var raiseOptionNames = map[string]bool{
 	"CONSTRAINT": true, "DATATYPE": true, "TABLE": true, "SCHEMA": true,
 }
 
+// typeOf reads `name%TYPE` or `name%ROWTYPE`, if that is what follows.
+func (p *bodyParser) typeOf() (names []string, row bool) {
+	n := 0
+	for ; isLabel(p.peek(n)); n += 2 {
+		names = append(names, p.peek(n).Value)
+		if t := p.peek(n + 1); t.Kind != parser.TokenSymbol || t.Value != "." {
+			n++
+			break
+		}
+	}
+	if t := p.peek(n); t.Kind != parser.TokenOperator || t.Value != "%" {
+		return nil, false
+	}
+	row = isWord(p.peek(n+1), "rowtype")
+	if !row && !isWord(p.peek(n+1), "type") {
+		return nil, false
+	}
+	p.idx += n + 2
+	return names, row
+}
+
+// variable is the declaration of a variable around the current token or in decls, nil if
+// name is none.
+func (p *bodyParser) variable(decls []*Declaration, name []string) *Declaration {
+	if len(name) != 1 {
+		return nil
+	}
+	if i := slices.IndexFunc(decls, func(d *Declaration) bool { return d.Name == name[0] }); i >= 0 {
+		return decls[i]
+	}
+	for _, scope := range slices.Backward(p.scopes) {
+		if d := scope[name[0]]; d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// arrayDecoration reads `[ARRAY] [[n]]...`.
+func (p *bodyParser) arrayDecoration() (isArray bool) {
+	symbol := func(v string) bool { return p.cur().Kind == parser.TokenSymbol && p.cur().Value == v }
+	if isWord(p.cur(), "array") {
+		p.advance()
+		isArray = true
+	}
+	for symbol("[") {
+		isArray = true
+		if p.advance(); !symbol("]") {
+			p.advance()
+		}
+		p.acceptSymbol("]")
+	}
+	return isArray
+}
+
 // parseTypeRef captures a SQL type spec — `name` or `schema.name`,
 // optionally followed by `(N [, N ...])`. We re-use the SQL
 // parser's type machinery by serialising the matched tokens into
@@ -1626,15 +1688,6 @@ func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
 		}
 	}
 	consume() // first ident
-	// Handle `varname%TYPE` — consume and use text as stand-in type.
-	// % is tokenized as TokenOperator by the SQL lexer.
-	if p.cur().Kind == parser.TokenOperator && p.cur().Value == "%" {
-		p.advance() // consume '%'
-		if p.cur().Kind == parser.TokenIdent && strings.EqualFold(p.cur().Value, "type") {
-			p.advance() // consume 'TYPE'
-		}
-		return parser.ColumnType{Name: "text"}, nil
-	}
 	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." {
 		consume()
 		if p.cur().Kind != parser.TokenIdent {
@@ -1666,14 +1719,7 @@ func (p *bodyParser) parseTypeRef() (parser.ColumnType, error) {
 	baseEndPos := endPos
 	// Array suffix: text[] — consume '[]' pairs from token stream but exclude
 	// from the source fed to the SQL type parser.
-	isArray := false
-	for p.cur().Kind == parser.TokenSymbol && p.cur().Value == "[" {
-		isArray = true
-		p.advance() // '['
-		if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "]" {
-			p.advance() // ']'
-		}
-	}
+	isArray := p.arrayDecoration()
 	src := p.src[startPos:baseEndPos]
 	stmts, err := parser.Parse("CREATE TABLE _t (_c " + src + ")")
 	if err != nil {
