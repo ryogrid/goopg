@@ -1,0 +1,17 @@
+create table o(id int, k int, amount numeric) partition by hash(id);
+create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1);
+insert into o select g, g%5, g from generate_series(1,20000) g; analyze o; create table r(id int);
+insert into r select generate_series(1,100); analyze r; 
+set enable_partitionwise_aggregate = on; 
+set max_parallel_workers_per_gather = 0;
+explain (costs off, verbose) select k, max(amount), k+1 from o group by k;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o WHERE o.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o x WHERE x.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, (SELECT max(amount) m FROM o x WHERE x.k = r.id) s FROM r;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * from r join (SELECT k, max(amount) m FROM o x group by k) x on x.k = r.id;
+drop table o, r;
+create table o(id int, k int, amount numeric) partition by hash(id); create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1); create table r(id int);
+set enable_partitionwise_aggregate = off; 
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * from r join (SELECT k, max(amount) m FROM o x group by k) x on x.k = r.id;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o x WHERE x.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+drop table o, r;

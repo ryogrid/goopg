@@ -16205,6 +16205,8 @@ func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal i
 			return &parser.FuncCall{
 				Name: parser.ObjectName{Name: "nextval"},
 				Args: []parser.Expr{&parser.IntegerConst{Value: int64(seq.OID)}},
+				// tells a NextValueExpr from the default of a serial column
+				SQLSyntax: col.IdentityColumn,
 			}
 		}
 	}
@@ -16414,6 +16416,35 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		}
 	}
 	return nil
+}
+
+// insertValuesCost is the estimate for the VALUES of an INSERT: they have all columns
+// of the table, a dropped one as an int4.
+func insertValuesCost(n *Values, tbl *catalog.Table, ps PlannerSettings) PlanCost {
+	schema := make(Schema, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		if schema[i].Type = c.Type; c.Dropped {
+			schema[i].Type = catalog.Type{Name: "int4"}
+		}
+	}
+	cost := DeriveLegacyDisplayCost(n, int64(len(n.Rows)))
+	cp := ps.costParams()
+	// The defaults are in the target list, and all values if there is only one row.
+	from := n.defaultsFrom
+	if len(n.Rows) == 1 {
+		from = 0
+	} else if from == 0 {
+		from = math.MaxInt
+	}
+	for _, r := range n.Rows {
+		for i := from; i < len(r); i++ {
+			s, p := targetExprOps(r[i])
+			cost.StartupCost += s * cp.cpuOperatorCost
+			cost.TotalCost += (s + p) * cp.cpuOperatorCost
+		}
+	}
+	cost.PlanWidth, cost.CostSet = TupleWidth(schema), true
+	return cost
 }
 
 func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
@@ -16713,7 +16744,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				rows[i] = append(rows[i], pe)
 			}
 		}
-		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
+		values := &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
+		values.PlanCost = insertValuesCost(values, tbl, ps)
+		source = values
 	}
 	insert := &Insert{pos: s.Pos(), Table: tbl, RTID: targetRTID, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign, Uncertain: values.uncertain}
 	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(d.chain)
@@ -21606,12 +21639,24 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
+		if op, err = unaryOperand(ctx.cat, x.Pos(), x.Op, op); err != nil {
+			return nil, err
+		}
 		op = overBaseType(ctx.cat, op)
 		if x.Op == parser.OpBitNot && isBitStringType(exprType(op)) {
 			return &FuncCall{pos: x.Pos(), Name: "bitnot", Args: []Expr{op}, ReturnType: "bit", Operator: "~"}, nil
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.FuncCall:
+		if x.SQLSyntax && x.Name.Name == "nextval" {
+			call := *x
+			call.SQLSyntax = false
+			n, err := resolveExprNode(&call, ctx)
+			if next, ok := n.(*FuncCall); ok {
+				next.Identity = true
+			}
+			return n, err
+		}
 		// merge_action() is only valid in MERGE RETURNING context. M0100-0007.
 		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.inMergeReturning() {
 			return &MergeActionExpr{pos: x.Pos()}, nil
@@ -22678,7 +22723,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, Pulled: x.Pulled}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
 	default:
 		return e
 	}
@@ -22956,7 +23001,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, Pulled: x.Pulled}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
 	default:
 		return e
 	}

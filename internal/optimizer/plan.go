@@ -916,6 +916,9 @@ type RowExpr struct {
 	// column, and NULL is unknown (make_row_comparison_op). Any other row is
 	// one value, compared with record_eq, where NULLs are equal.
 	Constructor bool
+	// ImplicitCast marks a constructor that is cast to its type only as a field of
+	// another row; EXPLAIN does not show that cast.
+	ImplicitCast bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
@@ -995,6 +998,8 @@ type FuncCall struct {
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
 	Recursive bool
+	// Identity marks nextval for an identity column, a NextValueExpr.
+	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
 }

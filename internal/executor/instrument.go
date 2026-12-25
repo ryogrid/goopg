@@ -54,6 +54,8 @@ type nodeStats struct {
 	// surfaced by EXPLAIN ANALYZE as "Rows Removed by Filter".
 	filterRejected int64
 
+	conflicts conflictCounts
+
 	// joinFilterRejected counts tuples a join operator rejected on its join
 	// residual qual. Mirrors upstream's Instrumentation.nfiltered1 for join
 	// nodes, surfaced by EXPLAIN ANALYZE as "Rows Removed by Join Filter".
@@ -504,6 +506,10 @@ type heapFetchCounter interface {
 	setHeapFetchCounter(*int64)
 }
 
+// conflictCounts are the source rows of an INSERT ... ON CONFLICT that met a conflict,
+// and those of them that the WHERE of DO UPDATE left alone.
+type conflictCounts struct{ rows, filtered int64 }
+
 // filterRemoveCounter is implemented by operators that evaluate scan
 // filter qual(s) and reject rows that don't qualify. maybeInstrument
 // hands the operator a pointer to its node's stats.filterRejected so
@@ -790,6 +796,9 @@ func maybeInstrument(plan optimizer.Node, op Operator, scope *instrumenter) Oper
 	// the EXPLAIN ANALYZE renderer reads them back via the table. (0118-0102)
 	if hf, ok := op.(heapFetchCounter); ok {
 		hf.setHeapFetchCounter(&stats.heapFetches)
+	}
+	if up, ok := op.(*upsertOp); ok {
+		up.conflicts = &stats.conflicts
 	}
 	if fr, ok := op.(filterRemoveCounter); ok {
 		fr.setFilterRemoveCounter(&stats.filterRejected)
