@@ -17302,7 +17302,13 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 				}
 				// Check if the SELECT target type is incompatible with return type.
 				if nTargets == 1 {
-					if err := checkSQLFuncReturnTypeBasic(l.Targets[0].Expr, retTypeName, funcName, s.Pos()); err != nil {
+					first := func() parser.Expr {
+						if len(l.Targets) == 0 {
+							return l.ValuesRows[0][0]
+						}
+						return l.Targets[0].Expr
+					}
+					if err := checkSQLFuncReturnTypeBasic(first(), retTypeName, funcName, s.Pos()); err != nil {
 						return err
 					}
 				}

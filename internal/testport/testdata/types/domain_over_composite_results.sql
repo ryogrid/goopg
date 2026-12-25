@@ -21,3 +21,4 @@ select * from m2(); select * from m3(); select m3(); select * from m5();
 select row_to_json(row(1,'x')::cd), to_jsonb(row(1,'x')::cd); select row(1,'x')::cd = row(1,'x')::ct, row(1,'x')::cd is null; select (row(1,'x')::cd).b;
 drop type ct cascade;
 create function s1() returns setof int language sql as 'select 1, 2'; create function s2() returns setof text language sql as 'select 1'; create function s3() returns table(a int) language sql as 'select 1'; drop function s3;
+create function w1() returns int language sql as 'values (1), (2)'; select w1(); create function w2() returns int language sql as 'values (1, 2)'; create function w3() returns setof text language sql as 'values (''a''), (''b'')'; select w3(); drop function w1, w3;

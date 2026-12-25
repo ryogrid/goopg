@@ -267,6 +267,9 @@ func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
 // parameters are in the frame.
 func (f *plpgsqlFrame) resolveTypes(ctx *Context, block *plpgsql.Block) error {
 	for _, d := range block.Declared {
+		if d.AliasFor != nil {
+			continue
+		}
 		if d.TypeOf == nil {
 			if err := f.checkTypeExists(ctx, d); err != nil {
 				return err

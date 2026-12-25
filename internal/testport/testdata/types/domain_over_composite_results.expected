@@ -324,3 +324,21 @@ CONTEXT:  SQL function "s1"
 CREATE FUNCTION
 CREATE FUNCTION
 DROP FUNCTION
+create function w1() returns int language sql as 'values (1), (2)'; select w1(); create function w2() returns int language sql as 'values (1, 2)'; create function w3() returns setof text language sql as 'values (''a''), (''b'')'; select w3(); drop function w1, w3;
+CREATE FUNCTION
+ w1 
+----
+  1
+(1 row)
+
+ERROR:  return type mismatch in function declared to return integer
+DETAIL:  Final statement must return exactly one column.
+CONTEXT:  SQL function "w2"
+CREATE FUNCTION
+ w3 
+----
+ a
+ b
+(2 rows)
+
+DROP FUNCTION
