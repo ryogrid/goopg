@@ -315,3 +315,5 @@ FROM item of a view with other partitions. Thousands of user instructions at the
 
 **What is left.** The statements sent for one key are the same as PostgreSQL's, one for one. The rest of the planning is spread over many passes, and a
 join still resolves its conditions twice. A Merge Append copies each row once; PostgreSQL does not copy it.
+
+`bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.

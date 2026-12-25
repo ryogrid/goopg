@@ -651,6 +651,20 @@ func lateMarks(leaf Node, foreign bool, tree *ModifyTree) []string {
 func foreignRoots(n Node, members map[int32]int32) map[int32]bool {
 	out := map[int32]bool{}
 	for _, leaf := range RecheckLeaves(n) {
+		if rows := distinctRows(leaf); rows != nil {
+			for _, below := range targetLeaves(rows) {
+				tree, ok := below.(*SetOp)
+				if !ok || len(appendParents(tree)) != 1 {
+					continue
+				}
+				for _, m := range AppendMembers(tree) {
+					if fs, ok := PrintedNode(m).(*ForeignScan); ok && fs.foreignRoot {
+						out[appendParents(tree)[0].RTID] = true
+					}
+				}
+			}
+			continue
+		}
 		fs, ok := leaf.(*ForeignScan)
 		if !ok {
 			continue

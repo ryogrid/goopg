@@ -28,6 +28,8 @@ type paramDeducer struct {
 	dbOid uint32
 	rcat  *rexpr.Catalog
 	types map[int]uint32 // a domain by its own OID
+	// branches are the right sides of set operations.
+	branches map[*parser.SelectStmt]bool
 }
 
 func (d *paramDeducer) ParamType(n int) (catalog.Type, bool) {
@@ -160,8 +162,7 @@ func (d *paramDeducer) targets(list []parser.ResTarget) {
 	}
 }
 
-// common settles the parameters among es, the values of one column of VALUES or
-// of the branches of a UNION. The types of literals decide; with any other
+// common settles the parameters among es, the values of one column of VALUES. The types of literals decide; with any other
 // expression among them the parameter stays open.
 func (d *paramDeducer) common(es []parser.Expr) {
 	oid := uint32(catalog.OIDText)
@@ -266,25 +267,8 @@ func (d *paramDeducer) after(node any) {
 		d.settleExpr(x.Having, oidBool)
 		d.settleExpr(x.Limit, oidInt8)
 		d.settleExpr(x.Offset, oidInt8)
-		// The branches of a UNION have a common type.
-		if x.SetOp == nil {
+		if x.SetOp == nil && !d.branches[x] { // the planner settles those of a set operation
 			d.targets(x.Targets)
-		} else {
-			var rows [][]parser.Expr
-			for b := x; b != nil; {
-				var row []parser.Expr
-				for _, t := range b.Targets {
-					row = append(row, t.Expr)
-				}
-				rows = append(rows, row)
-				if b.SetOp == nil {
-					break
-				}
-				b = b.SetOp.Right
-			}
-			for _, c := range columns(rows) {
-				d.common(c)
-			}
 		}
 		for _, c := range columns(x.ValuesRows) {
 			d.common(c)
@@ -336,7 +320,12 @@ func deduceParamTypes(stmt parser.Stmt, cat catalog.Catalog, dbOid uint32, decla
 	for _, n := range nodes {
 		d.before(n)
 	}
-	later := &paramDeducer{cat: d.cat, dbOid: dbOid, rcat: d.rcat, types: map[int]uint32{}}
+	later := &paramDeducer{cat: d.cat, dbOid: dbOid, rcat: d.rcat, types: map[int]uint32{}, branches: map[*parser.SelectStmt]bool{}}
+	for _, n := range nodes {
+		if x, ok := n.(*parser.SelectStmt); ok && x.SetOp != nil {
+			later.branches[x.SetOp.Right] = true
+		}
+	}
 	for i := len(nodes) - 1; i >= 0; i-- {
 		later.after(nodes[i])
 	}
