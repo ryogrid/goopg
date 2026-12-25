@@ -1,0 +1,28 @@
+-- Operators of ranges take a range and its subtype, nothing is converted.
+create domain d1 as int; create type rd as range(subtype=d1);
+select int4range(1,3) @> 2::d1;
+select rd '[1,3)' @> 2::d1;
+select rd '[1,3)' @> 2;
+select int4range(1,3) @> 2::int2;
+select numrange(1,3) @> 2;
+select numrange(1,3) @> 2.0;
+select int4range(1,3) @> '2';
+select int4range(1,3) @> null;
+select int4range(1,3) && int8range(1,3);
+select int4range(1,3) @> int8range(1,3);
+select int4range(1,3) + int8range(1,3);
+select int4range(1,3) = int8range(1,3);
+select int4range(1,3) < int8range(1,3);
+select 2::int8 <@ int4range(1,3);
+select daterange('2020-01-01','2020-02-01') @> '2020-01-03'::timestamp;
+select tsrange('2020-01-01','2020-02-01') @> '2020-01-03'::date;
+select daterange('2020-01-01','2020-02-01') @> current_date;
+create table rr(a int, b int8, r int4range, n numrange);
+select * from rr where r @> b;
+select * from rr where n @> a;
+select * from rr where r @> a or r @> 5 or n @> 1.5;
+prepare p1 as select int4range(1,3) @> $1;
+execute p1(2);
+prepare p2(int8) as select int4range(1,3) @> $1;
+select '{1,2}'::int[] @> int4range(1,2);
+select textr from (values (1)) v(textr) where int4range(1,3) @> textr;

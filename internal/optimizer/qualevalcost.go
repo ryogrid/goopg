@@ -76,7 +76,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				cost = 100
 			} else {
 				switch strings.ToLower(n.Name) {
-				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", FieldSelectFuncName:
+				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", HstoreFetchFunc, FieldSelectFuncName:
 					cost = 0 // no functions in PostgreSQL, so cost_qual_eval_walker has no charge
 				}
 			}

@@ -5,6 +5,7 @@ import (
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/analyzer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // TestTypedLiteralOfUserType pins M0149-0001h1a85 against PG 18.3: gram.y's
@@ -66,7 +67,7 @@ func TestTypedLiteralOfUserType(t *testing.T) {
 			t.Errorf("Analyze(%q): %v", sql, err)
 		}
 	}
-	if !analyzer.TypeNameExists(ctx.Catalog, "", "mood[]") || !analyzer.TypeNameExists(ctx.Catalog, "", "float") {
+	if parsefunc.TypeNameError(ctx.Catalog, parser.ObjectName{Name: "mood[]"}) != nil || parsefunc.TypeNameError(ctx.Catalog, parser.ObjectName{Name: "float"}) != nil {
 		t.Errorf("mood[] / float should resolve")
 	}
 	// Option lists are not typed literals.

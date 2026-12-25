@@ -10,13 +10,9 @@ package executor
 // M0097-0003, M0119-0006.
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 type pgInputErrorInfoOp struct {
@@ -60,72 +56,21 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 
-	message, sqlCode, detail, err := inputError(o.ctx, valDatum.StringValue(), inputTypeName(typDatum.StringValue()))
-	if err != nil {
-		return nil, err
-	}
-
-	if message == "" {
-		// Valid input — return one row whose four columns are all NULL, exactly
-		// as upstream's misc.c:731-733 memsets isnull[0..3] before heap_forming
-		// the single tuple. A caller that counts rows (rather than testing
-		// `message IS NULL`) would otherwise see the opposite answer from PG.
-		row := Row{
-			NullDatum, // message
-			NullDatum, // detail
-			NullDatum, // hint
-			NullDatum, // sql_error_code
-		}
-		return SlotFromRow(nil, row), nil
-	}
-
-	// Return 1 row with the error info.
-	row := Row{
-		NewStringDatum(message),
-		detail,
-		NullDatum, // hint
-		NewStringDatum(sqlCode),
-	}
-	return SlotFromRow(nil, row), nil
-}
-
-// inputError is what the input function of the type t reports about value.
-func inputError(ctx *Context, value, t string) (message, sqlCode string, detail Datum, err error) {
-	v := strings.TrimSpace(value)
+	v := strings.TrimSpace(valDatum.StringValue())
+	t := inputTypeName(typDatum.StringValue())
 
 	// Validate the input against the type.
-	detail = NullDatum
-	if elem := strings.TrimSuffix(t, "[]"); elem != t { // array_in
-		for strings.HasSuffix(elem, "[]") {
-			elem = strings.TrimSuffix(elem, "[]")
-		}
-		a, perr := array.Parse(value, array.ElemDelim(elem))
-		if perr != nil {
-			e := arrayInputError(perr, 0).(*ExecError)
-			if e.Detail != "" {
-				detail = NewStringDatum(e.Detail)
-			}
-			return e.Message, e.Code, detail, nil
-		}
-		for _, x := range a.Elems {
-			if x.Null {
-				continue
-			}
-			if message, sqlCode, detail, err = inputError(ctx, x.Text, elem); err != nil || message != "" {
-				break
-			}
-		}
-		return message, sqlCode, detail, err
-	}
+	var message, sqlCode string
+	detail, hint := NullDatum, NullDatum
 
 	switch t {
 	case "aclitem":
-		if _, e := aclitemIn(v, ctx); e != nil {
+		if _, e := aclitemIn(v, o.ctx); e != nil {
 			message, sqlCode = e.Message, e.Code
 		}
 	case "regclass", "regtype", "regrole", "regnamespace", "regcollation", "regproc", "regprocedure", "regoper", "regoperator", "regconfig", "regdictionary":
 		// reg* input functions, soft errors (M0149-0001h1a13)
-		if _, e := regIdentifierInput(NewStringDatum(v), t, ctx, 0); e != nil {
+		if _, e := regIdentifierInput(NewStringDatum(v), t, o.ctx, 0); e != nil {
 			if ee, ok := e.(*ExecError); ok {
 				message, sqlCode = ee.Message, ee.Code
 			} else {
@@ -316,7 +261,7 @@ func inputError(ctx *Context, value, t string) (message, sqlCode string, detail 
 	case "xml":
 		// xml: agrees with the ::xml cast path, same xmlValidate
 		// (xmltypes.go). M0134-0188.
-		if ee := xmlValidate(v, xmlOptionFromCtx(ctx)); ee != nil {
+		if ee := xmlValidate(v, xmlOptionFromCtx(o.ctx)); ee != nil {
 			message = ee.Message
 			sqlCode = ee.Code
 		}
@@ -334,152 +279,47 @@ func inputError(ctx *Context, value, t string) (message, sqlCode string, detail 
 			}
 		}
 	default:
-		// varchar(N) / character varying(N) / char(N) — length validation. M0097-0003.
-		var im *catalog.InMemory
-		if c, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			im = c
+		bad, err := inputError(o.ctx, valDatum.StringValue(), typDatum.StringValue())
+		if err != nil {
+			return nil, err
 		}
-		message, sqlCode = validateTypedLen(v, t, im, ctx.CurrentDatabaseOid)
-		ok, err := inputRange(ctx, t, value)
-		if fields, isRow := compositeCastTarget(ctx, t); isRow {
-			ok = true
-			_, err = recordIn(ctx, t, value, fields, 0)
-		}
-		if ok {
-			if ee, ok := err.(*ExecError); ok {
-				if message, sqlCode = ee.Message, ee.Code; ee.Detail != "" {
-					detail = NewStringDatum(ee.Detail)
-				}
-			} else if err != nil {
-				return "", "", detail, err
+		if bad != nil {
+			message, sqlCode = bad.Message, bad.Code
+			if bad.Detail != "" {
+				detail = NewStringDatum(bad.Detail)
 			}
-		}
-		// Check if it's a registered enum type. M0097-0071.
-		if message == "" {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if et, isEnum := im.LookupEnum(t); isEnum {
-					valid := false
-					for _, ev := range et.Values {
-						if ev.Label == v {
-							valid = true
-							break
-						}
-					}
-					if !valid {
-						message = fmt.Sprintf("invalid input value for enum %s: \"%s\"", et.Name, v)
-						sqlCode = "22P02"
-					}
-				}
+			if bad.Hint != "" {
+				hint = NewStringDatum(bad.Hint)
 			}
 		}
 	}
-	return message, sqlCode, detail, nil
+
+	if message == "" {
+		// Valid input — return one row whose four columns are all NULL, exactly
+		// as upstream's misc.c:731-733 memsets isnull[0..3] before heap_forming
+		// the single tuple. A caller that counts rows (rather than testing
+		// `message IS NULL`) would otherwise see the opposite answer from PG.
+		row := Row{
+			NullDatum, // message
+			NullDatum, // detail
+			NullDatum, // hint
+			NullDatum, // sql_error_code
+		}
+		return SlotFromRow(nil, row), nil
+	}
+
+	// Return 1 row with the error info.
+	row := Row{
+		NewStringDatum(message),
+		detail,
+		hint,
+		NewStringDatum(sqlCode),
+	}
+	return SlotFromRow(nil, row), nil
 }
 
 // validateOidDecimal parses a single OID string using decimal-only parsing,
 // mimicking PostgreSQL's strtoul(s, &end, 10). Reports the invalid suffix
-// validateTypedLen validates a string value against a length-constrained type
-// like varchar(N), char(N), character varying(N). Returns (message, code) on
-// error, ("", "") if valid. M0097-0003.
-//
-// The type text is RESOLVED rather than prefix-matched: the name is parsed the
-// way a `::`-cast resolves it (schema qualification dropped, a `(N)` typmod
-// parsed with whitespace tolerated, user domains followed to their base type),
-// then the width check is driven off the resolved catalog.Type so it shares
-// coerceTextLikeDatum's rule outright (Hard-won Rule #2). M0119-0006 60th slice.
-func validateTypedLen(v, typStr string, im *catalog.InMemory, dbOid uint32) (string, string) {
-	name, typmod, hasTypmod := parseTypeNameAndTypmod(typStr)
-	if name == "" {
-		return "", ""
-	}
-	typ, ok := resolveLengthType(name, im, dbOid, typmod, hasTypmod)
-	if !ok {
-		return "", ""
-	}
-	if _, err := coerceTextLikeDatum(typ, NewStringDatum(v)); err != nil {
-		if ee, ok := err.(*ExecError); ok {
-			return ee.Message, ee.Code
-		}
-		return err.Error(), "22001"
-	}
-	return "", ""
-}
-
-// parseTypeNameAndTypmod splits a (lowercased, trimmed) type string into its
-// bare name and an optional `(N)` length typmod. It tolerates the spellings the
-// old prefix match missed: a schema qualification (`pg_catalog.varchar(5)`) and
-// whitespace between the name and `(` (`varchar (5)`). A multi-argument typmod
-// (`numeric(10,2)`) or a non-positive/absent length leaves hasTypmod false and
-// the name untouched. M0119-0006.
-func parseTypeNameAndTypmod(typStr string) (name string, typmod int, hasTypmod bool) {
-	s := typStr
-	if strings.HasSuffix(s, ")") {
-		if i := strings.LastIndex(s, "("); i > 0 {
-			mid := strings.TrimSpace(s[i+1 : len(s)-1])
-			if n, err := strconv.Atoi(mid); err == nil && n > 0 {
-				return stripTypeSchema(strings.TrimSpace(s[:i])), n, true
-			}
-		}
-	}
-	return stripTypeSchema(s), 0, false
-}
-
-// stripTypeSchema drops a leading schema qualification (`pg_catalog.varchar`,
-// `public.mydomain`) down to the bare type/domain name. Built-in type names and
-// domain identifiers never contain a dot, so "after the last dot" is exact.
-func stripTypeSchema(name string) string {
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		return name[i+1:]
-	}
-	return name
-}
-
-// resolveLengthType maps a resolved (bare, lowercased) type name to the
-// catalog.Type coerceTextLikeDatum checks, applying the grammar's implicit
-// length defaults the same way the cast/column-type path does: bare
-// `char`/`character` are character(1), bare `bpchar` and `varchar` are
-// unbounded. A user domain overrides the built-in name (its Base already
-// carries the resolved type and its own typmod). ok is false for any type that
-// is not length-constrained text. M0119-0006.
-func resolveLengthType(name string, im *catalog.InMemory, dbOid uint32, typmod int, hasTypmod bool) (catalog.Type, bool) {
-	if im != nil {
-		if dom, isDomain := im.LookupDomain(name, dbOid); isDomain {
-			// The base type already carries its declared length; a domain name
-			// has no further typmod of its own.
-			return dom.Base, true
-		}
-	}
-	oid := catalog.TypeNameToOID(name)
-	switch oid {
-	case catalog.OIDVarChar:
-		t := catalog.Type{Name: "varchar"}
-		if hasTypmod {
-			t.Args = []int64{int64(typmod)}
-		}
-		return t, true
-	case catalog.OIDBpChar:
-		// `char`/`character` are grammar-synthesized to bpchar with typmod 1
-		// (which is why coerceTextLikeDatum defaults them to 1 when Args is
-		// empty); bare `bpchar` spelled directly is typmod -1 (unbounded).
-		if name == "char" || name == "character" {
-			t := catalog.Type{Name: "char"}
-			if hasTypmod {
-				t.Args = []int64{int64(typmod)}
-			} else {
-				t.Args = []int64{1}
-			}
-			return t, true
-		}
-		t := catalog.Type{Name: "bpchar"}
-		if hasTypmod {
-			t.Args = []int64{int64(typmod)}
-		}
-		return t, true
-	default:
-		return catalog.Type{}, false
-	}
-}
-
 // (what "end" points to) in error messages, matching PG's exact output.
 // M0097-0003.
 func validateOidDecimal(v string) (string, string) {

@@ -142,6 +142,11 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 	defer src.Close()
 
 	if binary {
+		for _, c := range cols {
+			if err := checkBinaryBase(ctx, c, true); err != nil {
+				return 0, true, err
+			}
+		}
 		hdr := CopyBinaryHeader()
 		if err := emit(hdr); err != nil {
 			return 0, true, err
@@ -175,7 +180,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		var encErr error
 		switch {
 		case binary:
-			buf, encErr = AppendCopyBinaryRow(buf, row, cols)
+			buf, encErr = AppendCopyBinaryRow(ctx, buf, row, cols)
 		case format.csv:
 			buf, encErr = appendCopyCsvRow(buf, row, cols, format, out)
 		default:
@@ -467,6 +472,13 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		}
 	}
 
+	if IsBinaryFormat(plan.Options) {
+		for _, ord := range plan.ColumnIndex {
+			if err := checkBinaryBase(ctx, cols[ord], false); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var foreign *foreignCopy
 	if !optimizer.CopyFreeze(plan.Options) {
 		var err error
@@ -1151,7 +1163,7 @@ func (c *CopyFromExecutor) pushBinaryRows() (done bool, err error) {
 	if c.binaryDone {
 		return true, c.binaryAfterTrailer()
 	}
-	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.binaryBuf, c.listedColumns())
+	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.ctx, c.binaryBuf, c.listedColumns())
 	c.binaryBuf = c.binaryBuf[consumed:]
 
 	c.lineLen = 0

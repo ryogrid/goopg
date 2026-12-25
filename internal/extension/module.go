@@ -56,13 +56,29 @@ var modules = []*Module{
 	{Name: "pgoutput", Version: misc.PGVersion},
 	{Name: "libpqwalreceiver", Version: misc.PGVersion},
 	{Name: "amcheck", Version: misc.PGVersion},
-	{Name: "hstore", Version: misc.PGVersion, Symbols: []string{"hstore_in", "hstore_out", "hstore_recv", "hstore_send"}},
+	{Name: "hstore", Version: misc.PGVersion, Symbols: hstoreSymbols},
 	{
 		Name: "pg_prewarm", Version: misc.PGVersion,
 		// Without autoprewarm's worker its functions have no implementation.
 		Symbols: []string{"pg_prewarm", "autoprewarm_start_worker", "autoprewarm_dump_now"},
 	},
 	{Name: "injection_points"},
+}
+
+var hstoreSymbols = []string{
+	"hstore_to_json", "hstore_to_json_loose", "hstore_to_jsonb", "hstore_to_jsonb_loose",
+	"hstore_in", "hstore_out", "hstore_recv", "hstore_send", "hstore_version_diag",
+	"hstore_fetchval", "hstore_slice_to_array", "hstore_slice_to_hstore", "hstore_exists",
+	"hstore_exists_any", "hstore_exists_all", "hstore_defined", "hstore_delete",
+	"hstore_delete_array", "hstore_delete_hstore", "hstore_concat", "hstore_contains",
+	"hstore_contained", "hstore_from_text", "hstore_from_arrays", "hstore_from_array",
+	"hstore_from_record", "hstore_to_array", "hstore_to_matrix", "hstore_akeys", "hstore_avals",
+	"hstore_skeys", "hstore_svals", "hstore_each", "hstore_populate_record", "hstore_eq",
+	"hstore_ne", "hstore_gt", "hstore_ge", "hstore_lt", "hstore_le", "hstore_cmp", "hstore_hash",
+	"ghstore_in", "ghstore_out", "ghstore_compress", "ghstore_decompress", "ghstore_penalty",
+	"ghstore_picksplit", "ghstore_union", "ghstore_same", "ghstore_consistent",
+	"gin_extract_hstore", "gin_extract_hstore_query", "gin_consistent_hstore",
+	"hstore_hash_extended", "ghstore_options", "hstore_subscript_handler",
 }
 
 // FindModule resolves a library name as given in AS, LOAD or a preload list.

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -203,6 +204,29 @@ func fsmForkPages(freeSpace []uint16) [][]byte {
 // number, as PG's buffer manager writes it (PageSetChecksumInplace). sync is
 // pg_fsync's enableFsync.
 func writeForkFile(path string, pages [][]byte, checksums, sync bool) error {
+	w := forkWriter{checksums: checksums, sync: sync}
+	if err := w.write(path, pages); err != nil {
+		return err
+	}
+	return w.flush()
+}
+
+// forkWriter replaces many fork files. Files are synced in groups after they
+// are written: an fsync commits the file system's journal, and a write between
+// two of them would make the next one commit again.
+type forkWriter struct {
+	checksums, sync bool
+	pending         []pendingFork
+}
+
+type pendingFork struct {
+	tmp  *os.File
+	path string
+}
+
+const forkWriterGroup = 256 // files that are open at a time
+
+func (w *forkWriter) write(path string, pages [][]byte) error {
 	if len(pages) == 0 {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("fork %q: %w", path, err)
@@ -221,25 +245,53 @@ func writeForkFile(path string, pages [][]byte, checksums, sync bool) error {
 		if err != nil {
 			break
 		}
-		if checksums {
+		if w.checksums {
 			pg = PageSetChecksumCopy(pg, BlockNumber(i))
 		}
 		_, err = tmp.Write(pg)
 	}
-	if err == nil && sync {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
 	if err != nil {
+		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("fork %q: %w", path, err)
 	}
+	w.pending = append(w.pending, pendingFork{tmp, path})
+	if len(w.pending) >= forkWriterGroup {
+		return w.flush()
+	}
 	return nil
+}
+
+// flush makes the written files durable and puts them in their places. The
+// caller calls it at the end, also after a failed write.
+func (w *forkWriter) flush() error {
+	pending := w.pending
+	w.pending = nil
+	if w.sync {
+		for _, p := range pending {
+			_ = syncFileRangeHint(p.tmp) // only starts the writes early
+		}
+	}
+	var failed error
+	for _, p := range pending {
+		var err error
+		if w.sync && failed == nil {
+			err = p.tmp.Sync()
+		}
+		if cerr := p.tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && failed == nil {
+			err = os.Rename(p.tmp.Name(), p.path)
+		}
+		if err != nil && failed == nil {
+			failed = fmt.Errorf("fork %q: %w", p.path, err)
+		}
+		if failed != nil {
+			_ = os.Remove(p.tmp.Name())
+		}
+	}
+	return failed
 }
 
 // buildFSMTree lays the FSM fork out as PostgreSQL does (freespace.c):
@@ -337,16 +389,21 @@ func (f *FSM) FSMSaveForks(dataDir string) error {
 	f.dirty = nil
 	f.mu.Unlock()
 
+	w := forkWriter{checksums: f.checksums.Load(), sync: !f.noSync.Load()}
+	var err error
 	for key, pages := range snap {
 		path := RelForkPath(dataDir, RelFileNode{DBOid: key.DBOid, RelOid: key.RelOid, Fork: FSMFork})
-		if err := writeForkFile(path, fsmForkPages(pages), f.checksums.Load(), !f.noSync.Load()); err != nil {
-			f.mu.Lock()
-			for key := range snap {
-				f.touchLocked(key)
-			}
-			f.mu.Unlock()
-			return fmt.Errorf("fsm: %w", err)
+		if err = w.write(path, fsmForkPages(pages)); err != nil {
+			break
 		}
+	}
+	if err = errors.Join(err, w.flush()); err != nil {
+		f.mu.Lock()
+		for key := range snap {
+			f.touchLocked(key)
+		}
+		f.mu.Unlock()
+		return fmt.Errorf("fsm: %w", err)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"strconv"
 	"strings"
 
@@ -445,6 +446,9 @@ func (l *lexerState) next() lexResult {
 		return l.pushedR
 	}
 	cur := l.raw()
+	if l.columnTypeRef(cur) {
+		cur.term = termIDENT
+	}
 
 	// Typed-literal normalization: IDENT(type-name) + SCONST → TYPEDLIT
 	// (synthetic terminal; type rides in str). Mirrors legacy TypedStringLit.
@@ -472,17 +476,6 @@ func (l *lexerState) next() lexResult {
 		// `text '...'` or `json '...'`. The SCONST lookahead is what makes this
 		// unambiguous — no valid statement has a column reference or alias
 		// immediately followed by a string literal.
-		// `char(20) 'characters'` — the bpchar/varchar family may carry a
-		// typmod between the type name and the string, and legacy IGNORES it
-		// (char_typmod_literal_test.go). Folding here rather than in the
-		// grammar keeps CHAR_P/VARCHAR out of a second reduction: they are
-		// col_name_keywords, so a `char_lit_name` nonterminal was 3
-		// reduce/reduce conflicts against col_name_keyword.
-		if cur.term > 0 && charTypmodFamily[lower] {
-			if s2, litPos, ok := l.peekCharTypmodLit(); ok {
-				return lexResult{term: termTYPEDLIT, str: knownTypeNames[lower] + "\x1f" + s2, pos: cur.pos, ival: litPos, text: cur.text}
-			}
-		}
 		if cur.term > 0 {
 			if nxt := l.peek(); nxt.term == termSCONST {
 				l.i++ // consume the SCONST too
@@ -544,9 +537,18 @@ func (l *lexerState) checkFollowsWith() bool {
 		strings.EqualFold(p.Value, "with")
 }
 
-// charTypmodFamily names the three types whose typed-literal spelling may
-// carry a typmod. Upstream restricts the form to bpchar/varchar the same way.
-var charTypmodFamily = map[string]bool{"char": true, "bpchar": true, "varchar": true}
+// columnTypeRef reports a table of `table.column%TYPE` named by an unreserved keyword,
+// which the grammar would take for an attribute of the function.
+func (l *lexerState) columnTypeRef(cur lexResult) bool {
+	if cur.term <= 0 || cur.term == termIDENT || l.i >= len(l.toks) || l.toks[l.i].Value != "." || sqlkeywords.IsReservedForQuoting(cur.str) {
+		return false
+	}
+	i := l.i
+	for i+1 < len(l.toks) && l.toks[i].Kind == TokenSymbol && l.toks[i].Value == "." {
+		i += 2
+	}
+	return i+1 < len(l.toks) && l.toks[i].Value == "%" && l.toks[i].Kind != TokenStringLit && strings.EqualFold(l.toks[i+1].Value, "type")
+}
 
 // castLitTypes are type names that make a typed literal beyond knownTypeNames.
 // Such a literal is a cast of the string, so the type's own input function
@@ -568,6 +570,98 @@ var castLitTypes = map[string]bool{
 var typmodLitTypes = map[string]bool{
 	"numeric": true, "decimal": true, "time": true, "timetz": true, "timestamp": true,
 	"timestamptz": true, "bit": true, "varbit": true, "float": true, "character": true,
+	"char": true, "bpchar": true, "varchar": true, "nchar": true,
+}
+
+// peekTypmodLit matches `name ( n [, m] ) 'x'` with the names of several words, whose
+// other words may follow the modifiers.
+func (l *lexerState) peekTypmodLit(lower string) (spec, val string, pos int, ok bool) {
+	i := l.i
+	word := func(words ...string) bool {
+		for k, w := range words {
+			if i+k >= len(l.toks) || l.toks[i+k].Kind != TokenIdent && l.toks[i+k].Kind != TokenKeyword || !strings.EqualFold(l.toks[i+k].Value, w) {
+				return false
+			}
+		}
+		i += len(words)
+		return true
+	}
+	sym := func(v string) bool {
+		if i >= len(l.toks) || l.toks[i].Kind != TokenSymbol && l.toks[i].Kind != TokenOperator || l.toks[i].Value != v {
+			return false
+		}
+		i++
+		return true
+	}
+	name, schema := lower, ""
+	quoted := l.i > 0 && l.toks[l.i-1].Kind == TokenQuotedIdent
+	switch {
+	case lower == "pg_catalog":
+		if !sym(".") || i >= len(l.toks) {
+			return "", "", 0, false
+		}
+		schema, name = "pg_catalog.", l.toks[i].Value
+		if l.toks[i].Kind != TokenQuotedIdent {
+			name = strings.ToLower(name)
+		}
+		i++
+	case quoted:
+	case lower == "national" && (word("character") || word("char")):
+		name = "nchar"
+	}
+	varying := false
+	if schema == "" && !quoted {
+		switch name {
+		case "char", "character", "nchar":
+			if varying = word("varying"); varying {
+				name = "varchar"
+			}
+		case "bit":
+			if varying = word("varying"); varying {
+				name = "varbit"
+			}
+		}
+	}
+	if !typmodLitTypes[name] {
+		return "", "", 0, false
+	}
+	var args []string
+	if sym("(") {
+		for {
+			sign := ""
+			if sym("-") {
+				sign = "-"
+			}
+			if i >= len(l.toks) || l.toks[i].Kind != TokenIntLit {
+				return "", "", 0, false
+			}
+			args = append(args, sign+l.toks[i].Value)
+			i++
+			if sym(")") {
+				break
+			}
+			if !sym(",") {
+				return "", "", 0, false
+			}
+		}
+		if schema == "" && !quoted && (name == "time" || name == "timestamp") {
+			if word("with", "time", "zone") {
+				name += "tz"
+			} else {
+				word("without", "time", "zone")
+			}
+		}
+	}
+	if len(args) == 0 && !varying || i >= len(l.toks) || l.toks[i].Kind != TokenStringLit {
+		return "", "", 0, false
+	}
+	str := l.toks[i]
+	l.i = i + 1
+	spec = schema + name
+	if len(args) > 0 {
+		spec += "(" + strings.Join(args, ",") + ")"
+	}
+	return spec, str.Value, str.Pos, true
 }
 
 // peekTypedLitForm matches the typed-literal forms knownTypeNames does not
@@ -583,6 +677,9 @@ func (l *lexerState) peekTypedLitForm(lower string) (spec, val string, pos int, 
 		return l.toks[i+k], true
 	}
 	isSym := func(t Token, s string) bool { return t.Kind == TokenSymbol && t.Value == s }
+	if spec, val, pos, ok = l.peekTypmodLit(lower); ok {
+		return spec, val, pos, ok
+	}
 	// DOUBLE PRECISION 'x'
 	if lower == "double" {
 		if p, ok1 := tok(0); ok1 && strings.EqualFold(p.Value, "precision") {
@@ -629,37 +726,6 @@ func (l *lexerState) peekTypedLitForm(lower string) (spec, val string, pos int, 
 		}
 		return "", "", 0, false
 	}
-	// name ( n [, m] ) 'x'
-	if typmodLitTypes[lower] {
-		if open, ok1 := tok(0); ok1 && isSym(open, "(") {
-			var args []string
-			k := 1
-			for {
-				n, okn := tok(k)
-				if !okn || n.Kind != TokenIntLit {
-					return "", "", 0, false
-				}
-				args = append(args, n.Value)
-				sep, oks := tok(k + 1)
-				if !oks {
-					return "", "", 0, false
-				}
-				if isSym(sep, ",") && len(args) < 2 {
-					k += 2
-					continue
-				}
-				if !isSym(sep, ")") {
-					return "", "", 0, false
-				}
-				k += 2
-				break
-			}
-			if s, ok2 := tok(k); ok2 && s.Kind == TokenStringLit {
-				l.i = i + k + 1
-				return lower + "(" + strings.Join(args, ",") + ")", s.Value, s.Pos, true
-			}
-		}
-	}
 	// name 'x' for the types knownTypeNames leaves out
 	if castLitTypes[lower] {
 		if s, ok1 := tok(0); ok1 && s.Kind == TokenStringLit {
@@ -668,25 +734,6 @@ func (l *lexerState) peekTypedLitForm(lower string) (spec, val string, pos int, 
 		}
 	}
 	return "", "", 0, false
-}
-
-// peekCharTypmodLit matches `( ICONST ) SCONST` after a type name and consumes
-// it, returning the string. The typmod itself is discarded: legacy stores only
-// the raw literal.
-func (l *lexerState) peekCharTypmodLit() (string, int, bool) {
-	i := l.i
-	if i+3 >= len(l.toks) {
-		return "", 0, false
-	}
-	open, num, close_, str := l.toks[i], l.toks[i+1], l.toks[i+2], l.toks[i+3]
-	if open.Kind != TokenSymbol || open.Value != "(" ||
-		num.Kind != TokenIntLit ||
-		close_.Kind != TokenSymbol || close_.Value != ")" ||
-		str.Kind != TokenStringLit {
-		return "", 0, false
-	}
-	l.i = i + 4
-	return str.Value, str.Pos, true
 }
 
 // peek maps the next raw token WITHOUT consuming it (a pure function of the

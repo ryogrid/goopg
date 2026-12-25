@@ -93,12 +93,8 @@ func existsToAnyEnabled() bool { return existsToAnyOn.Load() }
 // operand this pass synthesises is an ordinary host-scope ColumnRef, so
 // it must not be created while index-rewriting passes are still running.
 //
-// The walk always runs, independent of existsToAnyEnabled: besides the
-// gated EXISTS→ANY conversion it also re-resolves any SubPlan-bearing
-// InExpr's Operand index (fixInExprOperandIndex, M0125-0042), which is an
-// unconditional correctness fix, not an optimisation the kill switch should
-// disable. GOOPG_EXISTS_TO_ANY=off gates only the conversion itself, applied
-// at the *ExistsExpr case below.
+// GOOPG_EXISTS_TO_ANY=off gates only the conversion itself, applied at the
+// *ExistsExpr case below.
 func rewriteExistsToAny(root Node) Node {
 	rewriteExistsToAnyNode(root)
 	return root
@@ -259,7 +255,6 @@ func rewriteExistsToAnyQual(e Expr, hostRow Schema, underOr bool) Expr {
 		case *ExistsExpr:
 			rewriteExistsToAnyNode(s.Plan)
 		case *InExpr:
-			fixInExprOperandIndex(s, hostRow)
 			rewriteExistsToAnyNode(s.Plan)
 		case *SubqueryExpr:
 			rewriteExistsToAnyNode(s.Plan)
@@ -444,80 +439,17 @@ func joinedRowSchema(left, right Node) Schema {
 	return out
 }
 
-// resolveHostOperandIdx locates the outer reference's column in the row
-// the host qual is evaluated against, and reports false when it cannot
-// do so unambiguously.
-//
-// Declining leaves a correct, if slow, SubPlan, so an ambiguous name is a decline, not a guess.
+// resolveHostOperandIdx is the place of the outer reference's column in the row the
+// host qual is evaluated against.
 func resolveHostOperandIdx(hostRow Schema, ref *OuterColumnRef) (int, bool) {
-	return resolveHostColumnIdx(hostRow, ref.Name, ref.Index, ref.SourceTableIdx)
+	return resolveHostColumnIdx(hostRow, ref.Name, ref.Index)
 }
 
-// resolveHostColumnIdx is the shared core of resolveHostOperandIdx and
-// fixInExprOperandIndex: locate a column by (name, recorded index,
-// source-table id) in the row a qual is evaluated against, declining on
-// ambiguity rather than guessing. One implementation for both an
-// OuterColumnRef (correlated EXISTS→ANY) and a plain ColumnRef (hand-written
-// IN (subquery) operand, M0125-0042) — the resolution rule is identical,
-// only the caller's Expr type differs.
-func resolveHostColumnIdx(hostRow Schema, name string, idx int, srcIdx int16) (int, bool) {
-	// Exact hit at the recorded index, confirmed by name and (when the
-	// binder recorded one) by FROM-binding identity.
-	if idx >= 0 && idx < len(hostRow) &&
-		hostRow[idx].Name == name &&
-		(srcIdx == 0 || hostRow[idx].SourceTableIdx == srcIdx) {
-		return idx, true
-	}
-	// SourceTableIdx disambiguates self-joins, where Name alone cannot.
-	if srcIdx != 0 {
-		found, n := -1, 0
-		for i, c := range hostRow {
-			if c.Name == name && c.SourceTableIdx == srcIdx {
-				found, n = i, n+1
-			}
-		}
-		if n == 1 {
-			return found, true
-		}
-		return 0, false
-	}
-	found, n := -1, 0
-	for i, c := range hostRow {
-		if c.Name == name {
-			found, n = i, n+1
-		}
-	}
-	if n == 1 {
-		return found, true
-	}
-	return 0, false
-}
-
-// fixInExprOperandIndex re-resolves a SubPlan-bearing InExpr's Operand
-// ColumnRef Index by Name against hostRow — the row the qual holding this
-// InExpr is evaluated against.
-//
-// M0125-0042: a hand-written `col IN (subquery)` predicate that cannot
-// unnest (an OR-ed pair, e.g.) keeps whatever Index the binder assigned
-// against a partial join layout during planning. Unlike an unnested single
-// IN, nothing routes it through a Name-based rebind afterwards, so a later
-// layout rewrite or bindings remap can leave it stale: right
-// Name, wrong column, silently — EXPLAIN still prints the Name, and
-// compareEq's cross-type coercion answers instead of raising when the stale
-// slot lands on a column of a different type. Skip the sublink's own Plan
-// (in.Plan): its indices are inner-scope and rewriteExistsToAnyNode walks
-// it separately under its own hostRow.
-func fixInExprOperandIndex(in *InExpr, hostRow Schema) {
-	if in.Plan == nil {
-		return
-	}
-	ref, ok := in.Operand.(*ColumnRef)
-	if !ok {
-		return
-	}
-	if idx, ok := resolveHostColumnIdx(hostRow, ref.Name, ref.Index, ref.SourceTableIdx); ok {
-		ref.Index = idx
-	}
+// resolveHostColumnIdx is idx if the column there has the name; if not, the sublink
+// keeps its SubPlan. It looks for no other column of that name: a subquery gives
+// columns other names, and then the only `c` of a row can be that of another table.
+func resolveHostColumnIdx(hostRow Schema, name string, idx int) (int, bool) {
+	return idx, idx >= 0 && idx < len(hostRow) && hostRow[idx].Name == name
 }
 
 // existsBodySpineSimple reports whether the EXISTS body's own spine is a
