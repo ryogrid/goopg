@@ -4795,28 +4795,6 @@ func (bt *BTree) RangeScan(lo, hi []byte, fn func(key []byte, ptr storage.ItemPo
 // reached via descendToLeaf (which already handles right-link
 // recovery); subsequent leaves are walked rightward via op.Next.
 func (bt *BTree) rangeScanPos(lo, hi []byte, loExclusive, hiExclusive bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
-	return bt.rangeScanPosLeaf(lo, hi, loExclusive, hiExclusive, nil, fn)
-}
-
-// RangeScanWithPosLeafFilter is RangeScanWithPos with a per-LEAF admission
-// test. When leafFilter is non-nil it is consulted once per leaf page, before
-// any entry on that page is parsed, and a false answer skips the page whole.
-//
-// It exists for the parallel index-only scan (M0134-0189), where every worker
-// walks the same leaf chain and must process a disjoint share of it. Filtering
-// per ENTRY instead — the obvious shape, and the one measured first — leaves
-// each worker parsing all 800k entries of TPC-H's partsupp_pk and made the
-// parallel scan SLOWER than the serial one (1.6s -> 4.5s): skipped work has to
-// be skipped before it is done, not after. With the page-level test a worker
-// still pins every leaf (cheap, buffer-cached) but parses only its own.
-//
-// leafFilter must be a pure function of the block number: it is called once per
-// leaf per scan, and the scan does not revisit a page it declined.
-func (bt *BTree) RangeScanWithPosLeafFilter(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
-	return bt.rangeScanPosLeaf(lo, hi, loExclusive, hiExclusive, leafFilter, fn)
-}
-
-func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
 	cur, err := bt.descendToLowerBound(lo, loExclusive)
 	if err != nil {
 		return err
@@ -4847,15 +4825,6 @@ func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, 
 			cur = next
 			continue
 		}
-		// Per-leaf admission (M0134-0189). AFTER the high-key recovery skip so
-		// a declined page is one this scan would really have read, and BEFORE
-		// PGDataItemCount so declining costs the pin and nothing else.
-		if leafFilter != nil && !leafFilter(cur) {
-			next := op.Next
-			bt.unpinR(slot)
-			cur = next
-			continue
-		}
 		// M0091-0002: parse + invoke fn WHILE the pin is held.
 		// Pre-fix this loop copied every slot's raw bytes to a
 		// per-slot []byte ("append([]byte(nil), r...)") so the
@@ -4878,10 +4847,23 @@ func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, 
 	return nil
 }
 
+// RangeScanShared is RangeScanWithPos for a participant of a parallel scan: it
+// reads the pages that it gets from shared. A nil shared is no parallel scan.
+func (bt *BTree) RangeScanShared(lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	if shared == nil {
+		return bt.rangeScanPos(lo, hi, loExclusive, hiExclusive, fn)
+	}
+	c, err := bt.NewScanCursor(lo, hi, loExclusive, hiExclusive, shared)
+	for more := err == nil; more; {
+		more, err = c.Next(fn)
+	}
+	return err
+}
+
 // scanLeafItems invokes fn for every in-range entry on the already-pinned
 // leaf `slot` (physical block `cur`), in leaf order, applying the lo/hi
 // bounds with the rules the range scans document above. Shared by the
-// eager rangeScanPosLeaf walk and the resumable ScanCursor (M0142-0005b)
+// eager rangeScanPos walk and the resumable ScanCursor (M0142-0005b)
 // so both apply byte-identical bound semantics. The fn contract is the
 // RangeScan one: `key` aliases the still-pinned page and must not be
 // retained, fn must not re-enter this btree.
@@ -5094,7 +5076,7 @@ func (bt *BTree) leafScanStart(p storage.Page, count int, lo []byte, loExclusive
 }
 
 // ScanCursor is a resumable, leaf-grain range scan (M0142-0005b): where
-// RangeScanWithPosLeafFilter walks the entire matching leaf chain inside
+// RangeScanWithPos walks the entire matching leaf chain inside
 // one call, a cursor delivers one leaf page's in-range entries per Next
 // call, so a consumer that stops early never pays to walk leaves it never
 // needed — the laziness PG's index_getnext_tid gives nodeIndexscan.c
@@ -5111,8 +5093,11 @@ type ScanCursor struct {
 	// scan) for the per-item bound checks on every leaf.
 	lo, hi                   []byte
 	loExclusive, hiExclusive bool
-	leafFilter               func(storage.BlockNumber) bool
 	next                     storage.BlockNumber // InvalidBlockNumber once exhausted
+	// shared has the position instead of next if this is a participant of a
+	// parallel scan; read is the page that this participant has read last.
+	shared *ParallelScan
+	read   storage.BlockNumber
 	// page is the leaf Next is walking, set only while fn runs (LeafLastKey).
 	page storage.Page
 	// skip is the within-page jump fn requested (SkipTo); 0 = none.
@@ -5177,12 +5162,12 @@ func (c *ScanCursor) LeafKeyAt(slot uint16) (key []byte, ok bool) {
 }
 
 // NewScanCursor descends once to the leaf that could contain lo — the
-// same descent rangeScanPosLeaf performs — and returns a cursor ready to
+// same descent rangeScanPos performs — and returns a cursor ready to
 // walk rightward from it. A nil lo means "scan from the leftmost leaf",
 // matching the eager scans.
-func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) (*ScanCursor, error) {
+func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) (*ScanCursor, error) {
 	c := &ScanCursor{}
-	if err := bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, leafFilter); err != nil {
+	if err := bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, shared); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -5196,10 +5181,13 @@ func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, lea
 // descent was over half of Q72's per-run allocation (M0122-0012 slice 77).
 // c must not be in use: a Next call on it has returned. On an error c is left
 // unchanged.
-func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) error {
-	cur, err := bt.descendToLowerBound(lo, loExclusive)
-	if err != nil {
-		return err
+func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) error {
+	cur := storage.InvalidBlockNumber
+	if shared == nil { // else the first participant descends (seize)
+		var err error
+		if cur, err = bt.descendToLowerBound(lo, loExclusive); err != nil {
+			return err
+		}
 	}
 	*c = ScanCursor{
 		bt:          bt,
@@ -5207,18 +5195,17 @@ func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiEx
 		hi:          hi,
 		loExclusive: loExclusive,
 		hiExclusive: hiExclusive,
-		leafFilter:  leafFilter,
+		shared:      shared,
 		next:        cur,
 	}
 	return nil
 }
 
-// Next reads exactly one admitted leaf page: every in-range entry on it
+// Next reads exactly one leaf page: every in-range entry on it
 // is delivered to fn in leaf order under the same bound rules and the
 // same fn contract as RangeScanWithPos (the key argument aliases the
-// pinned page; do not retain it). Leaves declined by leafFilter — and the
-// descendToLeaf high-key recovery skips — are walked internally, so one
-// call can legitimately run fn zero times.
+// pinned page; do not retain it). The descendToLeaf high-key recovery skips are
+// walked internally, so one call can legitimately run fn zero times.
 //
 // Next returns ok=true when it processed a leaf (entries delivered or
 // not) and ok=false once the leaf chain is exhausted. If fn returns
@@ -5227,6 +5214,9 @@ func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiEx
 // leaf grain is what keeps the split/correctness envelope identical to
 // the eager walk's.
 func (c *ScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) (bool, error) {
+	if c.shared != nil {
+		return c.nextShared(fn)
+	}
 	for c.next != storage.InvalidBlockNumber {
 		cur := c.next
 		slot, err := c.bt.pinR(cur)
@@ -5245,11 +5235,6 @@ func (c *ScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanP
 		// meaningfully to the first leaf descendToLeaf returned; harmless
 		// on later leaves, whose key ranges all exceed lo).
 		if c.lo != nil && lowerBoundPastPage(c.bt.format(), slot.Page(), c.lo, c.loExclusive) {
-			c.next = op.Next
-			c.bt.unpinR(slot)
-			continue
-		}
-		if c.leafFilter != nil && !c.leafFilter(cur) {
 			c.next = op.Next
 			c.bt.unpinR(slot)
 			continue

@@ -293,7 +293,8 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 		}
 		return db, conn
 	}
-	_, r.ref = open(ref, onRef)
+	refDB, refConn := open(ref, onRef)
+	r.ref = refConn
 	r.gDB, r.g = open(g, onGoopg)
 
 	refused, same := 0, map[string]int{}
@@ -310,7 +311,22 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 		lateralItems = s.lateral
 		c := &choices{rng: rand.New(rand.NewSource(int64(seed)))}
 		stmts, settings := randomStatement(c)
-		if want, err := randomRun(r.ref, "l", stmts, nil); err == nil && want.code != "" {
+		want, err := randomRun(r.ref, "l", stmts, nil)
+		if err != nil {
+			// A build of PostgreSQL with assertions crashes on some statements.
+			t.Logf("seed %d: %s ends the connection: %v\n%s", seed, r.name, err, strings.Join(stmts, ";\n"))
+			r.ref.Close()
+			for end := time.Now().Add(time.Minute); ; time.Sleep(200 * time.Millisecond) {
+				if r.ref, err = refDB.Conn(context.Background()); err == nil {
+					break
+				} else if time.Now().After(end) {
+					t.Fatalf("%s does not come back: %v", r.name, err)
+				}
+			}
+			refused++
+			continue
+		}
+		if want.code != "" {
 			refused++
 			t.Logf("seed %d: %s refuses: %s %s\n%s", seed, r.name, want.code, want.message, strings.Join(stmts, ";\n"))
 			continue

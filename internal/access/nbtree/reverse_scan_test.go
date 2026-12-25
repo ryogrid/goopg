@@ -80,7 +80,7 @@ func TestReverseScanCursorMirrorsForward(t *testing.T) {
 		{"single", k(1000), k(1000), false, false},
 	} {
 		want := forwardEntries(t, bt, c.lo, c.hi, c.loEx, c.hiEx)
-		cur, err := bt.NewReverseScanCursor(c.lo, c.hi, c.loEx, c.hiEx)
+		cur, err := bt.NewReverseScanCursor(c.lo, c.hi, c.loEx, c.hiEx, nil)
 		if err != nil {
 			t.Fatalf("%s: NewReverseScanCursor: %v", c.name, err)
 		}
@@ -124,7 +124,7 @@ func TestReverseScanCursorDuplicates(t *testing.T) {
 		{nil, EncodeInt4(7)},
 	} {
 		want := forwardEntries(t, bt, c.lo, c.hi, false, false)
-		cur, err := bt.NewReverseScanCursor(c.lo, c.hi, false, false)
+		cur, err := bt.NewReverseScanCursor(c.lo, c.hi, false, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,7 @@ func TestReverseScanCursorEarlyStop(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cur, err := bt.NewReverseScanCursor(nil, nil, false, false)
+	cur, err := bt.NewReverseScanCursor(nil, nil, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestReverseScanCursorConcurrentSplits(t *testing.T) {
 		}
 		present[v] = true
 	}
-	cur, err := bt.NewReverseScanCursor(nil, nil, false, false)
+	cur, err := bt.NewReverseScanCursor(nil, nil, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
