@@ -317,3 +317,16 @@ FROM item of a view with other partitions. Thousands of user instructions at the
 join still resolves its conditions twice. A Merge Append copies each row once; PostgreSQL does not copy it.
 
 `bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.
+
+## 11. goopg as a shard (S-14)
+
+A coordinator reads a shard with `DECLARE`, then `FETCH` 100 or more rows at a time. Only the FETCH is asynchronous, so what a shard does at DECLARE
+adds up over the shards.
+
+- **DECLARE** plans, locks, checks permissions, keeps the snapshot and begins the foreign scans (`BeginForeignScans`). The first FETCH or MOVE opens
+  the plan (`cursorPortal.open`), because `Open` of a goopg operator does work that `ExecInitNode` leaves to `ExecProcNode`: hash tables, sorts, aggregates.
+  A cursor WITH HOLD that was not read yet is opened by the COMMIT.
+- **Memory** (`cursorEntry.dropPassed`). A cursor with NO SCROLL keeps its current row. One that can scroll over a scan of a single local table without
+  volatile functions and sublinks (`RepeatsRows`) keeps 10000 rows; sent back further, it runs the plan again under the snapshot of the DECLARE and
+  keeps its rows from then on. PostgreSQL scans backwards instead. All other cursors keep every row they have returned.
+- The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.
