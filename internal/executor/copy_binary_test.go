@@ -60,7 +60,7 @@ func TestCopyBinaryRoundTrip(t *testing.T) {
 	buf = append(buf, CopyBinaryHeader()...)
 	for _, row := range rows {
 		var err error
-		buf, err = AppendCopyBinaryRow(buf, row, cols)
+		buf, err = AppendCopyBinaryRow(nil, buf, row, cols)
 		if err != nil {
 			t.Fatalf("AppendCopyBinaryRow: %v", err)
 		}
@@ -74,7 +74,7 @@ func TestCopyBinaryRoundTrip(t *testing.T) {
 	}
 
 	// Decode rows.
-	decoded, trailerFound, _, parseErr := ParseCopyBinaryRows(buf[n:], cols)
+	decoded, trailerFound, _, parseErr := ParseCopyBinaryRows(nil, buf[n:], cols)
 	if parseErr != nil {
 		t.Fatalf("ParseCopyBinaryRows: %v", parseErr)
 	}
@@ -163,7 +163,7 @@ func TestCopyBinaryRoundTripViaExecutor(t *testing.T) {
 	}
 
 	cols := tbl.Columns
-	decoded, trailer, _, err := ParseCopyBinaryRows(outBuf[n:], cols)
+	decoded, trailer, _, err := ParseCopyBinaryRows(nil, outBuf[n:], cols)
 	if err != nil {
 		t.Fatalf("ParseCopyBinaryRows: %v", err)
 	}

@@ -24,7 +24,8 @@ var binaryRecvTypes = map[string]bool{
 	"regcollation": true, "regnamespace": true, "regoper": true, "regoperator": true, "regconfig": true, "regdictionary": true,
 	"cid": true, "xid": true, "xid8": true, "uuid": true, "bool": true, "boolean": true,
 	"timestamp": true, "timestamptz": true, "time": true, "timetz": true, "date": true, "interval": true,
-	"jsonb": true, "bytea": true,
+	"jsonb": true, "bytea": true, "tsvector": true, "tsquery": true,
+	"bit": true, "varbit": true, "inet": true, "cidr": true, "macaddr": true, "macaddr8": true, "pg_lsn": true, "jsonpath": true,
 }
 
 // ErrBinaryLeftover says that a receive function did not take all bytes.

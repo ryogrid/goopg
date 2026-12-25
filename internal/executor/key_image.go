@@ -493,30 +493,42 @@ func multirangeElement(ctx *Context, name string) (string, bool) {
 	return "", false
 }
 
+// multirangeParts are the ranges in the text of a multirange.
+func multirangeParts(text string) ([]string, error) {
+	s := strings.TrimSpace(text)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return nil, &ExecError{Code: "22P02", Message: "malformed multirange literal: \"" + s + "\""}
+	}
+	s = s[1 : len(s)-1]
+	var parts []string
+	start, open, quoted := 0, false, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case !open && (c == '[' || c == '('):
+			start, open = i, true
+		case open && (c == ']' || c == ')'):
+			open = false
+			parts = append(parts, s[start:i+1])
+		}
+	}
+	return parts, nil
+}
+
 // multirangeKeyEncoder is the order of multirange_cmp.
 func multirangeKeyEncoder(enc keyEncoder) keyEncoder {
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
-		s := strings.TrimSpace(d.StringValue())
-		if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-			return nil, &ExecError{Code: "22P02", Message: "malformed multirange literal: \"" + s + "\""}
+		parts, err := multirangeParts(d.StringValue())
+		if err != nil {
+			return nil, err
 		}
-		s = s[1 : len(s)-1]
-		start, open, quoted := 0, false, false
-		var err error
-		for i := 0; i < len(s); i++ {
-			switch c := s[i]; {
-			case c == '\\':
-				i++
-			case c == '"':
-				quoted = !quoted
-			case quoted:
-			case !open && (c == '[' || c == '('):
-				start, open = i, true
-			case open && (c == ']' || c == ')'):
-				open = false
-				if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), NewStringDatum(s[start:i+1])); err != nil {
-					return nil, err
-				}
+		for _, p := range parts {
+			if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), NewStringDatum(p)); err != nil {
+				return nil, err
 			}
 		}
 		return append(buf, arrayKeyEnd), nil
