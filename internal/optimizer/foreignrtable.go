@@ -312,7 +312,8 @@ func (ctx *resolveContext) renumberMembers(scans []Node) {
 }
 
 // pullsUpInsertSelect reports whether pull_up_subqueries makes the SELECT of an
-// INSERT part of it, so that its relations come after the INSERT's own entries.
+// INSERT, or that of an IN, part of the query around it, so that its relations come
+// after the query's own entries.
 func pullsUpInsertSelect(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	if len(s.OrderBy) > 0 || s.Limit != nil || s.Offset != nil || s.WithTies || s.With != nil || len(s.Locking) > 0 ||
 		s.SetOp != nil || s.SetOpOperand != nil ||
@@ -403,6 +404,9 @@ func numberPulledSublinks(from Node, s *parser.SelectStmt, ctx *resolveContext) 
 	}
 	ownOf := map[Node][]fromRel{}
 	size := func(b *jtPulledBody) int {
+		if b.derived && b.subquery != nil && !pullsUpInsertSelect(b.subquery, ctx.cat) {
+			return 0 // it stays a subquery, with a range table of its own
+		}
 		n := 0
 		for _, leaf := range b.leafScans {
 			own := relationsOf(leaf, scope)
