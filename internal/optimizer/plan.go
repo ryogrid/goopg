@@ -1970,6 +1970,9 @@ type AggregateCall struct {
 	ExplicitArray bool
 	Star          bool
 	Distinct      bool
+	// constantArgs says which arguments of a DISTINCT aggregate have one value for
+	// all rows, by aggregateArgExprs.
+	constantArgs []bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).
@@ -2015,8 +2018,12 @@ func (a AggregateCall) Pos() int { return a.pos }
 
 // GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
 // its input column Input. Target is the entry of the select list that it stands
-// for, or -1.
-type GroupItem struct{ Key, Input, Target int }
+// for, or -1. Expr is the item over the input of the Aggregate as it was when the
+// query was planned; later changes of the plan do not renumber it.
+type GroupItem struct {
+	Key, Input, Target int
+	Expr               Expr
+}
 
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
@@ -2339,6 +2346,10 @@ type WindowAgg struct {
 	RunCondition Expr
 	PartitionBy []Expr
 	OrderBy     []SortKey
+	// partition is PARTITION BY as written, with the constant items that
+	// PartitionBy is without. For EXPLAIN only: later changes of the plan do not
+	// renumber it.
+	partition   []Expr
 	Funcs       []WindowFunc
 	// Presorted says the plan has ALREADY ordered this node's input by
 	// PartitionBy ++ OrderBy, so `windowOp` must not sort again.
@@ -2539,9 +2550,9 @@ type Project struct {
 	// ownTarget is what the projection itself computes, for the costs.
 	ownTarget targetCost
 	// orderBy are the keys of the level's ORDER BY as they were over Child when
-	// the select list was made. For EXPLAIN only: later changes of the plan do
-	// not renumber them.
-	orderBy []Expr
+	// the select list was made, also those that no Sort has since they are
+	// Constant. For EXPLAIN only: later changes of the plan do not renumber them.
+	orderBy []SortKey
 	// virtual is set on the projection of a child table until dropUnusedVirtual
 	// has seen it.
 	virtual *virtualMember
@@ -2799,6 +2810,10 @@ type SortKey struct {
 	// Input is the input column that has the key's value already. Expr still
 	// says what the key is, for the comparison and for EXPLAIN.
 	Input *ColumnRef
+	// Constant is set for a key that has one value for all rows
+	// (pathkey_is_redundant), in the ORDER BY of an aggregate: its input need not
+	// be sorted by it.
+	Constant bool
 }
 
 // Source is the expression whose value is the key.
@@ -4306,9 +4321,10 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
-	// Redundant is the number of output columns that SortKeys leaves out
-	// (redundantDistinctColumns).
-	Redundant int
+	// Redundant says which output columns need not be compared, because they are
+	// constant or equal to an earlier one of the clause (pathkey_is_redundant).
+	// nil if there are none.
+	Redundant []bool
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`
@@ -4317,6 +4333,43 @@ type Distinct struct {
 	// the merge. The emitted *DistinctOn carries the flag; see its comment
 	// for the walk contract.
 	PartialUnique bool
+}
+
+// Keys is the distinct clause without redundant items: processed_distinctClause.
+func (n *Distinct) Keys() []SortKey {
+	keys := n.SortKeys
+	if len(keys) != len(n.schema) {
+		keys = distinctAllColKeys(n)
+	}
+	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool { return n.isRedundant(k.Expr) })
+}
+
+func (n *Distinct) isRedundant(key Expr) bool {
+	c, ok := key.(*ColumnRef)
+	return ok && c.Index < len(n.Redundant) && n.Redundant[c.Index]
+}
+
+// markRepeated makes the columns redundant that classes has with an earlier one of
+// the clause. targets are the output columns, over the relations of classes.
+func (n *Distinct) markRepeated(targets []Expr, classes *columnClasses) {
+	if classes == nil || len(targets) != len(n.schema) {
+		return
+	}
+	redundant := make([]bool, len(targets))
+	copy(redundant, n.Redundant)
+	seen := map[int]bool{}
+	for _, k := range n.Keys() {
+		at, ok := k.Expr.(*ColumnRef)
+		if !ok || at.Index >= len(targets) {
+			return
+		}
+		if c, ok := targets[at.Index].(*ColumnRef); ok {
+			class := classes.find(c.Index)
+			redundant[at.Index] = seen[class]
+			seen[class] = true
+		}
+	}
+	n.Redundant = redundant
 }
 
 func (n *Distinct) Pos() int       { return n.pos }

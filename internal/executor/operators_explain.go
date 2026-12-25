@@ -1502,6 +1502,14 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			if !ok {
 				return nil, false
 			}
+			if fs, ok := node.(*optimizer.ForeignScan); ok {
+				if u, agg := fs.Grouping(); u != nil {
+					if crossedJoin || col.Index < 0 || col.Index >= len(u.Out) {
+						return nil, false
+					}
+					return groupedExpr(u.Out[col.Index].Expr, agg, reg, true, false)
+				}
+			}
 			out := n.Output()
 			if col.Index < 0 || col.Index >= len(out) || out[col.Index].Name != col.Name ||
 				out[col.Index].SourceTableIdx == 0 ||
@@ -1711,6 +1719,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				return nil, false
 			}
 			if tc.SourceTableIdx == 0 {
+				if fs, ok := c.(*optimizer.ForeignScan); ok {
+					if u, _ := fs.Grouping(); u != nil {
+						depth-- // together they are the Aggregate
+					}
+				}
 				cur = tc
 				node = c
 				continue

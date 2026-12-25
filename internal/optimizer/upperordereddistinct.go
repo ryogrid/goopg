@@ -66,7 +66,7 @@ func distinctEmissionPathkeys(distinctNode *Distinct, cand *Path) []PathKey {
 		// or every column ascending). Trust its pathkeys only in that shape:
 		// one key per output column that is not redundant, each a distinct
 		// output-column ref.
-		if len(cand.Pathkeys)+cand.Distinct.Redundant != len(outCols) {
+		if len(cand.Pathkeys) != len(distinctNode.Keys()) {
 			traceDistinctDecline("unique-pathkeys-len-mismatch", cand)
 			return nil
 		}

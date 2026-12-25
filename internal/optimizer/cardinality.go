@@ -197,7 +197,7 @@ func EstimateRows(n Node) int64 {
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
 			return r
 		}
-		return estimateDistinctRows(x.schema, x.Child)
+		return estimateDistinctRows(x)
 	case *DistinctOn:
 		// M0127-P5.6-g-ii: another of the pass-through wrappers whose absence
 		// zeroes every estimate above it (the M0125-0038 class documented
@@ -2928,13 +2928,15 @@ func constInt(e Expr) (int64, bool) {
 // take2 P1-25. Upstream's create_distinct_paths calls estimate_num_groups over
 // the distinct clause; goopg returned the child count unchanged, which made a
 // DISTINCT look free and left every node above it sized on the ungrouped count.
-func estimateDistinctRows(schema Schema, child Node) int64 {
+func estimateDistinctRows(d *Distinct) int64 {
+	child := d.Child
 	in := EstimateRows(child)
-	if len(schema) == 0 {
+	if len(d.schema) == 0 {
 		return in
 	}
-	exprs := make([]Expr, 0, len(schema))
-	for i, c := range schema {
+	exprs := make([]Expr, 0, len(d.schema))
+	for _, i := range d.keyCols() {
+		c := d.schema[i]
 		exprs = append(exprs, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
 	}
 	return estimateNumGroups(exprs, child, in)

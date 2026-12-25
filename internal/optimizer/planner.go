@@ -3115,6 +3115,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 	unsorted, targetCtx := node, ctx
+	// orderBy has the keys that the Sort does without, too.
+	var orderBy []SortKey
+	var classes *columnClasses
+	if ps == nil && (len(s.OrderBy) > 0 || s.Distinct || len(s.DistinctOn) > 0) {
+		classes = newColumnClasses(s, fromCtx)
+	}
 	// B-01c Slice 1: the ORDER BY Sort node built below (normal/pre-sort arm
 	// and SRF post-sort arm), for the finalized above-aware re-stamp just
 	// before return. Construction-time stamping is keys-only (above unknown
@@ -3131,12 +3137,19 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			expr := sb.Expr
 			// M0146-0005ak: an item a WHERE constant pins sorts nothing
 			// (PG's redundant sort pathkey, groupkeyconst.go).
-			if orderItemPinnedByWhere(expr, s, fromCtx) {
-				continue
-			}
 			e, err := resolveKey(expr, ctx, agg, win)
 			if err != nil {
 				return nil, err
+			}
+			constant := itemPinned(expr, s, classes, fromCtx) || isConstantKey(e, cat)
+			if !constant || targetNumber(expr, s.Targets) < 0 {
+				orderBy = append(orderBy, SortKey{Expr: e, Constant: constant})
+			}
+			if constant {
+				if _, err := sortKey(cat, sb, e); err != nil {
+					return nil, err
+				}
+				continue
 			}
 			k, err := sortKey(cat, sb, e)
 			if err != nil {
@@ -3421,6 +3434,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	visible := schema
 	var distinctCols []int
 	var distinctTies []Expr
+	onePerDistinct := ps == nil && selectSrfPending == nil && len(s.Locking) == 0
 	if len(s.DistinctOn) > 0 && !distinctDone {
 		column := func(written parser.Expr, e Expr) int {
 			list := entries
@@ -3444,6 +3458,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				return nil, err
 			}
 			distinctCols = append(distinctCols, column(d, e))
+			onePerDistinct = onePerDistinct && (itemPinned(d, s, classes, fromCtx) || isConstantKey(e, cat))
 		}
 		if s.WithTies {
 			for i, k := range keys[:keysWritten] {
@@ -3457,6 +3472,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	var constants []bool
+	if s.Distinct && ps == nil && selectSrfPending == nil {
+		constants = constantTargets(s, targets, classes, fromCtx, agg != nil || win != nil)
+	}
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
 	if lateTarget != (targetCost{}) {
 		proj.ownTarget = lateTarget.asResult(plannerSet.costParams())
@@ -3464,9 +3483,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
 	}
-	for _, k := range keys {
-		proj.orderBy = append(proj.orderBy, k.Expr)
+	if len(orderBy) == 0 {
+		orderBy = keys
 	}
+	proj.orderBy = orderBy
 	if change == nil {
 		proj.place = &evalPlace{limited: s.Limit != nil || orderTupleFraction > 0, refs: distinctCols, all: s.Distinct}
 		if selectSrfPending != nil {
@@ -3587,7 +3607,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// DISTINCT ON (expr [, ...]): implement ordered deduplication. The Sort is
 	// by these keys first (orderByDistinctOn). M0097-0005.
-	if distinctCols != nil {
+	if distinctCols != nil && onePerDistinct {
+		out = &Limit{pos: s.Pos(), Child: out, Limit: &IntegerConst{pos: s.Pos(), Value: 1}}
+	} else if distinctCols != nil {
 		out = &DistinctOn{pos: s.Pos(), Child: out, KeyCols: distinctCols, schema: out.Output()}
 	}
 	// SELECT DISTINCT: the DISTINCT upper rel's path now (C-16) — hashed
@@ -3625,7 +3647,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctOrder = append(distinctOrder, j)
 		}
 	}
-	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s, fromCtx) {
+	if len(constants) > 0 && !slices.Contains(constants, false) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
 		// (create_final_distinct_paths).
@@ -3638,6 +3660,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctOut := out.Output()
 			outerKeys = make([]SortKey, 0, len(s.OrderBy))
 			for i, sb := range items.OrderBy {
+				if distinctOrder[i] < len(constants) && constants[distinctOrder[i]] {
+					continue
+				}
 				sc := distinctOut[distinctOrder[i]]
 				e := &ColumnRef{pos: sb.Expr.Pos(), Index: distinctOrder[i], Name: sc.Name, Type: sc.Type}
 				k, err := sortKey(cat, sb, e)
@@ -3667,13 +3692,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctTies = append(distinctTies, k.Expr)
 		}
 		spec := &Distinct{pos: s.Pos(), Child: child, schema: child.Output(), SortKeys: clauseKeys}
-		if agg == nil && win == nil && selectSrfPending == nil && len(targets) == len(spec.schema) {
-			if gone := redundantDistinctColumns(s, targets, spec.Keys(), fromCtx); len(gone) > 0 {
-				drop := func(k SortKey) bool { return gone[k.Expr.(*ColumnRef).Index] }
-				spec.SortKeys = slices.DeleteFunc(slices.Clone(spec.Keys()), drop)
-				spec.Redundant = len(gone)
-				outerKeys = slices.DeleteFunc(outerKeys, drop)
-			}
+		spec.Redundant = constants
+		if agg == nil && win == nil && constants != nil {
+			spec.markRepeated(targets, classes)
+			outerKeys = slices.DeleteFunc(outerKeys, func(k SortKey) bool { return spec.isRedundant(k.Expr) })
 		}
 		// The registry is this scope's function-local `upper` (C-11), as
 		// the ORDER BY and aggregate sites read it.
@@ -7164,6 +7186,26 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	return node, nil
 }
 
+// checkVarFree is checkExprIsVarFree: r reads no column of its query level.
+func checkVarFree(r Expr, clause string) error {
+	pos := -1
+	WalkExprTree(r, func(sub Expr) {
+		if c, ok := sub.(*ColumnRef); ok && pos < 0 {
+			pos = c.Pos()
+		}
+	})
+	exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
+		if o.Level == depth && pos < 0 {
+			pos = o.Pos()
+		}
+		return pos >= 0
+	}, r)
+	if pos >= 0 {
+		return &PlanError{Pos: pos, Code: "42P10", Message: "argument of " + clause + " must not contain variables"}
+	}
+	return nil
+}
+
 // resolveLimitCount resolves the LIMIT or FETCH count of s.
 func resolveLimitCount(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (Expr, error) {
 	if _, null := s.Limit.(*parser.NullConst); null && s.WithTies {
@@ -7184,20 +7226,8 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, cat catalog.Catalog, claus
 	if err != nil {
 		return nil, err
 	}
-	pos := -1
-	WalkExprTree(r, func(sub Expr) {
-		if c, ok := sub.(*ColumnRef); ok && pos < 0 {
-			pos = c.Pos()
-		}
-	})
-	exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
-		if o.Level == depth && pos < 0 {
-			pos = o.Pos()
-		}
-		return pos >= 0
-	}, r)
-	if pos >= 0 {
-		return nil, &PlanError{Pos: pos, Code: "42P10", Message: "argument of " + clause + " must not contain variables"}
+	if err := checkVarFree(r, clause); err != nil {
+		return nil, err
 	}
 	switch commonTypeCanonical(exprType(r).Name) {
 	case "numeric", "float4", "float8":
@@ -10271,7 +10301,11 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		for i, g := range groups {
 			defs[i] = g.calls[0].Over
 		}
-		perm := orderWindowDefsLikePG(s, defs)
+		keyCtx := inputCtx
+		if agg != nil {
+			keyCtx = agg.input
+		}
+		perm := orderWindowDefsLikePG(s, defs, keyCtx)
 		sorted := make([]*specGroup, len(groups))
 		for i, j := range perm {
 			sorted[i] = groups[j]
@@ -10284,6 +10318,14 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	}
 	nameUnnamedWindows(groupNames)
 
+	fromCtx := inputCtx
+	if agg != nil {
+		fromCtx = agg.input
+	}
+	var classes *columnClasses
+	if starPS == nil {
+		classes = newColumnClasses(s, fromCtx)
+	}
 	currentChild := child
 	currentCtx := inputCtx
 	combinedByKey := make(map[string]windowBinding)
@@ -10296,6 +10338,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	// resolved in inputCtx: only that has the names of the relations.
 	for gi, g := range groups {
 		partition := make([]Expr, 0, len(g.calls[0].Over.PartitionBy))
+		written := make([]Expr, 0, cap(partition))
 		for _, p := range g.calls[0].Over.PartitionBy {
 			r, err := resolveExprForWindowInput(p, inputCtx, agg)
 			if err != nil {
@@ -10303,6 +10346,10 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			}
 			if holdsSet(r, cat) {
 				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
+			}
+			written = append(written, r)
+			if itemPinned(p, s, classes, fromCtx) || isConstantKey(r, cat) {
+				continue // make_pathkeys_for_window
 			}
 			partition = append(partition, r)
 		}
@@ -10357,6 +10404,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			Name:        groupNames[gi],
 			Child:       currentChild,
 			PartitionBy: partition,
+			partition:   written,
 			OrderBy:     order,
 			Funcs:       funcs,
 			Frame:       frame,
@@ -10521,19 +10569,22 @@ func resolveWindowFrame(fr *parser.WindowFrame, inputCtx *resolveContext, agg *a
 		return nil, nil
 	}
 	out := &WindowFrame{Mode: fr.Mode, StartKind: fr.StartKind, EndKind: fr.EndKind, Exclusion: fr.Exclusion, HasBetween: fr.HasBetween}
-	if fr.StartOffset != nil {
-		r, err := resolveExprForWindowInput(fr.StartOffset, inputCtx, agg)
+	for _, o := range []struct {
+		e  parser.Expr
+		to *Expr
+	}{{fr.StartOffset, &out.StartOffset}, {fr.EndOffset, &out.EndOffset}} {
+		if o.e == nil {
+			continue
+		}
+		r, err := resolveExprForWindowInput(o.e, inputCtx, agg)
 		if err != nil {
 			return nil, err
 		}
-		out.StartOffset = r
-	}
-	if fr.EndOffset != nil {
-		r, err := resolveExprForWindowInput(fr.EndOffset, inputCtx, agg)
-		if err != nil {
+		clause := map[parser.FrameMode]string{parser.FrameModeRows: "ROWS", parser.FrameModeRange: "RANGE", parser.FrameModeGroups: "GROUPS"}[fr.Mode]
+		if err := checkVarFree(r, clause); err != nil {
 			return nil, err
 		}
-		out.EndOffset = r
+		*o.to = r
 	}
 	return out, nil
 }
@@ -10721,6 +10772,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 	}
 }
 
+// windowCallKey is the same for window calls that are written the same, but for the
+// spelling of names. `t1.c` and `c` are two calls: which column c is is not known
+// here, and PostgreSQL compares the windows as written, too.
 func windowCallKey(fc *parser.FuncCall) string {
 	b := strings.Builder{}
 	b.WriteString(fc.Name.String())
@@ -10742,6 +10796,7 @@ func windowCallKey(fc *parser.FuncCall) string {
 	}
 	b.WriteString("over:")
 	b.WriteString(windowSpecKey(fc.Over))
+	appendRefQualifiers(&b, reflect.ValueOf(fc), 0)
 	return b.String()
 }
 
@@ -10777,6 +10832,7 @@ func windowSpecKey(w *parser.WindowDef) string {
 	}
 	b.WriteString("f:")
 	b.WriteString(windowFrameKey(w.Frame))
+	appendRefQualifiers(&b, reflect.ValueOf(w), 0)
 	return b.String()
 }
 
@@ -11129,6 +11185,12 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			}
 		}
 		bound := boundGroupKey(g, inputCtx)
+		if hasParserSublink(g) {
+			if _, taken := groupByBound[bound]; !taken {
+				groupByBound[bound] = idx
+			}
+			bound = boundSublinkKey(g, inputCtx)
+		}
 		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
 			// One column under two names is null in the sets that have neither.
 			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
@@ -11143,7 +11205,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err := checkEqualityType(r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
 		}
-		item := GroupItem{Key: idx, Input: -1, Target: targetNumber(g, s.Targets)}
+		item := GroupItem{Key: idx, Input: -1, Target: targetNumber(g, s.Targets), Expr: r}
 		if slices.ContainsFunc(s.Targets[:max(item.Target, 0)], func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
 			item.Target = -1
 		}
@@ -11179,6 +11241,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		originalGroupInputCols[inputIdx] = true
 	}
 	prunedInputCols := map[int]bool{}
+	classes := newColumnClasses(s, inputCtx)
 	// GROUPING(...) calls and grouping sets both depend on the full column set,
 	// so neither can coexist with pruning (initsplan.c:426).
 	if s.GroupingSets == nil && len(groupingCalls) == 0 {
@@ -11192,7 +11255,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			if pass == 0 {
 				keep, pruned = pruneUselessGroupByColumns(groupExprs, inputCtx, cat)
 			} else {
-				keep, pruned = redundantConstGroupKeys(groupExprs, s, inputCtx)
+				shown := make([]bool, len(groupExprs))
+				for _, it := range items {
+					if it.Key >= 0 && it.Target >= 0 {
+						shown[it.Key] = true
+					}
+				}
+				keep, pruned = redundantConstGroupKeys(groupExprs, classes, shown, cat)
 			}
 			if keep != nil {
 				// Remap slot indices: kept item i moves to slot oldToNew[i]. PG
@@ -11478,7 +11547,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	}
 	// M0146-0102: every GROUP BY key was constant-pinned and pruned — PG's
 	// keyless grouped aggregate, which emits no row over empty input.
-	if len(groupExprs) == 0 && len(s.GroupBy) > 0 && gsSets == nil && len(prunedInputCols) > 0 {
+	if len(groupExprs) == 0 && len(s.GroupBy) > 0 && gsSets == nil {
 		aggNode.GroupedNoKeys = true
 	}
 	// M0146-0101: the GROUP BY items pruned above, for the uniqueness proof.
@@ -11504,6 +11573,17 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	// unknown). Assert-only, no plan mutation.
 	stampAggregateInputTarget(aggNode, nil)
 
+	for i := range plannedAggs {
+		a := &plannedAggs[i]
+		for j := range a.OrderBy {
+			a.OrderBy[j].Constant = classes.constantKey(a.OrderBy[j].Expr, cat)
+		}
+		if a.Distinct {
+			for _, arg := range aggregateArgExprs(a) {
+				a.constantArgs = append(a.constantArgs, classes.constantKey(arg, cat))
+			}
+		}
+	}
 	outputCtx := newResolveContext(nil, outputSchema, inputCtx.settings)
 	// A-01(ii) cut 2: derived stage contexts inherit the statement scope
 	// (see buildWindowStage).
@@ -11836,7 +11916,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	}
 	// A column of a relation is not one that a join has merged from it, unless both
 	// are the same variable (flatten_join_alias_vars).
-	if idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]; ok {
+	if idx, ok := agg.groupSlot(e); ok {
 		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
 	switch x := e.(type) {
@@ -13121,10 +13201,10 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	if fc.Distinct && len(fc.OrderBy) > 0 && len(fc.Args) > 0 {
 		argKeys := make(map[string]bool, len(fc.Args))
 		for _, arg := range fc.Args {
-			argKeys[parserExprKey(arg)] = true
+			argKeys[boundGroupKey(arg, inputCtx)] = true
 		}
 		for _, ob := range fc.OrderBy {
-			if !argKeys[parserExprKey(ob.Expr)] {
+			if !argKeys[boundGroupKey(ob.Expr, inputCtx)] {
 				// PG points at the ORDER BY expression's START (exprLocation),
 				// not the operator/separator of a compound expr (`b+1` → `b`,
 				// `f1::text` → `f1`). M0134-0001 P3b.
